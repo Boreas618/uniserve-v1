@@ -25,15 +25,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-/// The least lease a deployment of several nodes may state: three times the grace the
-/// supervisor gives a process between `SIGTERM` and `SIGKILL` ([`super::supervisor::TERMINATE_GRACE`]),
-/// which leaves a third of the lease for the kernel to reap what was killed and for the clocks
-/// to drift.
-pub const MIN_NODE_LEASE: Duration =
-    Duration::from_secs(3 * super::supervisor::TERMINATE_GRACE.as_secs());
-
-/// The lease a deployment states when it states none (`admin_config.node_lease`).
-pub const DEFAULT_NODE_LEASE: Duration = MIN_NODE_LEASE;
+pub use crate::config::{DEFAULT_NODE_LEASE, MIN_NODE_LEASE};
 
 /// [`DEFAULT_NODE_LEASE`], as a handoff from an image that stated no lease takes it.
 pub(crate) fn default_node_lease() -> Duration {

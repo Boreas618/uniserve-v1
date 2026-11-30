@@ -1109,7 +1109,11 @@ impl Runner for StepRunner {
             return Ok(false);
         }
         if self.lander.is_none() {
-            self.lander = Some(Lander::spawn()?);
+            self.lander = Some(crate::runner::Lander::spawn(
+                "lander",
+                "starting a runner's lander thread",
+                Landing::land,
+            )?);
         }
 
         let flight = self.launch(batch, tables, Instant::now())?;
@@ -1129,7 +1133,7 @@ impl Runner for StepRunner {
             resume,
         };
         let watched = match &self.lander {
-            Some(lander) => lander.watch(landing),
+            Some(lander) => lander.submit(landing),
             None => Err(Box::new(landing)),
         };
 

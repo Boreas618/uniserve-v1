@@ -19,8 +19,9 @@ memmap2.workspace = true
 rmp-serde.workspace = true
 # `event`: `eventfd`/`poll` for signal watching and pidfd readiness; `fs`: memfd creation and seals
 # (`os`, `Mapping::sealed`); `net`: socket options and SCM_RIGHTS framing; `pipe`: close-on-exec
-# pipes (`os`); `process`: uid (`runtime`), thread priority (`fork_join`), and `pidfd_open` (`os`).
-rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process"] }
+# pipes (`os`); `process`: uid (`runtime`), thread priority (`fork_join`), rlimits, and `pidfd_open`
+# (`os`); `time`: wall-clock timestamps (`span::now`).
+rustix = { workspace = true, features = ["event", "fs", "net", "pipe", "process", "time"] }
 serde.workspace = true
 serde_json.workspace = true
 signal-hook-registry.workspace = true

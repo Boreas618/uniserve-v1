@@ -132,6 +132,30 @@ impl Executable {
         Ok(true)
     }
 
+
+    /// Instantiates or renews the executable on `device` and records its first-instantiation
+    /// latency and device-memory cost in `costs`.
+    pub(super) fn refresh_costs(
+        &mut self,
+        device: platform::DeviceId,
+        costs: &mut super::Costs,
+    ) -> Result<()> {
+        let first = self.renewed().is_none();
+        let measured = first && costs.bytes.is_none();
+        let free = match measured {
+            true => device.memory_info()?.free,
+            false => 0,
+        };
+        let began = std::time::Instant::now();
+        if self.refresh()? && first {
+            costs.instantiate = began.elapsed();
+            if measured {
+                costs.bytes = Some(free.saturating_sub(device.memory_info()?.free));
+            }
+        }
+        Ok(())
+    }
+
     /// The renewal count the recording was last instantiated at, or `None` before its first
     /// instantiation.
     pub(crate) fn renewed(&self) -> Option<u64> {

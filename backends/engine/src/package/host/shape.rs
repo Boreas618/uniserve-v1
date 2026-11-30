@@ -21,7 +21,7 @@ use tensor::DType;
 use crate::memory::context::StateField;
 
 use super::files::{Files, concatenated, extents, holds, shard, staged};
-use super::launch::backends::{
+use super::backends::{
     CheckpointBackend, CheckpointHost, GraphBackend, RequestRecords, RequestStoreBackend,
     interface_access,
 };

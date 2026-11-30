@@ -65,7 +65,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::mem::ManuallyDrop;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -81,7 +80,7 @@ use platform::{Allocator, Budget, Device, DeviceId, DeviceRange, Lender, PoolKin
 use proto::config::{EngineArgs, GraphOptions, ShadowBounds};
 use serde::{Deserialize, Serialize};
 use service::shared_memory::ChildSection;
-use storage::runtime::{Completion, GroupId, OwnerId, Page, Request, RequestId};
+use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId};
 use tensor::{DType, Tensor};
 
 use crate::batch::philox::DrawAddress;
@@ -102,10 +101,7 @@ use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step::{ShadowProfile, StepRunner};
 
-/// The launch generation the sandbox's ranks connect to the Storage Server under: one no engine
-/// launch takes (the daemon numbers those from one), so the sandbox's connections never stand
-/// for a rank of the serving epoch.
-pub(crate) const SHADOW_ENGINE_ID: u64 = u64::MAX - 1;
+use crate::process::ranks::probe_placement;
 
 /// The tokens of the probe suite's first prompt chunk: two pages of 64 tokens, at which the
 /// products of a prompt take their tiled kernels.
@@ -2988,14 +2984,14 @@ fn compare_rank(
     let device = Device::new(rank.device)?;
     let mut allocator = Allocator::new(&device, &[], Arc::new(Unbounded))?;
     allocator.reserve(PoolKind::Scratch, bytes)?;
-    let region = allocator.allocate(PoolKind::Scratch, bytes)?;
-    let scratch = Scratch {
-        allocator: ManuallyDrop::new(allocator),
-        lender: Lender::new(),
-    };
-    // SAFETY: the scratch keeps its allocator, and so the region, mapped until no lease of it is
-    // held (`Scratch`'s drop).
-    let region = unsafe { scratch.lender.lease(DeviceRange::from(&region)) };
+    let buffer = allocator.allocate(PoolKind::Scratch, bytes)?;
+    let range = DeviceRange::from(&buffer);
+    // Keep the scratch allocator mapped until the final `Lease` of `range` drops (normally at the
+    // end of `compare_rank`, or automatically when any surviving lease ends).
+    let lender = Lender::keeping(Mutex::new(allocator));
+    // SAFETY: `lender` retains the `Allocator` owning `range`'s `PoolKind::Scratch` pool until
+    // every derived `Lease` drops, and `allocator` is never mutated or freed while leased.
+    let region = unsafe { lender.lease(range) };
     let comparison = Arc::new(Mutex::new(ops::Comparison::new(region)));
 
     service::lock(&rank.cache).reset_arena(&rank.stream)?;
@@ -3041,28 +3037,6 @@ fn compare_rank(
         &comparison,
         |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
     )?)
-}
-
-/// The scratch memory one rank's comparison carves its shadow outputs from: its pool is unmapped
-/// when the comparison ends, unless a lease of the region is still held then (a tensor lent over
-/// a shadow output outlived the forward), when it is left to the process's exit.
-struct Scratch {
-    allocator: ManuallyDrop<Allocator>,
-    lender: Lender,
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if !self.lender.idle().unwrap_or(false) {
-            tracing::error!(
-                leases = self.lender.leases(),
-                "a comparison's scratch memory is still leased; it stays mapped"
-            );
-            return;
-        }
-        // SAFETY: dropped once, here, and never used again.
-        unsafe { ManuallyDrop::drop(&mut self.allocator) };
-    }
 }
 
 /// Runs the probe suite on every rank at once, each on a thread of its own: with the baseline's
@@ -3701,53 +3675,6 @@ fn decode_columns(
         max_kv_len,
         ..Columns::default()
     }
-}
-
-/// One block of the sandbox's probe slots: its slot, its class, its position in the slot's table
-/// of the class, and its pages in the sandbox's arena, in the order a placement states them.
-pub(crate) type ProbeBlock = (u32, u8, u32, Vec<Page>);
-
-/// The blocks the probe slots `1..=slots` hold in a sandbox's arena of `layout`, and the bytes
-/// of the region they take: each slot `pages` blocks of every appended context, positions
-/// `0..pages`, and the live block (position 0) of every overwritten context. Every page lies at
-/// a multiple of its alignment, the slots' blocks interleaved so a step that read a slot's pages
-/// as if they were consecutive would read another slot's.
-///
-/// A recurrent state's checkpoints are positions no probe block names: a step that would write
-/// one finds no page there and writes none.
-pub(crate) fn probe_placement(
-    layout: &crate::memory::pool::CacheLayout,
-    (slots, pages): (u32, u32),
-) -> (Vec<ProbeBlock>, u64) {
-    let mut end = 0_u64;
-    let mut place = |(bytes, align): (u64, u64)| {
-        let offset = end.next_multiple_of(align.max(1));
-        end = offset + bytes;
-        Page {
-            arena: 0,
-            offset,
-            bytes,
-        }
-    };
-
-    let mut blocks = Vec::new();
-    for (class, _) in layout.appended() {
-        let shape = layout.classes[usize::from(class)].pages();
-        for position in 0..pages {
-            for slot in 1..=slots {
-                let placed = shape.iter().map(|&page| place(page)).collect();
-                blocks.push((slot, class, position, placed));
-            }
-        }
-    }
-    for (class, _) in layout.overwritten() {
-        let shape = layout.classes[usize::from(class)].pages();
-        for slot in 1..=slots {
-            let placed = shape.iter().map(|&page| place(page)).collect();
-            blocks.push((slot, class, 0, placed));
-        }
-    }
-    (blocks, end)
 }
 
 /// The sandbox's block tables over `layout`'s arena: slots `1..=slots` attached, each holding the
@@ -4441,7 +4368,7 @@ mod tests {
         let (placed, bytes) = probe_placement(&layout, (2, 3));
         let tables = probe_tables(&layout, (2, 3)).unwrap();
 
-        let mut pages: Vec<Page> = Vec::new();
+        let mut pages: Vec<storage::runtime::Page> = Vec::new();
         for slot in 1..=2 {
             for position in 0..3 {
                 assert!(tables.writable(slot, 0, position));

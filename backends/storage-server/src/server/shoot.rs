@@ -359,9 +359,16 @@ fn left_every_gpu(watched: &Watched, nvml: &mut Option<Nvml>) -> platform::Resul
 /// Whether process `pid` leads a session of its own, other than the server's: a supervised
 /// engine does (its daemon starts it with `setsid`), and its session holds what it started.
 fn leads_own_session(pid: i32) -> bool {
-    // SAFETY: `getsid` reads session metadata only.
-    let (own, theirs) = unsafe { (libc::getsid(0), libc::getsid(pid)) };
-    theirs == pid && theirs != own
+    let Some(target) = rustix::process::Pid::from_raw(pid) else {
+        return false;
+    };
+    let Ok(own) = rustix::process::getsid(None) else {
+        return false;
+    };
+    let Ok(theirs) = rustix::process::getsid(Some(target)) else {
+        return false;
+    };
+    theirs == target && theirs != own
 }
 
 /// Whether the process behind `pidfd` is unreaped (running or a zombie): only then does its id
@@ -416,12 +423,12 @@ fn kill_session(leader: i32, pidfd: BorrowedFd<'_>) -> Vec<i32> {
 /// When the target leads a distinct process group, requests `PIDFD_SIGNAL_PROCESS_GROUP` (Linux
 /// 6.9+) and falls back to per-process `pidfd_send_signal` on older kernels (`EINVAL`).
 fn kill_via_pidfd(pid: i32, pidfd: BorrowedFd<'_>) -> Result<(), rustix::io::Errno> {
-    // SAFETY: `getpgrp` reads process-group metadata only.
-    let own_group = unsafe { libc::getpgrp() };
-    // SAFETY: `getpgid` reads process-group metadata only; numeric `pid` is never passed to
-    // `kill(2)`.
-    let target_group = unsafe { libc::getpgid(pid) };
-    if target_group == pid && target_group != own_group {
+    let own_group = rustix::process::getpgrp();
+    let target_leads_other_group = rustix::process::Pid::from_raw(pid).is_some_and(|target| {
+        rustix::process::getpgid(Some(target))
+            .is_ok_and(|group| group == target && group != own_group)
+    });
+    if target_leads_other_group {
         // SAFETY: `pidfd` is a valid open pidfd and `info` is null.
         let rc = unsafe {
             libc::syscall(
@@ -524,15 +531,7 @@ mod tests {
             "-c",
             &format!("set -m; sleep 120 & echo $! > {}; wait", marker.display()),
         ]);
-        // SAFETY: `setsid` is async-signal-safe.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
+        ::service::lead_session(&mut command);
         let mut writer = command.spawn().unwrap();
         let writer_pid = writer.id().cast_signed();
         let deadline = Instant::now() + Duration::from_secs(30);

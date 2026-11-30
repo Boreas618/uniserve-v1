@@ -234,7 +234,7 @@ impl Pair {
     /// The bound of a copy that moves `tokens` tokens, from the time last stated.
     fn bound_of(&self, tokens: u32) -> Instant {
         let (now, base, per_ki_token) = self.bounds;
-        now + base.saturating_add(per_ki_token.saturating_mul(tokens) / 1024)
+        now + proto::config::SchedulerConfig::copy_timeout_for(base, per_ki_token, tokens)
     }
 
     /// The tokens a copy of `keys` of context class `class` moves (a block's positions each),

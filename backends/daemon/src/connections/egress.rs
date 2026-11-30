@@ -11,14 +11,16 @@
 //! package's to read ([`ConnectionManager::receive`]) and never reach a handler, and its peer's
 //! close leaves the bytes received before it readable.
 
+use std::sync::Mutex;
 use std::time::Duration;
 
 use evoserve_core::connections::{ConnId, Dial, Input, Output};
 use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::watch;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 
-use super::{CLIENT_LISTENER, ConnectionManager, intake_of, refusal};
+use super::{CLIENT_LISTENER, ConnectionManager, ManagerState, intake_of, refusal};
 
 /// The longest a dial waits for its peer: a caller's own bound is shorter when its deadline is.
 /// A peer that answers neither a connect nor a refusal in it is unreachable for the package.
@@ -27,7 +29,8 @@ pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// A dial the machine asked for and that has not settled: dropped unsettled, as when the task
 /// dialing is cancelled, it settles as failed, so no dial holds an exec's handover back.
 struct Dialing<'a> {
-    manager: &'a ConnectionManager,
+    state: &'a Mutex<ManagerState>,
+    intake: &'a watch::Sender<(bool, u64)>,
     dial: Option<Dial>,
 }
 
@@ -37,11 +40,11 @@ impl Dialing<'_> {
         let Some(dial) = self.dial.take() else {
             return Vec::new();
         };
-        let mut state = service::lock(&self.manager.state);
+        let mut state = service::lock(self.state);
         let outputs = state.step(settle(dial));
         let intake = intake_of(&state.machine);
         drop(state);
-        self.manager.intake.send_replace(intake);
+        self.intake.send_replace(intake);
         outputs
     }
 }
@@ -96,7 +99,8 @@ impl ConnectionManager {
             }
         };
         let mut dialing = Dialing {
-            manager: self,
+            state: &self.state,
+            intake: &self.intake,
             dial: Some(asked?),
         };
 

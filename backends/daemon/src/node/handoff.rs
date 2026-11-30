@@ -99,18 +99,11 @@ pub(crate) struct StreamHandoff {
 const EXEC_MONO_NS_ENV: &str = "EVOSERVE_EXEC_MONO_NS";
 
 fn monotonic_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid out-pointer to `libc::timespec`.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 {
-        (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec as u64)
-    } else {
-        0
-    }
+    let ts = rustix::time::clock_gettime(rustix::time::ClockId::Monotonic);
+    u64::try_from(ts.tv_sec)
+        .unwrap_or(0)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::try_from(ts.tv_nsec).unwrap_or(0))
 }
 
 /// Plain snapshot of the live node state passed into [`exec`].
@@ -807,8 +800,7 @@ impl Descriptors {
     /// exec again unless that exec names it.
     fn take(&mut self, index: usize) -> Option<OwnedFd> {
         let descriptor = self.0.get_mut(index).and_then(Option::take)?;
-        // SAFETY: an `fcntl` on a descriptor this process owns.
-        unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        let _ = rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC);
         Some(descriptor)
     }
 
@@ -1381,8 +1373,11 @@ fn exec_bytes(
     file.write_all(encoded).context("writing the handoff")?;
     file.rewind().context("writing the handoff")?;
     let file = OwnedFd::from(file);
+    let mut inherited = CloexecGuard::new();
     for descriptor in descriptors.iter().chain(std::iter::once(&file)) {
-        inherit(descriptor).context("keeping a descriptor across the exec")?;
+        inherited
+            .inherit(descriptor)
+            .context("keeping a descriptor across the exec")?;
     }
     let mut arguments = vec![
         std::env::args_os()
@@ -1446,12 +1441,33 @@ fn environment(
     pairs
 }
 
-fn inherit(descriptor: &OwnedFd) -> std::io::Result<()> {
-    // SAFETY: an `fcntl` on a descriptor this process owns.
-    if unsafe { libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, 0) } == -1 {
-        return Err(std::io::Error::last_os_error());
+/// RAII guard that clears `FD_CLOEXEC` for descriptors crossing `fexecve` and restores
+/// `FD_CLOEXEC` on every modified descriptor if preparation or `fexecve` returns an error.
+struct CloexecGuard<'a>(Vec<&'a OwnedFd>);
+
+impl<'a> CloexecGuard<'a> {
+    fn new() -> Self {
+        Self(Vec::new())
     }
-    Ok(())
+
+    fn inherit(&mut self, descriptor: &'a OwnedFd) -> std::io::Result<()> {
+        inherit(descriptor)?;
+        self.0.push(descriptor);
+        Ok(())
+    }
+}
+
+impl Drop for CloexecGuard<'_> {
+    fn drop(&mut self) {
+        for descriptor in &self.0 {
+            let _ = rustix::io::fcntl_setfd(*descriptor, rustix::io::FdFlags::CLOEXEC);
+        }
+    }
+}
+
+fn inherit(descriptor: &OwnedFd) -> std::io::Result<()> {
+    rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::empty())
+        .map_err(std::io::Error::from)
 }
 
 fn c_strings<'a>(
@@ -1501,8 +1517,7 @@ pub(crate) async fn resume_handoff(
         .map(|&number| {
             // SAFETY: the previous image kept these descriptors open across the exec exclusively.
             let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
-            // SAFETY: an `fcntl` on a descriptor this process owns.
-            unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let _ = rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC);
             Some(descriptor)
         })
         .collect();
@@ -1590,8 +1605,7 @@ fn resume_member_handoff(
         .map(|&number| {
             // SAFETY: the previous image kept these descriptors open across the exec exclusively.
             let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
-            // SAFETY: an `fcntl` on a descriptor this process owns.
-            unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) };
+            let _ = rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC);
             Some(descriptor)
         })
         .collect();
@@ -2514,10 +2528,40 @@ mod tests {
         let file = OwnedFd::from(tempfile::tempfile().expect("a file"));
         let number = file.as_raw_fd();
         inherit(&file).expect("the descriptor is kept");
-        // SAFETY: an `fcntl` on a descriptor this test owns.
-        let flags = unsafe { libc::fcntl(number, libc::F_GETFD) };
-        assert_eq!(flags & libc::FD_CLOEXEC, 0);
+        let flags = rustix::io::fcntl_getfd(&file).expect("getfd");
+        assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
         assert_eq!(file.as_fd().as_raw_fd(), number);
+    }
+
+    #[test]
+    fn cloexec_guard_restores_cloexec_on_failed_exec() {
+        let first = OwnedFd::from(tempfile::tempfile().expect("first file"));
+        let second = OwnedFd::from(tempfile::tempfile().expect("second file"));
+        {
+            let mut guard = CloexecGuard::new();
+            guard.inherit(&first).expect("clear first");
+            guard.inherit(&second).expect("clear second");
+            assert!(
+                !rustix::io::fcntl_getfd(&first)
+                    .expect("getfd")
+                    .contains(rustix::io::FdFlags::CLOEXEC)
+            );
+            assert!(
+                !rustix::io::fcntl_getfd(&second)
+                    .expect("getfd")
+                    .contains(rustix::io::FdFlags::CLOEXEC)
+            );
+        }
+        assert!(
+            rustix::io::fcntl_getfd(&first)
+                .expect("getfd")
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        assert!(
+            rustix::io::fcntl_getfd(&second)
+                .expect("getfd")
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
     }
 
     #[tokio::test]

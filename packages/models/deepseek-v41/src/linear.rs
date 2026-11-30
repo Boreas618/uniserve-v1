@@ -5,12 +5,17 @@
 //! scale) by the block-scaled weight via MXFP8 tensor-core products; a BF16 map delegates to the
 //! base's cuBLASLt `Gemm` operator with FP32 accumulation.
 
-use layers::ops::{Gemm, GemmArgs, Mxfp8Gemm, Mxfp8GemmArgs};
+use evoserve::compute::collective;
+use layers::ops::{
+    AllReduceArgmax, AllReduceArgmaxArgs, Gemm, GemmArgs, IndexSelect, IndexSelectArgs, Mxfp8Gemm,
+    Mxfp8GemmArgs, VocabUnpad, VocabUnpadArgs,
+};
 use layers::prelude::*;
 
 use crate::kernels::{
     BlockLinear, BlockLinearArgs, BlockLinearPublish, BlockLinearPublishArgs, BlockLinearQuant,
-    BlockLinearQuantArgs, Quantize, QuantizeArgs, is_sm100, lamport_publish_fits,
+    BlockLinearQuantArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
+    Quantize, QuantizeArgs, is_sm100, lamport_publish_fits,
 };
 
 /// Quantizes `x` `[rows, width]` BF16 to E4M3 codes `[rows, width]` and E8M0 exponent scales
@@ -375,5 +380,128 @@ impl BlockScaled {
     /// `x · weightᵀ` in `dtype`.
     pub fn forward(&self, x: &Tensor, dtype: DType) -> Result<Tensor> {
         self.grouped(x, 1, dtype)
+    }
+}
+
+/// Vocabulary projection head: FP32 logits sharded across the tensor-parallel group.
+pub(crate) struct Head {
+    projection: BlockScaled,
+    vocabulary: usize,
+    ranks: usize,
+    rank: usize,
+}
+
+impl Head {
+    pub(crate) fn new(
+        projection: BlockScaled,
+        vocabulary: usize,
+        ranks: usize,
+        rank: usize,
+    ) -> Self {
+        Self {
+            projection,
+            vocabulary,
+            ranks,
+            rank,
+        }
+    }
+
+    pub(crate) fn vocabulary(&self) -> usize {
+        self.vocabulary
+    }
+
+    pub(crate) fn ranks(&self) -> usize {
+        self.ranks
+    }
+
+    pub(crate) fn rank(&self) -> usize {
+        self.rank
+    }
+
+    /// Computes only this TP rank's vocabulary shard (`[rows, shard]` FP32) with zero collectives.
+    pub(crate) fn local_project(&self, hidden: &Tensor) -> Result<Tensor> {
+        self.projection.forward(hidden, DType::F32)
+    }
+
+    /// Pure-greedy distributed argmax over TP-sharded logits: gathers 8 bytes/row instead of
+    /// `[rows, vocab]` FP32 (eliminates 268 MB `all_gather` + `VocabUnpad` + `sampler.score`).
+    pub(crate) fn greedy_argmax(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        let count = rows.len();
+        let mut gathered = Tensor::temporary(&[count, hidden.width()], hidden.dtype());
+        call::<IndexSelect>(IndexSelectArgs {
+            x: hidden,
+            indices: rows,
+            out: &mut gathered,
+        })?;
+        let local_logits = self.local_project(&gathered)?;
+        drop(gathered);
+
+        let shard_step = self.vocabulary.div_ceil(self.ranks);
+        let rank_base = self.rank * shard_step;
+        let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
+
+        let mut tokens = Tensor::temporary(&[count], DType::U32);
+        if self.ranks == 1 {
+            let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
+            call::<LocalArgmax>(LocalArgmaxArgs {
+                local_logits: &local_logits,
+                out_best: &mut local_best,
+                valid_cols,
+                rank_base,
+            })?;
+            drop(local_logits);
+            call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
+                all_best: &local_best,
+                out_tok: &mut tokens,
+                ranks: 1,
+                vocab: self.vocabulary,
+            })?;
+        } else {
+            call::<AllReduceArgmax>(AllReduceArgmaxArgs {
+                axis: Axis::Tensor.code() as usize,
+                local_logits: &local_logits,
+                out_tok: &mut tokens,
+                valid_cols,
+                rank_base,
+                ranks: self.ranks,
+                vocab: self.vocabulary,
+            })?;
+            drop(local_logits);
+        }
+        Ok(tokens)
+    }
+
+    pub(crate) fn forward(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
+        let mut gathered = Tensor::temporary(&[rows.len(), hidden.width()], hidden.dtype());
+        call::<IndexSelect>(IndexSelectArgs {
+            x: hidden,
+            indices: rows,
+            out: &mut gathered,
+        })?;
+
+        self.project(&gathered)
+    }
+
+    pub(crate) fn project(&self, hidden: &Tensor) -> Result<Tensor> {
+        let rows = hidden.len();
+        let projected = self.projection.forward(hidden, DType::F32)?;
+
+        let shards = match self.ranks {
+            1 => projected,
+            ranks => {
+                let width = projected.width();
+                let mut shards = Tensor::temporary(&[rows, width * ranks], DType::F32);
+                collective::all_gather(Axis::Tensor, &projected, &mut shards)?;
+                shards
+            }
+        };
+        let mut logits = Tensor::temporary(&[rows, self.vocabulary], DType::F32);
+        call::<VocabUnpad>(VocabUnpadArgs {
+            projected: &shards,
+            vocabulary: self.vocabulary,
+            ranks: self.ranks,
+            out: &mut logits,
+        })?;
+        Ok(logits)
     }
 }

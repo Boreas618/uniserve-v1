@@ -9,6 +9,7 @@
 //!   `evoserve-builtins` wasm kernels directly with zero hardcoded operator switches in
 //!   `backends/`.
 
+mod backends;
 mod derived;
 mod files;
 mod launch;
@@ -31,6 +32,7 @@ use crate::memory::pool::View;
 use crate::runner::model::Sampling;
 
 pub(crate) use files::Files;
+pub(crate) use backends::tensor_objects;
 pub(crate) use launch::DeferredCompare;
 pub(crate) use shape::ShapeHost;
 
@@ -1916,7 +1918,7 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<TensorHost>>,
     ) {
         let (mut objects, host) =
-            TensorHost::new(Files::at(PathBuf::from("/nonexistent"))).into_objects();
+            super::tensor_objects(TensorHost::new(Files::at(PathBuf::from("/nonexistent"))));
         // The calls run in an instance of their own, lent the rank's services when it started.
         let instance = objects.instantiate().unwrap();
         objects.enter(instance);
@@ -2291,7 +2293,7 @@ mod tests {
 
             let loader = WeightLoader::new(&checkpoint, store, None);
             let (mut objects, host) =
-                TensorHost::new(Files::at(dir.path().to_path_buf())).into_objects();
+                super::tensor_objects(TensorHost::new(Files::at(dir.path().to_path_buf())));
             let instance = objects.instantiate().unwrap();
             objects.enter(instance);
             let device = objects.startup("Device").unwrap();

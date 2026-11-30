@@ -20,15 +20,15 @@ use layers::prelude::*;
 
 use crate::kernels::{
     AllReduceHcPost, AllReduceHcPostArgs, AllReduceHcPostReduceNorm, AllReduceHcPostReduceNormArgs,
-    AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs, DsparkReduceArgmax,
-    DsparkReduceArgmaxArgs, HcExpand, HcExpandArgs, HcPost, HcPostArgs, HcPostReduceNormQuant,
-    HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs, HcReduceNormQuant, HcReduceNormQuantArgs,
-    HcSpread, HcSpreadArgs, HcSpreadOverlapArgs, LamportAllGatherI32, LamportAllGatherI32Args,
-    LamportAllReduce, LamportAllReduceArgs, LamportReduceArgmax, LamportReduceArgmaxArgs,
-    lamport_hc_fits, narrow_spread_split, spread_is_overlapped, start_hc_spread,
+    AllReduceHcPostReduceNormQuant, AllReduceHcPostReduceNormQuantArgs, CombineRoutes,
+    CombineRoutesArgs, DsparkReduceArgmax, DsparkReduceArgmaxArgs, HcExpand, HcExpandArgs, HcPost,
+    HcPostArgs, HcPostReduceNormQuant, HcPostReduceNormQuantArgs, HcReduce, HcReduceArgs,
+    HcReduceNormQuant, HcReduceNormQuantArgs, HcSpread, HcSpreadArgs, HcSpreadOverlapArgs,
+    LamportAllGatherI32, LamportAllGatherI32Args, LamportAllReduce, LamportAllReduceArgs,
+    LamportReduceArgmax, LamportReduceArgmaxArgs, lamport_hc_fits, narrow_spread_split,
+    spread_is_overlapped, start_hc_spread,
 };
 use crate::linear::quantize;
-use crate::moe::RoutedSum;
 
 /// The weights of one hyper-connection: its mixing projection, scales and biases.
 pub struct Connection {
@@ -70,6 +70,37 @@ pub struct Spread {
 
 /// Pre-normalized BF16 sublayer input alongside its per-32 MXFP8 `(codes, scales)`.
 pub type NormQuant = (Tensor, Tensor, Tensor);
+
+/// An MoE block's rank-local output whose routed rows are not yet summed: the shared expert's
+/// FP32 output and each route's FP32 down-projected row (`ExpertDownAccum`).
+///
+/// The output is `accum[t] + routes[t · top + 0] + … + routes[t · top + top − 1]`, FP32 adds in
+/// exactly this order, rounded once to BF16. Its consumer computes the sum where it reads the
+/// rows: the fused HC all-reduce at its FP32 input load
+/// ([`Streams::all_reduce_write_and_read_norm_quant`]), any other consumer through
+/// [`RoutedSum::sum`]. Both give the same bits, whatever order the routes' rows were produced in.
+pub struct RoutedSum {
+    /// `[tokens, hidden]` FP32: this rank's share of the shared expert's output.
+    pub accum: Tensor,
+    /// `[tokens · top, hidden]` FP32: route `token · top + k`'s down-projected row.
+    pub routes: Tensor,
+    /// The routes of a token.
+    pub top: usize,
+}
+
+impl RoutedSum {
+    /// The summed rows, `[tokens, hidden]` BF16 ([`CombineRoutes`]).
+    pub fn sum(&self) -> Result<Tensor> {
+        let mut out = Tensor::temporary(&[self.accum.len(), self.accum.width()], DType::Bf16);
+        call::<CombineRoutes>(CombineRoutesArgs {
+            accum: &self.accum,
+            routes: &self.routes,
+            top: self.top,
+            out: &mut out,
+        })?;
+        Ok(out)
+    }
+}
 
 /// A sublayer's rank-local output `f` before the tensor-parallel reduction the streams' fused
 /// collectives perform ([`Streams::all_reduce_write_and_read_norm_quant`]).

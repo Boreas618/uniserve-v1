@@ -838,7 +838,7 @@ pub(crate) fn load_with_format(
         true => tensor_host,
         false => tensor_host.placed_in(blocks.clone()),
     };
-    let (tensor_objects, tensor_host) = tensor_host.into_objects();
+    let (tensor_objects, tensor_host) = host::tensor_objects(tensor_host);
     let mut registry =
         Registry::with_builtins(builtins, served.as_ref(), tensor_objects, Budget::MODEL)
             .map_err(refused)?;
@@ -1637,14 +1637,12 @@ impl PackageModel {
     /// the cached device weights from `open` without rereading any checkpoint files.
     fn reload(&self, loaded: &mut LoadedState) -> nn::Result<()> {
         let (builtins, module) = (&self.builtins, self.module.as_ref());
-        let (objects, host) = lock(&loaded.host)
-            .reopened_from(
-                self.files.clone(),
-                self.bracketed.clone(),
-                self.mesh,
-                self.order.clone(),
-            )
-            .into_objects();
+        let (objects, host) = host::tensor_objects(lock(&loaded.host).reopened_from(
+            self.files.clone(),
+            self.bracketed.clone(),
+            self.mesh,
+            self.order.clone(),
+        ));
         let mut registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
         // A kernel the trapped registry took down after its fault stays down in the one that
@@ -1684,14 +1682,12 @@ impl PackageModel {
         let ((objects, host), taken_down) = {
             let loaded = lock(&self.instance.0);
             let host = lock(&loaded.host);
-            let cloned = host
-                .cloned_from(
-                    self.files.clone(),
-                    self.bracketed.clone(),
-                    self.mesh,
-                    self.order.clone(),
-                )
-                .into_objects();
+            let cloned = host::tensor_objects(host.cloned_from(
+                self.files.clone(),
+                self.bracketed.clone(),
+                self.mesh,
+                self.order.clone(),
+            ));
             (cloned, loaded.registry.taken_down().to_vec())
         };
         let mut registry =
@@ -2040,10 +2036,6 @@ impl PackageModel {
 
     pub fn contexts(&self) -> Vec<ContextLayout> {
         self.backings.clone()
-    }
-
-    pub fn stream_width(&self) -> u32 {
-        self.hidden
     }
 
     pub fn experts(&self) -> Option<ExpertShape> {

@@ -345,15 +345,12 @@ fn apply(request: &Request, manifest: &Manifest) -> Vec<Vec<Vec<u8>>> {
         conversion
             .fields
             .iter()
-            .map(|(storage, tensor)| {
-                let field = epoch.ranks[rank as usize].storages[*storage as usize]
+            .map(|member| {
+                let field = epoch.ranks[rank as usize].storages[member.storage as usize]
                     .layout
-                    .fields
-                    .iter()
-                    .find(|field| field.tensor == *tensor)
-                    .unwrap()
+                    .fields[member.field as usize]
                     .clone();
-                (*storage, field)
+                (member.storage, field)
             })
             .collect()
     };
@@ -1354,6 +1351,63 @@ fn encoded_fields_move_in_canonical_form() {
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.encodes.is_empty() && manifest.decodes.is_empty());
+    assert_fields_equal(&request, &apply(&request, &manifest));
+}
+
+#[test]
+fn stacked_encoded_groups_sharing_a_tensor_name_convert_independently() {
+    // Four experts stored in one 3D logical tensor (`[4, 64, 16]`): each expert is its own
+    // encoded group within the same storage, all sharing `field.tensor = "experts/data"`.
+    // Splitting rows 0..64 into [0..32] and [32..64] (and merging back) must convert each
+    // expert's own slice rather than aliasing experts 1..3 onto expert 0.
+    let stack = |start: u64, count: u64| {
+        let matrix_bytes = count * 16 * 4;
+        let fields = (0..4_u64)
+            .map(|expert| {
+                encoded(
+                    field(
+                        "experts",
+                        expert * matrix_bytes,
+                        &[4, 64, 16],
+                        vec![part(expert, 1), part(start, count), whole(16)],
+                        vec![0, 1, 0],
+                    ),
+                    &format!("expert-{expert}-{start}-{count}"),
+                )
+            })
+            .collect();
+        storage(fields)
+    };
+
+    // TP1 -> TP2 (split each expert's rows on a new GPU).
+    for start in [0, 32] {
+        let request = Request {
+            source: epoch(vec![(Some(gpu(0)), vec![stack(0, 64)])]),
+            target: epoch(vec![(None, vec![stack(start, 32)])]),
+            gpus: vec![gpu(1)],
+            links: links(2),
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+        assert_eq!(manifest.encodes.len(), 4);
+        assert_eq!(manifest.decodes.len(), 4);
+        assert_fields_equal(&request, &apply(&request, &manifest));
+    }
+
+    // TP2 -> TP1 (join two ranks' halves across all 4 experts).
+    let request = Request {
+        source: epoch(vec![
+            (Some(gpu(0)), vec![stack(0, 32)]),
+            (Some(gpu(1)), vec![stack(32, 32)]),
+        ]),
+        target: epoch(vec![(None, vec![stack(0, 64)])]),
+        gpus: vec![gpu(2)],
+        links: links(3),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
+    assert_eq!(manifest.encodes.len(), 8);
+    assert_eq!(manifest.decodes.len(), 4);
     assert_fields_equal(&request, &apply(&request, &manifest));
 }
 

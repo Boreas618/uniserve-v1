@@ -883,7 +883,7 @@ fn load_rank(
                 storage,
                 model_runner.group(),
                 model_runner.rank(),
-                crate::process::shadow::SHADOW_ENGINE_ID,
+                super::SHADOW_ENGINE_ID,
             )
             .context("connecting the shadow rank to the Storage Server")?,
         ),

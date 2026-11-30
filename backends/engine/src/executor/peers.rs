@@ -246,16 +246,9 @@ pub fn accept(
         // arrives.
         let mut sockets: Vec<libc::pollfd> = std::iter::once(listener.as_raw_fd())
             .chain(connecting.iter().map(|channel| channel.as_raw_fd()))
-            .map(|fd| libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            })
+            .map(service::readable_fd)
             .collect();
-        let millis = i32::try_from(left.as_millis().max(1)).unwrap_or(i32::MAX);
-        // SAFETY: the call borrows this live array for its own duration only. A poll a signal
-        // interrupts returns early, and the loop looks again.
-        unsafe { libc::poll(sockets.as_mut_ptr(), sockets.len() as libc::nfds_t, millis) };
+        let _ = service::wait_ready(&mut sockets, Some(left));
     }
 
     accepted.sort_by_key(|(rank, _)| *rank);

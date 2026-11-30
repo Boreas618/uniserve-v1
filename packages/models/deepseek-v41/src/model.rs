@@ -2,21 +2,17 @@
 
 use std::cell::RefCell;
 
-use evoserve::compute::{Started, collective};
+use evoserve::compute::Started;
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
-use layers::ops::{
-    Accept, AcceptArgs, AllReduceArgmax, AllReduceArgmaxArgs, IndexSelect, IndexSelectArgs, KEYS,
-    KvWrite, KvWriteArgs, VALUES, VocabUnpad, VocabUnpadArgs,
-};
+use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
 
-use crate::attention::{Attention, Layout, Lent, PLANES, Rope};
+use crate::attention::{Attention, Layout, Lent, MARK, PLANE_FIELDS, PLANES, Rope};
 use crate::config::Config;
 use crate::dspark::{Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, Hashing};
 use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams};
-use crate::kernels::{DsparkReduceArgmax, DsparkReduceArgmaxArgs, LocalArgmax, LocalArgmaxArgs};
-use crate::linear::BlockScaled;
+use crate::linear::{BlockScaled, Head};
 use crate::moe::Experts;
 
 /// What one request keeps on the device:
@@ -41,17 +37,6 @@ impl Contexts for DeepseekV41State {
         contexts
     }
 }
-
-/// The channels of a position's key and value head of a context (`MARK = 16` BF16).
-pub(crate) const MARK: usize = 16;
-
-/// The names of a context's planes, in order: plane `p` is the field `PLANE_FIELDS[p]` of the
-/// context's one layer, so every plane of a block lies in the block's one page and one table
-/// names the pages of them all.
-pub(crate) const PLANE_FIELDS: [&str; PLANES] = [
-    "plane0", "plane1", "plane2", "plane3", "plane4", "plane5", "plane6", "plane7", "plane8",
-    "plane9", "plane10", "plane11", "plane12", "plane13", "plane14", "plane15",
-];
 
 struct Block {
     engram: Option<Engram>,
@@ -202,129 +187,6 @@ impl Block {
                 Ok(BlockOut::Streams(Box::new((h_next, ffn_spread, None))))
             }
         }
-    }
-}
-
-/// Vocabulary projection head: FP32 logits sharded across the tensor-parallel group.
-pub(crate) struct Head {
-    projection: BlockScaled,
-    vocabulary: usize,
-    ranks: usize,
-    rank: usize,
-}
-
-impl Head {
-    pub(crate) fn new(
-        projection: BlockScaled,
-        vocabulary: usize,
-        ranks: usize,
-        rank: usize,
-    ) -> Self {
-        Self {
-            projection,
-            vocabulary,
-            ranks,
-            rank,
-        }
-    }
-
-    pub(crate) fn vocabulary(&self) -> usize {
-        self.vocabulary
-    }
-
-    pub(crate) fn ranks(&self) -> usize {
-        self.ranks
-    }
-
-    pub(crate) fn rank(&self) -> usize {
-        self.rank
-    }
-
-    /// Computes only this TP rank's vocabulary shard (`[rows, shard]` FP32) with zero collectives.
-    pub(crate) fn local_project(&self, hidden: &Tensor) -> Result<Tensor> {
-        self.projection.forward(hidden, DType::F32)
-    }
-
-    /// Pure-greedy distributed argmax over TP-sharded logits: gathers 8 bytes/row instead of
-    /// `[rows, vocab]` FP32 (eliminates 268 MB `all_gather` + `VocabUnpad` + `sampler.score`).
-    pub(crate) fn greedy_argmax(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
-        let count = rows.len();
-        let mut gathered = Tensor::temporary(&[count, hidden.width()], hidden.dtype());
-        call::<IndexSelect>(IndexSelectArgs {
-            x: hidden,
-            indices: rows,
-            out: &mut gathered,
-        })?;
-        let local_logits = self.local_project(&gathered)?;
-        drop(gathered);
-
-        let shard_step = self.vocabulary.div_ceil(self.ranks);
-        let rank_base = self.rank * shard_step;
-        let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
-
-        let mut tokens = Tensor::temporary(&[count], DType::U32);
-        if self.ranks == 1 {
-            let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
-            call::<LocalArgmax>(LocalArgmaxArgs {
-                local_logits: &local_logits,
-                out_best: &mut local_best,
-                valid_cols,
-                rank_base,
-            })?;
-            drop(local_logits);
-            call::<DsparkReduceArgmax>(DsparkReduceArgmaxArgs {
-                all_best: &local_best,
-                out_tok: &mut tokens,
-                ranks: 1,
-                vocab: self.vocabulary,
-            })?;
-        } else {
-            call::<AllReduceArgmax>(AllReduceArgmaxArgs {
-                axis: Axis::Tensor.code() as usize,
-                local_logits: &local_logits,
-                out_tok: &mut tokens,
-                valid_cols,
-                rank_base,
-                ranks: self.ranks,
-                vocab: self.vocabulary,
-            })?;
-            drop(local_logits);
-        }
-        Ok(tokens)
-    }
-
-    pub(crate) fn forward(&self, hidden: &Tensor, rows: &Tensor) -> Result<Tensor> {
-        let mut gathered = Tensor::temporary(&[rows.len(), hidden.width()], hidden.dtype());
-        call::<IndexSelect>(IndexSelectArgs {
-            x: hidden,
-            indices: rows,
-            out: &mut gathered,
-        })?;
-
-        self.project(&gathered)
-    }
-
-    pub(crate) fn project(&self, hidden: &Tensor) -> Result<Tensor> {
-        let rows = hidden.len();
-        let projected = self.projection.forward(hidden, DType::F32)?;
-
-        let shards = match self.ranks {
-            1 => projected,
-            ranks => {
-                let width = projected.width();
-                let mut shards = Tensor::temporary(&[rows, width * ranks], DType::F32);
-                collective::all_gather(Axis::Tensor, &projected, &mut shards)?;
-                shards
-            }
-        };
-        let mut logits = Tensor::temporary(&[rows, self.vocabulary], DType::F32);
-        call::<VocabUnpad>(VocabUnpadArgs {
-            projected: &shards,
-            vocabulary: self.vocabulary,
-            ranks: self.ranks,
-            out: &mut logits,
-        })?;
-        Ok(logits)
     }
 }
 
