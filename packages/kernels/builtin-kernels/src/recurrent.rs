@@ -1013,28 +1013,40 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                     // - For BF16 state (`32 KiB`, `4 blk/SM = 592 CTAs/wave`), TMA SMEM
                     //   (`gdn_conv_recurrent_norm_smem_kernel`) fits all large batches in one
                     //   wave when `pairs > 2 * sms`.
+                    // - For FP32 state (`64 KiB`) when `pairs > 2 * sms` and `group == 2`
+                    //   (e.g. Qwen3.6 BS=64: `512` pairs -> `256` key-head CTAs <= `2 * sms` =
+                    //   1 wave at `2 blk/SM`), `gdn_conv_recurrent_norm_khead_kernel` runs both
+                    //   value heads of each key head in one CTA with zero cluster sync, 1x Q/K
+                    //   conv1d, and overlapped L2 prefetch of head 1 during head 0 norm/writeback.
                     // - For register-resident `gdn_conv_recurrent_norm_kernel`, split `V = 128`
-                    //   across `cluster_v = 4` when `pairs * 4 <= sms` (e.g. BS=1..4) so
-                    //   severely under-filled waves occupy idle SMs without cluster-duplicating
-                    //   Q/K/Conv1D work once batches already fill the GPU (`pairs * 4 > sms`).
+                    //   across `cluster_v = 4` (`float4` vectorized, `64` regs -> `4 blk/SM`)
+                    //   whenever `pairs * 4 <= 2 * sms` (e.g. BS=1..8 -> 32..256 CTAs in 1 wave).
                     let sms = usize::try_from(compute::properties()?.multiprocessors)
                         .unwrap_or(1)
                         .max(1);
                     let pairs = rows * value_heads;
                     let use_smem =
                         dtype == DType::Bf16 && state_dtype == DType::Bf16 && pairs > 2 * sms;
-                    let cluster_v = if use_smem {
+                    let use_khead = !use_smem
+                        && state_dtype == DType::F32
+                        && group == 2
+                        && pairs > 2 * sms;
+                    let cluster_v = if use_smem || use_khead {
                         1usize
-                    } else if pairs * 4 <= sms && 4 * group <= MAX_CLUSTER {
+                    } else if pairs * 4 <= 2 * sms && 4 * group <= MAX_CLUSTER {
                         4usize
                     } else {
                         1usize
                     };
                     let kernel_name = if use_smem {
                         "gdn_conv_recurrent_norm_smem_kernel"
+                    } else if use_khead {
+                        "gdn_conv_recurrent_norm_khead_kernel"
                     } else {
                         "gdn_conv_recurrent_norm_kernel"
                     };
+                    let grid_x = if use_khead { 1usize } else { cluster_v * group };
+                    let single_chunk = (matrices.span > 0 && matrices.span <= 4) || tokens <= 4;
                     let module = compute::module(
                         RULE_CUDA,
                         &[
@@ -1048,11 +1060,12 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                             ("TILE_V", Value::from(32usize)),
                             ("VALUE_ROWS", Value::from(false)),
                             ("CLUSTER_V", Value::from(cluster_v)),
+                            ("SINGLE_CHUNK", Value::from(single_chunk)),
                         ],
                     )?;
                     return compute::launch(
                         &module,
-                        Grid::new([cluster_v * group, key_heads, rows]),
+                        Grid::new([grid_x, key_heads, rows]),
                         &mut [
                             Arg::Read(a.qkv),
                             Arg::Read(a.conv_weight),

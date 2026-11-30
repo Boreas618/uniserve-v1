@@ -1517,5 +1517,203 @@ def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path, state_dtype):
         assert torch.equal(s_r, s_s)
         assert torch.equal(w_r, w_s)
 
+        if state_dtype == torch.float32:
+            # Verify the FP32 key-head single-CTA kernel (BS=64 1-wave path)
+            # matches bit for bit in both single-chunk and general modes.
+            for sc in (0, 1):
+                sc_cubin = tmp_path / f"gdn_qwen36_khead_sc{sc}.cubin"
+                _nvcc(
+                    CUDA_SOURCE,
+                    sc_cubin,
+                    {
+                        "EVOSERVE_DTYPE": 1,
+                        "EVOSERVE_STATE_DTYPE": state_code,
+                        "EVOSERVE_KEY_HEADS": kh,
+                        "EVOSERVE_VALUE_HEADS": vh,
+                        "EVOSERVE_KEY_DIM": kd,
+                        "EVOSERVE_VALUE_DIM": vd,
+                        "EVOSERVE_TILE_V": 32,
+                        "EVOSERVE_VALUE_ROWS": 0,
+                        "EVOSERVE_CLUSTER_V": 1,
+                        "EVOSERVE_SINGLE_CHUNK": sc,
+                    },
+                )
+                sc_mod = _checked(
+                    driver.cuModuleLoadData(sc_cubin.read_bytes())
+                )
+                try:
+                    st = st_init.clone()
+                    wn = wn_init.clone()
+                    out = torch.empty(
+                        tokens, vh, vd, dtype=torch.bfloat16, device="cuda"
+                    )
+                    kh_args = list(args)
+                    kh_args[13] = (st, pointer)
+                    kh_args[17] = (wn, pointer)
+                    kh_args[18] = (out, pointer)
+                    _launch(
+                        sc_mod,
+                        "gdn_conv_recurrent_norm_khead_kernel",
+                        (1, kh, bs),
+                        256,
+                        kh_args,
+                        cluster=1,
+                    )
+                    assert torch.equal(out, o_r)
+                    assert torch.equal(st, s_r)
+                    assert torch.equal(wn, w_r)
+                finally:
+                    _checked(driver.cuModuleUnload(sc_mod))
+
     finally:
         _checked(driver.cuModuleUnload(module))
+
+
+@pytest.mark.parametrize("cluster_v", [1, 2, 4], ids=["cv1", "cv2", "cv4"])
+@pytest.mark.parametrize(
+    "state_dtype", [torch.float32, torch.bfloat16], ids=["f32", "bf16"]
+)
+@pytest.mark.parametrize(
+    ("rows", "span"),
+    [
+        ([DECODE, FRESH, PADDING], 1),
+        ([Row(count=4, end=12, state=0, checkpoint=10), FRESH, PADDING], 4),
+    ],
+    ids=["decode", "verify4"],
+)
+def test_fused_single_chunk_and_khead_match_two_programs(
+    tmp_path, fusion, inputs, cluster_v, state_dtype, rows, span
+):
+    """Single-chunk register and khead fused kernels match the reference."""
+    from cuda.bindings import driver
+
+    inputs = dict(inputs)
+    generator = torch.Generator(device="cuda").manual_seed(23)
+    inputs["conv"] = (
+        torch.randn(CHANNELS, 4, device="cuda", generator=generator) * 0.5
+    ).to(torch.bfloat16)
+
+    ref_out, ref_states, ref_windows = _fusion_step(
+        fusion, inputs, rows, span, state_dtype, None
+    )
+
+    cubin = (
+        tmp_path
+        / f"gdn_sc1_cv{cluster_v}_{CUDA_TYPES[state_dtype]}_{span}.cubin"
+    )
+    _nvcc(
+        CUDA_SOURCE,
+        cubin,
+        {
+            "EVOSERVE_DTYPE": 1,
+            "EVOSERVE_STATE_DTYPE": CUDA_TYPES[state_dtype],
+            "EVOSERVE_KEY_HEADS": KEY_HEADS,
+            "EVOSERVE_VALUE_HEADS": VALUE_HEADS,
+            "EVOSERVE_KEY_DIM": KEY_DIM,
+            "EVOSERVE_VALUE_DIM": VALUE_DIM,
+            "EVOSERVE_TILE_V": TILE_V,
+            "EVOSERVE_VALUE_ROWS": 0,
+            "EVOSERVE_CLUSTER_V": cluster_v,
+            "EVOSERVE_SINGLE_CHUNK": 1,
+        },
+    )
+    torch.zeros(1, device="cuda")
+    mod = _checked(driver.cuModuleLoadData(cubin.read_bytes()))
+    try:
+
+        def loader(_name, _cv, _dt):
+            return mod
+
+        f_out, f_states, f_windows = _fusion_step(
+            loader, inputs, rows, span, state_dtype, cluster_v
+        )
+        assert torch.equal(f_windows, ref_windows)
+        if cluster_v == 1:
+            assert torch.equal(f_out, ref_out)
+            assert torch.equal(f_states, ref_states)
+        else:
+            bf16_ulp = 2**-7
+            torch.testing.assert_close(
+                f_out.float(),
+                ref_out.float(),
+                rtol=bf16_ulp,
+                atol=bf16_ulp * ref_out.float().abs().max().item(),
+            )
+            reference = ref_states.view(state_dtype).float()
+            fused = f_states.view(state_dtype).float()
+            torch.testing.assert_close(
+                fused,
+                reference,
+                rtol=bf16_ulp,
+                atol=bf16_ulp
+                * reference[reference.isfinite()].abs().max().item(),
+                equal_nan=True,
+            )
+
+        if cluster_v == 1 and state_dtype == torch.float32:
+            # Also verify `gdn_conv_recurrent_norm_khead_kernel` (`cluster=1`).
+            pointer, i32, f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+            columns = _columns(rows, span)
+            tokens = int(columns["offsets"][-1])
+            per_token = span > 1
+            states, live, kept, after = _layout(
+                inputs, rows, tokens, True, state_dtype
+            )
+            windows, w_live, w_kept, w_after = _windows(rows, tokens)
+            act = _activations(inputs, rows, span)
+            out = torch.empty(
+                tokens,
+                VALUE_HEADS,
+                VALUE_DIM,
+                dtype=torch.bfloat16,
+                device="cuda",
+            )
+            token_pages = _pages(after if per_token else [NO_PAGE] * tokens)
+            w_token_pages = _pages(w_after if per_token else [NO_PAGE] * tokens)
+            span_columns = [
+                (columns[n], pointer) for n in ("offsets", "queries", "lengths")
+            ]
+            fused_args = [
+                (act["qkv"], pointer),
+                (inputs["conv"], pointer),
+                (act["a"], pointer),
+                (act["b"], pointer),
+                (inputs["a_log"], pointer),
+                (inputs["dt_bias"], pointer),
+                *span_columns,
+                (_pages(live), pointer),
+                (columns["checkpoints"], pointer),
+                (_pages(kept), pointer),
+                (token_pages, pointer),
+                (states, pointer),
+                (_pages(w_live), pointer),
+                (_pages(w_kept), pointer),
+                (w_token_pages, pointer),
+                (windows, pointer),
+                (out, pointer),
+                (act["qkv"].stride(0), i32),
+                (act["a"].stride(0), i32),
+                (KEY_DIM**-0.5, f32),
+                (int(per_token), i32),
+                (int(per_token), i32),
+                (UNBOUNDED, i32),
+                (tokens, i32),
+                (act["z"], pointer),
+                (inputs["norm"], pointer),
+                (act["z"].stride(0), i32),
+                (1e-6, f32),
+                (0, i32),
+            ]
+            _launch(
+                mod,
+                "gdn_conv_recurrent_norm_khead_kernel",
+                (1, KEY_HEADS, len(rows)),
+                256,
+                fused_args,
+                cluster=1,
+            )
+            assert torch.equal(windows, ref_windows)
+            assert torch.equal(out, ref_out)
+            assert torch.equal(states, ref_states)
+    finally:
+        _checked(driver.cuModuleUnload(mod))
