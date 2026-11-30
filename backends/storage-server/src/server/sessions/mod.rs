@@ -111,7 +111,7 @@ use storage::protocol::{
 };
 use storage::runtime::{Medium, Open, RequestId};
 
-use super::peers::Secrets;
+use crate::Secrets;
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
 use crate::buffer_pool::{ClientId as PoolSession, NamedPage, NamedRun, QueueId, Revoke};
