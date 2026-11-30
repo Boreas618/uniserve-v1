@@ -54,12 +54,20 @@ impl EpochId {
     }
 }
 
+/// The recorded epochs alongside the monotonic high-water mark of every epoch number ever issued
+/// or observed for this deployment.
+#[derive(Debug, Default)]
+struct EpochTable {
+    records: BTreeMap<u64, EpochRecord>,
+    highest: u64,
+}
+
 /// The epochs a deployment's daemon keeps and the processes it manages on
 /// its node: the state its sampled gauges (`evoserve_epoch_state`) and `process` events
 /// report and a change is routed by.
 #[derive(Debug)]
 pub struct Epochs {
-    records: Mutex<BTreeMap<u64, EpochRecord>>,
+    records: Mutex<EpochTable>,
     /// The node's process table, which the daemon that supervises the node's processes keeps
     /// current as they start and end; these records add what each launch is.
     processes: ProcessTable,
@@ -118,15 +126,47 @@ impl Epochs {
     }
 
     /// Records `record` as epoch `epoch`'s, replacing what was recorded of
-    /// that epoch before.
+    /// that epoch before, and advances the monotonic epoch high-water mark.
     pub fn record(&self, epoch: u64, record: EpochRecord) -> EpochId {
-        service::lock(&self.records).insert(epoch, record);
+        let mut table = service::lock(&self.records);
+        table.highest = table.highest.max(epoch);
+        table.records.insert(epoch, record);
         EpochId(epoch)
+    }
+
+    /// Advances the monotonic epoch high-water mark to at least `epoch`, without recording a
+    /// live epoch entry. Used across daemon `exec`, planned leader handover, and pre-fix Storage
+    /// Server adoption so previously issued or discarded epoch numbers are never reused.
+    pub fn observe_epoch(&self, epoch: u64) {
+        let mut table = service::lock(&self.records);
+        table.highest = table.highest.max(epoch);
+    }
+
+    /// The highest epoch number recorded, observed, or allocated for this deployment.
+    pub fn highest_epoch(&self) -> u64 {
+        let table = service::lock(&self.records);
+        table
+            .highest
+            .max(table.records.keys().copied().max().unwrap_or(0))
+    }
+
+    /// Allocates the next strictly greater epoch number above `floor` and every epoch previously
+    /// recorded, observed, or allocated, advancing the high-water mark atomically.
+    pub fn allocate_epoch(&self, floor: u64) -> u64 {
+        let mut table = service::lock(&self.records);
+        let max_known = table
+            .highest
+            .max(floor)
+            .max(table.records.keys().copied().max().unwrap_or(0));
+        let next = max_known + 1;
+        table.highest = next;
+        next
     }
 
     /// Epoch `epoch` as recorded, if the daemon keeps its record.
     pub fn recorded(&self, epoch: u64) -> Option<EpochId> {
         service::lock(&self.records)
+            .records
             .contains_key(&epoch)
             .then_some(EpochId(epoch))
     }
@@ -138,8 +178,9 @@ impl Epochs {
                   ever removed"
     )]
     fn change_record(&self, epoch: EpochId, change: impl FnOnce(&mut EpochRecord)) {
-        let mut records = service::lock(&self.records);
-        let record = records
+        let mut table = service::lock(&self.records);
+        let record = table
+            .records
             .get_mut(&epoch.0)
             .expect("a recorded epoch's record is never removed");
         change(record);
@@ -179,18 +220,19 @@ impl Epochs {
 
     /// Epoch `epoch`'s record, if the daemon keeps one.
     pub fn get(&self, epoch: u64) -> Option<EpochRecord> {
-        service::lock(&self.records).get(&epoch).cloned()
+        service::lock(&self.records).records.get(&epoch).cloned()
     }
 
     /// Every epoch the daemon keeps, by number.
     pub fn records(&self) -> BTreeMap<u64, EpochRecord> {
-        service::lock(&self.records).clone()
+        service::lock(&self.records).records.clone()
     }
 
     /// The epoch that serves requests: the highest numbered one that is
     /// serving or on trial.
     pub fn serving(&self) -> Option<(EpochId, EpochRecord)> {
         service::lock(&self.records)
+            .records
             .iter()
             .rev()
             .find(|(_, record)| matches!(record.status, EpochState::Serving | EpochState::Trial))
@@ -233,6 +275,7 @@ impl Epochs {
     /// Every epoch's record, ascending by number, whose state `evoserve_epoch_state` samples.
     pub fn statuses(&self) -> Vec<EpochStatus> {
         service::lock(&self.records)
+            .records
             .iter()
             .map(|(epoch, record)| EpochStatus {
                 epoch: *epoch,
@@ -795,5 +838,29 @@ mod tests {
         let read: proto::config::EngineConfig =
             serde_json::from_str(&text).expect("the engine config reads back through its writer");
         assert_eq!(read, build);
+    }
+
+    /// Epoch numbers strictly increase across allocations, records, and adopted high-water marks
+    /// so a rolled-back or abandoned trial epoch is never reissued after a daemon `exec` or
+    /// leader handover.
+    #[test]
+    fn epoch_allocation_is_strictly_monotonic_across_observations_and_records() {
+        let epochs = Epochs::default();
+        epochs.record(2, record());
+        assert_eq!(epochs.highest_epoch(), 2);
+
+        // Failed trials that never commit still advance the monotonic watermark.
+        assert_eq!(epochs.allocate_epoch(2), 3);
+        assert_eq!(epochs.allocate_epoch(2), 4);
+        assert_eq!(epochs.highest_epoch(), 4);
+
+        // After an exec/handover that adopts only serving epoch 2 beside the carried watermark 4,
+        // the next allocation jumps directly to 5.
+        let resumed = Epochs::default();
+        resumed.observe_epoch(epochs.highest_epoch());
+        resumed.record(2, record());
+        assert_eq!(resumed.highest_epoch(), 4);
+        assert_eq!(resumed.allocate_epoch(2), 5);
+        assert_eq!(resumed.highest_epoch(), 5);
     }
 }
