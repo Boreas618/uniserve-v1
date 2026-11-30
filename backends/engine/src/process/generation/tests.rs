@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Plan, commit, reclaim_at_boundary, reclaim_local, relaunched, rollback, superseded, switch,
-    unreached,
+    Options, Plan, commit, measure_for_room, reclaim_at_boundary, reclaim_local, relaunched,
+    rollback, room, superseded, switch, unreached,
 };
 use crate::batch::Numerics;
 use crate::modules::kernels::Keys;
@@ -262,4 +262,185 @@ fn a_module_another_runner_still_launches_is_not_superseded() {
     // A worker the generation states nothing of supersedes nothing.
     let next = relaunched::<Keys>(&serving, None, |keys| keys).unwrap();
     assert!(unreached(&serving, &next).is_empty());
+}
+
+/// A minimal meta runner whose `measure` resolves `expected_file` in `kernels.sources()`,
+/// mirroring a real package profile run that launches a kernel from a newly added source file.
+struct SourceCheckRunner {
+    functions: Vec<String>,
+    graphs: crate::runner::graphs::Graphs,
+    expected_pkg: &'static str,
+    expected_file: &'static str,
+}
+
+impl crate::runner::Forward for SourceCheckRunner {
+    fn buckets(&self) -> Vec<crate::runner::buckets::Bucket> {
+        Vec::new()
+    }
+
+    fn forward(
+        &self,
+        _: &crate::runner::buckets::Bucket,
+    ) -> crate::worker::Result<Vec<tensor::Tensor>> {
+        Err(crate::worker::Error::Unsupported(
+            "the test runner executes no forward".to_owned(),
+        ))
+    }
+
+    fn idle_inputs(
+        &self,
+        _: &crate::runner::buckets::Bucket,
+        _: &mut [u8],
+    ) -> crate::worker::Result<()> {
+        Ok(())
+    }
+
+    fn graphs(&self) -> &crate::runner::graphs::Graphs {
+        &self.graphs
+    }
+}
+
+impl crate::runner::Runner for SourceCheckRunner {
+    fn functions(&self) -> &[String] {
+        &self.functions
+    }
+
+    fn capturer(
+        &self,
+        graphs: crate::runner::graphs::Graphs,
+    ) -> crate::worker::Result<Box<dyn crate::runner::Forward>> {
+        Ok(Box::new(crate::runner::HostForward::new(graphs)))
+    }
+
+    fn prepare_inputs(
+        &mut self,
+        batch: &crate::batch::Batch,
+        _: &crate::memory::tables::BlockTables,
+    ) -> crate::worker::Result<crate::runner::buckets::Bucket> {
+        Ok(crate::runner::buckets::Bucket::decode(
+            batch.shape.rows,
+            batch.shape.mode.greedy,
+        ))
+    }
+
+    fn execute(
+        &mut self,
+        _: &crate::batch::Batch,
+        _: &crate::memory::tables::BlockTables,
+    ) -> crate::worker::Result<crate::batch::BatchOutput> {
+        Ok(crate::batch::BatchOutput::default())
+    }
+
+    fn copy(&mut self, _: &[crate::memory::tables::BlockCopy]) -> crate::worker::Result<()> {
+        Ok(())
+    }
+
+    fn maps(&mut self, _: u8) -> bool {
+        false
+    }
+
+    fn measure(
+        &self,
+        _: &crate::runner::GraphOptions,
+        _: Option<&crate::runner::model::Model>,
+        kernels: &Arc<ops::Generation>,
+    ) -> crate::worker::Result<Option<crate::runner::Measure>> {
+        kernels
+            .sources()
+            .file(self.expected_pkg, self.expected_file)
+            .map_err(|error| crate::worker::Error::Invalid(error.to_string()))?;
+        Ok(None)
+    }
+}
+
+/// Measuring update room for a generation that reshapes runners and adds a new kernel source file
+/// must key `Runner::measure` against the update's stated kernel sources rather than the serving
+/// epoch's narrower source table.
+#[test]
+fn room_measurement_exposes_new_kernel_sources_from_stated_package() {
+    let old_text = "// existing kernel source";
+    let new_text = "// newly added kernel source";
+    let old_digest = compile::digest(old_text.as_bytes());
+    let new_digest = compile::digest(new_text.as_bytes());
+    service::keep_kernel_source(&old_digest, old_text.as_bytes()).unwrap();
+    service::keep_kernel_source(&new_digest, new_text.as_bytes()).unwrap();
+
+    let serving_sources = Arc::new(ops::compute::Sources::of([(
+        "builtin-kernels",
+        "existing.cu",
+        old_text,
+    )]));
+    let kernels = Arc::new(crate::modules::kernels::generation(1).with_sources(serving_sources));
+    let runner = SourceCheckRunner {
+        functions: vec!["decode".to_owned()],
+        graphs: crate::runner::graphs::Graphs::meta(Arc::clone(&kernels), 0),
+        expected_pkg: "builtin-kernels",
+        expected_file: "element/residual/gated_residual_norm_cuda.cu",
+    };
+    let worker = Arc::new(
+        crate::worker::Worker::spawn(
+            None,
+            vec![Box::new(runner)],
+            kernels,
+            crate::memory::tables::BlockTables::new(
+                crate::executor::tests::GROUP,
+                &[(0, 64)],
+                &[0],
+            ),
+            crate::worker::Sequences::new(crate::executor::tests::GROUP, 1, Vec::new()),
+            0,
+        )
+        .unwrap(),
+    );
+
+    let config = testkit::serving::launch().engine_config;
+    let serving_opts = config.graph_options();
+    let mut stated = serving_opts.clone();
+    stated.builtins.kernels.insert(
+        "builtin-kernels".to_owned(),
+        BTreeMap::from([
+            ("existing.cu".to_owned(), old_digest),
+            (
+                "element/residual/gated_residual_norm_cuda.cu".to_owned(),
+                new_digest,
+            ),
+        ]),
+    );
+    let runners = crate::runner::GraphOptions {
+        buckets: crate::runner::buckets::Buckets::new(Vec::new()),
+        candidates: stated.max_logprobs,
+        drafts: stated.num_draft_tokens,
+        rejection_sampling: (
+            stated.rejection_sample_method,
+            stated.draft_sample_method,
+            stated.synthetic_acceptance_length,
+        ),
+        drafter: stated.drafter.as_ref().map(std::path::PathBuf::from),
+        package: stated.package.clone(),
+        builtins: stated.builtins.clone(),
+    };
+    let options = Options {
+        stated,
+        runners,
+        reshapes: true,
+        recapture: false,
+        serving: serving_opts,
+    };
+    let binding = crate::process::binding::WeightBinding::new(
+        Vec::new(),
+        crate::process::binding::Target::of(&config, BTreeMap::new()),
+        Vec::new(),
+    );
+
+    let rooms = room(&[Arc::clone(&worker)], &binding, (false, Some(&options))).unwrap();
+    assert!(rooms.is_empty());
+    let shapes = measure_for_room(
+        &[Arc::clone(&worker)],
+        &binding,
+        &options.stated,
+        &options.runners,
+    )
+    .unwrap();
+    assert_eq!(shapes.len(), 1);
+    worker.close_queue();
 }
