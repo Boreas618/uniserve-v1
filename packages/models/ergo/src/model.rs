@@ -538,15 +538,24 @@ impl Model for Ergo {
         }
         drop((cos, sin, residual));
 
-        let logits = self.lm_head.forward(&input, batch.logits)?;
-        let chosen = sample(&logits, batch.sampling)?;
+        let verify = batch.function() == VERIFY;
+        let reads_logits = verify && self.speculation.as_ref().is_some_and(|spec| spec.reads);
+        let greedy =
+            !reads_logits && batch.sampling.shape().len() == 2 && batch.sampling.width() == 0;
+        let (chosen, logits) = if greedy {
+            (self.lm_head.greedy_argmax(&input, batch.logits)?, None)
+        } else {
+            let logits = self.lm_head.forward(&input, batch.logits)?;
+            let chosen = sample(&logits, batch.sampling)?;
+            (chosen, Some(logits))
+        };
         let Some(speculation) = &self.speculation else {
             return Ok(Outputs::tokens(chosen).hidden(input));
         };
 
         // A verification judges the drafts that stand and commits the token after them; its
         // drafter, like a prompt chunk's, then drafts after the token the step committed last.
-        let (tokens, commit) = match batch.function() == VERIFY {
+        let (tokens, commit) = match verify {
             true => {
                 let (committed, commit) = self.accept(speculation, batch, chosen, logits)?;
                 (committed, Some(commit))
@@ -603,12 +612,15 @@ impl Ergo {
         speculation: &Speculation,
         batch: &Batch<'_, ErgoState>,
         chosen: Tensor,
-        mut logits: Tensor,
+        mut logits: Option<Tensor>,
     ) -> Result<(Tensor, Tensor)> {
         let tokens = batch.ids.len();
         let unbound = Tensor::unbound();
         if speculation.reads {
-            distribution(&mut logits)?;
+            let target = logits.as_mut().ok_or_else(|| {
+                Error::new("verification reads target distributions without target logits")
+            })?;
+            distribution(target)?;
         }
 
         let mut commit = Tensor::temporary(&[tokens], DType::U32);
@@ -621,7 +633,11 @@ impl Ergo {
             rule: speculation.rule,
             rates: &speculation.rates,
             draws: batch.draws,
-            target: if speculation.reads { &logits } else { &unbound },
+            target: if speculation.reads {
+                logits.as_ref().unwrap_or(&unbound)
+            } else {
+                &unbound
+            },
             draft: if speculation.keeps {
                 batch.draft
             } else {
