@@ -1,6 +1,7 @@
 //! A Mooncake Transfer Engine, its registrations and the transfers it posts.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_int, c_void};
+use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -60,6 +61,59 @@ fn check(call: &'static str, code: c_int) -> Result<()> {
 /// rather than spinning forever when RDMA or a peer hangs.
 const DROP_FREE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Owns a Mooncake Transfer Engine handle during construction and destroys it on drop unless
+/// ownership transfers into [`Shared`].
+struct OwnedHandle {
+    handle: Option<NonNull<c_void>>,
+    destroy: unsafe extern "C" fn(Handle),
+}
+
+impl OwnedHandle {
+    fn new(handle: Handle, destroy: unsafe extern "C" fn(Handle)) -> Result<Self> {
+        let handle = NonNull::new(handle).ok_or(Error::TransferEngine {
+            call: "creating an engine",
+            code: -1,
+        })?;
+        Ok(Self {
+            handle: Some(handle),
+            destroy,
+        })
+    }
+
+    fn as_ptr(&self) -> Handle {
+        self.handle.map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+
+    fn into_raw(mut self) -> Handle {
+        self.handle.take().map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+}
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            // SAFETY: `handle` is a live Transfer Engine owned exclusively by this guard.
+            unsafe { (self.destroy)(handle.as_ptr()) };
+        }
+    }
+}
+
+/// Decodes the NUL-terminated UTF-8 segment name (`host:port`) written by `local_name`.
+fn decode_local_name(buffer: &[u8]) -> Result<String> {
+    let name = CStr::from_bytes_until_nul(buffer).map_err(|_| {
+        Error::TransferEngineArgument("the engine's name was not NUL-terminated".to_owned())
+    })?;
+    let name = name
+        .to_str()
+        .map_err(|_| Error::TransferEngineArgument("the engine's name is not UTF-8".to_owned()))?;
+    if name.is_empty() {
+        return Err(Error::TransferEngineArgument(
+            "the engine states no name to open its segment by".to_owned(),
+        ));
+    }
+    Ok(name.to_owned())
+}
+
 impl Engine {
     /// Creates an engine that other hosts reach at `host` (an address or a host name of this
     /// host), on a port it picks, whose RDMA transport takes the devices `topology` states.
@@ -74,15 +128,13 @@ impl Engine {
         let c_host = CString::new(host).map_err(|_| {
             Error::TransferEngineArgument("a host's name holds no NUL byte".to_owned())
         })?;
-        // Validate the topology matrix string before allocating an engine handle so a NUL-byte
-        // error cannot leak the C handle.
         let matrix = CString::new(topology.json()).map_err(|_| {
             Error::TransferEngineArgument("a device's name holds no NUL byte".to_owned())
         })?;
 
         // SAFETY: the strings outlive the call, which copies them; it returns a new engine, or
         // null when the engine did not start.
-        let handle = unsafe {
+        let raw_handle = unsafe {
             (api.create)(
                 P2P_HANDSHAKE.as_ptr(),
                 c_host.as_ptr(),
@@ -91,24 +143,15 @@ impl Engine {
                 0,
             )
         };
-        if handle.is_null() {
-            return Err(Error::TransferEngine {
-                call: "creating an engine",
-                code: -1,
-            });
-        }
+        let handle = OwnedHandle::new(raw_handle, api.destroy)?;
 
         // The RDMA transport takes the matrix as its first argument.
-        let mut arguments = [
-            matrix.as_ptr().cast_mut().cast::<c_void>(),
-            std::ptr::null_mut(),
-        ];
+        let mut arguments = [matrix.as_ptr().cast_mut().cast::<c_void>(), ptr::null_mut()];
         // SAFETY: a live engine and a NUL-terminated argument list whose string outlives the
         // call, which parses it; a null transport is one that did not install.
-        let transport = unsafe { (api.install)(handle, c"rdma".as_ptr(), arguments.as_mut_ptr()) };
+        let transport =
+            unsafe { (api.install)(handle.as_ptr(), c"rdma".as_ptr(), arguments.as_mut_ptr()) };
         if transport.is_null() {
-            // SAFETY: the engine created above, which nothing else holds.
-            unsafe { (api.destroy)(handle) };
             return Err(Error::TransferEngine {
                 call: "installing the RDMA transport",
                 code: -1,
@@ -117,40 +160,20 @@ impl Engine {
 
         // The name an engine of another host opens this one's segment by: `host:port`, the port
         // the engine picked for its handshakes.
-        let mut buffer = [0 as c_char; 512];
+        let mut buffer = [0_u8; 512];
         // SAFETY: a live engine and a buffer of the length stated, which the call writes a
         // NUL-terminated string into.
-        let named = check("reading the engine's name", unsafe {
-            (api.local_name)(handle, buffer.as_mut_ptr(), buffer.len())
-        });
-        let name = named.and_then(|()| {
-            // SAFETY: `buffer` is a valid initialized byte buffer of `buffer.len()` bytes; scanning
-            // with `from_bytes_until_nul` avoids out-of-bounds reads even if the C API omitted NUL.
-            let bytes = unsafe {
-                std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>(), buffer.len())
-            };
-            let name = CStr::from_bytes_until_nul(bytes).map_err(|_| {
-                Error::TransferEngineArgument(
-                    "the engine's name was not NUL-terminated".to_owned(),
-                )
-            })?;
-            name.to_str().map(str::to_owned).map_err(|_| {
-                Error::TransferEngineArgument("the engine's name is not UTF-8".to_owned())
-            })
-        });
-        let name = match name {
-            Ok(name) if !name.is_empty() => name,
-            Ok(_) | Err(_) => {
-                // SAFETY: the engine created above, which nothing else holds.
-                unsafe { (api.destroy)(handle) };
-                return Err(Error::TransferEngineArgument(
-                    "the engine states no name to open its segment by".to_owned(),
-                ));
-            }
-        };
+        check("reading the engine's name", unsafe {
+            (api.local_name)(handle.as_ptr(), buffer.as_mut_ptr().cast(), buffer.len())
+        })?;
+        let name = decode_local_name(&buffer)?;
 
         Ok(Self {
-            shared: Arc::new(Shared { api, handle, name }),
+            shared: Arc::new(Shared {
+                api,
+                handle: handle.into_raw(),
+                name,
+            }),
         })
     }
 
@@ -459,5 +482,55 @@ impl Drop for Batch {
                 "Mooncake Transfer Engine batch remained busy past drop timeout; abandoning handle"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn owned_handle_destroys_on_drop_and_skips_when_transferred() {
+        static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn count_destroy(handle: Handle) {
+            assert!(!handle.is_null());
+            DESTROYED.fetch_add(1, Ordering::Relaxed);
+        }
+
+        let mut token = 0_u8;
+        let ptr = ptr::from_mut(&mut token).cast::<c_void>();
+
+        let before = DESTROYED.load(Ordering::Relaxed);
+        {
+            let guard = OwnedHandle::new(ptr, count_destroy).unwrap();
+            assert_eq!(guard.as_ptr(), ptr);
+        }
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), before + 1);
+
+        let transferred = OwnedHandle::new(ptr, count_destroy).unwrap().into_raw();
+        assert_eq!(transferred, ptr);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), before + 1);
+
+        assert!(OwnedHandle::new(ptr::null_mut(), count_destroy).is_err());
+    }
+
+    #[test]
+    fn decode_local_name_preserves_distinct_validation_errors() {
+        assert_eq!(
+            decode_local_name(b"node-a:12345\0extra").unwrap(),
+            "node-a:12345"
+        );
+
+        let missing_nul = decode_local_name(b"node-a:12345").unwrap_err().to_string();
+        assert!(missing_nul.contains("NUL-terminated"), "{missing_nul}");
+
+        let invalid_utf8 = decode_local_name(b"\xff\xfe\0").unwrap_err().to_string();
+        assert!(invalid_utf8.contains("UTF-8"), "{invalid_utf8}");
+
+        let empty = decode_local_name(b"\0").unwrap_err().to_string();
+        assert!(empty.contains("no name"), "{empty}");
     }
 }
