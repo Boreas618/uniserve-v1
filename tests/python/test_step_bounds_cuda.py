@@ -22,7 +22,6 @@ import ctypes
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
-from types import ModuleType
 from typing import Any
 
 import pytest
@@ -65,20 +64,16 @@ KV_PAGE = 2 * KV_PART
 STATE_PAGE = 512
 
 
-@pytest.fixture(scope="module")
-def kernels(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> Iterator[dict[str, Any]]:
-    """The step's kernels, loaded from their files."""
+def _compile_cubin(tmp_dir: Path, source: Path, name: str):
     from cuda.bindings import driver
     from torch.utils.cpp_extension import CUDA_HOME
 
     assert CUDA_HOME is not None, (
-        "CUDA toolkit is required to compile copy_pages.cu"
+        f"CUDA toolkit required to compile {source.name}"
     )
     major, minor = torch.cuda.get_device_capability()
     arch = f"sm_{major}{minor}a" if major >= 9 else f"sm_{major}{minor}"
-    cubin = tmp_path_factory.mktemp("copy_pages") / "copy_pages.cubin"
+    cubin = tmp_dir / f"{name}.cubin"
     subprocess.run(
         [
             str(Path(CUDA_HOME) / "bin" / "nvcc"),
@@ -86,7 +81,7 @@ def kernels(
             f"-arch={arch}",
             "-O3",
             "-std=c++20",
-            str(KERNELS / "sequence" / "rows" / "copy_pages.cu"),
+            str(source),
             "-o",
             str(cubin),
         ],
@@ -94,18 +89,37 @@ def kernels(
     )
     torch.zeros(1, device="cuda")
     module = _checked(driver.cuModuleLoadData(cubin.read_bytes()))
-    copy_fn = _checked(driver.cuModuleGetFunction(module, b"copy_pages"))
+    function = _checked(driver.cuModuleGetFunction(module, name.encode()))
+    return module, function
+
+
+@pytest.fixture(scope="module")
+def kernels(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[dict[str, Any]]:
+    """The step's kernels, compiled or loaded from their files."""
+    from cuda.bindings import driver
+
+    work = tmp_path_factory.mktemp("step_bounds")
+    prep_mod, prep_fn = _compile_cubin(
+        work,
+        KERNELS / "sequence" / "progress" / "prepare_inputs.cu",
+        "prepare_inputs",
+    )
+    copy_mod, copy_fn = _compile_cubin(
+        work,
+        KERNELS / "sequence" / "rows" / "copy_pages.cu",
+        "copy_pages",
+    )
     try:
         yield {
-            "prepare": _load(
-                "prepare_inputs",
-                KERNELS / "sequence" / "progress" / "prepare_inputs.py",
-            ),
+            "prepare": prep_fn,
             "write": _load("kv_write", KERNELS / "attention" / "kv_write.py"),
             "copy": copy_fn,
         }
     finally:
-        _checked(driver.cuModuleUnload(module))
+        _checked(driver.cuModuleUnload(prep_mod))
+        _checked(driver.cuModuleUnload(copy_mod))
 
 
 class Pointer:
@@ -212,7 +226,7 @@ def as_int(tensor: torch.Tensor) -> list[int]:
 
 
 def prepare(
-    prepare_inputs: ModuleType,
+    prepare_inputs: Any,
     *,
     table: list[int],
     live: int,
@@ -222,6 +236,8 @@ def prepare(
     """One verification row of two tokens on slot 0 at length 5, its
     positions in its table's page 1, its live state page ``live``.
     """  # noqa: D205
+    from cuda.bindings import driver
+
     tokens, width = 2, 2
     out = {
         "ids": u32([0] * tokens),
@@ -241,7 +257,7 @@ def prepare(
     pages = i64(token_pages).reshape(1, tokens)
     step_pages = torch.zeros_like(pages)
     lengths = torch.tensor([5, 0], dtype=torch.int32).cuda()
-    prepare_inputs.prepare_inputs[(1,)](
+    keep = [
         lengths,
         u32([7, 8, 0, 0]).reshape(2, width),
         torch.tensor([-1, 0, -1, -1], dtype=torch.int32).cuda().reshape(2, 2),
@@ -261,6 +277,8 @@ def prepare(
         i64([STATE_PAGE]),
         pages,
         step_pages,
+    ]
+    scalars = [
         tokens,
         pages.stride(0),
         KV_PAGE,
@@ -270,11 +288,30 @@ def prepare(
         len(table),
         1,
         2,
-        width=width,
-        page_tokens=PAGE,
-        block=4,
-        FIELD_BLOCK=4,
-        DRAFT_DRAWS=0,
+        width,
+        PAGE,
+        0,
+    ]
+    c_args = [ctypes.c_uint64(t.data_ptr()) for t in keep] + [
+        ctypes.c_int64(int(v)) for v in scalars
+    ]
+    c_ptrs = (ctypes.c_void_p * len(c_args))(
+        *(ctypes.addressof(a) for a in c_args)
+    )
+    _checked(
+        driver.cuLaunchKernel(
+            prepare_inputs,
+            1,
+            1,
+            1,
+            128,
+            1,
+            1,
+            0,
+            torch.cuda.current_stream().cuda_stream,
+            ctypes.addressof(c_ptrs),
+            0,
+        )
     )
     out["step_pages"] = step_pages
     return out
