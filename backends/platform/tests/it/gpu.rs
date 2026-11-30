@@ -3255,3 +3255,334 @@ fn a_dropped_pending_parks_its_leases_until_its_point_is_passed() {
     held.synchronize().unwrap();
     assert!(lender.idle().unwrap(), "the lease never returned");
 }
+
+/// Runs the fabric MNNVL symmetric heap verification for one `(rank, size, device_id)` using
+/// `Communicator::init` (which initializes the `CU_MEM_HANDLE_TYPE_FABRIC` arena across processes
+/// and hosts): verifies two carved buffers (offset 0 and non-zero offset), `peers` direct NVLink
+/// stores, `multicast` stores, `two_shot_sum` reduction, reservation mismatch refusal, and clean
+/// teardown.
+fn verify_fabric_rank(device_id: i32, rank: i32, size: i32, id: UniqueId) -> Result<(), String> {
+    const OFFSET: u64 = 1 << 20;
+    const SLOT_BYTES: u64 = 1 << 20;
+    const COUNT: usize = 4096;
+    const GRID: (u32, u32) = (8, 256);
+
+    let comm = Communicator::init(DeviceId(device_id), size, rank, &id)
+        .map_err(|e| format!("init: {e}"))?;
+    let heap = comm
+        .symmetric()
+        .ok_or("Communicator::init produced no fabric SymmetricHeap on MNNVL host")?;
+
+    // Reserve two distinct buffers to exercise both offset 0 and non-zero `cuMemMap` offset.
+    let first = heap
+        .reserve("fabric-peer-store", zeroed(2 << 20))
+        .map_err(|e| format!("reserve first: {e}"))?;
+    let second = heap
+        .reserve("fabric-two-shot", zeroed(3 * SLOT_BYTES as usize))
+        .map_err(|e| format!("reserve second: {e}"))?;
+    if heap.reserve("fabric-peer-store", zeroed(4 << 20)).is_ok() {
+        return Err("mismatched reservation was admitted".into());
+    }
+    let ranks = size as usize;
+    if first.ranks != ranks || first.unicast != first.peers + rank as u64 * first.bytes as u64 {
+        return Err(format!("rank {rank} first window layout mismatch"));
+    }
+    if second.ranks != ranks || second.unicast != second.peers + rank as u64 * second.bytes as u64 {
+        return Err(format!("rank {rank} second window layout mismatch"));
+    }
+
+    let device = Device::new(DeviceId(device_id)).map_err(|e| e.to_string())?;
+    let library = Library::load(&device, &cubin(&device, PEER_REDUCE, c"peer_reduce.cu"))
+        .map_err(|e| e.to_string())?;
+    let stream = Stream::new(DeviceId(device_id)).map_err(|e| e.to_string())?;
+
+    // Helper: cross-process/cross-rank barrier via NCCL all_reduce.
+    let nccl_barrier = || -> Result<(), String> {
+        let scratch =
+            Arc::new(DeviceAllocation::linear(DeviceId(device_id), 8).map_err(|e| e.to_string())?);
+        let lease = scratch.lease();
+        comm.all_reduce(
+            &stream,
+            lease.range(),
+            lease.range(),
+            1,
+            platform::DataType::Uint64,
+            ReduceOp::Sum,
+        )
+        .map_err(|e| e.to_string())?;
+        stream.synchronize().map_err(|e| e.to_string())
+    };
+
+    // 1. Direct `peers` stores into every rank's memory in `first` (offset 0).
+    let store_peers = library
+        .kernel("store_to_peers")
+        .map_err(|e| e.to_string())?;
+    let marker = |from: u64| 0x5eed_0000_0000_0000 | (from << 8) | 0xa5;
+    let (mut peers, mut bytes, mut offset) = (first.peers, first.bytes as u64, OFFSET);
+    let (mut own, mut count_u32, mut val) = (rank as u32, size as u32, marker(rank as u64));
+    launch(
+        &store_peers,
+        &stream,
+        (1, 32),
+        &mut [
+            (&raw mut peers).cast(),
+            (&raw mut bytes).cast(),
+            (&raw mut offset).cast(),
+            (&raw mut own).cast(),
+            (&raw mut count_u32).cast(),
+            (&raw mut val).cast(),
+        ],
+    )?;
+    nccl_barrier()?;
+    let got: Vec<u64> = download(rank, first.unicast + OFFSET, ranks * 8, &stream)?
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|w| u64::from_le_bytes(*w))
+        .collect();
+    let expected: Vec<u64> = (0..ranks as u64).map(marker).collect();
+    if got != expected {
+        return Err(format!(
+            "rank {rank} peer store got {got:#x?}, want {expected:#x?}"
+        ));
+    }
+
+    // 2. Multicast store through `second` (carved at non-zero offset!).
+    let store_mc = library
+        .kernel("store_through_multicast")
+        .map_err(|e| e.to_string())?;
+    let mc_marker = |from: u64| 0x0dd5_0000_0000_0000 | (from << 8) | 0x3c;
+    let (mut mc, mut mc_off) = (second.multicast, OFFSET);
+    let (mut own2, mut mc_val) = (rank as u32, mc_marker(rank as u64));
+    launch(
+        &store_mc,
+        &stream,
+        (1, 32),
+        &mut [
+            (&raw mut mc).cast(),
+            (&raw mut mc_off).cast(),
+            (&raw mut own2).cast(),
+            (&raw mut mc_val).cast(),
+        ],
+    )?;
+    nccl_barrier()?;
+    let got_mc: Vec<u64> = download(rank, second.unicast + OFFSET, ranks * 8, &stream)?
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|w| u64::from_le_bytes(*w))
+        .collect();
+    let expected_mc: Vec<u64> = (0..ranks as u64).map(mc_marker).collect();
+    if got_mc != expected_mc {
+        return Err(format!(
+            "rank {rank} multicast store got {got_mc:#x?}, want {expected_mc:#x?}"
+        ));
+    }
+
+    // 3. Full two-shot multicast + peer reduction (`two_shot_sum`) on a third carved buffer!
+    let third = heap
+        .reserve("fabric-reduce", zeroed(3 * SLOT_BYTES as usize))
+        .map_err(|e| format!("reserve third: {e}"))?;
+    let sum = library.kernel("two_shot_sum").map_err(|e| e.to_string())?;
+    let x = DeviceAllocation::linear(DeviceId(device_id), COUNT * 4).map_err(|e| e.to_string())?;
+    let input = |from: usize, i: usize| ((i + from) % 5) as f32 - 2.0;
+    let total = |i: usize| (0..ranks).map(|from| input(from, i)).sum::<f32>();
+    let in_bytes = f32_bytes(
+        &(0..COUNT)
+            .map(|i| input(rank as usize, i))
+            .collect::<Vec<_>>(),
+    );
+    // SAFETY: `x` holds `COUNT * 4` bytes.
+    let _issued =
+        platform::copy_from_host(&unsafe { at(x.address(), COUNT * 4) }, &in_bytes, &stream)
+            .map_err(|e| e.to_string())?;
+    nccl_barrier()?;
+    let (mut x_addr, mut p_addr, mut m_addr) = (x.address(), third.peers, third.multicast);
+    let (mut b_u64, mut slot_u64, mut state_addr) = (third.bytes as u64, SLOT_BYTES, third.local);
+    let (mut own3, mut mem3, mut cnt_u64) = (rank as u32, size as u32, COUNT as u64);
+    launch(
+        &sum,
+        &stream,
+        GRID,
+        &mut [
+            (&raw mut x_addr).cast(),
+            (&raw mut p_addr).cast(),
+            (&raw mut m_addr).cast(),
+            (&raw mut b_u64).cast(),
+            (&raw mut slot_u64).cast(),
+            (&raw mut state_addr).cast(),
+            (&raw mut own3).cast(),
+            (&raw mut mem3).cast(),
+            (&raw mut cnt_u64).cast(),
+        ],
+    )?;
+    stream.synchronize().map_err(|e| e.to_string())?;
+    let out_bytes = download(rank, x.address(), COUNT * 4, &stream)?;
+    let out_f32: Vec<f32> = out_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|w| f32::from_ne_bytes(*w))
+        .collect();
+    let expected_f32: Vec<f32> = (0..COUNT).map(total).collect();
+    if out_f32 != expected_f32 {
+        return Err(format!(
+            "rank {rank} two_shot_sum mismatch: first={:?} want={:?}",
+            &out_f32[..4],
+            &expected_f32[..4]
+        ));
+    }
+
+    drop((first, second, third));
+    nccl_barrier()?;
+    comm.destroy().map_err(|e| e.to_string())
+}
+
+#[test]
+#[ignore = "requires at least two MNNVL fabric-capable CUDA devices and NCCL"]
+fn fabric_communicator_carves_multicast_and_peer_buffers() {
+    let _driver = exclusive_driver();
+    let devices = Device::count().unwrap();
+    assert!(
+        devices >= 2,
+        "fabric test needs >= 2 CUDA devices, got {devices}"
+    );
+    let size = devices.min(2);
+    let id = UniqueId::new().unwrap();
+    let ranks: Vec<_> = (0..size)
+        .map(|rank| thread::spawn(move || verify_fabric_rank(rank, rank, size, id)))
+        .collect();
+    for (rank, handle) in ranks.into_iter().enumerate() {
+        match handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => panic!("rank {rank}: {err}"),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+    reclaim::flush().unwrap();
+}
+
+#[test]
+#[ignore = "child helper invoked by fabric_communicator_works_across_processes"]
+fn fabric_communicator_child_worker() {
+    let rank: i32 = std::env::var("EVOSERVE_FABRIC_TEST_RANK")
+        .expect("missing EVOSERVE_FABRIC_TEST_RANK")
+        .parse()
+        .unwrap();
+    let size: i32 = std::env::var("EVOSERVE_FABRIC_TEST_SIZE")
+        .expect("missing EVOSERVE_FABRIC_TEST_SIZE")
+        .parse()
+        .unwrap();
+    let dev: i32 = std::env::var("EVOSERVE_FABRIC_TEST_DEV")
+        .expect("missing EVOSERVE_FABRIC_TEST_DEV")
+        .parse()
+        .unwrap();
+    let id = if let Ok(path) = std::env::var("EVOSERVE_FABRIC_TEST_ID_FILE") {
+        if rank == 0 {
+            let id = UniqueId::new().unwrap();
+            let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+            let tmp = format!("{path}.tmp");
+            std::fs::write(&tmp, hex).unwrap();
+            std::fs::rename(&tmp, &path).unwrap();
+            id
+        } else {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let hex = loop {
+                if let Ok(s) = std::fs::read_to_string(&path)
+                    && s.trim().len() == 256
+                {
+                    break s.trim().to_owned();
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {path}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let mut raw = [0_u8; 128];
+            for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+                let s = std::str::from_utf8(chunk).unwrap();
+                raw[i] = u8::from_str_radix(s, 16).unwrap();
+            }
+            UniqueId(raw)
+        }
+    } else {
+        let hex =
+            std::env::var("EVOSERVE_FABRIC_TEST_ID").expect("missing EVOSERVE_FABRIC_TEST_ID");
+        let mut raw = [0_u8; 128];
+        for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
+            let s = std::str::from_utf8(chunk).unwrap();
+            raw[i] = u8::from_str_radix(s, 16).unwrap();
+        }
+        UniqueId(raw)
+    };
+    verify_fabric_rank(dev, rank, size, id).unwrap();
+    reclaim::flush().unwrap();
+}
+
+#[test]
+#[ignore = "requires two MNNVL fabric-capable CUDA devices and NCCL"]
+fn fabric_communicator_works_across_processes() {
+    let _driver = exclusive_driver();
+    let id = UniqueId::new().unwrap();
+    let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "gpu::fabric_communicator_child_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("EVOSERVE_FABRIC_TEST_ID", &hex)
+        .env("EVOSERVE_FABRIC_TEST_RANK", "1")
+        .env("EVOSERVE_FABRIC_TEST_SIZE", "2")
+        .env("EVOSERVE_FABRIC_TEST_DEV", "1")
+        .spawn()
+        .unwrap();
+    let parent_res = verify_fabric_rank(0, 0, 2, id);
+    let status = child.wait().unwrap();
+    reclaim::flush().unwrap();
+    parent_res.unwrap();
+    assert!(status.success(), "child rank 1 process failed: {status}");
+}
+
+/// Exercises the exact multi-node multi-GPU-per-process topology (e.g. 4+4 across two trays):
+/// parent process drives two local ranks (0 and 1 on GPUs 0 and 1) concurrently while a child
+/// process drives remote rank 2 on GPU 2, verifying `local_gather`, mixed local/remote physical
+/// fabric handles, direct NVLink `peers`, `multimem` broadcast, `two_shot_sum`, and clean teardown.
+#[test]
+#[ignore = "requires three MNNVL fabric-capable CUDA devices and NCCL"]
+fn fabric_communicator_mixes_local_and_remote_ranks() {
+    let _driver = exclusive_driver();
+    let devices = Device::count().unwrap();
+    assert!(
+        devices >= 3,
+        "mixed fabric test needs >= 3 CUDA devices, got {devices}"
+    );
+    let id = UniqueId::new().unwrap();
+    let hex: String = id.0.iter().map(|b| format!("{b:02x}")).collect();
+    let exe = std::env::current_exe().unwrap();
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "gpu::fabric_communicator_child_worker",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("EVOSERVE_FABRIC_TEST_ID", &hex)
+        .env("EVOSERVE_FABRIC_TEST_RANK", "2")
+        .env("EVOSERVE_FABRIC_TEST_SIZE", "3")
+        .env("EVOSERVE_FABRIC_TEST_DEV", "2")
+        .spawn()
+        .unwrap();
+    let t0 = thread::spawn(move || verify_fabric_rank(0, 0, 3, id));
+    let t1 = thread::spawn(move || verify_fabric_rank(1, 1, 3, id));
+    let r0 = t0.join().unwrap();
+    let r1 = t1.join().unwrap();
+    let status = child.wait().unwrap();
+    reclaim::flush().unwrap();
+    r0.unwrap();
+    r1.unwrap();
+    assert!(status.success(), "child rank 2 process failed: {status}");
+}
