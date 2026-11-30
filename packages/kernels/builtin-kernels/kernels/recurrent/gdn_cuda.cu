@@ -111,17 +111,11 @@ using state_t = float;
 [[maybe_unused]] __device__ __forceinline__ void store_state2(state_t* ptr, float2 v) {
   *reinterpret_cast<float2*>(ptr) = v;
 }
-[[maybe_unused]] __device__ __forceinline__ void store_state2_cs(state_t* ptr, float2 v) {
-  asm volatile("st.global.cs.v2.f32 [%0], {%1, %2};" :: "l"(ptr), "f"(v.x), "f"(v.y) : "memory");
-}
 [[maybe_unused]] __device__ __forceinline__ float load_state1(const state_t* ptr) {
   return *ptr;
 }
 [[maybe_unused]] __device__ __forceinline__ void store_state1(state_t* ptr, float v) {
   *ptr = v;
-}
-[[maybe_unused]] __device__ __forceinline__ void store_state1_cs(state_t* ptr, float v) {
-  asm volatile("st.global.cs.f32 [%0], %1;" :: "l"(ptr), "f"(v) : "memory");
 }
 #elif EVOSERVE_STATE_DTYPE == 1
 using state_t = __nv_bfloat16;
@@ -156,21 +150,11 @@ using state_t = __nv_bfloat16;
   const __nv_bfloat162 packed = __floats2bfloat162_rn(v.x, v.y);
   *reinterpret_cast<uint32_t*>(ptr) = *reinterpret_cast<const uint32_t*>(&packed);
 }
-[[maybe_unused]] __device__ __forceinline__ void store_state2_cs(state_t* ptr, float2 v) {
-  const __nv_bfloat162 packed = __floats2bfloat162_rn(v.x, v.y);
-  const uint32_t raw = *reinterpret_cast<const uint32_t*>(&packed);
-  asm volatile("st.global.cs.u32 [%0], %1;" :: "l"(ptr), "r"(raw) : "memory");
-}
 [[maybe_unused]] __device__ __forceinline__ float load_state1(const state_t* ptr) {
   return __bfloat162float(*ptr);
 }
 [[maybe_unused]] __device__ __forceinline__ void store_state1(state_t* ptr, float v) {
   *ptr = __float2bfloat16_rn(v);
-}
-[[maybe_unused]] __device__ __forceinline__ void store_state1_cs(state_t* ptr, float v) {
-  const __nv_bfloat16 b = __float2bfloat16_rn(v);
-  const uint16_t raw = *reinterpret_cast<const uint16_t*>(&b);
-  asm volatile("st.global.cs.u16 [%0], %1;" :: "l"(ptr), "h"(raw) : "memory");
 }
 #endif
 
@@ -1900,21 +1884,29 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
             if (mid_tb_dst != nullptr) {
               state_t* d = mid_tb_dst + static_cast<int64_t>(k_start + ki) * kValueDim;
               if constexpr (kVecV == 4) {
-                store_state4_cs(d, make_float4(u[0], u[1], u[2], u[3]));
+                if (gridDim.z > 32u) {
+                  store_state4_cs(d, make_float4(u[0], u[1], u[2], u[3]));
+                } else {
+                  store_state4(d, make_float4(u[0], u[1], u[2], u[3]));
+                }
               } else if constexpr (kVecV == 2) {
-                store_state2_cs(d, make_float2(u[0], u[1]));
+                store_state2(d, make_float2(u[0], u[1]));
               } else {
-                store_state1_cs(d, u[0]);
+                store_state1(d, u[0]);
               }
             }
             if (mid_ck_dst != nullptr) {
               state_t* d = mid_ck_dst + static_cast<int64_t>(k_start + ki) * kValueDim;
               if constexpr (kVecV == 4) {
-                store_state4_cs(d, make_float4(u[0], u[1], u[2], u[3]));
+                if (gridDim.z > 32u) {
+                  store_state4_cs(d, make_float4(u[0], u[1], u[2], u[3]));
+                } else {
+                  store_state4(d, make_float4(u[0], u[1], u[2], u[3]));
+                }
               } else if constexpr (kVecV == 2) {
-                store_state2_cs(d, make_float2(u[0], u[1]));
+                store_state2(d, make_float2(u[0], u[1]));
               } else {
-                store_state1_cs(d, u[0]);
+                store_state1(d, u[0]);
               }
             }
           }
@@ -2165,6 +2157,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
       }
 #endif
     } else {
+      const bool stream_evict = (gridDim.z > 32u);
       const int64_t cs_pages[2] = {
           (ckpt_page >= 0 && ckpt_page != live_page && ckpt_page != last_tb) ? ckpt_page : -1,
           (last_tb >= 0 && last_tb != live_page) ? last_tb : -1,
@@ -2177,26 +2170,38 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
           for (int ki = 0; ki < kKPerWarp; ++ki) {
             state_t* d = dst + static_cast<int64_t>(k_start + ki) * kValueDim;
             if constexpr (kVecV == 4) {
-              store_state4_cs(d, make_float4(s_reg[ki][0], s_reg[ki][1], s_reg[ki][2], s_reg[ki][3]));
+              if (stream_evict) {
+                store_state4_cs(
+                    d, make_float4(s_reg[ki][0], s_reg[ki][1], s_reg[ki][2], s_reg[ki][3]));
+              } else {
+                store_state4(
+                    d, make_float4(s_reg[ki][0], s_reg[ki][1], s_reg[ki][2], s_reg[ki][3]));
+              }
             } else if constexpr (kVecV == 2) {
-              store_state2_cs(d, make_float2(s_reg[ki][0], s_reg[ki][1]));
+              store_state2(d, make_float2(s_reg[ki][0], s_reg[ki][1]));
             } else {
-              store_state1_cs(d, s_reg[ki][0]);
+              store_state1(d, s_reg[ki][0]);
             }
           }
         }
       }
       {
-        // At `kVecV == 4` (`cluster_v == 1`, large batches where multi-layer state exceeds L2),
-        // stream the live state writeback so it does not evict model weights or KV cache; smaller
-        // batches (`cluster_v == 2/4`, `kVecV == 2/1`) keep live state L2-resident.
+        // When active batch rows exceed 32 (`gridDim.z > 32`, multi-layer recurrent state
+        // working set overflows L2), stream writebacks (`st.global.cs`) so state traffic does not
+        // evict attention KV or model weights; smaller batches stay L2-resident for `copy_pages`
+        // and the next step.
         state_t* dst = head_base + page_elements(live_page) + v_col;
 #pragma unroll
         for (int ki = 0; ki < kKPerWarp; ++ki) {
           state_t* d = dst + static_cast<int64_t>(k_start + ki) * kValueDim;
           if constexpr (kVecV == 4) {
-            store_state4_cs(
-                d, make_float4(s_reg[ki][0], s_reg[ki][1], s_reg[ki][2], s_reg[ki][3]));
+            if (stream_evict) {
+              store_state4_cs(
+                  d, make_float4(s_reg[ki][0], s_reg[ki][1], s_reg[ki][2], s_reg[ki][3]));
+            } else {
+              store_state4(
+                  d, make_float4(s_reg[ki][0], s_reg[ki][1], s_reg[ki][2], s_reg[ki][3]));
+            }
           } else if constexpr (kVecV == 2) {
             store_state2(d, make_float2(s_reg[ki][0], s_reg[ki][1]));
           } else {
