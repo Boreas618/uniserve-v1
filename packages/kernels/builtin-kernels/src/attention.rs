@@ -916,8 +916,9 @@ fn trtllm_unit_fp8(
 
 /// Whether trtllm-gen's library holds a kernel for a cache of `cache` read by `query` queries
 /// into an `out` output on a GPU of compute capability major `capability`, at `head_dim`, `page`
-/// and `phase`: matching 16-bit types in either phase, or a unit-scale E4M3 cache with BF16
-/// queries and output on decode (`SeparateKv` generation kernels).
+/// and `phase`: matching 16-bit types in either phase, a unit-scale E4M3 cache with unit-scale
+/// E4M3 queries and BF16 output in either phase (`QkvE4m3OBfloat16`), or a unit-scale E4M3 cache
+/// with BF16 queries and output on decode (`SeparateKv` generation kernels).
 fn trtllm_matches(
     capability: u32,
     (query, cache, out): (DType, DType, DType),
@@ -926,6 +927,7 @@ fn trtllm_matches(
     phase: Phase,
 ) -> bool {
     let types_ok = (TRTLLM_TYPES.contains(&query) && cache == query && out == query)
+        || (query == DType::Fp8 && cache == DType::Fp8 && out == DType::Bf16)
         || (phase == Phase::Decode
             && query == DType::Bf16
             && cache == DType::Fp8
@@ -994,7 +996,7 @@ fn attend(
                 let shape = [extents.tokens, extents.q_heads, extents.head_dim];
                 let mut staged = Tensor::temporary(&shape, query.dtype());
                 stage(query, &mut staged, coords.queries, (span, width), true)?;
-                let mut attended = Tensor::temporary(&shape, query.dtype());
+                let mut attended = Tensor::temporary(&shape, out.dtype());
                 launch_trtllm(
                     &staged,
                     (keys, values),
@@ -1135,18 +1137,20 @@ fn launch_trtllm(
     // no page) is masked whole.
     let windowed = coords.window > 0;
     let cache_dtype = keys.blocks.dtype();
-    let module = compute::module(
-        TRTLLM,
-        &[
-            ("phase", Value::Text(phase.name())),
-            ("dtype", Value::Text(abi_dtype_name(dtype))),
-            ("kv_dtype", Value::Text(abi_dtype_name(cache_dtype))),
-            ("head_dim", Value::from(extents.head_dim)),
-            ("page", Value::from(extents.page.min(128))),
-            ("causal", Value::Bool(true)),
-            ("windowed", Value::Bool(windowed)),
-        ],
-    )?;
+    let out_dtype = out.dtype();
+    let mut constants = vec![
+        ("phase", Value::Text(phase.name())),
+        ("dtype", Value::Text(abi_dtype_name(dtype))),
+        ("kv_dtype", Value::Text(abi_dtype_name(cache_dtype))),
+        ("head_dim", Value::from(extents.head_dim)),
+        ("page", Value::from(extents.page.min(128))),
+        ("causal", Value::Bool(true)),
+        ("windowed", Value::Bool(windowed)),
+    ];
+    if out_dtype != dtype {
+        constants.push(("out_dtype", Value::Text(abi_dtype_name(out_dtype))));
+    }
+    let module = compute::module(TRTLLM, &constants)?;
     let window_left = if windowed {
         coords.window as i64 - 1
     } else {
@@ -1716,20 +1720,6 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         let pairs = if has_rope { a.cos.width() } else { 0 };
         let (capability, _) = compute::properties()?.capability;
         let cache_dtype = keys.blocks.dtype();
-        let stage_span = if has_query
-            && effective_span > 1
-            && self.tactic == AttentionTactic::Trtllm
-            && trtllm_matches(
-                capability,
-                (a.query.dtype(), cache_dtype, a.query.dtype()),
-                head_dim,
-                page,
-                Phase::Decode,
-            ) {
-            effective_span
-        } else {
-            0
-        };
         let unit_fp8 = trtllm_unit_fp8(
             self.tactic,
             capability,
@@ -1738,17 +1728,60 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             head_dim,
             page,
         );
+        // Emit unit-scale FP8 E4M3 queries when trtllm-gen serves `(E4M3 Q, E4M3 KV, BF16 O)`
+        // in both prefill and decode so every subsequent `StagedAttention` call stays on native
+        // FP8 Tensor Core FMHA (`QkvE4m3OBfloat16`, Kv256 tiles) without a Triton fallback.
+        let fp8_q_ok = has_query
+            && head_dim == 128
+            && unit_fp8
+            && trtllm_matches(
+                capability,
+                (DType::Fp8, DType::Fp8, DType::Bf16),
+                head_dim,
+                page,
+                Phase::Prefill,
+            )
+            && trtllm_matches(
+                capability,
+                (DType::Fp8, DType::Fp8, DType::Bf16),
+                head_dim,
+                page,
+                Phase::Decode,
+            );
+        let query_fp8 = match out_opt.as_deref() {
+            Some(out) if out.is_bound() => out.dtype() == DType::Fp8 && fp8_q_ok,
+            _ => fp8_q_ok,
+        };
+        let stage_span = if has_query
+            && effective_span > 1
+            && self.tactic == AttentionTactic::Trtllm
+            && trtllm_matches(
+                capability,
+                (
+                    if query_fp8 { DType::Fp8 } else { a.query.dtype() },
+                    cache_dtype,
+                    a.query.dtype(),
+                ),
+                head_dim,
+                page,
+                Phase::Decode,
+            ) {
+            effective_span
+        } else {
+            0
+        };
 
         let cache_strides = keys.blocks.strides();
         let q_stride = if has_query { a.query.strides()[0] } else { 0 };
         let k_stride = a.key.strides()[0];
         let v_stride = a.value.strides()[0];
+        let staged_q_dtype = if query_fp8 { DType::Fp8 } else { DType::Bf16 };
         let out_contig = match out_opt.as_deref() {
             None => !has_query,
             Some(out) => {
                 !out.is_bound()
                     || (out.shape() == [tokens, q_heads, head_dim]
-                        && out.dtype() == DType::Bf16
+                        && out.dtype() == staged_q_dtype
                         && out.strides() == contiguous_strides(&[tokens, q_heads, head_dim]))
             }
         };
@@ -1791,21 +1824,25 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
 
         if fast_128 {
             let mut allocated = if has_query && !out_opt.as_deref().is_some_and(Tensor::is_bound) {
-                Some(Tensor::temporary(&[tokens, q_heads, 128], DType::Bf16))
+                Some(Tensor::temporary(&[tokens, q_heads, 128], staged_q_dtype))
             } else {
                 None
             };
             let weight_f32 = a.key_weight.dtype() == DType::F32;
             let use_w4 = tokens >= 64 && tokens.is_multiple_of(4);
-            let kernel_name = match (weight_f32, unit_fp8, use_w4) {
-                (true, true, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
-                (true, true, false) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
-                (true, false, true) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
-                (true, false, false) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
-                (false, true, true) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
-                (false, true, false) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
-                (false, false, true) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
-                (false, false, false) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
+            let kernel_name = match (weight_f32, unit_fp8, query_fp8, use_w4) {
+                (true, true, true, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
+                (true, true, true, false) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q",
+                (true, true, false, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
+                (true, true, false, false) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
+                (true, false, _, true) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
+                (true, false, _, false) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
+                (false, true, true, true) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
+                (false, true, true, false) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q",
+                (false, true, false, true) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
+                (false, true, false, false) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
+                (false, false, _, true) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
+                (false, false, _, false) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
             };
             let grid = if use_w4 {
                 Grid::new([tokens / 4, q_heads + kv_heads, 1])

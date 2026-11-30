@@ -61,7 +61,7 @@ ROPE_KV_128_SIGNATURE = {
     "sin": "*fp32",
     "queries": "*u32",
     "slots": "*u32",
-    "staged_q": "*bf16",
+    "staged_q": "*u8",
     "key_cache": "*u8",
     "value_cache": "*u8",
     "key_written": "*u8",
@@ -103,6 +103,16 @@ KERNELS = {
         ROPE_KV_SIGNATURE,
         ROPE_KV_CONSTANT,
     ),
+    "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q": (
+        1,
+        ROPE_KV_128_SIGNATURE,
+        ROPE_KV_CONSTANT,
+    ),
+    "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4": (
+        4,
+        ROPE_KV_128_SIGNATURE,
+        ROPE_KV_CONSTANT,
+    ),
     "evoserve_rope_kv_stage_128_f32w_fp8kv": (
         1,
         ROPE_KV_128_SIGNATURE,
@@ -119,6 +129,16 @@ KERNELS = {
         ROPE_KV_CONSTANT,
     ),
     "evoserve_rope_kv_stage_128_f32w_bf16kv_w4": (
+        4,
+        ROPE_KV_128_SIGNATURE,
+        ROPE_KV_CONSTANT,
+    ),
+    "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q": (
+        1,
+        ROPE_KV_128_SIGNATURE,
+        ROPE_KV_CONSTANT,
+    ),
+    "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4": (
         4,
         ROPE_KV_128_SIGNATURE,
         ROPE_KV_CONSTANT,

@@ -144,16 +144,25 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
     return refuse_call("the trtllm module serves bf16, fp16 and fp8 e4m3");
   }
   // Plain FP8 E4M3 caches hold unit-scale values (`k_scale = v_scale = 1.0`, no block scale
-  // tensors — per-16 E4M3 block scales in trtllm-gen are NVFP4 E2M1 only). On decode with BF16
-  // queries and BF16 output, FlashInfer's `SeparateKv` transform kernels support grouped
-  // multi-token verification and CGA SMEM reduction without quantizing queries.
+  // tensors — per-16 E4M3 block scales in trtllm-gen are NVFP4 E2M1 only). With unit-scale E4M3
+  // queries and BF16 output (`QkvE4m3OBfloat16`), trtllm-gen runs native FP8 Tensor Core FMHA
+  // in both prefill (Context) and decode (Generation) phases with 256-token KV tiles. With BF16
+  // queries and BF16 output on decode, FlashInfer's `SeparateKv` transform kernels remain
+  // available when callers keep queries in BF16.
   if (key_value_type == DATA_TYPE_E4M3) {
-    if (call->phase != EVOSERVE_PHASE_DECODE || query_type != DATA_TYPE_BF16 ||
-        output_type != DATA_TYPE_BF16) {
+    const bool fp8_q =
+        (query_type == DATA_TYPE_E4M3 && output_type == DATA_TYPE_BF16);
+    const bool bf16_q_decode =
+        (call->phase == EVOSERVE_PHASE_DECODE && query_type == DATA_TYPE_BF16 &&
+         output_type == DATA_TYPE_BF16);
+    if (!fp8_q && !bf16_q_decode) {
       return refuse_call(
-          "the trtllm module serves a unit-scale E4M3 cache on decode with bf16 queries and "
-          "bf16 output");
+          "the trtllm module serves a unit-scale E4M3 cache with E4M3 queries and bf16 output "
+          "(prefill or decode), or bf16 queries and bf16 output on decode");
     }
+  } else if (query_type == DATA_TYPE_E4M3) {
+    return refuse_call(
+        "the trtllm module serves E4M3 queries only with an E4M3 cache and bf16 output");
   }
   if (call->key_scale != nullptr || call->value_scale != nullptr) {
     return refuse_call("the trtllm module takes no per-page scale pointers");
@@ -291,10 +300,9 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
   params.ptrAttentionSinks = nullptr;
 
   if (decode) {
-    // Allow multi-wave KV splitting for unwindowed long-context attention (e.g. 128K global
-    // layers at BS=32/64 where 1-wave splitting leaves SMs under-utilized), while keeping
-    // sliding-window layers on FlashInfer's zero-scratch 1-wave policy so short windows avoid
-    // multi-wave GMEM reduction overhead.
+    // Allow multi-wave KV splitting for unwindowed BF16-Q long-context attention; keep
+    // sliding-window layers and native FP8-Q (`QkvE4m3OBfloat16`, Kv256 tiles) on FlashInfer's
+    // zero-scratch 1-wave policy where 1-wave splitting avoids multi-wave GMEM reduction overhead.
     params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
                                 : TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
@@ -303,7 +311,7 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
     params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
     params.multiCtasKvScratchPtr = arena + counter;
     params.mMultiCtasKvScratchBytes =
-        (!windowed && call->workspace_bytes > counter)
+        (!windowed && query_type != DATA_TYPE_E4M3 && call->workspace_bytes > counter)
             ? static_cast<size_t>(call->workspace_bytes - counter)
             : 0;
     params.cumSeqLensQPtr = nullptr;

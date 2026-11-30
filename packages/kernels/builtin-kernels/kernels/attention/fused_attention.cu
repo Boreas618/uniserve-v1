@@ -491,10 +491,11 @@ __device__ __forceinline__ void apply_rope_128(
 }
 
 // Zero-smem specialized `head_dim == 128` warp helper (32 lanes x 4 elements/lane) for
-// `rope_kv_stage`: supports F32/BF16 norm weights, BF16/unit-scale FP8 E4M3 KV caches, and
-// None/Halves/Pairs RoPE. Prefetches RMSNorm gains via `__ldg` before `griddepcontrol.wait`;
-// every step-produced input (`queries`, `slots`, `cos`/`sin`, Q/K/V) is read after the wait.
-template <bool kWeightF32, bool kCacheFp8>
+// `rope_kv_stage`: supports F32/BF16 norm weights, BF16/unit-scale FP8 E4M3 KV caches,
+// BF16/unit-scale FP8 E4M3 staged queries, and None/Halves/Pairs RoPE. Prefetches RMSNorm gains
+// via `__ldg` before `griddepcontrol.wait`; every step-produced input (`queries`, `slots`,
+// `cos`/`sin`, Q/K/V) is read after the wait.
+template <bool kWeightF32, bool kCacheFp8, bool kQueryFp8>
 __device__ __forceinline__ void rope_kv_stage_128_warp(
     const __nv_bfloat16* query,
     const __nv_bfloat16* key,
@@ -505,7 +506,7 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
     const float* sin,
     const uint32_t* queries,
     const uint32_t* slots,
-    __nv_bfloat16* __restrict__ staged_q,
+    uint8_t* __restrict__ staged_q,
     uint8_t* __restrict__ key_cache,
     uint8_t* __restrict__ value_cache,
     uint8_t* __restrict__ key_written,
@@ -583,10 +584,15 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
             }
         }
 
-        __nv_bfloat16* dst_row =
-            staged_q + (static_cast<int64_t>(slot_idx) * q_heads + head_idx) * 128;
+        const int64_t dst_off =
+            (static_cast<int64_t>(slot_idx) * q_heads + head_idx) * 128 + col_base;
         if (is_pad) {
-            *reinterpret_cast<uint2*>(dst_row + col_base) = make_uint2(0u, 0u);
+            if constexpr (kQueryFp8) {
+                *reinterpret_cast<uint32_t*>(staged_q + dst_off) = 0u;
+            } else {
+                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(staged_q) + dst_off) =
+                    make_uint2(0u, 0u);
+            }
         } else {
             const __nv_bfloat16* src_row =
                 query + static_cast<int64_t>(src_tok) * q_token_stride +
@@ -607,11 +613,17 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
                 xf1.y * inv * w[3],
             };
             apply_rope_128(y, cos, sin, src_tok, pairs, rope_mode, lane);
-            uint2 out;
-            __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out);
-            o2[0] = __floats2bfloat162_rn(y[0], y[1]);
-            o2[1] = __floats2bfloat162_rn(y[2], y[3]);
-            *reinterpret_cast<uint2*>(dst_row + col_base) = out;
+            if constexpr (kQueryFp8) {
+                *reinterpret_cast<uint32_t*>(staged_q + dst_off) =
+                    pack_fp8_e4m3_4(y[0], y[1], y[2], y[3]);
+            } else {
+                uint2 out;
+                __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out);
+                o2[0] = __floats2bfloat162_rn(y[0], y[1]);
+                o2[1] = __floats2bfloat162_rn(y[2], y[3]);
+                *reinterpret_cast<uint2*>(reinterpret_cast<__nv_bfloat16*>(staged_q) + dst_off) =
+                    out;
+            }
         }
     } else {
         const uint32_t raw_slot = slots[slot_idx];
@@ -1186,7 +1198,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
 #endif
 }
 
-#define DEFINE_ROPE_KV_128_PAIR(SUFFIX, WEIGHT_F32, CACHE_FP8)                                     \
+#define DEFINE_ROPE_KV_128_PAIR(SUFFIX, WEIGHT_F32, CACHE_FP8, QUERY_FP8)                          \
     extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_128_##SUFFIX(          \
         const __nv_bfloat16* query,                                                                \
         const __nv_bfloat16* key,                                                                  \
@@ -1197,7 +1209,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
         const float* sin,                                                                          \
         const uint32_t* queries,                                                                   \
         const uint32_t* slots,                                                                     \
-        __nv_bfloat16* __restrict__ staged_q,                                                      \
+        uint8_t* __restrict__ staged_q,                                                            \
         uint8_t* __restrict__ key_cache,                                                           \
         uint8_t* __restrict__ value_cache,                                                         \
         uint8_t* __restrict__ key_written,                                                         \
@@ -1218,7 +1230,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
         int32_t rope_mode,                                                                         \
         int32_t centred,                                                                           \
         float eps) {                                                                               \
-        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8>(                                             \
+        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8>(                                  \
             query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
             value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
             k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
@@ -1236,7 +1248,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
         const float* sin,                                                                          \
         const uint32_t* queries,                                                                   \
         const uint32_t* slots,                                                                     \
-        __nv_bfloat16* __restrict__ staged_q,                                                      \
+        uint8_t* __restrict__ staged_q,                                                            \
         uint8_t* __restrict__ key_cache,                                                           \
         uint8_t* __restrict__ value_cache,                                                         \
         uint8_t* __restrict__ key_written,                                                         \
@@ -1260,7 +1272,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
         const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;                               \
         const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;                               \
         const int32_t slot_idx = (static_cast<int32_t>(blockIdx.x) << 2) + warp;                   \
-        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8>(                                             \
+        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8>(                                  \
             query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
             value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
             k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
@@ -1268,10 +1280,12 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
             slot_idx, static_cast<int32_t>(blockIdx.y), lane);                                     \
     }
 
-DEFINE_ROPE_KV_128_PAIR(f32w_fp8kv, true, true)
-DEFINE_ROPE_KV_128_PAIR(f32w_bf16kv, true, false)
-DEFINE_ROPE_KV_128_PAIR(bf16w_fp8kv, false, true)
-DEFINE_ROPE_KV_128_PAIR(bf16w_bf16kv, false, false)
+DEFINE_ROPE_KV_128_PAIR(f32w_fp8kv_fp8q, true, true, true)
+DEFINE_ROPE_KV_128_PAIR(f32w_fp8kv, true, true, false)
+DEFINE_ROPE_KV_128_PAIR(f32w_bf16kv, true, false, false)
+DEFINE_ROPE_KV_128_PAIR(bf16w_fp8kv_fp8q, false, true, true)
+DEFINE_ROPE_KV_128_PAIR(bf16w_fp8kv, false, true, false)
+DEFINE_ROPE_KV_128_PAIR(bf16w_bf16kv, false, false, false)
 
 #undef DEFINE_ROPE_KV_128_PAIR
 
