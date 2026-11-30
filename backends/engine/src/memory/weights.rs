@@ -93,14 +93,8 @@ use crate::memory::client::{StorageClient, byte_tensor};
 use crate::memory::manifest;
 use crate::memory::offload::{HostLayers, Plan, Scope};
 use crate::memory::room::RoomAsk;
+pub(crate) use crate::memory::storage_key;
 use service::lock;
-
-/// The key `weight` is filed under at the Storage Server, before the GPU that holds a copy is
-/// named: the digest of its text, which is every file's identity, the element type, the layout
-/// name and the region, and nothing about which kernel reads it.
-pub(crate) fn storage_key(weight: &WeightKey) -> Key {
-    storage::key::weight(&weight.to_string())
-}
 
 /// The allocation a weight of `length` bytes takes when it has one of its own: its length
 /// rounded up to `granularity`, in which the Storage Server imports a retained allocation.

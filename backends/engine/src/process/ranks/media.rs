@@ -27,7 +27,6 @@ use evoserve::request::Media;
 
 use super::model::ModelRunner;
 use crate::batch::StepMode;
-use crate::memory::context;
 use crate::package::processor::{Modules, Processors};
 use crate::runner::buckets::{Bucket, Buckets};
 use crate::runner::step::StepConfig;
@@ -179,12 +178,6 @@ fn function_placements(
     (functions, placements)
 }
 
-/// Whether `model` computes token steps: it declares an appended context the arena keeps in
-/// pages, which its steps write. A model that declares none computes calls of media requests.
-pub(crate) fn computes_tokens(model: &crate::package::PackageModel) -> bool {
-    context::pages(&model.contexts()).is_some()
-}
-
 impl ModelRunner {
     /// Every function the model's blocks compute, in the order the model declares them, and
     /// those this rank computes calls of: each function of a model-parallel block that places
@@ -268,6 +261,21 @@ impl ModelRunner {
             max_kv_len: self.engine_config().model.max_model_len,
             candidates: 0,
         })
+    }
+
+    /// The config of the rank's runner of `model` (step 7): the phases its buckets serve
+    /// (`StepRunner::served_phases`), the rank's request slots, pages and longest sequence, and
+    /// the candidates a scored row reports; or [`Self::media_config`] for a model of no token
+    /// step.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::media_config`] for a model of no token step; none for a token model.
+    pub(crate) fn causal_config(&self, model: &crate::package::PackageModel) -> Result<StepConfig> {
+        if !super::model::computes_tokens(model) {
+            return self.media_config();
+        }
+        Ok(self.token_config(model))
     }
 
     /// The model's request processors and the modules that register them: what lowers the
