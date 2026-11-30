@@ -484,8 +484,8 @@ pub(crate) fn derivable(plan: &Manifest, weights: usize) -> (Vec<bool>, BTreeSet
         whole[fill.storage as usize] = false;
     }
     for decode in &plan.decodes {
-        for (storage, _) in &decode.fields {
-            whole[*storage as usize] = false;
+        for field in &decode.fields {
+            whole[field.storage as usize] = false;
         }
     }
     let derivable = copied
