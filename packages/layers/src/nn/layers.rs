@@ -12,13 +12,13 @@ use evoserve::tensor::{DType, Tensor};
 
 use super::quantized::{Share, Weight};
 use crate::ops::{
-    ActAndMul, ActAndMulArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm,
-    AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution,
-    DistributionArgs, Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs,
-    InvFreq, InvFreqArgs, KEYS, KvWrite, KvWriteArgs, LocalArgmax, LocalArgmaxArgs, QkNormRope,
-    QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs,
-    RopeFrequencies, RopeFrequenciesArgs, RopeKvStage, RopeKvStageArgs, Rotary as RotaryOp,
-    RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
+    ActAndMul, ActAndMulArgs, ActLinear, ActLinearArgs, AddRmsNorm, AddRmsNormArgs, AllReduce,
+    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs,
+    AllReduceArgs, Distribution, DistributionArgs, Embedding as EmbeddingOp, EmbeddingArgs,
+    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs,
+    ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies,
+    RopeFrequenciesArgs, RopeKvStage, RopeKvStageArgs, Rotary as RotaryOp, RotaryArgs,
+    RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
     StagedAttention, StagedAttentionArgs, TensorExt, VALUES, VocabUnpad, VocabUnpadArgs,
     activation, concat, made,
 };
@@ -451,6 +451,14 @@ impl RowLinear {
     pub fn dense_weight(&self) -> Option<&Tensor> {
         match &self.weight {
             Weight::Dense(weight) => Some(weight),
+            _ => None,
+        }
+    }
+
+    /// The raw `[local_in_features, out_features]` weight tensor when stored transposed.
+    pub fn transposed_weight(&self) -> Option<&Tensor> {
+        match &self.weight {
+            Weight::Transposed(weight) => Some(weight),
             _ => None,
         }
     }
@@ -1188,7 +1196,7 @@ impl Attention {
         let factors = self.factors(rope, layer)?;
         let tokens = x.len();
 
-        let (mut key, value) = match &self.projections {
+        let (key, value) = match &self.projections {
             Projections::Fused(qkv) => {
                 let q_width = heads * head_dim;
                 let kv_width = kv_heads * head_dim;
@@ -1214,12 +1222,14 @@ impl Attention {
             ),
         };
 
-        // Normalize and rotate the keys alone without copying into a companion query tensor.
+        // Fuse key RMSNorm + optional RoPE + paged KV cache write into a single launch.
         let unbound = Tensor::unbound();
         let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
-        call::<QkNormRope>(QkNormRopeArgs {
-            query: None,
-            key: &mut key,
+        let (past, present) = context.split();
+        call::<RopeKvStage>(RopeKvStageArgs {
+            query: &unbound,
+            key: &key,
+            value: &value,
             query_weight: &unbound,
             key_weight: self.key_norm.weight(),
             cos,
@@ -1227,12 +1237,6 @@ impl Attention {
             eps: self.key_norm.eps(),
             centred: self.key_norm.is_centred(),
             interleaved: self.rotation == Rotation::Pairs,
-        })?;
-
-        let (past, present) = context.split();
-        call::<KvWrite>(KvWriteArgs {
-            key: &key,
-            value: &value,
             past,
             present,
             layer,
@@ -1240,6 +1244,8 @@ impl Attention {
             offsets: &unbound,
             queries: &unbound,
             slots: &unbound,
+            span: crate::ops::DEFAULT_SPAN,
+            out: None,
         })
     }
 
@@ -1346,7 +1352,7 @@ impl Attention {
             queries,
             slots,
             span,
-            out: &mut staged_q,
+            out: Some(&mut staged_q),
         })?;
         drop((query, key, value));
 
@@ -1601,6 +1607,16 @@ impl UngatedMlp {
     /// returning the axis the sum runs over.
     pub fn forward_into(&self, x: &Tensor, out: &mut Tensor) -> Result<Option<Axis>> {
         let up = self.up.forward(x)?;
+        if let Some(weight) = self.down.transposed_weight() {
+            call::<ActLinear>(ActLinearArgs {
+                input: &up,
+                weight,
+                activation: activation::RELU2,
+                transposed: true,
+                out,
+            })?;
+            return Ok(self.down.over());
+        }
         let unbound = Tensor::unbound();
         let mut activated = Tensor::unbound();
         call::<ActAndMul>(ActAndMulArgs {

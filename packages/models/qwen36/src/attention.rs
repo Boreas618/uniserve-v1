@@ -188,7 +188,7 @@ impl GatedAttention {
             queries: coords.queries,
             slots: coords.slots,
             span: coords.span,
-            out: &mut staged_q,
+            out: Some(&mut staged_q),
         })?;
         drop((query, key, value, heads_view));
 
