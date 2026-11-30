@@ -495,9 +495,12 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         shipped_guards=(
             VerbatimGuard(
                 rel_path="backends/daemon/src/node/serve.rs",
-                snippet="""                        break Ok(());
-                    }
-                    Some(Phase::RolledBack | Phase::Abandoned) | None => {""",
+                snippet="""                Some(Phase::Committed) => {
+                    return Ok(leader.update_status().is_some_and(|update| {
+                        update.update == id && update.change == proto::admin::ChangeForm::Program
+                    }));
+                }
+                Some(Phase::RolledBack | Phase::Abandoned) | None => {""",
             ),
         ),
         mutations=(
