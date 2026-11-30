@@ -79,6 +79,8 @@ __global__ void combine_norm_vector_kernel(const bf16* hidden, const bf16* block
 /// The gate's activation and the injection logits from the down projection's FP32 product
 /// (`[rows, stride]`, the first 324 columns).
 __global__ void hc_low_kernel(const float* down, bf16* low, bf16* injection, int stride) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     int row = blockIdx.x;
     for (int d = threadIdx.x; d < HR; d += blockDim.x)
         low[row * HR + d] = __float2bfloat16_rn(silu(down[row * stride + d] * .25f));
@@ -145,6 +147,8 @@ __device__ __forceinline__ void hc_down_four(const bf16* x, const bf16* weight,
 
 /// The stream mixture from the up projection's BF16 gates (`[rows, 4 · 2560]`).
 __global__ void hc_mix_vector_kernel(const bf16* norm, const bf16* gates, bf16* x) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     int row = blockIdx.x, d = (blockIdx.y * 128 + threadIdx.x) * 4;
     uint2 n[4], g[4];
     #pragma unroll

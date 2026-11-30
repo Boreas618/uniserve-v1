@@ -366,17 +366,20 @@ __device__ __forceinline__ void copy_async16(void* destination, const void* sour
 
 __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
     __shared__ __align__(128) bf16 queries[16 * SCORE_STRIDE];
-    __shared__ __align__(128) bf16 keys[64 * SCORE_STRIDE];
+    __shared__ __align__(128) bf16 keys[2][64 * SCORE_STRIDE];
     int t = blockIdx.x;
     if (t >= s.tokens) return;
     // A programmatic dependent: the step's columns (`live`, `leading`, `trailing`, `position`,
     // `entry`), like the index queries and keys, are read after the dependency wait.
     cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     if (!s.live[t] || s.leading[t] != 0) return;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int n = min(s.trailing[t] + 1, min(4, s.tokens - t));
     int64_t first = s.position[t];
     int64_t visible_last = (first + n) / COMPRESS;   // the groups the request's last token sees
+    const int64_t base0 = int64_t(blockIdx.y) * 64;
+    if (base0 >= visible_last) return;
     const uint32_t* table = s.index_tables + int64_t(s.entry[t]) * s.index_width;
 
     // The request's queries: row `4 u + h` is token `t + u`'s head `h`; rows past its tokens zero.
@@ -388,9 +391,9 @@ __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 
-    for (int64_t base = int64_t(blockIdx.y) * 64; base < visible_last; base += int64_t(gridDim.y) * 64) {
-        __syncthreads();
-        // The tile's 64 keys, each through its block: 16 chunks of 16 bytes a key.
+    // Helper to issue one 64-group tile of index keys into shared stage `dst`.
+    auto issue_keys = [&](bf16* dst, int64_t base) {
+        #pragma unroll
         for (int i = threadIdx.x; i < 64 * 16; i += 128) {
             int row = i / 16, chunk = i % 16;
             int64_t group = base + row;
@@ -399,10 +402,28 @@ __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
             const bf16* source = s.index_keys;
             if (valid)
                 source += int64_t(block) * s.index_stride + (group % s.groups_per_block) * ID + chunk * 8;
-            copy_async16(keys + row * SCORE_STRIDE + chunk * 8, source, valid);
+            copy_async16(dst + row * SCORE_STRIDE + chunk * 8, source, valid);
         }
-        asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    // Double-buffered 2-stage cp.async pipeline overlapping HBM key loads with MMA + stores.
+    const int64_t stride = int64_t(gridDim.y) * 64;
+    issue_keys(keys[0], base0);
+    int stage = 0;
+
+    for (int64_t base = base0; base < visible_last; base += stride) {
+        const int64_t next_base = base + stride;
+        const bool has_next = next_base < visible_last;
+        if (has_next) {
+            issue_keys(keys[1 - stage], next_base);
+            asm volatile("cp.async.wait_group 1;" ::: "memory");
+        } else {
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+        }
         __syncthreads();
+
+        const bf16* cur_keys = keys[stage];
         float accum[2][4] = {};
         #pragma unroll
         for (int k = 0; k < ID; k += 16) {
@@ -416,7 +437,7 @@ __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
                 int key_row = warp * 16 + part * 8 + lane % 8;
                 unsigned b0, b1;
                 uint32_t key_address = uint32_t(__cvta_generic_to_shared(
-                    keys + key_row * SCORE_STRIDE + k + ((lane / 8) % 2) * 8));
+                    cur_keys + key_row * SCORE_STRIDE + k + ((lane / 8) % 2) * 8));
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
                     : "=r"(b0), "=r"(b1) : "r"(key_address));
                 asm volatile(
@@ -447,10 +468,24 @@ __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
                 if (lane % 16 < 4 && u < n && group < visible_last) {
                     int64_t visible = (first + u + 1) / COMPRESS;
                     float* row = s.scores + int64_t(t + u) * s.columns;
-                    row[group] = group < visible ? pair[0] : -CUDART_INF_F;
-                    if (group + 1 < visible_last) row[group + 1] = group + 1 < visible ? pair[1] : -CUDART_INF_F;
+                    float s0 = group < visible ? pair[0] : -CUDART_INF_F;
+                    if (group + 1 < visible_last) {
+                        float s1 = group + 1 < visible ? pair[1] : -CUDART_INF_F;
+                        if ((reinterpret_cast<uintptr_t>(row + group) & 7u) == 0u) {
+                            *reinterpret_cast<float2*>(row + group) = make_float2(s0, s1);
+                        } else {
+                            row[group] = s0;
+                            row[group + 1] = s1;
+                        }
+                    } else {
+                        row[group] = s0;
+                    }
                 }
             }
+        }
+        if (has_next) {
+            __syncthreads();
+            stage ^= 1;
         }
     }
 }

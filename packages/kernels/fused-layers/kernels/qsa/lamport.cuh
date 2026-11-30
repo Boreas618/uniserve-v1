@@ -228,6 +228,8 @@ struct LamportPacked : Lamport {
 __global__ __launch_bounds__(128, 8) void allreduce_packed_kernel(const uint4* input,
     uint4* output, uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride,
     int rank, int packs) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     LamportPacked collective;
     collective.initialize(multicast, unicast, state, stride, rank);
     unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
