@@ -107,7 +107,6 @@ use crate::worker::completion::Status;
 use nn::WeightKey;
 use platform::{DeviceId, Nvml, Stream};
 use proto::request::wire::{DeviceMemory, PoolMemory, WeightLoad};
-use serde::{Deserialize, Serialize};
 use service::lock;
 use storage::Item;
 use storage::runtime::GroupId;
@@ -323,116 +322,7 @@ pub(crate) struct Replacement {
     loaded: bool,
 }
 
-/// The room one device has beside what it holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Room {
-    /// Bytes the deployment's quota of the GPU leaves, the Transfer Server's headroom counted:
-    /// its context whether the server holds it now or not, and the stagings it may still keep
-    /// for the deployment's other hosts (`division::transfer_headroom`).
-    pub quota: u64,
-    /// Bytes by which `quota.usage()` and the Transfer Server's headroom currently exceed
-    /// `quota.limit` (zero when they are within the limit). Preserved so [`Self::holds`] requires
-    /// `given_back` to cover both this overhang and the requested `bytes` rather than losing the
-    /// deficit to saturation.
-    #[serde(default)]
-    pub quota_deficit: u64,
-    /// Bytes the device has free.
-    pub free: u64,
-    /// Bytes of the quota that other epochs of the deployment hold and the rank's does not
-    /// (`division::held_elsewhere`), which return to the quota and the device as those epochs
-    /// drain: what the rank's epoch holds beside the rest as if it served the GPU alone.
-    pub elsewhere: u64,
-}
-
-/// What a generation update that replaces kernels asks of one rank's device until its commit
-/// (`crate::process::generation::update_room`): the bytes its graphs take beside the serving
-/// graphs, the room the device has for them (the standing update room the rank reserved and what
-/// the quota leaves beside it), and the KV units the rank's cache gives up while the update holds
-/// both generations' graphs when the room does not hold them: none for a generation that keeps
-/// the runners' shapes, whose graphs the standing room holds.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct UpdateRoom {
-    /// The identity of the rank's GPU.
-    pub gpu: [u8; 16],
-    /// The device bytes the update takes beside what serves: the instantiations of the graphs
-    /// it captures again (`Graphs::update_bytes`), and for a runner the generation reshapes,
-    /// what its shape measured.
-    pub extra: u64,
-    /// What the device holds of them now: the lesser of the device's free bytes and the
-    /// quota's room with the standing update rooms of the device's ranks
-    /// (`Rank::update_reserve`).
-    pub room: u64,
-    /// The KV units whose device memory covers what the room lacks, rounded up: what the rank's
-    /// cache demotes and gives back by its segments before the update captures, and creates
-    /// again once it committed. Zero when the room holds the update.
-    pub kv_units: u64,
-}
-
-impl UpdateRoom {
-    /// What an update that takes `extra` bytes beside what serves asks of the device of GPU
-    /// `gpu`, whose room is `room` and whose ranks reserved `reserve` bytes of standing update
-    /// room in its quota beside their processes (`Rank::update_reserve`), from a cache of
-    /// `unit_bytes` a unit: the reserve is the quota's for the update, so the room is the
-    /// quota's room with it, within what the device has free, and the cache gives up the fewest
-    /// units that cover what the room lacks. A cache of no unit gives up none.
-    pub(crate) fn of(
-        gpu: [u8; 16],
-        extra: u64,
-        (room, reserve): (&Room, u64),
-        unit_bytes: u64,
-    ) -> Self {
-        let room = room.quota.saturating_add(reserve).min(room.free);
-        let lacking = extra.saturating_sub(room);
-        let kv_units = match unit_bytes {
-            0 => 0,
-            unit_bytes => lacking.div_ceil(unit_bytes),
-        };
-
-        Self {
-            gpu,
-            extra,
-            room,
-            kv_units,
-        }
-    }
-}
-
-impl Room {
-    /// The room of a device whose deployment's quota is `quota` and which has `free` bytes free,
-    /// for a rank of `epoch`: what the quota leaves, what the device has free, and what other
-    /// epochs of the deployment hold of the quota. A quota of no limit leaves what the device has.
-    pub(crate) fn of(quota: &storage::Quota, free: u64, epoch: u64) -> Self {
-        // The Transfer Server's context is counted whether it holds it now or not, and so are the
-        // stagings it may still keep for other hosts: a storage that took their room would have
-        // the quota refuse them, and the task that needs them.
-        let reserved = quota
-            .usage()
-            .saturating_add(division::transfer_headroom(quota));
-
-        Self {
-            quota: quota
-                .limit
-                .map_or(free, |limit| limit.saturating_sub(reserved)),
-            quota_deficit: quota
-                .limit
-                .map_or(0, |limit| reserved.saturating_sub(limit)),
-            free,
-            elsewhere: division::held_elsewhere(quota, epoch),
-        }
-    }
-
-    /// Whether a load of `bytes` fits here once `given_back` bytes of the device leave. The graph
-    /// pools a process gives back free the device and the quota alike, because a rank that serves
-    /// reserves them in the quota and a suspension takes them out of it.
-    pub(crate) fn holds(self, bytes: u64, given_back: u64) -> bool {
-        let quota = self
-            .quota
-            .saturating_add(given_back)
-            .saturating_sub(self.quota_deficit);
-        let free = self.free.saturating_add(given_back);
-        bytes <= quota.min(free)
-    }
-}
+pub(crate) use crate::memory::room::{Room, UpdateRoom};
 
 /// What one rank's process holds in its GPU's quota beside its pools and the Storage Server's
 /// storages, as `Item::Process`.

@@ -70,7 +70,7 @@ fn instance() -> Arc<dyn ops::Packages> {
     static INSTANCE: OnceLock<Arc<dyn ops::Packages>> = OnceLock::new();
     Arc::clone(INSTANCE.get_or_init(|| {
         let builtins = registry::tree_builtins().expect("the tree's built-in packages build");
-        engine::modules::packages(builtins, None).expect("the built-in packages instantiate")
+        engine::packages(builtins, None).expect("the built-in packages instantiate")
     }))
 }
 

@@ -27,7 +27,7 @@ pub(crate) fn packages() -> Arc<dyn ops::Packages> {
     static TREE: std::sync::OnceLock<Arc<dyn ops::Packages>> = std::sync::OnceLock::new();
     Arc::clone(TREE.get_or_init(|| {
         let builtins = registry::tree_builtins().expect("the tree's built-in packages build");
-        engine::modules::packages(builtins, None).expect("the built-in packages instantiate")
+        engine::packages(builtins, None).expect("the built-in packages instantiate")
     }))
 }
 

@@ -15,7 +15,7 @@
 //! fails, stating so.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
@@ -27,21 +27,9 @@ use service::{Connection, lock};
 /// the lock, so asks and reports never interleave on the socket.
 pub(crate) type ProcessLink = Arc<Mutex<Option<Connection>>>;
 
-/// The process's egress, once its control thread started ([`install`]).
-static EGRESS: OnceLock<Arc<dyn registry::Egress>> = OnceLock::new();
-
-/// What the hosts of this process dial through: the relay of its process interface, or, in a
-/// process no daemon link serves (a worker, a test), the egress that dials nothing.
-pub(crate) fn egress() -> Arc<dyn registry::Egress> {
-    EGRESS
-        .get()
-        .cloned()
-        .unwrap_or_else(|| Arc::new(registry::Unreachable))
-}
-
 /// Makes `relay` the egress of every host this process builds from now on.
 pub(crate) fn install(relay: Arc<Relay>) {
-    let _ = EGRESS.set(relay);
+    crate::stats::install_egress(relay);
 }
 
 /// The asks waiting for their answers, by number, and the number the next ask takes.
