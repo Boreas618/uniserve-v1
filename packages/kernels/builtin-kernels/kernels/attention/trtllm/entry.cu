@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -292,37 +291,10 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
   params.ptrAttentionSinks = nullptr;
 
   if (decode) {
-    // Enable FlashInfer's multi-wave KV split on long-context decode layers so batches that
-    // under-fill a single SM wave (e.g. 128/148 = 86.5% at BS=64 with 2 splits or BS=32 with 4
-    // splits) expand to 2 or 4 waves of up to 16 splits inside `CgaSmemReduction` (cluster-SMEM
-    // reduction with zero GMEM partial-reduction overhead, lifting SM utilization to 97.3%).
-    // Guard on the effective KV length (`window_left + 1` for sliding-window layers) so short
-    // local windows (e.g. 512 tokens) stay on 1-wave zero-scratch launches while long global
-    // and 32K+ sliding windows get full multi-wave split-KV utilization.
-    static const bool multi_wave_env = []() {
-      ::setenv("FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT", "1", 0);
-      return true;
-    }();
-    (void)multi_wave_env;
-
-    const int64_t effective_kv_len =
-        windowed ? std::min<int64_t>(call->max_kv_len, static_cast<int64_t>(call->window_left) + 1)
-                 : call->max_kv_len;
-    const bool enable_multi_wave = (effective_kv_len >= 4096) && (call->head_dim < 512);
-    int32_t effective_sms = sm_count;
-    const int64_t base_ctas = call->batch * call->kv_heads;
-    if (enable_multi_wave && base_ctas > 0) {
-      const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / base_ctas;
-      const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / base_ctas;
-      if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
-          base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
-          two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
-          effective_kv_len >= two_wave_splits * 256) {
-        effective_sms = sm_count / 2;
-      }
-    }
-
-    params.mMultiProcessorCount = effective_sms;
+    // Allow multi-wave KV splitting for unwindowed long-context attention (e.g. 128K global
+    // layers at BS=32/64 where 1-wave splitting leaves SMs under-utilized), while keeping
+    // sliding-window layers on FlashInfer's zero-scratch 1-wave policy so short windows avoid
+    // multi-wave GMEM reduction overhead.
     params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
                                 : TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
@@ -331,7 +303,9 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
     params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
     params.multiCtasKvScratchPtr = arena + counter;
     params.mMultiCtasKvScratchBytes =
-        enable_multi_wave ? static_cast<uint64_t>(call->workspace_bytes - counter) : 0;
+        (!windowed && call->workspace_bytes > counter)
+            ? static_cast<size_t>(call->workspace_bytes - counter)
+            : 0;
     params.cumSeqLensQPtr = nullptr;
     params.cumSeqLensKvPtr = nullptr;
   } else {

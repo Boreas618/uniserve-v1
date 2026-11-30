@@ -864,6 +864,62 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
             return Ok(());
         }
 
+        // Vectorized 1-CTA-per-row Blackwell PDL CUDA path (`norm/rms_norm_cuda.cu`): preloads
+        // FP32 weights via `__ldg` and precomputes `sigmoid(gate)`/`r(gate)` before the PDL wait.
+        let contig_row = |t: &Tensor| t.strides() == [columns, 1];
+        let fast_cuda = columns <= 8192
+            && columns.is_multiple_of(8)
+            && a.next.dtype() == DType::Bf16
+            && a.next_weight.dtype() == DType::F32
+            && a.next_weight.strides() == [1]
+            && contig_row(a.residual)
+            && contig_row(a.next)
+            && (!branch
+                || (contig_row(a.branch)
+                    && a.post_weight.dtype() == DType::F32
+                    && a.post_weight.strides() == [1]
+                    && a.gate.dtype() == DType::F32
+                    && a.gate.strides() == [1]))
+            && (!shared
+                || (contig_row(a.shared)
+                    && a.shared_weight.dtype() == DType::F32
+                    && a.shared_weight.strides() == [1]));
+        if fast_cuda {
+            let kernel = match (branch, shared, columns) {
+                (false, _, ..=2048) => "evoserve_gated_residual_norm_plain_w8_bf16",
+                (false, _, ..=4096) => "evoserve_gated_residual_norm_plain_w16_bf16",
+                (false, _, _) => "evoserve_gated_residual_norm_plain_w32_bf16",
+                (true, false, ..=2048) => "evoserve_gated_residual_norm_branch_w8_bf16",
+                (true, false, ..=4096) => "evoserve_gated_residual_norm_branch_w16_bf16",
+                (true, false, _) => "evoserve_gated_residual_norm_branch_w32_bf16",
+                (true, true, ..=2048) => "evoserve_gated_residual_norm_shared_w8_bf16",
+                (true, true, ..=4096) => "evoserve_gated_residual_norm_shared_w16_bf16",
+                (true, true, _) => "evoserve_gated_residual_norm_shared_w32_bf16",
+            };
+            let program = compute::module(RMS_NORM_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+            let opt_read = |tensor, present: bool| match present {
+                true => Arg::Read(tensor),
+                false => Arg::from(0),
+            };
+            return compute::launch(
+                &program,
+                Grid::linear(num_rows),
+                &mut [
+                    opt_read(a.branch, branch),
+                    opt_read(a.shared, shared),
+                    opt_read(a.shared_weight, shared),
+                    opt_read(a.post_weight, branch),
+                    opt_read(a.gate, branch),
+                    Arg::Write(a.residual),
+                    Arg::Read(a.next_weight),
+                    Arg::Write(a.next),
+                    Arg::from(num_rows),
+                    Arg::from(columns),
+                    Arg::from(a.eps),
+                ],
+            );
+        }
+
         // An operand the program does not read is passed as one it does: the residual, whose
         // pointer type the program's constants state, is never dereferenced through it.
         let unread = |tensor: &'_ Tensor, read: bool| -> Value {
