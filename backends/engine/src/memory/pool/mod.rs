@@ -791,10 +791,12 @@ impl KvCacheMemory {
             // State placements before their clearing fills so `DeviceModel` (`NoUninitRead`)
             // enforces that placed pages in mixed/hybrid arenas are cleared before any forward
             // reads them.
-            if trace_places {
-                for page in &cleared_pages {
-                    platform::trace::try_place(self.traced_arena(page))?;
-                }
+            if trace_places && !cleared_pages.is_empty() {
+                let places: Vec<platform::trace::Range> = cleared_pages
+                    .iter()
+                    .map(|page| self.traced_arena(page))
+                    .collect();
+                platform::trace::try_place_batch(&places)?;
             }
 
             let mut filled = Issued::new(stream);
@@ -804,16 +806,18 @@ impl KvCacheMemory {
                 let range = self.arena.range(start, end - start)?;
                 filled.join(platform::fill_u8(&range, 0, stream)?)?;
             }
-            if trace_issues {
-                for page in &cleared_pages {
-                    platform::trace::try_issue(
-                        stream.raw(),
-                        self.traced_arena(page),
-                        (true, true),
-                        false,
-                        0,
-                    )?;
-                }
+            if trace_issues && !cleared_pages.is_empty() {
+                let fills: Vec<platform::trace::IssueOp> = cleared_pages
+                    .iter()
+                    .map(|page| platform::trace::IssueOp {
+                        range: self.traced_arena(page),
+                        write: true,
+                        fill: true,
+                        moved: false,
+                        lease: 0,
+                    })
+                    .collect();
+                platform::trace::try_issue_batch(stream.raw(), &fills)?;
             }
 
             // One fill per run of consecutive page indices of a class: a block's pages lie side by
@@ -873,21 +877,24 @@ impl KvCacheMemory {
         // The memory trace states each entry written, naming the unit its block's pages lie in.
         if let Some(stream) = stream
             && platform::trace::wants("entry")
+            && !held.is_empty()
         {
             let unit_bytes = self.arena.unit_bytes();
-            for change in &held {
-                let unit = change
-                    .pages
-                    .as_ref()
-                    .and_then(|pages| pages.first())
-                    .map(|page| self.arena.address((page.offset / unit_bytes) * unit_bytes));
-                platform::trace::try_entry(
-                    stream.raw(),
-                    self.arena.address(0),
-                    (change.class, change.slot, change.position),
-                    unit,
-                )?;
-            }
+            let entries: Vec<platform::trace::EntryWrite> = held
+                .iter()
+                .map(|change| {
+                    let unit = change
+                        .pages
+                        .as_ref()
+                        .and_then(|pages| pages.first())
+                        .map(|page| self.arena.address((page.offset / unit_bytes) * unit_bytes));
+                    platform::trace::EntryWrite {
+                        entry: (change.class, change.slot, change.position),
+                        unit,
+                    }
+                })
+                .collect();
+            platform::trace::try_entry_batch(stream.raw(), self.arena.address(0), &entries)?;
         }
         self.tables.apply(&held, stream)
     }
@@ -1355,6 +1362,7 @@ impl KvCacheMemory {
         let tokens = rows.tokens();
         let mut seen_blocks: HashSet<(u32, u8, u32)> = HashSet::new();
         let mut seen_pages: HashSet<u64> = HashSet::new();
+        let mut issue_ops: Vec<platform::trace::IssueOp> = Vec::new();
 
         for call in &rows.calls {
             let Ok(class) = u8::try_from(call.cache_group) else {
@@ -1395,9 +1403,21 @@ impl KvCacheMemory {
                     let range = self.traced_arena(page);
                     seen_pages.insert(page.offset);
                     if writable {
-                        platform::trace::try_issue(stream.raw(), range, (true, false), false, 0)?;
+                        issue_ops.push(platform::trace::IssueOp {
+                            range,
+                            write: true,
+                            fill: false,
+                            moved: false,
+                            lease: 0,
+                        });
                     }
-                    platform::trace::try_issue(stream.raw(), range, (false, false), false, 0)?;
+                    issue_ops.push(platform::trace::IssueOp {
+                        range,
+                        write: false,
+                        fill: false,
+                        moved: false,
+                        lease: 0,
+                    });
                 }
             }
 
@@ -1413,26 +1433,40 @@ impl KvCacheMemory {
                     for page in pages {
                         let range = self.traced_arena(page);
                         seen_pages.insert(page.offset);
-                        platform::trace::try_issue(stream.raw(), range, (true, false), false, 0)?;
-                        platform::trace::try_issue(stream.raw(), range, (false, false), false, 0)?;
+                        issue_ops.push(platform::trace::IssueOp {
+                            range,
+                            write: true,
+                            fill: false,
+                            moved: false,
+                            lease: 0,
+                        });
+                        issue_ops.push(platform::trace::IssueOp {
+                            range,
+                            write: false,
+                            fill: false,
+                            moved: false,
+                            lease: 0,
+                        });
                     }
                 }
             }
 
             if let Some(pending) = self.pending_reads.remove(&(call.slot, class)) {
+                issue_ops.reserve(pending.len());
                 for page in pending {
                     if seen_pages.insert(page.offset) {
-                        platform::trace::try_issue(
-                            stream.raw(),
-                            self.traced_arena(&page),
-                            (false, false),
-                            false,
-                            0,
-                        )?;
+                        issue_ops.push(platform::trace::IssueOp {
+                            range: self.traced_arena(&page),
+                            write: false,
+                            fill: false,
+                            moved: false,
+                            lease: 0,
+                        });
                     }
                 }
             }
         }
+        platform::trace::try_issue_batch(stream.raw(), &issue_ops)?;
         Ok(())
     }
 }

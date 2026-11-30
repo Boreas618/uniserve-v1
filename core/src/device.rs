@@ -318,6 +318,14 @@ pub struct DeviceModel {
     observed: Vec<usize>,
     /// Unended uses (compacted on `Observe`), each paired with its use number.
     live_uses: Vec<(usize, UseRecord)>,
+    /// Per range, first unended use touching that range (inline, zero heap allocation for the
+    /// common single-use case; cleared on `Observe` via `active_ranges`).
+    range_first: Vec<Option<(usize, UseRecord)>>,
+    /// Per range, overflow unended uses when two or more live uses touch the same range
+    /// simultaneously (empty `Vec::new()` with zero allocation otherwise).
+    range_extra: Vec<Vec<(usize, UseRecord)>>,
+    /// Ranges whose `range_first` or `range_extra` may be non-empty, swept and emptied on `Observe`.
+    active_ranges: Vec<usize>,
     /// Total uses issued (`spec_uses().len()`).
     uses_len: usize,
     /// Unforgotten points (`PointRecord` dropped by `forget_point`).
@@ -1491,6 +1499,14 @@ impl DeviceModel {
         )
         &&& pending_waits_valid(self.pending_items@, self.ghost_points@)
         &&& uses_compacted(self.live_uses@, self.uses_len, self.ghost_uses@, self.observed@)
+        &&& range_uses_compacted(
+            self.range_first@,
+            self.range_extra@,
+            self.active_ranges@,
+            self.ghost_uses@,
+            self.observed@,
+            self.ranges@.len(),
+        )
         &&& points_compacted(
             self.live_points,
             self.points_len,
@@ -1983,6 +1999,139 @@ spec fn uses_compacted(
     &&& forall|a: int| #![trigger ghost_uses[a]]
         0 <= a < ghost_uses.len() && !ended(ghost_uses, observed, a) ==>
             exists|i: int| 0 <= i < live_uses.len() && (#[trigger] live_uses[i]).0 == a
+}
+
+/// Per-range live-use index: every inline or overflow entry matches `ghost_uses` and belongs to
+/// its range, every unended use appears in its range's inline slot or overflow bucket, and every
+/// `active_ranges` index is in range.
+#[verifier::opaque]
+spec fn range_uses_compacted(
+    range_first: Seq<Option<(usize, UseRecord)>>,
+    range_extra: Seq<Vec<(usize, UseRecord)>>,
+    active_ranges: Seq<usize>,
+    ghost_uses: Seq<UseRecord>,
+    observed: Seq<usize>,
+    ranges_len: nat,
+) -> bool {
+    &&& range_first.len() == ranges_len
+    &&& range_extra.len() == ranges_len
+    &&& forall|x: int| 0 <= x < range_first.len() ==> match #[trigger] range_first[x] {
+        Some(entry) => (entry.0 as int) < ghost_uses.len()
+            && entry.1 == ghost_uses[entry.0 as int]
+            && entry.1.range == x,
+        None => true,
+    }
+    &&& forall|x: int, k: int| 0 <= x < range_extra.len() && 0 <= k < (#[trigger] range_extra[x])@.len() ==> {
+        let entry = #[trigger] range_extra[x]@[k];
+        &&& (entry.0 as int) < ghost_uses.len()
+        &&& entry.1 == ghost_uses[entry.0 as int]
+        &&& entry.1.range == x
+    }
+    &&& forall|a: int| #![trigger ghost_uses[a]]
+        0 <= a < ghost_uses.len() && !ended(ghost_uses, observed, a) ==> {
+            let x = ghost_uses[a].range as int;
+            &&& 0 <= x < range_first.len()
+            &&& (match range_first[x] {
+                    Some(entry) => entry.0 == a,
+                    None => false,
+                }
+                || exists|k: int| 0 <= k < range_extra[x]@.len() && (#[trigger] range_extra[x]@[k]).0 == a)
+        }
+    &&& forall|j: int| 0 <= j < active_ranges.len() ==> (#[trigger] active_ranges[j] as int) < range_first.len()
+}
+
+proof fn lemma_range_uses_push(
+    old_first: Seq<Option<(usize, UseRecord)>>,
+    old_extra: Seq<Vec<(usize, UseRecord)>>,
+    old_active: Seq<usize>,
+    old_uses: Seq<UseRecord>,
+    new_first: Seq<Option<(usize, UseRecord)>>,
+    new_extra: Seq<Vec<(usize, UseRecord)>>,
+    new_active: Seq<usize>,
+    observed: Seq<usize>,
+    ranges_len: nat,
+    x: usize,
+    number: usize,
+    use_: UseRecord,
+)
+    requires
+        range_uses_compacted(old_first, old_extra, old_active, old_uses, observed, ranges_len),
+        (x as int) < ranges_len,
+        number as nat == old_uses.len(),
+        use_.range == x,
+        new_first.len() == ranges_len,
+        new_extra.len() == ranges_len,
+        forall|j: int| 0 <= j < new_active.len() ==> (#[trigger] new_active[j] as int) < ranges_len,
+        if old_first[x as int] is None {
+            new_first == old_first.update(x as int, Some((number, use_))) && new_extra == old_extra
+        } else {
+            new_first == old_first
+                && new_extra[x as int]@ == old_extra[x as int]@.push((number, use_))
+                && forall|rx: int| 0 <= rx < ranges_len && rx != x as int ==> new_extra[rx] == old_extra[rx]
+        },
+    ensures
+        range_uses_compacted(new_first, new_extra, new_active, old_uses.push(use_), observed, ranges_len),
+{
+    reveal(range_uses_compacted);
+    let new_uses = old_uses.push(use_);
+    assert forall|rx: int| 0 <= rx < new_first.len() implies match #[trigger] new_first[rx] {
+        Some(entry) => (entry.0 as int) < new_uses.len()
+            && entry.1 == new_uses[entry.0 as int]
+            && entry.1.range == rx,
+        None => true,
+    } by {
+        if !(old_first[x as int] is None && rx == x as int) {
+            assert(new_first[rx] == old_first[rx]);
+        }
+    };
+    assert forall|rx: int, k: int|
+        0 <= rx < new_extra.len() && 0 <= k < (#[trigger] new_extra[rx])@.len() implies {
+            let entry = #[trigger] new_extra[rx]@[k];
+            &&& (entry.0 as int) < new_uses.len()
+            &&& entry.1 == new_uses[entry.0 as int]
+            &&& entry.1.range == rx
+        } by {
+        if old_first[x as int] is Some && rx == x as int && k == old_extra[x as int]@.len() {
+            assert(new_extra[rx]@[k] == (number, use_));
+        } else {
+            assert(new_extra[rx]@[k] == old_extra[rx]@[k]);
+        }
+    };
+    assert forall|a: int| #![trigger new_uses[a]]
+        0 <= a < new_uses.len() && !ended(new_uses, observed, a) implies {
+            let rx = new_uses[a].range as int;
+            &&& 0 <= rx < new_first.len()
+            &&& (match new_first[rx] {
+                    Some(entry) => entry.0 == a,
+                    None => false,
+                }
+                || exists|k: int| 0 <= k < new_extra[rx]@.len() && (#[trigger] new_extra[rx]@[k]).0 == a)
+        } by {
+        if a == number as int {
+            if old_first[x as int] is None {
+                assert(new_first[x as int] == Some((number, use_)));
+            } else {
+                let k = old_extra[x as int]@.len() as int;
+                assert(new_extra[x as int]@[k].0 == number);
+            }
+        } else {
+            assert(new_uses[a] == old_uses[a]);
+            let rx = old_uses[a].range as int;
+            if let Some(entry) = old_first[rx] {
+                if entry.0 == a {
+                    assert(new_first[rx] == old_first[rx]);
+                } else {
+                    let k = choose|k: int|
+                        0 <= k < old_extra[rx]@.len() && (#[trigger] old_extra[rx]@[k]).0 == a;
+                    assert(new_extra[rx]@[k] == old_extra[rx]@[k]);
+                }
+            } else {
+                let k = choose|k: int|
+                    0 <= k < old_extra[rx]@.len() && (#[trigger] old_extra[rx]@[k]).0 == a;
+                assert(new_extra[rx]@[k] == old_extra[rx]@[k]);
+            }
+        }
+    };
 }
 
 /// `live_points` holds every unforgotten point in `0..points_len`, matching `ghost_points`, and
@@ -2851,6 +3000,34 @@ proof fn lemma_bounds(m: DeviceModel)
                 None => true,
             }
         },
+        m.range_first@.len() == m.ranges@.len(),
+        m.range_extra@.len() == m.ranges@.len(),
+        forall|x: int| 0 <= x < m.range_first@.len() ==> match #[trigger] m.range_first@[x] {
+            Some(entry) => {
+                &&& (entry.0 as int) < m.spec_uses().len()
+                &&& entry.1 == m.spec_uses()[entry.0 as int]
+                &&& entry.1.stream < m.spec_items().len()
+                &&& entry.1.range == x
+                &&& match entry.1.rank {
+                    Some(r) => r < m.reported@.len(),
+                    None => true,
+                }
+            },
+            None => true,
+        },
+        forall|x: int, k: int|
+            0 <= x < m.range_extra@.len() && 0 <= k < (#[trigger] m.range_extra@[x])@.len() ==> {
+                let entry = #[trigger] m.range_extra@[x]@[k];
+                &&& (entry.0 as int) < m.spec_uses().len()
+                &&& entry.1 == m.spec_uses()[entry.0 as int]
+                &&& entry.1.stream < m.spec_items().len()
+                &&& entry.1.range == x
+                &&& match entry.1.rank {
+                    Some(r) => r < m.reported@.len(),
+                    None => true,
+                }
+            },
+        forall|j: int| 0 <= j < m.active_ranges@.len() ==> (#[trigger] m.active_ranges@[j] as int) < m.range_first@.len(),
         forall|p: usize| #[trigger] m.live_points.dom_spec().contains(p) ==> {
             let rec = m.live_points.map_view()[p];
             &&& (p as int) < m.spec_points().len()
@@ -2886,6 +3063,7 @@ proof fn lemma_bounds(m: DeviceModel)
     reveal(dtbl_passed);
     reveal(items_compacted);
     reveal(uses_compacted);
+    reveal(range_uses_compacted);
     reveal(points_compacted);
     reveal(leases_compacted);
     reveal(table_refs_valid);
@@ -2910,6 +3088,40 @@ proof fn lemma_bounds(m: DeviceModel)
     } by {
         let u = m.live_uses@[i].0 as int;
         assert(m.spec_uses()[u] == m.live_uses@[i].1);
+    };
+    assert forall|x: int| 0 <= x < m.range_first@.len() implies match #[trigger] m.range_first@[x] {
+        Some(entry) => {
+            &&& (entry.0 as int) < m.spec_uses().len()
+            &&& entry.1 == m.spec_uses()[entry.0 as int]
+            &&& entry.1.stream < m.spec_items().len()
+            &&& entry.1.range == x
+            &&& match entry.1.rank {
+                Some(r) => r < m.reported@.len(),
+                None => true,
+            }
+        },
+        None => true,
+    } by {
+        if let Some(entry) = m.range_first@[x] {
+            let u = entry.0 as int;
+            assert(m.spec_uses()[u] == entry.1);
+        }
+    };
+    assert forall|x: int, k: int|
+        0 <= x < m.range_extra@.len() && 0 <= k < (#[trigger] m.range_extra@[x])@.len() implies {
+            let entry = #[trigger] m.range_extra@[x]@[k];
+            &&& (entry.0 as int) < m.spec_uses().len()
+            &&& entry.1 == m.spec_uses()[entry.0 as int]
+            &&& entry.1.stream < m.spec_items().len()
+            &&& entry.1.range == x
+            &&& match entry.1.rank {
+                Some(r) => r < m.reported@.len(),
+                None => true,
+            }
+        } by {
+        let entry = m.range_extra@[x]@[k];
+        let u = entry.0 as int;
+        assert(m.spec_uses()[u] == entry.1);
     };
     assert forall|p: usize| #[trigger] m.live_points.dom_spec().contains(p) implies {
         let rec = m.live_points.map_view()[p];
@@ -4601,6 +4813,8 @@ impl DeviceModel {
         }
 
         let mut ranges: Vec<RangeRecord> = Vec::new();
+        let mut range_first: Vec<Option<(usize, UseRecord)>> = Vec::new();
+        let mut range_extra: Vec<Vec<(usize, UseRecord)>> = Vec::new();
         let mut x = 0;
         while x < direct.len()
             invariant
@@ -4614,6 +4828,10 @@ impl DeviceModel {
                         written: None,
                     },
                 ),
+                range_first@.len() == x,
+                forall|k: int| 0 <= k < x ==> #[trigger] range_first@[k] is None,
+                range_extra@.len() == x,
+                forall|k: int| 0 <= k < x ==> (#[trigger] range_extra@[k])@.len() == 0,
             decreases direct@.len() - x,
         {
             let leased = direct[x];
@@ -4623,6 +4841,8 @@ impl DeviceModel {
                 epoch: 0,
                 written: None,
             });
+            range_first.push(None);
+            range_extra.push(Vec::new());
             x += 1;
             proof {
                 assert(ranges@ =~= Seq::new(
@@ -4709,6 +4929,9 @@ impl DeviceModel {
             horizon,
             observed,
             live_uses: Vec::new(),
+            range_first,
+            range_extra,
+            active_ranges: Vec::new(),
             uses_len: 0,
             live_points: DenseMap::new(),
             points_len: 0,
@@ -4770,6 +4993,7 @@ impl DeviceModel {
             reveal(items_compacted);
             reveal(pending_waits_valid);
             reveal(uses_compacted);
+            reveal(range_uses_compacted);
             reveal(points_compacted);
             reveal(leases_compacted);
             reveal(table_refs_valid);
@@ -4846,6 +5070,96 @@ impl DeviceModel {
         }
     }
 
+    /// The order rule's scan for a use on stream `s` of range `x` (writing if `w`): the number of
+    /// an unended use of `x` on another stream, one of the two writing, that `s` is not ordered
+    /// after (`None` when every such use is known). Reads only the per-range live index, so the
+    /// scan costs the live uses of `x`, not every live use.
+    fn unordered_use(&self, s: usize, x: usize, w: bool) -> (found: Option<usize>)
+        requires
+            self.inv(),
+            s < self.spec_items().len(),
+            x < self.ranges@.len(),
+        ensures
+            match found {
+                Some(a) => {
+                    &&& (a as int) < self.spec_uses().len()
+                    &&& self.spec_uses()[a as int].stream != s
+                    &&& self.spec_uses()[a as int].range == x
+                    &&& (self.spec_uses()[a as int].write || w)
+                    &&& !self.spec_known(s as int, a as int)
+                },
+                None => forall|a: int|
+                    0 <= a < self.spec_uses().len()
+                        && self.spec_uses()[a].stream != s
+                        && self.spec_uses()[a].range == x
+                        && (self.spec_uses()[a].write || w) ==> self.spec_known(s as int, a),
+            },
+    {
+        proof {
+            lemma_bounds(*self);
+        }
+        if let Some((id, other)) = self.range_first[x] {
+            if other.stream != s && other.range == x && (other.write || w) && !self.known(s, other) {
+                proof {
+                    assert(self.spec_uses()[id as int] == other);
+                }
+                return Some(id);
+            }
+        }
+        let mut i = 0;
+        while i < self.range_extra[x].len()
+            invariant
+                self.inv(),
+                s < self.spec_items().len(),
+                x < self.ranges@.len(),
+                self.range_first@.len() == self.ranges@.len(),
+                self.range_extra@.len() == self.ranges@.len(),
+                i <= self.range_extra@[x as int]@.len(),
+                forall|k: int|
+                    0 <= k < i && (#[trigger] self.range_extra@[x as int]@[k]).1.stream != s
+                        && self.range_extra@[x as int]@[k].1.range == x
+                        && (self.range_extra@[x as int]@[k].1.write || w) ==>
+                        self.spec_known(s as int, self.range_extra@[x as int]@[k].0 as int),
+            decreases self.range_extra@[x as int]@.len() - i,
+        {
+            proof {
+                lemma_bounds(*self);
+            }
+            let (id, other) = self.range_extra[x][i];
+            if other.stream != s && other.range == x && (other.write || w) && !self.known(s, other) {
+                proof {
+                    assert(self.spec_uses()[id as int] == other);
+                }
+                return Some(id);
+            }
+            i += 1;
+        }
+        proof {
+            reveal(range_uses_compacted);
+            assert forall|a: int|
+                0 <= a < self.spec_uses().len()
+                    && self.spec_uses()[a].stream != s
+                    && self.spec_uses()[a].range == x
+                    && (self.spec_uses()[a].write || w) implies self.spec_known(s as int, a) by {
+                if !self.spec_ended(a) {
+                    let in_first = match self.range_first@[x as int] {
+                        Some(entry) => entry.0 == a,
+                        None => false,
+                    };
+                    if in_first {
+                        assert(self.range_first@[x as int].unwrap().1 == self.spec_uses()[a]);
+                    } else {
+                        let k = choose|k: int|
+                            0 <= k < self.range_extra@[x as int]@.len()
+                                && (#[trigger] self.range_extra@[x as int]@[k]).0 == a;
+                        assert(self.range_extra@[x as int]@[k].1 == self.spec_uses()[a]);
+                    }
+                }
+            };
+        }
+        None
+    }
+
     #[verifier::loop_isolation(false)]
     fn issue(
         &mut self,
@@ -4907,45 +5221,8 @@ impl DeviceModel {
             return self.refuse(Rule::Unwritten);
         }
 
-        let ghost before = *self;
-        let mut i = 0;
-        while i < self.live_uses.len()
-            invariant
-                *self == before,
-                self.inv(),
-                s < self.spec_items().len(),
-                x < self.ranges@.len(),
-                i <= self.live_uses@.len(),
-                forall|k: int|
-                    0 <= k < i && (#[trigger] self.live_uses@[k]).1.stream != s && self.live_uses@[k].1.range == x
-                        && (self.live_uses@[k].1.write || w) ==> self.spec_known(s as int, self.live_uses@[k].0 as int),
-            decreases self.live_uses@.len() - i,
-        {
-            proof {
-                lemma_bounds(*self);
-            }
-            let (_id, other) = self.live_uses[i];
-            if other.stream != s && other.range == x && (other.write || w) && !self.known(s, other) {
-                proof {
-                    assert(self.spec_uses()[_id as int] == other);
-                    assert(!self.spec_known(s as int, _id as int));
-                }
-                return self.refuse(Rule::Order);
-            }
-            i += 1;
-        }
-        proof {
-            reveal(uses_compacted);
-            assert forall|a: int|
-                0 <= a < self.spec_uses().len()
-                    && self.spec_uses()[a].stream != s
-                    && self.spec_uses()[a].range == x
-                    && (self.spec_uses()[a].write || w) implies self.spec_known(s as int, a) by {
-                if !self.spec_ended(a) {
-                    let k = choose|k: int| 0 <= k < self.live_uses@.len() && (#[trigger] self.live_uses@[k]).0 == a;
-                    assert(self.live_uses@[k].1 == self.spec_uses()[a]);
-                }
-            };
+        if self.unordered_use(s, x, w).is_some() {
+            return self.refuse(Rule::Order);
         }
 
         let ghost pre = *self;
@@ -4969,6 +5246,16 @@ impl DeviceModel {
             tables: reads_tables,
         };
         self.live_uses.push((number, use_));
+        if self.range_first[x].is_none() {
+            if self.range_extra[x].is_empty() {
+                self.active_ranges.push(x);
+            }
+            self.range_first.set(x, Some((number, use_)));
+        } else {
+            let mut bucket = vec_replace(&mut self.range_extra, x, Vec::new());
+            bucket.push((number, use_));
+            self.range_extra.set(x, bucket);
+        }
         self.uses_len = number + 1;
         self.ghost_uses = Ghost(self.ghost_uses@.push(use_));
         if w && f {
@@ -5066,6 +5353,29 @@ impl DeviceModel {
                         assert(self.live_uses@[k] == pre.live_uses@[k]);
                     }
                 };
+            };
+            assert(range_uses_compacted(
+                self.range_first@,
+                self.range_extra@,
+                self.active_ranges@,
+                self.ghost_uses@,
+                self.observed@,
+                self.ranges@.len(),
+            )) by {
+                lemma_range_uses_push(
+                    pre.range_first@,
+                    pre.range_extra@,
+                    pre.active_ranges@,
+                    pre.ghost_uses@,
+                    self.range_first@,
+                    self.range_extra@,
+                    self.active_ranges@,
+                    self.observed@,
+                    self.ranges@.len(),
+                    x,
+                    number,
+                    use_,
+                );
             };
         }
     }
@@ -5604,6 +5914,9 @@ impl DeviceModel {
                 self.lost == pre.lost,
                 self.horizon == pre.horizon,
                 self.live_uses == pre.live_uses,
+                self.range_first == pre.range_first,
+                self.range_extra == pre.range_extra,
+                self.active_ranges == pre.active_ranges,
                 self.uses_len == pre.uses_len,
                 self.live_points == pre.live_points,
                 self.points_len == pre.points_len,
@@ -5673,6 +5986,9 @@ impl DeviceModel {
                 self.passed == pre.passed,
                 self.lost == pre.lost,
                 self.horizon == pre.horizon,
+                self.range_first == pre.range_first,
+                self.range_extra == pre.range_extra,
+                self.active_ranges == pre.active_ranges,
                 self.uses_len == pre.uses_len,
                 self.live_points == pre.live_points,
                 self.points_len == pre.points_len,
@@ -5737,8 +6053,298 @@ impl DeviceModel {
             }
         }
         proof {
+            reveal(range_uses_compacted);
+            reveal(uses_placed);
+            assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) implies {
+                    let rx = self.ghost_uses@[a].range as int;
+                    &&& 0 <= rx < self.range_first@.len()
+                    &&& (match self.range_first@[rx] {
+                            Some(entry) => entry.0 == a,
+                            None => false,
+                        }
+                        || exists|k: int|
+                            0 <= k < self.range_extra@[rx]@.len()
+                                && (#[trigger] self.range_extra@[rx]@[k]).0 == a)
+                } by {
+                assert(self.observed@[self.ghost_uses@[a].stream as int]
+                    >= pre.observed@[self.ghost_uses@[a].stream as int]);
+                assert(!ended(pre.ghost_uses@, pre.observed@, a));
+            };
+        }
+        // Compact out ended uses from every active range's inline slot and overflow bucket.
+        self.compact_range_uses();
+        proof {
             lemma_observe(pre, *self, p);
             reveal(uses_compacted);
+            reveal(range_uses_compacted);
+        }
+    }
+
+    /// Compacts ended uses out of every range's inline slot and overflow bucket listed in
+    /// `active_ranges`, keeping per-range live indices bounded by in-flight uses.
+    fn compact_range_uses(&mut self)
+        requires
+            old(self).observed@.len() == old(self).spec_items().len(),
+            forall|a: int| #![trigger old(self).ghost_uses@[a]]
+                0 <= a < old(self).ghost_uses@.len() ==> old(self).ghost_uses@[a].stream < old(self).observed@.len(),
+            range_uses_compacted(
+                old(self).range_first@,
+                old(self).range_extra@,
+                old(self).active_ranges@,
+                old(self).ghost_uses@,
+                old(self).observed@,
+                old(self).ranges@.len(),
+            ),
+        ensures
+            final(self).pending_items == old(self).pending_items,
+            final(self).items_len == old(self).items_len,
+            final(self).passed == old(self).passed,
+            final(self).lost == old(self).lost,
+            final(self).horizon == old(self).horizon,
+            final(self).observed == old(self).observed,
+            final(self).live_uses == old(self).live_uses,
+            final(self).uses_len == old(self).uses_len,
+            final(self).live_points == old(self).live_points,
+            final(self).points_len == old(self).points_len,
+            final(self).reported == old(self).reported,
+            final(self).live_leases == old(self).live_leases,
+            final(self).leases_len == old(self).leases_len,
+            final(self).ranges == old(self).ranges,
+            final(self).entry_streams == old(self).entry_streams,
+            final(self).stream_has_entries == old(self).stream_has_entries,
+            final(self).units == old(self).units,
+            final(self).tbl == old(self).tbl,
+            final(self).dtbl == old(self).dtbl,
+            final(self).tbl_refs == old(self).tbl_refs,
+            final(self).dtbl_refs == old(self).dtbl_refs,
+            final(self).twrites_len == old(self).twrites_len,
+            final(self).fault == old(self).fault,
+            final(self).outputs == old(self).outputs,
+            final(self).ghost_items == old(self).ghost_items,
+            final(self).ghost_uses == old(self).ghost_uses,
+            final(self).ghost_points == old(self).ghost_points,
+            final(self).ghost_forgotten == old(self).ghost_forgotten,
+            final(self).ghost_leases == old(self).ghost_leases,
+            final(self).ghost_twrites == old(self).ghost_twrites,
+            range_uses_compacted(
+                final(self).range_first@,
+                final(self).range_extra@,
+                final(self).active_ranges@,
+                final(self).ghost_uses@,
+                final(self).observed@,
+                final(self).ranges@.len(),
+            ),
+    {
+        proof {
+            reveal(range_uses_compacted);
+        }
+        let ghost n = self.observed@.len();
+        let mut r_idx: usize = 0;
+        while r_idx < self.active_ranges.len()
+            invariant
+                self.pending_items == old(self).pending_items,
+                self.items_len == old(self).items_len,
+                self.passed == old(self).passed,
+                self.lost == old(self).lost,
+                self.horizon == old(self).horizon,
+                self.observed == old(self).observed,
+                self.observed@.len() == n,
+                self.live_uses == old(self).live_uses,
+                self.uses_len == old(self).uses_len,
+                self.live_points == old(self).live_points,
+                self.points_len == old(self).points_len,
+                self.reported == old(self).reported,
+                self.live_leases == old(self).live_leases,
+                self.leases_len == old(self).leases_len,
+                self.ranges == old(self).ranges,
+                self.entry_streams == old(self).entry_streams,
+                self.stream_has_entries == old(self).stream_has_entries,
+                self.units == old(self).units,
+                self.tbl == old(self).tbl,
+                self.dtbl == old(self).dtbl,
+                self.tbl_refs == old(self).tbl_refs,
+                self.dtbl_refs == old(self).dtbl_refs,
+                self.twrites_len == old(self).twrites_len,
+                self.fault == old(self).fault,
+                self.outputs == old(self).outputs,
+                self.ghost_items == old(self).ghost_items,
+                self.ghost_uses == old(self).ghost_uses,
+                self.ghost_points == old(self).ghost_points,
+                self.ghost_forgotten == old(self).ghost_forgotten,
+                self.ghost_leases == old(self).ghost_leases,
+                self.ghost_twrites == old(self).ghost_twrites,
+                forall|a: int| #![trigger self.ghost_uses@[a]]
+                    0 <= a < self.ghost_uses@.len() ==> self.ghost_uses@[a].stream < n,
+                r_idx <= self.active_ranges@.len(),
+                self.range_first@.len() == self.ranges@.len(),
+                self.range_extra@.len() == self.ranges@.len(),
+                forall|j: int| 0 <= j < self.active_ranges@.len() ==>
+                    (#[trigger] self.active_ranges@[j] as int) < self.range_first@.len(),
+                forall|rx: int| 0 <= rx < self.range_first@.len() ==> match #[trigger] self.range_first@[rx] {
+                    Some(entry) => {
+                        &&& (entry.0 as int) < self.ghost_uses@.len()
+                        &&& entry.1 == self.ghost_uses@[entry.0 as int]
+                        &&& entry.1.range == rx
+                    },
+                    None => true,
+                },
+                forall|rx: int, k: int|
+                    0 <= rx < self.range_extra@.len() && 0 <= k < (#[trigger] self.range_extra@[rx])@.len() ==> {
+                        let entry = #[trigger] self.range_extra@[rx]@[k];
+                        &&& (entry.0 as int) < self.ghost_uses@.len()
+                        &&& entry.1 == self.ghost_uses@[entry.0 as int]
+                        &&& entry.1.range == rx
+                    },
+                forall|a: int| #![trigger self.ghost_uses@[a]]
+                    0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) ==> {
+                        let rx = self.ghost_uses@[a].range as int;
+                        &&& 0 <= rx < self.range_first@.len()
+                        &&& (match self.range_first@[rx] {
+                                Some(entry) => entry.0 == a,
+                                None => false,
+                            }
+                            || exists|k: int|
+                                0 <= k < self.range_extra@[rx]@.len()
+                                    && (#[trigger] self.range_extra@[rx]@[k]).0 == a)
+                    },
+            decreases self.active_ranges@.len() - r_idx,
+        {
+            let rx = self.active_ranges[r_idx];
+            if let Some((_fid, rec)) = self.range_first[rx] {
+                if rec.pos < self.observed[rec.stream] {
+                    let ghost prev_first = self.range_first@;
+                    proof {
+                        assert(prev_first[rx as int] == Some((_fid, rec)));
+                        assert(ended(self.ghost_uses@, self.observed@, _fid as int));
+                    }
+                    self.range_first.set(rx, None);
+                    proof {
+                        assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                            0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) implies {
+                                let r = self.ghost_uses@[a].range as int;
+                                &&& 0 <= r < self.range_first@.len()
+                                &&& (match self.range_first@[r] {
+                                        Some(entry) => entry.0 == a,
+                                        None => false,
+                                    }
+                                    || exists|k: int|
+                                        0 <= k < self.range_extra@[r]@.len()
+                                            && (#[trigger] self.range_extra@[r]@[k]).0 == a)
+                            } by {
+                            let r = self.ghost_uses@[a].range as int;
+                            if r == rx as int {
+                                assert(a != _fid as int);
+                                assert(prev_first[r] == Some((_fid, rec)));
+                                let k = choose|k: int|
+                                    0 <= k < self.range_extra@[r]@.len()
+                                        && (#[trigger] self.range_extra@[r]@[k]).0 == a;
+                                assert(self.range_extra@[r]@[k].0 == a);
+                            } else {
+                                assert(self.range_first@[r] == prev_first[r]);
+                            }
+                        };
+                    }
+                }
+            }
+            if !self.range_extra[rx].is_empty() {
+                let mut bucket = vec_replace(&mut self.range_extra, rx, Vec::new());
+                let ghost orig_bucket = bucket@;
+                let mut bi: usize = 0;
+                while bi < bucket.len()
+                    invariant
+                        self.observed == old(self).observed,
+                        self.observed@.len() == n,
+                        forall|a: int| #![trigger self.ghost_uses@[a]]
+                            0 <= a < self.ghost_uses@.len() ==> self.ghost_uses@[a].stream < n,
+                        bi <= bucket@.len(),
+                        forall|k: int| #![trigger bucket@[k]] 0 <= k < bucket@.len() ==> {
+                            &&& (bucket@[k].0 as int) < self.ghost_uses@.len()
+                            &&& bucket@[k].1 == self.ghost_uses@[bucket@[k].0 as int]
+                            &&& bucket@[k].1.range == rx
+                        },
+                        forall|a: int| #![trigger self.ghost_uses@[a]]
+                            0 <= a < self.ghost_uses@.len()
+                                && !ended(self.ghost_uses@, self.observed@, a)
+                                && (exists|k: int| 0 <= k < orig_bucket.len() && (#[trigger] orig_bucket[k]).0 == a) ==>
+                                exists|k: int| 0 <= k < bucket@.len() && (#[trigger] bucket@[k]).0 == a,
+                    decreases bucket@.len() - bi,
+                {
+                    let (_, rec) = bucket[bi];
+                    if rec.pos < self.observed[rec.stream] {
+                        let ghost old_bucket = bucket@;
+                        if let Some(last) = bucket.pop() {
+                            if bi < bucket.len() {
+                                bucket.set(bi, last);
+                            }
+                            proof {
+                                assert(ended(self.ghost_uses@, self.observed@, old_bucket[bi as int].0 as int));
+                                assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                                    0 <= a < self.ghost_uses@.len()
+                                        && !ended(self.ghost_uses@, self.observed@, a)
+                                        && (exists|k: int| 0 <= k < orig_bucket.len() && (#[trigger] orig_bucket[k]).0 == a) implies
+                                    exists|k: int| 0 <= k < bucket@.len() && (#[trigger] bucket@[k]).0 == a by {
+                                    let k = choose|k: int| 0 <= k < old_bucket.len() && (#[trigger] old_bucket[k]).0 == a;
+                                    assert(k != bi as int);
+                                    if k == old_bucket.len() - 1 {
+                                        assert(bi < bucket@.len());
+                                        assert(bucket@[bi as int] == last);
+                                        assert(bucket@[bi as int].0 == a);
+                                    } else {
+                                        assert(0 <= k < bucket@.len());
+                                        assert(bucket@[k] == old_bucket[k]);
+                                    }
+                                };
+                            }
+                        }
+                    } else {
+                        bi += 1;
+                    }
+                }
+                let ghost prev_extra = self.range_extra@;
+                self.range_extra.set(rx, bucket);
+                proof {
+                    assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                        0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) implies {
+                            let r = self.ghost_uses@[a].range as int;
+                            &&& 0 <= r < self.range_first@.len()
+                            &&& (match self.range_first@[r] {
+                                    Some(entry) => entry.0 == a,
+                                    None => false,
+                                }
+                                || exists|k: int|
+                                    0 <= k < self.range_extra@[r]@.len()
+                                        && (#[trigger] self.range_extra@[r]@[k]).0 == a)
+                        } by {
+                        let r = self.ghost_uses@[a].range as int;
+                        if r == rx as int {
+                            let in_first = match self.range_first@[r] {
+                                Some(entry) => entry.0 == a,
+                                None => false,
+                            };
+                            if !in_first {
+                                assert(self.range_extra@[r]@ == bucket@);
+                                let k = choose|k: int| 0 <= k < orig_bucket.len() && (#[trigger] orig_bucket[k]).0 == a;
+                                assert(orig_bucket[k].0 == a);
+                            }
+                        } else {
+                            assert(self.range_extra@[r] == prev_extra[r]);
+                        }
+                    };
+                }
+            }
+            if self.range_first[rx].is_none() && self.range_extra[rx].is_empty() {
+                if let Some(last) = self.active_ranges.pop() {
+                    if r_idx < self.active_ranges.len() {
+                        self.active_ranges.set(r_idx, last);
+                    }
+                }
+            } else {
+                r_idx += 1;
+            }
+        }
+        proof {
+            reveal(range_uses_compacted);
         }
     }
 
@@ -6527,12 +7133,61 @@ impl DeviceModel {
             written: None,
         };
         self.ranges.push(rec);
+        self.range_first.push(None);
+        self.range_extra.push(Vec::new());
         proof {
             reveal(uses_valid);
             reveal(leases_valid);
             reveal(ranges_valid);
             reveal(leased);
             reveal(sourced);
+            assert(range_uses_compacted(
+                self.range_first@,
+                self.range_extra@,
+                self.active_ranges@,
+                self.ghost_uses@,
+                self.observed@,
+                self.ranges@.len(),
+            )) by {
+                reveal(range_uses_compacted);
+                assert forall|rx: int| 0 <= rx < self.range_first@.len() implies match #[trigger] self.range_first@[rx] {
+                    Some(entry) => (entry.0 as int) < self.ghost_uses@.len()
+                        && entry.1 == self.ghost_uses@[entry.0 as int]
+                        && entry.1.range == rx,
+                    None => true,
+                } by {
+                    if rx < pre.range_first@.len() {
+                        assert(self.range_first@[rx] == pre.range_first@[rx]);
+                    }
+                };
+                assert forall|rx: int, k: int|
+                    0 <= rx < self.range_extra@.len() && 0 <= k < (#[trigger] self.range_extra@[rx])@.len() implies {
+                        let entry = #[trigger] self.range_extra@[rx]@[k];
+                        &&& (entry.0 as int) < self.ghost_uses@.len()
+                        &&& entry.1 == self.ghost_uses@[entry.0 as int]
+                        &&& entry.1.range == rx
+                    } by {
+                    assert(rx < pre.range_extra@.len());
+                    assert(self.range_extra@[rx] == pre.range_extra@[rx]);
+                };
+                assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                    0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) implies {
+                        let rx = self.ghost_uses@[a].range as int;
+                        &&& 0 <= rx < self.range_first@.len()
+                        &&& (match self.range_first@[rx] {
+                                Some(entry) => entry.0 == a,
+                                None => false,
+                            }
+                            || exists|k: int|
+                                0 <= k < self.range_extra@[rx]@.len()
+                                    && (#[trigger] self.range_extra@[rx]@[k]).0 == a)
+                    } by {
+                    let rx = self.ghost_uses@[a].range as int;
+                    assert(rx < pre.range_first@.len());
+                    assert(self.range_first@[rx] == pre.range_first@[rx]);
+                    assert(self.range_extra@[rx] == pre.range_extra@[rx]);
+                };
+            };
             assert(self.spec_ranges() == pre.spec_ranges().push(rec));
             assert(uses_valid(self.spec_uses(), self.spec_ranges(), self.spec_reported(), self.spec_leases())) by {
                 assert forall|u: int| #![trigger self.spec_uses()[u]] 0 <= u < self.spec_uses().len() implies
@@ -6869,6 +7524,9 @@ impl DeviceModel {
                 self.lost == pre.lost,
                 self.observed == pre.observed,
                 self.live_uses == pre.live_uses,
+                self.range_first == pre.range_first,
+                self.range_extra == pre.range_extra,
+                self.active_ranges == pre.active_ranges,
                 self.uses_len == pre.uses_len,
                 self.live_points == pre.live_points,
                 self.points_len == pre.points_len,
@@ -6949,6 +7607,9 @@ impl DeviceModel {
                 self.lost == pre.lost,
                 self.observed == pre.observed,
                 self.live_uses == pre.live_uses,
+                self.range_first == pre.range_first,
+                self.range_extra == pre.range_extra,
+                self.active_ranges == pre.active_ranges,
                 self.uses_len == pre.uses_len,
                 self.points_len == pre.points_len,
                 self.reported == pre.reported,
@@ -7061,6 +7722,37 @@ impl DeviceModel {
                     assert(!ended(pre.ghost_uses@, pre.observed@, a));
                     let j = choose|j: int| 0 <= j < pre.live_uses@.len() && (#[trigger] pre.live_uses@[j]).0 == a;
                     assert(self.live_uses@[j] == pre.live_uses@[j]);
+                };
+            };
+            assert(range_uses_compacted(
+                self.range_first@,
+                self.range_extra@,
+                self.active_ranges@,
+                self.ghost_uses@,
+                self.observed@,
+                self.ranges@.len(),
+            )) by {
+                reveal(range_uses_compacted);
+                reveal(uses_placed);
+                assert forall|a: int| #![trigger self.ghost_uses@[a]]
+                    0 <= a < self.ghost_uses@.len() && !ended(self.ghost_uses@, self.observed@, a) implies {
+                        let rx = self.ghost_uses@[a].range as int;
+                        &&& 0 <= rx < self.range_first@.len()
+                        &&& (match self.range_first@[rx] {
+                                Some(entry) => entry.0 == a,
+                                None => false,
+                            }
+                            || exists|j: int|
+                                0 <= j < self.range_extra@[rx]@.len()
+                                    && (#[trigger] self.range_extra@[rx]@[j]).0 == a)
+                    } by {
+                    assert(pre.ghost_uses@[a] == self.ghost_uses@[a]);
+                    assert(self.observed@[self.ghost_uses@[a].stream as int]
+                        == pre.observed@[self.ghost_uses@[a].stream as int]);
+                    assert(!ended(pre.ghost_uses@, pre.observed@, a));
+                    let rx = self.ghost_uses@[a].range as int;
+                    assert(self.range_first@[rx] == pre.range_first@[rx]);
+                    assert(self.range_extra@[rx] == pre.range_extra@[rx]);
                 };
             };
             assert(points_compacted(self.live_points, self.points_len, self.ghost_points@, self.ghost_forgotten@)) by {
