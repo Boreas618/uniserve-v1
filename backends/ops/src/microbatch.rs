@@ -92,7 +92,7 @@ pub fn interleave<T, E: From<Error>>(
                 reason: "a part of a cut step is cut again".to_owned(),
             }));
         }
-        state.order = Some(Order::new(parts, stream.as_ref())?);
+        state.order = Some(Box::new(Order::new(parts, stream.as_ref())?));
     }
 
     let allocator = context.allocator();
@@ -143,34 +143,24 @@ pub(crate) fn refuse_started(collective: &'static str) -> Result<()> {
     })
 }
 
-/// Refuses a graph break inside a cut step's parts: a break ends the capture's segment, which
-/// the parts' branches of the graph are not joined in.
-pub(crate) fn refuse_break() -> Result<()> {
-    let active = context::installed().is_some_and(|context| context.state().order.is_some());
-    if !active {
-        return Ok(());
-    }
-
-    Err(Error::Break(
-        "a graph break inside a cut step's part, whose branches of the graph a segment cannot end"
-            .into(),
-    ))
-}
-
 /// Runs `step` on the order of the context installed on the thread, holding its state's lock for
 /// that alone.
 fn with_order<T>(step: impl FnOnce(&mut Order) -> Result<T>) -> Result<T> {
     let context = context::current("a cut step")?;
     let mut state = context.state();
-    let order = state.order.as_mut().ok_or_else(|| Error::Collective {
-        collective: "interleave",
-        problem: "no cut step's parts are being computed".to_owned(),
-    })?;
+    let order = state
+        .order
+        .as_mut()
+        .and_then(|order| order.downcast_mut::<Order>())
+        .ok_or_else(|| Error::Collective {
+            collective: "interleave",
+            problem: "no cut step's parts are being computed".to_owned(),
+        })?;
     step(order)
 }
 
 /// The order of a cut step's parts while they compute (module documentation).
-pub(crate) struct Order {
+struct Order {
     /// The parts of the step.
     parts: usize,
     /// The part whose forward is being computed.

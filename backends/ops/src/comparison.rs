@@ -36,25 +36,11 @@ use platform::{DevicePtr, Lease, PinnedBuffer, Stream};
 use tensor::DType;
 
 use crate::Operand;
-use crate::abi;
 use crate::allocator::ALIGNMENT;
-use crate::kernel::Packages;
+pub(crate) use crate::kernel::DIFFERENCES_AREA;
+use crate::kernel::{DIFFERENCE_BYTES, PENDING_PAIRS, Packages, whole_bytes};
+pub use crate::kernel::shadow_bytes as bytes;
 use crate::{Error, Result, context};
-
-/// The bytes one pair's difference takes: two FP32 numbers, the largest difference and the
-/// reference's largest magnitude (`difference`).
-const DIFFERENCE_BYTES: u64 = 8;
-
-/// The pairs whose differences a comparison's region holds at its start until they are read:
-/// the `difference` launches of a diagnostic forward's compared calls write there one after
-/// another, and the host reads them all with one copy and one wait at the forward's end
-/// ([`Comparison::finish`]), or earlier when this many pairs are pending. A diagnostic forward of
-/// Qwen3.6-35B-A3B compares 120 calls of at most three tensors each.
-const PENDING_PAIRS: u64 = 4096;
-
-/// The bytes at the start of a comparison's region its pending differences take
-/// ([`PENDING_PAIRS`]); a call's shadow outputs are carved after them.
-pub(crate) const DIFFERENCES_AREA: u64 = DIFFERENCE_BYTES * PENDING_PAIRS;
 
 /// What a diagnostic forward compared: its compared calls, the largest difference among them,
 /// and the function whose call differed most (`NaN` and that function when a call's output was
@@ -783,19 +769,6 @@ impl std::fmt::Debug for Comparison {
 /// each from an [`ALIGNMENT`] boundary: what a profile run records of every call, which sizes
 /// the region. A tensor of elements of no
 /// whole-byte size is never lent and takes none.
-pub fn bytes<'o>(written: impl IntoIterator<Item = &'o Operand>) -> u64 {
-    let (end, pairs) = written
-        .into_iter()
-        .filter_map(|real| whole_bytes(real).ok())
-        .fold((0_u64, 0_u64), |(end, pairs), bytes| {
-            (end.next_multiple_of(ALIGNMENT) + bytes, pairs + 1)
-        });
-    match pairs {
-        0 => 0,
-        _ => DIFFERENCES_AREA + end,
-    }
-}
-
 impl context::Context {
     /// The comparison of an update's two sides the forwards under this context compute, or
     /// `None` outside a diagnostic forward ([`crate::comparison`]).
@@ -883,16 +856,6 @@ pub fn lock(comparison: &Mutex<Comparison>) -> std::sync::MutexGuard<'_, Compari
 }
 
 /// The bytes of `real`'s elements.
-fn whole_bytes(real: &Operand) -> Result<u64> {
-    let width = abi::bytes(real.dtype).ok_or_else(|| {
-        Error::Shape(format!(
-            "{} elements have no whole-byte size; a shadow output cannot address them",
-            abi::name(real.dtype)
-        ))
-    })?;
-    Ok(real.numel() * width)
-}
-
 /// A comparison's refusal of a call.
 fn refused(reason: String) -> Error {
     Error::Unsupported {

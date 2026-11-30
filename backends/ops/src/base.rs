@@ -1,13 +1,17 @@
 //! Foundational types of `ops`: errors, tolerances, deterministic region allocator, and execution hooks.
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error as StdError;
 use std::ffi::c_void;
 use std::fmt;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
-use platform::{Lease, Stream};
+use platform::nccl::Communicator;
+use platform::{Capture, CaptureMode, CaptureStatus, Event, EventFlags, Graph, Keeper, Lease, Stream};
 use tensor::{DType, DeviceLocation, Tensor};
 
 /// A failure of an operator, a launch, or a tensor operation on the device.
@@ -1249,5 +1253,572 @@ impl ExpertLoad {
     /// The counters of the routed layer at module path `module`, when the load holds them.
     pub fn layer(&self, module: &str) -> Option<&Tensor> {
         self.layers.get(module)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Thread-local graph capture session and lease retention
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// The capture in progress on this thread, or none.
+    static SESSION: RefCell<Option<CaptureSession>> = const { RefCell::new(None) };
+}
+
+/// One capture in progress on the current thread: the segment being captured, the segments already
+/// ended at graph breaks, and the leases of every memory range the captured work addresses.
+pub(crate) struct CaptureSession {
+    stream: Stream,
+    /// The driver's capture of the current segment; `None` once a failure ended it.
+    capture: Option<Capture>,
+    /// The segments a graph break ended, each with the break's host work.
+    ended: Vec<(Graph, HostWork)>,
+    /// The leases held ([`hold`]), one per owner, which the recording keeps.
+    leases: Vec<Lease>,
+    owners: std::collections::HashSet<usize>,
+}
+
+/// Completed segments and retained leases returned by [`CaptureSession::finish`].
+pub(crate) type FinishedCapture = (Graph, Vec<(Graph, HostWork)>, Vec<Lease>);
+
+impl CaptureSession {
+    /// Records `lease` once per owner so the resulting recording keeps its memory mapped.
+    pub(crate) fn hold(&mut self, lease: &Lease) {
+        if self.owners.insert(lease.id()) {
+            self.leases.push(lease.clone());
+        }
+    }
+
+    /// Installs a new capture session on the current thread, returning `false` if one is already
+    /// active.
+    pub(crate) fn install(stream: Stream, capture: Capture, region: Option<&Lease>) -> bool {
+        SESSION.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_some() {
+                return false;
+            }
+            let mut session = Self {
+                stream,
+                capture: Some(capture),
+                ended: Vec::new(),
+                leases: Vec::new(),
+                owners: std::collections::HashSet::new(),
+            };
+            if let Some(region) = region {
+                session.hold(region);
+            }
+            *slot = Some(session);
+            true
+        })
+    }
+
+    /// Takes the active capture session from the current thread, if any.
+    pub(crate) fn take() -> Option<Self> {
+        SESSION.with(|slot| slot.borrow_mut().take())
+    }
+
+    /// Ends the final captured segment and returns `(last_graph, earlier_segments, held_leases)`.
+    pub(crate) fn finish(mut self) -> Result<FinishedCapture> {
+        let last = self
+            .capture
+            .take()
+            .ok_or_else(|| Error::Break("the capture ended before its forward did".into()))?
+            .end()?;
+        Ok((last, self.ended, self.leases))
+    }
+
+    /// Ends the current segment at a graph break stating `work`, and begins the next segment on
+    /// the same stream.
+    pub(crate) fn break_active(work: HostWork) -> Result<()> {
+        SESSION.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(session) => session.broken(work).map_err(Error::Platform),
+            None => Err(Error::Break(
+                "a graph break was stated on a thread that captures nothing".into(),
+            )),
+        })
+    }
+
+    fn broken(&mut self, work: HostWork) -> platform::Result<()> {
+        let Some(capture) = self.capture.take() else {
+            return Ok(());
+        };
+
+        self.ended.push((capture.end()?, work));
+        self.capture = Some(Capture::begin(&self.stream, CaptureMode::Relaxed)?);
+        Ok(())
+    }
+}
+
+/// Holds `lease` for the capture in progress on this thread, if any: the recording the capture
+/// makes keeps it until its last replay ended (`CudaRecording`). Outside a capture it does
+/// nothing. Every device operand a forward makes passes its lease here (`CudaStorage::operand`),
+/// and every launch its operands' (`kernel::hold_operand`).
+pub(crate) fn hold(lease: &Lease) {
+    SESSION.with(|session| {
+        if let Ok(mut session) = session.try_borrow_mut()
+            && let Some(session) = session.as_mut()
+        {
+            session.hold(lease);
+        }
+    });
+}
+
+/// The keeper of the capture in progress on this thread: what a copy or fill recorded into its
+/// graph gives its leases to ([`platform::Recording`]), which the recording the capture makes
+/// keeps until its last replay ended (`CudaRecording`).
+pub(crate) struct Captured(());
+
+impl Captured {
+    /// The keeper of this thread's capture.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when no capture is in progress on this thread: a copy recorded on a
+    /// stream another thread captures has no recording here to keep its leases.
+    pub(crate) fn current() -> Result<Self> {
+        if !capturing() {
+            return Err(platform::Error::InvalidArgument(
+                "a copy recorded into a graph needs the capture in progress on its thread".into(),
+            )
+            .into());
+        }
+        Ok(Self(()))
+    }
+}
+
+// SAFETY: the session of this thread's capture keeps every lease it accepts in the recording it
+// makes, which returns them only after its last replay ended.
+unsafe impl Keeper for Captured {
+    fn keep(&mut self, lease: Lease) -> platform::Result<()> {
+        SESSION.with(|session| match session.try_borrow_mut() {
+            Ok(mut session) => match session.as_mut() {
+                Some(session) => {
+                    session.hold(&lease);
+                    Ok(())
+                }
+                None => Err(platform::Error::InvalidArgument(
+                    "a copy recorded into a graph after its thread's capture ended".into(),
+                )),
+            },
+            Err(_) => Err(platform::Error::InvalidArgument(
+                "a copy recorded into a graph while its capture is in use".into(),
+            )),
+        })
+    }
+}
+
+/// Whether a capture is in progress on this thread.
+pub(crate) fn capturing() -> bool {
+    SESSION.with(|session| session.try_borrow().is_ok_and(|session| session.is_some()))
+}
+
+// ---------------------------------------------------------------------------
+// Collective group and step barrier
+// ---------------------------------------------------------------------------
+
+/// The priority of a group's side stream: the driver clamps it to the device's highest.
+///
+/// A started collective's kernels are small and everything on the forward's stream waits for
+/// them sooner or later, so they take an SM as soon as one frees instead of queueing behind a
+/// whole projection.
+const SIDE_PRIORITY: i32 = -5;
+
+/// How many started collectives a group keeps an end event for.
+///
+/// The events are taken in turn. A collective started after sixteen others that are not yet
+/// finished takes the first one's event again, and finishing the first then waits for the later
+/// one, which is later on the same side stream: the order still holds.
+const ENDS: usize = 16;
+
+
+/// Lock-free intra-process pre-launch step barrier aligning local TP ranks right before
+/// `cuGraphLaunch` to eliminate host-dispatch stagger at the first collective of each step.
+///
+/// Packs monotonic `(step + 1)` in the upper 56 bits and the arrived rank count in the lower 8
+/// bits, with a bounded 2 ms spin timeout so a diverging rank can never deadlock peers.
+pub struct StepBarrier {
+    ranks: u32,
+    state: AtomicU64,
+}
+
+impl StepBarrier {
+    /// Creates a barrier expecting `ranks` local participants per step.
+    #[must_use]
+    pub fn new(ranks: usize) -> Self {
+        Self {
+            ranks: u32::try_from(ranks.min(255)).unwrap_or(1),
+            state: AtomicU64::new(0),
+        }
+    }
+
+    /// Waits briefly until all local ranks reach `step` (or a newer step supersedes it).
+    pub fn arrive(&self, step: u64) {
+        if self.ranks <= 1 {
+            return;
+        }
+        let target = u64::from(self.ranks);
+        let tag_step = step.wrapping_add(1) & 0x00FF_FFFF_FFFF_FFFF;
+        let tag = tag_step << 8;
+
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            let cur_step = cur >> 8;
+            let next = if cur_step == tag_step {
+                cur.saturating_add(1)
+            } else if cur_step < tag_step {
+                tag | 1
+            } else {
+                return;
+            };
+            if self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if (next & 0xFF) >= target {
+                    return;
+                }
+                break;
+            }
+        }
+
+        // Spin tightly for up to 2 ms; normal TP4 host stagger is 50-500 us.
+        let deadline = Instant::now() + Duration::from_millis(2);
+        loop {
+            let cur = self.state.load(Ordering::Acquire);
+            if (cur >> 8) != tag_step || (cur & 0xFF) >= target {
+                return;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+    }
+}
+
+
+/// A rank's NCCL communicator, with the side stream its started collectives run on.
+///
+/// Execution creates one group per communicator and sets it on the contexts of the runners that
+/// share it ([`Context::set_group`]); a context beside one of them for a capture on another
+/// thread takes a group beside it ([`Group::beside`]), over the same communicator with a side
+/// stream of its own. The communicator may be called from one thread at a time,
+/// which the one worker thread of a device already keeps; the lock states it in the type, so
+/// that contexts sharing a group move to their device's thread with their runners.
+///
+/// Dropping the last group over a communicator leaks the communicator, as dropping a
+/// [`Communicator`] does: its owner destroys it in an orderly end with [`Group::destroy`].
+pub struct Group {
+    communicator: Arc<Mutex<Communicator>>,
+    /// The stream a started collective runs on, beside the forward's own, so a module's compute
+    /// overlaps the transfer. Inside a capture the events below make it a branch of the graph.
+    side: Stream,
+    /// Orders the side stream after what the forward's stream issued so far.
+    fork: Event,
+    /// The end of each started collective, which a forward's stream waits for.
+    ends: Vec<Event>,
+    /// The end event the next started collective takes, modulo [`ENDS`].
+    next: AtomicUsize,
+    /// How the group's members on this host meet before each collective launch outside a
+    /// capture ([`Group::with_meet`]); `None` for a group whose members need not.
+    meet: Option<Meet>,
+    /// Optional intra-process pre-launch step barrier aligning local ranks before `cuGraphLaunch`.
+    step_barrier: Option<Arc<StepBarrier>>,
+}
+
+impl Group {
+    /// The group of `communicator`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
+    pub fn new(communicator: Communicator) -> Result<Self> {
+        let side = Stream::with_priority(communicator.device(), SIDE_PRIORITY)?;
+
+        Ok(Self {
+            communicator: Arc::new(Mutex::new(communicator)),
+            side,
+            fork: Event::new(EventFlags::default()),
+            ends: (0..ENDS)
+                .map(|_| Event::new(EventFlags::default()))
+                .collect(),
+            next: AtomicUsize::new(0),
+            meet: None,
+            step_barrier: None,
+        })
+    }
+
+    /// Makes `count` streams of `device` at the priority of a group's side stream and leaves them
+    /// idle ([`Stream::reserve`]): the side streams of groups made beside serving later
+    /// ([`Group::beside`]) reuse them.
+    ///
+    /// # Errors
+    ///
+    /// When a stream cannot be created.
+    pub fn reserve_side_streams(device: platform::DeviceId, count: usize) -> Result<()> {
+        Ok(Stream::reserve(device, SIDE_PRIORITY, count)?)
+    }
+
+    /// Attaches a lock-free intra-process pre-launch step barrier to align local ranks before
+    /// `cuGraphLaunch`.
+    #[must_use]
+    pub fn with_step_barrier(mut self, barrier: Arc<StepBarrier>) -> Self {
+        self.step_barrier = Some(barrier);
+        self
+    }
+
+    /// Waits on this group's pre-launch step barrier (if configured) for step `step`.
+    pub fn sync_step(&self, step: u64) {
+        if let Some(barrier) = &self.step_barrier {
+            barrier.arrive(step);
+        }
+    }
+
+    /// The group whose members on this host call `meet` together before each collective launch
+    /// issued outside a capture that waits on its device for the other members (module
+    /// documentation): every launch of a group but a finish. Every member issues the group's
+    /// collectives in the same order and captures the same ones, so the `n`-th meeting of every
+    /// member is the same launch's.
+    #[must_use]
+    pub fn with_meet(self, meet: Meet) -> Self {
+        Self {
+            meet: Some(meet),
+            ..self
+        }
+    }
+
+    /// A group over the same communicator with a side stream and events of its own, and no
+    /// meeting: what a context beside one of this group's issues through
+    /// ([`Context::beside`]). Its started collectives join no stream of this group's, so a
+    /// capture on another thread records none of the work this group's forwards issue meanwhile,
+    /// and a captured launch holds no device, so it needs no meeting. The communicator's lock
+    /// keeps the two groups' calls apart.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Platform`] when the side stream cannot be created on the communicator's device.
+    pub fn beside(&self) -> Result<Self> {
+        let device = self.communicator().device();
+        let side = Stream::with_priority(device, SIDE_PRIORITY)?;
+
+        Ok(Self {
+            communicator: Arc::clone(&self.communicator),
+            side,
+            fork: Event::new(EventFlags::default()),
+            ends: (0..ENDS)
+                .map(|_| Event::new(EventFlags::default()))
+                .collect(),
+            next: AtomicUsize::new(0),
+            meet: None,
+            step_barrier: None,
+        })
+    }
+
+    /// This rank's index in the communicator and the communicator's member count.
+    pub(crate) fn place(&self) -> (u64, u64) {
+        let communicator = self.communicator();
+
+        // NCCL reports both as non-negative `int`s.
+        (
+            u64::try_from(communicator.rank()).unwrap_or(0),
+            u64::try_from(communicator.size()).unwrap_or(0),
+        )
+    }
+
+    /// The communicator, for one call: the collectives of this module, and the point-to-point
+    /// operations a runner issues on its own stream. A panic while it was held leaves nothing
+    /// half-issued that this type could repair, so a poisoned lock gives the communicator as it
+    /// stands.
+    pub fn communicator(&self) -> MutexGuard<'_, Communicator> {
+        self.communicator
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Destroys the group's communicator once its side stream completed
+    /// ([`Communicator::destroy`]), which releases what NCCL holds for it: its device buffers,
+    /// its proxy threads and the host shared memory its ranks on this host exchange through.
+    ///
+    /// The caller is the communicator's owner in an orderly end: every member destroys its own
+    /// after all work of the group retired, and every graph that captured one of its
+    /// collectives was destroyed before, since NCCL's destroy waits for those graphs. Each
+    /// member destroys without waiting for the others, which it need not meet.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] while a group beside this one ([`Group::beside`]) is still held,
+    /// which leaves the communicator to it; the side stream's or NCCL's failure, after which the
+    /// communicator's remaining resources are leaked.
+    pub fn destroy(self) -> Result<()> {
+        self.side.synchronize()?;
+
+        let communicator =
+            Arc::into_inner(self.communicator).ok_or_else(|| Error::Unsupported {
+                operation: "destroying a group's communicator",
+                reason: "a group beside it still holds the communicator".to_owned(),
+            })?;
+        let communicator = communicator
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        Ok(communicator.destroy()?)
+    }
+
+    /// Runs `issue` on the side stream, ordered after everything `stream` issued so far, and
+    /// returns the index of the event that marks its end.
+    pub(crate) fn start(
+        &self,
+        stream: &Stream,
+        issue: impl FnOnce(&Stream) -> Result<()>,
+    ) -> Result<usize> {
+        self.fork.record(stream)?;
+        self.side.wait_event(&self.fork)?;
+
+        issue(&self.side)?;
+
+        let end = self.next.fetch_add(1, Ordering::Relaxed) % ENDS;
+        self.ends[end].record(&self.side)?;
+        Ok(end)
+    }
+
+    /// Orders `stream` after the started collective `started`.
+    pub(crate) fn wait_started(&self, stream: &Stream, started: usize) -> Result<()> {
+        let end = self.ends.get(started).ok_or_else(|| Error::Collective {
+            collective: "finish",
+            problem: format!("{started} names no started collective"),
+        })?;
+        Ok(stream.wait_event(end)?)
+    }
+
+    /// Meets the other members of this group on the host before a collective launch on `stream`,
+    /// when the group states a meeting and `stream` is not being captured.
+    pub(crate) fn meet_host(&self, stream: &Stream) -> Result<()> {
+        match &self.meet {
+            Some(meet) if stream.capture_status()? == CaptureStatus::None => meet(),
+            _ => Ok(()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Started launches
+// ---------------------------------------------------------------------------
+
+/// The priority of a context's branch streams: the forward's own, so a started launch shares the
+/// device with the forward's kernels as any of them does.
+pub(crate) const BRANCH_PRIORITY: i32 = 0;
+
+/// How many streams a branch spreads its started launches over: as many as a forward has
+/// outstanding at once (a layer's hyper-connection spread beside its router or its attention's
+/// projections, a shared expert beside the routing), so started launches that are outstanding
+/// together never queue behind one another.
+pub const BRANCH_STREAMS: usize = 4;
+
+/// The streams a launching context's started launches run on beside its own
+/// ([`crate::compute::start`]), with the events that order them.
+///
+/// A started launch is issued on one of the branch's streams after everything the context's
+/// stream issued so far (`fork`), and the stream waits for its end when the launch is finished
+/// ([`crate::compute::finish`]). A launch reads only what the context's stream issued before it
+/// started, never what another started launch writes before that one is finished, so launches
+/// that are outstanding together are independent: each goes to the stream with the fewest
+/// outstanding launches, and they run at once beside the forward rather than one after another.
+/// Under a capture the events make each launch a branch of the captured graph that joins it again
+/// where it is finished; outside one they order the streams on the device. The branch is the
+/// context's alone: a context beside it or a rehearsal of it makes its own, so two forwards
+/// computing at once never share one.
+pub(crate) struct Branch {
+    sides: Vec<Stream>,
+    fork: Event,
+    ends: Vec<Event>,
+    /// Which end events are taken and by which side, and each side's outstanding launches.
+    held: Mutex<Held>,
+}
+
+/// The started launches a branch has not finished yet.
+struct Held {
+    /// For each end event, the side of the outstanding launch that took it.
+    ends: Vec<Option<usize>>,
+    /// For each side, its outstanding launches.
+    sides: Vec<usize>,
+}
+
+impl Branch {
+    /// A branch of [`BRANCH_STREAMS`] streams on `device`, taken from the idle streams the worker
+    /// reserved ([`Context::reserve_branch_streams`]) while any are left.
+    pub(crate) fn new(device: platform::DeviceId) -> Result<Self> {
+        Ok(Self {
+            sides: (0..BRANCH_STREAMS)
+                .map(|_| Stream::with_priority(device, BRANCH_PRIORITY))
+                .collect::<std::result::Result<_, _>>()?,
+            fork: Event::new(EventFlags::default()),
+            ends: (0..ENDS)
+                .map(|_| Event::new(EventFlags::default()))
+                .collect(),
+            held: Mutex::new(Held {
+                ends: vec![None; ENDS],
+                sides: vec![0; BRANCH_STREAMS],
+            }),
+        })
+    }
+
+    fn held(&self) -> MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `issue` on the side with the fewest outstanding launches, ordered after everything
+    /// `stream` issued so far, and returns the index of the event that marks its end.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] when [`ENDS`] launches are outstanding already; the driver's
+    /// failure to order or issue.
+    pub(crate) fn start(
+        &self,
+        stream: &Stream,
+        issue: impl FnOnce(&Stream) -> Result<()>,
+    ) -> Result<usize> {
+        let mut held = self.held();
+        let end = held
+            .ends
+            .iter()
+            .position(Option::is_none)
+            .ok_or_else(|| Error::Unsupported {
+                operation: "starting a launch",
+                reason: format!("{ENDS} started launches are outstanding"),
+            })?;
+        let side = (0..BRANCH_STREAMS)
+            .min_by_key(|&side| held.sides[side])
+            .unwrap_or_default();
+
+        self.fork.record(stream)?;
+        self.sides[side].wait_event(&self.fork)?;
+        issue(&self.sides[side])?;
+        self.ends[end].record(&self.sides[side])?;
+
+        held.ends[end] = Some(side);
+        held.sides[side] += 1;
+        Ok(end)
+    }
+
+    /// Orders `stream` after the started launch whose end is `started`.
+    pub(crate) fn finish(&self, stream: &Stream, started: usize) -> Result<()> {
+        let unstarted = || Error::Unsupported {
+            operation: "finishing a started launch",
+            reason: format!("{started} names no started launch"),
+        };
+        let event = self.ends.get(started).ok_or_else(unstarted)?;
+        let mut held = self.held();
+        // A launch finished twice was ordered already the first time.
+        let Some(side) = held.ends.get_mut(started).and_then(Option::take) else {
+            return Ok(());
+        };
+        held.sides[side] -= 1;
+        Ok(stream.wait_event(event)?)
+    }
+
+    /// Whether a started launch is not finished yet.
+    pub(crate) fn outstanding(&self) -> bool {
+        self.held().ends.iter().any(Option::is_some)
     }
 }

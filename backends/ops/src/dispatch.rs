@@ -1,17 +1,21 @@
 //! Kernel module loading, operator dispatch, profiler ranges, and graph breaks.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::Arc;
 
 use compile::Key;
 pub use compile::{Constant, File, Source, Value};
 use platform::{CaptureStatus, Stream};
 
 use crate::base::{BREAK, HostWork, Profiler};
+pub use crate::sources::{Named, NamedFile, request};
+use crate::sources::{forget_requests, remember, remember_once};
 use crate::context::{self, Context};
-use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall, Operand, PACKAGE, join};
+pub use crate::kernel::Arg;
+use crate::kernel::{
+    Arguments, Image, LaunchGrid, NativeCall, PACKAGE, hold_operand, join,
+};
 use crate::{Args, Error, Op, Result};
 
 // ---------------------------------------------------------------------------
@@ -50,19 +54,7 @@ impl Module {
     /// Drops remembered compile requests for `keys` whose loaded images have been evicted from
     /// every device cache. A future profile run reaching any of these keys re-records its request.
     pub fn forget_requests(keys: &[Key]) -> usize {
-        if keys.is_empty() {
-            return 0;
-        }
-        let mut requests = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut named = NAMED.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut removed = 0_usize;
-        for key in keys {
-            named.remove(key);
-            if requests.remove(key).is_some() {
-                removed += 1;
-            }
-        }
-        removed
+        forget_requests(keys)
     }
 }
 
@@ -179,25 +171,6 @@ pub fn load(device: &platform::Device, directory: &std::path::Path) -> Result<Im
     load_staged(device, &staged)
 }
 
-/// One argument of a launch, in the kernel's parameter order.
-pub enum Arg<'a> {
-    /// A tensor the kernel reads: its address.
-    Read(&'a Operand),
-    /// A tensor the kernel writes: its address.
-    Write(&'a Operand),
-    /// A device address that is no tensor of the call, such as the scratch a kernel is lent:
-    /// the address a view starts at, whatever element type the kernel reads there.
-    Pointer(&'a Operand),
-    I32(i32),
-    U32(u32),
-    I64(i64),
-    U64(u64),
-    F32(f32),
-    F64(f64),
-    /// The call structure of a native module's entry: its one argument.
-    Native(&'a mut dyn NativeCall),
-}
-
 /// Compiles `source` with `constants` for the installed context's device, or finds it in the
 /// cache: under a meta context it records the module, under a launching context it is the module
 /// the context's generation loaded.
@@ -217,37 +190,6 @@ where
     let key = generation.module_key(source, constants)?;
     remember(&key, source, constants);
     reached(&context, generation, key, source.name())
-}
-
-/// One file of a kernel's source as a package's kernel names it: where the compile job's
-/// workspace holds it, and the file of a package's kernel sources it is, by the package's name and
-/// the file's path in the package's `kernels` directory ([`crate::sources::Sources`]).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct NamedFile {
-    pub path: String,
-    pub package: String,
-    pub file: String,
-}
-
-/// A kernel's source as a package's kernel names it: the toolchain, the module the compilation
-/// enters (and, for Triton, its kernel), and each of its files by name, whose text the base reads
-/// from the kernel sources of the context's generation.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Named {
-    pub kind: compile::Kind,
-    pub module: String,
-    pub kernel: Option<String>,
-    pub files: Vec<NamedFile>,
-}
-
-impl Named {
-    /// A name for the source in logs and refusals: its module and, for Triton, its kernel.
-    pub fn name(&self) -> String {
-        match &self.kernel {
-            Some(kernel) => format!("{}.{kernel}", self.module),
-            None => self.module.clone(),
-        }
-    }
 }
 
 /// [`module`] of a source a package's kernel names, `source`, compiled with `constants`: its key
@@ -293,26 +235,6 @@ pub fn module_message(
     let named = generation.message_key(message, decode)?;
     remember_once(&generation, &named.key, &named.source, &named.constants)?;
     reached(&context, generation, named.key.clone(), named.source.name())
-}
-
-/// Remembers what `key`, the key `generation` computed of `source` with `constants`, stands for,
-/// unless it is remembered: a key [`Module::forget_requests`] dropped is remembered again by the
-/// next call that reaches it.
-fn remember_once(
-    generation: &crate::Generation,
-    key: &Key,
-    source: &Named,
-    constants: &[(String, Value)],
-) -> Result<()> {
-    if !NAMED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .contains_key(key)
-    {
-        let request = generation.named_request(key, source, constants)?;
-        remember_named(key, request, (source.clone(), constants.to_vec()));
-    }
-    Ok(())
 }
 
 /// The generation the installed `context` launches, which keys a module of the source `name`.
@@ -407,69 +329,6 @@ pub fn target() -> Result<Option<compile::Target>> {
     generation.target()
 }
 
-/// What every module key this process computed stands for: its source and constants. A key is a
-/// digest of them, so the map is a function and never goes stale; it is how the base turns the
-/// keys a profile run's launch tables name into what compile jobs compile.
-static REQUESTS: LazyLock<Mutex<HashMap<Key, compile::Request>>> = LazyLock::new(Mutex::default);
-
-/// Records what `key` stands for, once.
-fn remember<S, F>(key: &Key, source: &Source<S, F>, constants: &[(S, Value)])
-where
-    S: Clone + Into<Cow<'static, str>>,
-    F: AsRef<[File<S>]>,
-{
-    let mut requests = REQUESTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if !requests.contains_key(key) {
-        requests.insert(
-            key.clone(),
-            compile::Request::new(key.clone(), source, constants),
-        );
-    }
-}
-
-/// What every module key a package's kernel computed of the source it names stands for: the
-/// source by name and the constants, from which a generation of other kernel sources computes the
-/// key of the same call ([`crate::Generation::replaced`]).
-static NAMED: LazyLock<Mutex<HashMap<Key, NamedCall>>> = LazyLock::new(Mutex::default);
-
-/// A source a package names, by name, with the constants one call compiled it with.
-type NamedCall = (Named, Vec<(String, Value)>);
-
-/// Records what `key`, the key of a source a package names, stands for: the compile request of
-/// the files' texts, and the source by name with its constants.
-pub(crate) fn remember_named(key: &Key, request: compile::Request, named: NamedCall) {
-    REQUESTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(key.clone())
-        .or_insert(request);
-    NAMED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(key.clone())
-        .or_insert(named);
-}
-
-/// The source by name and the constants `key` was computed from, for a key of a source a
-/// package names; `None` for any other key.
-pub(crate) fn named(key: &Key) -> Option<NamedCall> {
-    NAMED
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(key)
-        .cloned()
-}
-
-/// What `key` stands for: the source and constants a `module` call of this process computed it
-/// from, or `None` for a key no call of this process computed.
-pub fn request(key: &Key) -> Option<compile::Request> {
-    REQUESTS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(key)
-        .cloned()
-}
-
 /// Launches `module` over `grid` with `arguments`, on the installed context's stream; a meta
 /// context launches nothing.
 ///
@@ -545,7 +404,7 @@ pub fn start(module: &Module, grid: LaunchGrid, arguments: &mut [Arg<'_>]) -> Re
     // A capture keeps the lease of every view the launch takes, and refuses one of no lease.
     for argument in arguments.iter() {
         if let Arg::Read(operand) | Arg::Write(operand) | Arg::Pointer(operand) = argument {
-            context::hold_operand(operand)?;
+            hold_operand(operand)?;
         }
     }
     let end = branch.start(stream, |side| launch_image(image, grid, arguments, side))?;
@@ -788,7 +647,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
         for operand in &written {
             context::note_written(operand.dtype, operand.dims(), operand.strides());
         }
-        crate::comparison::bytes(written.into_iter().map(|written| &*written))
+        crate::kernel::shadow_bytes(written.into_iter().map(|written| &*written))
     });
 
     // A profiler is set only on a context that captures, which records the launch table: the
