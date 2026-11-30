@@ -65,6 +65,10 @@ SessionScoped == [][SessionStep]_vars
 (* S2, its consequence for exclusive tensors: one live process writes one. *)
 OneWriter == \A id \in Ids : Exists(id) => Cardinality({q \in ten[id].wrote : proc[q].alive}) <= 1
 
+(* S2, published readability: every published epoch is readable by every    *)
+(* epoch (never left private in `disc`).                                    *)
+PublishedReadable == \A d \in Deployments : dep[d].pub \cap Private(d) = {}
+
 (* S3 Handover: a restart in place hands over everything the server holds   *)
 (* (`HandsOver`), and what it hands over holds no reservation of a process  *)
 (* that ended: every reservation is a connected process's.                  *)
@@ -129,5 +133,5 @@ DeriveComplete == [][DeriveStep]_vars
 
 (* The invariants; `Scoped`, `SessionScoped`, `Retired`, `PriorityOrder`,   *)
 (* `HandsOver` and `DeriveComplete` are stated of steps.                    *)
-Safety == QuotaBound /\ OneWriter /\ ReservedLive /\ TaskEnd /\ Layout /\ DeriveHidden
+Safety == QuotaBound /\ OneWriter /\ PublishedReadable /\ ReservedLive /\ TaskEnd /\ Layout /\ DeriveHidden
 =============================================================================

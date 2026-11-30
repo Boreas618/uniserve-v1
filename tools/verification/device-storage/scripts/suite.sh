@@ -39,6 +39,7 @@ MC_Moves StatedAdmission QuotaBound
 MC_Merge ForeignMerge OwnStorage
 MC_Sessions UnclaimedSession SessionScoped
 MC_Derive EarlyPublish DeriveHidden
+MC_Claims DiscardedReuse PublishedReadable
 "
 
 # configuration and the witnesses it must violate.

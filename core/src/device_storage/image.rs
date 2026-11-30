@@ -430,11 +430,13 @@ pub(crate) fn slot_map_ok(v: &Vec<((LocationId, ItemId), u64)>) -> (res: bool)
     true
 }
 
-/// Whether a deployment's record is well formed, its published epochs among its epochs.
+/// Whether a deployment's record is well formed, its published epochs among its epochs and
+/// disjoint from its discarded epochs.
 pub(crate) fn dep_ok(d: &DeploymentState) -> (res: bool)
     ensures
         res ==> d.wf(),
         res ==> d.spec_view().published.subset_of(d.spec_view().epochs),
+        res ==> d.spec_view().epochs.disjoint(d.spec_view().discarded),
 {
     if !items_unique(&d.epochs) || !items_unique(&d.published) || !items_unique(&d.discarded) || !keys_unique(&d.named) {
         return false;
@@ -479,9 +481,24 @@ pub(crate) fn dep_ok(d: &DeploymentState) -> (res: bool)
         }
         p += 1;
     }
+    let mut e: usize = 0;
+    while e < d.epochs.len()
+        invariant
+            0 <= e <= d.epochs@.len(),
+            forall|j: int| 0 <= j < e ==> !d.discarded@.to_set().contains(#[trigger] d.epochs@[j]),
+        decreases d.epochs@.len() - e,
+    {
+        if set_u64_contains(&d.discarded, d.epochs[e]) {
+            return false;
+        }
+        e += 1;
+    }
     proof {
-        assert forall|e: EpochId| d.published@.to_set().contains(e) implies d.epochs@.to_set().contains(e) by {
-            let j = choose|j: int| 0 <= j < d.published@.len() && d.published@[j] == e;
+        assert forall|ep: EpochId| d.published@.to_set().contains(ep) implies d.epochs@.to_set().contains(ep) by {
+            let j = choose|j: int| 0 <= j < d.published@.len() && d.published@[j] == ep;
+        };
+        assert forall|ep: EpochId| d.epochs@.to_set().contains(ep) implies !d.discarded@.to_set().contains(ep) by {
+            let j = choose|j: int| 0 <= j < d.epochs@.len() && d.epochs@[j] == ep;
         };
     }
     true
@@ -781,8 +798,11 @@ impl DeviceStorage {
             invariant
                 self.wf_struct(),
                 0 <= i <= self.deployments@.len(),
-                forall|j: int| 0 <= j < i ==> (#[trigger] self.deployments@[j]).1.spec_view().published.subset_of(
-                    self.deployments@[j].1.spec_view().epochs),
+                forall|j: int| 0 <= j < i ==> {
+                    let dep = (#[trigger] self.deployments@[j]).1.spec_view();
+                    &&& dep.published.subset_of(dep.epochs)
+                    &&& dep.epochs.disjoint(dep.discarded)
+                },
             decreases self.deployments@.len() - i,
         {
             if !dep_ok(&self.deployments[i].1) {
@@ -808,10 +828,13 @@ impl DeviceStorage {
             lemma_kv_dom_finite(self.deployments@);
             lemma_kv_dom_finite(self.limits@);
             lemma_kv_dom_finite(self.lost@);
-            assert forall|d: DeploymentId| #[trigger] sv.deployments.contains_key(d) implies
-                sv.deployments[d].published.subset_of(sv.deployments[d].epochs) by {
+            assert forall|d: DeploymentId| #[trigger] sv.deployments.contains_key(d) implies {
+                &&& sv.deployments[d].published.subset_of(sv.deployments[d].epochs)
+                &&& sv.deployments[d].epochs.disjoint(sv.deployments[d].discarded)
+            } by {
                 let j = lemma_kv_index(self.deployments@, d);
                 assert(self.deployments@[j].1.spec_view().published.subset_of(self.deployments@[j].1.spec_view().epochs));
+                assert(self.deployments@[j].1.spec_view().epochs.disjoint(self.deployments@[j].1.spec_view().discarded));
             };
             assert forall|key: (DeploymentId, LocationId, EpochId)| #[trigger] sv.limits.contains_key(key) implies
                 sv.limits[key] > 0 && sv.deployments.contains_key(key.0) by {
