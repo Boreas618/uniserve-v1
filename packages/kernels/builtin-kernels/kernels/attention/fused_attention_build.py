@@ -94,6 +94,14 @@ UNSTAGE_SIGNATURE = {
     "span": "i32",
 }
 
+UNSTAGE_INPLACE_SIGNATURE = {
+    "out": "*bf16",
+    "queries": "*u32",
+    "row_stride": "i64",
+    "width": "i32",
+    "span": "i32",
+}
+
 #: Each kernel's warps, signature and constant pointer parameters.
 KERNELS = {
     "evoserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE, ROPE_KV_CONSTANT),
@@ -167,6 +175,7 @@ KERNELS = {
     "evoserve_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE, ()),
     "evoserve_unstage_bf16": (1, UNSTAGE_SIGNATURE, ()),
     "evoserve_unstage_w4_bf16": (4, UNSTAGE_SIGNATURE, ()),
+    "evoserve_unstage_inplace_bf16": (4, UNSTAGE_INPLACE_SIGNATURE, ()),
 }
 
 
