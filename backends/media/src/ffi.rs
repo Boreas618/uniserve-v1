@@ -243,6 +243,47 @@ fn check(code: c_int) -> Result<()> {
     }
 }
 
+/// RAII owner for heap buffers allocated by the C FFmpeg shim (`usv_free` on drop).
+struct ShimBuffer<T>(*mut T);
+
+impl<T> ShimBuffer<T> {
+    /// Takes ownership of `pointer` returned by the shim (null is allowed and drops as a no-op).
+    ///
+    /// # Safety
+    ///
+    /// `pointer` must be null or a live allocation returned by the shim that has not been freed.
+    unsafe fn from_raw(pointer: *mut T) -> Self {
+        Self(pointer)
+    }
+
+    fn is_null(&self) -> bool {
+        self.0.is_null()
+    }
+
+    /// Borrows `len` elements from the shim allocation.
+    ///
+    /// # Safety
+    ///
+    /// When `self` is non-null, it must point to at least `len` initialized `T` elements.
+    unsafe fn as_slice(&self, len: usize) -> &[T] {
+        if self.0.is_null() {
+            &[]
+        } else {
+            // SAFETY: caller guarantees `len` initialized elements at `self.0`.
+            unsafe { std::slice::from_raw_parts(self.0, len) }
+        }
+    }
+}
+
+impl<T> Drop for ShimBuffer<T> {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` was allocated by the shim and is owned exclusively by `self`.
+            unsafe { usv_free(self.0.cast::<c_void>()) };
+        }
+    }
+}
+
 /// Copies the shim's allocation at `data`/`size` into a vector and frees it.
 ///
 /// # Safety
@@ -250,15 +291,10 @@ fn check(code: c_int) -> Result<()> {
 /// `data` must be null or an allocation of `size` bytes from the shim, which
 /// hands ownership of its buffers to the caller.
 unsafe fn take_bytes(data: *mut u8, size: usize) -> Vec<u8> {
-    if data.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: `data` is a shim allocation of `size` readable bytes; the shim
-    // hands it to the caller, who frees it with `usv_free` after copying.
-    let bytes = unsafe { std::slice::from_raw_parts(data, size) }.to_vec();
-    // SAFETY: the allocation came from the shim and is not used again.
-    unsafe { usv_free(data as *mut c_void) };
-    bytes
+    // SAFETY: caller guarantees `data` is null or a shim-owned allocation of `size` bytes.
+    let buffer = unsafe { ShimBuffer::from_raw(data) };
+    // SAFETY: `buffer` holds `size` readable bytes whenever non-null.
+    unsafe { buffer.as_slice(size) }.to_vec()
 }
 
 /// Verifies that the FFmpeg runtime provides and opens both encoders.
@@ -462,24 +498,23 @@ pub(crate) fn decode_audio(data: &[u8]) -> Result<DecodedAudio> {
         )
     };
     check(code)?;
+    // SAFETY: on success the shim hands ownership of `planar` (null or `channels * samples`
+    // floats) to the caller; wrapping it immediately guarantees `usv_free` on every exit path.
+    let planar = unsafe { ShimBuffer::from_raw(planar) };
     if rate <= 0 || channels <= 0 || samples < 0 {
-        if !planar.is_null() {
-            // SAFETY: the shim allocated `planar` and hands it to the caller.
-            unsafe { usv_free(planar as *mut c_void) };
-        }
         return Err(Error::Codec(
             "the audio decoder reported an invalid track extent".to_owned(),
         ));
     }
-    let count = channels as usize * samples as usize;
-    let mut values = Vec::with_capacity(count);
-    if !planar.is_null() {
-        // SAFETY: the shim allocated `count` floats at `planar` and hands
-        // them to the caller.
-        values.extend_from_slice(unsafe { std::slice::from_raw_parts(planar, count) });
-        // SAFETY: the allocation is copied and not used again.
-        unsafe { usv_free(planar as *mut c_void) };
-    }
+    let count = (channels as usize)
+        .checked_mul(samples as usize)
+        .ok_or_else(|| Error::Codec("the audio decoder reported an overflowing track extent".to_owned()))?;
+    let values = if planar.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the shim allocated `count` floats at `planar` and handed ownership to `planar`.
+        unsafe { planar.as_slice(count) }.to_vec()
+    };
     Ok(DecodedAudio {
         rate: rate as u32,
         channels: channels as usize,

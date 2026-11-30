@@ -210,7 +210,9 @@ pub fn run(channel: service::Connection, node: &str, settings: &Settings) -> Res
                         Error::Settings(format!("pool {pool} came without its storage"))
                     })?;
                     let mapped = map(&shared.store, descriptor, shape, slots)?;
-                    lock(&shared.pools).insert(pool, mapped);
+                    if let Some(previous) = lock(&shared.pools).insert(pool, mapped) {
+                        unmap(&shared.store, previous);
+                    }
                     tracing::info!(
                         pool,
                         slots,

@@ -71,14 +71,62 @@ pub(crate) fn seal_read_only(descriptor: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
+/// RAII guard for a temporary shared `mmap` created to apply a NUMA policy or probe reservation.
+struct TempMapping {
+    address: *mut std::ffi::c_void,
+    length: usize,
+}
+
+impl TempMapping {
+    fn map(
+        descriptor: &OwnedFd,
+        length: usize,
+        protection: rustix::mm::ProtFlags,
+    ) -> io::Result<Self> {
+        // SAFETY: creates a fresh shared mapping of `descriptor` that `Drop` or `unmap` releases.
+        let address = unsafe {
+            rustix::mm::mmap(
+                std::ptr::null_mut(),
+                length,
+                protection,
+                rustix::mm::MapFlags::SHARED,
+                descriptor,
+                0,
+            )
+        }?;
+        Ok(Self { address, length })
+    }
+
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.address
+    }
+
+    fn unmap(mut self) -> io::Result<()> {
+        let address = std::mem::replace(&mut self.address, std::ptr::null_mut());
+        if address.is_null() {
+            return Ok(());
+        }
+        // SAFETY: `address` was returned by `mmap` with length `self.length` and is cleared above.
+        unsafe { rustix::mm::munmap(address, self.length) }?;
+        Ok(())
+    }
+}
+
+impl Drop for TempMapping {
+    fn drop(&mut self) {
+        if !self.address.is_null() {
+            // SAFETY: `self.address` was returned by `mmap` with length `self.length`.
+            let _ = unsafe { rustix::mm::munmap(self.address, self.length) };
+        }
+    }
+}
+
 /// Make `node` the preferred NUMA node of the pages of the shared memory
 /// object `descriptor` holds, `bytes` long: a shared object keeps the
 /// policy of a mapping of it for every process that maps it later, so the
 /// pages land on `node` whoever first touches them. Pages fall back to
 /// other nodes when `node` has none free.
 pub(crate) fn prefer_node(descriptor: &OwnedFd, bytes: u64, node: u32) -> io::Result<()> {
-    use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
-
     let length = usize::try_from(bytes)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "host memory too large"))?;
     // The node mask holds the bits of nodes 0 to `node`, in whole words: a node the kernel does
@@ -86,23 +134,12 @@ pub(crate) fn prefer_node(descriptor: &OwnedFd, bytes: u64, node: u32) -> io::Re
     let mut mask = vec![0_u64; node as usize / 64 + 1];
     mask[node as usize / 64] |= 1 << (node % 64);
     let mask_bits = mask.len() as u64 * 64;
-    // SAFETY: a new shared mapping of the memfd, which this function unmaps;
-    // nothing reads or writes it.
-    let address = unsafe {
-        mmap(
-            std::ptr::null_mut(),
-            length,
-            ProtFlags::READ,
-            MapFlags::SHARED,
-            descriptor,
-            0,
-        )
-    }?;
+    let mapping = TempMapping::map(descriptor, length, rustix::mm::ProtFlags::READ)?;
     // SAFETY: mbind of the mapping made above, with a node mask of `mask_bits` bits.
     let bound = unsafe {
         libc::syscall(
             libc::SYS_mbind,
-            address,
+            mapping.as_ptr(),
             length,
             libc::MPOL_PREFERRED,
             mask.as_ptr(),
@@ -112,8 +149,7 @@ pub(crate) fn prefer_node(descriptor: &OwnedFd, bytes: u64, node: u32) -> io::Re
         )
     };
     let error = (bound != 0).then(io::Error::last_os_error);
-    // SAFETY: the mapping made above.
-    unsafe { munmap(address, length) }?;
+    mapping.unmap()?;
     match error {
         Some(error) => Err(error),
         None => Ok(()),
@@ -122,30 +158,10 @@ pub(crate) fn prefer_node(descriptor: &OwnedFd, bytes: u64, node: u32) -> io::Re
 
 /// Whether a shared mapping of `bytes` of `descriptor` can be made.
 fn reserves(descriptor: &OwnedFd, bytes: u64) -> bool {
-    use rustix::mm::{MapFlags, ProtFlags, mmap, munmap};
-
     let Ok(length) = usize::try_from(bytes) else {
         return false;
     };
-    // SAFETY: a new mapping this function makes and unmaps; nothing reads
-    // or writes it.
-    match unsafe {
-        mmap(
-            std::ptr::null_mut(),
-            length,
-            ProtFlags::READ,
-            MapFlags::SHARED,
-            descriptor,
-            0,
-        )
-    } {
-        Ok(address) => {
-            // SAFETY: the mapping made above.
-            let _ = unsafe { munmap(address, length) };
-            true
-        }
-        Err(_) => false,
-    }
+    TempMapping::map(descriptor, length, rustix::mm::ProtFlags::READ).is_ok()
 }
 
 #[cfg(test)]
@@ -196,26 +212,7 @@ mod tests {
 
     /// Whether a shared mapping of `bytes` of `descriptor` with `protection` can be made.
     fn maps(descriptor: &OwnedFd, bytes: usize, protection: rustix::mm::ProtFlags) -> bool {
-        use rustix::mm::{MapFlags, mmap, munmap};
-
-        // SAFETY: a new shared mapping of the memfd, unmapped at once; nothing touches it.
-        match unsafe {
-            mmap(
-                std::ptr::null_mut(),
-                bytes,
-                protection,
-                MapFlags::SHARED,
-                descriptor,
-                0,
-            )
-        } {
-            Ok(address) => {
-                // SAFETY: the mapping made above.
-                unsafe { munmap(address, bytes) }.unwrap();
-                true
-            }
-            Err(_) => false,
-        }
+        TempMapping::map(descriptor, bytes, protection).is_ok()
     }
 
     /// Published content sealed read-only is mapped writable by no one afterwards, through the
