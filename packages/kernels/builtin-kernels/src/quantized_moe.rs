@@ -31,8 +31,8 @@ use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
 
 use crate::moe::{
-    GEMM_WORKSPACE, SHARED_EXPERT, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster, combine, sort,
-    token_tile,
+    GEMM_WORKSPACE, SHARED_EXPERT, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster, combine, max_tiles,
+    sort, token_tile,
 };
 use crate::quantized::{
     DEQUANT_BLOCK_N, Packing, dequant_tile, encode_nvfp4, matrix, pointer, require_dense,
@@ -537,12 +537,6 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
             return fill(a.out, 0.0);
         }
 
-        // The tokens' MXFP8 encoding, block scales row-major: the first product gathers each
-        // permuted row's token, codes and scales alike.
-        let mut x_codes = Tensor::temporary(&[tokens, hidden], DType::U8);
-        let mut x_scales = Tensor::temporary(&[tokens, hidden / MX_BLOCK], DType::U8);
-        encode_mxfp8(a.hidden, &mut x_codes, &mut x_scales)?;
-
         // Size the MXFP4 token tile against the global expert count (`a.experts`) rather than the
         // rank-local `held` count so EP ranks do not over-select 32/64-row tiles, and enable
         // SM100 2-CTA cluster MMA (`c2x1x1`: `m256x16x32` s6 / `m256x32x32` s5) starting at
@@ -551,6 +545,13 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
         let can_cluster = up_rows.is_multiple_of(256) && hidden.is_multiple_of(256);
         let tile = mxfp4_token_tile(routes, a.experts, can_cluster);
         let (cluster_rows, cluster_columns) = mxfp4_cluster(tile, can_cluster);
+
+        // The tokens' MXFP8 encoding, block scales row-major: the first product gathers each
+        // permuted row's token, codes and scales alike. Fuse routing sort + BF16 -> MXFP8 row
+        // encoding into one PDL launch (`1 + tokens` CTAs) whenever the batch fits in one sort
+        // block (`routes <= 8192`, `held <= 256`), hiding `mxfp8_rows` behind the sort.
+        let mut x_codes = Tensor::temporary(&[tokens, hidden], DType::U8);
+        let mut x_scales = Tensor::temporary(&[tokens, hidden / MX_BLOCK], DType::U8);
         let Sorted {
             rows,
             tile_to_expert,
@@ -560,7 +561,20 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
             padded,
             working,
             ..
-        } = routing.sort(tile)?;
+        } = if routes <= SORT_MXFP8_MAX_ROUTES
+            && held <= SORT_MXFP8_MAX_EXPERTS
+            && a.hidden.dtype() == DType::Bf16
+            && hidden.is_multiple_of(MX_BLOCK)
+            && row_stride(a.hidden).is_multiple_of(8)
+            && a.hidden.strides().last() == Some(&1)
+            && x_codes.strides() == [hidden, 1]
+            && x_scales.strides() == [hidden / MX_BLOCK, 1]
+        {
+            sort_and_mxfp8_bf16(&routing, tile, a.hidden, &mut x_codes, &mut x_scales)?
+        } else {
+            encode_mxfp8(a.hidden, &mut x_codes, &mut x_scales)?;
+            routing.sort(tile)?
+        };
 
         let constants = |first: bool| -> Vec<Constant> {
             let mut constants: Vec<Constant> = vec![
@@ -687,6 +701,86 @@ fn mxfp4_cluster(tile: usize, can_cluster: bool) -> (usize, usize) {
         true => (2, 1),
         false => (1, 1),
     }
+}
+
+/// Maximum expanded routes and held experts served by the 1-launch fused `evoserve_sort_mxfp8_bf16`
+/// kernel (`kChunk = 8192`, `local_experts <= 256` -> `<= 18.5 KiB` dynamic shared memory).
+const SORT_MXFP8_MAX_ROUTES: usize = 8192;
+const SORT_MXFP8_MAX_EXPERTS: usize = 256;
+
+/// Dynamic shared memory in bytes for `evoserve_sort_mxfp8_bf16`: odd-padded `32 x local_experts`
+/// `uint16_t` warp counts (rounded up to an even element count for 4-byte alignment) plus two
+/// `int32_t[local_experts]` arrays (`totals` and `starts`).
+fn sort_mxfp8_shared_bytes(local_experts: usize) -> usize {
+    let stride = if local_experts.is_multiple_of(2) {
+        local_experts + 1
+    } else {
+        local_experts
+    };
+    let wc_elems = (32 * stride + 1) & !1;
+    wc_elems * 2 + 2 * local_experts * 4
+}
+
+/// Fused 1-launch PDL routing sort + BF16 -> MXFP8 activation row encoder
+/// (`evoserve_sort_mxfp8_bf16`): block 0 sorts the routes while blocks `1..tokens` encode each
+/// live activation row in parallel on the SMs the single-block sort otherwise leaves idle.
+fn sort_and_mxfp8_bf16(
+    routing: &Routing<'_>,
+    tile: usize,
+    hidden: &Tensor,
+    x_codes: &mut Tensor,
+    x_scales: &mut Tensor,
+) -> Result<Sorted> {
+    let (tokens, top) = (routing.ids.len(), routing.ids.width());
+    let columns = hidden.width();
+    let stride = row_stride(hidden);
+    let tiles = max_tiles(tokens * top, routing.held, tile);
+    let rows = tiles * tile;
+
+    let mut sorted = Sorted {
+        rows,
+        tile_to_expert: Tensor::temporary(&[tiles], DType::U32),
+        tile_to_limit: Tensor::temporary(&[tiles], DType::U32),
+        expanded_to_permuted: Tensor::temporary(&[tokens, top], DType::U32),
+        permuted_to_expanded: Tensor::temporary(&[rows], DType::U32),
+        permuted_to_token: Tensor::temporary(&[rows], DType::U32),
+        padded: Tensor::temporary(&[1], DType::U32),
+        working: Tensor::temporary(&[1], DType::U32),
+    };
+    let shared = sort_mxfp8_shared_bytes(routing.held);
+    let program = compute::module(
+        SHARED_EXPERT,
+        &[
+            ("KERNEL", Value::Text("evoserve_sort_mxfp8_bf16")),
+            ("SHARED", Value::from(shared)),
+        ],
+    )?;
+    compute::launch(
+        &program,
+        Grid::linear(1 + tokens),
+        &mut [
+            Arg::Read(routing.ids),
+            bound(routing.live),
+            Arg::Read(hidden),
+            Arg::Write(&mut sorted.tile_to_expert),
+            Arg::Write(&mut sorted.tile_to_limit),
+            Arg::Write(&mut sorted.expanded_to_permuted),
+            Arg::Write(&mut sorted.permuted_to_expanded),
+            Arg::Write(&mut sorted.permuted_to_token),
+            Arg::Write(&mut sorted.padded),
+            Arg::Write(&mut sorted.working),
+            Arg::Write(x_codes),
+            Arg::Write(x_scales),
+            Arg::from(tokens),
+            Arg::from(top),
+            Arg::from(routing.held),
+            Arg::from(routing.first),
+            Arg::from(tile),
+            Arg::from(columns),
+            Arg::from(stride),
+        ],
+    )?;
+    Ok(sorted)
 }
 
 /// The MXFP8 encoding of the BF16 rows `x` (`moe/shared_expert.cu` or `moe/mxfp8_rows.py`):
@@ -1027,7 +1121,19 @@ impl Products<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mxfp4_cluster, mxfp4_token_tile};
+    use super::{mxfp4_cluster, mxfp4_token_tile, sort_mxfp8_shared_bytes};
+
+    #[test]
+    fn sort_mxfp8_shared_memory_stays_aligned_and_within_default_smem() {
+        assert_eq!(sort_mxfp8_shared_bytes(1), 64 + 8);
+        assert_eq!(sort_mxfp8_shared_bytes(32), 32 * 33 * 2 + 2 * 32 * 4);
+        assert_eq!(sort_mxfp8_shared_bytes(256), 32 * 257 * 2 + 2 * 256 * 4);
+        for held in [1, 7, 16, 32, 33, 64, 128, 255, 256] {
+            let bytes = sort_mxfp8_shared_bytes(held);
+            assert_eq!(bytes % 4, 0, "held={held} bytes={bytes}");
+            assert!(bytes <= 48 * 1024, "held={held} bytes={bytes}");
+        }
+    }
 
     #[test]
     fn mxfp4_tactic_tracks_global_expert_density_and_cluster_divisibility() {
