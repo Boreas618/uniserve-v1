@@ -721,3 +721,82 @@ pub(crate) fn issue(copies: &[DeviceCopy], stream: Option<&Stream>) -> Result<Op
     }
     Ok(Some(issued))
 }
+
+/// A dedicated FIFO background thread that lands overlapped device work off the worker thread
+/// ([`Runner::start`]).
+///
+/// Dropping `Lander` closes the queue and joins the background thread after every previously
+/// queued item has finished landing, so no in-flight completion or waker is abandoned.
+pub(crate) struct Lander<T> {
+    items: Option<crossbeam_channel::Sender<T>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl<T: Send + 'static> Lander<T> {
+    /// Starts the named background thread running `land` on each queued item in FIFO order.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the OS refuses to spawn the thread, attributing the error to `context`.
+    pub(crate) fn spawn(
+        name: &str,
+        context: &'static str,
+        mut land: impl FnMut(T) + Send + 'static,
+    ) -> Result<Self> {
+        let (items, landings) = crossbeam_channel::unbounded::<T>();
+        let thread = std::thread::Builder::new()
+            .name(name.to_owned())
+            .spawn(move || {
+                for item in landings {
+                    land(item);
+                }
+            })
+            .map_err(|error| crate::error::Error::transport_source(context, error))?;
+        Ok(Self {
+            items: Some(items),
+            thread: Some(thread),
+        })
+    }
+
+    /// Queues `item` behind every earlier item; returns `Err(Box::new(item))` if the thread has
+    /// stopped.
+    pub(crate) fn submit(&self, item: T) -> std::result::Result<(), Box<T>> {
+        match &self.items {
+            Some(items) => items.send(item).map_err(|returned| Box::new(returned.0)),
+            None => Err(Box::new(item)),
+        }
+    }
+}
+
+impl<T> Drop for Lander<T> {
+    fn drop(&mut self) {
+        // Closing the channel lets the thread drain every queued item before exiting.
+        drop(self.items.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::Lander;
+
+    #[test]
+    fn lander_processes_items_in_fifo_order_and_drains_on_drop() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_worker = Arc::clone(&seen);
+        {
+            let lander = Lander::spawn("test-lander", "starting test lander", move |value: u32| {
+                service::lock(&seen_worker).push(value);
+            })
+            .expect("spawn lander");
+            for value in 0..32_u32 {
+                lander.submit(value).expect("submit item");
+            }
+        }
+        assert_eq!(*service::lock(&seen), (0..32_u32).collect::<Vec<_>>());
+    }
+}

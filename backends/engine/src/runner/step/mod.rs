@@ -172,7 +172,6 @@ pub(crate) mod wiring;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
@@ -430,7 +429,7 @@ pub struct StepRunner {
     flights: VecDeque<(crate::batch::BatchId, Arc<Landed>)>,
     /// The thread that wakes the worker once a step in `flights` completed on the device,
     /// started with the runner's first such step.
-    lander: Option<Lander>,
+    lander: Option<super::Lander<Landing>>,
     /// Per-batch asynchronous copy wait handles from the immediately preceding [`Runner::copy`]
     /// call, awaiting handoff via [`Runner::take_copy_waits`] to an overlapping batch's lander.
     pending_copy_waits: Option<Vec<Arc<CopyWait>>>,
@@ -539,47 +538,6 @@ impl Landing {
     }
 }
 
-/// The thread that lands each step a runner launched ahead of its settling turn
-/// ([`Runner::start`]): it waits until the device completed the step, reads its outputs from the
-/// host copy into the batch's output and wakes the worker, which settles the batch. It is what
-/// keeps the worker thread from blocking on a step, and from reading one, while it could issue
-/// the next: the wait for the device and the read move here, and the worker blocks only on its
-/// queue.
-struct Lander {
-    steps: Option<crossbeam_channel::Sender<Landing>>,
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Lander {
-    /// Starts the thread, which ends once the lander is dropped and every step passed to it was
-    /// landed.
-    fn spawn() -> Result<Self> {
-        let (steps, landings) = crossbeam_channel::unbounded::<Landing>();
-        let thread = std::thread::Builder::new()
-            .name("lander".to_owned())
-            .spawn(move || {
-                for landing in landings {
-                    landing.land();
-                }
-            })
-            .map_err(|error| Error::transport_source("starting a runner's lander thread", error))?;
-
-        Ok(Self {
-            steps: Some(steps),
-            thread: Some(thread),
-        })
-    }
-
-    /// Lands `landing` once every step passed over before it was landed; the landing back, boxed
-    /// as the rare case it is, when the thread has stopped.
-    fn watch(&self, landing: Landing) -> std::result::Result<(), Box<Landing>> {
-        match &self.steps {
-            Some(steps) => steps.send(landing).map_err(|returned| Box::new(returned.0)),
-            None => Err(Box::new(landing)),
-        }
-    }
-}
-
 /// Lands `flight`, the step a runner launched for `batch`: waits until the device completed it
 /// and its outputs reached `readback`'s host memory, and assembles one `CallOutput` per call, in
 /// the batch's order, a refused call's as a failure (step 8 of the module documentation, but
@@ -619,15 +577,6 @@ fn land(readback: &mut Readback, batch: &Batch, flight: Flight) -> Result<BatchO
         },
         forward_stats: None,
     })
-}
-
-impl Drop for Lander {
-    fn drop(&mut self) {
-        drop(self.steps.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
 }
 
 impl StepRunner {
