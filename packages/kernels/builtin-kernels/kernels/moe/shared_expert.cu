@@ -1179,6 +1179,7 @@ __device__ __forceinline__ void combine_normed_impl(
     int32_t hidden,
     int32_t top,
     int32_t tile,
+    int32_t held,
     float eps) {
     constexpr int kMaxTop = 32;
     constexpr int kStride = kWarps * 32 * 8;
@@ -1186,6 +1187,18 @@ __device__ __forceinline__ void combine_normed_impl(
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t warp = tid >> 5;
     const int32_t lane = tid & 31;
+
+    // `norm` (`[held, hidden]` F32) is an immutable model weight, so warm its rows into L2 (one
+    // 128-byte cache line = 32 floats per thread) while the preceding routed GEMM finishes. Cap at
+    // `held <= 64` (<= 2 MiB at `hidden = 8192`) so non-EP ranks do not over-prefetch cold experts.
+    if (held <= 64 && token < held && token < tokens) {
+        for (int32_t e = token; e < held; e += tokens) {
+            for (int32_t col = tid << 5; col < hidden; col += kWarps * 32 * 32) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                    norm + static_cast<int64_t>(e) * hidden + col));
+            }
+        }
+    }
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
@@ -1369,10 +1382,11 @@ __device__ __forceinline__ void combine_normed_impl(
         int32_t hidden,                                                                    \
         int32_t top,                                                                       \
         int32_t tile,                                                                      \
+        int32_t held,                                                                      \
         float eps) {                                                                       \
         combine_normed_impl<(WARPS), (CHUNKS)>(                                            \
             products, expanded, weights, tile_to_expert, norm, out, tokens, hidden, top,   \
-            tile, eps);                                                                    \
+            tile, held, eps);                                                              \
     }
 
 EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w8_bf16, 8, 1)
