@@ -16,10 +16,10 @@ unmutated source it must report none.
   (`accepts` admits work of a request the step names).
 - The executor (`model/KvExecutor.tla`): `LargestWord`, `LaunchReport`, `EndedStamp` and
   `Unstamped`, checked on the executor's own scenarios.
-- The KV view and host tier, whose executable guards live in `backends/engine/src/scheduler/kv/`
-  and whose laws S3 and S5 are Verus lemmas of `core/src/scheduler.rs`: `NoResync` and
-  `StoreLoop` mutate the lemma's statement and Verus must reject it; the engine guards are checked
-  verbatim.
+- The serving/KV view and host tier, whose executable guards live in
+  `backends/engine/src/scheduler/serving.rs` and whose laws S3 and S5 are Verus lemmas of
+  `core/src/scheduler.rs`: `NoResync` and `StoreLoop` mutate the lemma's statement and Verus must
+  reject it; the engine guards are checked verbatim.
 
 Usage:
     rust_hazards.py [--deps-dir DIR] [--workers N]
@@ -55,28 +55,38 @@ SCHEDULER_RS = "core/src/scheduler.rs"
 ENGINE_SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "ViewUnheld",
-        "backends/engine/src/scheduler/mod.rs",
-        "let callable = holds && room;",
+        "backends/engine/src/scheduler/serving.rs",
+        "if entry.moving || entry.pins > 0 || self.yielding.contains(&id) {",
+    ),
+    (
+        "ViewUnheld_room",
+        "backends/engine/src/scheduler/serving.rs",
+        "if !entry.has_room(ahead.saturating_add(step)) {",
     ),
     (
         "NoResync",
-        "backends/engine/src/scheduler/kv/mod.rs",
-        "self.stale[region] = true;",
+        "backends/engine/src/scheduler/serving.rs",
+        'self.relieve(id, index, top, credited, "shortage");',
     ),
     (
         "NoResync_beyond",
-        "backends/engine/src/scheduler/kv/mod.rs",
-        "let beyond = if self.stale[region] {",
+        "backends/engine/src/scheduler/serving.rs",
+        "self.shortages.insert(index);",
     ),
     (
         "TrustView",
-        "backends/engine/src/scheduler/kv/tables.rs",
-        "request.num_cached_tokens = hit;",
+        "backends/engine/src/scheduler/serving.rs",
+        "let Some(entry) = self.cache.get_mut(&id).filter(|entry| !entry.missed) else {",
+    ),
+    (
+        "StoreLoop_skipped",
+        "backends/engine/src/scheduler/serving.rs",
+        "StoreEnd::Skipped => {}",
     ),
     (
         "StoreLoop",
-        "backends/engine/src/scheduler/kv/cache.rs",
-        "stored == stores && word.is_none_or(|word| self.word(region, 0) <= word)",
+        "backends/engine/src/scheduler/serving.rs",
+        "if !self.hosted.contains(&class) || self.offered.contains(&key) {",
     ),
 )
 
@@ -183,7 +193,9 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
         name="NoResync",
         expected_prop="NoFullLoop",
         verus_fn="lemma_kv_s3_preserved",
-        engine_note="engine guard in backends/engine/src/scheduler/kv/mod.rs (`self.stale[region] = true;`)",
+        engine_note=(
+            "engine guard in backends/engine/src/scheduler/serving.rs (`self.relieve` / `self.shortages`)"
+        ),
         mutations=(
             shared_hazards.Mutation(
                 rel_path="core/src/scheduler.rs",
@@ -196,7 +208,9 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
         name="StoreLoop",
         expected_prop="NoStoreLoop",
         verus_fn="lemma_kv_s5_no_immediate_reoffer",
-        engine_note="engine guard in backends/engine/src/scheduler/kv/cache.rs (`store_refused`)",
+        engine_note=(
+            "engine guard in backends/engine/src/scheduler/serving.rs (`self.offered` / `StoreEnd::Skipped`)"
+        ),
         mutations=(
             shared_hazards.Mutation(
                 rel_path="core/src/scheduler.rs",
