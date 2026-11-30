@@ -1829,6 +1829,37 @@ impl Server {
         }
     }
 
+    /// Dispatches the Transfer Server's response to an allocation request to whichever subsystem
+    /// initiated it (a worker allocation, a weight move target, or a derivation storage). Storage
+    /// with a fabric handle that no subsystem still awaits is released at once, so the Transfer
+    /// Server holds no creating handle of it.
+    fn allocated(
+        &mut self,
+        storage: u64,
+        allocated: (u64, Option<::storage::protocol::FabricHandle>),
+        failure: Option<&str>,
+        descriptor: Option<OwnedFd>,
+    ) {
+        if self.allocating.contains_key(&storage) {
+            self.worker_allocated(storage, allocated, failure, descriptor);
+        } else if self.moves.has_allocating(storage) {
+            self.target_allocated(storage, allocated, failure, descriptor);
+        } else if self.derives.has_allocating(storage) {
+            self.derive_allocated(storage, allocated, failure, descriptor);
+        } else if allocated.1.is_some() {
+            // No allocation waits for it any more: the storage is not the server's.
+            self.storage_released(storage);
+        }
+    }
+
+    /// The Transfer Server ended: every allocation it owed fails, and the request, move, or
+    /// derivation that waits for it learns why.
+    fn transfer_allocations_lost(&mut self) {
+        self.fail_worker_allocations();
+        self.fail_move_allocations();
+        self.fail_derive_allocations();
+    }
+
     /// A client is gone: its role ends, but its access stays recorded until
     /// it is released or its process shot down, since the process may
     /// still map the storage.
