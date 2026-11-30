@@ -12,12 +12,12 @@ from the operator's contract.
 from __future__ import annotations
 
 import copy
-import importlib.util
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -48,11 +48,7 @@ VIEWS = 32
 
 def load(name: str) -> ModuleType:
     """The kernel module ``name``, loaded from its file."""
-    spec = importlib.util.spec_from_file_location(name, KERNELS / f"{name}.py")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_module(name, KERNELS / f"{name}.py")
 
 
 @pytest.fixture(scope="module")

@@ -3,6 +3,11 @@
 //! encodings, the argument entries, the interfaces and their method numbers). A module carries
 //! the identity of the SDK it was built against, and a base runs only modules of its own.
 
+#![expect(
+    clippy::disallowed_methods,
+    reason = "build script hashes SDK source files at compile time"
+)]
+
 use std::io;
 use std::path::{Path, PathBuf};
 

@@ -14,12 +14,12 @@ byte of the arena outside the rows it names.
 
 from __future__ import annotations
 
-import importlib.util
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 pytest.importorskip("triton")
@@ -48,11 +48,7 @@ PAGE, WIDTH, MARK = 64, 1216, 16
 
 @pytest.fixture(scope="module")
 def kernel() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("deepseek_v41", SOURCE)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return load_module("deepseek_v41", SOURCE)
 
 
 def finite_bytes(count: int, seed: int) -> torch.Tensor:

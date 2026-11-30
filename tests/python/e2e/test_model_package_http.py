@@ -37,7 +37,6 @@ module once per captured bucket and is replayed from then on.
 from __future__ import annotations
 
 import json
-import threading
 from pathlib import Path
 from typing import Any
 
@@ -188,67 +187,6 @@ def test_the_package_computes_the_built_in_package_s_logits(
         assert actual == expected, prompt[:60]
 
 
-class Traffic:
-    """A closed loop of greedy requests, one per prompt, that records every
-    response's ranked tokens and every failure as it happens.
-    """  # noqa: D205
-
-    def __init__(self, base_url: str) -> None:
-        self.base_url = base_url
-        self.failures: list[str] = []
-        #: Each prompt's responses, in the order they completed.
-        self.responses: dict[str, list[list[tuple[str, set[str]]]]] = {
-            prompt: [] for prompt in LOOP_PROMPTS
-        }
-        self.completed = 0
-        self._progress = threading.Condition()
-        self._stop = threading.Event()
-        self._threads = [
-            threading.Thread(target=self._loop, args=(prompt,), daemon=True)
-            for prompt in LOOP_PROMPTS
-        ]
-        for thread in self._threads:
-            thread.start()
-
-    def served(self, count: int) -> None:
-        """Wait until the loop completed `count` requests, or one failed."""
-        with self._progress:
-            self._progress.wait_for(
-                lambda: self.completed >= count or bool(self.failures)
-            )
-
-    def _loop(self, prompt: str) -> None:
-        while not self._stop.is_set():
-            try:
-                response = chat.complete(
-                    self.base_url,
-                    chat.body(
-                        SERVED_MODEL,
-                        prompt,
-                        LOOP_TOKENS,
-                        **chat.GREEDY,
-                        **chat.NO_THINKING,
-                        logprobs=True,
-                        top_logprobs=LOOP_TOP,
-                    ),
-                )
-            except httpx.HTTPError as error:
-                with self._progress:
-                    self.failures.append(f"{prompt!r}: {error!r}")
-                    self._progress.notify_all()
-                return
-            with self._progress:
-                self.responses[prompt].append(chat.ranked_tokens(response))
-                self.completed += 1
-                self._progress.notify_all()
-
-    def stop(self) -> None:
-        """End the loop once every request in flight responded."""
-        self._stop.set()
-        for thread in self._threads:
-            thread.join()
-
-
 def test_a_package_is_replaced_at_a_step_boundary_under_load(
     deployments: Deployments, repository: Path
 ) -> None:
@@ -260,7 +198,16 @@ def test_a_package_is_replaced_at_a_step_boundary_under_load(
         dependencies=packages.path_dependencies(repository, "qwen3"),
         main=MAIN,
     ) as server:
-        traffic = Traffic(server.base_url)
+        traffic = chat.Traffic(
+            server.base_url,
+            SERVED_MODEL,
+            LOOP_PROMPTS,
+            LOOP_TOKENS,
+            **chat.GREEDY,
+            **chat.NO_THINKING,
+            logprobs=True,
+            top_logprobs=LOOP_TOP,
+        )
         try:
             traffic.served(len(LOOP_PROMPTS))
             before = traffic.completed

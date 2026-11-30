@@ -71,38 +71,6 @@ pub enum ReduceOp {
     Avg = sys::ncclAvg as i32,
 }
 
-/// One rank's NCCL communicator.
-///
-/// Every operation is enqueued on the stream passed to it, which belongs to
-/// the communicator's device. Collective calls must be issued in the same
-/// order on every rank; group several with [`group`].
-///
-/// # One communicator per device, driven by that device's thread
-///
-/// The main process drives every GPU of its node from one thread per device
-/// (design 2.4), and each of those threads owns its device's communicator and
-/// issues all of its collectives. [`Communicator::init`] blocks until every
-/// rank of the communicator has joined, so the ranks' threads must call it
-/// concurrently: called one after another in a single thread it never returns.
-/// [`group`] covers collective operations, not initialization. A communicator
-/// is `Send` but not `Sync`: one thread uses it at a time, which the `&mut
-/// self` on its operations enforces.
-///
-/// # A captured graph outlives no communicator
-///
-/// A graph that captured a collective must be destroyed before its
-/// communicator's [`Communicator::destroy`] runs: `ncclCommDestroy` waits for
-/// the communicator's work and does not return while such a graph still
-/// references it (measured on GB200). The owner's order is therefore: destroy
-/// or rebind a captured graph, drain its stream, then destroy the
-/// communicator.
-///
-/// Release is explicit because it is collective: [`Communicator::destroy`]
-/// destroys the communicator once every rank's work retired, and
-/// [`Communicator::abort`] tears it down locally after a failure. Dropping a
-/// communicator that was neither destroyed nor aborted leaks it deliberately:
-/// an implicit destroy could wait forever for peers that never arrive, and an
-/// abort could free resources that captured graphs still use.
 /// Phase timings captured during [`Communicator::init`] / [`Communicator::init_local`], in ms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct InitTiming {
@@ -111,6 +79,80 @@ pub struct InitTiming {
     pub multicast_ms: u64,
 }
 
+/// RAII guard for a freshly created `ncclComm_t` during [`Communicator::init`] or
+/// [`Communicator::split`]. Dropping it without calling [`Self::into_raw`] aborts
+/// the handle via `ncclCommAbort` so early error returns never leak communicators.
+struct PendingCommunicator {
+    api: &'static ffi::Api,
+    raw: Handle,
+}
+
+impl PendingCommunicator {
+    const fn new(api: &'static ffi::Api, raw: Handle) -> Self {
+        Self { api, raw }
+    }
+
+    fn is_null(&self) -> bool {
+        self.raw.is_null()
+    }
+
+    fn into_raw(mut self) -> Handle {
+        let raw = self.raw;
+        self.raw = std::ptr::null_mut();
+        raw
+    }
+}
+
+impl Drop for PendingCommunicator {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: this guard holds exclusive ownership of a newly created or partially
+            // initialized communicator that was never committed into a `Communicator`.
+            let _ = unsafe { (self.api.comm_abort)(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+/// One rank's NCCL communicator.
+///
+/// Every operation is enqueued on the stream passed to it, which belongs to
+/// the communicator's device. Collective calls must be issued in the same
+/// order on every rank; group several with [`group`].
+///
+/// # One communicator per device, driven by that device's thread
+///
+/// The main process drives every GPU of its node from one thread per device,
+/// and each of those threads owns its device's communicator and
+/// issues all of its collectives. [`Communicator::init`] blocks until every
+/// rank of the communicator has joined, so the ranks' threads must call it
+/// concurrently: called one after another in a single thread it never returns.
+/// [`group`] covers collective operations, not initialization. A communicator
+/// is `Send` but not `Sync`: one thread uses it at a time.
+///
+/// ```compile_fail,E0277
+/// fn require_sync<T: Sync>() {}
+/// require_sync::<platform::Communicator>();
+/// ```
+///
+/// # A captured graph outlives no communicator
+///
+/// A graph that captured a collective must be destroyed before its
+/// communicator's [`Communicator::try_destroy`] / [`Communicator::destroy`] runs:
+/// `ncclCommDestroy` waits for the communicator's work and does not return while
+/// such a graph still references it. The owner's order is therefore: destroy
+/// or rebind a captured graph, drain its stream, then destroy the
+/// communicator.
+///
+/// Release is explicit because it is collective: [`Communicator::try_destroy`]
+/// checks preconditions (symmetric buffer leases idle, context entry) before
+/// calling `ncclCommDestroy` and returns `self` intact on precondition failure,
+/// [`Communicator::destroy`] delegates to it, and [`Communicator::abort`] tears
+/// the communicator down locally after a failure. Dropping a communicator that
+/// was neither destroyed nor aborted leaks its `ncclComm_t` deliberately: an
+/// implicit destroy could wait forever for peers that never arrive, and an abort
+/// could free resources that captured graphs still use. Any symmetric multicast
+/// buffers whose leases remain live stay mapped until their last lease drops.
 pub struct Communicator {
     raw: Handle,
     context: PrimaryContext,
@@ -124,9 +166,8 @@ pub struct Communicator {
 // forbids concurrent calls on one communicator. It is therefore Send and not
 // Sync: a `&Communicator` cannot cross to another thread, and the collectives
 // take `&self` because the ownership rules already keep two threads from
-// reaching one communicator at once — which is what lets design 4.3's
-// `Forward` hold `group: Option<&Communicator>` and issue collectives through
-// it.
+// reaching one communicator at once, allowing a forward context to hold
+// `Option<&Communicator>` and issue collectives on its device thread.
 unsafe impl Send for Communicator {}
 
 impl Communicator {
@@ -158,15 +199,10 @@ impl Communicator {
         let status =
             unsafe { (api.comm_init_rank_config)(&mut raw, size, id.raw(), rank, &mut config) };
         let nccl_init_ms = nccl_began.elapsed().as_millis() as u64;
-        if let Err(error) = api.check_comm(status, "ncclCommInitRankConfig", raw) {
-            if !raw.is_null() {
-                // SAFETY: a partially initialized communicator is owned here.
-                let _ = unsafe { (api.comm_abort)(raw) };
-            }
-            return Err(error);
-        }
+        let pending = PendingCommunicator::new(api, raw);
+        api.check_comm(status, "ncclCommInitRankConfig", pending.raw)?;
         Ok(Self {
-            raw,
+            raw: pending.into_raw(),
             context,
             rank,
             size,
@@ -223,8 +259,8 @@ impl Communicator {
     /// replay) completes.
     ///
     /// Takes `&self` so that a caller may hold the group as a shared reference
-    /// (design 4.3's `Forward`); the type is not `Sync`, so a shared reference
-    /// never reaches a second thread, which is the one-thread-at-a-time rule
+    /// on its device thread; the type is not `Sync`, so a shared reference
+    /// never reaches a second thread, enforcing the one-thread-at-a-time rule
     /// NCCL requires of a communicator.
     pub fn all_reduce(
         &self,
@@ -512,41 +548,100 @@ impl Communicator {
         // this rank does not join) and reads no config because none is given.
         let status =
             unsafe { (api.comm_split)(self.raw, color, key, &mut raw, std::ptr::null_mut()) };
+        let pending = PendingCommunicator::new(api, raw);
         api.check_comm(status, "ncclCommSplit", self.raw)?;
-        if raw.is_null() {
+        if pending.is_null() {
             return Ok(None);
         }
+        let rank = position.ok_or_else(|| {
+            Error::invalid("NCCL returned a communicator to a rank that did not join")
+        })?;
+        let rank = i32::try_from(rank)
+            .map_err(|_| Error::invalid("split subgroup rank exceeds i32"))?;
+        let size = i32::try_from(ranks.len())
+            .map_err(|_| Error::invalid("split subgroup size exceeds i32"))?;
         Ok(Some(Self {
-            raw,
+            raw: pending.into_raw(),
             context: self.context.clone(),
-            rank: position.ok_or_else(|| {
-                Error::invalid("NCCL returned a communicator to a rank that did not join")
-            })? as i32,
-            size: ranks.len() as i32,
+            rank,
+            size,
             symmetric: None,
             init_timing: InitTiming::default(),
         }))
     }
 
-    /// Destroys the communicator. Collective:
-    /// every rank calls it after all work using the communicator, including
-    /// graphs that captured it, has retired. On failure the communicator's
-    /// remaining resources are leaked.
-    pub fn destroy(self) -> Result<()> {
-        // The symmetric buffers go with the communicator: not while a lease of them is held.
-        if let Some(symmetric) = &self.symmetric {
-            symmetric.require_idle()?;
+    /// Non-destructive collective destruction of the communicator.
+    ///
+    /// Validates every precondition (symmetric buffer leases idle, NCCL API loaded,
+    /// device context current) before invoking `ncclCommDestroy`. When a precondition
+    /// fails, returns `Err(Box<DestroyError>)` with `communicator: Some(self)` intact
+    /// so the caller can retry or inspect without leaking `ncclComm_t`. Once
+    /// `ncclCommDestroy` is invoked, any driver failure consumes the communicator
+    /// (`communicator: None`).
+    pub fn try_destroy(self) -> std::result::Result<(), Box<DestroyError>> {
+        // Check symmetric leases and context entry before invoking `ncclCommDestroy`
+        // so precondition refusal never consumes or leaks the communicator.
+        if let Some(symmetric) = &self.symmetric
+            && let Err(error) = symmetric.require_idle()
+        {
+            return Err(Box::new(DestroyError {
+                communicator: Some(self),
+                error,
+            }));
         }
-        let api = api()?;
-        let _guard = self.context.enter()?;
+        let api = match api() {
+            Ok(api) => api,
+            Err(error) => {
+                return Err(Box::new(DestroyError {
+                    communicator: Some(self),
+                    error,
+                }));
+            }
+        };
+        let _guard = match self.context.enter() {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Err(Box::new(DestroyError {
+                    communicator: Some(self),
+                    error,
+                }));
+            }
+        };
 
-        // SAFETY: the communicator is owned and destroyed once.
+        // SAFETY: all preconditions hold; the communicator is owned and destroyed once.
         api.check_comm(
             unsafe { (api.comm_destroy)(self.raw) },
             "ncclCommDestroy",
             self.raw,
         )
+        .map_err(|error| {
+            Box::new(DestroyError {
+                communicator: None,
+                error,
+            })
+        })
     }
+
+    /// Destroys the communicator. Collective:
+    /// every rank calls it after all work using the communicator, including
+    /// graphs that captured it, has retired.
+    ///
+    /// Delegates to [`Self::try_destroy`]. If a symmetric buffer lease is still
+    /// held, the call returns [`Error::Leased`] and every leased symmetric buffer
+    /// stays mapped via its backing-coupled [`crate::Lender`] until the final
+    /// lease drops.
+    pub fn destroy(self) -> Result<()> {
+        self.try_destroy().map_err(|failure| failure.error)
+    }
+}
+
+/// Failure returned by [`Communicator::try_destroy`].
+///
+/// When a precondition failed before `ncclCommDestroy` ran, `communicator` holds
+/// `Some(self)` so the caller retains ownership instead of leaking the handle.
+pub struct DestroyError {
+    pub communicator: Option<Communicator>,
+    pub error: Error,
 }
 
 /// An element type NCCL moves, as `nccl.h` declares it (`ncclDataType_t`): what a collective's

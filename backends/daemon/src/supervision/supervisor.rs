@@ -72,7 +72,7 @@
 use proto::process::{Exit, Reserve, Reserved, Spawn};
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus};
@@ -317,29 +317,7 @@ struct Stopping {
     deadline: Instant,
 }
 
-/// A daemon's lifeline: both ends of the pipe, close-on-exec in the
-/// daemon; a spawn makes the read end its process's.
-struct Lifeline {
-    read: OwnedFd,
-    write: OwnedFd,
-}
-
-impl Lifeline {
-    fn new() -> std::io::Result<Self> {
-        let mut ends = [0; 2];
-        // SAFETY: pipe2 fills the two descriptors it creates.
-        if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: pipe2 returned two new descriptors this daemon owns.
-        Ok(unsafe {
-            Self {
-                read: OwnedFd::from_raw_fd(ends[0]),
-                write: OwnedFd::from_raw_fd(ends[1]),
-            }
-        })
-    }
-}
+use ::service::{Lifeline, pidfd_open};
 
 impl Supervisor {
     /// The supervisor of the processes on host `host`, claiming the GPUs its engines run on in
@@ -1664,18 +1642,6 @@ fn wait_by(
         };
         return Ok(Some(ExitStatus::from_raw(raw)));
     }
-}
-
-/// A pidfd of process `pid`, which names that process whatever process later
-/// takes its id.
-pub(crate) fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
-    // SAFETY: the call takes integers only.
-    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    if descriptor == -1 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: the call returned a new descriptor this daemon owns.
-    Ok(unsafe { OwnedFd::from_raw_fd(descriptor as libc::c_int) })
 }
 
 #[cfg(test)]

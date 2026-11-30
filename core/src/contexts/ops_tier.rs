@@ -1,4 +1,4 @@
-//! The host tier: `Store`, `Load`, `Demote` and `TierLearned` (`Contexts.tla` `Store`, `Load`,
+//! Shared block lifecycle and host tier: `Learned`, `Reclaim`, `Store`, `Load`, `Demote` and `TierLearned` (`Contexts.tla` `Store`, `Load`,
 //! `Demote`, `TierLearned`), and the query of the tier blocks a waiting request would map once
 //! they are loaded.
 //!
@@ -16,8 +16,9 @@ use crate::collections::DenseMap;
 use crate::key::Key;
 
 use super::keys::{block_digest, snap_digest};
+use super::safety::{dec_unheld_named, inc_unheld_named};
 #[cfg(verus_keep_ghost)]
-use super::ops_basic::{lemma_learned_preserves, lemma_reclaim_preserves};
+use super::ops_basic::lemma_learned_preserves;
 #[cfg(verus_keep_ghost)]
 use super::safety::*;
 #[cfg(verus_keep_ghost)]
@@ -281,7 +282,332 @@ proof fn lemma_tier_learned_preserves(pre: Contexts, post: Contexts, key: SpecKe
     } by {};
 }
 
+/// `Reclaim` preserves the invariant, C7 and C11: the dropped block is one no request of its
+/// group holds.
+pub(crate) proof fn lemma_reclaim_preserves(pre: Contexts, post: Contexts, block: usize)
+    requires
+        pre.state_wf(),
+        spec_reclaim(pre, post, block),
+    ensures
+        post.state_wf(),
+        spec_recorded(pre, post),
+        spec_handoff_keeps(pre, post),
+{
+    reveal(spec_reclaim);
+    let (g, x) = choose|g: int, x: Key| #[trigger] pre.has(g, x) && pre.entry(g, x).id == Some(block) && {
+        &&& forall|rr: int| 0 <= rr < pre.reqs@.len() && pre.reqs@[rr].group as int == g ==> !#[trigger] pre.holds(rr, x)
+        &&& spec_shared_same_except(pre, post, g)
+        &&& post.shared@[g].map_view() == pre.shared@[g].map_view().remove(x)
+    };
+
+    // `post` knows every block `pre` knows but the reclaimed one, unchanged.
+    assert forall|gg: int, d: Key| #[trigger] post.has(gg, d) implies
+        pre.has(gg, d) && post.entry(gg, d) == pre.entry(gg, d)
+    by {
+        if gg != g {
+            assert(spec_group_same(pre, post, gg));
+        }
+    };
+    assert forall|gg: int, d: Key| #[trigger] pre.has(gg, d) && (gg != g || d != x) implies post.has(gg, d) by {
+        if gg != g {
+            assert(spec_group_same(pre, post, gg));
+        }
+    };
+
+    assert forall|gg: int, d: Key| #[trigger] post.has(gg, d) implies {
+        let e = post.entry(gg, d);
+        &&& e.val@.len() == post.block_size as int
+        &&& e.val@ =~= key_content(e.spec_key(), post.block_size as nat)
+        &&& e.form != KeyForm::Content ==> post.ever@.contains(e.tokens@)
+    } by {
+        assert(pre.has(gg, d));
+    };
+    assert forall|g1: int, d1: Key, g2: int, d2: Key|
+        #[trigger] post.has(g1, d1) && #[trigger] post.has(g2, d2)
+        && post.entry(g1, d1).id.is_some()
+        && post.entry(g1, d1).id == post.entry(g2, d2).id implies g1 == g2 && d1 == d2
+    by {
+        assert(pre.has(g1, d1) && pre.has(g2, d2));
+    };
+    assert(post.shared_inv());
+
+    // No request of the group holds the reclaimed block, so every block a running request
+    // holds is still known.
+    assert forall|r: int, c: int, k: int|
+        0 <= r < pre.reqs@.len() && pre.reqs@[r].state == RequestState::Running
+        && 0 <= c < pre.decls@.len() && 0 <= k < pre.num_indices as int implies
+        match #[trigger] pre.reqs@[r].tab@[c]@[k] {
+            Cell::Shared(d) => post.has(pre.reqs@[r].group as int, d),
+            _ => true,
+        }
+    by {
+        assert(pre.reqs@[r] == pre.reqs@[r]);
+        match pre.reqs@[r].tab@[c]@[k] {
+            Cell::Shared(d) => {
+                assert(pre.has(pre.reqs@[r].group as int, d));
+                if pre.reqs@[r].group as int == g && d == x {
+                    assert(pre.holds(r, x));
+                }
+            },
+            _ => {},
+        }
+    };
+    assert(spec_holders_kept(pre, post));
+    lemma_idle_frame(pre, post);
+
+    assert forall|rr: int| 0 <= rr < pre.reqs@.len() && rr < post.reqs@.len()
+        && (#[trigger] pre.reqs@[rr]).state != RequestState::Free
+        && post.reqs@[rr].state != RequestState::Free implies {
+        &&& post.reqs@[rr].rec@.len() >= pre.reqs@[rr].rec@.len()
+        &&& post.reqs@[rr].rec@.subrange(0, pre.reqs@[rr].rec@.len() as int) =~= pre.reqs@[rr].rec@
+    } by {};
+}
+
+
 impl Contexts {
+    /// Fallback linear scan for `group_holds`, only reachable if a holder refcount saturates
+    /// `usize::MAX`.
+    fn group_holds_scan(&self, g: usize, digest: &Key) -> (res: bool)
+        requires
+            self.state_wf(),
+        ensures
+            !res ==> forall|rr: int| 0 <= rr < self.reqs@.len() && self.reqs@[rr].group as int == g as int
+                ==> !#[trigger] self.holds(rr, *digest),
+    {
+        let target = Cell::Shared(*digest);
+        let contexts = self.decls.len();
+        let indices = self.num_indices;
+        let b = self.block_size;
+        let count = self.reqs.len();
+        let mut r: usize = 0;
+        while r < count
+            invariant
+                self.state_wf(),
+                r <= count,
+                count == self.reqs@.len(),
+                contexts == self.decls@.len(),
+                indices == self.num_indices,
+                b == self.block_size,
+                target == Cell::Shared(*digest),
+                forall|rr: int| 0 <= rr < r && self.reqs@[rr].group as int == g as int
+                    ==> !#[trigger] self.holds(rr, *digest),
+            decreases count - r,
+        {
+            let req = &self.reqs[r];
+            proof {
+                assert(self.reqs@[r as int] == *req);
+            }
+            if req.group == g && matches!(req.state, RequestState::Running) {
+                let mut c: usize = 0;
+                while c < contexts
+                    invariant
+                        self.state_wf(),
+                        (r as int) < self.reqs@.len(),
+                        *req == self.reqs@[r as int],
+                        req.state == RequestState::Running,
+                        c <= contexts,
+                        contexts == self.decls@.len(),
+                        indices == self.num_indices,
+                        b == self.block_size,
+                        target == Cell::Shared(*digest),
+                        forall|cc: int, k: int| 0 <= cc < c && 0 <= k < indices
+                            ==> (#[trigger] req.tab@[cc]@[k]) != target,
+                    decreases contexts - c,
+                {
+                    // An appended context holds shared blocks only in its first `n / b` blocks.
+                    let mut end = if matches!(self.decls[c].kind, Kind::Append) { req.n / b } else { indices };
+                    if end > indices {
+                        end = indices;
+                    }
+                    let row = &req.tab[c];
+                    let mut k: usize = 0;
+                    while k < end
+                        invariant
+                            k <= end,
+                            end <= indices,
+                            row@.len() == indices,
+                            forall|kk: int| 0 <= kk < k ==> (#[trigger] row@[kk]) != target,
+                        decreases end - k,
+                    {
+                        if cell_eq(&row[k], &target) {
+                            return true;
+                        }
+                        k = k + 1;
+                    }
+                    proof {
+                        assert forall|kk: int| end <= kk < indices implies (#[trigger] row@[kk]) != target by {
+                            if self.decls@[c as int].kind == Kind::Append && row@[kk] == target {
+                                assert(req.tab@[c as int]@[kk] == target);
+                                lemma_block_past(kk, req.n as int, b as int);
+                            }
+                        };
+                    }
+                    c = c + 1;
+                }
+            }
+            r = r + 1;
+        }
+        false
+    }
+
+    /// Whether some running request of group `g` holds the shared block under `digest` (O(1) via
+    /// the verified holder refcount index, falling back to a scan only if saturated).
+    pub(crate) fn group_holds(&self, g: usize, digest: &Key) -> (res: bool)
+        requires
+            self.state_wf(),
+            self.held_inv(),
+            (g as int) < self.shared@.len(),
+        ensures
+            !res ==> forall|rr: int| 0 <= rr < self.reqs@.len() && self.reqs@[rr].group as int == g as int
+                ==> !#[trigger] self.holds(rr, *digest),
+    {
+        proof {
+            reveal(Contexts::held_inv);
+            assert(Contexts::group_held_ok(self.held@[g as int], self.holders@[g as int]));
+            assert(self.group_holders_match(g as int, self.holders@[g as int]));
+        }
+        match self.held[g].get(digest) {
+            None => {
+                proof {
+                    assert(!self.holders@[g as int].dom().contains(*digest));
+                    assert forall|rr: int| 0 <= rr < self.reqs@.len() && self.reqs@[rr].group as int == g as int
+                        implies !#[trigger] self.holds(rr, *digest)
+                    by {
+                        let req = self.reqs@[rr];
+                        assert(self.reqs@[rr] == req);
+                        if self.holds(rr, *digest) {
+                            let (c, k) = choose|c: int, k: int|
+                                0 <= c < self.decls@.len()
+                                && 0 <= k < self.num_indices as int
+                                && #[trigger] self.reqs@[rr].tab@[c]@[k] == Cell::Shared(*digest);
+                            if req.state == RequestState::Running {
+                                assert(self.reqs@[rr].tab@[c]@[k] == Cell::Shared(*digest));
+                                assert(self.holders@[g as int].dom().contains(*digest));
+                            } else {
+                                assert(req.tab@[c]@[k] == Cell::Empty);
+                            }
+                        }
+                    };
+                }
+                false
+            },
+            Some(&cnt) => {
+                if cnt < usize::MAX {
+                    true
+                } else {
+                    self.group_holds_scan(g, digest)
+                }
+            },
+        }
+    }
+
+    /// `Input::Reclaim`.
+    pub(crate) fn reclaim(&mut self, block: usize)
+        requires
+            old(self).wf(),
+        ensures
+            final(self).wf(),
+            spec_reclaim(*old(self), *final(self), block) || spec_stutter(*old(self), *final(self)),
+    {
+        let (g, digest) = match self.find_block(block) {
+            Some(found) => found,
+            None => {
+                self.emit(Output::Rejected { reason: "reclaim: unknown block" });
+                return;
+            },
+        };
+        if self.group_holds(g, &digest) {
+            self.emit(Output::Rejected { reason: "reclaim: block held" });
+            return;
+        }
+
+        let mut map = DenseMap::new();
+        self.shared.set_and_swap(g, &mut map);
+        let removed = map.remove(&digest);
+        self.shared.set_and_swap(g, &mut map);
+
+        proof {
+            reveal(Contexts::id_index_inv);
+            reveal(Contexts::held_inv);
+        }
+        let _ = self.by_id.remove(&block);
+        if let Some(entry) = removed {
+            let mut unheld_map = DenseMap::new();
+            self.unheld_named.set_and_swap(g, &mut unheld_map);
+            dec_unheld_named(&mut unheld_map, entry.ctx);
+            self.unheld_named.set_and_swap(g, &mut unheld_map);
+        }
+
+        proof {
+            reveal(spec_reclaim);
+            reveal(Contexts::id_index_inv);
+            let gi = g as int;
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.shared@[gg]).wf() by {
+                if gg != gi {
+                    assert(self.shared@[gg] == old(self).shared@[gg]);
+                }
+            };
+            assert forall|gg: int| 0 <= gg < old(self).shared@.len() && gg != gi implies
+                #[trigger] spec_group_same(*old(self), *self, gg)
+            by {
+                assert(self.shared@[gg] == old(self).shared@[gg]);
+            };
+            assert(old(self).has(gi, digest));
+            assert(spec_reclaim(*old(self), *self, block));
+            lemma_reclaim_preserves(*old(self), *self, block);
+
+            assert forall|id: usize| #[trigger] self.by_id.map_view().contains_key(id) implies {
+                let pair = self.by_id.map_view()[id];
+                let gg = pair.0 as int;
+                let d = pair.1;
+                &&& 0 <= gg < self.shared@.len()
+                &&& self.has(gg, d)
+                &&& self.entry(gg, d).id == Some(id)
+            } by {
+                assert(id != block);
+                assert(old(self).by_id.map_view().contains_key(id));
+                let pair = old(self).by_id.map_view()[id];
+                let gg = pair.0 as int;
+                let d = pair.1;
+                assert(old(self).has(gg, d) && old(self).entry(gg, d).id == Some(id));
+                assert(!(gg == gi && d == digest)) by {
+                    if gg == gi && d == digest {
+                        assert(old(self).entry(gi, digest).id == Some(block));
+                    }
+                };
+                assert(self.has(gg, d) && self.entry(gg, d).id == Some(id));
+            };
+            assert forall|gg: int, d: Key| #[trigger] self.has(gg, d) && self.entry(gg, d).id.is_some() implies {
+                let id = self.entry(gg, d).id.unwrap();
+                &&& self.by_id.map_view().contains_key(id)
+                &&& self.by_id.map_view()[id] == (gg as usize, d)
+            } by {
+                assert(old(self).has(gg, d) && old(self).entry(gg, d) == self.entry(gg, d));
+                assert(!(gg == gi && d == digest));
+                let id = old(self).entry(gg, d).id.unwrap();
+                assert(id != block) by {
+                    if id == block {
+                        assert(old(self).shared_inv());
+                    }
+                };
+            };
+            assert(self.id_index_inv());
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
+                if gg != gi {
+                    assert(self.unheld_named@[gg] == old(self).unheld_named@[gg]);
+                }
+            };
+            lemma_held_inv_same_reqs(*old(self), *self);
+        }
+        let ghost mid = *self;
+        self.emit(Output::Reclaimed { group: g, block, digest });
+        proof {
+            lemma_stutter_keeps(*old(self), mid, *self);
+            reveal(spec_reclaim);
+        }
+    }
+
+
     /// `Input::Store`.
     pub(crate) fn store(&mut self, group: usize, block: usize)
         requires
@@ -293,7 +619,7 @@ impl Contexts {
         proof {
             reveal(tier_wf);
         }
-        let (g, idx) = match self.find_block(block) {
+        let (g, digest) = match self.find_block(block) {
             Some(found) => found,
             None => {
                 self.emit(Output::Rejected { reason: "store: unknown block" });
@@ -304,17 +630,22 @@ impl Contexts {
             self.emit(Output::Rejected { reason: "store: block of another group" });
             return;
         }
-        let digest = *self.shared[g].key_at(idx);
         if self.tier.contains_key(&digest) {
             self.emit(Output::Rejected { reason: "store: tier holds the digest" });
             return;
         }
 
         // The tier's copy carries the block's key and content; it names no pool identity.
-        let e = self.shared[g].val_at(idx);
-        let copy = Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val };
+        let copy = match self.shared[g].get(&digest) {
+            Some(e) => Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val },
+            None => {
+                proof {
+                    assert(false);
+                }
+                return;
+            },
+        };
         proof {
-            self.shared@[g as int].lemma_map_view_at(idx as int);
             assert(copy == tier_copy(old(self).entry(g as int, digest)));
         }
         let _ = self.tier.insert(digest, copy);
@@ -323,6 +654,8 @@ impl Contexts {
             reveal(spec_store);
             assert(spec_store(*old(self), *self, group, block));
             lemma_store_preserves(*old(self), *self, group, block);
+            lemma_id_index_frame(*old(self), *self);
+            lemma_held_inv_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Stored { group, block, digest });
@@ -374,13 +707,27 @@ impl Contexts {
             assert(entry == loaded_copy(old(self).tier.map_view()[digest], block));
         }
 
+        let entry_ctx = entry.ctx;
         let mut map = DenseMap::new();
         self.shared.set_and_swap(group, &mut map);
         let _ = map.insert(digest, entry);
         self.shared.set_and_swap(group, &mut map);
 
         proof {
+            reveal(Contexts::id_index_inv);
+            reveal(Contexts::held_inv);
+        }
+        let _ = self.by_id.insert(block, (group, digest));
+        if !self.held[group].contains_key(&digest) {
+            let mut unheld_map = DenseMap::new();
+            self.unheld_named.set_and_swap(group, &mut unheld_map);
+            inc_unheld_named(&mut unheld_map, entry_ctx);
+            self.unheld_named.set_and_swap(group, &mut unheld_map);
+        }
+
+        proof {
             reveal(spec_load);
+            reveal(Contexts::id_index_inv);
             let g = group as int;
             assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.shared@[gg]).wf() by {
                 if gg != g {
@@ -394,6 +741,55 @@ impl Contexts {
             };
             assert(spec_load(*old(self), *self, group, block, digest));
             lemma_load_preserves(*old(self), *self, group, block, digest);
+
+            assert forall|id: usize| #[trigger] self.by_id.map_view().contains_key(id) implies {
+                let pair = self.by_id.map_view()[id];
+                let gg = pair.0 as int;
+                let d = pair.1;
+                &&& 0 <= gg < self.shared@.len()
+                &&& self.has(gg, d)
+                &&& self.entry(gg, d).id == Some(id)
+            } by {
+                if id == block {
+                    assert(self.by_id.map_view()[id] == (group, digest));
+                    assert(self.has(g, digest) && self.entry(g, digest).id == Some(block));
+                } else {
+                    assert(old(self).by_id.map_view().contains_key(id));
+                    let pair = old(self).by_id.map_view()[id];
+                    let gg = pair.0 as int;
+                    let d = pair.1;
+                    assert(old(self).has(gg, d) && old(self).entry(gg, d).id == Some(id));
+                    assert(!(gg == g && d == digest));
+                    assert(self.has(gg, d) && self.entry(gg, d).id == Some(id));
+                }
+            };
+            assert forall|gg: int, d: Key| #[trigger] self.has(gg, d) && self.entry(gg, d).id.is_some() implies {
+                let id = self.entry(gg, d).id.unwrap();
+                &&& self.by_id.map_view().contains_key(id)
+                &&& self.by_id.map_view()[id] == (gg as usize, d)
+            } by {
+                if gg == g && d == digest {
+                    assert(self.entry(gg, d).id == Some(block));
+                    assert(self.by_id.map_view()[block] == (group, digest));
+                } else {
+                    assert(old(self).has(gg, d) && old(self).entry(gg, d) == self.entry(gg, d));
+                    let id = old(self).entry(gg, d).id.unwrap();
+                    assert(old(self).by_id.map_view().contains_key(id));
+                    assert(old(self).by_id.map_view()[id] == (gg as usize, d));
+                    assert(id != block) by {
+                        if id == block {
+                            assert(old(self).entry(gg, d).id == Some(block));
+                        }
+                    };
+                }
+            };
+            assert(self.id_index_inv());
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
+                if gg != g {
+                    assert(self.unheld_named@[gg] == old(self).unheld_named@[gg]);
+                }
+            };
+            lemma_held_inv_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Loaded { group, block, digest });
@@ -450,6 +846,8 @@ impl Contexts {
             reveal(spec_tier_learned);
             assert(spec_tier_learned(*old(self), *self, key.spec_view(), key.spec_digest()));
             lemma_tier_learned_preserves(*old(self), *self, key.spec_view(), key.spec_digest());
+            lemma_id_index_frame(*old(self), *self);
+            lemma_held_inv_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::TierLearned { digest });
@@ -470,14 +868,13 @@ impl Contexts {
         proof {
             reveal(tier_wf);
         }
-        let (g, idx) = match self.find_block(block) {
+        let (g, digest) = match self.find_block(block) {
             Some(found) => found,
             None => {
                 self.emit(Output::Rejected { reason: "demote: unknown block" });
                 return;
             },
         };
-        let digest = *self.shared[g].key_at(idx);
         if self.group_holds(g, &digest) {
             self.emit(Output::Rejected { reason: "demote: block held" });
             return;
@@ -485,10 +882,16 @@ impl Contexts {
 
         // The tier keeps the block's copy, unless it holds the digest already.
         if !self.tier.contains_key(&digest) {
-            let e = self.shared[g].val_at(idx);
-            let copy = Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val };
+            let copy = match self.shared[g].get(&digest) {
+                Some(e) => Shared { ver: e.ver, ctx: e.ctx, form: e.form, id: None, tokens: e.tokens, val: e.val },
+                None => {
+                    proof {
+                        assert(false);
+                    }
+                    return;
+                },
+            };
             proof {
-                self.shared@[g as int].lemma_map_view_at(idx as int);
                 assert(copy == tier_copy(old(self).entry(g as int, digest)));
             }
             let _ = self.tier.insert(digest, copy);
@@ -496,11 +899,24 @@ impl Contexts {
 
         let mut map = DenseMap::new();
         self.shared.set_and_swap(g, &mut map);
-        let _ = map.remove_at(idx);
+        let removed = map.remove(&digest);
         self.shared.set_and_swap(g, &mut map);
 
         proof {
+            reveal(Contexts::id_index_inv);
+            reveal(Contexts::held_inv);
+        }
+        let _ = self.by_id.remove(&block);
+        if let Some(entry) = removed {
+            let mut unheld_map = DenseMap::new();
+            self.unheld_named.set_and_swap(g, &mut unheld_map);
+            dec_unheld_named(&mut unheld_map, entry.ctx);
+            self.unheld_named.set_and_swap(g, &mut unheld_map);
+        }
+
+        proof {
             reveal(spec_demote);
+            reveal(Contexts::id_index_inv);
             let gi = g as int;
             assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.shared@[gg]).wf() by {
                 if gg != gi {
@@ -515,6 +931,49 @@ impl Contexts {
             assert(old(self).has(gi, digest));
             assert(spec_demote(*old(self), *self, block));
             lemma_demote_preserves(*old(self), *self, block);
+
+            assert forall|id: usize| #[trigger] self.by_id.map_view().contains_key(id) implies {
+                let pair = self.by_id.map_view()[id];
+                let gg = pair.0 as int;
+                let d = pair.1;
+                &&& 0 <= gg < self.shared@.len()
+                &&& self.has(gg, d)
+                &&& self.entry(gg, d).id == Some(id)
+            } by {
+                assert(id != block);
+                assert(old(self).by_id.map_view().contains_key(id));
+                let pair = old(self).by_id.map_view()[id];
+                let gg = pair.0 as int;
+                let d = pair.1;
+                assert(old(self).has(gg, d) && old(self).entry(gg, d).id == Some(id));
+                assert(!(gg == gi && d == digest)) by {
+                    if gg == gi && d == digest {
+                        assert(old(self).entry(gi, digest).id == Some(block));
+                    }
+                };
+                assert(self.has(gg, d) && self.entry(gg, d).id == Some(id));
+            };
+            assert forall|gg: int, d: Key| #[trigger] self.has(gg, d) && self.entry(gg, d).id.is_some() implies {
+                let id = self.entry(gg, d).id.unwrap();
+                &&& self.by_id.map_view().contains_key(id)
+                &&& self.by_id.map_view()[id] == (gg as usize, d)
+            } by {
+                assert(old(self).has(gg, d) && old(self).entry(gg, d) == self.entry(gg, d));
+                assert(!(gg == gi && d == digest));
+                let id = old(self).entry(gg, d).id.unwrap();
+                assert(id != block) by {
+                    if id == block {
+                        assert(old(self).shared_inv());
+                    }
+                };
+            };
+            assert(self.id_index_inv());
+            assert forall|gg: int| 0 <= gg < self.shared@.len() implies (#[trigger] self.unheld_named@[gg]).wf() by {
+                if gg != gi {
+                    assert(self.unheld_named@[gg] == old(self).unheld_named@[gg]);
+                }
+            };
+            lemma_held_inv_same_reqs(*old(self), *self);
         }
         let ghost mid = *self;
         self.emit(Output::Demoted { group: g, block, digest });

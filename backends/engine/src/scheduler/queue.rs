@@ -336,9 +336,35 @@ impl Pair {
                 .any(|(_, request, _)| evict(request))
     }
 
-    /// Whether moves wait for a step to start them.
-    pub(super) fn moving(&self) -> bool {
-        !self.moves.is_empty()
+    /// The groups with moves waiting for a step to start them.
+    pub(super) fn moving_groups(&self) -> impl Iterator<Item = GroupId> + '_ {
+        self.moves.iter().map(|(group, ..)| *group)
+    }
+
+    /// Maximum keys per `Request::Store` so both the request and its `Completion::Copy` response
+    /// fit comfortably within a quarter of the queue ring.
+    pub(super) fn max_store_keys(&self) -> usize {
+        let pages = self.max_class_pages();
+        // `Completion::Copy` fields: group (1) + encodings tag (1) + 4 list headers + per-key
+        // digest, source/destination pages, and written parts mask, plus record framing.
+        let per_key = KEY + 2 * PAGE * pages + 8;
+        let overhead = 8 + 1 + 2 + 4 * LIST + 8 + LENGTH_WORD;
+        let budget = self.ring() / 4;
+        budget
+            .saturating_sub(overhead)
+            .checked_div(per_key)
+            .unwrap_or(1)
+            .max(1)
+    }
+
+    /// Largest page count per block across all configured context classes (at least 1).
+    fn max_class_pages(&self) -> usize {
+        self.classes
+            .iter()
+            .filter_map(|shape| shape.as_ref().map(|shape| shape.pages))
+            .max()
+            .unwrap_or(1)
+            .max(1)
     }
 
     /// Whether requests wait for room in the submission queue, or behind other requests.
@@ -401,6 +427,31 @@ impl Pair {
             return;
         }
         self.enqueue(request, owner.zip(group));
+    }
+
+    /// Submits `keys` for eviction in as few `Request::Evict` batches as the ring allows (each
+    /// response at most a quarter of a ring, matching [`Pair::submit_grows`]). Keeps each chunk
+    /// behind any pending stamps/grows via [`Pair::submit`].
+    pub(super) fn submit_evicts(&mut self, keys: Vec<storage::Key>) {
+        if keys.is_empty() {
+            return;
+        }
+        let bound = self.ring() / 4;
+        // Reserve header + length-word + alignment headroom so both the submission record and
+        // `Completion::Evicted` stay comfortably within `bound`.
+        let max_keys = (bound.saturating_sub(64) / KEY).max(1);
+        if keys.len() <= max_keys {
+            self.submit(runtime::Request::Evict { keys });
+            return;
+        }
+        let mut iter = keys.into_iter();
+        loop {
+            let chunk: Vec<storage::Key> = iter.by_ref().take(max_keys).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            self.submit(runtime::Request::Evict { keys: chunk });
+        }
     }
 
     /// Takes the `Grow` items of one step on `group`, whose batch `stamp` writes their pages.
@@ -1114,11 +1165,16 @@ impl Pair {
     }
 
     /// Passes the executor the moves the pool asked for, in order, at most `budget` bytes of them
-    /// per group in this step (`worker_config.copy_budget`): a move larger than the budget starts
-    /// alone, and a group whose budget the next move exceeds starts no later one this step.
-    /// Returns the groups it passed moves to, whose workers carry them out with the next batch
-    /// each runs.
-    pub(super) fn start_moves(&mut self, executor: &dyn Executor, budget: u64) -> Vec<GroupId> {
+    /// per group in this step (`worker_config.copy_budget`) for groups where `may_start` allows
+    /// starting a new slice: a move larger than the budget starts alone, and a group whose budget
+    /// the next move exceeds starts no later one this step. Returns the groups it passed moves to,
+    /// whose workers carry them out with the next batch each runs.
+    pub(super) fn start_moves(
+        &mut self,
+        executor: &dyn Executor,
+        budget: u64,
+        mut may_start: impl FnMut(GroupId) -> bool,
+    ) -> Vec<GroupId> {
         if self.moves.is_empty() {
             return Vec::new();
         }
@@ -1127,6 +1183,9 @@ impl Pair {
         let mut closed: Vec<GroupId> = Vec::new();
         let mut waiting = VecDeque::new();
         while let Some((group, bytes, completion)) = self.moves.pop_front() {
+            if !closed.contains(&group) && !started.contains_key(&group) && !may_start(group) {
+                closed.push(group);
+            }
             let moved = started.get(&group).copied().unwrap_or(0);
             let fits = moved == 0 || moved.saturating_add(bytes) <= budget;
             if closed.contains(&group) || !fits {
@@ -1164,10 +1223,19 @@ impl Pair {
             | runtime::Request::Moved { .. }
             | runtime::Request::Instance
             | runtime::Request::Lease { .. } => Some(0),
+            // `Finish` answers `Done`, `Cloned`, `Loaded`, `Duplicate`, `Saved`, `Restored`,
+            // `Refused`, or `Stored { keys: [] }`: at most an empty list header.
+            runtime::Request::Finish { .. } => Some(LIST),
             runtime::Request::Attach { .. } => Some(4),
             // `Resized` states the arena's bytes.
             runtime::Request::Resize { .. } => Some(8),
             runtime::Request::Evict { keys } => Some(LIST + KEY.saturating_mul(keys.len())),
+            // `Store` answers `Stored { keys }`, `Shortage`, `Refused`, or `Copy` whose source and
+            // destination each hold at most `max_class_pages` pages per key with `encodings = None`.
+            runtime::Request::Store { keys, .. } => {
+                let pages = self.max_class_pages();
+                Some(2 + 4 * LIST + keys.len().saturating_mul(KEY + 2 * PAGE * pages + 8))
+            }
             // Each key's block: its pages.
             runtime::Request::Pin { class, keys, .. } => self
                 .shape(*class)

@@ -47,9 +47,10 @@
 //! rounds once, so two implementations differ by the `ranks`-term reduction and the output's
 //! rounding.
 
+use std::any::Any;
 use std::ffi::{c_char, c_void};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use platform::Stream;
 use platform::{DevicePtr, DeviceRange, Lender};
@@ -204,6 +205,64 @@ pub struct HostGroup {
     pub barrier: unsafe extern "C" fn(handle: *mut c_void) -> i32,
     /// Why the last call failed; empty after a successful one.
     pub error: [c_char; MESSAGE],
+}
+
+/// Owned C-ABI [`HostGroup`] paired with the backing owner whose stable address `abi.handle`
+/// points to, keeping both pinned at fixed heap addresses for the full lifetime of a
+/// [`Transport`].
+pub struct OwnedHostGroup {
+    /// Heap-pinned C struct whose address is passed in [`Lifecycle::group`].
+    abi: Box<HostGroup>,
+    /// Keeps whatever `abi.handle` borrows alive until after `abi` is no longer referenced.
+    _backing: Box<dyn Any + Send + Sync>,
+}
+
+// SAFETY: `abi` is heap-pinned and moved with the `Transport` that exclusively drives it on its
+// device thread; `_backing` is `Send + Sync`.
+unsafe impl Send for OwnedHostGroup {}
+
+impl OwnedHostGroup {
+    /// Bundles a C-ABI [`HostGroup`] with the `backing` owner that keeps `abi.handle` valid.
+    ///
+    /// A non-thread-safe backing cannot be retained because leases derived from the transport may
+    /// outlive the originating thread:
+    ///
+    /// ```compile_fail,E0277
+    /// use std::rc::Rc;
+    /// use ops::moe::exchange::{HostGroup, OwnedHostGroup};
+    ///
+    /// unsafe extern "C" fn gather(
+    ///     _: *mut std::ffi::c_void,
+    ///     _: *const std::ffi::c_void,
+    ///     _: *mut std::ffi::c_void,
+    ///     _: i64,
+    /// ) -> i32 { 0 }
+    /// unsafe extern "C" fn bar(_: *mut std::ffi::c_void) -> i32 { 0 }
+    ///
+    /// let abi = HostGroup {
+    ///     handle: std::ptr::null_mut(),
+    ///     communicator: std::ptr::null_mut(),
+    ///     ranks: 1, rank: 0, device: 0,
+    ///     all_gather: gather, barrier: bar,
+    ///     error: [0; ops::abi::MESSAGE],
+    /// };
+    /// let _group = unsafe { OwnedHostGroup::new(abi, Rc::new(0u8)) };
+    /// ```
+    ///
+    /// # Safety
+    ///
+    /// `abi.handle` (if non-null) must remain valid for as long as `backing` is alive, and
+    /// `abi.all_gather` / `abi.barrier` must uphold the [`HostGroup`] contract.
+    pub unsafe fn new<B: Any + Send + Sync + 'static>(abi: HostGroup, backing: B) -> Self {
+        Self {
+            abi: Box::new(abi),
+            _backing: Box::new(backing),
+        }
+    }
+
+    fn as_ptr(&self) -> *const HostGroup {
+        std::ptr::from_ref(self.abi.as_ref())
+    }
 }
 
 /// What the worker states about a transport it creates.
@@ -384,9 +443,18 @@ pub struct TransportViews {
 /// created: its device memory and, for a module that drives NCCL itself, its communicator,
 /// whose proxies' host shared memory outlives the process otherwise. A transport that is dropped
 /// unreleased leaves those to the process's exit.
+/// A transport is driven exclusively by its device thread and is not `Sync`:
+///
+/// ```compile_fail,E0277
+/// fn assert_sync<T: Sync>() {}
+/// assert_sync::<ops::moe::exchange::Transport>();
+/// ```
 pub struct Transport {
     /// Keeps the module loaded while the handle lives.
     _kernel: Arc<Image>,
+    /// Keeps the heap-pinned [`HostGroup`] and its backing state alive while the transport or any
+    /// lease over its views exists.
+    _group: Arc<Mutex<OwnedHostGroup>>,
     call: Lifecycle,
     step: LifecycleEntry,
     info: InfoEntry,
@@ -397,7 +465,8 @@ pub struct Transport {
     stream: Stream,
     /// What the views of the transport's memory are leased from ([`Transport::views`]): its
     /// release waits for and refuses while a lease is held, as a graph captured over the views
-    /// holds one.
+    /// holds one. Retains both the loaded native module and the owned host group until the last
+    /// lease drops.
     lender: Lender,
 }
 
@@ -407,12 +476,13 @@ unsafe impl Send for Transport {}
 impl Transport {
     /// Calls the module's `create` entry, collectively over the group.
     ///
-    /// `group` must stay alive until [`Self::release`] returns, because the lifecycle entries reach
-    /// the group through it. Every rank of the group calls this at the same point of its startup,
-    /// each on its own thread, because `create` blocks until the ranks have met.
+    /// Ownership of `group` transfers into the returned [`Transport`], keeping the C-ABI
+    /// [`HostGroup`] and its backing alive across `create`, `release`, and any leases derived from
+    /// [`Self::views`]. Every rank of the group calls this at the same point of its startup, each
+    /// on its own thread, because `create` blocks until the ranks have met.
     pub fn create(
         kernel: Arc<Image>,
-        group: *const HostGroup,
+        group: OwnedHostGroup,
         shape: TransportShape,
         stream: &Stream,
     ) -> Result<Self> {
@@ -426,7 +496,9 @@ impl Transport {
                 kernel.native_symbol::<LifecycleEntry>("evoserve_expert_exchange_release")?,
             )
         };
-        let mut call = shape.lifecycle(group)?;
+        let group_ptr = group.as_ptr();
+        let retained_group = Arc::new(Mutex::new(group));
+        let mut call = shape.lifecycle(group_ptr)?;
         let handle = stream.raw() as *mut std::ffi::c_void;
         // The entry allocates the transport's device memory and exchanges its handles on the
         // device the calling thread holds current, as the CUDA runtime it calls reads it
@@ -434,22 +506,30 @@ impl Transport {
         // creates a rank's transport may hold no context, or another device's.
         let status = stream
             .with_context(|| {
-                // SAFETY: `call` has the layout the header declares, and `group` is the caller's
-                // to keep.
+                // SAFETY: `call` has the layout the header declares, and `retained_group` keeps
+                // the heap-pinned `HostGroup` and its backing alive across the call.
                 unsafe { create(&mut call, handle) }
             })
             .map_err(Error::Platform)?;
         check(status, "create", &call.error)?;
+        let lender = Lender::keeping((Arc::clone(&kernel), Arc::clone(&retained_group)));
         Ok(Self {
             _kernel: kernel,
+            _group: retained_group,
             call,
             step,
             info,
             release,
             shape,
             stream: stream.clone(),
-            lender: Lender::new(),
+            lender,
         })
+    }
+
+    /// The stable C-ABI [`HostGroup`] pointer owned by this transport, valid while `&self` is
+    /// borrowed.
+    pub fn host_group(&self) -> *const HostGroup {
+        self.call.group
     }
 
     /// Calls the module's `release` entry, collectively over the group, which frees everything
@@ -862,5 +942,46 @@ mod tests {
 
         let refusal = refused(&dispatch(32)).unwrap_err().to_string();
         assert!(refusal.contains("exceed the transport's 16"), "{refusal}");
+    }
+
+    #[test]
+    fn owned_host_group_pins_abi_and_retains_backing_until_drop() {
+        unsafe extern "C" fn noop_gather(
+            _: *mut c_void,
+            _: *const c_void,
+            _: *mut c_void,
+            _: i64,
+        ) -> i32 {
+            0
+        }
+        unsafe extern "C" fn noop_barrier(_: *mut c_void) -> i32 {
+            0
+        }
+
+        let backing = Arc::new(42_u64);
+        let abi = HostGroup {
+            handle: Arc::as_ptr(&backing).cast_mut().cast(),
+            communicator: std::ptr::null_mut(),
+            ranks: 1,
+            rank: 0,
+            device: 0,
+            all_gather: noop_gather,
+            barrier: noop_barrier,
+            error: [0; MESSAGE],
+        };
+        // SAFETY: `backing` is retained inside `OwnedHostGroup` and callbacks are no-ops.
+        let owned = unsafe { OwnedHostGroup::new(abi, Arc::clone(&backing)) };
+        let pinned_addr = owned.as_ptr() as usize;
+        assert_eq!(Arc::strong_count(&backing), 2);
+
+        let wrapped = Arc::new(Mutex::new(owned));
+        let moved_addr = wrapped
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ptr() as usize;
+        assert_eq!(pinned_addr, moved_addr);
+
+        drop(wrapped);
+        assert_eq!(Arc::strong_count(&backing), 1);
     }
 }

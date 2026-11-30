@@ -17,9 +17,12 @@ as a package directory.
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 import tomllib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 import tomli_w
@@ -234,3 +237,18 @@ def on_hosts(config: Config, hosts: Sequence[str]) -> dict[str, Any]:
     if groups:
         moved["worker_groups"] = groups
     return moved
+
+
+def load_module(name: str, path: Path, *, register: bool = False) -> ModuleType:
+    """Load a standalone Python module from `path` under `name`.
+
+    Set `register=True` when the module defines dataclasses or other types
+    that resolve postponed annotations through ``sys.modules[name]``.
+    """
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None, f"cannot load {path}"
+    module = importlib.util.module_from_spec(spec)
+    if register:
+        sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module

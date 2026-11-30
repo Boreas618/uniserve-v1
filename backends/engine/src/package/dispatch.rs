@@ -115,38 +115,39 @@ fn launch(
         Some(gpu) => ops::cuda(gpu.0 as usize),
         None => ops::meta(),
     };
-    let host = Arc::clone(&loaded.host);
-    let mut written = Vec::new();
-    let listed = {
-        let mut host = lock(&host);
-        // The operands are lent to the module instance whose kernel covers `key`.
-        let handles = loaded.registry.objects_for("Kernel", key).handles_mut();
-        let mut lend = |operand: &ops::Operand, access: Access| -> Result<u32, String> {
-            // SAFETY: the caller's operand addresses memory that stays valid for the call, which
-            // the kernel computes over before the lending ends below.
-            let tensor =
-                unsafe { ops::lent(operand, &device) }.map_err(|error| error.to_string())?;
-            Ok(host.lend(handles, tensor, access))
+    let computed = super::with_lending(loaded, |loaded| {
+        let host = Arc::clone(&loaded.host);
+        let mut written = Vec::new();
+        let listed = {
+            let mut host = lock(&host);
+            // The operands are lent to the module instance whose kernel covers `key`.
+            let handles = loaded.registry.objects_for("Kernel", key).handles_mut();
+            let mut lend = |operand: &ops::Operand, access: Access| -> Result<u32, String> {
+                // SAFETY: the caller's operand addresses memory that stays valid for the call,
+                // which the kernel computes over before the lending ends when this scope exits.
+                let tensor =
+                    unsafe { ops::lent(operand, &device) }.map_err(|error| error.to_string())?;
+                Ok(host.lend(handles, tensor, access))
+            };
+            let mut listed = Vec::with_capacity(arguments.len());
+            for argument in arguments {
+                listed.push(match argument {
+                    ops::Argument::Read(operand) => Argument::Read(lend(operand, Access::Read)?),
+                    ops::Argument::Write(operand) => {
+                        let handle = lend(operand, Access::Write)?;
+                        written.push(handle);
+                        Argument::Write(handle)
+                    }
+                    ops::Argument::Integer(value) => Argument::Integer(*value),
+                    ops::Argument::Float(value) => Argument::Float(*value),
+                    ops::Argument::Text(text) => Argument::Text(text.clone()),
+                });
+            }
+            listed
         };
-        let mut listed = Vec::with_capacity(arguments.len());
-        for argument in arguments {
-            listed.push(match argument {
-                ops::Argument::Read(operand) => Argument::Read(lend(operand, Access::Read)?),
-                ops::Argument::Write(operand) => {
-                    let handle = lend(operand, Access::Write)?;
-                    written.push(handle);
-                    Argument::Write(handle)
-                }
-                ops::Argument::Integer(value) => Argument::Integer(*value),
-                ops::Argument::Float(value) => Argument::Float(*value),
-                ops::Argument::Text(text) => Argument::Text(text.clone()),
-            });
-        }
-        listed
-    };
 
-    let computed = compute(loaded, key, &listed, &written);
-    lock(&host).end_lending(loaded.registry.objects_mut().handles_mut());
+        compute(loaded, key, &listed, &written)
+    });
 
     // A deployment module that trapped is instantiated again, so the next call finds it whole.
     if loaded.registry.deployment_ended().is_some() {

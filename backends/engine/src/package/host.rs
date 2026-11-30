@@ -684,7 +684,7 @@ impl TensorHost {
     /// # Safety
     ///
     /// `loader` must outlive the call before [`Self::end_lending`].
-    pub(crate) unsafe fn lend_loader(&mut self, loader: &WeightLoader<'_>) {
+    unsafe fn lend_loader(&mut self, loader: &WeightLoader<'_>) {
         self.opening = true;
         // SAFETY: lifetime erased for the duration of `Model::open` guaranteed by caller.
         self.loader = Some(unsafe {
@@ -798,10 +798,66 @@ impl TensorHost {
         }
     }
 
+    /// Runs `body` with RAII cleanup guaranteeing [`Self::end_lending`] executes on normal return,
+    /// early `?` error, or unwind.
+    pub(crate) fn with_lending<R>(
+        host: &Arc<std::sync::Mutex<Self>>,
+        registry: &mut registry::Registry,
+        body: impl FnOnce(&mut registry::Registry) -> R,
+    ) -> R {
+        struct Cleanup<'a> {
+            host: &'a Arc<std::sync::Mutex<TensorHost>>,
+            registry: &'a mut registry::Registry,
+        }
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                service::lock(self.host).end_lending(self.registry.objects_mut().handles_mut());
+            }
+        }
+        let cleanup = Cleanup { host, registry };
+        body(cleanup.registry)
+    }
+
+    /// Runs `body` while lending `loader` for `Model::open`, clearing `self.loader` and all lent
+    /// handles via [`Self::end_lending`] before returning or unwinding.
+    ///
+    /// Because the cleanup guard lives on this frame and `body` cannot `mem::forget` it, `loader`
+    /// is structurally guaranteed to outlive every dereference through `self.loader`.
+    pub(crate) fn with_loader<R>(
+        host: &Arc<std::sync::Mutex<Self>>,
+        registry: &mut registry::Registry,
+        loader: &WeightLoader<'_>,
+        body: impl FnOnce(&mut registry::Registry) -> R,
+    ) -> R {
+        // SAFETY: `loader` outlives `Self::with_lending`, whose stack `Drop` guard clears
+        // `self.loader` in `end_lending` before this function returns or unwinds.
+        unsafe { service::lock(host).lend_loader(loader) };
+        Self::with_lending(host, registry, body)
+    }
+
+    /// Runs `body` while borrowing `step` (renamed through `renamed`) for a reference-kernel
+    /// comparison call, clearing every lent reference pointer before returning or unwinding.
+    pub(crate) fn with_reference<R>(
+        host: &Arc<std::sync::Mutex<Self>>,
+        step: &LentStep,
+        renamed: &[(Koid, Koid)],
+        body: impl FnOnce() -> R,
+    ) -> R {
+        struct Cleanup<'a>(&'a Arc<std::sync::Mutex<TensorHost>>);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                service::lock(self.0).end_reference();
+            }
+        }
+        service::lock(host).lend_reference(step, renamed);
+        let _cleanup = Cleanup(host);
+        body()
+    }
+
     /// Lends `step`, which another instance's forward was lent, for one reference call: each
     /// present half the caller named is renamed through `renamed` (the identities of the
     /// caller's and the callee's tensor of every bridged handle) to the callee's.
-    pub(crate) fn lend_reference(&mut self, step: &LentStep, renamed: &[(Koid, Koid)]) {
+    fn lend_reference(&mut self, step: &LentStep, renamed: &[(Koid, Koid)]) {
         let rename = |present: Koid| {
             renamed
                 .iter()
@@ -829,12 +885,13 @@ impl TensorHost {
     }
 
     /// Ends what [`Self::lend_reference`] lent.
-    pub(crate) fn end_reference(&mut self) {
+    fn end_reference(&mut self) {
         self.batch = None;
         self.pages.clear();
         self.content.clear();
         self.exchange = None;
         self.state = None;
+        self.sampling = None;
         self.overwritten.clear();
     }
 
@@ -2463,5 +2520,39 @@ mod tests {
                 "changed kernel source must invalidate retained derived weights"
             );
         }
+    }
+
+    #[test]
+    fn with_reference_clears_every_lent_pointer_including_sampling() {
+        let host = std::sync::Arc::new(std::sync::Mutex::new(TensorHost::new(Files::at(
+            std::path::PathBuf::new(),
+        ))));
+        let step = super::LentStep {
+            batch: Some(std::ptr::dangling()),
+            pages: Vec::new(),
+            exchange: Some(std::ptr::dangling()),
+            state: Some(std::ptr::dangling()),
+            overwritten: Vec::new(),
+            sampling: Some(std::ptr::dangling()),
+        };
+
+        let result: Result<(), &str> = TensorHost::with_reference(&host, &step, &[], || {
+            let guard = service::lock(&host);
+            assert!(guard.batch.is_some());
+            assert!(guard.exchange.is_some());
+            assert!(guard.state.is_some());
+            assert!(guard.sampling.is_some());
+            Err("simulated early error")
+        });
+        assert_eq!(result, Err("simulated early error"));
+
+        let guard = service::lock(&host);
+        assert!(guard.batch.is_none());
+        assert!(guard.exchange.is_none());
+        assert!(guard.state.is_none());
+        assert!(
+            guard.sampling.is_none(),
+            "end_reference must clear sampling pointer"
+        );
     }
 }

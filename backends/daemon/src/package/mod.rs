@@ -110,8 +110,12 @@ impl Package {
             .context("finding the user's cache directory")?
             .join("evoserve/sources");
         let (package, source_files) = Self::read_in_with_source(&cache, address)?;
-        service::logging::timed("keep", || copy::keep_source(&package, source_files))
+        if let Some(module) = &package.config.package {
+            service::logging::timed("keep", || {
+                copy::keep_source(&module.digest, &package.source.directory, source_files)
+            })
             .context("keeping the source of the package's module")?;
+        }
         Ok(package)
     }
 

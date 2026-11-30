@@ -1,7 +1,7 @@
 //! OpenAI's error document, `{"error": {"message", "type", "param", "code"}}`.
 
-use serde_json::json;
 use evoserve::handler::{Failure, http};
+use serde_json::json;
 
 /// The document a failure responds with, and its status.
 pub fn failure(failure: &Failure) -> http::Response {
@@ -40,4 +40,13 @@ pub(crate) fn refusal(status: u16, code: &str, message: impl Into<String>) -> Fa
         message: message.into(),
         param: None,
     }
+}
+
+/// The `405 method_not_allowed` refusal for a method `http`'s path does not serve.
+pub(crate) fn method_not_allowed(http: &http::Request) -> http::Response {
+    failure(&refusal(
+        405,
+        "method_not_allowed",
+        format!("{} {} is not served", http.method(), http.path()),
+    ))
 }

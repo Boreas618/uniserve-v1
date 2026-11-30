@@ -28,7 +28,13 @@ pub mod exec {
     ///
     /// Fails when the handoff cannot be read or the deployment fails after adoption.
     pub async fn resume(descriptor: RawFd, shutdown: CancellationToken) -> anyhow::Result<()> {
-        let resumed = super::handoff::resume_handoff(descriptor, &shutdown).await?;
-        super::serve::run_resumed(resumed, shutdown).await
+        match super::handoff::resume_handoff(descriptor, &shutdown).await? {
+            super::handoff::ResumedNode::Leader(resumed) => {
+                super::serve::run_resumed(*resumed, shutdown).await
+            }
+            super::handoff::ResumedNode::Member(resumed) => {
+                Box::pin(super::serve::run_resumed_member(*resumed, shutdown)).await
+            }
+        }
     }
 }

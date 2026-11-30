@@ -11,17 +11,18 @@
 //! because CUDA does not define a captured kernel's behaviour once its
 //! library is unloaded.
 
-use std::ffi::CString;
+use std::ffi::{CString, c_void};
 use std::sync::Arc;
 
-use super::launch::Function;
+use super::launch::{FunctionAttribute, LaunchConfig, build_launch_attributes};
 use crate::driver::{self, Handle};
-use crate::{Device, Error, Result, reclaim};
+use crate::sys::cuda as sys;
+use crate::{Device, Error, Result, Stream, reclaim};
 
 /// Owning driver handle for a loaded `CUlibrary`, shared between a [`Library`]
 /// and every [`Function`] resolved from it so `CUfunction` handles never
 /// dangle after the [`Library`] wrapper drops.
-pub(crate) struct LoadedLibrary {
+struct LoadedLibrary {
     raw: Handle,
     device: Device,
 }
@@ -145,4 +146,187 @@ impl Library {
             Arc::clone(&self.loaded),
         ))
     }
+}
+
+/// A kernel of a loaded [`Library`], resolved in its device's primary context.
+///
+/// The function retains a shared reference to the loaded library, so the
+/// underlying `CUfunction` handle remains valid even if the [`Library`] it was
+/// resolved from is dropped first. The handle is the same in every thread;
+/// only the context it was resolved in matters.
+#[derive(Clone)]
+pub struct Function {
+    raw: Handle,
+    device: Device,
+    // Keeps the owning `CUlibrary` loaded for the lifetime of this handle.
+    _library: Arc<LoadedLibrary>,
+}
+
+// SAFETY: a function handle is a driver object valid in every thread; the
+// context and loaded library it retains are thread-safe.
+unsafe impl Send for Function {}
+// SAFETY: as for Send above; a shared reference only passes the immutable
+// handle to driver calls.
+unsafe impl Sync for Function {}
+
+impl Function {
+    fn new(raw: Handle, device: Device, library: Arc<LoadedLibrary>) -> Self {
+        Self {
+            raw,
+            device,
+            _library: library,
+        }
+    }
+
+    pub(crate) fn raw(&self) -> Handle {
+        self.raw
+    }
+
+    /// Launches the kernel on `stream` with `config` and `parameters`, which
+    /// points at each kernel parameter's value in declaration order, and
+    /// returns without waiting for the kernel. A launch on a capturing stream
+    /// becomes a kernel node of the captured graph, carrying the same launch
+    /// attributes.
+    ///
+    /// # Safety
+    ///
+    /// - `parameters` must contain valid, non-null pointers to properly aligned
+    ///   values matching the kernel's parameter list in count, order, and type.
+    /// - Every pointer in `parameters` must remain valid for the duration of
+    ///   this call.
+    /// - All device and host storage addressed by the kernel must outlive every
+    ///   execution of the launch, including every replay of a CUDA graph that
+    ///   captured it.
+    pub unsafe fn launch_ex(
+        &self,
+        stream: &Stream,
+        config: &LaunchConfig,
+        parameters: &mut [*mut c_void],
+    ) -> Result<()> {
+        config.check()?;
+        if stream.device() != self.device.id() {
+            return Err(Error::invalid(format!(
+                "the function belongs to {} but the stream to {}",
+                self.device.id(),
+                stream.device()
+            )));
+        }
+
+        let driver = driver::driver()?;
+        let _context = stream.enter()?;
+        let (mut attributes, count) = build_launch_attributes(config);
+
+        let config = sys::CUlaunchConfig {
+            gridDimX: config.grid[0],
+            gridDimY: config.grid[1],
+            gridDimZ: config.grid[2],
+            blockDimX: config.block[0],
+            blockDimY: config.block[1],
+            blockDimZ: config.block[2],
+            sharedMemBytes: config.shared_memory,
+            hStream: stream.handle().cast(),
+            attrs: attributes.as_mut_ptr(),
+            numAttrs: count as u32,
+        };
+        driver.check(
+            // SAFETY: forwarded from the caller; the attribute array and the
+            // parameter array outlive the call, the retained library keeps
+            // `self.raw` alive, and the stream is live.
+            unsafe {
+                (driver.launch_kernel_ex)(
+                    &config,
+                    self.raw,
+                    parameters.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            },
+            "cuLaunchKernelEx",
+        )
+    }
+
+    /// The parameters of this kernel's signature, in declaration order, as the
+    /// driver declares them (`cuFuncGetParamInfo`).
+    ///
+    /// [`Function::launch_ex`] takes one pointer per parameter, so a launch
+    /// needs no more than the order it already has. This is for callers that
+    /// must describe an entry point *outside* this process — a native
+    /// package's manifest, a launch recorded for another process to replay —
+    /// where copying a C declaration by hand is how a signature drifts from
+    /// the code that loads it.
+    ///
+    /// The driver reports no count: it returns past the last parameter with
+    /// `CUDA_ERROR_INVALID_VALUE`, which ends the traversal. A kernel with no
+    /// parameters returns with an empty list.
+    pub fn parameters(&self) -> Result<Vec<ParamInfo>> {
+        let _context = self.device.enter()?;
+        let mut parameters = Vec::new();
+        while let Some(parameter) = param_at(self.raw, parameters.len())? {
+            parameters.push(parameter);
+        }
+        Ok(parameters)
+    }
+
+    /// One parameter of the signature by index, and `None` past the last.
+    pub fn parameter(&self, index: usize) -> Result<Option<ParamInfo>> {
+        let _context = self.device.enter()?;
+        param_at(self.raw, index)
+    }
+
+    /// Sets one of the function's attributes, such as the largest dynamic
+    /// shared-memory size it may be launched with.
+    pub fn set_attribute(&self, attribute: FunctionAttribute, value: i32) -> Result<()> {
+        let driver = driver::driver()?;
+        let _context = self.device.enter()?;
+        driver.check(
+            // SAFETY: the function is live while its library is; the value is
+            // passed by value.
+            unsafe {
+                (driver.func_set_attribute)(self.raw, attribute as sys::CUfunction_attribute, value)
+            },
+            "cuFuncSetAttribute",
+        )
+    }
+}
+
+/// One parameter of a kernel's signature, as the driver declares it.
+///
+/// `offset` is where the parameter's value sits in the packed layout a
+/// captured kernel node stores, and `size` the bytes it occupies there. A
+/// launcher that passes one pointer per parameter never needs the offset; a
+/// caller that publishes a signature for another process to build parameters
+/// from does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ParamInfo {
+    offset: usize,
+    size: usize,
+}
+
+impl ParamInfo {
+    /// The parameter's byte offset in the packed layout of a kernel node.
+    pub const fn offset(&self) -> usize {
+        self.offset
+    }
+
+    /// The bytes the parameter's value occupies.
+    pub const fn size(&self) -> usize {
+        self.size
+    }
+}
+
+/// One parameter of `function`'s signature by index, or `None` past the last.
+///
+/// The caller is in the function's context: the driver returns a function
+/// handle only there, and reports the end of the signature as
+/// `CUDA_ERROR_INVALID_VALUE` rather than as a count.
+fn param_at(function: Handle, index: usize) -> Result<Option<ParamInfo>> {
+    let driver = driver::driver()?;
+    let (mut offset, mut size) = (0usize, 0usize);
+    // SAFETY: the function is live while its library is; the driver writes
+    // the parameter's layout to the two locals.
+    let status = unsafe { (driver.func_get_param_info)(function, index, &mut offset, &mut size) };
+    if status == sys::CUDA_ERROR_INVALID_VALUE {
+        return Ok(None);
+    }
+    driver.check(status, "cuFuncGetParamInfo")?;
+    Ok(Some(ParamInfo { offset, size }))
 }

@@ -7,8 +7,6 @@
 //! - [`LocalRegion`] and [`RemoteRegistration`] represent locally registered host/device ranges.
 //! - [`RemoteEndpoint`] names a remote peer's registered range.
 //! - [`RowTransfer`] describes a 2D row-strided READ or WRITE posted as a [`Flight`].
-//! - [`wait_poll`] implements the shared bounded exponential-backoff completion wait used by both
-//!   [`nixl::Transfer::wait`] and [`mooncake::Batch::wait`].
 //! - [`LoopbackPair`] drives RDMA calibration reads over either transport with identical timing.
 
 use std::time::{Duration, Instant};
@@ -174,25 +172,6 @@ impl Flight {
             Self::Mooncake(batch) => batch.settle(),
         }
     }
-}
-
-/// Polls an in-flight RDMA transfer with bounded exponential backoff from `expected` until
-/// completion or timeout past `max(now, expected)`.
-///
-/// Both NIXL 1.5.1 and Mooncake Transfer Engine expose polling-only completion C APIs; this
-/// helper is the single shared completion-wait implementation for both transports.
-pub(crate) fn wait_poll<F>(expected: Instant, timeout: Duration, poll: F) -> Result<(), Error>
-where
-    F: FnMut() -> Result<bool, Error>,
-{
-    let deadline = Instant::now().max(expected) + timeout;
-    // Nothing cancels the wait: only the poll's end, or the timeout, ends it.
-    crate::timer::poll_until(expected, deadline, None, poll).map_err(|err| match err {
-        crate::timer::PollError::Inner(error) => error,
-        crate::timer::PollError::TimedOut | crate::timer::PollError::Cancelled => {
-            Error::TransferTimeout { timeout }
-        }
-    })
 }
 
 /// The calibrated [`RemotePath`] corresponding to a cross-host [`Transport`].
@@ -421,20 +400,5 @@ mod tests {
         assert_eq!(mooncake_reg.key, 0);
         assert_eq!(mooncake_reg.address, 0x2000);
         assert_eq!(mooncake_reg.bytes, 8192);
-    }
-
-    #[test]
-    fn wait_poll_handles_completion_and_timeout() {
-        let now = Instant::now();
-        let mut polls = 0;
-        wait_poll(now, Duration::from_secs(1), || {
-            polls += 1;
-            Ok(polls >= 2)
-        })
-        .unwrap();
-        assert_eq!(polls, 2);
-
-        let err = wait_poll(now, Duration::from_millis(5), || Ok(false)).unwrap_err();
-        assert!(matches!(err, Error::TransferTimeout { .. }));
     }
 }

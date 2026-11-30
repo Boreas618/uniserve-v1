@@ -97,6 +97,8 @@ struct Places {
     bounds: BTreeMap<u32, u64>,
     /// Every place held, by arena and offset, with its bytes.
     held: BTreeMap<(u32, u64), u64>,
+    /// Total bytes held per arena, kept in lockstep with `held` so [`Allocator::usage`] is O(1).
+    held_bytes: BTreeMap<u32, u64>,
     /// The owner of each place an answer of this host gave, by arena and offset; a place the
     /// pool stated (another queue pair's, or one placed before an instance took over) has none.
     owners: BTreeMap<(u32, u64), OwnerId>,
@@ -116,6 +118,32 @@ impl Places {
         self.bounds
             .get(&arena.index)
             .map_or(arena.bytes, |bound| arena.bytes.min(*bound))
+    }
+
+    /// Inserts or replaces a held place and updates its arena's running byte total.
+    fn insert_held(&mut self, arena: u32, offset: u64, bytes: u64) {
+        let prev = self.held.insert((arena, offset), bytes).unwrap_or(0);
+        let total = self.held_bytes.entry(arena).or_default();
+        *total = total.saturating_sub(prev).saturating_add(bytes);
+    }
+
+    /// Removes a held place and subtracts its bytes from its arena's running total.
+    fn remove_held(&mut self, arena: u32, offset: u64) {
+        if let Some(prev) = self.held.remove(&(arena, offset))
+            && let Some(total) = self.held_bytes.get_mut(&arena)
+        {
+            *total = total.saturating_sub(prev);
+        }
+    }
+
+    /// Replaces the entire held-places map from a pool snapshot and recomputes per-arena totals.
+    fn replace_held(&mut self, stated: BTreeMap<(u32, u64), u64>) {
+        self.held_bytes.clear();
+        for (&(arena, _), &bytes) in &stated {
+            let total = self.held_bytes.entry(arena).or_default();
+            *total = total.saturating_add(bytes);
+        }
+        self.held = stated;
     }
 }
 
@@ -205,6 +233,7 @@ impl Allocator {
             arenas,
             bounds: BTreeMap::new(),
             held: BTreeMap::new(),
+            held_bytes: BTreeMap::new(),
             owners: BTreeMap::new(),
             fetched: BTreeMap::new(),
         })));
@@ -257,11 +286,7 @@ impl Allocator {
     /// bound's when lower ([`Self::bound`]).
     pub(super) fn usage(&self, arena: u32) -> (u64, u64) {
         let places = lock(&self.host.0);
-        let held = places
-            .held
-            .range((arena, 0)..=(arena, u64::MAX))
-            .map(|(_, bytes)| *bytes)
-            .sum();
+        let held = places.held_bytes.get(&arena).copied().unwrap_or(0);
         let bytes = places
             .arenas
             .iter()
@@ -325,7 +350,7 @@ impl Allocator {
                 let mut places = lock(&self.host.0);
                 let changed = places.held != stated;
                 places.owners.retain(|place, _| stated.contains_key(place));
-                places.held = stated;
+                places.replace_held(stated);
                 changed
             };
             // The places changed under an instance that may have learned them: the queue pair
@@ -371,7 +396,7 @@ impl Allocator {
                 let mut places = lock(&self.host.0);
                 for (demand, offset) in demands.iter().zip(&offsets) {
                     if let Some(offset) = offset {
-                        places.held.insert((demand.arena, *offset), demand.bytes);
+                        places.insert_held(demand.arena, *offset, demand.bytes);
                         places.owners.insert((demand.arena, *offset), demand.owner);
                     }
                 }
@@ -403,7 +428,7 @@ impl Allocator {
         {
             let mut places = lock(&self.host.0);
             for page in &pages {
-                places.held.remove(&(page.arena, page.offset));
+                places.remove_held(page.arena, page.offset);
                 places.owners.remove(&(page.arena, page.offset));
             }
         }
@@ -433,7 +458,7 @@ impl Allocator {
     pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
         if let runtime::Location::Page(to) = to {
             let mut places = lock(&self.host.0);
-            places.held.insert((to.arena, to.offset), page.bytes);
+            places.insert_held(to.arena, to.offset, page.bytes);
             if let Some(owner) = places.owners.get(&(page.arena, page.offset)).copied() {
                 places.owners.insert((to.arena, to.offset), owner);
             }

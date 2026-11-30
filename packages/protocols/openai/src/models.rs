@@ -1,11 +1,12 @@
 //! `GET /v1/models`: the names a request may name the served model by.
 
-use serde_json::json;
 use evoserve::handler::{Handler, Output, http, models};
 use evoserve::request::Request;
 use evoserve::time::Instant;
+use serde_json::json;
 
-use crate::error::{failure, refusal};
+use crate::error::method_not_allowed;
+use crate::response::{accept_reply_bytes, reply_only};
 
 /// The model listing: the served model, and every LoRA adapter its workers hold, as OpenAI's
 /// `list models` states them. A deployment serves one model, which a request names by the
@@ -17,11 +18,7 @@ impl Models {
     /// Builds the HTTP response for `GET /v1/models`.
     pub fn accept_http(&self, http: &http::Request) -> http::Response {
         if http.method() != "GET" {
-            return failure(&refusal(
-                405,
-                "method_not_allowed",
-                format!("{} {} is not served", http.method(), http.path()),
-            ));
+            return method_not_allowed(http);
         }
 
         // OpenAI clients expect `created` to be a Unix timestamp: the listing's own time.
@@ -47,21 +44,10 @@ impl Models {
 
 impl Handler for Models {
     fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
-        let Some((consumed, http)) = http::parse_request(bytes)? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            consumed,
-            Request::reply(self.accept_http(&http).to_http1_bytes()),
-        )))
+        accept_reply_bytes(bytes, |http| self.accept_http(http))
     }
 
     fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
-        match request.action() {
-            Some(evoserve::request::Action::Reply(bytes)) => {
-                evoserve::handler::Response::finished(bytes.clone())
-            }
-            _ => evoserve::handler::Response::finished(Vec::new()),
-        }
+        reply_only(request)
     }
 }

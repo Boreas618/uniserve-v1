@@ -3,9 +3,11 @@
 # One entry per property: its identifier, the module that states it, its kind, its statement, the
 # formulas that state it, what it rests on, the hazards that violate it, and its status: proved
 # (TLAPS, under the assumptions `assumes` names, `proof/SchedProof.tla` for S1 to S5,
-# `proof/ExecProof.tla` for X1 to X4, `log.md` entry 15, and `proof/CoreProof.tla` for the core
-# scheduler's C1 to C4, R1 to R4 and S2, `log.md` entry 18) or checked (model checking on stated
-# configurations, and for the step properties the step traces of the implementation).
+# `proof/ExecProof.tla` for X1 to X4, `log.md` entry 15, `proof/CoreProof.tla` for the core
+# scheduler's C1 to C4, R1 to R4 and S2, `log.md` entry 18, `proof/ShortageReliefProof.tla` for
+# SR1 to SR4, and `proof/StorePacingProof.tla` for SP1 to SP4, `log.md` entry 20) or checked
+# (model checking on stated configurations, and for the step properties the step traces of the
+# implementation).
 
 [[property]]
 id = "S1"
@@ -312,3 +314,170 @@ status = "proved"
 assumes = ["CoreDesign", "CoreSizes"]
 proof = "proof/CoreProof.tla"
 configurations = ["MC_Core", "MC_Window"]
+
+# The scheduler driver's concurrent-shortage relief crediting and batched eviction
+# (`model/ShortageRelief.tla`, `backends/engine/src/scheduler/{serving.rs,queue.rs}`).
+
+[[property]]
+id = "SR1"
+file = "ShortageReliefProps.tla"
+name = "No false preemption while relief already covers the deficit"
+kind = "safety"
+statement = """No shortage relief preempts or yields a running request while unheld cached blocks \
+and in-flight relief already on the submission queue cover the outstanding shortage claims plus \
+the request's own lack."""
+formulas = ["NoFalsePreempt", "UnitsConserved"]
+assumptions = ["FIFO ordering on the buffer-pool submission queue"]
+violated_by = ["NoCredit"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/ShortageReliefProof.tla"
+configurations = ["MC_Relief"]
+
+[[property]]
+id = "SR2"
+file = "ShortageReliefProps.tla"
+name = "Relief credit stays scoped and conservative"
+kind = "safety"
+statement = """Relief credit granted to already-submitted `Grow` requests stays scoped to \
+unanswered `Grow` requests, is cleared when a request is answered or preempted, and never exceeds \
+the net freed-minus-relieved balance."""
+formulas = ["CreditConservative"]
+assumptions = []
+violated_by = ["NoDeduct", "DoubleCountYield"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/ShortageReliefProof.tla"
+configurations = ["MC_Relief"]
+
+[[property]]
+id = "SR3"
+file = "ShortageReliefProps.tla"
+name = "Eviction submissions stay within the chunk bound"
+kind = "safety"
+statement = """Every `Evict` request submitted to the buffer pool carries at least one key and at \
+most `EvictChunk` keys (`Pair::submit_evicts` / `flush_evicts`)."""
+formulas = ["EvictChunked"]
+assumptions = []
+violated_by = ["OversizeEvict"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/ShortageReliefProof.tla"
+configurations = ["MC_Relief"]
+
+[[property]]
+id = "SR4"
+file = "ShortageReliefProps.tla"
+name = "No duplicate eviction of an unheld cached block"
+kind = "safety"
+statement = """Every unheld cached block is evicted at most once: `unheld`, `pendingEvicts`, and \
+all queued `Evict` requests on the submission queue are pairwise disjoint subsets of `cached`."""
+formulas = ["NoDupEvict"]
+assumptions = []
+violated_by = ["KeepUnheld"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/ShortageReliefProof.tla"
+configurations = ["MC_Relief"]
+
+[[property]]
+id = "SR5"
+file = "ShortageReliefProps.tla"
+name = "Every request in a concurrent shortage wave completes"
+kind = "liveness"
+statement = """Under weak fairness of `ShortageRelief`'s actions (`FairSpec`), every request in \
+the concurrent wave obtains its pages and reaches `done`."""
+formulas = ["Progress"]
+assumptions = ["FairSpec", "every launched batch ends"]
+violated_by = []
+status = "checked"
+configurations = ["MC_Relief"]
+not_proved = """Checked in a complete symmetry-free TLC search of `MC_Relief` under `FairSpec` \
+(log.md entry 20). Not proved: SR1 to SR4 and `UnitsConserved` (`proof/ShortageReliefProof.tla`) \
+are proved in TLAPS; a proof of `Progress` requires ENABLED reasoning over the full protocol."""
+
+# The scheduler driver's host-tier `copy_budget` store pacing, deferred eviction behind
+# in-flight stores, and coalesced carrier batches (`model/StorePacing.tla`,
+# `backends/engine/src/scheduler/{mod.rs,serving.rs}`).
+
+[[property]]
+id = "SP1"
+file = "StorePacingProps.tla"
+name = "In-flight host-tier store bytes stay within copy_budget"
+kind = "safety"
+statement = """In-flight host-tier store bytes never exceed `Max(BlockBytes, CopyBudget)`: \
+`flush_stores` paces admissions by `copy_budget`, while allowing a single block to make progress \
+when `inFlightBytes = 0` and `BlockBytes > CopyBudget`."""
+formulas = ["BudgetBounded"]
+assumptions = []
+violated_by = ["UnpacedStore"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/StorePacingProof.tla"
+configurations = ["MC_Pacing", "MC_PacingSmall"]
+
+[[property]]
+id = "SP2"
+file = "StorePacingProps.tla"
+name = "In-flight store byte accounting matches active store keys"
+kind = "safety"
+statement = """Tracked `inFlightBytes` equals `Cardinality(inFlightKeys) * BlockBytes` at every \
+step, `inFlightKeys` is disjoint from `pendingQ`, and `storing = inFlightKeys \\cup Elems(pendingQ)` \
+with zero byte drift on direct completion, refusal, or partial-copy skip."""
+formulas = ["InFlightExact"]
+assumptions = []
+violated_by = ["LeakOnSkip"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/StorePacingProof.tla"
+configurations = ["MC_Pacing", "MC_PacingSmall"]
+
+[[property]]
+id = "SP3"
+file = "StorePacingProps.tla"
+name = "No device block is evicted while its host-tier store is pending or in flight"
+kind = "safety"
+statement = """Every key queued or in flight for a host-tier store still holds its device copy \
+(`storing \\subseteq dev`), and no queued `Evict` intersects `storing`: eviction of a storing \
+block waits in `behind_stores` until its store completes."""
+formulas = ["NoEvictWhileStoring"]
+assumptions = []
+violated_by = ["EvictBeforeStore"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/StorePacingProof.tla"
+configurations = ["MC_Pacing", "MC_PacingSmall"]
+
+[[property]]
+id = "SP4"
+file = "StorePacingProps.tla"
+name = "Carrier batches respect queue depth and store waves respect wave cap"
+kind = "safety"
+statement = """Pending copy-carrying work coalesces into a single carrier launch within \
+`batchesInFlight <= QueueDepth`, and every `Store` request submitted to the buffer pool carries \
+between `1` and `MaxWave` keys."""
+formulas = ["CarrierAndWaveBounded"]
+assumptions = []
+violated_by = ["OversizeWave", "CarrierStorm"]
+status = "proved"
+assumes = ["Design", "Sizes"]
+proof = "proof/StorePacingProof.tla"
+configurations = ["MC_Pacing", "MC_PacingSmall"]
+
+[[property]]
+id = "SP5"
+file = "StorePacingProps.tla"
+name = "Every offered store finishes and every reclaimed block evicts"
+kind = "liveness"
+statement = """Under weak fairness of `StorePacing`'s actions (`FairSpec`), every offered block \
+eventually leaves `storing` and every reclaimed block (including any deferred in `behind_stores`) \
+is eventually evicted from device memory."""
+formulas = ["Progress"]
+assumptions = ["FairSpec", "every launched batch and device-to-host copy ends"]
+violated_by = []
+status = "checked"
+configurations = ["MC_Pacing", "MC_PacingSmall"]
+not_proved = """Checked in complete symmetry-free TLC searches of `MC_Pacing` and \
+`MC_PacingSmall` under `FairSpec` (log.md entry 20). Not proved: SP1 to SP4 \
+(`proof/StorePacingProof.tla`) are proved in TLAPS; a proof of `Progress` requires ENABLED \
+reasoning over the full protocol."""

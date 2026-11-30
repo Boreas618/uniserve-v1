@@ -40,10 +40,11 @@ use prost::Message as _;
 use proto::process::refusal::Reason;
 use proto::process::{
     self, Downstream, Event, Exited, Forwarded, FromMember, HandoverDone, HandoverPart,
-    HandoverReply, HandoverStatus, Heartbeat, Hello, Interface, Node, NodeSpans, NodesKnown,
-    Redirect, Refusal, Released, Renewal, Replied, Reply, Request, SourceCopied, Spawned, Stopped,
-    StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport,
-    Welcome, downstream, event, from_member, hello, reply, request, to_member, upstream,
+    HandoverReply, HandoverStatus, Heartbeat, Hello, Interface, MemberExec, MemberExecCommit,
+    MemberExecReply, MemberExecRollback, Node, NodeSpans, NodesKnown, Redirect, Refusal, Released,
+    Renewal, Replied, Reply, Request, SourceCopied, Spawned, Stopped, StorageConfigured, ToMember,
+    TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport, Welcome, downstream, event,
+    from_member, hello, reply, request, to_member, upstream,
 };
 use service::{Connection, Listener, SocketHandoff, Waker};
 
@@ -80,6 +81,9 @@ pub(crate) struct Local {
     pub(crate) claims: ClaimHolder,
     /// This node's address other nodes reach; `None` on a single node.
     pub(crate) address: Option<IpAddr>,
+    /// Cached end-sorted span snapshots so multi-page `Spans` queries read the daemon and
+    /// Storage Server rings once instead of on every page.
+    pub(crate) span_pager: service::span::Pager,
 }
 
 impl Local {
@@ -94,6 +98,7 @@ impl Local {
             supervisor,
             claims,
             address,
+            span_pager: service::span::Pager::new(),
         }
     }
 
@@ -277,17 +282,43 @@ impl Local {
                     Err(error) => reply.error = format!("{error:#}"),
                 }
             }
-            // A page of the node's spans: this daemon's own, which it names itself, and its
-            // Storage Server's, within what a reply takes.
+            // A page of the node's spans: this daemon's own and its Storage Server's, served from
+            // a single bounded snapshot cached across pages so Storage Server is queried once per
+            // read instead of once per page.
             Some(request::Kind::Spans(query)) => {
-                let read = self.claims.spans(&query.deployment, query.since);
-                match read.and_then(|mut spans| {
-                    let mut daemon = service::span::spans(&service::span::records());
-                    spans.append(&mut daemon);
-                    let (spans, next) =
-                        service::span::page(spans, query.since, proto::SPAN_PAGE_BYTES)?;
-                    Ok(NodeSpans { spans, next })
-                }) {
+                const STREAM_SPAN_PAGE_BYTES: usize = 1 << 20;
+                let page_bytes = STREAM_SPAN_PAGE_BYTES.min(proto::SPAN_PAGE_BYTES);
+                let paged = if query.deployment != self.claims.deployment() {
+                    Err(anyhow::anyhow!(
+                        "this node's daemon serves deployment {}, not {}",
+                        self.claims.deployment(),
+                        query.deployment
+                    ))
+                } else if let Some(cached) = self.span_pager.take_page(query.since, page_bytes) {
+                    cached
+                        .map(|(spans, next)| NodeSpans { spans, next })
+                        .map_err(anyhow::Error::from)
+                } else {
+                    let cutoff = service::span::now();
+                    self.claims
+                        .spans(&query.deployment, query.since)
+                        .and_then(|mut spans| {
+                            let mut daemon = service::span::spans_in(
+                                &service::span::records(),
+                                query.since,
+                                Some(cutoff),
+                            );
+                            spans.append(&mut daemon);
+                            let (spans, next) = self.span_pager.start_snapshot(
+                                spans,
+                                query.since,
+                                cutoff,
+                                page_bytes,
+                            )?;
+                            Ok(NodeSpans { spans, next })
+                        })
+                };
+                match paged {
                     Ok(spans) => reply.kind = Some(reply::Kind::Spans(spans)),
                     Err(error) => reply.error = format!("{error:#}"),
                 }
@@ -344,6 +375,8 @@ pub(crate) struct Membership {
     /// Handover outcome reported in the member's `Join` hello (`(revision, taken, refused)`),
     /// if the member restarted after answering a handover (`Leadership.tla::Resume`).
     pub(crate) rejoin_handover: Option<(u64, bool, String)>,
+    /// Whether this member daemon handles `ToMember::MemberExec` in-place upgrades and rollbacks.
+    pub(crate) supports_exec: bool,
 }
 
 /// A launch whose processes run on a node the leader lost: the node's daemon may run on (a
@@ -558,6 +591,7 @@ impl Joins {
                     lease,
                     heard: super::lease::monotonic_ns(),
                     rejoin_handover,
+                    supports_exec: member.supports_exec,
                 });
             }
         }
@@ -831,7 +865,17 @@ pub(crate) enum HandoverOutcome {
     Refused(String),
 }
 
-/// Commands sent from the leader node into `LeaderService` during a planned leader handover.
+/// Outcome of a coordinated member-daemon `exec` or rollback round across connected members.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MemberExecOutcome {
+    /// Hosts whose member daemon replied `ok = true`.
+    pub(crate) succeeded: Vec<String>,
+    /// `(host, reason)` for every member that refused, failed, or disconnected.
+    pub(crate) errors: Vec<(String, String)>,
+}
+
+/// Commands sent from the leader node into `LeaderService` for planned leader handover and
+/// multi-node member-daemon exec coordination.
 pub(crate) enum HandoverOp {
     Check {
         target: String,
@@ -851,6 +895,151 @@ pub(crate) enum HandoverOp {
         done: Sender<anyhow::Result<()>>,
     },
     Cancel,
+    MemberExec {
+        image: String,
+        digest: String,
+        has_sysroot: bool,
+        sysroot: String,
+        reply: Sender<MemberExecOutcome>,
+    },
+    MemberExecRollback {
+        hosts: Option<Vec<String>>,
+        reply: Sender<MemberExecOutcome>,
+    },
+    MemberExecCommit,
+    MemberExecCancel,
+}
+
+/// In-flight member-daemon exec or rollback round tracked inside `LeaderService`.
+struct ActiveMemberExec {
+    id: u64,
+    pending: std::collections::BTreeSet<String>,
+    succeeded: Vec<String>,
+    errors: Vec<(String, String)>,
+    reply: Sender<MemberExecOutcome>,
+}
+
+/// Live runtime state of a member daemon service, handed between `serve_member`, `serve.rs`,
+/// and `MemberHandoff` without disturbing supervised processes, Storage Server, or the leader link.
+pub(crate) struct MemberState {
+    pub(crate) local: Local,
+    pub(crate) leader: Connection,
+    pub(crate) version: u32,
+    pub(crate) lease: Option<Lease>,
+}
+
+/// Failure returned by [`MemberState::hand_over`], carrying `state` intact when nothing was
+/// handed over yet.
+pub(crate) struct MemberHandOverError {
+    pub(crate) state: Option<Box<MemberState>>,
+    pub(crate) error: anyhow::Error,
+}
+
+impl MemberState {
+    /// Storage Server protocol version agreed on the node's active claim, if claimed.
+    pub(crate) fn storage_version(&self) -> Option<u32> {
+        self.local.claims.version()
+    }
+
+    /// Delivers a `MemberExecReply` back to the leader over the live connection.
+    pub(crate) fn reply_member_exec(
+        &mut self,
+        id: u64,
+        ok: bool,
+        error: String,
+    ) -> anyhow::Result<()> {
+        self.leader
+            .deliver(&FromMember {
+                kind: Some(from_member::Kind::MemberExecReply(MemberExecReply {
+                    id,
+                    ok,
+                    error,
+                })),
+            })
+            .map_err(anyhow::Error::from)
+    }
+
+    /// Serializes this member's service state and collects its inherited descriptors for `fexecve`.
+    /// On a pre-handoff failure returns `state: Some(self)` intact alongside the error; if
+    /// `leader`'s descriptor fails after `local` was already handed over, returns `state: None`.
+    pub(crate) fn hand_over(
+        mut self,
+    ) -> Result<(ServiceHandoff, Vec<OwnedFd>), MemberHandOverError> {
+        if !self.leader.passes_on() {
+            return Err(MemberHandOverError {
+                state: Some(Box::new(self)),
+                error: anyhow::anyhow!("the leader connection still has frames to write"),
+            });
+        }
+        let mut descriptors = Vec::new();
+        let local = match self.local.hand_over(&mut descriptors) {
+            Ok(handed) => handed,
+            Err(error) => {
+                return Err(MemberHandOverError {
+                    state: Some(Box::new(self)),
+                    error,
+                });
+            }
+        };
+        let leader = match self.leader.hand_over() {
+            Ok(handed) => handed,
+            Err(error) => {
+                return Err(MemberHandOverError {
+                    state: None,
+                    error: anyhow::Error::from(error),
+                });
+            }
+        };
+        let handoff = ServiceHandoff::Member {
+            local: Box::new(local),
+            leader: ConnectionHandoff::of(&leader),
+            version: self.version,
+            lease: self.lease,
+        };
+        let mut ordered = vec![leader.descriptor];
+        ordered.extend(descriptors);
+        Ok((handoff, ordered))
+    }
+
+    /// Restores a live [`MemberState`] from a handed-over [`ServiceHandoff::Member`].
+    pub(crate) fn adopt(
+        host: String,
+        handoff: ServiceHandoff,
+        descriptors: Vec<OwnedFd>,
+    ) -> anyhow::Result<Self> {
+        let mut descriptors = descriptors.into_iter();
+        let leader_fd = descriptors
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("the member service handoff lacks its leader socket"))?;
+        match handoff {
+            ServiceHandoff::Member {
+                leader,
+                version,
+                lease,
+                local,
+            } => {
+                let leader = leader.resume(leader_fd)?;
+                let mut rest: std::vec::IntoIter<OwnedFd> =
+                    descriptors.collect::<Vec<_>>().into_iter();
+                let local = Local::adopt(host, *local, &mut rest, &[])?;
+                Ok(Self {
+                    local,
+                    leader,
+                    version,
+                    lease,
+                })
+            }
+            ServiceHandoff::Leader { .. } => {
+                anyhow::bail!("expected a member service handoff, got a leader handoff")
+            }
+        }
+    }
+}
+
+/// An incoming `MemberExec` request delivered to a member daemon without stopping its processes.
+pub(crate) struct IncomingMemberExec {
+    pub(crate) request: MemberExec,
+    pub(crate) state: MemberState,
 }
 
 /// In-flight handover state tracked inside `LeaderService`.
@@ -935,6 +1124,8 @@ pub(crate) fn serve_leader(
             held: Vec::new(),
             updater,
             handover: None,
+            next_member_exec: 1,
+            member_exec: None,
         },
         stop,
     )
@@ -1000,6 +1191,10 @@ pub(crate) struct LeaderService {
     updater: Updater,
     /// Active planned leader handover, if one is in progress.
     handover: Option<ActiveHandover>,
+    /// Monotonic identifier for `ToMember::MemberExec` and `MemberExecRollback` rounds.
+    next_member_exec: u64,
+    /// Coordinated member-daemon exec or rollback awaiting member replies, if in progress.
+    member_exec: Option<ActiveMemberExec>,
 }
 
 /// Runs the leader's service from `service` until `stop`.
@@ -1313,6 +1508,7 @@ impl LeaderService {
         let mut exits = Vec::new();
         let mut handover_replies = Vec::new();
         let mut handover_dones = Vec::new();
+        let mut member_exec_replies = Vec::new();
         for member in &mut self.members {
             loop {
                 match member.connection.try_recv::<FromMember>() {
@@ -1363,6 +1559,12 @@ impl LeaderService {
                     })) => {
                         handover_dones.push((member.host.clone(), done));
                     }
+                    Ok(Some(FromMember {
+                        kind: Some(from_member::Kind::MemberExecReply(reply)),
+                    })) => {
+                        member.heard = super::lease::monotonic_ns();
+                        member_exec_replies.push((member.host.clone(), reply));
+                    }
                     Ok(Some(_)) => {}
                     Ok(None) => break,
                     Err(error) => {
@@ -1381,6 +1583,9 @@ impl LeaderService {
         }
         for (host, done) in handover_dones {
             self.on_handover_done(&host, done);
+        }
+        for (host, reply) in member_exec_replies {
+            self.on_member_exec_reply(&host, reply);
         }
         for (node_rank, asker, reply) in replies {
             if let Some(reply::Kind::Claimed(claimed)) = &reply.kind
@@ -1495,6 +1700,24 @@ impl LeaderService {
             && lost_hosts.iter().any(|host| host == target)
         {
             *finished = true;
+        }
+        if let Some(active) = &mut self.member_exec {
+            for host in &lost_hosts {
+                if active.pending.remove(host) {
+                    active.errors.push((
+                        host.clone(),
+                        format!("member node {host} disconnected before replying to daemon exec"),
+                    ));
+                }
+            }
+            if active.pending.is_empty()
+                && let Some(done) = self.member_exec.take()
+            {
+                let _ = done.reply.send(MemberExecOutcome {
+                    succeeded: done.succeeded,
+                    errors: done.errors,
+                });
+            }
         }
         self.members
             .retain(|member| !lost.contains(&member.node_rank));
@@ -1727,7 +1950,178 @@ impl LeaderService {
                 HandoverOp::Cancel => {
                     self.handover = None;
                 }
+                HandoverOp::MemberExec {
+                    image,
+                    digest,
+                    has_sysroot,
+                    sysroot,
+                    reply,
+                } => {
+                    if self.members.is_empty() {
+                        let _ = reply.send(MemberExecOutcome::default());
+                        continue;
+                    }
+                    let unsupported: Vec<(String, String)> = self
+                        .members
+                        .iter()
+                        .filter(|member| !member.supports_exec)
+                        .map(|member| {
+                            (
+                                member.host.clone(),
+                                format!(
+                                    "member node {} runs an older daemon image that does not \
+                                     support in-place member exec",
+                                    member.host
+                                ),
+                            )
+                        })
+                        .collect();
+                    if !unsupported.is_empty() {
+                        let _ = reply.send(MemberExecOutcome {
+                            succeeded: Vec::new(),
+                            errors: unsupported,
+                        });
+                        continue;
+                    }
+                    let id = self.next_member_exec;
+                    self.next_member_exec = self.next_member_exec.saturating_add(1);
+                    let mut pending = std::collections::BTreeSet::new();
+                    let mut errors = Vec::new();
+                    for member in &mut self.members {
+                        let message = ToMember {
+                            kind: Some(to_member::Kind::MemberExec(MemberExec {
+                                id,
+                                image: image.clone(),
+                                digest: digest.clone(),
+                                has_sysroot,
+                                sysroot: sysroot.clone(),
+                            })),
+                        };
+                        match member.connection.deliver(&message) {
+                            Ok(()) => {
+                                pending.insert(member.host.clone());
+                            }
+                            Err(error) => {
+                                errors.push((
+                                    member.host.clone(),
+                                    format!("sending member exec to {}: {error}", member.host),
+                                ));
+                            }
+                        }
+                    }
+                    if pending.is_empty() {
+                        let _ = reply.send(MemberExecOutcome {
+                            succeeded: Vec::new(),
+                            errors,
+                        });
+                    } else {
+                        self.member_exec = Some(ActiveMemberExec {
+                            id,
+                            pending,
+                            succeeded: Vec::new(),
+                            errors,
+                            reply,
+                        });
+                    }
+                }
+                HandoverOp::MemberExecRollback { hosts, reply } => {
+                    let id = self.next_member_exec;
+                    self.next_member_exec = self.next_member_exec.saturating_add(1);
+                    let mut pending = std::collections::BTreeSet::new();
+                    let mut errors = Vec::new();
+                    for member in &mut self.members {
+                        if !member.supports_exec {
+                            continue;
+                        }
+                        if let Some(filter) = &hosts
+                            && !filter.iter().any(|host| host == &member.host)
+                        {
+                            continue;
+                        }
+                        let message = ToMember {
+                            kind: Some(to_member::Kind::MemberExecRollback(MemberExecRollback {
+                                id,
+                            })),
+                        };
+                        match member.connection.deliver(&message) {
+                            Ok(()) => {
+                                pending.insert(member.host.clone());
+                            }
+                            Err(error) => {
+                                errors.push((
+                                    member.host.clone(),
+                                    format!(
+                                        "sending member exec rollback to {}: {error}",
+                                        member.host
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    if pending.is_empty() {
+                        let _ = reply.send(MemberExecOutcome {
+                            succeeded: Vec::new(),
+                            errors,
+                        });
+                    } else {
+                        self.member_exec = Some(ActiveMemberExec {
+                            id,
+                            pending,
+                            succeeded: Vec::new(),
+                            errors,
+                            reply,
+                        });
+                    }
+                }
+                HandoverOp::MemberExecCommit => {
+                    for member in &mut self.members {
+                        if !member.supports_exec {
+                            continue;
+                        }
+                        let _ = member.connection.deliver(&ToMember {
+                            kind: Some(to_member::Kind::MemberExecCommit(MemberExecCommit {
+                                id: 0,
+                            })),
+                        });
+                    }
+                }
+                HandoverOp::MemberExecCancel => {
+                    self.member_exec = None;
+                }
             }
+        }
+    }
+
+    fn on_member_exec_reply(&mut self, host: &str, reply: MemberExecReply) {
+        let matches = self
+            .member_exec
+            .as_ref()
+            .is_some_and(|active| active.id == reply.id);
+        if !matches {
+            return;
+        }
+        let finished = if let Some(active) = &mut self.member_exec {
+            if active.pending.remove(host) {
+                if reply.ok {
+                    active.succeeded.push(host.to_owned());
+                } else {
+                    let message = if reply.error.is_empty() {
+                        format!("member node {host} refused daemon exec")
+                    } else {
+                        reply.error
+                    };
+                    active.errors.push((host.to_owned(), message));
+                }
+            }
+            active.pending.is_empty()
+        } else {
+            false
+        };
+        if finished && let Some(done) = self.member_exec.take() {
+            let _ = done.reply.send(MemberExecOutcome {
+                succeeded: done.succeeded,
+                errors: done.errors,
+            });
         }
     }
 
@@ -2327,7 +2721,31 @@ pub(crate) fn serve_member(
 ) -> anyhow::Result<Ended> {
     // Reassembled planned leader handover payload: `(revision, total_bytes, buffer)`.
     let mut incoming_handover: Option<(u64, usize, Vec<u8>)> = None;
+    enum PendingMemberExec {
+        Exec(MemberExec),
+        Rollback(u64),
+    }
+    let mut pending_exec: Option<PendingMemberExec> = None;
     loop {
+        if leader.passes_on()
+            && let Some(pending) = pending_exec.take()
+        {
+            let state = MemberState {
+                local,
+                leader,
+                version,
+                lease,
+            };
+            return Ok(match pending {
+                PendingMemberExec::Exec(request) => {
+                    Ended::MemberExec(Box::new(IncomingMemberExec { request, state }))
+                }
+                PendingMemberExec::Rollback(id) => Ended::MemberExecRollback {
+                    id,
+                    state: Box::new(state),
+                },
+            });
+        }
         // The service hands over between two rounds at which the leader's connection can pass
         // on: a round writes what it still had to write.
         if stop.handoff() && leader.passes_on() {
@@ -2478,6 +2896,50 @@ pub(crate) fn serve_member(
                             return Ok(Ended::Stopped);
                         }
                     }
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::MemberExec(request)),
+                })) => {
+                    if leader.passes_on() {
+                        return Ok(Ended::MemberExec(Box::new(IncomingMemberExec {
+                            request,
+                            state: MemberState {
+                                local,
+                                leader,
+                                version,
+                                lease,
+                            },
+                        })));
+                    }
+                    pending_exec = Some(PendingMemberExec::Exec(request));
+                    break;
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::MemberExecCommit(_)),
+                })) => {
+                    return Ok(Ended::MemberExecCommit(Box::new(MemberState {
+                        local,
+                        leader,
+                        version,
+                        lease,
+                    })));
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::MemberExecRollback(rollback)),
+                })) => {
+                    if leader.passes_on() {
+                        return Ok(Ended::MemberExecRollback {
+                            id: rollback.id,
+                            state: Box::new(MemberState {
+                                local,
+                                leader,
+                                version,
+                                lease,
+                            }),
+                        });
+                    }
+                    pending_exec = Some(PendingMemberExec::Rollback(rollback.id));
+                    break;
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => break,
@@ -2710,6 +3172,8 @@ pub(crate) struct MemberHandoff {
     lease: Option<std::time::Duration>,
     #[serde(default)]
     heard: u64,
+    #[serde(default)]
+    supports_exec: bool,
 }
 
 /// The handoff of the supervisor's processes and the node's claims.
@@ -2783,6 +3247,8 @@ impl LeaderService {
             // exec that does not happen gives these back to the service.
             updater,
             handover: _,
+            next_member_exec: _,
+            member_exec: _,
         } = self;
         let (listener_descriptor, endpoint) = listener.hand_over();
         let mut descriptors = vec![listener_descriptor];
@@ -2817,6 +3283,7 @@ impl LeaderService {
                 started: member.started,
                 lease: member.lease,
                 heard: member.heard,
+                supports_exec: member.supports_exec,
             });
             descriptors.push(connection.descriptor);
         }
@@ -2883,6 +3350,12 @@ pub(crate) enum Ended {
     Refused(Refused),
     /// A member daemon received a planned leader handover payload without stopping its processes.
     Handover(Box<IncomingHandover>),
+    /// A member daemon received an in-place exec request from the leader.
+    MemberExec(Box<IncomingMemberExec>),
+    /// A member daemon received notice that its previous exec committed and may drop its backup.
+    MemberExecCommit(Box<MemberState>),
+    /// A member daemon received a rollback request from the leader to return to its previous image.
+    MemberExecRollback { id: u64, state: Box<MemberState> },
 }
 
 /// A service whose handoff failed before it passed anything on: why, and the service itself,
@@ -2983,6 +3456,7 @@ pub(crate) fn resume(
                     lease: member.lease,
                     heard: member.heard,
                     rejoin_handover: None,
+                    supports_exec: member.supports_exec,
                 });
             }
             let mut rest: std::vec::IntoIter<OwnedFd> = descriptors.collect::<Vec<_>>().into_iter();
@@ -3090,6 +3564,8 @@ pub(crate) fn resume(
                     held: Vec::new(),
                     updater,
                     handover: None,
+                    next_member_exec: 1,
+                    member_exec: None,
                 },
                 stop,
             )
