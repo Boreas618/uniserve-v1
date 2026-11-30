@@ -63,7 +63,7 @@ mod versions;
 
 pub use connection::{
     Cancel, Cancellation, Connection, Hangup, Listener, Liveness, Message, Socket, SocketHandoff,
-    Wake, Waker, receive_buffer_bytes, wait_ready,
+    Wake, Waker, poll_fd, readable_fd, receive_buffer_bytes, wait_ready, wait_until,
 };
 pub use directories::{
     cache_directory, data_directory, deployment, keep_kernel_source, kernel_source, source_copies,
@@ -198,21 +198,17 @@ pub fn wait_timeout<'a, T>(
 ///
 /// What `getrlimit` or `setrlimit` fails with.
 pub fn raise_descriptor_limit() -> io::Result<()> {
-    let mut limit = libc::rlimit {
-        rlim_cur: 0,
-        rlim_max: 0,
-    };
-    // SAFETY: getrlimit fills the struct it is given.
-    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
-    limit.rlim_cur = limit.rlim_max;
-    // SAFETY: setrlimit reads the struct it is given.
-    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    let limit = getrlimit(Resource::Nofile);
+    setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: limit.maximum,
+            maximum: limit.maximum,
+        },
+    )
+    .map_err(io::Error::from)
 }
 
 // NAME-PENDING: `default_stop_signals`.
@@ -225,6 +221,20 @@ pub fn default_stop_signals() {
         // SAFETY: setting a signal's action to its default touches no memory of this process.
         // The call fails only for an invalid signal number, which these are not.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+}
+
+/// Makes the process `command` starts lead a POSIX session, and so a process group, of its own.
+pub fn lead_session(command: &mut Command) {
+    // SAFETY: the closure runs in the forked child between fork and exec and only calls `setsid`,
+    // which is async-signal-safe; it allocates nothing.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
     }
 }
 
@@ -254,6 +264,26 @@ pub fn inherit<'a>(command: &mut Command, descriptors: impl IntoIterator<Item = 
     }
 }
 
+/// Has the process `command` starts inherit `descriptor` at its own number, transferring ownership
+/// to `command` so the descriptor stays open until the spawn duplicates it and closes when
+/// `command` drops.
+///
+/// Close-on-exec is cleared only in the forked child, between fork and exec, so no other process
+/// this one starts meanwhile inherits `descriptor`.
+pub fn inherit_owned<T: AsRawFd + Send + Sync + 'static>(command: &mut Command, descriptor: T) {
+    // SAFETY: the closure runs in the forked child between fork and exec and only calls `fcntl`,
+    // which is async-signal-safe. Moving `descriptor` into the closure guarantees it stays open in
+    // the parent at fork time.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(descriptor.as_raw_fd(), libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// Marks an inherited descriptor close-on-exec and takes ownership of it as an [`OwnedFd`].
 ///
 /// This is the child-process counterpart to [`inherit`]: marking the descriptor `FD_CLOEXEC`
@@ -272,9 +302,8 @@ pub fn take_inherited_fd(descriptor: RawFd) -> io::Result<OwnedFd> {
     }
     // SAFETY: `fcntl(F_SETFD, FD_CLOEXEC)` only inspects the integer fd table entry and fails
     // with EBADF if the descriptor is not open.
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
+    let borrowed = unsafe { BorrowedFd::borrow_raw(descriptor) };
+    rustix::io::fcntl_setfd(borrowed, rustix::io::FdFlags::CLOEXEC)?;
     // SAFETY: the supervisor passed ownership of this open descriptor to the child process.
     Ok(unsafe { OwnedFd::from_raw_fd(descriptor) })
 }
@@ -289,19 +318,16 @@ pub fn follow_lifeline(lifeline: OwnedFd) -> io::Result<()> {
     std::thread::Builder::new()
         .name("lifeline".to_owned())
         .spawn(move || {
-            let fd = lifeline.as_raw_fd();
             let mut byte = [0_u8; 1];
             loop {
-                // SAFETY: reads one byte from the owned lifeline pipe descriptor into a stack
-                // buffer.
-                let read = unsafe { libc::read(fd, byte.as_mut_ptr().cast(), 1) };
-                if read == 0 {
-                    // SAFETY: terminates immediately when the supervisor is gone, matching
-                    // signal termination.
-                    unsafe { libc::_exit(1) };
-                }
-                if read < 0 && io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
-                    return;
+                match rustix::io::read(&lifeline, &mut byte) {
+                    Ok(0) => {
+                        // SAFETY: terminates immediately when the supervisor is gone, matching
+                        // signal termination.
+                        unsafe { libc::_exit(1) };
+                    }
+                    Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                    Err(_) => return,
                 }
             }
         })
@@ -310,6 +336,9 @@ pub fn follow_lifeline(lifeline: OwnedFd) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+    use std::time::Instant;
+
     use super::*;
 
     #[test]
@@ -317,15 +346,51 @@ mod tests {
         let err = take_inherited_fd(-1).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        let mut ends = [0; 2];
-        // SAFETY: `pipe` writes two new descriptors into `ends`.
-        assert_eq!(unsafe { libc::pipe(ends.as_mut_ptr()) }, 0);
-        // SAFETY: `pipe` returned an open descriptor; `ends[1]` is owned and closed below.
-        let _writer = unsafe { OwnedFd::from_raw_fd(ends[1]) };
-        let reader = take_inherited_fd(ends[0]).expect("valid pipe fd");
-        // SAFETY: `fcntl(F_GETFD)` reads flags on the live owned descriptor.
-        let flags = unsafe { libc::fcntl(reader.as_raw_fd(), libc::F_GETFD) };
-        assert_ne!(flags, -1);
-        assert_ne!(flags & libc::FD_CLOEXEC, 0);
+        let (reader, _writer) = pipe_cloexec().expect("pipe creates descriptors");
+        // Clear CLOEXEC to simulate a descriptor inherited across exec.
+        rustix::io::fcntl_setfd(&reader, rustix::io::FdFlags::empty()).expect("clear cloexec");
+        let raw = std::os::fd::IntoRawFd::into_raw_fd(reader);
+        let taken = take_inherited_fd(raw).expect("valid pipe fd");
+        let flags = rustix::io::fcntl_getfd(&taken).expect("read fd flags");
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
+    }
+
+    #[test]
+    fn raise_descriptor_limit_succeeds() {
+        raise_descriptor_limit().expect("raising soft NOFILE limit to hard limit succeeds");
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile);
+        assert_eq!(limit.current, limit.maximum);
+    }
+
+    #[test]
+    fn inherit_owned_and_lead_session_pass_descriptor_to_child() {
+        let (reader, writer) = pipe_cloexec().expect("pipe creates descriptors");
+        let fd = reader.as_raw_fd();
+        let mut writer = std::fs::File::from(writer);
+        writer.write_all(b"ping").expect("write to pipe");
+        drop(writer);
+
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg(format!("cat <&{fd}"));
+        lead_session(&mut command);
+        inherit_owned(&mut command, reader);
+
+        let output = command.output().expect("spawn child");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"ping");
+    }
+
+    #[test]
+    fn wait_until_observes_readable_descriptor_and_timeout() {
+        let (reader, writer) = pipe_cloexec().expect("pipe creates descriptors");
+        let mut fds = [readable_fd(reader.as_raw_fd())];
+        wait_until(&mut fds, Some(Instant::now() + Duration::from_millis(5))).expect("timeout ok");
+        assert_eq!(fds[0].revents, 0);
+
+        let mut writer = std::fs::File::from(writer);
+        writer.write_all(b"x").expect("write byte");
+        let mut fds = [readable_fd(reader.as_raw_fd())];
+        wait_until(&mut fds, Some(Instant::now() + Duration::from_secs(1))).expect("ready ok");
+        assert_ne!(fds[0].revents & libc::POLLIN, 0);
     }
 }

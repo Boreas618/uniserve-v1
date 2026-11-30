@@ -59,7 +59,7 @@ fn accept(listener: &Listener) -> Connection {
         if let Some(connection) = listener.try_accept().unwrap() {
             return connection;
         }
-        let mut descriptors = [super::pollfd(listener.as_raw_fd(), libc::POLLIN)];
+        let mut descriptors = [super::readable_fd(listener.as_raw_fd())];
         super::wait_ready(&mut descriptors, None).unwrap();
     }
 }
