@@ -45,8 +45,19 @@ use crate::kernels::{
 use crate::linear::BlockScaled;
 
 /// The planes of the target appended context: fields of its one layer, so a page of the device
-/// arena holds every plane of a block (`model::PLANE_FIELDS`).
+/// arena holds every plane of a block ([`PLANE_FIELDS`]).
 pub const PLANES: usize = 16;
+
+/// The channels of a position's key and value head of a context (`MARK = 16` BF16).
+pub(crate) const MARK: usize = 16;
+
+/// The names of a context's planes, in order: plane `p` is the field `PLANE_FIELDS[p]` of the
+/// context's one layer, so every plane of a block lies in the block's one page and one table
+/// names the pages of them all.
+pub(crate) const PLANE_FIELDS: [&str; PLANES] = [
+    "plane0", "plane1", "plane2", "plane3", "plane4", "plane5", "plane6", "plane7", "plane8",
+    "plane9", "plane10", "plane11", "plane12", "plane13", "plane14", "plane15",
+];
 
 /// Width of each plane in BF16 elements (`1216 * 2 = 2432 B`).
 pub const PLANE_WIDTH: usize = 1216;

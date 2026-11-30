@@ -26,7 +26,7 @@ use layers::nn::{Embedding, RmsNorm};
 use layers::ops::{KvWrite, KvWriteArgs};
 use layers::prelude::*;
 
-use crate::attention::{Rope, WIN_STRIDE_BF16};
+use crate::attention::{MARK, PLANE_FIELDS, Rope, WIN_STRIDE_BF16};
 use crate::config::Config;
 use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams, lamport_reduce_argmax};
 use crate::kernels::{
@@ -37,8 +37,7 @@ use crate::kernels::{
     SplitQKvNorm, SplitQKvNormArgs, StreamMeanCat, StreamMeanCatArgs, StreamMeanCatQuant,
     StreamMeanCatQuantArgs,
 };
-use crate::linear::{BlockScaled, quantize_swizzled};
-use crate::model::{Head, MARK};
+use crate::linear::{BlockScaled, Head, quantize_swizzled};
 use crate::moe::Experts;
 
 /// Number of speculative draft tokens produced per verification step (`nextn = 3`).
@@ -659,7 +658,7 @@ impl Dspark {
         drop(key);
 
         let (_, present) = drafter.split();
-        let lent = evoserve::context::pages(present, 0, crate::model::PLANE_FIELDS[0])?;
+        let lent = evoserve::context::pages(present, 0, PLANE_FIELDS[0])?;
         let (mut draft_plane, draft_tables, draft_slots) = (lent.blocks, lent.tables, lent.slots);
         let page_size = draft_plane.shape()[1];
 
