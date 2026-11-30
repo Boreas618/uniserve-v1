@@ -341,7 +341,7 @@ impl Kernel<Nvfp4FusedMoe> for Nvfp4Experts {
 
         // The tile is FlashInfer's for the step's extents; the library holds NVFP4 kernels of
         // every tile in clusters of one, and of two where the extents fill them.
-        let tile = token_tile(tokens * top, held, &TILE_TOKENS);
+        let tile = token_tile(tokens * top, a.experts, &TILE_TOKENS);
         let (cluster_rows, cluster_columns) = cluster(tile, (width, hidden));
         let Sorted {
             rows,
@@ -544,7 +544,7 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
 
         // The tile is FlashInfer's for the step's extents, the cluster of two where the extents
         // fill it, as the NVFP4 products choose theirs.
-        let tile = token_tile(tokens * top, held, &TILE_TOKENS);
+        let tile = token_tile(tokens * top, a.experts, &TILE_TOKENS);
         let (cluster_rows, cluster_columns) = cluster(tile, (width, hidden));
         let Sorted {
             rows,
@@ -814,7 +814,7 @@ impl Kernel<DequantFusedMoe> for DequantExperts {
             return fill(a.out, 0.0);
         }
 
-        let tile = token_tile(tokens * top, held, &DEQUANT_TILES);
+        let tile = token_tile(tokens * top, a.experts, &DEQUANT_TILES);
         let sorted = routing.sort(tile)?;
         let products = Products {
             packing,
