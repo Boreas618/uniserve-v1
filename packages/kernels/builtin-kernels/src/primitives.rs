@@ -979,6 +979,77 @@ impl Kernel<Index> for IndexTriton {
         require_elements(NAME, "destination", &destination)?;
         require_contiguous(NAME, "destination", &destination)?;
 
+        // Fast native Blackwell-PDL CUDA paths for `Indexing::Gather` along axis 0:
+        // 1. Contiguous 1-D element gather (`evoserve_elem_gather_*`),
+        // 2. Contiguous 16-byte-aligned row gather with broadcast 1-D indices
+        //    (`evoserve_row_gather_*`, exact shape of `Tensor::take(&ids, 0)`).
+        if function == Indexing::Gather && axis == 0 {
+            let count = destination.dims[0];
+            let src_rows = source.dims[0];
+            let absent_fits = match indices_dtype {
+                DType::U32 => src_rows < u32::MAX as usize,
+                DType::I64 => (src_rows as u64) < i64::MAX as u64,
+                _ => false,
+            };
+            if count == 0 {
+                return Ok(());
+            }
+            if absent_fits
+                && destination.dims.len() == 1
+                && (src_rows <= 1 || source.strides[0] == 1)
+                && (count <= 1 || indices.strides[0] == 1)
+                && let Some(kernel) = crate::core::elem_gather_kernel(indices_dtype, dtype.size())
+            {
+                let program = compute::module(
+                    crate::core::ROW_GATHER_CUDA_SOURCE,
+                    &[("KERNEL", Value::Text(kernel))],
+                )?;
+                return compute::launch(
+                    &program,
+                    Grid::linear(count.div_ceil(256)),
+                    &mut [
+                        Arg::Read(args.indices),
+                        Arg::Read(args.source),
+                        Arg::Write(args.destination),
+                        Arg::from(count),
+                        Arg::from(src_rows),
+                    ],
+                );
+            }
+            if absent_fits
+                && destination.dims.len() >= 2
+                && (count <= 1 || indices.strides[0] == 1)
+                && indices.strides[1..].iter().all(|&s| s == 0)
+                && crate::core::is_row_major_contiguous(&source.dims, &source.strides)
+                && let Some(kernel) = crate::core::row_gather_kernel(indices_dtype)
+            {
+                let row_elems: usize = destination.dims[1..].iter().product();
+                let row_bytes = row_elems.saturating_mul(dtype.size());
+                if row_bytes > 0 && row_bytes.is_multiple_of(16) {
+                    let tiles_per_row = (row_bytes / 16).div_ceil(256).max(1);
+                    let program = compute::module(
+                        crate::core::ROW_GATHER_CUDA_SOURCE,
+                        &[("KERNEL", Value::Text(kernel))],
+                    )?;
+                    return compute::launch(
+                        &program,
+                        Grid::linear(count * tiles_per_row),
+                        &mut [
+                            Arg::Read(args.indices),
+                            Arg::Read(args.source),
+                            Arg::Write(args.destination),
+                            Arg::from(count),
+                            Arg::from(row_bytes),
+                            Arg::from(0i64),
+                            Arg::from(src_rows),
+                            Arg::from(tiles_per_row),
+                            Arg::from(0i32),
+                        ],
+                    );
+                }
+            }
+        }
+
         let pointers = [
             ("source", pointer(dtype)),
             ("indices", pointer(indices_dtype)),

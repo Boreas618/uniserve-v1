@@ -8,22 +8,43 @@ ID_TYPES = {
     "evoserve_row_gather_i64_u128": "*i64",
 }
 
+ELEM_GATHER_TYPES = {
+    "evoserve_elem_gather_u32_b1": ("*u32", "*u8"),
+    "evoserve_elem_gather_u32_b2": ("*u32", "*u16"),
+    "evoserve_elem_gather_u32_b4": ("*u32", "*u32"),
+    "evoserve_elem_gather_u32_b8": ("*u32", "*u64"),
+    "evoserve_elem_gather_i64_b1": ("*i64", "*u8"),
+    "evoserve_elem_gather_i64_b2": ("*i64", "*u16"),
+    "evoserve_elem_gather_i64_b4": ("*i64", "*u32"),
+    "evoserve_elem_gather_i64_b8": ("*i64", "*u64"),
+}
+
 
 def compile(request):
     name = str(request.field("KERNEL"))
-    if name not in ID_TYPES:
+    if name in ID_TYPES:
+        signature = {
+            "ids": ID_TYPES[name],
+            "table": "*u8",
+            "out": "*u8",
+            "tokens": "i64",
+            "row_bytes": "i64",
+            "first": "i64",
+            "table_rows": "i64",
+            "tiles_per_row": "i64",
+            "clamp_neg": "i32",
+        }
+    elif name in ELEM_GATHER_TYPES:
+        id_ty, elem_ty = ELEM_GATHER_TYPES[name]
+        signature = {
+            "ids": id_ty,
+            "src": elem_ty,
+            "out": elem_ty,
+            "count": "i64",
+            "src_len": "i64",
+        }
+    else:
         raise ValueError(f"unknown row_gather kernel: {name}")
-    signature = {
-        "ids": ID_TYPES[name],
-        "table": "*u8",
-        "out": "*u8",
-        "tokens": "i64",
-        "row_bytes": "i64",
-        "first": "i64",
-        "table_rows": "i64",
-        "tiles_per_row": "i64",
-        "clamp_neg": "i32",
-    }
     unit = cuda.Unit(
         source=request.package / "row_gather_cuda.cu",
         standard="c++20",
