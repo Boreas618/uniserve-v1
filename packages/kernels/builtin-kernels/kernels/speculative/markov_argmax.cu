@@ -12,8 +12,13 @@
 //     CTAs when the rows leave the device's multiprocessors idle.
 // Ties go to the lowest global token id, as the fused kernel and the ranks' reduction break them.
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+
+#ifndef EVOSERVE_MARKOV_ROUNDED
+#define EVOSERVE_MARKOV_ROUNDED 0
+#endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
 #define EVOSERVE_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
@@ -30,6 +35,16 @@ constexpr int kThreads = kWarps * 32;  // 256
 
 __device__ __forceinline__ bool better_pair(float v_a, uint32_t i_a, float v_b, uint32_t i_b) {
   return (v_a > v_b) || (v_a == v_b && i_a < i_b);
+}
+
+__device__ __forceinline__ float add_corrected(float base, float bias) {
+#if EVOSERVE_MARKOV_ROUNDED
+  return __bfloat162float(__float2bfloat16_rn(
+      __bfloat162float(__float2bfloat16_rn(base)) +
+      __bfloat162float(__float2bfloat16_rn(bias))));
+#else
+  return base + bias;
+#endif
 }
 
 // Coherent global loads, which `ptxas` cannot hoist above `EVOSERVE_PDL_WAIT()`.
@@ -130,17 +145,17 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax(
     float4 bv = ld_f32x4(b4 + vi);
     float4 mv = ld_f32x4(m4 + vi);
     uint32_t c0 = static_cast<uint32_t>(rank_base + (vi << 2));
-    float s0 = bv.x + mv.x;
-    float s1 = bv.y + mv.y;
-    float s2 = bv.z + mv.z;
-    float s3 = bv.w + mv.w;
+    float s0 = add_corrected(bv.x, mv.x);
+    float s1 = add_corrected(bv.y, mv.y);
+    float s2 = add_corrected(bv.z, mv.z);
+    float s3 = add_corrected(bv.w, mv.w);
     if (better_pair(s0, c0 + 0u, best_v, best_i)) { best_v = s0; best_i = c0 + 0u; }
     if (better_pair(s1, c0 + 1u, best_v, best_i)) { best_v = s1; best_i = c0 + 1u; }
     if (better_pair(s2, c0 + 2u, best_v, best_i)) { best_v = s2; best_i = c0 + 2u; }
     if (better_pair(s3, c0 + 3u, best_v, best_i)) { best_v = s3; best_i = c0 + 3u; }
   }
   for (int64_t c = (vec_cols << 2) + tid; c < valid_cols; c += kThreads) {
-    float s = ld_f32(base_row + c) + ld_f32(mk_row + c);
+    float s = add_corrected(ld_f32(base_row + c), ld_f32(mk_row + c));
     uint32_t gi = static_cast<uint32_t>(rank_base + c);
     if (better_pair(s, gi, best_v, best_i)) { best_v = s; best_i = gi; }
   }
@@ -184,10 +199,10 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax_p
     float4 bv = ld_f32x4(b4 + vi);
     float4 mv = ld_f32x4(m4 + vi);
     uint32_t c0 = static_cast<uint32_t>(rank_base + (vi << 2));
-    float s0 = bv.x + mv.x;
-    float s1 = bv.y + mv.y;
-    float s2 = bv.z + mv.z;
-    float s3 = bv.w + mv.w;
+    float s0 = add_corrected(bv.x, mv.x);
+    float s1 = add_corrected(bv.y, mv.y);
+    float s2 = add_corrected(bv.z, mv.z);
+    float s3 = add_corrected(bv.w, mv.w);
     if (better_pair(s0, c0 + 0u, best_v, best_i)) { best_v = s0; best_i = c0 + 0u; }
     if (better_pair(s1, c0 + 1u, best_v, best_i)) { best_v = s1; best_i = c0 + 1u; }
     if (better_pair(s2, c0 + 2u, best_v, best_i)) { best_v = s2; best_i = c0 + 2u; }
@@ -195,7 +210,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax_p
   }
   if (part == parts - 1) {
     for (int64_t c = (vec_cols << 2) + tid; c < valid_cols; c += kThreads) {
-      float s = ld_f32(base_row + c) + ld_f32(mk_row + c);
+      float s = add_corrected(ld_f32(base_row + c), ld_f32(mk_row + c));
       uint32_t gi = static_cast<uint32_t>(rank_base + c);
       if (better_pair(s, gi, best_v, best_i)) { best_v = s; best_i = gi; }
     }

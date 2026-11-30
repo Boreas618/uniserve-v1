@@ -158,8 +158,8 @@ impl Markov {
             };
             let mut best = Tensor::temporary(&[rows, 2], DType::I32);
             match self.step {
-                // An FP32 step adds the bias in the argmax's own pass.
-                DType::F32 => call::<MarkovArgmax>(MarkovArgmaxArgs {
+                // Both FP32 and BF16 steps fuse the bias product and local argmax in one pass.
+                DType::F32 | DType::Bf16 => call::<MarkovArgmax>(MarkovArgmaxArgs {
                     embed: &self.embed,
                     prev,
                     head: &self.head,
@@ -169,6 +169,7 @@ impl Markov {
                     first: self.shard.start,
                     depth,
                     depths,
+                    rounded: usize::from(self.step == DType::Bf16),
                 })?,
                 _ => {
                     let corrected = self.correct(base, prev, depth, depths)?;
@@ -815,12 +816,17 @@ impl Drafter {
             false => None,
         };
         let reduce = |best: &Tensor| reduce_best(best, target.head.ranks(), vocabulary);
+        // A step that lends no sampling parameters (`[_, 0]`) has temperature 0 on every row,
+        // so without kept distributions the sampled draw equals the fused greedy argmax.
+        let all_greedy =
+            step.parameters.shape().len() == 2 && step.parameters.width() == 0;
         let drafts = match (sampled, distributions.as_mut()) {
             // The verifications read the distributions: drawn from the whole logits.
             (true, Some(kept)) => {
                 self.markov
                     .sample(&base, &anchors, (&temperatures, &uniforms), Some(kept))?
             }
+            (true, None) if all_greedy => self.markov.greedy(&base, &anchors, width, reduce)?,
             (true, None) => {
                 self.markov
                     .draw(&base, &anchors, (&temperatures, &uniforms), reduce)?

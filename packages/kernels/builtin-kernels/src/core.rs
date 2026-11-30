@@ -873,7 +873,7 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
             }
         };
         let tile = columns.next_power_of_two();
-        let constants: [Constant; 15] = [
+        let constants: [Constant; 16] = [
             ("branch_ptr", unread(a.branch, branch)),
             ("shared_ptr", unread(a.shared, shared)),
             ("shared_weight_ptr", ptr(DType::F32)),
@@ -887,6 +887,7 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
             ("BRANCH", Value::Bool(branch)),
             ("SHARED", Value::Bool(shared)),
             ("BLOCK", Value::from(tile)),
+            ("PDL", Value::Bool(true)),
             (
                 "num_warps",
                 Value::Integer(if tile >= 4096 { 16 } else { row_warps(tile) }),

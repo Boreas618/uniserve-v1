@@ -200,7 +200,10 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
             let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
             let module = compute::module(
                 MARKOV_ARGMAX_SM100,
-                &[("kernel", Value::Text(MarkovArgmax::NAME))],
+                &[
+                    ("kernel", Value::Text(MarkovArgmax::NAME)),
+                    ("rounded", Value::Bool(a.rounded != 0)),
+                ],
             )?;
             return compute::launch(
                 &module,
@@ -236,13 +239,25 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
         call::<Gemm>(GemmArgs::nxk(&latent, a.head, &mut correction))?;
         drop(latent);
 
+        let rounded = a.rounded != 0;
         let parts = argmax_parts(rows, a.columns)?;
-        let kernel =
-            |name: &'static str| compute::module(MARKOV_ARGMAX, &[("KERNEL", Value::Text(name))]);
+        let kernel = |name: &'static str, uses_rounded: bool| {
+            if uses_rounded {
+                compute::module(
+                    MARKOV_ARGMAX,
+                    &[
+                        ("KERNEL", Value::Text(name)),
+                        ("rounded", Value::Bool(rounded)),
+                    ],
+                )
+            } else {
+                compute::module(MARKOV_ARGMAX, &[("KERNEL", Value::Text(name))])
+            }
+        };
         if parts > 1 {
             let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
             compute::launch(
-                &kernel("evoserve_markov_local_argmax_part")?,
+                &kernel("evoserve_markov_local_argmax_part", true)?,
                 Grid {
                     blocks: [rows, parts, 1],
                 },
@@ -259,13 +274,13 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
                 ],
             )?;
             return compute::launch(
-                &kernel("evoserve_markov_reduce_parts")?,
+                &kernel("evoserve_markov_reduce_parts", false)?,
                 Grid::linear(rows),
                 &mut [Arg::Read(&partial), Arg::Write(a.best), Arg::from(parts)],
             );
         }
         compute::launch(
-            &kernel("evoserve_markov_local_argmax")?,
+            &kernel("evoserve_markov_local_argmax", true)?,
             Grid::linear(rows),
             &mut [
                 Arg::Read(a.base),
@@ -330,6 +345,7 @@ impl Kernel<MarkovCorrect> for MarkovCorrection {
                 ("BLOCK_M", Value::from(block_m)),
                 ("BLOCK_N", Value::from(block_n)),
                 ("BLOCK_K", Value::from(block_k.min(rank))),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(4)),
             ],
         )?;
@@ -406,6 +422,7 @@ impl Kernel<MarkovSample> for MarkovDraw {
                 ("row_stride", INTEGER),
                 ("KEEPS", Value::Bool(keeps)),
                 ("BLOCK", Value::from(SAMPLE_BLOCK)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(8)),
             ],
         )?;
@@ -469,6 +486,7 @@ impl Kernel<MarkovShardDraw> for ShardDraw {
                 ("columns", INTEGER),
                 ("first", INTEGER),
                 ("BLOCK", Value::from(SAMPLE_BLOCK)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(8)),
             ],
         )?;
@@ -580,6 +598,7 @@ impl Kernel<DraftBlock> for Block {
                 ("DRAWS", Value::from(uniforms)),
                 ("VERIFY", Value::Bool(verify)),
                 ("SCAN", Value::from(SCAN)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(1)),
             ],
         )?;
@@ -662,6 +681,7 @@ impl Kernel<BlockSlots> for Slots {
                 ("page", INTEGER),
                 ("width", INTEGER),
                 ("WIDTH", Value::from(width.next_power_of_two())),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(1)),
             ],
         )?;
