@@ -30,9 +30,8 @@ pub const ENGRAM_MAX_LAYERS: usize = 4;
 /// WKV quarters against compute/HBM-saturated MoE at larger batch sizes).
 pub const ENGRAM_PREFETCH_MAX_ROWS: usize = 8;
 
-/// Maximum batch tokens using zero-TMEM fused `quant + wkv_quarter + multimem_publish` (`op = 1`);
-/// `33..=ENGRAM_SHARDED_MAX_ROWS` uses `BlockLinear` `tcgen05` on the TP quarter + `op = 3` publish.
-pub const ENGRAM_FUSED_WKV_MAX_ROWS: usize = 32;
+/// Maximum batch tokens using fused `tcgen05` `quant + wkv_quarter + multimem_publish` (`op = 1`).
+pub const ENGRAM_FUSED_WKV_MAX_ROWS: usize = 64;
 
 /// Maximum batch tokens served by the TP-sharded symmetric Engram mailbox (`2 * 2 * 64 * 25600 * 4`
 /// = `25 MiB` for 2 Engram layers). Larger batches (prefill) run inline `engram.forward`.
