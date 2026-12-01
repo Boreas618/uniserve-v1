@@ -141,8 +141,19 @@ struct Drain {
     lent: HashSet<OwnerId>,
     /// Whether the drain gives the arenas' memory back.
     shrink: bool,
-    /// The arenas whose shrink the pool has not answered; `None` before the shrink began.
+    /// Guard against re-entering `respond_to_drain` via `flush() -> perform()`.
+    flushing: bool,
+    /// Set if a `flush()` inside `respond_to_drain` found no reclaimable published blocks; cleared
+    /// whenever `retry_drain_shrink` retries on `Freed`, `Evicted`, or a drain tick.
+    flushed_published: bool,
+    /// Whether `self.aside` has already been asked once before entering the final shrink pass.
+    flushed_aside: bool,
+    /// The arenas whose final shrink to nothing (`Resize { bytes: 0 }`) has not yet answered with
+    /// `bytes == 0`; `None` before the final shrink began.
     shrinking: Option<Vec<u32>>,
+    /// Arenas in `shrinking` whose previous final `Resize(0)` returned `bytes > 0` and that wait
+    /// for a `Freed`, `Evicted`, or drain tick before retrying `Resize(0)`.
+    retry_shrink: Vec<u32>,
     /// The arenas a give-back is resizing while requests still run ([`Scheduler::give_back`]).
     giving: Vec<u32>,
 }
@@ -945,7 +956,11 @@ impl Scheduler {
                     cause,
                     lent: HashSet::new(),
                     shrink,
+                    flushing: false,
+                    flushed_published: false,
+                    flushed_aside: false,
                     shrinking: None,
+                    retry_shrink: Vec::new(),
                     giving: Vec::new(),
                 });
                 self.end_waiting(cause);
@@ -1144,6 +1159,7 @@ impl Scheduler {
             now: registry::clock::now(),
         });
         self.perform();
+        self.retry_drain_shrink();
         self.respond_to_drain();
 
         // Start the next copy-budget slice of moves for groups without an uncarried slice before
@@ -1265,11 +1281,13 @@ impl Scheduler {
     /// held for it.
     fn interest(&self) -> Interest {
         let mut interest = Interest::empty();
-        let lent = self
+        // A shrinking drain may wait on unsolicited `Completion::Freed` records once retired
+        // pages finish releasing on the pool, even with no request outstanding.
+        let drain_waits = self
             .draining
             .as_ref()
-            .is_some_and(|drain| !drain.lent.is_empty());
-        if self.pair.owes() || lent {
+            .is_some_and(|drain| drain.shrink || !drain.lent.is_empty());
+        if self.pair.owes() || drain_waits {
             interest |= Interest::RECORDS;
         }
         if self.pair.holds() {
@@ -1320,13 +1338,20 @@ impl Scheduler {
     }
 
     /// Responds to a drain once the machine holds no request (`Serving::drained`), none waits
-    /// and every lend the drain made ended; with `shrink`, it first evicts every published block
-    /// no request holds and asks the pool to shrink every arena of the scheduler's groups to
-    /// nothing, and responds once each answered (an arena keeps what pages still hold).
+    /// and every lend the drain made ended; with `shrink`, it first evicts every published and
+    /// kept block, waits for in-flight batches and retiring pages to clear, and shrinks every
+    /// context arena of the scheduler's groups all the way to zero before replying.
     pub(super) fn respond_to_drain(&mut self) {
         let Some(drain) = &self.draining else {
             return;
         };
+        if drain.flushing {
+            return;
+        }
+        let shrink = drain.shrink;
+        let flushed_published = drain.flushed_published;
+        let flushed_aside = drain.flushed_aside;
+        let lent_empty = drain.lent.is_empty();
         // Every terminal is sent before the reply: a migration that waits for its commits too.
         // The host tier's stores still copying are given their time: the next epoch loads what
         // they store. So are the blocks the pool kept for a release still retiring, and every
@@ -1343,19 +1368,66 @@ impl Scheduler {
         }
         // The pages a lend holds are given back to the arenas only once it ends, so the shrink
         // waits for that too.
-        if !drain.lent.is_empty() {
+        if !lent_empty {
             return;
         }
-        if drain.shrink {
-            match &drain.shrinking {
+        if shrink {
+            // Every batch on the device (including move/copy carriers) must complete so its
+            // stamped releases and detaches can retire before shrinking the arenas to zero.
+            if self.groups.iter().any(|group| group.in_flight > 0) {
+                return;
+            }
+            if !self.pending_evicts.is_empty() {
+                self.flush_evicts();
+                if self.pair.evicting() {
+                    return;
+                }
+            }
+            // Reclaim any remaining published blocks and wait for those `Evict` responses BEFORE
+            // submitting the final `Resize(0)`, so a kept block cannot race ahead into a short
+            // `Resized` answer.
+            if !flushed_published && !self.blocks.published().is_empty() {
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.flushing = true;
+                }
+                self.flush();
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.flushing = false;
+                }
+                if self.pair.evicting() {
+                    return;
+                }
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.flushed_published = true;
+                }
+            }
+            if !flushed_aside && !self.aside.is_empty() {
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.flushed_aside = true;
+                }
+                self.evict_kept();
+                if self.pair.evicting() {
+                    return;
+                }
+            }
+            // Wait for any in-flight give-back resizes before entering the final shrink pass.
+            if !self
+                .draining
+                .as_ref()
+                .is_none_or(|drain| drain.giving.is_empty())
+            {
+                return;
+            }
+            let shrinking = self
+                .draining
+                .as_ref()
+                .and_then(|drain| drain.shrinking.as_ref());
+            match shrinking {
                 None => {
                     let arenas = self.context_arenas();
                     if let Some(drain) = self.draining.as_mut() {
                         drain.shrinking = Some(arenas.clone());
                     }
-                    self.flush();
-                    // The blocks set aside are asked once more before the shrink.
-                    self.evict_kept();
                     for arena in arenas {
                         self.submit_resize(arena, 0, Owed::Drain);
                     }
@@ -1368,6 +1440,50 @@ impl Scheduler {
         if let Some(drain) = self.draining.take() {
             self.paused = true;
             let _ = drain.reply.send(());
+        }
+    }
+
+    /// Retries pending final drain shrinks (or set-aside evictions when the pool's last final
+    /// `Resize(0)` returned `bytes > 0`) on `Completion::Freed`, `Completion::Evicted`, or a
+    /// drain tick. Never called directly from `resized` so a still-retiring arena waits for
+    /// progress instead of spinning.
+    pub(super) fn retry_drain_shrink(&mut self) {
+        let Some(drain) = self.draining.as_ref().filter(|drain| drain.shrink) else {
+            return;
+        };
+        if !self.serving.drained()
+            || !self.waiting.is_empty()
+            || !self.migrations.is_empty()
+            || !self.storing.is_empty()
+            || !drain.lent.is_empty()
+            || self.pair.evicting()
+            || self.groups.iter().any(|group| group.in_flight > 0)
+            || drain.retry_shrink.is_empty()
+        {
+            return;
+        }
+        // A previous final `Resize(0)` returned `bytes > 0`, meaning the buffer pool still holds
+        // retiring or cached pages. Retry any remaining published blocks or set-aside evictions
+        // first: a deferred release of a cached block drops its extra ref without emitting
+        // `Freed`, so only another `Evict` releases its pages before the next `Resize(0)`.
+        if let Some(drain) = self.draining.as_mut() {
+            drain.flushed_published = false;
+        }
+        if !self.kept.is_empty() || !self.aside.is_empty() {
+            self.evict_kept();
+            if self.pair.evicting() {
+                return;
+            }
+        }
+        let retry = self
+            .draining
+            .as_mut()
+            .map(|drain| std::mem::take(&mut drain.retry_shrink))
+            .unwrap_or_default();
+        for arena in retry {
+            if !self.resizing(arena) {
+                self.submit_resize(arena, 0, Owed::Drain);
+            }
         }
     }
 
@@ -1625,7 +1741,12 @@ impl Scheduler {
                     } else if let Some(pending) = drain.shrinking.as_mut()
                         && let Some(position) = pending.iter().position(|known| *known == arena)
                     {
-                        pending.remove(position);
+                        if bytes == 0 {
+                            pending.remove(position);
+                            drain.retry_shrink.retain(|&known| known != arena);
+                        } else if !drain.retry_shrink.contains(&arena) {
+                            drain.retry_shrink.push(arena);
+                        }
                     }
                     if let Ok(region) = u8::try_from(arena) {
                         self.emit(Output::Shrunk(region, units));

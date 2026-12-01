@@ -1088,6 +1088,90 @@ fn a_shrinking_drain_gives_back_the_blocks_kept_while_a_leaving_request_held_the
     );
 }
 
+/// A shrinking drain waits for every page retired behind a batch on the device to free and for
+/// the final shrink to reach zero before replying, even when the leaving request wrote no cached
+/// blocks (`kept` is empty and no `Evict` is in flight).
+#[test]
+fn a_shrinking_drain_waits_for_retiring_pages_of_an_uncached_request_before_replying() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    let mut unwritten = token(1, 40, 60);
+    unwritten.cache.write = false;
+    let running = harness.submit(unwritten);
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+
+    // Freeze the pool's observed `completed` sequence before the next batch lands so the leaving
+    // request's `Detach` retires its pages behind an unreached stamp when `Resize(0)` arrives.
+    harness.fake.hold_completed();
+    harness.step();
+    let replied = harness.drain_to(Instant::now(), true);
+    for _ in 0..8 {
+        harness.step();
+    }
+    assert!(
+        replied.try_recv().is_err(),
+        "the drain replied while retiring pages still held arena units: shrunk={:?}",
+        shrunk(&harness)
+    );
+    harness.fake.release_completed();
+
+    assert!(
+        replied_within(&mut harness, &replied, 200),
+        "the drain was not responded to: {}",
+        harness.summary()
+    );
+    assert!(drained(harness.events(running).last()));
+    assert_eq!(
+        shrunk(&harness)
+            .into_iter()
+            .rfind(|(region, _)| *region == kv),
+        Some((kv, 0)),
+        "the arena gives back everything before the drain is responded to: {}",
+        harness.summary()
+    );
+}
+
+/// A shrinking drain whose cached blocks are kept behind an unreached batch stamp does not
+/// accept a short `Resized` as the final shrink: once the batch retires and the kept blocks
+/// evict, the drain shrinks the arena to zero before replying.
+#[test]
+fn a_shrinking_drain_waits_for_final_shrink_to_reach_zero_behind_a_held_batch() {
+    let mut harness = Deployment::tokens().build();
+    let kv = harness.region("kv-0");
+    let running = harness.submit(token(1, 40, 60));
+    harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
+
+    // Freeze the pool's observed `completed` sequence before the next batch lands so `Detach`,
+    // `Evict` and any premature `Resize(0)` hit the pool while the stamp is still unreached.
+    harness.fake.hold_completed();
+    harness.step();
+    let replied = harness.drain_to(Instant::now(), true);
+    for _ in 0..20 {
+        harness.step();
+    }
+    assert!(
+        replied.try_recv().is_err(),
+        "the drain replied while kept/retiring blocks still held arena units: shrunk={:?}",
+        shrunk(&harness)
+    );
+    harness.fake.release_completed();
+
+    assert!(
+        replied_within(&mut harness, &replied, 200),
+        "the drain was not responded to: {}",
+        harness.summary()
+    );
+    assert!(drained(harness.events(running).last()));
+    assert_eq!(
+        shrunk(&harness)
+            .into_iter()
+            .rfind(|(region, _)| *region == kv),
+        Some((kv, 0)),
+        "the arena gives back everything before the drain is responded to: {}",
+        harness.summary()
+    );
+}
+
 /// A drain to a replica that holds its pages in regions of its own lends request 1, still running
 /// at the drain's `deadline`, for the deployment's lease: the request ends as migratable for the
 /// drain, naming the lend its continuation imports. Returns the lend and the receiver of the
