@@ -50,6 +50,14 @@ struct evoserve_all_reduce_gated_residual_norm_call {
   /// `nullptr` when unused): receives `bf16_rn(residual)` after the gated residual update.
   void *captured;
   int64_t captured_row_stride;
+  /// Optional 3-ring zero-barrier peer-unicast two-shot buffer (`Fill::Bits16(0x8000)`,
+  /// `kBtRegionBytes` = 108 MiB, `kBtLocalBytes` = 256 B); all null/zero when unavailable.
+  void *bt_unicast;
+  void *bt_multicast;
+  void *bt_peers;
+  void *bt_local;
+  int64_t bt_region_bytes;
+  int64_t bt_local_bytes;
   /// NUL-terminated refusal message on a nonzero return.
   char error[EVOSERVE_MESSAGE];
 };
@@ -76,8 +84,17 @@ static_assert(
     offsetof(evoserve_all_reduce_gated_residual_norm_call, captured_row_stride) == 152,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, error) == 160,
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, bt_unicast) == 160,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
 static_assert(
-    sizeof(evoserve_all_reduce_gated_residual_norm_call) == 672,
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, bt_peers) == 176,
+    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+static_assert(
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, bt_local_bytes) == 200,
+    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+static_assert(
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, error) == 208,
+    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+static_assert(
+    sizeof(evoserve_all_reduce_gated_residual_norm_call) == 720,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");

@@ -44,6 +44,12 @@ def compile(request):
             "has_shared": "i64",
             "captured": "*u8",
             "captured_row_stride": "i64",
+            "bt_unicast": "*u8",
+            "bt_multicast": "*u8",
+            "bt_peers": "*u8",
+            "bt_local": "*u8",
+            "bt_region_bytes": "i64",
+            "bt_local_bytes": "i64",
         },
         "error_bytes": 512,
     }
