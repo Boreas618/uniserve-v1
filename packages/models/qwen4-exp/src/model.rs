@@ -778,10 +778,15 @@ impl Model for Qwen4Exp {
 
         // The read-out is row-wise, so it runs on the rows whose tokens are chosen.
         let rows = streams.take(batch.logits, 0)?;
-        let logits = self.compute_logits(&rows)?;
+        let chosen = if batch.sampling.shape().len() == 2 && batch.sampling.width() == 0 {
+            let mixer = &self.hyper_connection_mixer;
+            let (mixed, _) = mixer.mix(&mixer.norm(&rows)?)?;
+            self.lm_head.greedy_argmax_rows(&mixed)?
+        } else {
+            let logits = self.compute_logits(&rows)?;
+            sample(&logits, batch.sampling)?
+        };
         drop(rows);
-        let chosen = sample(&logits, batch.sampling)?;
-        drop(logits);
 
         let Some(mtp) = &self.mtp else {
             drop(entry_rope);
