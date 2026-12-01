@@ -45,12 +45,11 @@ mod types;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use evoserve_core::Machine as _;
-use evoserve_core::contexts::{ContextDecl, Kind};
 use evoserve_core::scheduler::Budget as CoreBudget;
 use evoserve_core::serving::{Grow, Input, Serving};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
@@ -59,11 +58,11 @@ use proto::request::{Event, FinishReason, GenerationLimits, MigrationCause, Requ
 use storage::runtime::{self, GroupId, OwnerId};
 use storage::{Interest, QueuePair, Signals};
 
-use crate::batch::{BatchId, Capacity, Generations, Numerics};
+use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Generations, Numerics};
 
-use entry::Entry;
+use entry::{Entry, Launched};
 pub(crate) use group::WorkerGroup;
-use group::resolved;
+use group::{declarations, resolved};
 pub use package::Fault;
 pub(crate) use package::ISOLATION_KEY;
 use package::Schedule;
@@ -72,48 +71,108 @@ pub use package::{Preparation, Prepared};
 #[cfg(test)]
 pub(crate) use package::{Records, objects};
 use queue::{ClassShape, Pair};
-use serving::{Blocks, Launched, Moving, Pinning, Publishing};
+use serving::{Blocks, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
 use types::Relay;
 pub use types::{
-    Bounded, Ceilings, Error, Executor, GraphLimits, Message, ModelCheckpoint, Output, ceilings,
+    Bounded, Ceilings, Clock, Error, Executor, GraphLimits, ModelCheckpoint, Output, ceilings,
 };
 
-/// The time the scheduler's own bounds are read on: the bound of a placement the pool withholds
-/// ([`Scheduler::defer_withheld`]). A serving scheduler reads the wall clock; a scheduler driven
-/// step by step, as a test harness drives it, reads a time its driver advances
-/// ([`Clock::driven`]), so its decisions do not depend on how fast the host runs it.
-#[derive(Clone, Debug, Default)]
-pub struct Clock {
-    /// The driven time: its start and the nanoseconds advanced since; `None` for the wall clock.
-    driven: Option<(Instant, Arc<std::sync::atomic::AtomicU64>)>,
-}
-
-impl Clock {
-    /// A clock its holder advances ([`Clock::advance`]), starting now.
-    pub fn driven() -> Self {
-        Self {
-            driven: Some((Instant::now(), Arc::default())),
-        }
-    }
-
-    /// Advances a driven clock by `by`; the wall clock advances by itself.
-    pub fn advance(&self, by: Duration) {
-        if let Some((_, nanos)) = &self.driven {
-            let by = u64::try_from(by.as_nanos()).unwrap_or(u64::MAX);
-            nanos.fetch_add(by, std::sync::atomic::Ordering::Relaxed);
-        }
-    }
-
-    /// The time now.
-    pub fn now(&self) -> Instant {
-        match &self.driven {
-            Some((start, nanos)) => {
-                *start + Duration::from_nanos(nanos.load(std::sync::atomic::Ordering::Relaxed))
-            }
-            None => Instant::now(),
-        }
-    }
+/// What reaches the scheduler's thread, on its one channel (vLLM's engine-core input queue).
+///
+/// The buffer pool's completions and capacity words are not messages: the thread reads them
+/// from its queue pair at every pass of its loop. Every operation at a batch boundary (a policy
+/// or kernel generation switch, sleep and wake, an expert commit, a cache flush) is the engine
+/// sending `Pause`, doing its work once the reply arrives, and sending `Resume`.
+#[derive(Debug)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a batch and its output travel once per batch, by value, as the message itself"
+)]
+pub enum Message {
+    /// A request from the daemon, with the event window its consumer stated and, for a media
+    /// request, the containers of its conditions in condition order (none for a token request).
+    AddRequest(
+        proto::request::Request,
+        std::num::NonZeroU32,
+        Vec<std::sync::Arc<proto::MappedMedia>>,
+    ),
+    /// A warm-up request of the engine (SD §3.2), with the event window it is scheduled under:
+    /// served like a request from the daemon, under an id the scheduler gives it, with its events
+    /// dropped ([`Scheduler::warm_up`]).
+    WarmUp(Box<proto::request::GenerationRequest>, std::num::NonZeroU32),
+    /// End a request: `Cancelled`, `Aborted`, or `Stop` when a handler ended the response early.
+    Cancel(RequestId, FinishReason),
+    /// The events of a request its consumer took: credit returned.
+    Consumed(RequestId, u32),
+    /// A submitted batch's output, from the executor, exactly once per batch.
+    Output(Batch, Result<BatchOutput, Error>),
+    /// From the executor: the requests a group's workers applied to its device block tables,
+    /// each with the group's stamp, and the stamped `Finish` of each copy they ran.
+    Submit(Vec<runtime::Request>),
+    /// From the executor: a job of a worker group outside a batch, a `map` or a `stamp`, failed.
+    /// The group's device block tables lack what the scheduler counts on, so it fails at once.
+    Failed(Error),
+    /// Form no batch; the reply is sent once nothing is in flight.
+    Pause(Sender<()>),
+    Resume,
+    /// Admit nothing new; running requests end or migrate for the cause by the deadline, and with
+    /// no deadline every request held runs to its end, the queued ones admitted in their turn;
+    /// with `true`, give device memory back by `Resize`. With the second `true`, a request still
+    /// running at the deadline migrates with a lend of its committed positions, for the KV
+    /// cache's lease, instead of being evicted. The reply is sent once no request remains and
+    /// every lend the drain made ended.
+    Drain(MigrationCause, Option<Instant>, bool, bool, Sender<()>),
+    /// What a schedule of this scheduler is instantiated over (`Preparation`): the reply,
+    /// which another thread instantiates a schedule with beside serving.
+    Prepare(Sender<Preparation>),
+    /// The schedule a `Prepare`'s reply instantiated serves from the next step, the serving one
+    /// kept; the reply is sent once it serves, and the serving schedule is untouched on failure.
+    SetSchedule(Box<Prepared>, Sender<Result<(), Error>>),
+    /// Serve the schedule the last `SetSchedule` replaced.
+    RollbackSchedule(Sender<Result<(), Error>>),
+    /// Drop the schedule kept for rollback.
+    CommitSchedule,
+    /// Key every block from the next batch on by the numerics the batches compute with from
+    /// there: a generation's switch, its commit and its rollback, at a boundary of every
+    /// scheduler (`Kv::renumber`). The reply is sent once the scheduler took them.
+    Numerics(Numerics, Sender<()>),
+    /// Form every batch from the next step on within what a kernel generation's graphs capture
+    /// (`GraphLimits`): the generation of other graph options that switches, or the one a
+    /// rollback serves again. The reply is sent once the scheduler took them.
+    SetGraphs(Arc<GraphLimits>, Sender<()>),
+    /// Wake an idle scheduler so it immediately takes a step and applies the latest [`Tuning`]
+    /// snapshot (`report_period`, `kv_events`, `starvation_timeout`, `schedule_fuel`, etc.).
+    Retune,
+    /// Evict every cached block the scheduler knows of; the requests it holds keep theirs. The
+    /// reply is sent once the evictions are submitted.
+    Flush(Sender<()>),
+    /// `Resize { region, units }` at the buffer pool, the region by its number; the reply, sent at
+    /// its `Resized`, is the units the region reached, which a shrink and a grow may stop short of.
+    Resize(u8, u32, Sender<u32>),
+    /// The region (by number) has growth outstanding toward `Some(units)`: the engine creates
+    /// its segments now, or memory the deployment's other epochs hold returns to its quota as
+    /// they drain and a `Grow` creates them then. A request the region does not hold yet, which
+    /// it holds at those units, waits for the growth; `None` once no growth is outstanding, when
+    /// such a request ends as one the region can never hold.
+    Growing(u8, Option<u32>),
+    /// Bound the region (by number) to `units`, which the pages it holds may still reach past:
+    /// from now on the bound is its quota, within which its pages are placed and its requests
+    /// admitted, and `Resize { region, units }` is asked of the buffer pool as the places past
+    /// the bound are freed, one resize in flight at a time. The cached blocks no request holds are
+    /// evicted as the bound begins, and again once only pages no running request placed lie past
+    /// it. The reply states how the bound ended
+    /// ([`Bounded`]): reached, held past the deadline, or ended first by a drain or a later
+    /// `Resize` or `Bound` of the region.
+    Bound(u8, u32, Instant, Sender<Bounded>),
+    /// Before a region (by number) gives back its units past `units`, as a generation update's
+    /// room does, store to the host tier the cached blocks the shrink to `units` evicts that have
+    /// no host copy, so a later prompt finds them there; the reply is sent, with the blocks
+    /// demoted, once every store issued ended. A region of a class without a host tier, or a
+    /// step whose values switch the tier off, demotes nothing.
+    Demote(u8, u32, Sender<u32>),
+    /// End every request the scheduler holds, aborted, and stop.
+    Shutdown,
 }
 
 /// The bytes of a record's length word in a ring of a queue pair (`storage::queue`): a ring of
@@ -785,75 +844,6 @@ impl Scheduler {
     pub(crate) fn number(&mut self, ordinal: u32) {
         self.ordinal = ordinal;
     }
-}
-
-/// What [`declarations`] states: the machine's context declarations, the class of each context,
-/// the overwritten contexts' classes, and the positions of a block.
-type Declared = (Vec<ContextDecl>, Vec<u8>, Vec<u8>, usize);
-
-/// The machine's declarations of the model's contexts: one per context class of the session
-/// (`classes`), in class order, with the retention the workers state for its cache group
-/// (`capacity`); the class of each context, the overwritten contexts' classes, and the positions
-/// of a block, which every appended class shares.
-///
-/// # Errors
-///
-/// [`Error::InvalidRequest`] when the appended classes state different block sizes.
-fn declarations(classes: &[runtime::Class], capacity: &Capacity) -> Result<Declared, Error> {
-    let mut decls = Vec::new();
-    let mut contexts = Vec::new();
-    let mut overwritten = Vec::new();
-    let mut block_size: Option<u32> = None;
-    for (number, class) in classes.iter().enumerate() {
-        let Some(context) = class.context else {
-            continue;
-        };
-        let number = u8::try_from(number)
-            .map_err(|_| Error::InvalidRequest("more than 256 context classes".into()))?;
-        let policy = capacity
-            .cache_groups
-            .get(usize::from(number))
-            .map(|(policy, _)| *policy)
-            .unwrap_or_default();
-        let bytes: u64 = class.pages.iter().map(|(bytes, _)| *bytes).sum();
-        let (kind, per_position) = match context {
-            runtime::Context::Appended { positions } => {
-                if block_size.is_some_and(|known| known != positions) {
-                    return Err(Error::InvalidRequest(format!(
-                        "context class {number} holds {positions} positions a block and another \
-                         class {}",
-                        block_size.unwrap_or(0)
-                    )));
-                }
-                block_size = Some(positions);
-                (Kind::Append, bytes / u64::from(positions.max(1)))
-            }
-            runtime::Context::Overwritten => {
-                overwritten.push(number);
-                (Kind::Overwrite, bytes)
-            }
-        };
-        decls.push(ContextDecl {
-            name: format!("class{number}"),
-            kind,
-            window: policy.window as usize,
-            by_content: policy.by_content,
-            bytes_per_position: per_position,
-            ahead: 0,
-            after: if kind == Kind::Append {
-                policy.after as usize
-            } else {
-                0
-            },
-        });
-        contexts.push(number);
-    }
-    Ok((
-        decls,
-        contexts,
-        overwritten,
-        block_size.unwrap_or(1) as usize,
-    ))
 }
 
 /// The step loop and the messages it applies (SD §3.1, §2.4).
@@ -1883,6 +1873,43 @@ impl Scheduler {
         let started = Instant::now();
         self.serving.take(input);
         self.ledger.add(operation, 1, started);
+    }
+
+    /// The number of `function` in the function table, interned the first time it is named.
+    pub(super) fn function_number(&mut self, function: &str) -> u32 {
+        let index = match self.functions.iter().position(|known| known == function) {
+            Some(index) => index,
+            None => {
+                self.functions.push(function.to_owned());
+                self.functions.len() - 1
+            }
+        };
+        u32::try_from(index).unwrap_or(u32::MAX)
+    }
+
+    /// Sends the event of a request the scheduler holds no entry of (a refused arrival) to the
+    /// daemon, with the events of the batch output being applied, if any.
+    pub(super) fn send_unheld(&mut self, id: RequestId, event: Event) {
+        match &mut self.outbox {
+            Some(events) => events.push((id, event)),
+            // An engine that no longer listens has stopped this scheduler's epoch.
+            None => {
+                let _ = self.output.send(Output::Events(vec![(id, event)]));
+            }
+        }
+    }
+
+    /// Sends a request's event to the daemon, one event of its consumer's credit: with the rest
+    /// of the batch output's events while an output is applied, and at once otherwise. The events
+    /// of a warm-up request are dropped.
+    pub(super) fn send_event(&mut self, id: RequestId, event: Event) {
+        if let Some(entry) = self.cache.get_mut(&id) {
+            if entry.warm_up {
+                return;
+            }
+            entry.credit = entry.credit.saturating_sub(1);
+        }
+        self.send_unheld(id, event);
     }
 
     /// The worker group `id`.

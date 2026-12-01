@@ -10,15 +10,266 @@
 //! decides what a request computes next.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::Instant;
 
+use evoserve::request::Media;
+use evoserve_core::serving::{Launch, LaunchRow, RequestView, RowOutcome};
 use proto::request::{
     CacheResume, Event, FinishReason, GenerationRequest, MigrationCause, RequestId, TokenLogprob,
 };
 use storage::Key;
 use storage::runtime::{GroupId, OwnerId};
 
-use super::images::ImageBlock;
+use crate::batch::MediaRow;
+use crate::package::Waiting;
+
+/// A group's launched step: the machine's token, the outcome of each row as its part's output
+/// returns, and the parts still running.
+pub(super) struct Launched {
+    launch: Launch,
+    outcomes: Vec<Option<RowOutcome>>,
+    parts: usize,
+}
+
+impl Launched {
+    /// Constructs a launched-step tracker for `launch`, its initial per-row outcomes, and the
+    /// number of batch parts still in flight.
+    pub(super) fn new(launch: Launch, outcomes: Vec<Option<RowOutcome>>, parts: usize) -> Self {
+        Self {
+            launch,
+            outcomes,
+            parts,
+        }
+    }
+
+    /// The serving machine step number at which this launch was formed.
+    pub(super) fn step(&self) -> u64 {
+        self.launch.step()
+    }
+
+    /// Copies the launched rows at `positions` in order, skipping any out-of-range index.
+    pub(super) fn rows_at(&self, positions: &[usize]) -> Vec<LaunchRow> {
+        let rows = self.launch.rows();
+        positions
+            .iter()
+            .filter_map(|&position| rows.get(position).cloned())
+            .collect()
+    }
+
+    /// The summed position bounds of `request` in this launch when it preceded `before_step`
+    /// (or unconditionally when `before_step` is `None`).
+    pub(super) fn pending_bound(&self, request: u64, before_step: Option<u64>) -> usize {
+        if before_step.is_some_and(|step| self.launch.step() >= step) {
+            return 0;
+        }
+        self.launch
+            .rows()
+            .iter()
+            .filter(|row| row.request == request)
+            .map(|row| row.bound)
+            .sum()
+    }
+
+    /// Records the outcomes of one finished batch part and decrements the remaining part count,
+    /// returning `true` once all parts have completed.
+    pub(super) fn record_part(
+        &mut self,
+        positions: impl IntoIterator<Item = usize>,
+        outcomes: impl IntoIterator<Item = RowOutcome>,
+    ) -> bool {
+        for (position, outcome) in positions.into_iter().zip(outcomes) {
+            if let Some(slot) = self.outcomes.get_mut(position) {
+                *slot = Some(outcome);
+            }
+        }
+        self.parts = self.parts.saturating_sub(1);
+        self.parts == 0
+    }
+
+    /// Consumes the completed launch into its machine token and finalized row outcomes (defaulting
+    /// any missing slot to [`RowOutcome::Failed`]).
+    pub(super) fn into_finish(self) -> (Launch, Vec<RowOutcome>) {
+        let outcomes = self
+            .outcomes
+            .into_iter()
+            .map(|outcome| outcome.unwrap_or(RowOutcome::Failed))
+            .collect();
+        (self.launch, outcomes)
+    }
+}
+
+/// One image's block in a request's record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ImageBlock {
+    /// The record position of the block's first row.
+    pub(super) offset: usize,
+    /// The block's rows: one record position each.
+    pub(super) rows: usize,
+    /// The logical position every row of the block rotates from.
+    pub(super) start: u32,
+    /// The logical positions the image takes: the text after it continues this much later.
+    pub(super) positions: u32,
+    /// The client's digest of the image (`ImageInput::digest`).
+    pub(super) digest: [u8; 32],
+    /// The image's encoded file.
+    pub(super) image: Arc<[u8]>,
+}
+
+impl ImageBlock {
+    /// The record position after the block's last row.
+    pub(super) fn end(&self) -> usize {
+        self.offset + self.rows
+    }
+}
+
+/// The phases a media request's client hears (`Event::MediaProgress`): its calls before its
+/// schedule's denoising steps, the steps, and the calls after them.
+const PREPARING: &str = "preparing";
+const DENOISING: &str = "denoising";
+const DECODING: &str = "decoding";
+
+/// What the driver keeps of a media request beside its entry.
+pub(super) struct MediaWork {
+    /// The request's record, which every call and every `next` reads.
+    record: Arc<Media>,
+    /// The containers of its conditions, in condition order, which its ranks decode as each
+    /// condition states (`evoserve::request::Condition::decode`) when its first call runs there.
+    conditions: Vec<Arc<proto::MappedMedia>>,
+    /// The number of each call's function in the function table, in order: the request's
+    /// prompt as the machine records it.
+    calls: Vec<u32>,
+    /// The function of the schedule's denoising steps: the function the plan calls
+    /// `record.steps` times in a row and nowhere else; `None` when no such run is found.
+    steps: Option<u32>,
+    /// The denoising steps that landed.
+    landed: u32,
+    /// Whether the call the model named last may run while its predecessor is in flight: the
+    /// model stated more than one consecutive call of its function.
+    overlaps: bool,
+}
+
+impl MediaWork {
+    /// Constructs a media request's execution state from its record, condition containers, and
+    /// planned function sequence.
+    pub(super) fn new(
+        record: Arc<Media>,
+        conditions: Vec<Arc<proto::MappedMedia>>,
+        calls: Vec<u32>,
+    ) -> Self {
+        let steps = steps_function(&calls, record.steps);
+        Self {
+            record,
+            conditions,
+            calls,
+            steps,
+            landed: 0,
+            overlaps: false,
+        }
+    }
+
+    /// The planned function numbers in call order.
+    pub(super) fn calls(&self) -> &[u32] {
+        &self.calls
+    }
+
+    /// Builds the package `Waiting` query for this media request over `view`.
+    pub(super) fn waiting(&self, view: RequestView) -> Waiting {
+        let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        let issued = view.computed.saturating_add(view.in_flight);
+        Waiting {
+            prompt: count(view.prompt),
+            generated: count(view.generated),
+            computed: count(view.computed),
+            in_flight: count(view.in_flight),
+            uncomputed: count(view.prompt.saturating_sub(issued)),
+            media: Some(Arc::clone(&self.record)),
+        }
+    }
+
+    /// Builds a `MediaRow` for call `base` of `request` on `slot`.
+    pub(super) fn row(&self, request: RequestId, slot: u32, base: usize) -> Option<MediaRow> {
+        Some(MediaRow {
+            request,
+            slot,
+            conditioning: Vec::new(),
+            // The containers ride the request's first call alone: each rank of the group
+            // decodes them there and holds what it decoded until the slot is cleared.
+            media: match base {
+                0 => self.conditions.clone(),
+                _ => Vec::new(),
+            },
+            step: 0,
+            steps: 0,
+            seed: self.record.seed,
+            width: self.record.width,
+            height: self.record.height,
+            frames: self.record.frames,
+            rounds: 0,
+            unit: 0,
+            rank: None,
+            results: Vec::new(),
+            reads: 0,
+            record: Some(Arc::clone(&self.record)),
+            call: u32::try_from(base).ok()?,
+            calls: u32::try_from(self.calls.len()).ok()?,
+        })
+    }
+
+    /// Whether the next call may overlap an in-flight predecessor.
+    pub(super) fn overlaps(&self) -> bool {
+        self.overlaps
+    }
+
+    /// Records whether the next call may overlap an in-flight predecessor.
+    pub(super) fn set_overlaps(&mut self, overlaps: bool) {
+        self.overlaps = overlaps;
+    }
+
+    /// Records that the call at `index` landed, returning `(phase, completed_steps)` for client
+    /// progress reporting.
+    pub(super) fn land_call(&mut self, index: usize) -> (&'static str, u32) {
+        if self.steps.is_some() && self.calls.get(index).copied() == self.steps {
+            self.landed = self.landed.saturating_add(1).min(self.record.steps);
+        }
+        (self.phase(index), self.landed)
+    }
+
+    /// The phase of a request whose call at `index` landed.
+    fn phase(&self, index: usize) -> &'static str {
+        let Some(steps) = self.steps else {
+            return PREPARING;
+        };
+        let first = self.calls.iter().position(|call| *call == steps);
+        match first {
+            Some(first) if index < first => PREPARING,
+            _ if self.calls.get(index) == Some(&steps) => DENOISING,
+            _ => DECODING,
+        }
+    }
+}
+
+/// The function of `calls` called `steps` times in a row and nowhere else: the schedule's
+/// denoising steps, one call of the network each (`evoserve::request::Media::steps`).
+fn steps_function(calls: &[u32], steps: u32) -> Option<u32> {
+    if steps == 0 {
+        return None;
+    }
+    let mut start = 0;
+    while start < calls.len() {
+        let function = calls[start];
+        let run = calls[start..]
+            .iter()
+            .take_while(|call| **call == function)
+            .count();
+        let everywhere = calls.iter().filter(|call| **call == function).count();
+        if run == steps as usize && everywhere == run {
+            return Some(function);
+        }
+        start += run;
+    }
+    None
+}
 
 /// The events a request's window keeps free for its terminal events (SD §7.1).
 pub(super) const TERMINAL_RESERVE: u32 = 2;
@@ -129,10 +380,10 @@ pub(super) struct Entry {
     /// checkpoint names leaves one the machine has no cell for. A later commit that crosses that
     /// end snapshots into it; a preemption releases it ([`super::Scheduler::release`]).
     pub(super) checkpoints: std::collections::BTreeSet<(u8, u32)>,
-    /// A media request's record and calls (`super::media`); `None` for a token request, whose
+    /// A media request's record and calls (`MediaWork`); `None` for a token request, whose
     /// `input` is what the daemon submitted. A media request's `input` is the record the machine
     /// keeps of it: a generation of nothing whose prompt is its calls.
-    pub(super) media: Option<Box<super::media::MediaWork>>,
+    pub(super) media: Option<Box<MediaWork>>,
 }
 
 impl Entry {
@@ -217,5 +468,46 @@ impl Entry {
             .saturating_mul(self.events_per_token())
             .saturating_add(TERMINAL_RESERVE);
         self.credit >= needed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The schedule's denoising steps are the function called that many times in a row and
+    /// nowhere else; a run of another length, or one whose function the plan calls elsewhere
+    /// too, is not.
+    #[test]
+    fn the_denoising_steps_are_the_one_run_of_the_schedule_s_length() {
+        // encode, noise, start, condition, 4 × denoise, decode_audio, 2 × (gather, decode, splice).
+        let calls = [0, 1, 2, 3, 4, 4, 4, 4, 5, 6, 7, 8, 6, 7, 8];
+        assert_eq!(steps_function(&calls, 4), Some(4));
+        assert_eq!(steps_function(&calls, 3), None);
+        // A function called once in a row but again later is no schedule of one step.
+        assert_eq!(steps_function(&calls, 1), Some(0));
+        assert_eq!(steps_function(&[0, 1, 0], 1), Some(1));
+        assert_eq!(steps_function(&calls, 0), None);
+    }
+
+    /// A request's phase is `preparing` before its first denoising step, `denoising` at its
+    /// steps and `decoding` after them.
+    #[test]
+    fn a_request_s_phase_follows_its_denoising_steps() {
+        let work = MediaWork {
+            record: Arc::new(Media::default()),
+            conditions: Vec::new(),
+            calls: vec![0, 1, 4, 4, 5, 6],
+            steps: Some(4),
+            landed: 0,
+            overlaps: false,
+        };
+        let phases: Vec<&str> = (0..6).map(|index| work.phase(index)).collect();
+        assert_eq!(
+            phases,
+            [
+                PREPARING, PREPARING, DENOISING, DENOISING, DECODING, DECODING
+            ]
+        );
     }
 }

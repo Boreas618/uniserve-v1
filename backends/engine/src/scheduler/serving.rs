@@ -65,7 +65,7 @@ use crate::batch::{Batch, BatchId, BatchOutput, CallStatus, ErrorCode};
 use crate::package::Waiting;
 
 use super::Scheduler;
-use super::entry::Entry;
+use super::entry::{Entry, Launched};
 use super::package::Fault;
 use super::probes::{BlockEvent, DEVICE};
 use super::types::{Error, GrowItem};
@@ -91,21 +91,6 @@ enum StoreEnd {
 /// The rejection of a waiting request whose prompt no group that serves it can hold, even through
 /// the growth its arenas have outstanding (`docs/architecture.md`, "Recompute preemption").
 const EXCEEDS_CAPACITY: &str = "request exceeds total KV capacity";
-
-/// A group's launched step: the machine's token, the outcome of each row as its part's output
-/// returns, and the parts still running.
-pub(super) struct Launched {
-    launch: Launch,
-    outcomes: Vec<Option<RowOutcome>>,
-    parts: usize,
-}
-
-impl Launched {
-    /// The machine's launch: its step and rows.
-    pub(super) fn launch(&self) -> &Launch {
-        &self.launch
-    }
-}
 
 /// A `Publish` whose commits the pool has not all answered: its token, and per block its owner,
 /// class, index, key and the identity the pool's answer gave it (`Some(None)`: not published).
@@ -1372,18 +1357,6 @@ impl Scheduler {
             .map(|(function, positions)| (self.function_number(&function), positions))
     }
 
-    /// The number of `function` in the function table, interned the first time it is named.
-    pub(super) fn function_number(&mut self, function: &str) -> u32 {
-        let index = match self.functions.iter().position(|known| known == function) {
-            Some(index) => index,
-            None => {
-                self.functions.push(function.to_owned());
-                self.functions.len() - 1
-            }
-        };
-        u32::try_from(index).unwrap_or(u32::MAX)
-    }
-
     /// Takes back every answer of the model that has not launched, at a boundary that changed
     /// the functions the groups serve or the positions a step of each carries (a generation's
     /// graphs, [`Scheduler::set_graphs`]): an answer given before names a function or a width
@@ -1637,11 +1610,7 @@ impl Scheduler {
 
         // The launch is kept before its batches leave the queue: a batch's rows are stated again
         // from its launched rows as it leaves (`Scheduler::restate`).
-        let launched = Launched {
-            launch,
-            outcomes,
-            parts: submitted,
-        };
+        let launched = Launched::new(launch, outcomes, submitted);
         if submitted == 0 {
             self.finish_launch(launched, None);
         } else {
@@ -1752,11 +1721,8 @@ impl Scheduler {
             if let Some((key, positions)) = self.batches.get(&batch.id)
                 && let Some(launched) = self.launched.get(key)
             {
-                let step = launched.launch.step();
-                let rows: Vec<LaunchRow> = positions
-                    .iter()
-                    .filter_map(|&position| launched.launch.rows().get(position).cloned())
-                    .collect();
+                let step = launched.step();
+                let rows = launched.rows_at(positions);
                 self.restate(&mut batch, step, &rows);
             }
             self.executor.submit(batch);
@@ -1765,21 +1731,15 @@ impl Scheduler {
 
     /// The end of a launched step: every row's outcome, a row with none failed.
     fn finish_launch(&mut self, launched: Launched, batch: Option<u64>) {
-        let requests: Vec<RequestId> = launched
-            .launch
+        let (launch, outcomes) = launched.into_finish();
+        let requests: Vec<RequestId> = launch
             .rows()
             .iter()
             .map(|row| RequestId(row.request))
             .collect();
-        let outcomes: Vec<RowOutcome> = launched
-            .outcomes
-            .into_iter()
-            .map(|outcome| outcome.unwrap_or(RowOutcome::Failed))
-            .collect();
         // The prompt chunks that computed and sampled nothing: each through the end of the
         // positions it staged.
-        let chunks: Vec<(RequestId, usize)> = launched
-            .launch
+        let chunks: Vec<(RequestId, usize)> = launch
             .rows()
             .iter()
             .zip(&outcomes)
@@ -1791,7 +1751,7 @@ impl Scheduler {
             })
             .collect();
         let taking = service::span::now();
-        self.take(launched.launch.finished(outcomes));
+        self.take(launch.finished(outcomes));
         let performing = service::span::now();
         self.perform();
         if let Some(batch) = batch {
@@ -4911,38 +4871,6 @@ impl Scheduler {
             .all(|(arena, &bytes)| freed.get(arena).copied().unwrap_or(0) >= bytes)
     }
 
-    /// The pages of `arenas` that the published blocks no running request holds take, summed
-    /// over the groups: what a shortage gives up before any request gives way
-    /// ([`Scheduler::relieve`]), and so room for a request admitted now
-    /// (`proto::report::Pages::reclaimable`). A page is a part of its arena, as the report's
-    /// used pages count it; a block takes the parts its class's page shapes fill.
-    pub(super) fn reclaimable_pages(&self, arenas: &[u32]) -> u64 {
-        let contexts = self.serving.contexts();
-        let mut pages: u64 = 0;
-        for (index, group) in self.groups.iter().enumerate() {
-            for (ctx, &class) in self.contexts.iter().enumerate() {
-                let unheld = contexts.unheld_named_count(index, ctx) as u64;
-                if unheld == 0 {
-                    continue;
-                }
-                let Some(&region) = group.regions(class).first() else {
-                    continue;
-                };
-                let arena = self.arena(region);
-                if !arenas.contains(&arena) {
-                    continue;
-                }
-                let Some(shape) = self.layout_classes.get(usize::from(class)) else {
-                    continue;
-                };
-                let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
-                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
-                pages = pages.saturating_add(unheld.saturating_mul(bytes.div_ceil(part)));
-            }
-        }
-        pages
-    }
-
     /// Reclaims the published blocks of group `index` no running request holds: a preempted
     /// request's blocks give way too, so that its resumption finds the room the shortage took
     /// rather than its own blocks.
@@ -5482,13 +5410,7 @@ impl Scheduler {
         let Some(launched) = self.launched.get_mut(&key) else {
             return;
         };
-        for (position, outcome) in positions.into_iter().zip(outcomes) {
-            if let Some(slot) = launched.outcomes.get_mut(position) {
-                *slot = Some(outcome);
-            }
-        }
-        launched.parts = launched.parts.saturating_sub(1);
-        if launched.parts == 0
+        if launched.record_part(positions, outcomes)
             && let Some(launched) = self.launched.remove(&key)
         {
             self.finish_launch(launched, Some(batch.id.0));
@@ -5715,36 +5637,6 @@ impl Scheduler {
             entry.credit = entry.credit.saturating_add(events).min(entry.window);
         }
         self.release_held(id);
-    }
-
-    /// Sends the event of a request the scheduler holds no entry of (a refused arrival) to the
-    /// daemon, with the events of the batch output being applied, if any.
-    fn send_unheld(&mut self, id: RequestId, event: Event) {
-        match &mut self.outbox {
-            Some(events) => events.push((id, event)),
-            None => {
-                let _ = self.output.send(super::Output::Events(vec![(id, event)]));
-            }
-        }
-    }
-
-    /// Sends a request's event to the daemon, one event of its consumer's credit: with the rest
-    /// of the batch output's events while an output is applied, and at once otherwise. The events
-    /// of a warm-up request are dropped.
-    pub(super) fn send_event(&mut self, id: RequestId, event: Event) {
-        if let Some(entry) = self.cache.get_mut(&id) {
-            if entry.warm_up {
-                return;
-            }
-            entry.credit = entry.credit.saturating_sub(1);
-        }
-        match &mut self.outbox {
-            Some(events) => events.push((id, event)),
-            // An engine that no longer listens has stopped this scheduler's epoch.
-            None => {
-                let _ = self.output.send(super::Output::Events(vec![(id, event)]));
-            }
-        }
     }
 }
 

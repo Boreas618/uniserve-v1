@@ -36,6 +36,7 @@ use crate::batch::{
     Batch, BatchId, Capacity, Extent, NewSlot, Row, Shape, StateCopy, StepMode, ValidationResult,
 };
 
+use super::entry::ImageBlock;
 use super::{Scheduler, images};
 
 /// The sampler's parameter columns of one row.
@@ -116,10 +117,7 @@ impl Scheduler {
         let before: usize = self
             .launched
             .values()
-            .filter(|launched| step.is_none_or(|step| launched.launch().step() < step))
-            .flat_map(|launched| launched.launch().rows())
-            .filter(|launched| launched.request == row.request)
-            .map(|launched| launched.bound)
+            .map(|launched| launched.pending_bound(row.request, step))
             .sum();
         view.computed.saturating_add(before).min(row.base)
     }
@@ -366,7 +364,7 @@ impl Scheduler {
         let slot_column = i32::try_from(slot).ok()?;
 
         // The image blocks the machine says the row encodes, whole in its staged positions.
-        let encoded: Vec<images::ImageBlock> = entry
+        let encoded: Vec<ImageBlock> = entry
             .images
             .iter()
             .filter(|block| row.encodes.iter().any(|input| input.offset == block.offset))
@@ -595,7 +593,7 @@ fn put<T: Clone + PartialEq>(column: &mut Vec<T>, before: usize, values: Vec<T>,
 
 /// A position's rotary position: its own, or its logical place among the request's images
 /// (`images`, the request's image blocks).
-fn rotary(images: &[images::ImageBlock], position: usize) -> Option<i32> {
+fn rotary(images: &[ImageBlock], position: usize) -> Option<i32> {
     if images.is_empty() {
         i32::try_from(position).ok()
     } else {

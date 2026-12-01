@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
+use evoserve_core::contexts::{ContextDecl, Kind};
 use proto::config::{SchedulerConfig, WorkerGroupConfig, WorkerGroupRole};
 use proto::request::GenerationFeatures;
 use storage::runtime::{self, GroupId};
@@ -162,4 +163,76 @@ pub(super) fn slots(groups: &[WorkerGroup]) -> Option<u32> {
                 .reduce(u32::saturating_add)
         })
         .min()
+}
+
+/// What [`declarations`] states: the machine's context declarations, the class of each context,
+/// the overwritten contexts' classes, and the positions of a block.
+pub(super) type Declared = (Vec<ContextDecl>, Vec<u8>, Vec<u8>, usize);
+
+/// The machine's declarations of the model's contexts: one per context class of the session
+/// (`classes`), in class order, with the retention the workers state for its cache group
+/// (`capacity`); the class of each context, the overwritten contexts' classes, and the positions
+/// of a block, which every appended class shares.
+///
+/// # Errors
+///
+/// [`Error::InvalidRequest`] when the appended classes state different block sizes.
+pub(super) fn declarations(
+    classes: &[runtime::Class],
+    capacity: &Capacity,
+) -> Result<Declared, Error> {
+    let mut decls = Vec::new();
+    let mut contexts = Vec::new();
+    let mut overwritten = Vec::new();
+    let mut block_size: Option<u32> = None;
+    for (number, class) in classes.iter().enumerate() {
+        let Some(context) = class.context else {
+            continue;
+        };
+        let number = u8::try_from(number)
+            .map_err(|_| Error::InvalidRequest("more than 256 context classes".into()))?;
+        let policy = capacity
+            .cache_groups
+            .get(usize::from(number))
+            .map(|(policy, _)| *policy)
+            .unwrap_or_default();
+        let bytes: u64 = class.pages.iter().map(|(bytes, _)| *bytes).sum();
+        let (kind, per_position) = match context {
+            runtime::Context::Appended { positions } => {
+                if block_size.is_some_and(|known| known != positions) {
+                    return Err(Error::InvalidRequest(format!(
+                        "context class {number} holds {positions} positions a block and another \
+                         class {}",
+                        block_size.unwrap_or(0)
+                    )));
+                }
+                block_size = Some(positions);
+                (Kind::Append, bytes / u64::from(positions.max(1)))
+            }
+            runtime::Context::Overwritten => {
+                overwritten.push(number);
+                (Kind::Overwrite, bytes)
+            }
+        };
+        decls.push(ContextDecl {
+            name: format!("class{number}"),
+            kind,
+            window: policy.window as usize,
+            by_content: policy.by_content,
+            bytes_per_position: per_position,
+            ahead: 0,
+            after: if kind == Kind::Append {
+                policy.after as usize
+            } else {
+                0
+            },
+        });
+        contexts.push(number);
+    }
+    Ok((
+        decls,
+        contexts,
+        overwritten,
+        block_size.unwrap_or(1) as usize,
+    ))
 }
