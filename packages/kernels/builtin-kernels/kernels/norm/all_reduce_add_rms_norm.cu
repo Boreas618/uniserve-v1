@@ -2212,98 +2212,18 @@ __device__ __forceinline__ void gpu_mc_barrier_subset_w32(
     }
 }
 
-__device__ __forceinline__ void twoshot_pipe2_w32(
+__device__ __forceinline__ void twoshot_reduce_broadcast_w32(
     uint32_t* m,
     int64_t r_base,
     int64_t r_end,
     int32_t bid,
     int32_t tid,
     int32_t act) {
-    constexpr int kU = 2;
-    const int64_t r_len = r_end - r_base;
-    if (bid >= act || r_len <= 0) {
+    if (bid >= act) {
         return;
     }
-    const int64_t per_cta_u4 =
-        (((r_len + static_cast<int64_t>(act) - 1) / static_cast<int64_t>(act)) + 31LL) & ~31LL;
-    const int64_t c_start = r_base + static_cast<int64_t>(bid) * per_cta_u4;
-    if (c_start >= r_end) {
-        return;
-    }
-    const int64_t c_end = (c_start + per_cta_u4 < r_end) ? (c_start + per_cta_u4) : r_end;
-    const int64_t step = static_cast<int64_t>(kU) * kWideThreads;
-    int64_t v = c_start + tid;
-
-    if (v + static_cast<int64_t>(kU - 1) * kWideThreads < c_end) {
-        uint32_t a0[kU], b0[kU], c0[kU], d0[kU];
-        uint32_t a1[kU], b1[kU], c1[kU], d1[kU];
-        #pragma unroll
-        for (int u = 0; u < kU; ++u) {
-            asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                         : "=r"(a0[u]), "=r"(b0[u]), "=r"(c0[u]), "=r"(d0[u])
-                         : "l"(m + (v + u * kWideThreads) * 4));
-        }
-        int64_t vp = v;
-        v += step;
-        for (; v + step + static_cast<int64_t>(kU - 1) * kWideThreads < c_end; v += 2 * step) {
-            #pragma unroll
-            for (int u = 0; u < kU; ++u) {
-                asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                             : "=r"(a1[u]), "=r"(b1[u]), "=r"(c1[u]), "=r"(d1[u])
-                             : "l"(m + (v + u * kWideThreads) * 4));
-            }
-            #pragma unroll
-            for (int u = 0; u < kU; ++u) {
-                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                             :: "l"(m + (vp + u * kWideThreads) * 4),
-                                "r"(a0[u]), "r"(b0[u]), "r"(c0[u]), "r"(d0[u]));
-            }
-            vp = v;
-            const int64_t v2 = v + step;
-            #pragma unroll
-            for (int u = 0; u < kU; ++u) {
-                asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                             : "=r"(a0[u]), "=r"(b0[u]), "=r"(c0[u]), "=r"(d0[u])
-                             : "l"(m + (v2 + u * kWideThreads) * 4));
-            }
-            #pragma unroll
-            for (int u = 0; u < kU; ++u) {
-                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                             :: "l"(m + (vp + u * kWideThreads) * 4),
-                                "r"(a1[u]), "r"(b1[u]), "r"(c1[u]), "r"(d1[u]));
-            }
-            vp = v2;
-        }
-        if (v + static_cast<int64_t>(kU - 1) * kWideThreads < c_end) {
-            #pragma unroll
-            for (int u = 0; u < kU; ++u) {
-                asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
-                             : "=r"(a1[u]), "=r"(b1[u]), "=r"(c1[u]), "=r"(d1[u])
-                             : "l"(m + (v + u * kWideThreads) * 4));
-            }
-            #pragma unroll
-            for (int u = 0; u < kU; ++u) {
-                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                             :: "l"(m + (vp + u * kWideThreads) * 4),
-                                "r"(a0[u]), "r"(b0[u]), "r"(c0[u]), "r"(d0[u]));
-            }
-            #pragma unroll
-            for (int u = 0; u < kU; ++u) {
-                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                             :: "l"(m + (v + u * kWideThreads) * 4),
-                                "r"(a1[u]), "r"(b1[u]), "r"(c1[u]), "r"(d1[u]));
-            }
-            v += step;
-        } else {
-            #pragma unroll
-            for (int u = 0; u < kU; ++u) {
-                asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                             :: "l"(m + (vp + u * kWideThreads) * 4),
-                                "r"(a0[u]), "r"(b0[u]), "r"(c0[u]), "r"(d0[u]));
-            }
-        }
-    }
-    for (; v < c_end; v += kWideThreads) {
+    const int64_t stride = static_cast<int64_t>(act) * kWideThreads;
+    for (int64_t v = r_base + static_cast<int64_t>(bid) * kWideThreads + tid; v < r_end; v += stride) {
         uint32_t* p0 = m + v * 4;
         uint32_t a0, b0, c0, d0;
         asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
@@ -2316,10 +2236,10 @@ __device__ __forceinline__ void twoshot_pipe2_w32(
 
 // Wide (`2048 < hidden <= 8192`) 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm.
 // Uses 1024 threads/CTA (1 uint4/thread, 0 dynamic SMEM -> full PDL co-residency, 0 spills),
-// zero-copy CTA-0 Barrier 1 when `src_ptr == uc_buf`, full-duplex ping-pong `pipe2 u2` Step 2
-// over `act in [6, 12]` active CTAs, `act`-subset Barrier 2, and single-barrier 32-warp shuffle
-// RMSNorm. Preserves `gridDim.x = ctas()` (`arrival_stride = 128`) compatibility with persisted
-// `state2` across zero-restart `effect generation` hot-updates.
+// zero-copy CTA-0 Barrier 1 when `src_ptr == uc_buf`, wave-balanced coalesced Step 2 over
+// `act <= 48` active CTAs, `act`-subset Barrier 2, and single-barrier 32-warp shuffle RMSNorm.
+// Preserves `gridDim.x = ctas()` (`arrival_stride = 128`) compatibility with persisted `state2`
+// across zero-restart `effect generation` hot-updates.
 __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twoshot_wide_bf16(
     const void* src_ptr,
     void* residual_ptr,
@@ -2330,12 +2250,14 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
     uint64_t* mc_flag,
     uint64_t* local_flag,
     uint64_t* state_ptr,
-    int64_t rank,
+    int64_t r_base,
+    int64_t r_end,
     int64_t nranks,
     int64_t rows,
     int64_t hidden,
     float eps,
-    int32_t centred) {
+    int32_t centred,
+    int32_t act) {
     const int32_t bid = static_cast<int32_t>(blockIdx.x);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t row_u4 = static_cast<int32_t>(hidden >> 3);
@@ -2352,19 +2274,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
 #endif
 
     const uint64_t seq = state_ptr[0] + 1ULL;
-    const int64_t r_base = (rank * n_u4) / nranks;
-    const int64_t r_end = ((rank + 1) * n_u4) / nranks;
-    const int64_t r_len = r_end - r_base;
-    int32_t act = static_cast<int32_t>(r_len / (3LL * 2LL * kWideThreads));
-    if (act < 6) {
-        act = 6;
-    }
-    if (act > 12) {
-        act = 12;
-    }
-    if (act > static_cast<int32_t>(gridDim.x)) {
-        act = static_cast<int32_t>(gridDim.x);
-    }
 
     // Step 1 + Barrier 1: zero-copy CTA-0 immediate Barrier 1 when `src_ptr == uc_buf`.
     const uint4* s4 = reinterpret_cast<const uint4*>(src_ptr);
@@ -2426,8 +2335,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
             1ULL, target_arr1, target_flag1);
     }
 
-    // Step 2: Full-duplex ping-pong NVSwitch scatter-reduce + broadcast over `[r_base, r_end)`.
-    twoshot_pipe2_w32(reinterpret_cast<uint32_t*>(mc_buf), r_base, r_end, bid, tid, act);
+    // Step 2: Wave-balanced coalesced NVSwitch scatter-reduce + broadcast over `[r_base, r_end)`.
+    twoshot_reduce_broadcast_w32(reinterpret_cast<uint32_t*>(mc_buf), r_base, r_end, bid, tid, act);
 
     // Barrier 2: Only CTAs `0..act-1` arrive; all CTAs release on `gpu_done`.
     const uint64_t arrive_inc2 =
@@ -2706,6 +2615,23 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     const int64_t offset = first * row_bytes;
     cudaError_t status;
     if (call->hidden > kNarrowHidden) {
+      const int64_t chunk_u4 = rows * (call->hidden >> 3);
+      const int64_t r_base = (call->rank * chunk_u4) / call->ranks;
+      const int64_t r_end = ((call->rank + 1) * chunk_u4) / call->ranks;
+      const int64_t max_len = (chunk_u4 + call->ranks - 1) / call->ranks;
+      const int64_t waves = (max_len + kWideThreads - 1) / kWideThreads;
+      const int32_t max_act = 48 < grid ? 48 : grid;
+      int32_t act = 1;
+      if (waves > 0) {
+        const int64_t passes = (waves + max_act - 1) / max_act;
+        act = static_cast<int32_t>((waves + passes - 1) / passes);
+        if (act < 1) {
+          act = 1;
+        }
+        if (act > max_act) {
+          act = max_act;
+        }
+      }
       status = launch_pdl_block(
           evoserve_ar_add_rms_norm_twoshot_wide_bf16, grid, kWideThreads, stream,
           static_cast<const void*>(static_cast<const char*>(call->x) + offset),
@@ -2715,7 +2641,7 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
           static_cast<void*>(uc + kTwoShotOffset), static_cast<void*>(mc + kTwoShotOffset),
           reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(mc_flag) + kTwoShotFlagOffset),
           reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(uc_flag) + kTwoShotFlagOffset),
-          state2, call->rank, call->ranks, rows, call->hidden, eps, centred);
+          state2, r_base, r_end, call->ranks, rows, call->hidden, eps, centred, act);
     } else {
       auto kernel = rows >= 2 * grid ? evoserve_ar_add_rms_norm_twoshot_warp_bf16
                                      : evoserve_ar_add_rms_norm_twoshot_bf16;
