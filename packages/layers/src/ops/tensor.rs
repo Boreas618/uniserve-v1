@@ -98,6 +98,24 @@ fn mapped(x: &Tensor, function: Unary, (a, b): (f64, f64)) -> Result<Tensor> {
     Ok(out)
 }
 
+/// Whether `strides` is standard row-major contiguous for `shape` (unit-extent axes unconstrained).
+fn is_row_major_contiguous(shape: &[usize], strides: &[usize]) -> bool {
+    if shape.len() != strides.len() {
+        return false;
+    }
+    if shape.contains(&0) {
+        return true;
+    }
+    let mut expected = 1usize;
+    for (&dim, &stride) in shape.iter().rev().zip(strides.iter().rev()) {
+        if dim > 1 && stride != expected {
+            return false;
+        }
+        expected = expected.saturating_mul(dim);
+    }
+    true
+}
+
 /// The elements of `x` copied into `destination`, a row-major window of `x`'s shape.
 fn copied(x: &Tensor, destination: &mut Tensor) -> Result<()> {
     if x.shape().contains(&0) {
@@ -148,7 +166,7 @@ fn scattered(
     axis: usize,
     function: Indexing,
 ) -> Result<Tensor> {
-    let mut out = x.contiguous()?;
+    let mut out = x.duplicate()?;
     if !src.shape().contains(&0) {
         let repeated = along(indices, axis, &src.shape())?;
         call::<Index>(IndexArgs {
@@ -306,7 +324,12 @@ pub fn conv(
 /// allocates (or, for [`TensorExt::slice_set`], into the tensor it is called on).
 pub trait TensorExt {
     fn to_dtype(&self, dtype: DType) -> Result<Tensor>;
+    /// Row-major contiguous view of `self`, zero-copy when `self` is already row-major contiguous.
     fn contiguous(&self) -> Result<Tensor>;
+
+    /// Fresh row-major contiguous copy of `self` in newly allocated storage (safe for in-place
+    /// mutation without aliasing `self`).
+    fn duplicate(&self) -> Result<Tensor>;
     fn take(&self, indices: &Tensor, axis: usize) -> Result<Tensor>;
     fn slice_set(&mut self, src: &Tensor, axis: usize, offset: usize) -> Result<()>;
     fn broadcast_add(&self, rhs: &Tensor) -> Result<Tensor>;
@@ -333,10 +356,10 @@ pub trait TensorExt {
 
 impl TensorExt for Tensor {
     fn to_dtype(&self, dtype: DType) -> Result<Tensor> {
-        // A conversion to the element type the tensor holds moves its elements, as a contiguous
-        // copy does; any other is the `cast` primitive into a tensor of the target type.
+        // A conversion to the element type the tensor holds moves its elements into fresh storage,
+        // as callers may mutate the returned tensor in place; any other is the `cast` primitive.
         if self.dtype() == dtype {
-            return self.contiguous();
+            return self.duplicate();
         }
         let mut out = Tensor::temporary(&self.shape(), dtype);
         if !self.shape().contains(&0) {
@@ -349,6 +372,14 @@ impl TensorExt for Tensor {
     }
 
     fn contiguous(&self) -> Result<Tensor> {
+        let shape = self.shape();
+        if is_row_major_contiguous(&shape, &self.strides()) {
+            return self.reshape(&shape);
+        }
+        self.duplicate()
+    }
+
+    fn duplicate(&self) -> Result<Tensor> {
         let mut out = Tensor::temporary(&self.shape(), self.dtype());
         copied(self, &mut out)?;
         Ok(out)
