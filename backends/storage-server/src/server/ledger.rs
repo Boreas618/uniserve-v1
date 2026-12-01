@@ -28,12 +28,12 @@ use std::collections::BTreeSet;
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
-    Allocation, Claimant, ErrorKind, Item, Key, Location, Mode, Scope, Segment, Sharing,
-    StorageRecord, TensorRecord,
+    Claimant, ErrorKind, Item, Key, Location, Mode, Scope, Segment, Sharing, StorageRecord,
+    TensorRecord,
 };
 use evoserve_core::device_storage::{
     Allocate, ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId,
-    Refusal, Release, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
+    Refusal, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
 };
 use evoserve_core::machine::{self, Machine as _};
 use serde::{Deserialize, Serialize};
@@ -478,7 +478,7 @@ impl Server {
         for output in outputs {
             match output {
                 Output::Kill(kill) => self.fence(kill),
-                Output::Release(release) => self.release_storages(&release),
+                Output::Release(release) => self.release_storages(release.storages()),
                 Output::Close(close) => self.close_session(close),
                 Output::Move(copy) => moves.push(copy),
                 Output::Done(done) => answer = Answer::Done(done),
@@ -521,20 +521,6 @@ impl Server {
                 );
             }
             _ => tracing::error!("the ledger answered the report of a failed allocation"),
-        }
-    }
-
-    /// Frees the storages the ledger released: their descriptors close, the Transfer Server
-    /// unmaps each it was given once no task copies it, and releases the creating handle of
-    /// each it recorded a fabric handle of.
-    fn release_storages(&mut self, release: &Release) {
-        for storage in release.storages() {
-            if let Some(backing) = self.storages.remove(storage) {
-                self.allocation_released(Allocation::Storage { storage: *storage });
-                if backing.record.fabric.is_some() {
-                    self.storage_released(*storage);
-                }
-            }
         }
     }
 
@@ -684,6 +670,18 @@ impl Server {
             .find_deployment(deployment)
             .and_then(|id| self.ledger.deployment(id))
             .is_some_and(|entry| entry.claim > 0 && entry.head == Some(head))
+    }
+
+    /// The deployment of the worker `id`, as the ledger knows it.
+    pub(super) fn deployment_of_proc(&self, id: crate::ClientId) -> String {
+        self.ledger
+            .proc(id)
+            .map(|process| {
+                self.names
+                    .deployment(process.identity.deployment)
+                    .to_owned()
+            })
+            .unwrap_or_default()
     }
 
     /// Whether `claim` is `deployment`'s current claim and holds `epoch`: a head's or a worker's

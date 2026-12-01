@@ -74,6 +74,9 @@
 //! returns tensors over the device slots their layers stream through, and answers for every other
 //! weight as above.
 
+mod convert;
+mod layout;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::os::fd::OwnedFd;
@@ -86,7 +89,9 @@ use platform::{DeviceId, HandleType, Protection, Stream};
 use storage::protocol::Sharing;
 use storage::{Key, Location, Mode, StorageRecord, TensorRecord};
 
-use crate::error::report;
+use self::convert::Converter;
+pub(crate) use self::layout::refusal;
+use self::layout::{allocation_bytes, byte_length, packed_offset, unretained, weight_name};
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::{StorageClient, byte_tensor};
@@ -95,73 +100,6 @@ use crate::memory::offload::{HostLayers, Plan, Scope};
 use crate::memory::room::RoomAsk;
 pub(crate) use crate::memory::storage_key;
 use service::lock;
-
-/// The allocation a weight of `length` bytes takes when it has one of its own: its length
-/// rounded up to `granularity`, in which the Storage Server imports a retained allocation.
-/// `None` when the rounded length overflows.
-///
-/// A weight's length is its shape's, so it is a whole multiple of the granularity only by
-/// accident: an embedding of 622329856 bytes against a granularity of 2097152 is refused by
-/// the import unless its allocation is rounded.
-fn allocation_bytes(length: usize, granularity: usize) -> Option<usize> {
-    length.div_ceil(granularity).checked_mul(granularity)
-}
-
-/// Where a weight of `length` bytes goes in a shared allocation of `allocation` bytes that
-/// holds weights at `taken`: at `at` when that range is free, else at the aligned end of what
-/// the allocation holds; `None` when it does not fit there.
-fn packed_offset(
-    taken: &[Range<usize>],
-    length: usize,
-    at: Option<usize>,
-    allocation: usize,
-) -> Option<usize> {
-    let offset = match at {
-        Some(at) => at,
-        None => taken
-            .iter()
-            .map(|range| range.end)
-            .max()
-            .unwrap_or(0)
-            // A packed weight's first byte is aligned as a device allocation of its own is, so a
-            // kernel reads a packed weight as it reads any other.
-            .next_multiple_of(ops::allocator::ALIGNMENT as usize),
-    };
-    let range = offset..offset.checked_add(length)?;
-
-    let free = taken
-        .iter()
-        .all(|taken| taken.end <= range.start || range.end <= taken.start);
-    (range.end <= allocation && free).then_some(offset)
-}
-
-/// The bytes `shape` elements of `key`'s element type take.
-fn byte_length(key: &WeightKey, shape: &Shape) -> Result<u64> {
-    let element = ops::abi::bytes(key.dtype).ok_or_else(|| {
-        Error::Unsupported(format!(
-            "a weight of {} has no whole-byte element",
-            ops::abi::name(key.dtype)
-        ))
-    })?;
-
-    (shape.elem_count() as u64)
-        .checked_mul(element)
-        .ok_or_else(|| Error::Invalid(format!("{:?} elements overflow a length", shape.dims())))
-}
-
-/// A store's failure as a loader reports it for the weight `key`. A driver failure keeps its
-/// type, so it is classified by its result code wherever the load's failure arrives; any other
-/// failure is stated with the weight it met.
-pub(crate) fn refusal(key: &WeightKey, error: Error) -> nn::Error {
-    match error {
-        Error::Nn(error) => error,
-        Error::Cuda(error) => nn::Error::Ops(ops::Error::Platform(error)),
-        other => nn::Error::Weight {
-            tensor: key.to_string(),
-            problem: report(&other),
-        },
-    }
-}
 
 /// A rank's read-only mapping of one retained weight.
 ///
@@ -291,7 +229,7 @@ pub struct WeightStore {
     /// from ([`Self::converter`]); `None` for a store that converts nothing on its device.
     kernel_sources: Option<ops::compute::Sources>,
     /// The gather of runs on the store's device, compiled at the first conversion.
-    converter: OnceLock<Arc<super::convert::Converter>>,
+    converter: OnceLock<Arc<Converter>>,
     state: Mutex<State>,
 }
 
@@ -390,7 +328,7 @@ impl WeightStore {
     }
 
     /// The store, converting weights between layouts on its device with the gather of runs of
-    /// `sources`, the built-in package's kernel sources ([`super::convert`]).
+    /// `sources`, the built-in package's kernel sources ([`convert`]).
     pub(crate) fn with_kernel_sources(mut self, sources: ops::compute::Sources) -> Self {
         self.kernel_sources = Some(sources);
         self
@@ -403,7 +341,7 @@ impl WeightStore {
     /// # Errors
     ///
     /// When the gather does not compile or load.
-    pub(crate) fn converter(&self) -> Result<Option<&super::convert::Converter>> {
+    pub(crate) fn converter(&self) -> Result<Option<&Converter>> {
         let (Some(sources), Some(compiler)) =
             (&self.kernel_sources, crate::modules::kernels::compiler())
         else {
@@ -412,7 +350,7 @@ impl WeightStore {
         if let Some(converter) = self.converter.get() {
             return Ok(Some(converter));
         }
-        let converter = super::convert::Converter::new(compiler, sources, self.device)?;
+        let converter = Converter::new(compiler, sources, self.device)?;
         Ok(Some(self.converter.get_or_init(|| Arc::new(converter))))
     }
 
@@ -2055,179 +1993,5 @@ impl RetainedWeights for WeightStore {
     }
 }
 
-/// The weights of a load of `weights` (`(key, writable, length)` in its order) that it publishes
-/// or allocates beside what the Storage Server retains: those whose copy on the device, keyed by
-/// `device`, is not in `retained`, each key once, and every table the model writes, which is
-/// device storage of the loading process.
-fn unretained(
-    weights: &[(WeightKey, bool, u64)],
-    retained: &BTreeSet<Key>,
-    device: impl Fn(&WeightKey) -> Key,
-) -> Vec<(WeightKey, bool, u64)> {
-    let mut seen = BTreeSet::new();
-    weights
-        .iter()
-        .filter(|(key, writable, _)| {
-            let copy = device(key);
-            *writable || (!retained.contains(&copy) && seen.insert(copy))
-        })
-        .cloned()
-        .collect()
-}
-
-/// The name a weight's record is listed under at the Storage Server.
-fn weight_name(key: &Key) -> String {
-    format!("weight-{}", key.hex())
-}
-
 #[cfg(test)]
-mod tests {
-    use nn::{DType, Layout, Rows, Tiles};
-
-    use super::*;
-    use crate::memory::fixtures::identity;
-
-    fn key(directory: &std::path::Path, file: &str, dtype: DType, tensor: &str) -> WeightKey {
-        WeightKey {
-            files: vec![identity(directory, file)],
-            dtype,
-            layout: Layout::ROW_MAJOR,
-            tensors: vec![tensor.to_owned()],
-            shape: Shape::from((4, 8)),
-            regions: vec![nn::Region::whole(tensor, &[4, 8])],
-            provenance: None,
-        }
-    }
-
-    #[test]
-    fn a_changed_file_element_type_layout_or_region_changes_the_key() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let base = key(root, "aaa", DType::BF16, "model.layers.0.mlp.up");
-
-        // The same weight reached again is the same key.
-        assert_eq!(
-            storage_key(&base),
-            storage_key(&key(root, "aaa", DType::BF16, "model.layers.0.mlp.up"))
-        );
-
-        // The same tensor read from another checkpoint file.
-        assert_ne!(
-            storage_key(&base),
-            storage_key(&key(root, "bbb", DType::BF16, "model.layers.0.mlp.up"))
-        );
-        // The same file and tensor in another representation.
-        assert_ne!(
-            storage_key(&base),
-            storage_key(&key(root, "aaa", DType::F32, "model.layers.0.mlp.up"))
-        );
-        // Another tensor of the same file.
-        assert_ne!(
-            storage_key(&base),
-            storage_key(&key(root, "aaa", DType::BF16, "model.layers.0.mlp.down"))
-        );
-        // Another layout of the same bytes.
-        let other = WeightKey {
-            layout: Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK),
-            ..base.clone()
-        };
-        assert_ne!(storage_key(&base), storage_key(&other));
-        // Other rows of the same tensor: another tensor-parallel rank's shard.
-        let shard = WeightKey {
-            regions: vec![nn::Region {
-                tensor: "model.layers.0.mlp.up".to_owned(),
-                extents: vec![8, 8],
-                runs: vec![vec![(4, 4)], vec![(0, 8)]],
-            }],
-            ..base.clone()
-        };
-        assert_ne!(storage_key(&base), storage_key(&shard));
-    }
-
-    /// A load beside the weights the server retains takes room for the others alone: a
-    /// retained weight is mapped, a weight the load reaches twice is published once, and a table
-    /// the model writes is allocated whatever the server retains.
-    #[test]
-    fn a_load_takes_room_for_the_weights_the_server_does_not_retain() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path();
-        let up = key(root, "aaa", DType::BF16, "model.layers.0.mlp.up");
-        let down = key(root, "aaa", DType::BF16, "model.layers.0.mlp.down");
-        let gate = key(root, "aaa", DType::BF16, "model.layers.0.mlp.gate");
-        let table = key(root, "aaa", DType::F32, "model.rotary.cos");
-        let loads = vec![
-            (up.clone(), false, 64),
-            (down.clone(), false, 64),
-            (up.clone(), false, 64),
-            (gate.clone(), false, 64),
-            (table.clone(), true, 32),
-        ];
-
-        let retained: BTreeSet<Key> = [storage_key(&down)].into_iter().collect();
-        let added = unretained(&loads, &retained, storage_key);
-        let named: Vec<(&WeightKey, bool)> = added
-            .iter()
-            .map(|(key, writable, _)| (key, *writable))
-            .collect();
-        assert_eq!(named, [(&up, false), (&gate, false), (&table, true)]);
-
-        // Every weight retained leaves the table alone.
-        let retained: BTreeSet<Key> = [&up, &down, &gate].into_iter().map(storage_key).collect();
-        let added = unretained(&loads, &retained, storage_key);
-        assert_eq!(added, [(table, true, 32)]);
-    }
-
-    /// A rank's load publishes through its store on one thread while the engine reads the store
-    /// on another and the worker rebinds it at a boundary, all over the rank's one client.
-    #[test]
-    fn a_store_and_its_client_are_shared_by_the_threads_of_a_rank() {
-        fn shared<T: Send + Sync>() {}
-        shared::<WeightStore>();
-        shared::<StorageClient>();
-    }
-
-    /// A weight's length is its shape's, and the Storage Server imports whole multiples of the
-    /// granularity: the allocation is the length rounded up, and a multiple stays as it is.
-    #[test]
-    fn a_weight_of_its_own_takes_its_length_rounded_up_to_the_granularity() {
-        assert_eq!(allocation_bytes(130, 64), Some(192));
-        assert_eq!(allocation_bytes(128, 64), Some(128));
-        assert_eq!(
-            allocation_bytes(622_329_856, 2_097_152),
-            Some(297 * 2_097_152)
-        );
-        assert_eq!(allocation_bytes(usize::MAX, 2_097_152), None);
-    }
-
-    /// Packed weights lie back to back at offsets a kernel can read from, and a weight that
-    /// replaces another lies at that weight's offset of an allocation where the range is free.
-    #[test]
-    fn a_packed_weight_lies_at_an_aligned_free_offset_of_its_allocation() {
-        const ALLOCATION: usize = 1 << 21;
-
-        // The offset of a weight of `length` bytes in an allocation whose weights take the
-        // byte ranges `taken`, each a first byte and the byte past the last.
-        let offset = |taken: &[[usize; 2]], length: usize, at: Option<usize>| {
-            let taken: Vec<Range<usize>> = taken.iter().map(|[start, end]| *start..*end).collect();
-            packed_offset(&taken, length, at, ALLOCATION)
-        };
-
-        // The first weight starts the allocation, and the next one follows at the alignment.
-        assert_eq!(offset(&[], 64, None), Some(0));
-        assert_eq!(offset(&[[0, 64]], 100, None), Some(256));
-        assert_eq!(offset(&[[0, 64], [256, 356]], 8, None), Some(512));
-
-        // A weight that does not fit behind what the allocation holds goes elsewhere, and one
-        // that ends at the allocation's last byte fits.
-        let nearly_full = [[0, ALLOCATION - 256]];
-        assert_eq!(offset(&nearly_full, 257, None), None);
-        assert_eq!(offset(&nearly_full, 256, None), Some(ALLOCATION - 256));
-
-        // A replacement is placed where the weight it replaces lies, when nothing holds the
-        // range there and the allocation holds the weight from there.
-        assert_eq!(offset(&[], 64, Some(512)), Some(512));
-        assert_eq!(offset(&[[0, 64]], 64, Some(512)), Some(512));
-        assert_eq!(offset(&[[500, 600]], 64, Some(512)), None);
-        assert_eq!(offset(&[], 64, Some(ALLOCATION - 32)), None);
-    }
-}
+mod tests;

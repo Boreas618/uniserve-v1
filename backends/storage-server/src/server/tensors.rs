@@ -693,18 +693,6 @@ impl Server {
                     })
         })
     }
-
-    /// The deployment of the worker `id`, as the ledger knows it.
-    pub(super) fn deployment_of_proc(&self, id: ClientId) -> String {
-        self.ledger
-            .proc(id)
-            .map(|process| {
-                self.names
-                    .deployment(process.identity.deployment)
-                    .to_owned()
-            })
-            .unwrap_or_default()
-    }
 }
 
 /// A claim token as the ledger states it, for a worker's or a head's hello.
