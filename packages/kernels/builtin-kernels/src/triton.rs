@@ -329,13 +329,16 @@ pub(crate) fn launch_gemm(
         && input.dtype() == DType::Bf16
         && weight.dtype() == DType::Bf16
         && out.dtype() == DType::Bf16
-        && m <= 16
-        && (m == 1 || n <= 8192)
+        && m <= 8
+        && n <= 8192
         && in_stride.is_multiple_of(8)
         && w_stride.is_multiple_of(8)
     {
-        if m <= 4 && k >= 64 && k.is_multiple_of(8) {
-            let (rows_per_cta, kernel) = if n <= 1024 && k >= 1024 {
+        let weight_elems = n.saturating_mul(k);
+        // Narrow small-batch projections (`n <= 1024`, `<= 8 MiB` weights, `m <= 4`) use the
+        // 256-bit zero-smem GEMV (`m`-invariant across `1..=4` for lossless speculation).
+        if m <= 4 && n <= 1024 && k >= 64 && k.is_multiple_of(8) && weight_elems <= 4_194_304 {
+            let (rows_per_cta, kernel) = if k >= 1024 {
                 (
                     1usize,
                     match m {
@@ -344,7 +347,7 @@ pub(crate) fn launch_gemm(
                         _ => "evoserve_gemv_bf16_m8_r1",
                     },
                 )
-            } else if n <= 1024 && k >= 512 {
+            } else if k >= 512 {
                 (
                     2usize,
                     match m {
@@ -382,17 +385,21 @@ pub(crate) fn launch_gemm(
                 ],
             );
         }
-        if k >= 128 && k.is_multiple_of(32) {
-            let (kernel, tile_m, tile_n) = if n <= 1024 {
-                ("evoserve_gemm_bf16_m16n8", 16usize, 8usize)
+        // Wide/medium `1 <= m <= 8` projections (`<= 32 MiB` weights, `k >= 512`, `k % 64 == 0`)
+        // use the zero-SMEM-mainloop ping-pong `mma.sync.m16n8k16` kernel (`pin_before_wait` +
+        // `launder`). Selection depends only on `(n, k)` so `m = 1` (no-draft) and `m = 4`
+        // (speculative verify) execute the exact same kernel and reduction order.
+        if k >= 512 && k.is_multiple_of(64) && weight_elems <= 16_777_216 {
+            let kernel = if n <= 2048 && k >= 1024 {
+                "evoserve_gemm_bf16_m8_kw16"
             } else {
-                ("evoserve_gemm_bf16_m16n16", 16usize, 16usize)
+                "evoserve_gemm_bf16_m8_kw8"
             };
             let program =
                 compute::module(SMALL_BF16_GEMM_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
             return compute::launch(
                 &program,
-                Grid::new([n.div_ceil(tile_n), m.div_ceil(tile_m), 1]),
+                Grid::linear(n.div_ceil(8)),
                 &mut [
                     Arg::Read(input),
                     Arg::Read(weight),

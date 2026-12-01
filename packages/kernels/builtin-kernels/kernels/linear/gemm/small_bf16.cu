@@ -8,54 +8,20 @@
 // pays full CUDA grid barriers (no Blackwell Programmatic Dependent Launch) and tile overhead
 // above the weight HBM floor:
 //
-// 1. `m <= 8` (`gemv_bf16_impl<kM, kRowsPerCta>`): zero-smem-weight, L1-cached-input, 128-bit
-//    (`uint4`) warp-cooperative BF16 GEMV with FP32 accumulation (`fmaf`) and 2-deep register
-//    weight prefetching. Preloads the first two `uint4` weight tiles before `griddepcontrol.wait`
-//    (weights are the only operand no kernel of the step writes), avoids MMA zero-row waste and
-//    smem staging, and uses zero `__syncthreads()` when `kRowsPerCta == 4` (1 warp/row).
-// 2. `5 <= m <= 16` (`gemm_small_bf16_impl<16, 8|16>`): 4-warp (`128`-thread) intra-CTA split-K
-//    3-stage `cp.async` + `ldmatrix` + `mma.sync.m16n8k16` BF16 Tensor-Core GEMM with PDL and
-//    zero mainloop barriers.
+// 1. `m <= 4, n <= 1024` (`gemv_bf16_impl<kM, kRowsPerCta>`): zero-smem-weight, L1-cached-input,
+//    256-bit (`v4.u64` on `sm_100a`) / 128-bit (`uint4`) warp-cooperative BF16 GEMV with FP32
+//    accumulation (`fmaf`) and 2-deep register weight prefetching.
+// 2. `m <= 8` (`gemm_lowm8_bf16_impl<kWarps, kMinBlocks>`): zero-SMEM-mainloop, 2-stage register
+//    ping-pong `mma.sync.m16n8k16` BF16 Tensor-Core GEMM with 256-bit streaming weight prefetch
+//    pinned above `griddepcontrol.wait` (`pin_before_wait`) and `launder`-guarded activation loads.
+//    Every `m` in `1..=8` runs the exact same MMA sequence and warp reduction order so single-token
+//    decode (`m = 1`) and speculative verification (`m = 4`) are bit-identical.
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 
 namespace {
-
-__device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
-    const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
-                 :
-                 : "r"(smem_addr), "l"(gmem_ptr));
-}
-
-__device__ __forceinline__ void cp_async_commit() {
-    asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-
-template <int kRemain>
-__device__ __forceinline__ void cp_async_wait() {
-    asm volatile("cp.async.wait_group %0;\n" : : "n"(kRemain) : "memory");
-}
-
-__device__ __forceinline__ void ldmatrix_x4(
-    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
-    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
-        : "r"(addr));
-}
-
-__device__ __forceinline__ void ldmatrix_x2(
-    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
-    const uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-    asm volatile(
-        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-        : "=r"(r0), "=r"(r1)
-        : "r"(addr));
-}
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(
     float& d0, float& d1, float& d2, float& d3,
@@ -68,260 +34,21 @@ __device__ __forceinline__ void mma_m16n8k16_bf16(
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// Zero-mainloop-barrier 4-warp split-K 3-stage `cp.async` + `ldmatrix` + `mma.sync` BF16 GEMM.
-// Requires `k % 32 == 0`, `in_stride % 8 == 0`, `w_stride % 8 == 0`, and 16-byte aligned
-// `input` and `weight` pointers.
-template <int kBM, int kBN>
-__device__ __forceinline__ void gemm_small_bf16_impl(
-    const __nv_bfloat16* __restrict__ input,
-    const __nv_bfloat16* __restrict__ weight,
-    __nv_bfloat16* __restrict__ out,
-    int32_t m,
-    int32_t n,
-    int32_t k,
-    int64_t in_stride,
-    int64_t w_stride,
-    int64_t out_stride,
-    float alpha) {
-    static_assert(kBM == 16, "kBM must be 16");
-    static_assert(kBN == 8 || kBN == 16, "kBN must be 8 or 16");
-    constexpr int kWarps = 4;
-    constexpr int kStages = 3;
-    constexpr int kBK = 32;
-    // 40 BF16 = 80 B = 20 32-bit words; `(r * 20) % 32` covers all 32 smem banks across 8 rows
-    // with zero bank conflicts for both 16-byte `cp.async` writes and `ldmatrix.m8n8` reads.
-    constexpr int kSmemStride = 40;
-    constexpr int kStepK = kWarps * kBK;  // 128
-    constexpr int kMmaM = kBM / 16;
-    constexpr int kMmaN = kBN / 8;
-    constexpr int kRowsA8 = kBM / 8;
-    constexpr int kRowsB8 = kBN / 8;
+// Keep preloaded immutable weight loads above `griddepcontrol.wait` (`ACQBULK`): without a data
+// dependency before the wait, `ptxas` can sink read-only weight loads below `ACQBULK`. `never` is
+// a non-null weight base pointer, so the trap predicate is statically unreachable at runtime.
+__device__ __forceinline__ void pin_before_wait(uint32_t dep, uint64_t never) {
+    asm volatile(
+        "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+        "and.pred a, a, b; @a trap; }"
+        :: "r"(dep), "l"(never)
+        : "memory");
+}
 
-    union alignas(16) WarpSmem {
-        struct {
-            __nv_bfloat16 x[kStages][kBM][kSmemStride];
-            __nv_bfloat16 w[kStages][kBN][kSmemStride];
-        } pipes;
-        float red[kBM][kBN];
-    };
-    static_assert(sizeof(WarpSmem) * kWarps <= 48 * 1024, "static smem must fit in 48 KiB");
-
-    __shared__ WarpSmem smem[kWarps];
-
-    const int32_t tid = threadIdx.x;
-    const int32_t warp = tid >> 5;
-    const int32_t lane = tid & 31;
-    const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
-    const int32_t n_base = static_cast<int32_t>(blockIdx.x) * kBN;
-
-    const int32_t cp_row = lane >> 2;         // 0..7
-    const int32_t cp_col = (lane & 3) << 3;   // 0, 8, 16, 24
-    const int32_t a_ld_row = lane & 15;       // 0..15 for ldmatrix.x4
-    const int32_t a_ld_col = (lane >> 1) & 8; // 0 or 8
-    const int32_t b_ld_row = lane & 7;        // 0..7 for ldmatrix.x2
-    const int32_t b_ld_col = lane & 8;        // 0 or 8
-    const int32_t group_id = lane >> 2;       // 0..7
-    const int32_t tid4 = lane & 3;            // 0..3
-
-    WarpSmem& ws = smem[warp];
-    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
-
-    // Zero any out-of-bounds rows in all 3 stages once so the mainloop never writes OOB padding.
-#pragma unroll
-    for (int rb = 0; rb < kRowsB8; ++rb) {
-        const int32_t r = rb * 8 + cp_row;
-        if (n_base + r >= n) {
-#pragma unroll
-            for (int st = 0; st < kStages; ++st) {
-                *reinterpret_cast<uint4*>(&ws.pipes.w[st][r][cp_col]) = zero4;
-            }
-        }
-    }
-#pragma unroll
-    for (int ra = 0; ra < kRowsA8; ++ra) {
-        const int32_t r = ra * 8 + cp_row;
-        if (m_base + r >= m) {
-#pragma unroll
-            for (int st = 0; st < kStages; ++st) {
-                *reinterpret_cast<uint4*>(&ws.pipes.x[st][r][cp_col]) = zero4;
-            }
-        }
-    }
-
-    const bool aligned_w = ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u);
-    const bool aligned_x = ((reinterpret_cast<uintptr_t>(input) & 15u) == 0u);
-
-    auto load_w = [&](int st, int32_t k0) {
-#pragma unroll
-        for (int rb = 0; rb < kRowsB8; ++rb) {
-            const int32_t r = rb * 8 + cp_row;
-            const int32_t gn = n_base + r;
-            if (gn < n) {
-                const __nv_bfloat16* src = weight + static_cast<int64_t>(gn) * w_stride + k0 + cp_col;
-                if (aligned_w) {
-                    cp_async_cg_16(&ws.pipes.w[st][r][cp_col], src);
-                } else {
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        ws.pipes.w[st][r][cp_col + j] = src[j];
-                    }
-                }
-            }
-        }
-    };
-
-    auto load_x = [&](int st, int32_t k0) {
-#pragma unroll
-        for (int ra = 0; ra < kRowsA8; ++ra) {
-            const int32_t r = ra * 8 + cp_row;
-            const int32_t gm = m_base + r;
-            if (gm < m) {
-                const __nv_bfloat16* src = input + static_cast<int64_t>(gm) * in_stride + k0 + cp_col;
-                if (aligned_x) {
-                    cp_async_cg_16(&ws.pipes.x[st][r][cp_col], src);
-                } else {
-#pragma unroll
-                    for (int j = 0; j < 8; ++j) {
-                        ws.pipes.x[st][r][cp_col + j] = src[j];
-                    }
-                }
-            }
-        }
-    };
-
-    float d[kMmaM][kMmaN][4];
-#pragma unroll
-    for (int mi = 0; mi < kMmaM; ++mi) {
-#pragma unroll
-        for (int ni = 0; ni < kMmaN; ++ni) {
-            d[mi][ni][0] = 0.0f;
-            d[mi][ni][1] = 0.0f;
-            d[mi][ni][2] = 0.0f;
-            d[mi][ni][3] = 0.0f;
-        }
-    }
-
-    const int32_t k_start = warp * kBK;
-    const int32_t n_iters = (k > k_start) ? ((k - k_start + kStepK - 1) / kStepK) : 0;
-
-    // `weight` is loaded with the model, so its stage-0 tile streams in while the preceding kernel
-    // finishes.
-    if (n_iters > 0) {
-        load_w(0, k_start);
-        cp_async_commit();
-    }
-
-    // A dependent launch may start while earlier kernels of the step still run; the wait makes all
-    // their writes visible. Before it the kernel may read only what no kernel of the step writes:
-    // `input` is produced in the step and `out` may still be read by an earlier kernel, so both
-    // are accessed after it.
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
-
-    if (n_iters > 0) {
-        load_x(0, k_start);
-        cp_async_commit();
-        if (n_iters > 1) {
-            load_w(1, k_start + kStepK);
-            load_x(1, k_start + kStepK);
-            cp_async_commit();
-        }
-
-        for (int32_t iter = 0; iter < n_iters; ++iter) {
-            const int cur = iter % kStages;
-            if (iter + 1 < n_iters) {
-                cp_async_wait<1>();
-            } else {
-                cp_async_wait<0>();
-            }
-            __syncwarp();
-
-            if (iter + 2 < n_iters) {
-                const int nxt = (iter + 2) % kStages;
-                const int32_t k_nxt = k_start + (iter + 2) * kStepK;
-                load_w(nxt, k_nxt);
-                load_x(nxt, k_nxt);
-                cp_async_commit();
-            }
-
-            // Two `m16n8k16` steps across `kBK = 32` (`kk = 0` and `kk = 16`).
-#pragma unroll
-            for (int kk = 0; kk < kBK; kk += 16) {
-                uint32_t a_frag[kMmaM][4];
-#pragma unroll
-                for (int mi = 0; mi < kMmaM; ++mi) {
-                    ldmatrix_x4(
-                        a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                        &ws.pipes.x[cur][mi * 16 + a_ld_row][kk + a_ld_col]);
-                }
-#pragma unroll
-                for (int ni = 0; ni < kMmaN; ++ni) {
-                    uint32_t b0, b1;
-                    ldmatrix_x2(
-                        b0, b1,
-                        &ws.pipes.w[cur][ni * 8 + b_ld_row][kk + b_ld_col]);
-#pragma unroll
-                    for (int mi = 0; mi < kMmaM; ++mi) {
-                        mma_m16n8k16_bf16(
-                            d[mi][ni][0], d[mi][ni][1], d[mi][ni][2], d[mi][ni][3],
-                            a_frag[mi][0], a_frag[mi][1], a_frag[mi][2], a_frag[mi][3],
-                            b0, b1);
-                    }
-                }
-            }
-        }
-        // Ensure every lane finishes reading `ws.pipes` before overwriting `ws.red`.
-        __syncwarp();
-    }
-
-    // Write each warp's partial FP32 tile into its own union slot (`ws.red`), then synchronize
-    // the 4 warps once for the cooperative epilogue reduction.
-#pragma unroll
-    for (int mi = 0; mi < kMmaM; ++mi) {
-        const int32_t row0 = mi * 16 + group_id;
-        const int32_t row1 = row0 + 8;
-#pragma unroll
-        for (int ni = 0; ni < kMmaN; ++ni) {
-            const int32_t col = ni * 8 + tid4 * 2;
-            ws.red[row0][col + 0] = d[mi][ni][0];
-            ws.red[row0][col + 1] = d[mi][ni][1];
-            ws.red[row1][col + 0] = d[mi][ni][2];
-            ws.red[row1][col + 1] = d[mi][ni][3];
-        }
-    }
-    __syncthreads();
-
-    // All 128 threads cooperatively reduce across the 4 K-warps in BF16x2 pairs and write `out`.
-    constexpr int kPairs = kBM * (kBN / 2);
-    constexpr int kCols2 = kBN / 2;
-    for (int32_t idx = tid; idx < kPairs; idx += 128) {
-        const int32_t r = idx / kCols2;
-        const int32_t c2 = (idx - r * kCols2) << 1;
-        const int32_t gm = m_base + r;
-        const int32_t gn = n_base + c2;
-        if (gm < m && gn < n) {
-            const float s0 = (smem[0].red[r][c2 + 0] + smem[1].red[r][c2 + 0] +
-                              smem[2].red[r][c2 + 0] + smem[3].red[r][c2 + 0]) *
-                             alpha;
-            const float s1 = (smem[0].red[r][c2 + 1] + smem[1].red[r][c2 + 1] +
-                              smem[2].red[r][c2 + 1] + smem[3].red[r][c2 + 1]) *
-                             alpha;
-            __nv_bfloat16* dst = out + static_cast<int64_t>(gm) * out_stride + gn;
-            if (gn + 1 < n && ((reinterpret_cast<uintptr_t>(dst) & 3u) == 0u)) {
-                *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(s0, s1);
-            } else {
-                dst[0] = __float2bfloat16_rn(s0);
-                if (gn + 1 < n) {
-                    dst[1] = __float2bfloat16_rn(s1);
-                }
-            }
-        }
-    }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
+template <class T>
+__device__ __forceinline__ T* launder_ptr(T* p) {
+    asm volatile("" : "+l"(p));
+    return p;
 }
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -674,6 +401,161 @@ __device__ __forceinline__ void gemv_bf16_impl(
 #endif
 }
 
+// Zero-SMEM-mainloop, 2-stage register ping-pong BF16 warp-MMA GEMM for `1 <= m <= 8`.
+//
+// Each CTA computes 8 contiguous output columns (`blockIdx.x * 8 + [0..7]`) and splits `K`
+// across `kWarps` warps in 64-BF16 (128-byte) chunks. Each lane loads 16 BF16 weights per chunk
+// via one 256-bit streaming `L1::no_allocate.L2::256B.v4.u64` load on SM100 (or two 128-bit
+// `__ldg` loads when unaligned / pre-SM100). Two chunks per warp are preloaded and pinned above
+// `griddepcontrol.wait` (`pin_before_wait`) so `ptxas` never sinks them below `ACQBULK`, and
+// `input` is laundered after the wait with ordinary coherent 128-bit loads.
+//
+// Because every `m` in `1..=8` runs the exact same `mma.sync.m16n8k16` instructions and warp
+// reduction order, single-token decode (`m = 1`) and speculative verification (`m = 4`) are
+// bit-identical for lossless speculative decoding.
+template <int kWarps>
+__device__ __forceinline__ void gemm_lowm8_bf16_impl(
+    const __nv_bfloat16* input,
+    const __nv_bfloat16* __restrict__ weight,
+    __nv_bfloat16* __restrict__ out,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int64_t in_stride,
+    int64_t w_stride,
+    int64_t out_stride,
+    float alpha) {
+    if (m <= 0 || n <= 0 || k <= 0) {
+        return;
+    }
+
+    __shared__ float red[kWarps][8][8];
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;  // 0..7: row within 8-row tile (output col for B, token row for A)
+    const int q = lane & 3;   // 0..3: 16-BF16 (32-byte) slice within 64-BF16 chunk
+
+    const int n0 = static_cast<int>(blockIdx.x) * 8;
+    const int row_n = n0 + g;
+    const int total_chunks = k >> 6;  // k % 64 == 0
+    const bool w_row_valid = row_n < n;
+
+    struct alignas(32) WTile {
+        uint64_t a, b, c, d;
+    };
+
+    const bool w_aligned32 =
+        ((reinterpret_cast<uintptr_t>(weight) & 31u) == 0u) && ((w_stride & 15) == 0);
+    const bool w_aligned16 =
+        ((reinterpret_cast<uintptr_t>(weight) & 15u) == 0u) && ((w_stride & 7) == 0);
+
+    auto load_w = [&](int chunk) -> WTile {
+        if (chunk >= total_chunks || !w_row_valid) {
+            return {0ull, 0ull, 0ull, 0ull};
+        }
+        const __nv_bfloat16* p =
+            weight + static_cast<int64_t>(row_n) * w_stride + ((chunk << 6) + (q << 4));
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        if (w_aligned32) {
+            bf16x16_raw r = load_weight_bf16x16(p);
+            return {r.a, r.b, r.c, r.d};
+        }
+#endif
+        const uint4 lo = load_weight_bf16x8(p, w_aligned16);
+        const uint4 hi = load_weight_bf16x8(p + 8, w_aligned16);
+        return {
+            static_cast<uint64_t>(lo.x) | (static_cast<uint64_t>(lo.y) << 32),
+            static_cast<uint64_t>(lo.z) | (static_cast<uint64_t>(lo.w) << 32),
+            static_cast<uint64_t>(hi.x) | (static_cast<uint64_t>(hi.y) << 32),
+            static_cast<uint64_t>(hi.z) | (static_cast<uint64_t>(hi.w) << 32),
+        };
+    };
+
+    WTile w0_buf = load_w(warp);
+    WTile w1_buf = load_w(warp + kWarps);
+    const uint32_t dep = static_cast<uint32_t>(w0_buf.a) ^ static_cast<uint32_t>(w1_buf.a);
+    pin_before_wait(dep, reinterpret_cast<uint64_t>(weight));
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    const __nv_bfloat16* x_cur = launder_ptr(input);
+    const bool x_aligned16 =
+        ((reinterpret_cast<uintptr_t>(x_cur) & 15u) == 0u) && ((in_stride & 7) == 0);
+    const int r0_c = (g < m) ? g : (m - 1);
+    const __nv_bfloat16* x_row = x_cur + static_cast<int64_t>(r0_c) * in_stride;
+
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    float d2 = 0.0f;
+    float d3 = 0.0f;
+
+    auto mma_chunk = [&](int chunk, const WTile& wv) {
+        const int k_off = (chunk << 6) + (q << 4);
+        const uint4 a0 = load_input_bf16x8(x_row + k_off, x_aligned16);
+        const uint4 a1 = load_input_bf16x8(x_row + k_off + 8, x_aligned16);
+        mma_m16n8k16_bf16(
+            d0, d1, d2, d3, a0.x, 0u, a0.y, 0u,
+            static_cast<uint32_t>(wv.a), static_cast<uint32_t>(wv.a >> 32));
+        mma_m16n8k16_bf16(
+            d0, d1, d2, d3, a0.z, 0u, a0.w, 0u,
+            static_cast<uint32_t>(wv.b), static_cast<uint32_t>(wv.b >> 32));
+        mma_m16n8k16_bf16(
+            d0, d1, d2, d3, a1.x, 0u, a1.y, 0u,
+            static_cast<uint32_t>(wv.c), static_cast<uint32_t>(wv.c >> 32));
+        mma_m16n8k16_bf16(
+            d0, d1, d2, d3, a1.z, 0u, a1.w, 0u,
+            static_cast<uint32_t>(wv.d), static_cast<uint32_t>(wv.d >> 32));
+    };
+
+    int chunk = warp;
+    while (chunk < total_chunks) {
+        const WTile cur0 = w0_buf;
+        if (chunk + 2 * kWarps < total_chunks) {
+            w0_buf = load_w(chunk + 2 * kWarps);
+        }
+        mma_chunk(chunk, cur0);
+        chunk += kWarps;
+        if (chunk >= total_chunks) {
+            break;
+        }
+
+        const WTile cur1 = w1_buf;
+        if (chunk + 2 * kWarps < total_chunks) {
+            w1_buf = load_w(chunk + 2 * kWarps);
+        }
+        mma_chunk(chunk, cur1);
+        chunk += kWarps;
+    }
+
+    red[warp][g][2 * q] = d0;
+    red[warp][g][2 * q + 1] = d1;
+    __syncthreads();
+
+    const int total_out = m * 8;
+    for (int i = tid; i < total_out; i += kWarps * 32) {
+        const int row = i >> 3;
+        const int col = i & 7;
+        const int col_g = n0 + col;
+        if (col_g < n) {
+            float sum = red[0][row][col];
+#pragma unroll
+            for (int ww = 1; ww < kWarps; ++ww) {
+                sum += red[ww][row][col];
+            }
+            out[static_cast<int64_t>(row) * out_stride + col_g] =
+                __float2bfloat16_rn(sum * alpha);
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 }  // namespace
 
 #define DEFINE_GEMV_KERNEL(NAME, KM, KROWS)                                                     \
@@ -704,8 +586,8 @@ DEFINE_GEMV_KERNEL(evoserve_gemv_bf16_m8_r4, 0, 4)
 
 #undef DEFINE_GEMV_KERNEL
 
-extern "C" __global__ void __launch_bounds__(128, 4) evoserve_gemm_bf16_m16n8(
-    const __nv_bfloat16* __restrict__ input,
+extern "C" __global__ void __launch_bounds__(256, 4) evoserve_gemm_bf16_m8_kw8(
+    const __nv_bfloat16* input,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
     int32_t m,
@@ -715,11 +597,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) evoserve_gemm_bf16_m16n8(
     int64_t w_stride,
     int64_t out_stride,
     float alpha) {
-    gemm_small_bf16_impl<16, 8>(input, weight, out, m, n, k, in_stride, w_stride, out_stride, alpha);
+    gemm_lowm8_bf16_impl<8>(input, weight, out, m, n, k, in_stride, w_stride, out_stride, alpha);
 }
 
-extern "C" __global__ void __launch_bounds__(128, 4) evoserve_gemm_bf16_m16n16(
-    const __nv_bfloat16* __restrict__ input,
+extern "C" __global__ void __launch_bounds__(512, 2) evoserve_gemm_bf16_m8_kw16(
+    const __nv_bfloat16* input,
     const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ out,
     int32_t m,
@@ -729,5 +611,5 @@ extern "C" __global__ void __launch_bounds__(128, 4) evoserve_gemm_bf16_m16n16(
     int64_t w_stride,
     int64_t out_stride,
     float alpha) {
-    gemm_small_bf16_impl<16, 16>(input, weight, out, m, n, k, in_stride, w_stride, out_stride, alpha);
+    gemm_lowm8_bf16_impl<16>(input, weight, out, m, n, k, in_stride, w_stride, out_stride, alpha);
 }
