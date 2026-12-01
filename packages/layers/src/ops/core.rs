@@ -153,6 +153,48 @@ impl Op for Embedding {
     }
 }
 
+/// Vocabulary-parallel embedding lookup across `axis`: each rank holds rows
+/// `[first, first + table.len())` of a `vocab`-row table and outputs `[ids.len(), table.width()]`
+/// in `out.dtype()` (bit-exact with local lookup + optional cast + all-reduce).
+pub struct VocabEmbedding;
+
+pub struct VocabEmbeddingArgs<'a> {
+    pub axis: usize,
+    pub ids: &'a Tensor,
+    pub table: &'a Tensor,
+    pub first: usize,
+    pub vocab: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for VocabEmbedding {
+    const NAME: &'static str = "vocab_embedding";
+    type Args<'a> = VocabEmbeddingArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut VocabEmbeddingArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::from(arguments.axis),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.table),
+            Arg::from(arguments.first),
+            Arg::from(arguments.vocab),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<VocabEmbeddingArgs<'a>> {
+        let [axis, ids, table, first, vocab, out] = listed(Self::NAME, arguments)?;
+        Ok(VocabEmbeddingArgs {
+            axis: axis.integer()?,
+            ids: ids.read()?,
+            table: table.read()?,
+            first: first.integer()?,
+            vocab: vocab.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
 pub use evoserve::primitives::{Gemm, GemmArgs, WeightOrder};
 
 /// Block-scaled MXFP8 dense product: `out[:, g] = (codes[:, g] · a_scale) · (weight[g] ·
@@ -459,6 +501,120 @@ impl Op for AllReduceAddRmsNorm {
     }
 }
 
+/// `branch = all_reduce(partial[..rows])` (and `shared = all_reduce(partial[rows..])` when
+/// `shared_weight` is bound) along `axis`, fused with [`GatedResidualNorm`] over `residual` and
+/// `next` (and optional strided BF16 `captured` copy of the updated `residual`). `partial` is
+/// `[rows, width]` BF16 without a shared branch or `[2 * rows, width]` BF16 (`[branch; shared]`)
+/// with one, and is consumed ([`Arg::Clobber`]).
+pub struct AllReduceGatedResidualNorm;
+
+pub struct AllReduceGatedResidualNormArgs<'a> {
+    pub axis: usize,
+    pub partial: &'a mut Tensor,
+    pub shared_weight: &'a Tensor,
+    pub post_weight: &'a Tensor,
+    pub gate: &'a Tensor,
+    pub residual: &'a mut Tensor,
+    pub next_weight: &'a Tensor,
+    pub eps: f32,
+    pub next: &'a mut Tensor,
+    /// Optional `[rows, width]` BF16 view (possibly strided along axis 0) receiving
+    /// `bf16_rn(residual)` after the gated residual update.
+    pub captured: Option<&'a mut Tensor>,
+}
+
+impl Op for AllReduceGatedResidualNorm {
+    const NAME: &'static str = "all_reduce_gated_residual_norm";
+    type Args<'a> = AllReduceGatedResidualNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AllReduceGatedResidualNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::from(arguments.axis),
+            Arg::Clobber(arguments.partial),
+            Arg::read_bound(arguments.shared_weight),
+            Arg::Read(arguments.post_weight),
+            Arg::Read(arguments.gate),
+            Arg::Write(arguments.residual),
+            Arg::Read(arguments.next_weight),
+            Arg::from(arguments.eps),
+            Arg::Write(arguments.next),
+            Arg::write_bound(arguments.captured.as_deref_mut()),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<Arg<'a>>,
+    ) -> evoserve::Result<AllReduceGatedResidualNormArgs<'a>> {
+        let [
+            axis,
+            partial,
+            shared_weight,
+            post_weight,
+            gate,
+            residual,
+            next_weight,
+            eps,
+            next,
+            captured,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(AllReduceGatedResidualNormArgs {
+            axis: axis.integer()?,
+            partial: partial.clobbered()?,
+            shared_weight: shared_weight.bound()?,
+            post_weight: post_weight.read()?,
+            gate: gate.read()?,
+            residual: residual.write()?,
+            next_weight: next_weight.read()?,
+            eps: eps.float()?,
+            next: next.write()?,
+            captured: captured.bound_mut()?,
+        })
+    }
+}
+
+/// Gathers each rank's `[rows, block]` column shard along `axis` into `[rows, ranks * block]`
+/// and applies RMSNorm (`weight`, `eps`, `centred`) in one fused collective operation.
+pub struct AllGatherRmsNorm;
+
+pub struct AllGatherRmsNormArgs<'a> {
+    pub axis: usize,
+    pub x: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub eps: f32,
+    pub centred: bool,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for AllGatherRmsNorm {
+    const NAME: &'static str = "all_gather_rms_norm";
+    type Args<'a> = AllGatherRmsNormArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut AllGatherRmsNormArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::from(arguments.axis),
+            Arg::Read(arguments.x),
+            Arg::Read(arguments.weight),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.centred)),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(
+        arguments: Vec<Arg<'a>>,
+    ) -> evoserve::Result<AllGatherRmsNormArgs<'a>> {
+        let [axis, x, weight, eps, centred, out] = listed(Self::NAME, arguments)?;
+        Ok(AllGatherRmsNormArgs {
+            axis: axis.integer()?,
+            x: x.read()?,
+            weight: weight.read()?,
+            eps: eps.float()?,
+            centred: centred.integer::<u64>()? != 0,
+            out: out.write()?,
+        })
+    }
+}
+
 /// `out = rms_norm(x) · weight` (or `· (1 + weight)`).
 pub struct RmsNorm;
 
@@ -598,8 +754,11 @@ impl Op for Rotary {
 pub struct QkNormRope;
 
 pub struct QkNormRopeArgs<'a> {
-    pub query: &'a mut Tensor,
+    /// `[tokens, q_heads, head_dim]` queries to normalize and rotate in place; `None` normalizes
+    /// and rotates `key` alone.
+    pub query: Option<&'a mut Tensor>,
     pub key: &'a mut Tensor,
+    /// `[head_dim]` query RMSNorm weight; unbound when `query` is `None`.
     pub query_weight: &'a Tensor,
     pub key_weight: &'a Tensor,
     /// `[tokens, pairs]` cosine factors, one per turned channel pair; unbound for a layer with
@@ -622,9 +781,9 @@ impl Op for QkNormRope {
 
     fn arguments<'a>(arguments: &'a mut QkNormRopeArgs<'_>) -> Vec<Arg<'a>> {
         vec![
-            Arg::Write(arguments.query),
+            Arg::write_bound(arguments.query.as_deref_mut()),
             Arg::Write(arguments.key),
-            Arg::Read(arguments.query_weight),
+            Arg::read_bound(arguments.query_weight),
             Arg::Read(arguments.key_weight),
             Arg::read_bound(arguments.cos),
             Arg::read_bound(arguments.sin),
@@ -647,9 +806,9 @@ impl Op for QkNormRope {
             interleaved,
         ] = listed(Self::NAME, arguments)?;
         Ok(QkNormRopeArgs {
-            query: query.write()?,
+            query: query.bound_mut()?,
             key: key.write()?,
-            query_weight: query_weight.read()?,
+            query_weight: query_weight.bound()?,
             key_weight: key_weight.read()?,
             cos: cos.bound()?,
             sin: sin.bound()?,
@@ -772,8 +931,9 @@ impl Op for PagedAttention {
 }
 
 /// Attends pre-staged `query` tokens over keys and values already written into `present` (for
-/// example by [`RopeKvStage`]), writing outputs in the kernel's native staged layout for
-/// [`GatedScatter`] or another post-processing op.
+/// example by [`RopeKvStage`]). When `unstage` is true, verification outputs are un-staged back
+/// into dense token order; when false, outputs remain in the kernel's native staged layout for a
+/// fused consumer such as [`GatedScatter`].
 pub struct StagedAttention;
 
 pub struct StagedAttentionArgs<'a> {
@@ -789,6 +949,11 @@ pub struct StagedAttentionArgs<'a> {
     pub queries: &'a Tensor,
     pub slots: &'a Tensor,
     pub span: usize,
+    /// Keys each query sees, its own included (`0` for every earlier key).
+    pub window: usize,
+    /// Whether to un-stage verification outputs into dense token order (`true`) or leave them
+    /// right-aligned in the kernel's staged layout (`false`).
+    pub unstage: bool,
 }
 
 impl Op for StagedAttention {
@@ -809,6 +974,8 @@ impl Op for StagedAttention {
             Arg::read_bound(arguments.queries),
             Arg::read_bound(arguments.slots),
             Arg::from(arguments.span),
+            Arg::from(arguments.window),
+            Arg::from(usize::from(arguments.unstage)),
         ]
     }
 
@@ -826,6 +993,8 @@ impl Op for StagedAttention {
             queries,
             slots,
             span,
+            window,
+            unstage,
         ] = listed(Self::NAME, arguments)?;
         Ok(StagedAttentionArgs {
             query: query.read()?,
@@ -840,23 +1009,31 @@ impl Op for StagedAttention {
             queries: queries.bound()?,
             slots: slots.bound()?,
             span: span.integer()?,
+            window: window.integer()?,
+            unstage: unstage.integer::<u64>()? != 0,
         })
     }
 }
 
-/// Fused Q/K RMSNorm + split-half RoPE + paged KV cache write + query staging for paged attention.
+/// Fused Q/K RMSNorm + optional RoPE (split-half or adjacent-pair) + paged KV cache write +
+/// query staging for paged attention. Unbound `cos`/`sin` select normalization without rotation.
 pub struct RopeKvStage;
 
 pub struct RopeKvStageArgs<'a> {
+    /// `[tokens, q_heads, head_dim]` queries to normalize, rotate and stage; unbound writes `key`
+    /// and `value` into the cache alone (`Attention::write`).
     pub query: &'a Tensor,
     pub key: &'a Tensor,
     pub value: &'a Tensor,
+    /// `[head_dim]` query RMSNorm weight; unbound when `query` is unbound.
     pub query_weight: &'a Tensor,
     pub key_weight: &'a Tensor,
     pub cos: &'a Tensor,
     pub sin: &'a Tensor,
     pub eps: f32,
     pub centred: bool,
+    /// Adjacent-pair (`true`) or split-half (`false`) rotation when `cos`/`sin` are bound.
+    pub interleaved: bool,
     pub past: &'a Tensor,
     pub present: &'a mut Tensor,
     pub layer: usize,
@@ -871,7 +1048,8 @@ pub struct RopeKvStageArgs<'a> {
     /// stated slot only where it is the token's own in a block the step may write.
     pub slots: &'a Tensor,
     pub span: usize,
-    pub out: &'a mut Tensor,
+    /// `[tokens, q_heads, head_dim]` staged query output; `None` when `query` is unbound.
+    pub out: Option<&'a mut Tensor>,
 }
 
 impl Op for RopeKvStage {
@@ -880,15 +1058,16 @@ impl Op for RopeKvStage {
 
     fn arguments<'a>(arguments: &'a mut RopeKvStageArgs<'_>) -> Vec<Arg<'a>> {
         vec![
-            Arg::Read(arguments.query),
+            Arg::read_bound(arguments.query),
             Arg::Read(arguments.key),
             Arg::Read(arguments.value),
-            Arg::Read(arguments.query_weight),
+            Arg::read_bound(arguments.query_weight),
             Arg::Read(arguments.key_weight),
-            Arg::Read(arguments.cos),
-            Arg::Read(arguments.sin),
+            Arg::read_bound(arguments.cos),
+            Arg::read_bound(arguments.sin),
             Arg::from(arguments.eps),
             Arg::from(usize::from(arguments.centred)),
+            Arg::from(usize::from(arguments.interleaved)),
             Arg::Read(arguments.past),
             Arg::Write(arguments.present),
             Arg::from(arguments.layer),
@@ -897,7 +1076,11 @@ impl Op for RopeKvStage {
             Arg::read_bound(arguments.queries),
             Arg::read_bound(arguments.slots),
             Arg::from(arguments.span),
-            Arg::Write(arguments.out),
+            match arguments.out.as_deref_mut() {
+                Some(out) if out.is_bound() => Arg::Write(out),
+                Some(out) => Arg::Output(out),
+                None => Arg::Integer(0),
+            },
         ]
     }
 
@@ -912,6 +1095,7 @@ impl Op for RopeKvStage {
             sin,
             eps,
             centred,
+            interleaved,
             past,
             present,
             layer,
@@ -923,15 +1107,16 @@ impl Op for RopeKvStage {
             out,
         ] = listed(Self::NAME, arguments)?;
         Ok(RopeKvStageArgs {
-            query: query.read()?,
+            query: query.bound()?,
             key: key.read()?,
             value: value.read()?,
-            query_weight: query_weight.read()?,
+            query_weight: query_weight.bound()?,
             key_weight: key_weight.read()?,
-            cos: cos.read()?,
-            sin: sin.read()?,
+            cos: cos.bound()?,
+            sin: sin.bound()?,
             eps: eps.float()?,
             centred: centred.integer::<u64>()? != 0,
+            interleaved: interleaved.integer::<u64>()? != 0,
             past: past.read()?,
             present: present.write()?,
             layer: layer.integer()?,
@@ -940,7 +1125,16 @@ impl Op for RopeKvStage {
             queries: queries.bound()?,
             slots: slots.bound()?,
             span: span.integer()?,
-            out: out.write()?,
+            out: match out {
+                Arg::Integer(0) => None,
+                Arg::Write(tensor) | Arg::Output(tensor) => Some(tensor),
+                other => {
+                    return Err(evoserve::Error::new(format!(
+                        "{}: expected out tensor or 0, got {other:?}",
+                        Self::NAME
+                    )));
+                }
+            },
         })
     }
 }
@@ -1123,7 +1317,7 @@ impl Op for ActAndMul {
     fn arguments<'a>(arguments: &'a mut ActAndMulArgs<'_>) -> Vec<Arg<'a>> {
         vec![
             Arg::Read(arguments.gate),
-            Arg::Read(arguments.value),
+            Arg::read_bound(arguments.value),
             Arg::from(arguments.activation),
             Arg::from(arguments.stepwise),
             Arg::Output(arguments.out),
@@ -1134,7 +1328,7 @@ impl Op for ActAndMul {
         let [gate, value, activation, stepwise, out] = listed(Self::NAME, arguments)?;
         Ok(ActAndMulArgs {
             gate: gate.read()?,
-            value: value.read()?,
+            value: value.bound()?,
             activation: activation.integer()?,
             stepwise: stepwise.integer()?,
             out: out.output()?,
@@ -1177,6 +1371,45 @@ impl Op for GatedRmsNorm {
             weight: weight.read()?,
             eps: eps.float()?,
             sigmoid: sigmoid.integer::<u64>()? != 0,
+            out: out.write()?,
+        })
+    }
+}
+
+/// Fused ungated activation followed by a dense linear projection:
+/// `out = activation(input) · weight` when `transposed` (`weight` is `[K, N]`), or
+/// `out = activation(input) · weightᵀ` otherwise (`weight` is `[N, K]`).
+pub struct ActLinear;
+
+pub struct ActLinearArgs<'a> {
+    pub input: &'a Tensor,
+    pub weight: &'a Tensor,
+    pub activation: usize,
+    pub transposed: bool,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for ActLinear {
+    const NAME: &'static str = "act_linear";
+    type Args<'a> = ActLinearArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut ActLinearArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.input),
+            Arg::Read(arguments.weight),
+            Arg::from(arguments.activation),
+            Arg::from(usize::from(arguments.transposed)),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<ActLinearArgs<'a>> {
+        let [input, weight, activation, transposed, out] = listed(Self::NAME, arguments)?;
+        Ok(ActLinearArgs {
+            input: input.read()?,
+            weight: weight.read()?,
+            activation: activation.integer()?,
+            transposed: transposed.integer::<u64>()? != 0,
             out: out.write()?,
         })
     }

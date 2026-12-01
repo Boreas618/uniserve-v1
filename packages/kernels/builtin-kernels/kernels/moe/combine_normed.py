@@ -24,6 +24,7 @@ The kernel body imports nothing but Triton.
 
 import triton
 import triton.language as tl
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit
@@ -40,8 +41,10 @@ def _combine_normed_kernel(
     HIDDEN: tl.constexpr,  # noqa: N803
     TILE: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """Sum token ``program_id(0)``'s normalized routes."""
+    dependent_launch.prologue(PDL)
     token = tl.program_id(0)
     if token >= tokens:
         return

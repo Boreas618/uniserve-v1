@@ -20,7 +20,6 @@
 
 #include <algorithm>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -144,17 +143,29 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
       !dtype_of(call->dtype_output, output_type)) {
     return refuse_call("the trtllm module serves bf16, fp16 and fp8 e4m3");
   }
-  // An FP8 cache is a separate trade: the launch code reads one E4M3 block scale
-  // per sixteen elements of the head dimension per key, per head and per page,
-  // while the call carries one FP32 scale per page, so a call here cannot hand
-  // the kernel the scales it reads.
+  // Plain FP8 E4M3 caches hold unit-scale values (`k_scale = v_scale = 1.0`, no block scale
+  // tensors — per-16 E4M3 block scales in trtllm-gen are NVFP4 E2M1 only). With unit-scale E4M3
+  // queries and BF16 output (`QkvE4m3OBfloat16`), trtllm-gen runs native FP8 Tensor Core FMHA
+  // in both prefill (Context) and decode (Generation) phases with 256-token KV tiles. With BF16
+  // queries and BF16 output on decode, FlashInfer's `SeparateKv` transform kernels remain
+  // available when callers keep queries in BF16.
   if (key_value_type == DATA_TYPE_E4M3) {
+    const bool fp8_q =
+        (query_type == DATA_TYPE_E4M3 && output_type == DATA_TYPE_BF16);
+    const bool bf16_q_decode =
+        (call->phase == EVOSERVE_PHASE_DECODE && query_type == DATA_TYPE_BF16 &&
+         output_type == DATA_TYPE_BF16);
+    if (!fp8_q && !bf16_q_decode) {
+      return refuse_call(
+          "the trtllm module serves a unit-scale E4M3 cache with E4M3 queries and bf16 output "
+          "(prefill or decode), or bf16 queries and bf16 output on decode");
+    }
+  } else if (query_type == DATA_TYPE_E4M3) {
     return refuse_call(
-        "the trtllm module serves an unquantized cache: trtllm-gen reads E4M3 block scales "
-        "per sixteen head elements and the call carries one scale per page");
+        "the trtllm module serves E4M3 queries only with an E4M3 cache and bf16 output");
   }
   if (call->key_scale != nullptr || call->value_scale != nullptr) {
-    return refuse_call("an unquantized cache takes no scales");
+    return refuse_call("the trtllm module takes no per-page scale pointers");
   }
   if (call->out == nullptr || call->query == nullptr || call->key == nullptr ||
       call->value == nullptr || call->page_table == nullptr || call->seq_lens == nullptr ||
@@ -224,7 +235,12 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
 
   TllmGenFmhaRunnerParams params{};
   params.lseScale = 1.0f;
-  params.mBf16QFp8KvTransformMode = Bf16QFp8KvTransformMode::Full;
+  const bool bf16q_fp8kv_decode = decode && query_type == DATA_TYPE_BF16 &&
+                                  key_value_type == DATA_TYPE_E4M3 &&
+                                  output_type == DATA_TYPE_BF16;
+  params.mBf16QFp8KvTransformMode = bf16q_fp8kv_decode
+                                        ? Bf16QFp8KvTransformMode::SeparateKv
+                                        : Bf16QFp8KvTransformMode::Full;
   params.qPtr = const_cast<void*>(call->query);
   params.kPtr = const_cast<void*>(call->key);
   params.vPtr = const_cast<void*>(call->value);
@@ -284,43 +300,30 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
   params.ptrAttentionSinks = nullptr;
 
   if (decode) {
-    // Enable FlashInfer's multi-wave KV split so long-context decode batches that under-fill
-    // a single SM wave (e.g. 128/148 = 86.5% at BS=64 with 2 splits, or BS=32 with 4 splits)
-    // expand to 2 or 4 waves of up to 16 splits while staying inside `CgaSmemReduction`
-    // (cluster-SMEM reduction with zero GMEM partial-reduction overhead, lifting SM utilization
-    // to 97.3%). Leave sliding-window decode on FlashInfer's stock SM count.
-    static const bool multi_wave_env = []() {
-      ::setenv("FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT", "1", 0);
-      return true;
-    }();
-    (void)multi_wave_env;
-
-    int32_t effective_sms = sm_count;
+    // At BS=1 with 1 KV head (`base_ctas == 1`, non-windowed, `head_dim < 512`), cap KV splits
+    // at 64 SMs so each CTA keeps a large KV tile (~2K tokens at 128K) and avoids GMEM partial
+    // reduction overhead across all 148 SMs.
     const int64_t base_ctas = call->batch * call->kv_heads;
-    if (!windowed && base_ctas > 0 && call->head_dim < 512) {
-      const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / base_ctas;
-      const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / base_ctas;
-      // FlashInfer's multi-wave rule triggers when `oneWaveSplits <= 2` and scales by 4 waves.
-      // When 1 wave yields 3-4 splits covering < 90% of SMs (e.g. 32 x 4 = 128 / 148 SMs),
-      // halving the reported SM count triggers a 2-wave split (`4 * (sm/2) / base_ctas`, e.g.
-      // 32 x 9 = 288 CTAs = 97.3% SM util) that still fits inside the 16-CTA CGA cluster limit.
-      if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
-          base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
-          two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
-          call->max_kv_len >= two_wave_splits * 256) {
-        effective_sms = sm_count / 2;
-      }
+    if (!windowed && base_ctas == 1 && call->head_dim < 512) {
+      params.mMultiProcessorCount = std::min(sm_count, 64);
     }
-
-    params.mMultiProcessorCount = effective_sms;
+    // Allow multi-wave KV splitting for unwindowed BF16-Q long-context attention; keep
+    // sliding-window layers and native FP8-Q (`QkvE4m3OBfloat16`, Kv256 tiles) on FlashInfer's
+    // zero-scratch 1-wave policy where 1-wave splitting avoids multi-wave GMEM reduction overhead.
+    // A short sliding window (`window_left <= 1024`, e.g. 2-4 Kv256 tiles) fits in a single CTA;
+    // disabling multi-CTA KV split avoids 2-CTA cluster/GMEM reduction overhead across all batch sizes.
+    const bool short_window = windowed && call->window_left <= 1024;
     params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
                                 : TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
-    params.mTileScheduler = TileScheduler::Static;
-    params.mMultiCtasKvMode = true;
+    params.mTileScheduler = short_window ? TileScheduler::Persistent : TileScheduler::Static;
+    params.mMultiCtasKvMode = !short_window;
     params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
     params.multiCtasKvScratchPtr = arena + counter;
-    params.mMultiCtasKvScratchBytes = static_cast<uint64_t>(call->workspace_bytes - counter);
+    params.mMultiCtasKvScratchBytes =
+        (!windowed && query_type != DATA_TYPE_E4M3 && call->workspace_bytes > counter)
+            ? static_cast<size_t>(call->workspace_bytes - counter)
+            : 0;
     params.cumSeqLensQPtr = nullptr;
     params.cumSeqLensKvPtr = nullptr;
   } else {

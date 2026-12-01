@@ -50,8 +50,11 @@ def compile(request):
     """Compile the kernel the request names into a cubin."""
     name = str(request.field("KERNEL"))
     warps, signature = KERNELS[name]
+    rounded = bool(request.fields.get("rounded", False))
     unit = cuda.Unit(
-        source=request.package / "markov_argmax.cu", standard="c++20"
+        source=request.package / "markov_argmax.cu",
+        standard="c++20",
+        definitions={"EVOSERVE_MARKOV_ROUNDED": rounded},
     )
     cuda.cubin(
         request,

@@ -27,6 +27,7 @@ The kernel body imports nothing but Triton.
 
 import triton
 import triton.language as tl
+from evoserve_kernels import dependent_launch
 
 
 @triton.jit
@@ -44,8 +45,10 @@ def _gated_residual_norm_kernel(
     BRANCH: tl.constexpr,  # noqa: N803
     SHARED: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """Compute row ``program_id(0)``'s boundary."""
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     mask = cols < columns

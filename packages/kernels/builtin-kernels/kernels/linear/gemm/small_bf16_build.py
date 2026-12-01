@@ -1,4 +1,4 @@
-"""Build module for small-M BF16 PDL GEMV and Tensor-Core GEMM."""
+"""Build module for small-M BF16 PDL GEMV."""
 
 from evoserve_compile import cuda
 
@@ -25,8 +25,6 @@ KERNELS = {
     "evoserve_gemv_bf16_m8_r1",
     "evoserve_gemv_bf16_m8_r2",
     "evoserve_gemv_bf16_m8_r4",
-    "evoserve_gemm_bf16_m16n8",
-    "evoserve_gemm_bf16_m16n16",
 }
 
 

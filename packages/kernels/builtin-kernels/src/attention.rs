@@ -494,6 +494,7 @@ fn flags(operator: &str, name: &str, pages: &Pages) -> Result<()> {
 /// so the rows a page already holds keep their decoded values.
 fn write(
     operator: &str,
+    tactic: AttentionTactic,
     (key, value): (&Tensor, &Tensor),
     keys: &mut Pages,
     values: &mut Pages,
@@ -532,72 +533,118 @@ fn write(
     let dtype = key.dtype();
     match (keys.blocks.dtype(), values.blocks.dtype()) {
         (DType::Fp8, DType::Fp8) => {
+            let (capability, _) = compute::properties()?.capability;
+            if trtllm_unit_fp8(tactic, capability, dtype, DType::Fp8, head_dim, page) {
+                return write_direct(
+                    operator,
+                    (key, value),
+                    keys,
+                    values,
+                    slots,
+                    (tokens, heads, head_dim, page),
+                    true,
+                );
+            }
             write_scaled(operator, key, keys, slots)?;
             write_scaled(operator, value, values, slots)
         }
-        (cache, other) if cache == other && dense(cache) && dense(dtype) => {
-            let tile = write_tile(head_dim);
-            // The blocks both planes hold, which bound every slot the program writes.
-            let pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
-            let stride = block_stride(operator, "keys", &keys.blocks)?;
-            if block_stride(operator, "values", &values.blocks)? != stride {
-                return Err(Error::new(format!(
-                    "{operator}: key planes at strides {:?} and value planes at {:?}: one page \
-                     stride expected",
-                    keys.blocks.strides(),
-                    values.blocks.strides()
-                )));
-            }
-            let module = compute::module(
-                KV_WRITE,
-                &[
-                    ("key_ptr", ptr_unaligned(dtype)),
-                    ("value_ptr", ptr_unaligned(dtype)),
-                    ("key_cache_ptr", ptr_unaligned(cache)),
-                    ("value_cache_ptr", ptr_unaligned(cache)),
-                    ("slots_ptr", I32_PTR_UNALIGNED),
-                    ("key_initialized_ptr", ptr_unaligned(DType::U8)),
-                    ("value_initialized_ptr", ptr_unaligned(DType::U8)),
-                    ("tokens", I64_ARG),
-                    ("key_row_stride", I64_ARG),
-                    ("value_row_stride", I64_ARG),
-                    ("page", I32_ARG),
-                    ("pages", I64_ARG),
-                    ("page_stride", I64_ARG),
-                    ("heads", I32_ARG),
-                    ("head_dim", I32_ARG),
-                    ("TILE", Value::from(tile)),
-                    ("PDL", Value::Bool(true)),
-                    ("num_warps", Value::Integer(4)),
-                ],
-            )?;
-            compute::launch(
-                &module,
-                Grid::new([tokens, (heads * head_dim).div_ceil(tile), 1]),
-                &mut [
-                    Arg::Read(key),
-                    Arg::Read(value),
-                    Arg::Write(&mut keys.blocks),
-                    Arg::Write(&mut values.blocks),
-                    Arg::Read(slots),
-                    Arg::Write(&mut keys.written),
-                    Arg::Write(&mut values.written),
-                    Arg::from(tokens),
-                    Arg::from(key.strides()[0]),
-                    Arg::from(value.strides()[0]),
-                    Arg::from(word(operator, "a page", page)?),
-                    Arg::from(pages),
-                    Arg::from(stride),
-                    Arg::from(word(operator, "a head count", heads)?),
-                    Arg::from(word(operator, "a head", head_dim)?),
-                ],
-            )
-        }
+        (cache, other) if cache == other && dense(cache) && dense(dtype) => write_direct(
+            operator,
+            (key, value),
+            keys,
+            values,
+            slots,
+            (tokens, heads, head_dim, page),
+            false,
+        ),
         (cache, other) => Err(Error::new(format!(
             "{operator}: {cache:?} keys and {other:?} values over {dtype:?} projections: a cache \
              is bf16, f16 or f32 in both planes, or E4M3 in both"
         ))),
     }
+}
+
+/// Scatters `key` and `value` into dense or unit-scale FP8 cache pages in a single PDL launch
+/// (`kernels/attention/kv_write.py`). When `unit_fp8` is true, values are clamped to `[-448, 448]`
+/// before E4M3 rounding and per-page scales are recorded as `1.0` so both trtllm-gen decode and
+/// Triton prefill read identical unit-scale values.
+fn write_direct(
+    operator: &str,
+    (key, value): (&Tensor, &Tensor),
+    keys: &mut Pages,
+    values: &mut Pages,
+    slots: &Tensor,
+    (tokens, heads, head_dim, page): (usize, usize, usize, usize),
+    unit_fp8: bool,
+) -> Result<()> {
+    let dtype = key.dtype();
+    let cache = keys.blocks.dtype();
+    let tile = write_tile(head_dim);
+    // The blocks both planes hold, which bound every slot the program writes.
+    let pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
+    let stride = block_stride(operator, "keys", &keys.blocks)?;
+    if block_stride(operator, "values", &values.blocks)? != stride {
+        return Err(Error::new(format!(
+            "{operator}: key planes at strides {:?} and value planes at {:?}: one page stride \
+             expected",
+            keys.blocks.strides(),
+            values.blocks.strides()
+        )));
+    }
+    let module = compute::module(
+        KV_WRITE,
+        &[
+            ("key_ptr", ptr_unaligned(dtype)),
+            ("value_ptr", ptr_unaligned(dtype)),
+            ("key_cache_ptr", ptr_unaligned(cache)),
+            ("value_cache_ptr", ptr_unaligned(cache)),
+            ("slots_ptr", I32_PTR_UNALIGNED),
+            ("key_initialized_ptr", ptr_unaligned(DType::U8)),
+            ("value_initialized_ptr", ptr_unaligned(DType::U8)),
+            ("key_scale_ptr", F32_PTR_UNALIGNED),
+            ("value_scale_ptr", F32_PTR_UNALIGNED),
+            ("tokens", I64_ARG),
+            ("key_row_stride", I64_ARG),
+            ("value_row_stride", I64_ARG),
+            ("page", I32_ARG),
+            ("pages", I64_ARG),
+            ("page_stride", I64_ARG),
+            ("heads", I32_ARG),
+            ("head_dim", I32_ARG),
+            ("TILE", Value::from(tile)),
+            ("PDL", Value::Bool(true)),
+            ("UNIT_FP8", Value::Bool(unit_fp8)),
+            ("num_warps", Value::Integer(4)),
+        ],
+    )?;
+    let (key_scale_arg, value_scale_arg) = if unit_fp8 {
+        (Arg::Write(&mut keys.scales), Arg::Write(&mut values.scales))
+    } else {
+        (Arg::from(0), Arg::from(0))
+    };
+    compute::launch(
+        &module,
+        Grid::new([tokens, (heads * head_dim).div_ceil(tile), 1]),
+        &mut [
+            Arg::Read(key),
+            Arg::Read(value),
+            Arg::Write(&mut keys.blocks),
+            Arg::Write(&mut values.blocks),
+            Arg::Read(slots),
+            Arg::Write(&mut keys.written),
+            Arg::Write(&mut values.written),
+            key_scale_arg,
+            value_scale_arg,
+            Arg::from(tokens),
+            Arg::from(key.strides()[0]),
+            Arg::from(value.strides()[0]),
+            Arg::from(word(operator, "a page", page)?),
+            Arg::from(pages),
+            Arg::from(stride),
+            Arg::from(word(operator, "a head count", heads)?),
+            Arg::from(word(operator, "a head", head_dim)?),
+        ],
+    )
 }
 
 /// The slots a write of the step's tokens takes: the lent ones, `keys.slots`, which the base
@@ -849,20 +896,44 @@ fn extents(
 /// whose tensor memory they compute in.
 const TRTLLM_CAPABILITY: u32 = 10;
 
+/// Whether an FP8 E4M3 cache uses unit scale (1.0) so `kv_write` populates it in a single PDL
+/// pass and trtllm-gen's `(BF16 Q, E4M3 KV, BF16 O)` generation kernels can read it directly.
+fn trtllm_unit_fp8(
+    tactic: AttentionTactic,
+    capability: u32,
+    dtype: DType,
+    cache: DType,
+    head_dim: usize,
+    page: usize,
+) -> bool {
+    tactic == AttentionTactic::Trtllm
+        && capability == TRTLLM_CAPABILITY
+        && dtype == DType::Bf16
+        && cache == DType::Fp8
+        && TRTLLM_HEADS.contains(&head_dim)
+        && TRTLLM_PAGES.contains(&page)
+}
+
 /// Whether trtllm-gen's library holds a kernel for a cache of `cache` read by `query` queries
-/// into an `out` output on a GPU of compute capability major `capability`, at `head_dim` and
-/// `page`: one 16-bit type throughout, at the architecture, widths and pages its kernels are
-/// compiled for.
+/// into an `out` output on a GPU of compute capability major `capability`, at `head_dim`, `page`
+/// and `phase`: matching 16-bit types in either phase, a unit-scale E4M3 cache with unit-scale
+/// E4M3 queries and BF16 output in either phase (`QkvE4m3OBfloat16`), or a unit-scale E4M3 cache
+/// with BF16 queries and output on decode (`SeparateKv` generation kernels).
 fn trtllm_matches(
     capability: u32,
     (query, cache, out): (DType, DType, DType),
     head_dim: usize,
     page: usize,
+    phase: Phase,
 ) -> bool {
+    let types_ok = (TRTLLM_TYPES.contains(&query) && cache == query && out == query)
+        || (query == DType::Fp8 && cache == DType::Fp8 && out == DType::Bf16)
+        || (phase == Phase::Decode
+            && query == DType::Bf16
+            && cache == DType::Fp8
+            && out == DType::Bf16);
     capability == TRTLLM_CAPABILITY
-        && TRTLLM_TYPES.contains(&query)
-        && cache == query
-        && out == query
+        && types_ok
         && TRTLLM_HEADS.contains(&head_dim)
         && TRTLLM_PAGES.contains(&page)
 }
@@ -887,8 +958,12 @@ fn trtllm_serves(
     types: (DType, DType, DType),
     extents: &Extents,
 ) -> bool {
+    let phase = match extents.span {
+        0 => Phase::Prefill,
+        _ => Phase::Decode,
+    };
     tactic == AttentionTactic::Trtllm
-        && trtllm_matches(capability, types, extents.head_dim, extents.page)
+        && trtllm_matches(capability, types, extents.head_dim, extents.page, phase)
 }
 
 /// The paged attention of `query` over the layer's `keys` and `values` into `out`, with the
@@ -921,7 +996,7 @@ fn attend(
                 let shape = [extents.tokens, extents.q_heads, extents.head_dim];
                 let mut staged = Tensor::temporary(&shape, query.dtype());
                 stage(query, &mut staged, coords.queries, (span, width), true)?;
-                let mut attended = Tensor::temporary(&shape, query.dtype());
+                let mut attended = Tensor::temporary(&shape, out.dtype());
                 launch_trtllm(
                     &staged,
                     (keys, values),
@@ -954,7 +1029,44 @@ fn stage(
     gather: bool,
 ) -> Result<()> {
     let slots = target.shape()[0];
+    if slots == 0 {
+        return Ok(());
+    }
     let dtype = source.dtype();
+    if !gather
+        && dtype == DType::Bf16
+        && target.dtype() == DType::Bf16
+        && span > 1
+        && source.strides().last() == Some(&1)
+        && target.strides().last() == Some(&1)
+    {
+        let (kernel_name, grid) = if slots >= 128 && width >= 1024 {
+            (
+                "evoserve_unstage_w4_bf16",
+                Grid::new([slots, width.div_ceil(1024), 1]),
+            )
+        } else {
+            (
+                "evoserve_unstage_bf16",
+                Grid::new([slots, width.div_ceil(256), 1]),
+            )
+        };
+        let module = compute::module(FUSED_ATTENTION, &[("KERNEL", Value::Text(kernel_name))])?;
+        let (source_stride, target_stride) = (source.strides()[0], target.strides()[0]);
+        return compute::launch(
+            &module,
+            grid,
+            &mut [
+                Arg::Read(source),
+                Arg::Read(queries),
+                Arg::Write(target),
+                Arg::from(source_stride),
+                Arg::from(target_stride),
+                Arg::from(word("stage", "width", width)?),
+                Arg::from(word("stage", "span", span)?),
+            ],
+        );
+    }
     let block = width.next_power_of_two().min(STAGE_BLOCK);
     let module = compute::module(
         STAGE,
@@ -1024,17 +1136,21 @@ fn launch_trtllm(
     // read that begins before the window (in a block the context released, whose entry names
     // no page) is masked whole.
     let windowed = coords.window > 0;
-    let module = compute::module(
-        TRTLLM,
-        &[
-            ("phase", Value::Text(phase.name())),
-            ("dtype", Value::Text(abi_dtype_name(dtype))),
-            ("head_dim", Value::from(extents.head_dim)),
-            ("page", Value::from(extents.page.min(128))),
-            ("causal", Value::Bool(true)),
-            ("windowed", Value::Bool(windowed)),
-        ],
-    )?;
+    let cache_dtype = keys.blocks.dtype();
+    let out_dtype = out.dtype();
+    let mut constants = vec![
+        ("phase", Value::Text(phase.name())),
+        ("dtype", Value::Text(abi_dtype_name(dtype))),
+        ("kv_dtype", Value::Text(abi_dtype_name(cache_dtype))),
+        ("head_dim", Value::from(extents.head_dim)),
+        ("page", Value::from(extents.page.min(128))),
+        ("causal", Value::Bool(true)),
+        ("windowed", Value::Bool(windowed)),
+    ];
+    if out_dtype != dtype {
+        constants.push(("out_dtype", Value::Text(abi_dtype_name(out_dtype))));
+    }
+    let module = compute::module(TRTLLM, &constants)?;
     let window_left = if windowed {
         coords.window as i64 - 1
     } else {
@@ -1350,7 +1466,9 @@ fn indexed_table(operator: &str, pages: &Pages, entry: &Tensor, tokens: usize) -
 }
 
 /// Writes the step's keys and values into the layer's [`KEYS`] and [`VALUES`] ([`write`]).
-struct BuiltinKvWrite;
+struct BuiltinKvWrite {
+    tactic: AttentionTactic,
+}
 
 impl Kernel<KvWrite> for BuiltinKvWrite {
     fn launch(&self, a: KvWriteArgs<'_>) -> Result<()> {
@@ -1365,7 +1483,14 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
             stated(a.queries, &values.queries),
         );
         let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
-        write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)
+        write(
+            NAME,
+            self.tactic,
+            (a.key, a.value),
+            &mut keys,
+            &mut values,
+            &slots,
+        )
     }
 }
 
@@ -1389,7 +1514,14 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
             stated(a.queries, &values.queries),
         );
         let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
-        write(NAME, (a.key, a.value), &mut keys, &mut values, &slots)?;
+        write(
+            NAME,
+            self.tactic,
+            (a.key, a.value),
+            &mut keys,
+            &mut values,
+            &slots,
+        )?;
         let coords = Coords {
             lengths: stated(a.lengths, &values.lengths),
             offsets: stated(a.offsets, &values.offsets),
@@ -1415,8 +1547,10 @@ impl Kernel<PagedAttention> for BuiltinPagedAttention {
 }
 
 /// Attends pre-staged queries over keys and values already written into `present`, skipping
-/// `kv_write` and verification staging copies.
-struct BuiltinStagedAttention;
+/// `kv_write` and query staging copies, and optionally un-staging verification outputs.
+struct BuiltinStagedAttention {
+    tactic: AttentionTactic,
+}
 
 impl Kernel<StagedAttention> for BuiltinStagedAttention {
     fn launch(&self, a: StagedAttentionArgs<'_>) -> Result<()> {
@@ -1430,21 +1564,9 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
             keys.slots.narrow(0, 0, keys.slots.len())?
         };
         let coords = Coords {
-            lengths: if a.lengths.is_bound() {
-                a.lengths
-            } else {
-                &values.lengths
-            },
-            offsets: if a.offsets.is_bound() {
-                a.offsets
-            } else {
-                &values.offsets
-            },
-            queries: if a.queries.is_bound() {
-                a.queries
-            } else {
-                &values.queries
-            },
+            lengths: stated(a.lengths, &values.lengths),
+            offsets: stated(a.offsets, &values.offsets),
+            queries: stated(a.queries, &values.queries),
             slots: &slots,
             span: if a.span == DEFAULT_SPAN {
                 keys.span
@@ -1452,14 +1574,78 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
                 a.span
             },
             max_kv_len: a.max_kv_len,
-            // `staged_attention` states no window: every key up to a query's own.
-            window: 0,
+            window: a.window,
         };
-        // The caller staged the queries for trtllm-gen's kernels, so the selection is the
-        // default's whatever tactic paged attention takes.
+        let (tokens, q_heads, head_dim) = heads_of(NAME, "queries", a.query)?;
+        let (capability, _) = compute::properties()?.capability;
+        let needs_unstage = a.unstage
+            && coords.span > 1
+            && self.tactic == AttentionTactic::Trtllm
+            && trtllm_matches(
+                capability,
+                (a.query.dtype(), keys.blocks.dtype(), a.out.dtype()),
+                head_dim,
+                keys.page,
+                Phase::Decode,
+            );
+        if needs_unstage {
+            if a.out.shape() != a.query.shape() {
+                return Err(Error::new(format!(
+                    "{NAME}: the output is {:?}, the queries' {:?} expected",
+                    a.out.shape(),
+                    a.query.shape()
+                )));
+            }
+            heads_of(NAME, "output", a.out)?;
+            let width = q_heads * head_dim;
+            if a.out.dtype() == DType::Bf16
+                && a.out.strides()[1] == head_dim
+                && a.out.strides()[2] == 1
+                && tokens.is_multiple_of(coords.span)
+            {
+                attend(
+                    NAME,
+                    (self.tactic, true),
+                    (a.query, a.out),
+                    (&mut keys, &values),
+                    coords,
+                    a.scale,
+                )?;
+                let rows = tokens / coords.span;
+                if rows == 0 {
+                    return Ok(());
+                }
+                let module = compute::module(
+                    FUSED_ATTENTION,
+                    &[("KERNEL", Value::Text("evoserve_unstage_inplace_bf16"))],
+                )?;
+                let row_stride = a.out.strides()[0];
+                return compute::launch(
+                    &module,
+                    Grid::new([rows, width.div_ceil(1024), 1]),
+                    &mut [
+                        Arg::Write(a.out),
+                        Arg::Read(coords.queries),
+                        Arg::from(row_stride),
+                        Arg::from(word(NAME, "width", width)?),
+                        Arg::from(word(NAME, "span", coords.span)?),
+                    ],
+                );
+            }
+            let mut staged_out = Tensor::temporary(&[tokens, q_heads, head_dim], a.out.dtype());
+            attend(
+                NAME,
+                (self.tactic, true),
+                (a.query, &mut staged_out),
+                (&mut keys, &values),
+                coords,
+                a.scale,
+            )?;
+            return stage(&staged_out, a.out, coords.queries, (coords.span, width), false);
+        }
         attend(
             NAME,
-            (AttentionTactic::Trtllm, true),
+            (self.tactic, true),
             (a.query, a.out),
             (&mut keys, &values),
             coords,
@@ -1468,35 +1654,68 @@ impl Kernel<StagedAttention> for BuiltinStagedAttention {
     }
 }
 
-/// Fuses Q/K per-head RMSNorm + split-half RoPE + paged KV cache write + verification query
-/// staging into a single CUDA kernel on BF16 caches, with an exact fallback for other types.
-struct BuiltinRopeKvStage;
+/// Fuses Q/K per-head RMSNorm + optional RoPE (split-half or adjacent-pair) + paged KV cache write
+/// + verification query staging into a single PDL CUDA kernel, with an exact fallback.
+struct BuiltinRopeKvStage {
+    tactic: AttentionTactic,
+}
 
 impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
     fn launch(&self, a: RopeKvStageArgs<'_>) -> Result<()> {
         const NAME: &str = "rope_kv_stage";
 
-        let (tokens, q_heads, head_dim) = heads_of(NAME, "query", a.query)?;
-        let (k_tokens, kv_heads, k_dim) = heads_of(NAME, "key", a.key)?;
+        let (tokens, kv_heads, head_dim) = heads_of(NAME, "key", a.key)?;
         let (v_tokens, v_heads, v_dim) = heads_of(NAME, "value", a.value)?;
-        if k_tokens != tokens
-            || v_tokens != tokens
-            || k_dim != head_dim
-            || v_heads != kv_heads
-            || v_dim != head_dim
-        {
+        if v_tokens != tokens || v_heads != kv_heads || v_dim != head_dim {
             return Err(Error::new(format!(
-                "{NAME}: mismatched shapes query={:?}, key={:?}, value={:?}",
-                a.query.shape(),
+                "{NAME}: mismatched shapes key={:?}, value={:?}",
                 a.key.shape(),
                 a.value.shape()
             )));
         }
+        let has_query = a.query.is_bound();
+        let q_heads = if has_query {
+            let (q_tokens, qh, q_dim) = heads_of(NAME, "query", a.query)?;
+            if q_tokens != tokens || q_dim != head_dim {
+                return Err(Error::new(format!(
+                    "{NAME}: mismatched shapes query={:?}, key={:?}, value={:?}",
+                    a.query.shape(),
+                    a.key.shape(),
+                    a.value.shape()
+                )));
+            }
+            if !a.query_weight.is_bound() {
+                return Err(Error::new(format!(
+                    "{NAME}: query_weight must be bound when query is present"
+                )));
+            }
+            qh
+        } else {
+            0
+        };
+        let has_rope = match (a.cos.is_bound(), a.sin.is_bound()) {
+            (true, true) => true,
+            (false, false) => false,
+            _ => {
+                return Err(Error::new(format!(
+                    "{NAME}: the cosine and sine factors are bound together or not at all"
+                )));
+            }
+        };
+        let mut out_opt = a.out;
         if tokens == 0 {
-            if !a.out.is_bound() {
-                *a.out = Tensor::temporary(&[0, q_heads, head_dim], a.query.dtype());
+            if has_query
+                && let Some(out) = out_opt.as_deref_mut()
+                && !out.is_bound()
+            {
+                *out = Tensor::temporary(&[0, q_heads, head_dim], a.query.dtype());
             }
             return Ok(());
+        }
+        if has_query && out_opt.is_none() {
+            return Err(Error::new(format!(
+                "{NAME}: out must be provided when query is present"
+            )));
         }
 
         let mut keys = context::pages(a.present, a.layer, KEYS)?;
@@ -1527,30 +1746,248 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
         } else {
             a.span
         };
-        let pairs = a.cos.width();
+        let pairs = if has_rope { a.cos.width() } else { 0 };
         let (capability, _) = compute::properties()?.capability;
-        let stage_span = if effective_span > 1
+        let cache_dtype = keys.blocks.dtype();
+        let unit_fp8 = trtllm_unit_fp8(
+            self.tactic,
+            capability,
+            a.key.dtype(),
+            cache_dtype,
+            head_dim,
+            page,
+        );
+        // Emit unit-scale FP8 E4M3 queries when trtllm-gen serves `(E4M3 Q, E4M3 KV, BF16 O)`
+        // in both prefill and decode so every subsequent `StagedAttention` call stays on native
+        // FP8 Tensor Core FMHA (`QkvE4m3OBfloat16`, Kv256 tiles) without a Triton fallback.
+        let fp8_q_ok = has_query
+            && head_dim == 128
+            && unit_fp8
             && trtllm_matches(
                 capability,
-                (a.query.dtype(), keys.blocks.dtype(), a.query.dtype()),
+                (DType::Fp8, DType::Fp8, DType::Bf16),
                 head_dim,
                 page,
+                Phase::Prefill,
+            )
+            && trtllm_matches(
+                capability,
+                (DType::Fp8, DType::Fp8, DType::Bf16),
+                head_dim,
+                page,
+                Phase::Decode,
+            );
+        let query_fp8 = match out_opt.as_deref() {
+            Some(out) if out.is_bound() => out.dtype() == DType::Fp8 && fp8_q_ok,
+            _ => fp8_q_ok,
+        };
+        let stage_span = if has_query
+            && effective_span > 1
+            && self.tactic == AttentionTactic::Trtllm
+            && trtllm_matches(
+                capability,
+                (
+                    if query_fp8 { DType::Fp8 } else { a.query.dtype() },
+                    cache_dtype,
+                    a.query.dtype(),
+                ),
+                head_dim,
+                page,
+                Phase::Decode,
             ) {
             effective_span
         } else {
             0
         };
 
-        let fast_bf16 = a.query.dtype() == DType::Bf16
+        let cache_strides = keys.blocks.strides();
+        let q_stride = if has_query { a.query.strides()[0] } else { 0 };
+        let k_stride = a.key.strides()[0];
+        let v_stride = a.value.strides()[0];
+        let staged_q_dtype = if query_fp8 { DType::Fp8 } else { DType::Bf16 };
+        let out_contig = match out_opt.as_deref() {
+            None => !has_query,
+            Some(out) => {
+                !out.is_bound()
+                    || (out.shape() == [tokens, q_heads, head_dim]
+                        && out.dtype() == staged_q_dtype
+                        && out.strides() == contiguous_strides(&[tokens, q_heads, head_dim]))
+            }
+        };
+
+        let rope_ok_128 = !has_rope
+            || (a.cos.dtype() == DType::F32
+                && a.sin.dtype() == DType::F32
+                && a.cos.shape() == [tokens, pairs]
+                && a.sin.shape() == [tokens, pairs]
+                && a.cos.strides() == [pairs, 1]
+                && a.sin.strides() == [pairs, 1]
+                && pairs > 0
+                && 2 * pairs <= 128
+                && (a.interleaved || pairs.is_multiple_of(4)));
+
+        let query_ok_128 = !has_query
+            || (a.query.dtype() == DType::Bf16
+                && a.query_weight.dtype() == a.key_weight.dtype()
+                && a.query_weight.shape() == [128]
+                && a.query_weight.strides() == [1]
+                && q_stride.is_multiple_of(4));
+
+        let fast_128 = head_dim == 128
+            && query_ok_128
+            && a.key.dtype() == DType::Bf16
+            && a.value.dtype() == DType::Bf16
+            && matches!(a.key_weight.dtype(), DType::F32 | DType::Bf16)
+            && a.key_weight.shape() == [128]
+            && a.key_weight.strides() == [1]
+            && rope_ok_128
+            && (cache_dtype == DType::Bf16 || unit_fp8)
+            && values.blocks.dtype() == cache_dtype
+            && values.blocks.strides() == cache_strides
+            && k_stride.is_multiple_of(4)
+            && v_stride.is_multiple_of(4)
+            && cache_strides[0].is_multiple_of(4)
+            && cache_strides[1].is_multiple_of(4)
+            && cache_strides[2].is_multiple_of(4)
+            && out_contig;
+
+        if fast_128 {
+            let mut allocated = if has_query && !out_opt.as_deref().is_some_and(Tensor::is_bound) {
+                Some(Tensor::temporary(&[tokens, q_heads, 128], staged_q_dtype))
+            } else {
+                None
+            };
+            let weight_f32 = a.key_weight.dtype() == DType::F32;
+            let use_w4 = tokens >= 64 && tokens.is_multiple_of(4);
+            let kernel_name = match (weight_f32, unit_fp8, query_fp8, use_w4) {
+                (true, true, true, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
+                (true, true, true, false) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q",
+                (true, true, false, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
+                (true, true, false, false) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
+                (true, false, _, true) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
+                (true, false, _, false) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
+                (false, true, true, true) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
+                (false, true, true, false) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q",
+                (false, true, false, true) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
+                (false, true, false, false) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
+                (false, false, _, true) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
+                (false, false, _, false) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
+            };
+            let grid = if use_w4 {
+                Grid::new([tokens / 4, q_heads + kv_heads, 1])
+            } else {
+                Grid::new([tokens, q_heads + kv_heads, 1])
+            };
+            let module = compute::module(FUSED_ATTENTION, &[("KERNEL", Value::Text(kernel_name))])?;
+            let num_pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
+            let Pages {
+                blocks: ref mut key_blocks,
+                written: ref mut key_written,
+                scales: ref mut key_scales,
+                ..
+            } = keys;
+            let Pages {
+                blocks: ref mut value_blocks,
+                written: ref mut value_written,
+                scales: ref mut value_scales,
+                queries: ref value_queries,
+                ..
+            } = values;
+            let queries_col = if a.queries.is_bound() {
+                a.queries
+            } else {
+                value_queries
+            };
+            let (query_arg, query_weight_arg, staged_q_arg) = if has_query {
+                let staged_q = match allocated.as_mut() {
+                    Some(tmp) => tmp,
+                    None => out_opt.as_deref_mut().ok_or_else(|| {
+                        Error::new(format!("{NAME}: missing query output for bound query"))
+                    })?,
+                };
+                (
+                    Arg::Read(a.query),
+                    Arg::Read(a.query_weight),
+                    Arg::Write(staged_q),
+                )
+            } else {
+                (Arg::from(0), Arg::from(0), Arg::from(0))
+            };
+            let (cos_arg, sin_arg) = if has_rope {
+                (Arg::Read(a.cos), Arg::Read(a.sin))
+            } else {
+                (Arg::from(0), Arg::from(0))
+            };
+            let (key_scale_arg, value_scale_arg) = if unit_fp8 {
+                (Arg::Write(key_scales), Arg::Write(value_scales))
+            } else {
+                (Arg::from(0), Arg::from(0))
+            };
+            let rope_mode: usize = if !has_rope {
+                0
+            } else if a.interleaved {
+                2
+            } else {
+                1
+            };
+            column(NAME, "slots", &slots, tokens)?;
+            compute::launch(
+                &module,
+                grid,
+                &mut [
+                    query_arg,
+                    Arg::Read(a.key),
+                    Arg::Read(a.value),
+                    query_weight_arg,
+                    Arg::Read(a.key_weight),
+                    cos_arg,
+                    sin_arg,
+                    Arg::Read(queries_col),
+                    Arg::Read(&slots),
+                    staged_q_arg,
+                    Arg::Write(key_blocks),
+                    Arg::Write(value_blocks),
+                    Arg::Write(key_written),
+                    Arg::Write(value_written),
+                    key_scale_arg,
+                    value_scale_arg,
+                    Arg::from(q_stride),
+                    Arg::from(k_stride),
+                    Arg::from(v_stride),
+                    Arg::from(cache_strides[0]),
+                    Arg::from(cache_strides[1]),
+                    Arg::from(cache_strides[2]),
+                    Arg::from(num_pages),
+                    Arg::from(word(NAME, "q_heads", q_heads)?),
+                    Arg::from(word(NAME, "pairs", pairs)?),
+                    Arg::from(word(NAME, "page", page)?),
+                    Arg::from(word(NAME, "span", stage_span)?),
+                    Arg::from(rope_mode),
+                    Arg::from(usize::from(a.centred)),
+                    Arg::from(a.eps),
+                ],
+            )?;
+            if let Some(tmp) = allocated
+                && let Some(out) = out_opt
+            {
+                *out = tmp;
+            }
+            return Ok(());
+        }
+
+        let fast_bf16 = has_query
+            && has_rope
+            && !a.interleaved
+            && a.query.dtype() == DType::Bf16
             && a.key.dtype() == DType::Bf16
             && a.value.dtype() == DType::Bf16
             && a.query_weight.dtype() == DType::Bf16
             && a.key_weight.dtype() == DType::Bf16
             && a.cos.dtype() == DType::F32
             && a.sin.dtype() == DType::F32
-            && keys.blocks.dtype() == DType::Bf16
+            && cache_dtype == DType::Bf16
             && values.blocks.dtype() == DType::Bf16
-            && values.blocks.strides() == keys.blocks.strides()
+            && values.blocks.strides() == cache_strides
             && a.query_weight.strides() == [1]
             && a.key_weight.strides() == [1]
             && a.cos.strides() == [pairs, 1]
@@ -1560,7 +1997,10 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             && 2 * pairs <= head_dim;
 
         if fast_bf16 {
-            let mut allocated = if a.out.is_bound() {
+            let out_slot = out_opt.ok_or_else(|| {
+                Error::new(format!("{NAME}: missing query output for bound query"))
+            })?;
+            let mut allocated = if out_slot.is_bound() {
                 None
             } else {
                 Some(Tensor::temporary(&[tokens, q_heads, head_dim], DType::Bf16))
@@ -1568,21 +2008,18 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             let staged_q = match allocated.as_mut() {
                 Some(tmp) => tmp,
                 None => {
-                    if a.out.shape() != [tokens, q_heads, head_dim] || a.out.dtype() != DType::Bf16
+                    if out_slot.shape() != [tokens, q_heads, head_dim]
+                        || out_slot.dtype() != DType::Bf16
                     {
                         return Err(Error::new(format!(
                             "{NAME}: out is {:?} of {:?}, [{tokens}, {q_heads}, {head_dim}] bf16 expected",
-                            a.out.shape(),
-                            a.out.dtype()
+                            out_slot.shape(),
+                            out_slot.dtype()
                         )));
                     }
-                    &mut *a.out
+                    &mut *out_slot
                 }
             };
-            let cache_strides = keys.blocks.strides();
-            let q_stride = a.query.strides()[0];
-            let k_stride = a.key.strides()[0];
-            let v_stride = a.value.strides()[0];
             let fast_256 = head_dim == 256
                 && pairs.is_multiple_of(8)
                 && pairs <= 128
@@ -1661,18 +2098,23 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 ],
             )?;
             if let Some(tmp) = allocated {
-                *a.out = tmp;
+                *out_slot = tmp;
             }
             return Ok(());
         }
 
-        // Exact fallback for non-BF16 / FP8 caches or wide heads.
-        let mut q_tmp = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
+        // Exact fallback for non-BF16 / scaled-FP8 caches or wide heads.
+        let mut q_tmp = if has_query {
+            let mut tmp = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
+            copy(a.query, &mut tmp)?;
+            Some(tmp)
+        } else {
+            None
+        };
         let mut k_tmp = Tensor::temporary(&[tokens, kv_heads, head_dim], a.key.dtype());
-        copy(a.query, &mut q_tmp)?;
         copy(a.key, &mut k_tmp)?;
         crate::core::BuiltinQkNormRope.launch(QkNormRopeArgs {
-            query: &mut q_tmp,
+            query: q_tmp.as_mut(),
             key: &mut k_tmp,
             query_weight: a.query_weight,
             key_weight: a.key_weight,
@@ -1680,39 +2122,51 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             sin: a.sin,
             eps: a.eps,
             centred: a.centred,
-            // `rope_kv_stage` turns split halves, as its fused kernel does.
-            interleaved: false,
+            interleaved: a.interleaved,
         })?;
-        write(NAME, (&k_tmp, a.value), &mut keys, &mut values, &slots)?;
-        if stage_span > 1 {
-            let queries_col = if a.queries.is_bound() {
-                a.queries
+        write(
+            NAME,
+            self.tactic,
+            (&k_tmp, a.value),
+            &mut keys,
+            &mut values,
+            &slots,
+        )?;
+        if let Some(q_tmp) = q_tmp {
+            let out_slot = out_opt.ok_or_else(|| {
+                Error::new(format!("{NAME}: missing query output for bound query"))
+            })?;
+            if stage_span > 1 {
+                let queries_col = if a.queries.is_bound() {
+                    a.queries
+                } else {
+                    &values.queries
+                };
+                if out_slot.is_bound() {
+                    stage(
+                        &q_tmp,
+                        out_slot,
+                        queries_col,
+                        (stage_span, q_heads * head_dim),
+                        true,
+                    )?;
+                } else {
+                    let mut staged =
+                        Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
+                    stage(
+                        &q_tmp,
+                        &mut staged,
+                        queries_col,
+                        (stage_span, q_heads * head_dim),
+                        true,
+                    )?;
+                    *out_slot = staged;
+                }
+            } else if out_slot.is_bound() {
+                copy(&q_tmp, out_slot)?;
             } else {
-                &values.queries
-            };
-            if a.out.is_bound() {
-                stage(
-                    &q_tmp,
-                    a.out,
-                    queries_col,
-                    (stage_span, q_heads * head_dim),
-                    true,
-                )?;
-            } else {
-                let mut staged = Tensor::temporary(&[tokens, q_heads, head_dim], a.query.dtype());
-                stage(
-                    &q_tmp,
-                    &mut staged,
-                    queries_col,
-                    (stage_span, q_heads * head_dim),
-                    true,
-                )?;
-                *a.out = staged;
+                *out_slot = q_tmp;
             }
-        } else if a.out.is_bound() {
-            copy(&q_tmp, a.out)?;
-        } else {
-            *a.out = q_tmp;
         }
         Ok(())
     }
@@ -1759,6 +2213,7 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
                 (a.attended.dtype(), keys.blocks.dtype(), a.attended.dtype()),
                 head_dim,
                 keys.page,
+                Phase::Decode,
             ) {
             effective_span
         } else {
@@ -2064,20 +2519,20 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
 }
 
 pub(crate) fn register() {
-    register::kernel::<KvWrite>("", BuiltinKvWrite);
     register_paged_attention(AttentionTactic::default());
-    register::kernel::<StagedAttention>("", BuiltinStagedAttention);
-    register::kernel::<RopeKvStage>("", BuiltinRopeKvStage);
     register::kernel::<GatedScatter>("", BuiltinGatedScatter);
     register::kernel::<IndexScores>("", BuiltinIndexScores);
     register::kernel::<IndexedAttention>("", BuiltinIndexedAttention);
 }
 
-/// Registers the built-in `paged_attention` computing with the programs `tactic` selects, for
-/// every call of the operator. A deployment's `main` calls it to choose the tactic: its
-/// module's registration covers the built-in one.
+/// Registers the built-in `kv_write`, `paged_attention`, `staged_attention` and `rope_kv_stage`
+/// computing with the programs `tactic` selects, for every call of the operators. A deployment's
+/// `main` calls it to choose the tactic: its module's registration covers the built-in one.
 pub fn register_paged_attention(tactic: AttentionTactic) {
+    register::kernel::<KvWrite>("", BuiltinKvWrite { tactic });
     register::kernel::<PagedAttention>("", BuiltinPagedAttention { tactic });
+    register::kernel::<StagedAttention>("", BuiltinStagedAttention { tactic });
+    register::kernel::<RopeKvStage>("", BuiltinRopeKvStage { tactic });
 }
 
 #[cfg(test)]
@@ -2122,10 +2577,26 @@ mod tests {
             (DType::F16, DType::F16, DType::F16),
             &extents(128, 16)
         ));
+        assert!(trtllm_serves(
+            AttentionTactic::Trtllm,
+            10,
+            (DType::Bf16, DType::Fp8, DType::Bf16),
+            &extents(128, 64)
+        ));
+        // Prefill over an E4M3 cache keeps unquantized BF16 queries in Triton.
         assert!(!trtllm_serves(
             AttentionTactic::Trtllm,
             10,
             (DType::Bf16, DType::Fp8, DType::Bf16),
+            &Extents {
+                span: 0,
+                ..extents(128, 64)
+            }
+        ));
+        assert!(!trtllm_serves(
+            AttentionTactic::Trtllm,
+            10,
+            (DType::F16, DType::Fp8, DType::F16),
             &extents(128, 16)
         ));
         assert!(!trtllm_serves(
