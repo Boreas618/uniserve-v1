@@ -7,6 +7,8 @@ pub mod client;
 pub mod control;
 pub mod hold;
 pub(crate) mod launch;
+mod operations;
+mod protocol;
 
 use anyhow::Context as _;
 use proto::process::{self, downstream, hello, reply, request, upstream};
