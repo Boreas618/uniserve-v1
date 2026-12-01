@@ -579,4 +579,3 @@ pub(super) fn adopted_epoch(
     };
     Ok((record, process))
 }
-

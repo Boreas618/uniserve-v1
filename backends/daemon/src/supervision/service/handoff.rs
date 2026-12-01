@@ -587,4 +587,3 @@ pub(crate) fn resume(
         }
     }
 }
-

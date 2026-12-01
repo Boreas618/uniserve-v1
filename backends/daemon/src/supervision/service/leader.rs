@@ -1469,4 +1469,3 @@ fn target_host(request: &Request) -> Option<&str> {
         Some(request::Kind::Stop(_) | request::Kind::Nodes(_)) | None => None,
     }
 }
-
