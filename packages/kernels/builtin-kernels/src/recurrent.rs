@@ -1018,9 +1018,12 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                     //   1 wave at `2 blk/SM`), `gdn_conv_recurrent_norm_khead_kernel` runs both
                     //   value heads of each key head in one CTA with zero cluster sync, 1x Q/K
                     //   conv1d, and overlapped L2 prefetch of head 1 during head 0 norm/writeback.
-                    // - For register-resident `gdn_conv_recurrent_norm_kernel`, split `V = 128`
-                    //   across `cluster_v = 4` (`float4` vectorized, `64` regs -> `4 blk/SM`)
-                    //   whenever `pairs * 4 <= 2 * sms` (e.g. BS=1..8 -> 32..256 CTAs in 1 wave).
+                    // - For register-resident `gdn_conv_recurrent_norm_kernel`, use `cluster_v = 4`
+                    //   (`64` regs, `0 B` spills) only at tiny batches (`pairs * 8 <= sms`, BS=1..2)
+                    //   where 8-CTA clusters fit without GPC cluster contention; use zero-spill
+                    //   `cluster_v = 2` (`112` regs, `4`-CTA clusters) for mid batches
+                    //   (`pairs * 2 <= sms`, BS=4..8 -> `-24..-36 us` / 30L vs `cv=4`); and
+                    //   `cluster_v = 1` above that up to `2 * sms` (BS=16..32).
                     let sms = usize::try_from(compute::properties()?.multiprocessors)
                         .unwrap_or(1)
                         .max(1);
@@ -1031,8 +1034,10 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                         !use_smem && state_dtype == DType::F32 && group == 2 && pairs > 2 * sms;
                     let cluster_v = if use_smem || use_khead {
                         1usize
-                    } else if pairs * 4 <= 2 * sms && 4 * group <= MAX_CLUSTER {
+                    } else if pairs * 8 <= sms && 4 * group <= MAX_CLUSTER {
                         4usize
+                    } else if pairs * 2 <= sms && 2 * group <= MAX_CLUSTER {
+                        2usize
                     } else {
                         1usize
                     };
