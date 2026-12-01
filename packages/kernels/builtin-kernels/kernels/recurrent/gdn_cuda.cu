@@ -196,6 +196,26 @@ __device__ __forceinline__ float warp_sum(float v) {
   return v;
 }
 
+[[maybe_unused]] __device__ __forceinline__ void pin_before_wait(uint32_t dep, uint64_t never) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      :: "r"(dep), "l"(never)
+      : "memory");
+#else
+  (void)dep; (void)never;
+#endif
+}
+
+[[maybe_unused]] __device__ __forceinline__ void prefetch_l2_bulk(const void* ptr, uint32_t bytes) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" :: "l"(ptr), "r"(bytes));
+#else
+  (void)ptr; (void)bytes;
+#endif
+}
+
 // The element of `state_ptr`, the field's view of the device arena, at which the page at byte
 // offset `page` starts. The page columns hold u64 byte offsets read as `int64_t`: a caller tests
 // `page < 0` (`u64::MAX`, no page) first. Every page is 256-byte aligned, so the division is
@@ -240,6 +260,9 @@ extern "C" __global__ void gdn_recurrent_kernel(
   // The gate constants are model parameters: fetch them while the upstream grid drains.
   const float neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
   const float dt_bias = to_f32(dt_bias_ptr[head]);
+  pin_before_wait(
+      __float_as_uint(neg_exp_a_log) ^ __float_as_uint(dt_bias),
+      reinterpret_cast<uint64_t>(a_log_ptr));
 
   // Before `griddepcontrol.wait` this grid reads only model parameters and writes nothing: the
   // row metadata (offsets, queries, lengths, page columns), Q/K/V and gates, and the recurrent
@@ -756,6 +779,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
       neg_exp_a_log = -expf(to_f32(a_log_ptr[head]));
       dt_bias = to_f32(dt_bias_ptr[head]);
     }
+    pin_before_wait(
+        __float_as_uint(norm_w) ^ __float_as_uint(neg_exp_a_log) ^ __float_as_uint(dt_bias),
+        reinterpret_cast<uint64_t>(norm_weight_ptr));
 
     // Before `griddepcontrol.wait` this grid reads only model parameters and writes nothing: the
     // row metadata (offsets, queries, lengths, page columns), Q/K/V and gates, and the recurrent
@@ -1776,7 +1802,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
             const int64_t mid_tb = (per_token != 0) ? token_pages_ptr[tok_i32] : -1;
             const int64_t mid_ck =
                 (s_meta[2] == s_meta[1] + abs_i + 1) ? checkpoint_pages_ptr[row] : -1;
-            if (mid_tb >= 0) mid_tb_dst = head_base + page_elements(mid_tb) + v_col;
+            if (mid_tb >= 0) mid_tb_dst = state_ptr + static_cast<int64_t>(head) * (kKeyDim * kValueDim) + page_elements(mid_tb) + v_col;
             if (mid_ck >= 0) mid_ck_dst = head_base + page_elements(mid_ck) + v_col;
           }
         }
@@ -2435,13 +2461,10 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
           asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory");
 #endif
         }
-        if (start_init > 0 && ((v_lane & 7) == 0)) {
+        if (start_init > 0 && tid == 0 && (kClusterV == 1 || v_chunk == 0)) {
           const state_t* psrc = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim +
-                                page_elements(page) + v_col;
-#pragma unroll
-          for (int ki = 0; ki < kKPerThread; ++ki) {
-            prefetch_l2(psrc + static_cast<int64_t>(k_base + ki) * kValueDim);
-          }
+                                page_elements(page);
+          prefetch_l2_bulk(psrc, static_cast<uint32_t>(kKeyDim * kValueDim * sizeof(state_t)));
         }
         if (tid == 0) {
           s_pages[0] = page;
@@ -3287,7 +3310,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
 // `cv=1` (`64` state floats/thread) runs at `2 blk/SM` (`0 B` spills on `count <= 4`), while
 // `cv=2` (`32` state floats/thread) and `cv=4` (`16` state floats/thread, `float4` vectorized)
 // run at `4 blk/SM` (`64` regs, `592 CTAs/wave` on GB200).
-extern "C" __global__ void __launch_bounds__(256, (EVOSERVE_CLUSTER_V == 1) ? 2 : 4)
+extern "C" __global__ void __launch_bounds__(256, (EVOSERVE_CLUSTER_V <= 2) ? 2 : 4)
 gdn_conv_recurrent_norm_kernel(
     const elem_t* qkv_ptr,
     const elem_t* __restrict__ conv_weight_ptr,
@@ -3463,15 +3486,12 @@ gdn_conv_recurrent_norm_khead_kernel(
     const int32_t start_init = end - count;
     const int32_t checkpoint = checkpoints_ptr[row];
 
-    // Prefetch head 0's 64 KiB state into L2 while `conv1d` runs.
-    if (start_init > 0 && ((lane & 7) == 0)) {
+    // Fire TMA bulk L2 prefetch for head 0's 64 KiB state while `conv1d` runs.
+    if (start_init > 0 && tid == 0) {
       const state_t* psrc =
           state_ptr + static_cast<int64_t>(key_head * 2) * (kKeyDim * kValueDim) +
-          page_elements(page) + v_col;
-#pragma unroll
-      for (int ki = 0; ki < kKPerWarp; ++ki) {
-        prefetch_l2(psrc + static_cast<int64_t>(k_start + ki) * kValueDim);
-      }
+          page_elements(page);
+      prefetch_l2_bulk(psrc, static_cast<uint32_t>(kKeyDim * kValueDim * sizeof(state_t)));
     }
 
     if (tid == 0) {
@@ -3627,7 +3647,7 @@ gdn_conv_recurrent_norm_khead_kernel(
           if (i + 1 < count) {
             const int64_t mid_tb = s_pages[2 + i];
             const int64_t mid_ck = (s_meta[2] == s_meta[1] + i + 1) ? checkpoint_pages_ptr[row] : -1;
-            if (mid_tb >= 0) mid_tb_dst = head_base + page_elements(mid_tb) + v_col;
+            if (mid_tb >= 0) mid_tb_dst = state_ptr + static_cast<int64_t>(head) * (kKeyDim * kValueDim) + page_elements(mid_tb) + v_col;
             if (mid_ck >= 0 && mid_ck != mid_tb) mid_ck_dst = head_base + page_elements(mid_ck) + v_col;
           }
 #pragma unroll
@@ -3658,15 +3678,12 @@ gdn_conv_recurrent_norm_khead_kernel(
         }
         __syncthreads();
 
-        // Prefetch head 1's 64 KiB state into L2 during head 0's norm & writeback.
-        if (lh == 0 && start_init > 0 && ((lane & 7) == 0)) {
+        // Fire TMA bulk L2 prefetch for head 1's 64 KiB state during head 0's norm & writeback.
+        if (lh == 0 && s_meta[1] > 0 && tid == 0) {
           const state_t* psrc1 =
               state_ptr + static_cast<int64_t>(key_head * 2 + 1) * (kKeyDim * kValueDim) +
-              page_elements(live_p) + v_col;
-#pragma unroll
-          for (int ki = 0; ki < kKPerWarp; ++ki) {
-            prefetch_l2(psrc1 + static_cast<int64_t>(k_start + ki) * kValueDim);
-          }
+              page_elements(live_p);
+          prefetch_l2_bulk(psrc1, static_cast<uint32_t>(kKeyDim * kValueDim * sizeof(state_t)));
         }
 
         {
@@ -3884,7 +3901,7 @@ gdn_conv_recurrent_norm_khead_kernel(
           if (abs_i + 1 < count) {
             const int64_t mid_tb = (per_token != 0) ? token_pages_ptr[tok_i32] : -1;
             const int64_t mid_ck = (s_meta[2] == s_meta[1] + abs_i + 1) ? checkpoint_pages_ptr[row] : -1;
-            if (mid_tb >= 0) mid_tb_dst = head_base + page_elements(mid_tb) + v_col;
+            if (mid_tb >= 0) mid_tb_dst = state_ptr + static_cast<int64_t>(head) * (kKeyDim * kValueDim) + page_elements(mid_tb) + v_col;
             if (mid_ck >= 0 && mid_ck != mid_tb) mid_ck_dst = head_base + page_elements(mid_ck) + v_col;
           }
 #pragma unroll
