@@ -392,6 +392,9 @@ EndsOf(m, env) ==
          [] m.k = "keep" ->
               {End(Outcome("kept"), KeepEffect(env, m))}
               \cup IfEnd([k |-> "keep", host |-> m.host] \in Refusals, "failed", env)
+         \* The leader numbers every engine it starts from the deployment's one counter
+         \* (`EngineControl::launch_number`), so a relaunch starts its engine at a launch no
+         \* engine was started at: one still `absent`, which no engine returns to.
          [] m.k = "relaunch" ->
               IF m.launch \in DOMAIN Relaunch /\ env.eng[Relaunch[m.launch]].life = "absent"
               THEN {End(Started(Relaunch[m.launch]), [env EXCEPT !.eng[Relaunch[m.launch]].life = "serving"])}
