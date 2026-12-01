@@ -40,11 +40,11 @@ use crossbeam_channel::Sender;
 use proto::request::RequestId;
 use storage::runtime::{self, OwnerId};
 
-use super::types::Bounded;
-use super::{Owed, Scheduler};
+use super::super::types::Bounded;
+use super::super::{Owed, Scheduler};
 
 /// A bound the scheduler waits for its region to reach.
-pub(super) struct Bound {
+pub(in crate::scheduler) struct Bound {
     /// The region's arena, by the pool's number.
     arena: u32,
     /// The bound in bytes: units of the arena's part bytes.
@@ -70,7 +70,7 @@ impl Scheduler {
     /// `reply` once it holds no more than them, or at `deadline` ([`Bounded`]). An earlier
     /// bound of the region ends; a region that already holds no more than `units` is answered at
     /// once, and grows to nothing.
-    pub(super) fn bound(
+    pub(in crate::scheduler) fn bound(
         &mut self,
         region: u8,
         units: u32,
@@ -117,7 +117,7 @@ impl Scheduler {
     /// held a place past it left, or the last request that held a place as the bound began (the
     /// only ones that may map a cached block past it). Called as a bound begins, as the pool
     /// frees places and as it answers a resize short of a bound.
-    pub(super) fn approach_bounds(&mut self, freed: bool) {
+    pub(in crate::scheduler) fn approach_bounds(&mut self, freed: bool) {
         if self.bounds.is_empty() {
             return;
         }
@@ -157,7 +157,7 @@ impl Scheduler {
 
     /// A `Resized` stated that arena `arena` takes `bytes`: its bound, when they are within it,
     /// is reached and answered; otherwise the bound waits for the next freed places.
-    pub(super) fn bound_resized(&mut self, arena: u32, bytes: u64) {
+    pub(in crate::scheduler) fn bound_resized(&mut self, arena: u32, bytes: u64) {
         let Some(position) = self.bounds.iter().position(|bound| bound.arena == arena) else {
             return;
         };
@@ -175,7 +175,7 @@ impl Scheduler {
     /// Answers every bound whose deadline passed as held: its region keeps the quota it holds,
     /// and the reply counts the units its pages reach and the running requests that hold pages
     /// past the bound.
-    pub(super) fn expire_bounds(&mut self) {
+    pub(in crate::scheduler) fn expire_bounds(&mut self) {
         let now = Instant::now();
         if self.bounds.iter().all(|bound| bound.deadline > now) {
             return;
@@ -205,7 +205,7 @@ impl Scheduler {
 
     /// Ends the bound of `arena`, or every bound (`None`), answering each with the units its
     /// region holds: a drain, or a new quota of the region, ended it.
-    pub(super) fn end_bounds(&mut self, arena: Option<u32>) {
+    pub(in crate::scheduler) fn end_bounds(&mut self, arena: Option<u32>) {
         let (ended, kept): (Vec<Bound>, Vec<Bound>) = std::mem::take(&mut self.bounds)
             .into_iter()
             .partition(|bound| arena.is_none_or(|arena| bound.arena == arena));
@@ -233,7 +233,7 @@ impl Scheduler {
     }
 
     /// The earliest deadline of a bound still owed.
-    pub(super) fn bounds_due(&self) -> Option<Instant> {
+    pub(in crate::scheduler) fn bounds_due(&self) -> Option<Instant> {
         self.bounds.iter().map(|bound| bound.deadline).min()
     }
 

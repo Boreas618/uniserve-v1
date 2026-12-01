@@ -9,7 +9,7 @@
 //! machine's ([`evoserve_core::serving::Serving::view`], `Requests`' record), and nothing here
 //! decides what a request computes next.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,6 +23,78 @@ use storage::runtime::{GroupId, OwnerId};
 
 use crate::batch::MediaRow;
 use crate::package::Waiting;
+
+/// The requests and shared blocks a scheduler names to the machine and the pool.
+#[derive(Default)]
+pub(super) struct Blocks {
+    /// The identity of each published block by its key, and the key, context class, and
+    /// publication time of each identity.
+    ids: HashMap<Key, usize>,
+    keys: BTreeMap<usize, (Key, u8, Instant)>,
+    next: usize,
+}
+
+impl Blocks {
+    /// The identity of the block published under `key` for context class `class`, given the first
+    /// time it is.
+    pub(super) fn identity(&mut self, key: Key, class: u8) -> usize {
+        if let Some(id) = self.ids.get(&key) {
+            return *id;
+        }
+        let id = self.next;
+        self.next += 1;
+        self.ids.insert(key, id);
+        self.keys.insert(id, (key, class, Instant::now()));
+        id
+    }
+
+    /// The identity of a published block by its key, if currently tracked.
+    pub(super) fn id_of(&self, key: &Key) -> Option<usize> {
+        self.ids.get(key).copied()
+    }
+
+    /// The key of a published block by its identity, if currently tracked.
+    pub(super) fn key_of(&self, id: usize) -> Option<Key> {
+        self.keys.get(&id).map(|(key, ..)| *key)
+    }
+
+    /// The number of published blocks currently tracked.
+    pub(super) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Iterates `(id, key, published_at)` for every published block currently tracked.
+    pub(super) fn iter(&self) -> impl Iterator<Item = (usize, Key, Instant)> + '_ {
+        self.keys
+            .iter()
+            .map(|(&id, &(key, _, published))| (id, key, published))
+    }
+
+    /// The context class recorded for block `id`, if still published.
+    pub(super) fn class_of(&self, id: usize) -> Option<u8> {
+        self.keys.get(&id).map(|&(_, class, _)| class)
+    }
+
+    /// The identities of every block published and not reclaimed.
+    pub(super) fn published(&self) -> Vec<usize> {
+        self.keys.keys().copied().collect()
+    }
+
+    /// The identity and key of every block published and not reclaimed.
+    pub(super) fn published_keys(&self) -> Vec<(usize, Key)> {
+        self.keys
+            .iter()
+            .map(|(&id, (key, ..))| (id, *key))
+            .collect()
+    }
+
+    /// Forgets the block `id`, returning its key.
+    pub(super) fn forget(&mut self, id: usize) -> Option<Key> {
+        let (key, ..) = self.keys.remove(&id)?;
+        self.ids.remove(&key);
+        Some(key)
+    }
+}
 
 /// A group's launched step: the machine's token, the outcome of each row as its part's output
 /// returns, and the parts still running.

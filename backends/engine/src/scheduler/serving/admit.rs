@@ -1,0 +1,837 @@
+//! Arrival, request validation, admission, and step decision (`Scheduler::arrive`, `admit`,
+//! `decide`, SD §3.2, §3.4).
+
+use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU32;
+use std::time::{Duration, Instant};
+
+use evoserve::request::{Request as View, RequestId as ViewId};
+use evoserve::schedule::Group;
+use evoserve_core::decision::Pick;
+use evoserve_core::requests::Stop;
+use evoserve_core::serving::{Answer, Arrival, Input};
+use proto::request::{Event, RejectionKind, RequestId};
+use storage::runtime::{self, OwnerId};
+
+use super::super::Scheduler;
+use super::super::entry::Entry;
+use super::super::package::Fault;
+
+/// The rejection of a waiting request the deployment's schedule named in its `reject`.
+const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
+
+/// The rejection of a request that arrives while the waiting queue is at its bound (SD §7.2).
+const QUEUE_FULL: &str = "scheduler waiting queue is full";
+
+/// The rejection of a waiting request whose prompt no group that serves it can hold, even through
+/// the growth its arenas have outstanding (`docs/architecture.md`, "Recompute preemption").
+const EXCEEDS_CAPACITY: &str = "request exceeds total KV capacity";
+
+/// Arrival and admission (SD §3.2).
+impl Scheduler {
+    /// Queues `input`, a request under the event window `window`, or refuses it: one the
+    /// deployment cannot serve is rejected as invalid, one that arrives while the waiting queue
+    /// is at its bound as overloaded. A warm-up request's events are dropped.
+    pub(in crate::scheduler) fn arrive(
+        &mut self,
+        input: proto::request::Request,
+        window: NonZeroU32,
+        warm_up: bool,
+        conditions: Vec<std::sync::Arc<proto::MappedMedia>>,
+    ) {
+        let id = input.request_id();
+        let trace = input.trace();
+        if trace != 0 {
+            service::span::end(service::span::Stage::Enqueue, trace);
+        }
+        // A request of the daemon that takes the id of a warm-up request the scheduler holds is
+        // a request of its own: it arrives once the warm-up request is forgotten.
+        if !warm_up && self.cache.get(&id).is_some_and(|entry| entry.warm_up) {
+            self.behind_warm_up.push((input, window, conditions));
+            return;
+        }
+        // Every kind of request the daemon routes is matched here: a media request takes the
+        // media path ([`super::media`]).
+        let request = match input {
+            proto::request::Request::Generation(request) => request,
+            proto::request::Request::Media(request) => {
+                self.arrive_media(*request, window, warm_up, conditions);
+                return;
+            }
+        };
+        let mut entry = Entry::new(*request, self.epoch, Instant::now(), window.get(), warm_up);
+        let laid = self.lay_out_images(&mut entry);
+        let refusal = if let Some(drain) = &self.draining {
+            // A drain admits nothing: the request continues elsewhere, having computed nothing.
+            Some(super::super::types::migratable(drain.cause))
+        } else if let Err(message) = laid.and_then(|()| self.validate(&entry)) {
+            Some(Event::Rejected {
+                kind: RejectionKind::Invalid,
+                message,
+            })
+        } else if self
+            .budget
+            .queued
+            .is_some_and(|bound| self.waiting.len() >= bound)
+        {
+            Some(Event::Rejected {
+                kind: RejectionKind::Overloaded,
+                message: QUEUE_FULL.to_owned(),
+            })
+        } else if self.cache.contains_key(&id) {
+            Some(Event::Rejected {
+                kind: RejectionKind::Invalid,
+                message: format!("request {} is served already", id.0),
+            })
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            // The refused request holds no entry: its event takes no other request's credit.
+            if !warm_up {
+                self.send_unheld(id, refusal);
+            }
+            return;
+        }
+        entry.ended = false;
+        self.cache.insert(id, entry);
+        self.waiting.push_back(id);
+    }
+
+    /// Serves `request`, a warm-up request of the engine (SD §3.2), like a request from the daemon
+    /// under an id no request takes, its events dropped.
+    pub(in crate::scheduler) fn warm_up(
+        &mut self,
+        mut request: proto::request::GenerationRequest,
+        window: NonZeroU32,
+    ) {
+        // Warm-up requests take ids from the top of the id space, which the daemon's requests,
+        // numbered from the bottom, never reach.
+        let id = (0..u64::MAX)
+            .map(|offset| RequestId(u64::MAX - offset))
+            .find(|id| !self.cache.contains_key(id));
+        let Some(id) = id else {
+            return;
+        };
+        request.request_id = id;
+        self.arrive(request.into(), window, true, Vec::new());
+    }
+
+    /// Checks a token request against the deployment before it is queued (SD §3.2); the message
+    /// rejects it as invalid. It is refused when no group holds a KV cache, when it fails its own
+    /// validation (`GenerationRequest::validate`), when its images are ones no group encodes or
+    /// no step holds whole, when the groups do not serve a feature it needs, when its
+    /// prompt is empty or no shorter than the longest sequence, and when it needs more than the
+    /// deployment's generation limits allow.
+    fn validate(&self, entry: &Entry) -> Result<(), String> {
+        let request = &entry.input;
+        // A group of a model of no token step (its calls are a media request's) ingests no
+        // prompt.
+        if !self.groups.iter().any(|group| {
+            group.capacity.kv_cache.is_some() && group.capacity.ingest_function().is_some()
+        }) {
+            return Err("generation request requires worker KV resources".to_owned());
+        }
+        if let Err(error) = request.validate() {
+            return Err(format!("invalid generation request: {error:?}"));
+        }
+        self.validate_images(entry)?;
+        if let Err(feature) = self.limits.covers(self.required_features(entry)) {
+            return Err(format!(
+                "generation request requires worker feature `{feature}`, but the worker does \
+                 not support it"
+            ));
+        }
+        if entry.prompt.is_empty() || entry.prompt.len() >= self.max_len {
+            return Err(format!(
+                "a {}-token context does not fit a sequence of at most {} tokens",
+                entry.prompt.len(),
+                self.max_len
+            ));
+        }
+        request
+            .validate_resources(&self.limits)
+            .map_err(|error| format!("invalid generation resource requirements: {error}"))
+    }
+
+    /// The waiting requests the schedule rejects end now; then, unless they contend for the
+    /// slots ([`Scheduler::contended`]), the waiting requests reach the machine in their order
+    /// while a group has a slot ([`Scheduler::enter`]). Contending requests wait for the step's
+    /// decision, which lends them to the schedule and admits those its answer names, in its order
+    /// ([`Scheduler::enter_named`]).
+    pub(in crate::scheduler) fn admit(&mut self) {
+        if self.waiting.is_empty() || self.paused || self.draining.is_some() {
+            return;
+        }
+        self.reject_waiting();
+
+        if self.contended() {
+            // A prompt no group can ever hold still ends now, not when a schedule names it.
+            let ids: Vec<RequestId> = self.waiting.iter().copied().collect();
+            for id in ids {
+                if self.homes(id).is_none() {
+                    self.exceeds_capacity(id);
+                }
+            }
+            return;
+        }
+        while let Some(&id) = self.waiting.front() {
+            if self.enter(id, None) == Entering::Waits {
+                break;
+            }
+        }
+    }
+
+    /// Whether the waiting requests contend for the groups' slots: some slot is free, and fewer
+    /// are free than requests wait. Which of them take the slots is then the schedule's choice,
+    /// as a waiting request's admission is (`docs/configuration.md`, "Schedules"): taking them
+    /// in arrival order would serve a schedule that orders waiting requests otherwise (shortest
+    /// first, by priority) in arrival order whenever the slots bind. With no slot free nothing can
+    /// enter, and the waiting requests are not lent; with a slot for every one, each enters at
+    /// once and computes in the step it arrived for.
+    pub(in crate::scheduler) fn contended(&self) -> bool {
+        let free: usize = (0..self.groups.len())
+            .map(|index| {
+                let held = self.groups[index].held;
+                self.slots(index).saturating_sub(held) as usize
+            })
+            .sum();
+        free > 0 && self.waiting.len() > free
+    }
+
+    /// The waiting requests the decision's answer named, each admitted on the group the answer
+    /// named it on ([`Scheduler::enter`]), in the order of that group's work until the first that
+    /// cannot enter there: no request named later on a group takes the slot or the room an
+    /// earlier one waits for there, while the other groups' admissions go on.
+    pub(in crate::scheduler) fn enter_named(&mut self, named: Vec<(RequestId, usize)>) {
+        let mut blocked: HashSet<usize> = HashSet::new();
+        for (id, group) in named {
+            if blocked.contains(&group) || !self.waiting.contains(&id) {
+                continue;
+            }
+            if self.enter(id, Some(group)) == Entering::Waits {
+                blocked.insert(group);
+            }
+        }
+    }
+
+    /// The groups that may be waiting request `id`'s home, before their slots are counted: the
+    /// groups that serve it and whose arenas hold its prompt's pages, now or through the growth
+    /// they have outstanding ([`Scheduler::reach`]), or, when none does, those whose arenas hold
+    /// them at the size their regions are numbered to (`numbered_bytes`), as a promoted target's
+    /// arena does once it grew into its predecessor's memory, though it holds its first segments
+    /// alone now. `None` for a prompt no serving group can ever hold; an empty list for a
+    /// request no group serves (yet) or one the scheduler no longer holds.
+    fn homes(&self, id: RequestId) -> Option<Vec<usize>> {
+        let caching = self.budget.prefix_caching;
+        let Some((prompt, writes)) = self
+            .cache
+            .get(&id)
+            .map(|entry| (entry.prompt.len(), entry.writes && caching))
+        else {
+            return Some(Vec::new());
+        };
+        let serving: Vec<usize> = (0..self.groups.len())
+            .filter(|&index| self.homes_request(index, id))
+            .collect();
+        let holding: Vec<usize> = serving
+            .iter()
+            .copied()
+            .filter(|&index| self.shortfall(index, prompt, writes).is_none())
+            .collect();
+        let numbered: Vec<usize> = serving
+            .iter()
+            .copied()
+            .filter(|&index| self.numbered_holds(index, prompt, writes))
+            .collect();
+        if !serving.is_empty() && numbered.is_empty() {
+            return None;
+        }
+        // A prompt only the numbered size holds is admitted as one within reach, and waits for
+        // the room or ends with the pool's refusal for size as the growth then stated decides.
+        Some(if holding.is_empty() {
+            numbered
+        } else {
+            holding
+        })
+    }
+
+    /// Takes request `id` out of the waiting queue, where it is most often the first.
+    fn unqueue(&mut self, id: RequestId) {
+        if let Some(position) = self.waiting.iter().position(|waiting| *waiting == id) {
+            self.waiting.remove(position);
+        }
+    }
+
+    /// Rejects waiting request `id` as invalid (`EXCEEDS_CAPACITY`) before any event of its
+    /// scheduling: no group serving it can ever hold its prompt, so it is never scheduled and
+    /// holds no owner. A warm-up request's id is handed to the request behind it.
+    fn exceeds_capacity(&mut self, id: RequestId) {
+        self.unqueue(id);
+        let Some(entry) = self.cache.remove(&id) else {
+            return;
+        };
+        if entry.warm_up {
+            self.arrive_behind_warm_up(id);
+        } else {
+            let rejection = Event::Rejected {
+                kind: RejectionKind::Invalid,
+                message: EXCEEDS_CAPACITY.to_owned(),
+            };
+            self.send_unheld(id, rejection);
+        }
+    }
+
+    /// Waiting request `id` reaches the machine (`Input::Arrived`) on its home: the group `named`
+    /// when given, the schedule's choice, else the token group that holds the fewest requests
+    /// below its slots; either among the groups that may be its home ([`Scheduler::homes`]),
+    /// below its slots, and encoding images for a request with images. A request whose prompt no
+    /// group serving it can ever hold ends rejected ([`Scheduler::exceeds_capacity`]).
+    fn enter(&mut self, id: RequestId, named: Option<usize>) -> Entering {
+        // With a host tier, the first arrival asks the pool for its catalogue
+        // (`Arrival::continues`); the others wait for that answer, so that each finds what an
+        // engine before this one left on the host.
+        if self.lists_first() && !self.listing.is_empty() {
+            return Entering::Waits;
+        }
+        if !self.cache.contains_key(&id) {
+            self.unqueue(id);
+            return Entering::Ended;
+        }
+        let Some(homes) = self.homes(id) else {
+            self.exceeds_capacity(id);
+            return Entering::Ended;
+        };
+        let home = homes
+            .into_iter()
+            .filter(|&index| named.is_none_or(|named| named == index))
+            .filter(|&index| {
+                self.groups[index].held < self.slots(index) && self.hosts_images(index, id)
+            })
+            .min_by_key(|&index| self.groups[index].held);
+        let Some(home) = home else {
+            return Entering::Waits;
+        };
+        self.unqueue(id);
+        // The machine admits a request as it arrives and maps its cached prefix at once
+        // (`Map` before `Admit`): its owner is attached to its home group first, so the
+        // map's `Pin` names it and lands ahead of its first `Grow`.
+        let group = self.groups[home].id();
+        let owner = OwnerId(self.next_owner);
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return Entering::Ended;
+        };
+        self.next_owner += 1;
+        entry.owner = Some((owner, group));
+        // A deployment that caches no prefixes (`kv_cache.prefix_caching = false`) publishes
+        // nothing a request admitted now commits, for the request's whole life.
+        let caching = self.budget.prefix_caching;
+        entry.writes = entry.writes && caching;
+        super::super::spans::admission_begins(entry);
+        self.pair.submit(runtime::Request::Attach { owner, group });
+        let inputs = self.image_inputs(id, home);
+        let Some(entry) = self.cache.get(&id) else {
+            return Entering::Ended;
+        };
+        let eos = self.groups[home].capacity.eos_token_ids.clone();
+        let input = &entry.input;
+        let resumed = input.generated_token_ids.len();
+        let arrival = Arrival {
+            request: id.0,
+            prompt: entry.prompt.clone(),
+            seed: input.sampling.seed.unwrap_or(0),
+            stop: Stop {
+                max_tokens: u32::try_from(input.max_und_tokens.saturating_sub(resumed))
+                    .unwrap_or(u32::MAX),
+                min_tokens: u32::try_from(input.sampling.min_tokens.saturating_sub(resumed))
+                    .unwrap_or(u32::MAX),
+                eos,
+                ignore_eos: input.sampling.ignore_eos,
+            },
+            home: u32::try_from(home).unwrap_or(u32::MAX),
+            params: Vec::new(),
+            inputs,
+            salt: salt(&self.key_root(home), input),
+            // A request whose policy reads no cache, or one that scores its prompt (every
+            // prompt position must be computed to score it), maps no cached prefix; nor does
+            // one admitted while its group's arena has a bound outstanding, so that the
+            // cached blocks past the bound are let go ([`Scheduler::bound`]). While the
+            // deployment caches no prefixes only a migrated request reads the cache: its
+            // prompt holds what another engine generated, whose blocks it continues from.
+            skip_reading_prefix_cache: !input.cache.read
+                || !(caching || input.is_migrated())
+                || input.sampling.prompt_logprobs_requested()
+                || self.bounded(home),
+            // A request whose policy writes no cache, or one admitted while the deployment
+            // caches no prefixes, publishes nothing it commits.
+            no_write: !entry.writes,
+            // A migrated request's prompt holds what another engine generated: its blocks
+            // are in the pool, published through that engine's catalogue.
+            // Until the scheduler first learned the pool's catalogue, a request's blocks may
+            // lie on the host tier from an engine before this one, which it outlives.
+            continues: !input.generated_token_ids.is_empty() || self.lists_first(),
+            // P/D: a request whose prompt a prefill replica computed imports the positions
+            // its lend holds.
+            import: input
+                .lend
+                .as_ref()
+                .map(|lend| (lend.tokens as usize).min(entry.prompt.len())),
+        };
+        self.groups[home].held += 1;
+        self.homes.insert(id, home);
+        self.take(Input::Arrived(arrival));
+        self.perform();
+        Entering::Entered
+    }
+
+    /// The root of the keys of a request homed on group `index`: the page seed of each of the
+    /// group's cache classes (the weights of every rank and the class's page layout,
+    /// `Capacity::seeds`), bound to the numerics the batches compute with now
+    /// ([`crate::batch::numerics::Numerics::key`]), in class order.
+    ///
+    /// The machine's keys cover its version and the request's salt, and its version starts
+    /// over in every engine process, while the buffer pool and its host tier outlive the
+    /// process: rooting the salt here is what keeps a block that other weights, another layout
+    /// or other kernels computed from being found by another epoch sharing the pool's regions.
+    /// Within one process a change of numerics renames every key by the machine's version
+    /// (`Input::Replace`, [`Scheduler::renumber`]).
+    fn key_root(&self, index: usize) -> [u8; 32] {
+        let mut root = storage::key::Digest::new(b"evoserve-block-root");
+        let seeds = &self.groups[index].capacity.seeds;
+        root.number(seeds.len() as u64);
+        for seed in seeds {
+            root.bytes(&self.numerics.key(seed).0);
+        }
+        // A group that states no seed is still keyed by the numerics alone.
+        root.bytes(&self.numerics.0.0);
+        root.finish()
+    }
+
+    /// The requests a group holds at once: its slots, within the deployment's running requests.
+    fn slots(&self, index: usize) -> u32 {
+        let running = u32::try_from(self.config.max_running_requests).unwrap_or(u32::MAX);
+        self.groups[index].capacity.slots.min(running)
+    }
+
+    /// The schedule's `reject`, lent the waiting requests: those it names end as rejected.
+    fn reject_waiting(&mut self) {
+        let ids: Vec<RequestId> = self.waiting.iter().copied().collect();
+        let views = ids.iter().map(|id| View::new(ViewId(id.0), None)).collect();
+        let inputs = self.inputs();
+        self.schedule.serve(inputs);
+        match self.schedule.reject(views) {
+            Ok(rejected) => {
+                for position in rejected {
+                    let Some(&id) = ids.get(position) else {
+                        continue;
+                    };
+                    self.waiting.retain(|waiting| *waiting != id);
+                    self.cache.remove(&id);
+                    let rejection = Event::Rejected {
+                        kind: RejectionKind::Rejected,
+                        message: REJECTED.to_owned(),
+                    };
+                    self.send_event(id, rejection);
+                }
+            }
+            Err(fault) => self.schedule_failed(fault),
+        }
+    }
+}
+
+/// The step's decision (SD §3.4).
+impl Scheduler {
+    /// How long a row of the open answer may wait for the pool's placement before it is set
+    /// aside: one measured step (the longest the served shapes measured), at least a
+    /// millisecond.
+    fn withheld_bound(&self) -> Duration {
+        let micros = self
+            .step_times
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(1_000);
+        Duration::from_micros(micros)
+    }
+
+    /// When the open answer's withheld rows are due to be set aside, on the wall clock the loop
+    /// waits on; `None` while no answer is open or the scheduler is paused.
+    pub(in crate::scheduler) fn withheld_due(&self) -> Option<Instant> {
+        if self.paused {
+            return None;
+        }
+        let left = self.answer_asked.map(|asked| {
+            (asked + self.withheld_bound()).saturating_duration_since(self.clock.now())
+        })?;
+        Some(Instant::now() + left)
+    }
+
+    /// Reads the scheduler's bounds on `clock` from now on.
+    pub fn set_clock(&mut self, clock: super::super::Clock) {
+        self.clock = clock;
+    }
+
+    /// Sets aside each row of the open answer the pool has not placed one step after the
+    /// answer's reservations were asked, while another row of it is placed (`Input::Defer`): the
+    /// placed rows launch without waiting for a placement the pool withholds, and a row set aside
+    /// launches once placed, at a later decision. An answer none of whose rows is placed, such as
+    /// an answer of one row, waits for the pool. The machine sets each row aside once.
+    pub(in crate::scheduler) fn defer_withheld(&mut self) {
+        if !self.serving.deciding() {
+            self.answer_asked = None;
+            return;
+        }
+        let now = self.clock.now();
+        let Some(asked) = self.answer_asked else {
+            self.answer_asked = Some(now);
+            return;
+        };
+        if self.paused || now.duration_since(asked) < self.withheld_bound() {
+            return;
+        }
+        let rows = self.serving.open_rows();
+        if !rows.iter().any(|(_, placed)| *placed) {
+            return;
+        }
+        let mut left_out = 0;
+        for (request, placed) in rows {
+            if !placed {
+                tracing::debug!(request, "a withheld row is set aside from the open answer");
+                self.take(Input::Defer { request });
+                left_out += 1;
+            }
+        }
+        self.count_left_out(left_out);
+        self.perform();
+        if !self.serving.deciding() {
+            self.answer_asked = None;
+        }
+    }
+
+    /// Stamps the answer a decision just opened with the time its reservations were asked; the
+    /// bound of its withheld placements runs from it ([`Scheduler::defer_withheld`]).
+    fn answer_opened(&mut self) {
+        self.answer_asked = self.serving.deciding().then(|| self.clock.now());
+        self.answer_asked_ns = service::span::now();
+    }
+
+    /// Lends the machine's decision to the schedule's `pick`: the ready requests, each on its home
+    /// group, then the preempted ones and the arrivals that contend for the slots
+    /// ([`Scheduler::contended`]) as waiting requests, and the groups with room, each with the
+    /// positions a request can take there ([`Scheduler::room_positions`]), within the step's
+    /// budget. The machine checks the answer for the ready requests (each request on its group,
+    /// within its stated positions and the budget) and refuses one outside the interface as the
+    /// schedule's fault; an accepted answer's reservations leave as `Grow`s. The preempted
+    /// requests the answer names are admitted again in the order it names them
+    /// ([`Scheduler::readmit`]), and the arrivals it names enter the machine in that order on the
+    /// groups it names ([`Scheduler::enter_named`]); both compute from the next step on: the
+    /// schedule orders their admission as it orders any waiting request's.
+    ///
+    /// Whether the schedule was asked: a step that has nothing to decide, or whose machine still
+    /// waits for an earlier answer, asks it nothing.
+    pub(in crate::scheduler) fn decide(&mut self) -> bool {
+        if self.paused || self.serving.deciding() {
+            return false;
+        }
+        self.take(Input::Tick { now: self.step });
+        self.perform();
+        // The rows set aside that the pool placed since launch first, as the open answer of this
+        // decision; the schedule is asked once no answer waits.
+        self.serving.rejoin();
+        self.perform();
+        if self.serving.deciding() {
+            self.answer_opened();
+            return false;
+        }
+        let (requests, groups) = self.serving.candidates();
+        // A request is judged for starvation only while it is ready and a group has room.
+        self.passed_over
+            .retain(|request, _| !groups.is_empty() && requests.contains(&request.0));
+        // The requests the scheduler preempted that wait still: one that ended meanwhile (a
+        // cancellation, a drain) is forgotten.
+        let waiting: HashSet<u64> = self.serving.preempted().into_iter().collect();
+        self.preempted
+            .retain(|request| waiting.contains(&request.0));
+        let mut preempted: Vec<u64> = self.preempted.iter().map(|request| request.0).collect();
+        preempted.sort_unstable();
+        // The arrivals that contend for the slots, in arrival order ([`Scheduler::contended`]):
+        // the answer chooses which enter, as it chooses a preempted request's readmission. A
+        // drain admits nothing.
+        let arrivals: Vec<u64> = if self.draining.is_none() && self.contended() {
+            self.waiting.iter().map(|id| id.0).collect()
+        } else {
+            Vec::new()
+        };
+        if (requests.is_empty() && preempted.is_empty() && arrivals.is_empty()) || groups.is_empty()
+        {
+            return false;
+        }
+        let reached = |serving: &evoserve_core::serving::Serving, id: u64| {
+            serving
+                .view(id)
+                .map(|view| view.computed.saturating_add(view.in_flight))
+        };
+        let before: Vec<(u64, Option<usize>)> = requests
+            .iter()
+            .map(|&id| (id, reached(&self.serving, id)))
+            .collect();
+
+        let inputs = self.inputs();
+        self.schedule.serve(inputs);
+        let budget = self.step_budget();
+        // A pick of a request with images holds its blocks whole (`images::hold_whole`).
+        let reaches = self.reaches(&requests);
+        let tokens = budget.tokens;
+        let homes: HashMap<u64, u32> = requests
+            .iter()
+            .map(|&id| {
+                let home = self.homes.get(&RequestId(id)).copied().unwrap_or(0);
+                (id, u32::try_from(home).unwrap_or(u32::MAX))
+            })
+            .collect();
+        let frees: HashMap<u32, u32> = groups
+            .iter()
+            .map(|&group| (group, self.room_positions(group as usize)))
+            .collect();
+        // A request whose positions are being copied to another group is lent to no decision
+        // until the copy ends.
+        let moving: std::collections::HashSet<u64> = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| entry.moving)
+            .map(|(id, _)| id.0)
+            .collect();
+        let preempted: Vec<u64> = preempted
+            .into_iter()
+            .filter(|id| !moving.contains(id))
+            .collect();
+
+        let schedule = &mut self.schedule;
+        let mut fault = None;
+        let mut moves: Vec<(u64, u32)> = Vec::new();
+        // The preempted requests the answer names, in the order it names them.
+        let mut admitted: Vec<RequestId> = Vec::new();
+        // The arrivals the answer names, in the order it names them, each with the index of the
+        // group it names it on.
+        let mut entering: Vec<(RequestId, usize)> = Vec::new();
+        let started = Instant::now();
+        let (first_batch, called) = (self.next_batch, service::span::now());
+        // The machine lends a decision only while no earlier answer waits.
+        let mut asked = false;
+        self.serving.decide(|requests, groups| {
+            asked = true;
+            let requests: Vec<_> = split(requests)
+                .into_iter()
+                .filter(|(_, id)| !moving.contains(id))
+                .collect();
+            let groups = split(groups);
+            let number = |group: u32| groups.iter().position(|(_, id)| *id == group);
+            // The ready requests at their positions, then the preempted ones and the contending
+            // arrivals after them, holding no group: each waits to be admitted (again), and the
+            // schedule names it as it names any waiting request.
+            let ready = requests.len();
+            let views: Vec<View> = requests
+                .iter()
+                .map(|(_, id)| View::new(ViewId(*id), homes.get(id).and_then(|home| number(*home))))
+                .chain(preempted.iter().map(|&id| View::new(ViewId(id), None)))
+                .chain(arrivals.iter().map(|&id| View::new(ViewId(id), None)))
+                .collect();
+            let lent: Vec<Group> = groups
+                .iter()
+                .enumerate()
+                .map(|(position, (_, id))| {
+                    let running = requests
+                        .iter()
+                        .filter(|(_, request)| homes.get(request) == Some(id))
+                        .map(|(_, request)| View::new(ViewId(*request), Some(position)))
+                        .collect();
+                    Group::new(position, frees.get(id).copied().unwrap_or(0), running)
+                })
+                .collect();
+            match schedule.pick(views, lent, budget) {
+                Ok(answered) => {
+                    // A work naming a preempted request admits it again rather than computing a
+                    // step of the machine's: it leaves the answer, and the request is resumed on
+                    // its own group, whichever group the work names, once the answer is accepted.
+                    // A work naming an arrival leaves the answer too: the arrival enters the
+                    // machine on the group the work names once the answer is accepted, and
+                    // computes from the next step on.
+                    let answered: Vec<(usize, Vec<(usize, NonZeroU32)>)> = answered
+                        .into_iter()
+                        .map(|(group, work)| {
+                            let (work, waiting): (Vec<_>, Vec<_>) =
+                                work.into_iter().partition(|(request, _)| *request < ready);
+                            for (request, _) in waiting {
+                                let position = request - ready;
+                                if let Some(&id) = preempted.get(position) {
+                                    admitted.push(RequestId(id));
+                                } else if let Some(&id) = arrivals.get(position - preempted.len())
+                                    && let Some(&(_, home)) = groups.get(group)
+                                {
+                                    entering.push((RequestId(id), home as usize));
+                                }
+                            }
+                            (group, work)
+                        })
+                        .collect();
+                    // A request the answer places on another group than its own moves there
+                    // first (`Input::MoveGroup`, two phases): this step forms none of its work,
+                    // and its later steps run on that group.
+                    let answered = answered
+                        .into_iter()
+                        .map(|(group, work)| {
+                            let Some(&(_, to)) = groups.get(group) else {
+                                return (group, work);
+                            };
+                            let (stays, leaves): (Vec<_>, Vec<_>) =
+                                work.into_iter().partition(|(request, _)| {
+                                    requests.get(*request).is_none_or(|(_, id)| {
+                                        homes.get(id).is_none_or(|home| *home == to)
+                                    })
+                                });
+                            for (request, _) in leaves {
+                                if let Some(&(_, id)) = requests.get(request) {
+                                    moves.push((id, to));
+                                }
+                            }
+                            (group, stays)
+                        })
+                        .collect();
+                    let ids: Vec<u64> = requests.iter().map(|(_, id)| *id).collect();
+                    let answered = super::super::images::hold_whole(answered, &ids, &reaches, tokens);
+                    answer(requests, groups, answered)
+                }
+                Err(error) => {
+                    fault = Some(error);
+                    Vec::new()
+                }
+            }
+        });
+        self.ledger.add(super::super::cost::Operation::Decide, 1, started);
+        let answered = service::span::now();
+        // The machine refuses an answer outside the interface whole, as the schedule's fault
+        // (`Output::Fault`, counted when performed): the admissions it named are refused with it.
+        let refusals = self.stats.schedule_refusals;
+        let accepted = fault.is_none();
+        match fault {
+            Some(fault) => self.schedule_failed(fault),
+            None => self.schedule.decided(),
+        }
+        self.perform();
+        self.answer_opened();
+        super::super::spans::scheduled(first_batch..self.next_batch, called, answered);
+        if accepted && self.stats.schedule_refusals == refusals {
+            self.readmit(admitted);
+            self.enter_named(entering);
+        }
+
+        // A request the decision reserved positions for (or admitted) made progress; one it
+        // passed over keeps the instant since which every decision has.
+        let now = Instant::now();
+        for (id, reached_before) in before {
+            if reached(&self.serving, id) != reached_before {
+                self.passed_over.remove(&RequestId(id));
+            } else {
+                self.passed_over.entry(RequestId(id)).or_insert(now);
+            }
+        }
+        self.judge_starvation(now);
+        for (request, group) in moves {
+            if self
+                .cache
+                .get(&RequestId(request))
+                .is_some_and(|entry| !entry.moving && entry.lent.is_none())
+            {
+                self.take(Input::MoveGroup { request, group });
+                self.perform();
+            }
+        }
+        asked
+    }
+
+    /// The starvation bound (`starvation_timeout`): a ready request every decision has passed
+    /// over, while a group had room, for longer than the bound is the serving schedule's fault
+    /// (`Fault::Stalled`): a schedule on trial rolls back, and a committed one is unregistered, so
+    /// that the schedule it covered (the built-in `arrival`) decides from the next step. Every
+    /// request's clock starts over under it.
+    fn judge_starvation(&mut self, now: Instant) {
+        let timeout = self.config.starvation_timeout;
+        let starved = self
+            .passed_over
+            .iter()
+            .filter(|(_, since)| now.saturating_duration_since(**since) > timeout)
+            .map(|(id, _)| *id)
+            .min_by_key(|id| id.0);
+        if let Some(id) = starved {
+            self.passed_over.clear();
+            self.schedule_failed(Fault::Stalled(id));
+        }
+    }
+}
+
+
+/// What became of a waiting request offered to the machine ([`Scheduler::enter`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Entering {
+    /// It reached the machine on its home.
+    Entered,
+    /// It left the queue without reaching the machine: rejected, or no longer held.
+    Ended,
+    /// It waits: no group it may call home has a slot (or the room) for it now, or the first
+    /// listing of the pool's catalogue is still owed.
+    Waits,
+}
+
+/// The isolation key a request's blocks are named under (`Arrival::salt`): `root`, what the
+/// bytes of its blocks follow from besides its tokens ([`Scheduler::key_root`]), then its
+/// client's cache isolation key and the weight adapter it computes under. Every key the machine
+/// names covers it, so a block computed by other weights, in another page layout or by other
+/// kernels is never found, nor one of another tenant or another adapter.
+fn salt(root: &[u8; 32], input: &proto::request::GenerationRequest) -> Vec<u8> {
+    let mut salt = Vec::with_capacity(root.len() + 18);
+    salt.extend_from_slice(root);
+    if let Some(key) = input.cache.isolation_key {
+        salt.push(1);
+        salt.extend_from_slice(&key.to_le_bytes());
+    }
+    if input.adapter != 0 {
+        salt.push(2);
+        salt.extend_from_slice(&input.adapter.to_le_bytes());
+    }
+    salt
+}
+
+/// The candidates a decision lent, each with its pick.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the base lends the machine's candidates to the schedule package as views at their \
+              positions, and maps the package's positions back to the picks"
+)]
+fn split<T>(candidates: evoserve_core::decision::Candidates<'_, T>) -> Vec<(Pick<'_, T>, T)> {
+    candidates.split()
+}
+
+/// The schedule's answer by positions, as the machine's answer of picks: a position answered twice
+/// or of no candidate is left out (the stub refuses both before they get here).
+fn answer<'s>(
+    requests: Vec<(Pick<'s, u64>, u64)>,
+    groups: Vec<(Pick<'s, u32>, u32)>,
+    answered: Vec<(usize, Vec<(usize, NonZeroU32)>)>,
+) -> Answer<'s> {
+    let mut requests: Vec<Option<Pick<'s, u64>>> =
+        requests.into_iter().map(|(pick, _)| Some(pick)).collect();
+    let mut groups: Vec<Option<Pick<'s, u32>>> =
+        groups.into_iter().map(|(pick, _)| Some(pick)).collect();
+    answered
+        .into_iter()
+        .filter_map(|(group, work)| {
+            let group = groups.get_mut(group)?.take()?;
+            let work = work
+                .into_iter()
+                .filter_map(|(request, tokens)| Some((requests.get_mut(request)?.take()?, tokens)))
+                .collect();
+            Some((group, work))
+        })
+        .collect()
+}

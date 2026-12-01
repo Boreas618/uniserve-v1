@@ -1,6 +1,9 @@
 //! Shared scheduler protocol types, executor trait, error/message/output enums, step budget,
 //! clock conversion, buffer-pool request overlap helpers, and doorbell relay.
 
+#[cfg(test)]
+pub(crate) mod tests;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroUsize;

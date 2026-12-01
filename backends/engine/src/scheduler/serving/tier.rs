@@ -1,0 +1,732 @@
+//! Host-tier prefix caching: listing, loading, storing, demotion, and tail-copy completion.
+
+use std::collections::{HashMap, HashSet};
+
+use evoserve_core::contexts::KeyForm;
+use evoserve_core::serving::{Input, Load, Store};
+use proto::request::RequestId;
+use storage::Key;
+use storage::runtime::{self, Completion, OwnerId};
+
+use super::super::Scheduler;
+use super::{Loading, StoreEnd};
+
+impl Scheduler {
+    /// The pool's listing of the blocks it holds, the answer to the oldest `List` the machine
+    /// asked: the blocks usable in that list's group, each by the identity the scheduler names
+    /// its key by, its context and its key's form (a snapshot of an overwritten class, a tail
+    /// where it holds fewer positions than a block, else by content or by prefix as its context
+    /// is declared). A refusal lists nothing; the request is admitted either way.
+    ///
+    /// The listing of a scheduler that serves again after a drain ([`Scheduler::lists_first`])
+    /// also corrects what the machine knows: each block of the group the machine knows and the
+    /// pool no longer lists as held (another session evicted it meanwhile) is forgotten before
+    /// the request is admitted, keeping its host copy when the tier holds one (`Demote`;
+    /// `Reclaim` otherwise), without an eviction, as a map's miss forgets what it found gone.
+    /// A block still committing is not yet listed and is kept.
+    pub(super) fn listed(&mut self, completion: Completion) -> bool {
+        let Some(list) = self.listing.pop_front() else {
+            return false;
+        };
+        let relist = std::mem::take(&mut self.relist);
+        let mut blocks = Vec::new();
+        let mut tiered = Vec::new();
+        let mut held_keys = std::collections::HashSet::new();
+        let listing = matches!(completion, Completion::Listing { .. });
+        if let Completion::Listing { keys } = completion {
+            let bit = 1u64.checked_shl(list.group()).unwrap_or(0);
+            let decls = self.serving.contexts().decls().to_vec();
+            for (key, class, tokens, _, held, hosts) in keys {
+                // A block the host tier holds and the group can load, of a class with a host
+                // tier, is learned as the tier's, whether or not the group's device holds it
+                // too: once the device copy leaves, the host copy still serves the prefix. A
+                // tail is never stored there. A host copy is not offered for storing again.
+                let loadable = hosts & bit != 0
+                    && self.hosted.contains(&class)
+                    && usize::from(tokens) >= self.block_size;
+                if let (true, Some(context)) =
+                    (loadable, self.contexts.iter().position(|of| *of == class))
+                {
+                    let form = if decls.get(context).is_some_and(|decl| decl.by_content) {
+                        KeyForm::Content
+                    } else {
+                        KeyForm::Prefix
+                    };
+                    tiered.push((evoserve_core::key::Key(key.0), context, form));
+                    self.offered.insert(key);
+                }
+                if held & bit == 0 {
+                    continue;
+                }
+                held_keys.insert(key);
+                let Some(context) = self.contexts.iter().position(|of| *of == class) else {
+                    continue;
+                };
+                let form = if self.overwritten.contains(&class) {
+                    KeyForm::Snapshot
+                } else if usize::from(tokens) < self.block_size {
+                    KeyForm::Tail
+                } else if decls.get(context).is_some_and(|decl| decl.by_content) {
+                    KeyForm::Content
+                } else {
+                    KeyForm::Prefix
+                };
+                let digest = evoserve_core::key::Key(key.0);
+                blocks.push((self.blocks.identity(key, class), digest, context, form));
+            }
+        }
+        if relist && listing {
+            self.forget_unlisted(list.group() as usize, &held_keys);
+        }
+        let first = !self.listed_once || relist;
+        self.listed_once = true;
+        self.take(list.listed(blocks, tiered));
+        self.perform();
+        first
+    }
+
+    /// The machine forgets each block of group `group` it knows by an identity whose key the
+    /// pool's listing does not hold there (`held`) and that no commit of this scheduler still
+    /// waits for: its host copy is kept when the tier holds one (`Demote`), else it is reclaimed
+    /// (`Reclaim`), without an eviction of a key the pool no longer holds.
+    fn forget_unlisted(&mut self, group: usize, held: &std::collections::HashSet<Key>) {
+        let tier: std::collections::HashSet<evoserve_core::key::Key> = self
+            .serving
+            .contexts()
+            .tier_blocks()
+            .into_iter()
+            .map(|(digest, _)| digest)
+            .collect();
+        let gone: Vec<(usize, evoserve_core::key::Key)> = self
+            .serving
+            .contexts()
+            .shared_blocks(group)
+            .into_iter()
+            .filter_map(|(digest, shared)| shared.id.map(|id| (id, digest)))
+            .filter(|(_, digest)| {
+                let key = Key(digest.0);
+                !held.contains(&key) && !self.committing(&key)
+            })
+            .collect();
+        if !gone.is_empty() {
+            tracing::info!(
+                group,
+                forgotten = gone.len(),
+                "blocks the machine knows are no longer in the pool after a drain: the machine                  forgets them"
+            );
+        }
+        for (block, digest) in gone {
+            self.vanished.insert(block);
+            if tier.contains(&digest) {
+                self.take(Input::Demote { block });
+            } else {
+                self.take(Input::Reclaim { block });
+            }
+        }
+    }
+
+    /// Whether an arrival asks the pool for its catalogue before any other does: with a host
+    /// tier, which outlives the engines, until the scheduler first learned the catalogue; and
+    /// after a drain, until the scheduler learned the catalogue again.
+    pub(super) fn lists_first(&self) -> bool {
+        self.relist || (!self.hosted.is_empty() && !self.listed_once)
+    }
+
+    /// `Load`: the host tier's blocks a waiting request's start reaches are copied into its
+    /// owner's pages at their positions, a `Load` per block; once every one is answered the
+    /// machine learns the identities of those loaded (`Load::loaded`) and admits the request,
+    /// whose map finds those positions filled. The load waits its turn behind the loads the
+    /// machine gave before it ([`Scheduler::start_loads`]).
+    pub(super) fn load(&mut self, load: Load) {
+        self.loads_waiting.push_back(load);
+        self.start_loads();
+    }
+
+    /// Starts the waiting loads in the machine's order while the next one's group has room for
+    /// its request's record ([`Scheduler::spare_positions`]), or holds no running request and
+    /// no load under way; the first that does not start waits, and those behind it with it, as
+    /// preempted requests resume ([`Scheduler::readmit`]).
+    ///
+    /// A request waiting for its loads holds the pages placed for them while it is no running
+    /// request. Loads started side by side into room for one of them would each hold part of
+    /// it, and a load that finds a running request holding the room would take it from a
+    /// request that runs. So a load starts only into the room its group's running requests and
+    /// loads under way do not still need; a load short of room anyway (a running request grew
+    /// into it) gives way to its group's shortage in the schedule's order like a running request
+    /// ([`Scheduler::relieve`]).
+    pub(in crate::scheduler) fn start_loads(&mut self) {
+        while let Some(load) = self.loads_waiting.front() {
+            let id = RequestId(load.request());
+            let owner = self
+                .cache
+                .get(&id)
+                .and_then(|entry| entry.owner)
+                .map(|(owner, _)| owner);
+            let home = self.homes.get(&id).copied();
+            let (Some(owner), Some(home)) = (owner, home) else {
+                // The request has no owner to load into: nothing is loaded.
+                let Some(load) = self.loads_waiting.pop_front() else {
+                    break;
+                };
+                self.take(load.loaded(Vec::new()));
+                self.perform();
+                continue;
+            };
+            // No load starts in a step whose decision found its group short.
+            if self.shortages.contains(&home) {
+                return;
+            }
+            let busy = self.loading_in(home).next().is_some()
+                || self.homes.iter().any(|(request, group)| {
+                    *group == home && self.serving.view(request.0).is_some()
+                });
+            if busy && self.spare_positions(home) < self.waiting_record(id) {
+                return;
+            }
+            let Some(load) = self.loads_waiting.pop_front() else {
+                break;
+            };
+            self.begin_load(load, owner);
+        }
+    }
+
+    /// Asks the pool for every block of `load` into `owner`'s pages.
+    fn begin_load(&mut self, load: Load, owner: OwnerId) {
+        let mut blocks = Vec::new();
+        for (context, index, digest) in load.blocks() {
+            let Some(&class) = self.contexts.get(*context) else {
+                continue;
+            };
+            let at = self.position(class, *index);
+            let key = Key(digest.0);
+            self.pair.submit(runtime::Request::Load {
+                owner,
+                class,
+                at,
+                keys: vec![key],
+            });
+            blocks.push((class, at, key, None));
+        }
+        if blocks.is_empty() {
+            self.take(load.loaded(Vec::new()));
+            self.perform();
+            return;
+        }
+        self.loading.push(Loading {
+            load,
+            owner,
+            blocks,
+            short: Vec::new(),
+            yielding: false,
+            unfilled: Vec::new(),
+        });
+    }
+
+    /// The pool found no room for the pages of `owner`'s block at `(class, at)` that a `Load`
+    /// fills. The block waits, unanswered, while the request's group is relieved as for a
+    /// prompt's reservation through the load's last block ([`Scheduler::relieve`]: cached
+    /// blocks no request holds are reclaimed first, and the group's requests, this one among
+    /// them, give way in the schedule's order): a load is the prompt's own positions, whose
+    /// pages the request takes either way, and loading every block the host holds keeps what
+    /// the request finds cached independent of the device's occupancy. A block of a load that
+    /// gives way is not loaded.
+    pub(super) fn load_short(&mut self, owner: OwnerId, class: u8, at: u32) {
+        let Some(position) = self
+            .loading
+            .iter()
+            .position(|loading| loading.owner == owner)
+        else {
+            return;
+        };
+        let loading = &mut self.loading[position];
+        let Some(index) = loading
+            .blocks
+            .iter()
+            .position(|block| block.0 == class && block.1 == at && block.3.is_none())
+        else {
+            return;
+        };
+        if loading.yielding {
+            loading.blocks[index].3 = Some(false);
+            if loading.blocks.iter().all(|block| block.3.is_some()) {
+                self.finish_load(position);
+            }
+            return;
+        }
+        // The load's blocks the pool finds short in one turn are relieved once, for all it
+        // lacks: the relief asked for the first frees the room the next ones wait for, until
+        // they are asked again ([`Scheduler::load_room`]).
+        let relieved = !loading.short.is_empty();
+        if !loading.short.contains(&index) {
+            loading.short.push(index);
+        }
+        if relieved {
+            return;
+        }
+        let id = RequestId(loading.load.request());
+        let last = loading
+            .blocks
+            .iter()
+            .map(|block| block.1)
+            .max()
+            .unwrap_or(at);
+        let top = (last as usize + 1).saturating_mul(self.block_size.max(1));
+        let group = self
+            .cache
+            .get(&id)
+            .and_then(|entry| entry.owner)
+            .and_then(|(_, group)| self.group_index(group));
+        if let Some(group) = group {
+            self.relieve(
+                id,
+                group,
+                top,
+                HashMap::new(),
+                "short of room for a host load",
+            );
+        }
+    }
+
+    /// Room returned to the pool (an eviction, a release, a detach or an arena's resize): the
+    /// blocks whose loads found none are asked again.
+    pub(super) fn load_room(&mut self) {
+        let mut loads = Vec::new();
+        for loading in &mut self.loading {
+            for index in std::mem::take(&mut loading.short) {
+                let (class, at, key, _) = loading.blocks[index];
+                loads.push(runtime::Request::Load {
+                    owner: loading.owner,
+                    class,
+                    at,
+                    keys: vec![key],
+                });
+            }
+        }
+        for load in loads {
+            self.pair.submit(load);
+        }
+        self.start_loads();
+    }
+
+    /// The pool's answer to a block's `Load` of `owner`, at `(class, at)`: loaded (`Some`), the
+    /// owner's pages filled with it (`Some(true)`) or the device holding it already
+    /// (`Some(false)`), or not loaded (`None`). A `Load` whose blocks are all answered ends
+    /// ([`Scheduler::finish_load`]).
+    pub(super) fn loaded(&mut self, owner: OwnerId, class: u8, at: u32, loaded: Option<bool>) {
+        let ok = loaded.is_some();
+        let Some(position) = self.loading.iter().position(|loading| {
+            loading.owner == owner
+                && loading
+                    .blocks
+                    .iter()
+                    .any(|block| block.0 == class && block.1 == at && block.3.is_none())
+        }) else {
+            return;
+        };
+        let loading = &mut self.loading[position];
+        if let Some(index) = loading
+            .blocks
+            .iter()
+            .position(|block| block.0 == class && block.1 == at && block.3.is_none())
+        {
+            loading.blocks[index].3 = Some(ok);
+            if loaded == Some(false) {
+                loading.unfilled.push(index);
+            }
+        }
+        if loading.blocks.iter().any(|block| block.3.is_none()) {
+            return;
+        }
+        self.finish_load(position);
+    }
+
+    /// Follows the copy of a tail an admission clones: the pool answers the `Clone` (request
+    /// `number`) with the copy its workers carry out with the next batch of the copy's group
+    /// (a batch of no rows when the group forms none: the request it fills forms no step
+    /// meanwhile), and their `Finish` of that copy with `Cloned` once the owner's pages hold the
+    /// tail; the request forms steps from then on.
+    ///
+    /// A refusal (the pool no longer holds the tail under its key), or a copy that failed or was
+    /// given up at its bound, leaves the request's prefix without the positions the machine
+    /// mapped there: the tail is a miss, as a block another session evicted is for a pin
+    /// ([`Scheduler::map_settled`]). The request, which formed no step meanwhile, is preempted,
+    /// the machine forgets the tail (keeping its host copy when the tier holds one), and the
+    /// request is resumed from the blocks its group still caches, computing the tail's positions
+    /// again on this engine. A refused tail took no page of the owner's, so its positions are
+    /// not released. Only a request the machine cannot preempt, or a tail it does not know,
+    /// ends as migratable, to compute its prefix where the daemon submits it again.
+    pub(in crate::scheduler) fn copied(
+        &mut self,
+        number: runtime::RequestId,
+        request: Option<&runtime::Request>,
+        completion: &Completion,
+    ) {
+        self.store_copied(number, request, completion);
+        let (tail, refused, failed) = match (request, completion) {
+            (
+                Some(runtime::Request::Clone {
+                    owner,
+                    class,
+                    at,
+                    key,
+                }),
+                Completion::Copy { group, .. },
+            ) => {
+                self.cloning.insert(number.0, (*owner, *class, *at, *key));
+                self.pending_carriers.insert(*group);
+                return;
+            }
+            (
+                Some(runtime::Request::Clone {
+                    owner,
+                    class,
+                    at,
+                    key,
+                }),
+                Completion::Refused { cause },
+            ) => (
+                (*owner, *class, *at, *key),
+                true,
+                Some(format!(
+                    "the buffer pool refused the request's tail: {cause:?}"
+                )),
+            ),
+            (Some(runtime::Request::Finish { copy, .. }), completion) => {
+                let Some(tail) = self.cloning.remove(&copy.0) else {
+                    return;
+                };
+                let failed = (*completion != Completion::Cloned)
+                    .then(|| format!("the copy of the request's tail ended {completion:?}"));
+                (tail, false, failed)
+            }
+            _ => return,
+        };
+        let (owner, class, at, key) = tail;
+        let Some(id) = self.request_of(owner) else {
+            return;
+        };
+        let held = self.cache.get_mut(&id).is_some_and(|entry| {
+            entry.pins = entry.pins.saturating_sub(1);
+            entry.unanswered = entry.unanswered.saturating_sub(1);
+            entry.pins > 0
+        });
+        let Some(message) = failed else {
+            if !held {
+                self.release_held(id);
+            }
+            return;
+        };
+
+        // The tail is a miss the request computes here, settled with the rest of its map.
+        let block = self.blocks.id_of(&key);
+        let missed = self.cache.get(&id).is_some_and(|entry| entry.missed);
+        match block {
+            Some(block) if !missed && self.serving.preemptible().contains(&id.0) => {
+                tracing::warn!(
+                    request = id.0,
+                    %message,
+                    "a request's tail is a miss: it computes the tail again"
+                );
+                // A refused clone took no page at the tail's position; a copy given up holds
+                // the page it was filling, which the preemption releases.
+                let unpinned = if refused { at.saturating_add(1) } else { at };
+                if let Some(entry) = self.cache.get_mut(&id) {
+                    entry.missing.push((class, at, unpinned, vec![block]));
+                }
+                self.map_settled(owner);
+            }
+            _ => {
+                self.migrate_away(id, message);
+                self.perform();
+            }
+        }
+    }
+
+    /// Ends request `id`, a copy for which failed (`message`), as migratable: the machine ends it
+    /// as cancelled, and its terminal tells the daemon to submit it again.
+    fn migrate_away(&mut self, id: RequestId, message: String) {
+        tracing::warn!(request = id.0, %message, "a request's copy failed: it migrates");
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.terminal.get_or_insert(super::super::types::migratable(
+                proto::request::MigrationCause::Transfer,
+            ));
+        }
+        self.take(Input::Cancelled { request: id.0 });
+    }
+
+    /// Follows the host tier's stores: the pool answers a `Store` with the copy its workers carry
+    /// out with the next batch of the group (a batch of no rows when the group forms none: a
+    /// stopping engine's last blocks are copied all the same), whose `Finish` is answered `Stored`
+    /// once the host holds them; with `Stored` at once when it copies nothing (the host holds the
+    /// block already, another store fills it, or the pool holds no device copy to store); or with
+    /// a refusal, or `Shortage` when the host region has no room. Every answer ends the store of
+    /// each key it names: a key the host then holds answers the machine's `Store` of it, one the
+    /// pool copied nothing for answers none and is not offered again, and one refused, short of
+    /// room or whose copy failed answers none and may be offered again.
+    pub(super) fn store_copied(
+        &mut self,
+        number: runtime::RequestId,
+        request: Option<&runtime::Request>,
+        completion: &Completion,
+    ) {
+        match (request, completion) {
+            // A host-tier block's load into a waiting request's owner: copied by the group's
+            // workers with their next batch, its `Finish` answered `Loaded` once the owner's
+            // pages hold it.
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                Completion::Copy { group, .. },
+            ) => {
+                self.load_copies.insert(number.0, (*owner, *class, *at));
+                self.pending_carriers.insert(*group);
+            }
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                Completion::Loaded,
+            ) => self.loaded(*owner, *class, *at, Some(false)),
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                Completion::Shortage { .. },
+            ) => self.load_short(*owner, *class, *at),
+            (
+                Some(runtime::Request::Load {
+                    owner, class, at, ..
+                }),
+                Completion::Refused { .. } | Completion::Done,
+            ) => self.loaded(*owner, *class, *at, None),
+            (Some(runtime::Request::Evict { .. }), Completion::Evicted { keys })
+                if !keys.is_empty() =>
+            {
+                self.load_room();
+            }
+            (
+                Some(
+                    runtime::Request::Release { .. }
+                    | runtime::Request::Detach { .. }
+                    | runtime::Request::Resize { .. },
+                ),
+                Completion::Done | Completion::Resized { .. },
+            ) => self.load_room(),
+            (Some(runtime::Request::Finish { copy, .. }), completion)
+                if self.load_copies.contains_key(&copy.0) =>
+            {
+                if let Some((owner, class, at)) = self.load_copies.remove(&copy.0) {
+                    let ok = matches!(completion, Completion::Loaded | Completion::Duplicate);
+                    self.loaded(owner, class, at, ok.then_some(true));
+                }
+            }
+            (
+                Some(runtime::Request::Store { keys, .. }),
+                Completion::Copy {
+                    group,
+                    keys: copied,
+                    ..
+                },
+            ) => {
+                if copied.len() < keys.len() {
+                    let copied_set: HashSet<Key> = copied.iter().copied().collect();
+                    let skipped: Vec<(Key, StoreEnd)> = keys
+                        .iter()
+                        .filter(|key| !copied_set.contains(key))
+                        .map(|key| (*key, StoreEnd::Skipped))
+                        .collect();
+                    self.stored(skipped);
+                }
+                self.store_copies.insert(number.0, copied.clone());
+                self.pending_carriers.insert(*group);
+            }
+            // Answered at once, the store copied nothing but the keys it names.
+            (Some(runtime::Request::Store { keys, .. }), Completion::Stored { keys: held }) => {
+                let held_set: HashSet<Key> = held.iter().copied().collect();
+                self.stored(keys.iter().map(|key| {
+                    let end = if held_set.contains(key) {
+                        StoreEnd::Held
+                    } else {
+                        StoreEnd::Skipped
+                    };
+                    (*key, end)
+                }));
+            }
+            // A refusal, a host region short of room, or any other answer ends the store
+            // without a copy.
+            (Some(runtime::Request::Store { keys, .. }), _) => {
+                self.stored(keys.iter().map(|key| (*key, StoreEnd::Failed)));
+            }
+            (Some(runtime::Request::Finish { copy, .. }), completion) => {
+                // The answer to a store's `Finish` names no key: the copy's are those of its
+                // `Store`.
+                if let Some(keys) = self.store_copies.remove(&copy.0) {
+                    let end = if matches!(completion, Completion::Stored { .. }) {
+                        StoreEnd::Held
+                    } else {
+                        StoreEnd::Failed
+                    };
+                    self.stored(keys.into_iter().map(|key| (key, end)));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The stores of `ended`'s keys ended as each states: the host holds a key's copy and the
+    /// machine's `Store` of it is answered, or the store ended without one and the `Store` is
+    /// dropped (its key offered again later only after a failure). A `Demote` whose stores all
+    /// ended is replied to with the blocks it demoted, and a drain no store holds back any more
+    /// is responded to.
+    pub(super) fn stored(&mut self, ended: impl IntoIterator<Item = (Key, StoreEnd)>) {
+        for (key, end) in ended {
+            if let Some((group, bytes)) = self.store_key_bytes.remove(&key)
+                && let Some(in_flight) = self.store_bytes_in_flight.get_mut(&group)
+            {
+                *in_flight = in_flight.saturating_sub(bytes);
+                if *in_flight == 0 {
+                    self.store_bytes_in_flight.remove(&group);
+                }
+            }
+            let Some(store) = self.storing.remove(&key) else {
+                continue;
+            };
+            match end {
+                StoreEnd::Held => self.take(store.stored()),
+                StoreEnd::Skipped => {}
+                StoreEnd::Failed => {
+                    self.offered.remove(&key);
+                }
+            }
+            if let Some((_, pending, demoted)) = self.demoting.as_mut()
+                && pending.remove(&key)
+                && end == StoreEnd::Held
+            {
+                *demoted += 1;
+            }
+        }
+        // The reclaimed blocks whose stores ended give their device pages back now.
+        if !self.behind_stores.is_empty() {
+            let storing = &self.storing;
+            let (waiting, ended): (Vec<storage::Key>, Vec<storage::Key>) =
+                std::mem::take(&mut self.behind_stores)
+                    .into_iter()
+                    .partition(|key| storing.contains_key(key));
+            self.behind_stores = waiting;
+            if !ended.is_empty() {
+                self.pair.submit_evicts(ended);
+            }
+        }
+        self.perform();
+        self.reply_to_demote();
+        self.respond_to_drain();
+    }
+
+    /// Replies to the `Demote` under way once every store it issued ended.
+    pub(in crate::scheduler) fn reply_to_demote(&mut self) {
+        if self
+            .demoting
+            .as_ref()
+            .is_some_and(|(_, pending, _)| pending.is_empty())
+            && let Some((reply, _, demoted)) = self.demoting.take()
+        {
+            let _ = reply.send(demoted);
+        }
+    }
+
+    /// `Store`: queues the block for a `copy_budget`-paced host-tier `Request::Store` wave grouped
+    /// by `(group, class)` ([`Scheduler::flush_stores`]).
+    pub(super) fn store(&mut self, store: Store) {
+        let key = Key(store.digest().0);
+        // The machine names a group by its index among the scheduler's groups.
+        let Some(group) = usize::try_from(store.group())
+            .ok()
+            .and_then(|index| self.groups.get(index))
+            .map(|group| group.id())
+        else {
+            return;
+        };
+        let class = self.blocks.class_of(store.block()).unwrap_or(0);
+        if let Some((_, pending, _)) = self.demoting.as_mut() {
+            pending.insert(key);
+        }
+        self.storing.insert(key, store);
+        self.pending_stores
+            .entry((group, class))
+            .or_default()
+            .push_back(key);
+    }
+
+    /// Submits batched `Request::Store` waves within each group's remaining `copy_budget` so
+    /// copies start immediately on the next batch instead of queueing thousands of individual
+    /// `Store` requests whose copy timeouts expire while waiting behind `copy_budget`.
+    pub(in crate::scheduler) fn flush_stores(&mut self) {
+        /// Upper bound on keys per batched `Request::Store` wave so a near-full host tier only
+        /// rejects at most one modest wave on shortage.
+        const MAX_STORE_WAVE_KEYS: usize = 64;
+
+        if self.pending_stores.is_empty() {
+            return;
+        }
+        let max_ring_keys = self.pair.max_store_keys();
+        let buckets: Vec<(runtime::GroupId, u8)> = self.pending_stores.keys().copied().collect();
+        for (group, class) in buckets {
+            let block_bytes = self.class_block_bytes(class).max(1);
+            let in_flight = self.store_bytes_in_flight.get(&group).copied().unwrap_or(0);
+            let remaining = self.budget.copy_budget.saturating_sub(in_flight);
+            let by_budget = if in_flight == 0 {
+                usize::try_from(remaining / block_bytes)
+                    .unwrap_or(usize::MAX)
+                    .max(1)
+            } else {
+                usize::try_from(remaining / block_bytes).unwrap_or(usize::MAX)
+            };
+            let limit = by_budget.min(max_ring_keys).min(MAX_STORE_WAVE_KEYS);
+            if limit == 0 {
+                continue;
+            }
+            let mut keys = Vec::with_capacity(limit);
+            let empty = if let Some(queue) = self.pending_stores.get_mut(&(group, class)) {
+                while keys.len() < limit {
+                    let Some(key) = queue.pop_front() else {
+                        break;
+                    };
+                    keys.push(key);
+                }
+                queue.is_empty()
+            } else {
+                true
+            };
+            if empty {
+                self.pending_stores.remove(&(group, class));
+            }
+            if !keys.is_empty() {
+                let wave_bytes = (keys.len() as u64).saturating_mul(block_bytes);
+                for &key in &keys {
+                    self.store_key_bytes.insert(key, (group, block_bytes));
+                }
+                let entry = self.store_bytes_in_flight.entry(group).or_default();
+                *entry = entry.saturating_add(wave_bytes);
+                self.pair.submit(runtime::Request::Store {
+                    group,
+                    keys,
+                    tier: runtime::Medium::Host,
+                });
+            }
+        }
+    }
+
+    /// Total device bytes of one block of context class `class`.
+    fn class_block_bytes(&self, class: u8) -> u64 {
+        self.layout_classes
+            .get(usize::from(class))
+            .map_or(0, |class| {
+                class
+                    .pages
+                    .iter()
+                    .map(|&(bytes, _)| bytes)
+                    .fold(0u64, u64::saturating_add)
+            })
+    }
+}
