@@ -4,18 +4,25 @@
 //! The greedy step of an FP32 chain (`markov_argmax`) runs fused on Blackwell for up to 64 rows
 //! (`markov_argmax_sm100.cu`: the correction's product streamed through `tcgen05` beside the base
 //! logits, no correction in memory), and otherwise over the correction materialized by a gather
-//! of the previous tokens' embeddings and one product (`markov_argmax.cu`). Every other step is a
-//! Triton program of `dspark.py`.
+//! of the previous tokens' embeddings and one product (`markov_argmax.cu`). The whole greedy chain
+//! of a step (`markov_chain`) runs as one persistent kernel a rank on Blackwell NVSwitch
+//! (`markov_chain.cu`: every depth's step and its reduction over the ranks in one launch), and
+//! otherwise as one greedy step and one reduction a depth. Every other step is a Triton program
+//! of `dspark.py`.
 
-use evoserve::compute::{self, Arg, Grid, Source, Value};
+use evoserve::compute::{self, Arg, Grid, Source, Value, collective};
 use evoserve::kernel::{Kernel, Op, call};
+use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, kernel_file, register};
 use layers::ops::{
     BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs, Gemm, GemmArgs, IndexSelect,
-    IndexSelectArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovCorrect, MarkovCorrectArgs,
-    MarkovSample, MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs,
+    IndexSelectArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovChain, MarkovChainArgs, MarkovCorrect,
+    MarkovCorrectArgs, MarkovSample, MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs,
+    ReduceArgmax, ReduceArgmaxArgs,
 };
+
+use crate::core::{Buffer, multicast_capable};
 
 /// The drafter's block (`speculative/dspark.py`).
 const DRAFT_BLOCK: Source = Source::Triton {
@@ -68,6 +75,38 @@ const MARKOV_ARGMAX_SM100: Source = Source::Cuda {
     ],
     module: "markov_argmax_sm100_build",
 };
+
+/// The whole greedy chain in one persistent kernel a rank (`speculative/markov_chain.cu`), with
+/// the NVSwitch Lamport round it shares with `all_reduce_argmax` (`collective/lamport.cuh`).
+const MARKOV_CHAIN: Source = Source::Cuda {
+    files: &[
+        kernel_file!("markov_chain_build.py", "speculative/markov_chain_build.py"),
+        kernel_file!("markov_chain.cu", "speculative/markov_chain.cu"),
+        kernel_file!("markov_chain.h", "speculative/markov_chain.h"),
+        kernel_file!("lamport.cuh", "collective/lamport.cuh"),
+    ],
+    module: "markov_chain_build",
+};
+
+/// `speculative/markov_chain.cu`'s buffer (`Fill::Zero`): 2-parity epoch-tagged 64-bit keys
+/// `[parity 2][depth 8][row 64][rank 8]` (`64 KiB`), and rank-local per-depth sequence counters,
+/// CTA arrival counters, and combine maxima (`4608 B`).
+const MARKOV_CHAIN_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/markov_chain_v2",
+    bytes: 2 * 8 * 64 * 8 * 8,
+    local_bytes: 256 + 8 * 64 * 8 + 256,
+};
+
+/// The ranks the fused chain reduces over (its epoch-tagged lanes are built for 2, 4 or 8).
+const CHAIN_RANKS: [usize; 3] = [2, 4, 8];
+
+/// The maximum depths and vocabulary size supported by the 15-bit-epoch / 17-bit-index packed key.
+const CHAIN_MAX_DEPTHS: usize = 8;
+const CHAIN_MAX_VOCAB: usize = 1 << 17;
+
+/// The 128-column head tiles one CTA of the fused chain keeps resident: a shard of up to twice
+/// the multiprocessors' tiles runs in one co-resident wave.
+const CHAIN_TILES_PER_CTA: usize = 2;
 
 /// The greedy step over a materialized correction, one cubin a kernel.
 const MARKOV_ARGMAX: Source = Source::Cuda {
@@ -200,7 +239,10 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
             let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
             let module = compute::module(
                 MARKOV_ARGMAX_SM100,
-                &[("kernel", Value::Text(MarkovArgmax::NAME))],
+                &[
+                    ("kernel", Value::Text(MarkovArgmax::NAME)),
+                    ("rounded", Value::Bool(a.rounded != 0)),
+                ],
             )?;
             return compute::launch(
                 &module,
@@ -236,13 +278,25 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
         call::<Gemm>(GemmArgs::nxk(&latent, a.head, &mut correction))?;
         drop(latent);
 
+        let rounded = a.rounded != 0;
         let parts = argmax_parts(rows, a.columns)?;
-        let kernel =
-            |name: &'static str| compute::module(MARKOV_ARGMAX, &[("KERNEL", Value::Text(name))]);
+        let kernel = |name: &'static str, uses_rounded: bool| {
+            if uses_rounded {
+                compute::module(
+                    MARKOV_ARGMAX,
+                    &[
+                        ("KERNEL", Value::Text(name)),
+                        ("rounded", Value::Bool(rounded)),
+                    ],
+                )
+            } else {
+                compute::module(MARKOV_ARGMAX, &[("KERNEL", Value::Text(name))])
+            }
+        };
         if parts > 1 {
             let mut partial = Tensor::temporary(&[rows, parts, 2], DType::I32);
             compute::launch(
-                &kernel("evoserve_markov_local_argmax_part")?,
+                &kernel("evoserve_markov_local_argmax_part", true)?,
                 Grid {
                     blocks: [rows, parts, 1],
                 },
@@ -259,13 +313,13 @@ impl Kernel<MarkovArgmax> for MarkovGreedy {
                 ],
             )?;
             return compute::launch(
-                &kernel("evoserve_markov_reduce_parts")?,
+                &kernel("evoserve_markov_reduce_parts", false)?,
                 Grid::linear(rows),
                 &mut [Arg::Read(&partial), Arg::Write(a.best), Arg::from(parts)],
             );
         }
         compute::launch(
-            &kernel("evoserve_markov_local_argmax")?,
+            &kernel("evoserve_markov_local_argmax", true)?,
             Grid::linear(rows),
             &mut [
                 Arg::Read(a.base),
@@ -330,6 +384,7 @@ impl Kernel<MarkovCorrect> for MarkovCorrection {
                 ("BLOCK_M", Value::from(block_m)),
                 ("BLOCK_N", Value::from(block_n)),
                 ("BLOCK_K", Value::from(block_k.min(rank))),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(4)),
             ],
         )?;
@@ -406,6 +461,7 @@ impl Kernel<MarkovSample> for MarkovDraw {
                 ("row_stride", INTEGER),
                 ("KEEPS", Value::Bool(keeps)),
                 ("BLOCK", Value::from(SAMPLE_BLOCK)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(8)),
             ],
         )?;
@@ -469,6 +525,7 @@ impl Kernel<MarkovShardDraw> for ShardDraw {
                 ("columns", INTEGER),
                 ("first", INTEGER),
                 ("BLOCK", Value::from(SAMPLE_BLOCK)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(8)),
             ],
         )?;
@@ -580,6 +637,7 @@ impl Kernel<DraftBlock> for Block {
                 ("DRAWS", Value::from(uniforms)),
                 ("VERIFY", Value::Bool(verify)),
                 ("SCAN", Value::from(SCAN)),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(1)),
             ],
         )?;
@@ -662,6 +720,7 @@ impl Kernel<BlockSlots> for Slots {
                 ("page", INTEGER),
                 ("width", INTEGER),
                 ("WIDTH", Value::from(width.next_power_of_two())),
+                ("PDL", Value::Bool(true)),
                 ("num_warps", Value::Integer(1)),
             ],
         )?;
@@ -682,8 +741,141 @@ impl Kernel<BlockSlots> for Slots {
     }
 }
 
+/// `markov_chain`: one persistent kernel a rank where the device reaches its peers through
+/// NVSwitch multicast and the chain fits it (Blackwell, rank 256, up to 64 rows, a shard of up to
+/// twice the multiprocessors' 128-column tiles, 2, 4 or 8 ranks), otherwise one
+/// [`MarkovArgmax`] step and one reduction of its pairs over the axis a depth.
+struct Chain;
+
+impl Kernel<MarkovChain> for Chain {
+    fn launch(&self, a: MarkovChainArgs<'_>) -> Result<()> {
+        const NAME: &str = MarkovChain::NAME;
+        let rows = a.anchors.len();
+        let stride = a.base.width();
+        let rank = a.embed.width();
+        let vocabulary = a.embed.len();
+        operand(NAME, "the embeddings", a.embed, DType::Bf16)?;
+        operand(NAME, "the head rows", a.head, DType::Bf16)?;
+        operand(NAME, "the base logits", a.base, DType::F32)?;
+        operand(NAME, "the anchors", a.anchors, DType::U32)?;
+        operand(NAME, "the drafts", a.drafts, DType::U32)?;
+        if a.drafts.shape() != [rows, a.depths]
+            || a.base.len() < rows * a.depths
+            || a.columns > stride
+            || a.columns > a.head.len()
+            || a.head.width() != rank
+        {
+            return Err(Error::new(format!(
+                "{NAME}: drafts {:?} of {rows} rows and {} depths over base logits {:?}, \
+                 {} held columns and a head of {:?}",
+                a.drafts.shape(),
+                a.depths,
+                a.base.shape(),
+                a.columns,
+                a.head.shape()
+            )));
+        }
+        if rows == 0 || a.depths == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("{NAME}: unknown axis {}", a.axis)))?;
+
+        // The buffer is reserved whenever the device could run the fused chain, whatever the
+        // call's rows, so every forward of the model reserves alike.
+        let fused = is_sm100()? && multicast_capable()? && CHAIN_RANKS.contains(&a.ranks);
+        let buffer = match fused {
+            true => MARKOV_CHAIN_BUFFER.reserve(axis)?,
+            false => None,
+        };
+        let fits = rows <= FUSED_ROWS
+            && rank == FUSED_RANK
+            && a.depths <= CHAIN_MAX_DEPTHS
+            && vocabulary <= CHAIN_MAX_VOCAB
+            && a.first + a.columns <= CHAIN_MAX_VOCAB
+            && a.columns > 0
+            && a.columns.div_ceil(128) <= CHAIN_TILES_PER_CTA * multiprocessors()?;
+        if let Some(mut buffer) = buffer.filter(|_| fits) {
+            let module = compute::module(MARKOV_CHAIN, &[])?;
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
+            return collective::launch(
+                axis,
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.embed),
+                    Arg::Read(a.anchors),
+                    Arg::Read(a.head),
+                    Arg::Read(a.base),
+                    Arg::Write(a.drafts),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
+                    Arg::from(rows),
+                    Arg::from(stride),
+                    Arg::from(a.columns),
+                    Arg::from(a.first),
+                    Arg::from(a.depths),
+                    Arg::from(vocabulary),
+                    Arg::from(a.rounded),
+                ],
+            );
+        }
+
+        // One step and one reduction a depth, each depth's drafts a row of `[depths, rows]`
+        // written into `drafts` transposed at the end.
+        let by_depth = Tensor::temporary(&[a.depths, rows], DType::U32);
+        for depth in 0..a.depths {
+            let mut best = Tensor::temporary(&[rows, 2], DType::I32);
+            let before;
+            let prev = match depth {
+                0 => a.anchors,
+                _ => {
+                    before = by_depth.narrow(0, depth - 1, 1)?.reshape(&[rows])?;
+                    &before
+                }
+            };
+            call::<MarkovArgmax>(MarkovArgmaxArgs {
+                embed: a.embed,
+                prev,
+                head: a.head,
+                base: a.base,
+                best: &mut best,
+                columns: a.columns,
+                first: a.first,
+                depth,
+                depths: a.depths,
+                rounded: a.rounded,
+            })?;
+            let gathered;
+            let all = match a.ranks {
+                0 | 1 => &best,
+                ranks => {
+                    let mut all = Tensor::temporary(&[rows, 2 * ranks], DType::I32);
+                    collective::all_gather(axis, &best, &mut all)?;
+                    gathered = all;
+                    &gathered
+                }
+            };
+            let mut tokens = by_depth.narrow(0, depth, 1)?.reshape(&[rows])?;
+            call::<ReduceArgmax>(ReduceArgmaxArgs {
+                all_best: all,
+                out_tok: &mut tokens,
+                ranks: a.ranks.max(1),
+                vocab: vocabulary,
+            })?;
+        }
+        crate::triton::copy(&by_depth.transpose(0, 1)?, a.drafts)
+    }
+}
+
 pub(crate) fn register() {
     register::kernel::<MarkovArgmax>("", MarkovGreedy);
+    register::kernel::<MarkovChain>("", Chain);
     register::kernel::<MarkovCorrect>("", MarkovCorrection);
     register::kernel::<MarkovSample>("", MarkovDraw);
     register::kernel::<MarkovShardDraw>("", ShardDraw);

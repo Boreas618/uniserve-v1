@@ -20,13 +20,14 @@
 //! at row `r · depths + d`, `stride` the shard's padded width.
 
 operator! {
-    /// The greedy step of a chain whose step type is FP32, fused: each row's largest corrected
-    /// logit on the rank's shard, `best` `[rows, 2]` I32 holding its value's bits and its global
-    /// token id (the lowest among equals), which the ranks reduce (`ReduceArgmax`).
+    /// The greedy step of a Markov chain, fused: each row's largest corrected logit on the rank's
+    /// shard, `best` `[rows, 2]` I32 holding its value's bits and its global token id (the lowest
+    /// among equals), which the ranks reduce (`ReduceArgmax`).
     ///
     /// `embed` `[vocabulary, r]` and `head` `[columns, r]` are BF16, `prev` `[rows]` U32 the
     /// tokens drafted at the depth before, `base` the base logits; `columns` is the shard's held
     /// columns, `first` its first token id, `depth` the depth and `depths` the depths of `base`.
+    /// `rounded` is 1 for a BF16 step (`bf16(bf16(base) + bf16(bias))`) and 0 for an FP32 step.
     MarkovArgmax, MarkovArgmaxArgs = "markov_argmax" {
         embed: read,
         prev: read,
@@ -37,6 +38,30 @@ operator! {
         first: integer,
         depth: integer,
         depths: integer,
+        rounded: integer,
+    }
+}
+
+operator! {
+    /// The whole greedy Markov chain over `depths` depths, reduced over the ranks of `axis`:
+    /// `drafts` `[rows, depths]` U32, row `r`'s draft at depth `d` the largest corrected logit
+    /// over every rank's shard (the lowest token among equals) with depth `d − 1`'s draft (the
+    /// row's anchor in `anchors` `[rows]` U32 at depth 0) as the previous token, as `depths`
+    /// [`MarkovArgmax`] steps each followed by a reduction of their pairs over `axis` compute it.
+    /// `ranks` is the ranks of `axis` the vocabulary is split over; the other operands are
+    /// [`MarkovArgmax`]'s.
+    MarkovChain, MarkovChainArgs = "markov_chain" {
+        axis: integer,
+        embed: read,
+        anchors: read,
+        head: read,
+        base: read,
+        drafts: write,
+        columns: integer,
+        first: integer,
+        depths: integer,
+        ranks: integer,
+        rounded: integer,
     }
 }
 

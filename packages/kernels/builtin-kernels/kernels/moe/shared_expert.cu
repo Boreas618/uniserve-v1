@@ -24,7 +24,9 @@
 // keeps `__ldg`.
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <math.h>
 #include <stdint.h>
 
 namespace {
@@ -218,6 +220,20 @@ __device__ __forceinline__ void ldmatrix_x2(
     asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
                  : "=r"(r0), "=r"(r1)
                  : "r"(addr));
+}
+
+__device__ __forceinline__ uint4 relu2_u4(uint4 uv) {
+    const __nv_bfloat162* u2 = reinterpret_cast<const __nv_bfloat162*>(&uv);
+    uint4 out;
+    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 uf = __bfloat1622float2(u2[i]);
+        const float r0 = uf.x > 0.0f ? uf.x : 0.0f;
+        const float r1 = uf.y > 0.0f ? uf.y : 0.0f;
+        o2[i] = __floats2bfloat162_rn(r0 * r0, r1 * r1);
+    }
+    return out;
 }
 
 // 4-warp (128-thread, 2x2 warp grid) double-buffered `cp.async` BF16 Tensor-Core fused shared
@@ -1121,4 +1137,892 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert
     combine_shared_expert_mma_impl<64, 64, 64>(
         gate, up, router_gate, weight, products, expanded_to_permuted, route_weights, out,
         tokens, k, n, top, gate_stride, up_stride, router_gate_stride);
+}
+
+namespace {
+
+template <int kWarps>
+__device__ __forceinline__ float combine_block_reduce_sum(float local_sum,
+                                                          float* __restrict__ s_warp, int warp,
+                                                          int lane) {
+    float v = local_sum;
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, offset);
+    }
+    if (lane == 0) {
+        s_warp[warp] = v;
+    }
+    __syncthreads();
+    float total = s_warp[lane & (kWarps - 1)];
+#pragma unroll
+    for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
+        total += __shfl_xor_sync(0xffffffffu, total, offset);
+    }
+    return total;
+}
+
+// Vectorized 1-CTA-per-token Blackwell PDL per-expert-normed MoE combine.
+// Warp 0 compacts each token's EP-active routes once, then all threads process only active
+// routes with 128-bit `uint4`/`float4` transfers and double-buffered `s_warp[2][kWarps]` so each
+// route needs only a single `__syncthreads()`. `kChunks = 2` at `kWarps = 16` keeps <= 64 regs
+// (2 CTAs/SM) for `hidden <= 8192`.
+template <int kWarps, int kChunks>
+__device__ __forceinline__ void combine_normed_impl(
+    const __nv_bfloat16* products,
+    const int32_t* expanded,
+    const float* weights,
+    const int32_t* tile_to_expert,
+    const float* __restrict__ norm,
+    __nv_bfloat16* out,
+    int32_t tokens,
+    int32_t hidden,
+    int32_t top,
+    int32_t tile,
+    int32_t held,
+    float eps) {
+    constexpr int kMaxTop = 32;
+    constexpr int kStride = kWarps * 32 * 8;
+    const int32_t token = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t warp = tid >> 5;
+    const int32_t lane = tid & 31;
+
+    // `norm` (`[held, hidden]` F32) is an immutable model weight, so warm its rows into L2 (one
+    // 128-byte cache line = 32 floats per thread) while the preceding routed GEMM finishes. Cap at
+    // `held <= 64` (<= 2 MiB at `hidden = 8192`) so non-EP ranks do not over-prefetch cold experts.
+    if (held <= 64 && token < held && token < tokens) {
+        for (int32_t e = token; e < held; e += tokens) {
+            for (int32_t col = tid << 5; col < hidden; col += kWarps * 32 * 32) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                    norm + static_cast<int64_t>(e) * hidden + col));
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (token < tokens) {
+        __shared__ int32_t s_row[kMaxTop];
+        __shared__ int32_t s_expert[kMaxTop];
+        __shared__ float s_weight[kMaxTop];
+        __shared__ int32_t s_count;
+        __shared__ float s_warp[2][kWarps];
+
+        if (warp == 0) {
+            const int64_t base = static_cast<int64_t>(token) * top;
+            const int32_t row = (lane < top) ? expanded[base + lane] : -1;
+            const unsigned active = __ballot_sync(0xffffffffu, row >= 0);
+            if (row >= 0) {
+                const int pos = __popc(active & ((1u << lane) - 1u));
+                const bool pow2 = (tile & (tile - 1)) == 0;
+                const int32_t tile_idx = pow2 ? (row >> (__ffs(tile) - 1)) : (row / tile);
+                s_row[pos] = row;
+                s_expert[pos] = tile_to_expert[tile_idx];
+                s_weight[pos] = weights[base + lane];
+            }
+            if (lane == 0) {
+                s_count = __popc(active);
+            }
+        }
+        __syncthreads();
+
+        const int32_t count = s_count;
+        if (count == 0) {
+            const uint4 zeros = make_uint4(0u, 0u, 0u, 0u);
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < hidden) {
+                    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) =
+                        zeros;
+                }
+            }
+        } else if (count == 1) {
+            const int64_t row_base = static_cast<int64_t>(s_row[0]) * hidden;
+            const int64_t exp_base = static_cast<int64_t>(s_expert[0]) * hidden;
+            const float w = s_weight[0];
+            const float inv_hidden = 1.0f / static_cast<float>(hidden);
+
+            float x[kChunks][8];
+            float ss = 0.0f;
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < hidden) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(products + row_base + col);
+                    const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float2 xf = __bfloat1622float2(x2[i]);
+                        x[c][2 * i + 0] = xf.x;
+                        x[c][2 * i + 1] = xf.y;
+                        ss = fmaf(xf.x, xf.x, ss);
+                        ss = fmaf(xf.y, xf.y, ss);
+                    }
+                }
+            }
+            const float inv = rsqrtf(
+                combine_block_reduce_sum<kWarps>(ss, s_warp[0], warp, lane) * inv_hidden + eps);
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < hidden) {
+                    const float* g_ptr = norm + exp_base + col;
+                    const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
+                    const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
+                    const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+                    uint4 packed;
+                    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&packed);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const float r0 = fmaf(
+                            __bfloat162float(__float2bfloat16_rn(x[c][2 * i + 0] * inv * g[2 * i + 0])),
+                            w, 0.0f);
+                        const float r1 = fmaf(
+                            __bfloat162float(__float2bfloat16_rn(x[c][2 * i + 1] * inv * g[2 * i + 1])),
+                            w, 0.0f);
+                        o2[i] = __floats2bfloat162_rn(r0, r1);
+                    }
+                    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) =
+                        packed;
+                }
+            }
+        } else {
+            float total[kChunks][8];
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    total[c][i] = 0.0f;
+                }
+            }
+            const float inv_hidden = 1.0f / static_cast<float>(hidden);
+
+            for (int32_t idx = 0; idx < count; ++idx) {
+                const int64_t row_base = static_cast<int64_t>(s_row[idx]) * hidden;
+                const int64_t exp_base = static_cast<int64_t>(s_expert[idx]) * hidden;
+                const float w = s_weight[idx];
+
+                float x[kChunks][8];
+                float ss = 0.0f;
+#pragma unroll
+                for (int c = 0; c < kChunks; ++c) {
+                    const int32_t col = c * kStride + (tid << 3);
+                    if (col < hidden) {
+                        const uint4 xv = *reinterpret_cast<const uint4*>(products + row_base + col);
+                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float2 xf = __bfloat1622float2(x2[i]);
+                            x[c][2 * i + 0] = xf.x;
+                            x[c][2 * i + 1] = xf.y;
+                            ss = fmaf(xf.x, xf.x, ss);
+                            ss = fmaf(xf.y, xf.y, ss);
+                        }
+                    }
+                }
+                const float inv = rsqrtf(
+                    combine_block_reduce_sum<kWarps>(ss, s_warp[idx & 1], warp, lane) *
+                        inv_hidden +
+                    eps);
+#pragma unroll
+                for (int c = 0; c < kChunks; ++c) {
+                    const int32_t col = c * kStride + (tid << 3);
+                    if (col < hidden) {
+                        const float* g_ptr = norm + exp_base + col;
+                        const float4 g0 = __ldg(reinterpret_cast<const float4*>(g_ptr));
+                        const float4 g1 = __ldg(reinterpret_cast<const float4*>(g_ptr + 4));
+                        const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float routed =
+                                __bfloat162float(__float2bfloat16_rn(x[c][i] * inv * g[i]));
+                            total[c][i] = fmaf(routed, w, total[c][i]);
+                        }
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int c = 0; c < kChunks; ++c) {
+                const int32_t col = c * kStride + (tid << 3);
+                if (col < hidden) {
+                    uint4 packed;
+                    __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&packed);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        o2[i] = __floats2bfloat162_rn(total[c][2 * i + 0], total[c][2 * i + 1]);
+                    }
+                    *reinterpret_cast<uint4*>(out + static_cast<int64_t>(token) * hidden + col) =
+                        packed;
+                }
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+}  // namespace
+
+#define EVOSERVE_DEFINE_COMBINE_NORMED(NAME, WARPS, CHUNKS)                                \
+    extern "C" __global__ void __launch_bounds__((WARPS) * 32) NAME(                       \
+        const __nv_bfloat16* products,                                                     \
+        const int32_t* expanded,                                                           \
+        const float* weights,                                                              \
+        const int32_t* tile_to_expert,                                                     \
+        const float* __restrict__ norm,                                                    \
+        __nv_bfloat16* out,                                                                \
+        int32_t tokens,                                                                    \
+        int32_t hidden,                                                                    \
+        int32_t top,                                                                       \
+        int32_t tile,                                                                      \
+        int32_t held,                                                                      \
+        float eps) {                                                                       \
+        combine_normed_impl<(WARPS), (CHUNKS)>(                                            \
+            products, expanded, weights, tile_to_expert, norm, out, tokens, hidden, top,   \
+            tile, held, eps);                                                              \
+    }
+
+EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w8_bf16, 8, 1)
+EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w16_bf16, 16, 1)
+EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w16c2_bf16, 16, 2)
+
+#undef EVOSERVE_DEFINE_COMBINE_NORMED
+
+namespace {
+
+// Encodes 8 BF16 elements (one 4-lane quarter of a 32-element MX block) to E4M3 codes and
+// returns the block's UE8M0 biased exponent. Every lane of a warp must call this function
+// uniformly so `__shfl_xor_sync` stays convergent when `columns` is not a multiple of 256.
+__device__ __forceinline__ void mxfp8_encode_vec8_bf16(
+    const __nv_bfloat16* x,
+    uint8_t* codes,
+    uint8_t* scales,
+    int32_t row,
+    int32_t col,
+    int32_t columns,
+    int64_t x_stride,
+    bool active) {
+    float xf[8];
+    float local_max = 0.0f;
+    if (active) {
+        const uint4 xv = *reinterpret_cast<const uint4*>(
+            x + static_cast<int64_t>(row) * x_stride + col);
+        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 pair = __bfloat1622float2(x2[i]);
+            xf[2 * i + 0] = pair.x;
+            xf[2 * i + 1] = pair.y;
+            local_max = fmaxf(local_max, fabsf(pair.x));
+            local_max = fmaxf(local_max, fabsf(pair.y));
+        }
+    }
+
+    float blk_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+    blk_max = fmaxf(blk_max, __shfl_xor_sync(0xffffffffu, blk_max, 2));
+
+    if (!active) {
+        return;
+    }
+
+    const float s = blk_max * (1.0f / 448.0f);
+    const uint32_t bits = __float_as_uint(s);
+    uint32_t exponent = (bits >> 23) & 0xFFu;
+    const uint32_t mantissa = bits & 0x7FFFFFu;
+    exponent = (exponent > 0u) ? (exponent + (mantissa != 0u ? 1u : 0u))
+                               : (mantissa > 0x400000u ? 1u : 0u);
+    if (exponent > 254u) {
+        exponent = 254u;
+    }
+    const float inv =
+        (exponent > 0u) ? __uint_as_float((254u - exponent) << 23) : 0.0f;
+
+    uint16_t fp8_pairs[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 scaled = make_float2(xf[2 * i + 0] * inv, xf[2 * i + 1] * inv);
+        fp8_pairs[i] = static_cast<uint16_t>(
+            __nv_cvt_float2_to_fp8x2(scaled, __NV_SATFINITE, __NV_E4M3));
+    }
+    uint2 out_u2;
+    out_u2.x = static_cast<uint32_t>(fp8_pairs[0]) |
+               (static_cast<uint32_t>(fp8_pairs[1]) << 16);
+    out_u2.y = static_cast<uint32_t>(fp8_pairs[2]) |
+               (static_cast<uint32_t>(fp8_pairs[3]) << 16);
+    *reinterpret_cast<uint2*>(codes + static_cast<int64_t>(row) * columns + col) = out_u2;
+
+    if ((static_cast<int32_t>(threadIdx.x) & 3) == 0) {
+        scales[static_cast<int64_t>(row) * (columns >> 5) + (col >> 5)] =
+            static_cast<uint8_t>(exponent);
+    }
+}
+
+__device__ __forceinline__ int32_t sort_tiles_of(int32_t count, int32_t tile_tokens) {
+    return (count + tile_tokens - 1) / tile_tokens;
+}
+
+}  // namespace
+
+// Vectorized zero-barrier Blackwell PDL MXFP8 row encoder (4 lanes per 32-element MX block,
+// 256 threads = 2048 BF16 elements per CTA).
+extern "C" __global__ void __launch_bounds__(256) evoserve_mxfp8_rows_bf16(
+    const __nv_bfloat16* x,
+    uint8_t* codes,
+    uint8_t* scales,
+    int32_t rows,
+    int32_t columns,
+    int32_t x_stride) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t col = static_cast<int32_t>(blockIdx.y) * 2048 +
+                        static_cast<int32_t>(threadIdx.x) * 8;
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    mxfp8_encode_vec8_bf16(
+        x, codes, scales, row, col, columns, static_cast<int64_t>(x_stride),
+        row < rows && col < columns);
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// Fused 1-launch Blackwell PDL routing sort + BF16 -> MXFP8 row encoder (`grid = 1 + tokens`,
+// `block = 1024`).
+//
+// - `blockIdx.x == 0`: runs the single-block routing sort (`tokens * top <= 8192`,
+//   `local_experts <= 256`), caching each thread's `<= 8` local expert ids in registers across
+//   the count and place passes, using odd-padded `warp_counts` rows (zero bank conflicts), a
+//   single-warp tile scan when `local_experts <= 32`, and 16-byte `int4` padding stores.
+// - `blockIdx.x = 1..tokens`: encodes live BF16 activation row `blockIdx.x - 1` into MXFP8
+//   (`x_codes`, `x_scales`) in parallel on the SMs the single-block sort otherwise leaves idle.
+extern "C" __global__ void __launch_bounds__(1024) evoserve_sort_mxfp8_bf16(
+    const int32_t* ids,
+    const int32_t* live_tokens,
+    const __nv_bfloat16* hidden,
+    int32_t* tile_to_expert,
+    int32_t* tile_to_limit,
+    int32_t* expanded_to_permuted,
+    int32_t* permuted_to_expanded,
+    int32_t* permuted_to_token,
+    int32_t* total_padded_tokens,
+    int32_t* num_non_exiting_tiles,
+    uint8_t* x_codes,
+    uint8_t* x_scales,
+    int32_t tokens,
+    int32_t top,
+    int32_t local_experts,
+    int32_t local_offset,
+    int32_t tile_tokens,
+    int32_t columns,
+    int64_t x_stride) {
+    constexpr int kThreads = 1024;
+    constexpr int kWarps = 32;
+    constexpr int kCachedMax = 8;
+    constexpr unsigned kAll = 0xffffffffu;
+
+    extern __shared__ uint16_t shared_u16[];
+    const int stride = ((local_experts & 1) == 0) ? (local_experts + 1) : local_experts;
+    const int wc_elems = ((kWarps * stride) + 1) & ~1;
+    uint16_t* warp_counts = shared_u16;
+    int32_t* totals = reinterpret_cast<int32_t*>(warp_counts + wc_elems);
+    int32_t* starts = totals + local_experts;
+    const int32_t past = tokens * top;
+    // Small-batch bitmap fast path: fits strictly inside `shared_u16` (`>= 72 * local_experts` B)
+    // with zero extra dynamic SMEM:
+    // - `past <= 256` (`local_experts <= 256`): 4 x u64/expert (`32 * E` B) + `starts`/`totals`
+    // - `past <= 576` (`local_experts <= 32`, e.g. Ergo BS=1 `T=9` and BS=8 `T=72`): 9 x u64/expert
+    //   (`72 * E` B) using static `bm_small` for `starts`/`totals`.
+    const bool use_bm4 = (past <= 256) && (local_experts <= 256);
+    const bool use_bm9 = !use_bm4 && (past <= 576) && (local_experts <= 32);
+    const bool use_bitmap = use_bm4 || use_bm9;
+    const int bm_words = use_bm4 ? 4 : 9;
+
+    // Zero block 0's shared state while the preceding kernel finishes, before `wait`.
+    if (blockIdx.x == 0) {
+        if (use_bitmap) {
+            uint64_t* route_mask = reinterpret_cast<uint64_t*>(shared_u16);
+            const int total_u64 = local_experts * bm_words;
+            for (int idx = static_cast<int>(threadIdx.x); idx < total_u64; idx += kThreads) {
+                route_mask[idx] = 0ULL;
+            }
+        } else {
+            const int total_u32 = wc_elems >> 1;
+            uint32_t* wc_u32 = reinterpret_cast<uint32_t*>(warp_counts);
+            for (int index = static_cast<int>(threadIdx.x); index < total_u32; index += kThreads) {
+                wc_u32[index] = 0u;
+            }
+        }
+        __syncthreads();
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (blockIdx.x == 0) {
+        const int32_t live = (live_tokens == nullptr) ? past : (live_tokens[0] * top);
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+
+        if (use_bitmap) {
+            __shared__ int32_t bm_small_totals[32];
+            __shared__ int32_t bm_small_starts[32];
+            __shared__ int32_t bm_warp_sums[8];
+            uint64_t* route_mask = reinterpret_cast<uint64_t*>(shared_u16);
+            int32_t* bm_totals = use_bm9
+                                     ? bm_small_totals
+                                     : reinterpret_cast<int32_t*>(route_mask + local_experts * 4);
+            int32_t* bm_starts = use_bm9 ? bm_small_starts : (bm_totals + local_experts);
+
+            int32_t my_local = -1;
+            if (tid < past && tid < live) {
+                const int32_t cand = ids[tid] - local_offset;
+                if (cand >= 0 && cand < local_experts) {
+                    my_local = cand;
+                    atomicOr(reinterpret_cast<unsigned long long*>(
+                                 &route_mask[my_local * bm_words + (tid >> 6)]),
+                             1ULL << static_cast<uint32_t>(tid & 63));
+                }
+            }
+            __syncthreads();
+
+            if (local_experts <= 32) {
+                if (warp == 0) {
+                    int32_t my_count = 0;
+                    if (lane < local_experts) {
+                        const uint64_t* rm = route_mask + lane * bm_words;
+                        for (int w = 0; w < bm_words; ++w) {
+                            my_count += __popcll(rm[w]);
+                        }
+                        bm_totals[lane] = my_count;
+                    }
+                    const int32_t t =
+                        (lane < local_experts) ? sort_tiles_of(my_count, tile_tokens) : 0;
+                    int32_t inc = t;
+#pragma unroll
+                    for (int offset = 1; offset < 32; offset <<= 1) {
+                        const int32_t below = __shfl_up_sync(kAll, inc, offset);
+                        if (lane >= offset) {
+                            inc += below;
+                        }
+                    }
+                    if (lane < local_experts) {
+                        bm_starts[lane] = inc - t;
+                    }
+                    if (lane == 31) {
+                        total_padded_tokens[0] = inc * tile_tokens;
+                        num_non_exiting_tiles[0] = inc;
+                    }
+                }
+                __syncthreads();
+            } else {
+                int32_t my_in_warp_start = 0;
+                if (warp < 8) {
+                    int32_t my_count = 0;
+                    if (tid < local_experts) {
+                        const uint64_t* rm = route_mask + tid * 4;
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            my_count += __popcll(rm[w]);
+                        }
+                        bm_totals[tid] = my_count;
+                    }
+                    const int32_t t =
+                        (tid < local_experts) ? sort_tiles_of(my_count, tile_tokens) : 0;
+                    int32_t inc = t;
+#pragma unroll
+                    for (int offset = 1; offset < 32; offset <<= 1) {
+                        const int32_t below = __shfl_up_sync(kAll, inc, offset);
+                        if (lane >= offset) {
+                            inc += below;
+                        }
+                    }
+                    if (lane == 31) {
+                        bm_warp_sums[warp] = inc;
+                    }
+                    my_in_warp_start = inc - t;
+                }
+                __syncthreads();
+
+                if (warp < 8) {
+                    const int32_t wsum = (lane < 8) ? bm_warp_sums[lane] : 0;
+                    int32_t winc = wsum;
+#pragma unroll
+                    for (int offset = 1; offset < 8; offset <<= 1) {
+                        const int32_t below = __shfl_up_sync(kAll, winc, offset);
+                        if (lane >= offset) {
+                            winc += below;
+                        }
+                    }
+                    const int32_t warp_base = __shfl_sync(kAll, winc - wsum, warp);
+                    if (tid == 7) {
+                        total_padded_tokens[0] = winc * tile_tokens;
+                        num_non_exiting_tiles[0] = winc;
+                    }
+                    if (tid < local_experts) {
+                        bm_starts[tid] = warp_base + my_in_warp_start;
+                    }
+                }
+                __syncthreads();
+            }
+
+            // Emit tile metadata + `-1` padding in parallel across warps (disjoint from scatter).
+            for (int expert = warp; expert < local_experts; expert += kWarps) {
+                const int32_t count = bm_totals[expert];
+                if (count == 0) {
+                    continue;
+                }
+                const int32_t first_tile = bm_starts[expert];
+                const int32_t tiles = sort_tiles_of(count, tile_tokens);
+                const int32_t first_row = first_tile * tile_tokens;
+                const int32_t end_of_rows = first_row + count;
+                for (int32_t tile = lane; tile < tiles; tile += 32) {
+                    const int32_t end_of_tile = (first_tile + tile + 1) * tile_tokens;
+                    tile_to_expert[first_tile + tile] = expert;
+                    tile_to_limit[first_tile + tile] =
+                        (end_of_tile < end_of_rows) ? end_of_tile : end_of_rows;
+                }
+                const int32_t total_rows = tiles * tile_tokens;
+                for (int32_t row = count + lane; row < total_rows; row += 32) {
+                    permuted_to_expanded[first_row + row] = -1;
+                    permuted_to_token[first_row + row] = -1;
+                }
+            }
+
+            // Scatter live routes in exact ascending expanded-route order via `__popcll`.
+            if (tid < past) {
+                if (my_local >= 0) {
+                    const uint64_t* rm = route_mask + my_local * bm_words;
+                    const int my_word = tid >> 6;
+                    const uint64_t below = (1ULL << static_cast<uint32_t>(tid & 63)) - 1ULL;
+                    int32_t rank = 0;
+                    for (int w = 0; w < my_word; ++w) {
+                        rank += __popcll(rm[w]);
+                    }
+                    rank += __popcll(rm[my_word] & below);
+                    const int32_t row = bm_starts[my_local] * tile_tokens + rank;
+                    const bool pow2_top = (top & (top - 1)) == 0;
+                    const int top_shift = pow2_top ? (__ffs(top) - 1) : 0;
+                    expanded_to_permuted[tid] = row;
+                    permuted_to_expanded[row] = tid;
+                    permuted_to_token[row] =
+                        pow2_top ? (tid >> top_shift)
+                                 : static_cast<int32_t>(static_cast<uint32_t>(tid) /
+                                                        static_cast<uint32_t>(top));
+                } else {
+                    expanded_to_permuted[tid] = (tid < live) ? -1 : -2;
+                }
+            }
+        } else {
+        uint16_t* counts = warp_counts + warp * stride;
+
+        const int32_t groups = (past + 31) >> 5;
+        const int32_t own = (groups + kWarps - 1) / kWarps;
+        const int32_t start = warp * own * 32;
+        const int32_t end_raw = start + own * 32;
+        const int32_t end = (end_raw < past) ? end_raw : past;
+
+        int16_t cached_local[kCachedMax];
+        int it = 0;
+        for (int32_t base = start; base < end; base += 32, ++it) {
+            const int32_t route = base + lane;
+            int32_t local = -1;
+            if (route < end && route < live) {
+                const int32_t cand = ids[route] - local_offset;
+                if (cand >= 0 && cand < local_experts) {
+                    local = cand;
+                }
+            }
+            if (it < kCachedMax) {
+                cached_local[it] = static_cast<int16_t>(local);
+            }
+            const unsigned peers = __match_any_sync(kAll, local);
+            if (local >= 0 && lane == __ffs(peers) - 1) {
+                counts[local] = static_cast<uint16_t>(counts[local] + __popc(peers));
+            }
+        }
+        __syncthreads();
+
+        if (local_experts <= 32) {
+            if (warp == 0) {
+                int32_t my_total = 0;
+                if (lane < local_experts) {
+                    int32_t running = 0;
+#pragma unroll
+                    for (int one = 0; one < kWarps; ++one) {
+                        uint16_t* cell = &warp_counts[one * stride + lane];
+                        const int32_t c = static_cast<int32_t>(*cell);
+                        *cell = static_cast<uint16_t>(running);
+                        running += c;
+                    }
+                    my_total = running;
+                    totals[lane] = running;
+                }
+                const int32_t t = (lane < local_experts) ? sort_tiles_of(my_total, tile_tokens) : 0;
+                int32_t inc = t;
+#pragma unroll
+                for (int offset = 1; offset < 32; offset <<= 1) {
+                    const int32_t below = __shfl_up_sync(kAll, inc, offset);
+                    if (lane >= offset) {
+                        inc += below;
+                    }
+                }
+                if (lane < local_experts) {
+                    starts[lane] = inc - t;
+                }
+                if (lane == 31) {
+                    total_padded_tokens[0] = inc * tile_tokens;
+                    num_non_exiting_tiles[0] = inc;
+                }
+            }
+            __syncthreads();
+        } else {
+            __shared__ int32_t warp_tile_sums[8];
+            int32_t my_in_warp_start = 0;
+            if (warp < 8) {
+                const int expert = static_cast<int>(threadIdx.x);
+                int32_t my_total = 0;
+                if (expert < local_experts) {
+                    int32_t running = 0;
+                    for (int one = 0; one < kWarps; ++one) {
+                        uint16_t* cell = &warp_counts[one * stride + expert];
+                        const int32_t c = static_cast<int32_t>(*cell);
+                        *cell = static_cast<uint16_t>(running);
+                        running += c;
+                    }
+                    my_total = running;
+                    totals[expert] = running;
+                }
+                const int32_t t =
+                    (expert < local_experts) ? sort_tiles_of(my_total, tile_tokens) : 0;
+                int32_t inc = t;
+#pragma unroll
+                for (int offset = 1; offset < 32; offset <<= 1) {
+                    const int32_t below = __shfl_up_sync(kAll, inc, offset);
+                    if (lane >= offset) {
+                        inc += below;
+                    }
+                }
+                if (lane == 31) {
+                    warp_tile_sums[warp] = inc;
+                }
+                my_in_warp_start = inc - t;
+            }
+            __syncthreads();
+
+            if (warp < 8) {
+                const int32_t wsum = (lane < 8) ? warp_tile_sums[lane] : 0;
+                int32_t winc = wsum;
+#pragma unroll
+                for (int offset = 1; offset < 8; offset <<= 1) {
+                    const int32_t below = __shfl_up_sync(kAll, winc, offset);
+                    if (lane >= offset) {
+                        winc += below;
+                    }
+                }
+                const int32_t warp_base = __shfl_sync(kAll, winc - wsum, warp);
+                if (threadIdx.x == 7) {
+                    total_padded_tokens[0] = winc * tile_tokens;
+                    num_non_exiting_tiles[0] = winc;
+                }
+                const int expert = static_cast<int>(threadIdx.x);
+                if (expert < local_experts) {
+                    starts[expert] = warp_base + my_in_warp_start;
+                }
+            }
+            __syncthreads();
+        }
+
+        // Emit tile metadata and `-1` padding for each expert's final partial tile.
+        for (int expert = warp; expert < local_experts; expert += kWarps) {
+            const int32_t count = totals[expert];
+            if (count == 0) {
+                continue;
+            }
+            const int32_t first_tile = starts[expert];
+            const int32_t tiles = sort_tiles_of(count, tile_tokens);
+            const int32_t first_row = first_tile * tile_tokens;
+            const int32_t end_of_rows = first_row + count;
+            for (int32_t tile = lane; tile < tiles; tile += 32) {
+                const int32_t end_of_tile = (first_tile + tile + 1) * tile_tokens;
+                tile_to_expert[first_tile + tile] = expert;
+                tile_to_limit[first_tile + tile] =
+                    (end_of_tile < end_of_rows) ? end_of_tile : end_of_rows;
+            }
+
+            const int32_t total_rows = tiles * tile_tokens;
+            const int32_t pad_start = (count + 3) & ~3;
+            for (int32_t row = count + lane; row < pad_start && row < total_rows; row += 32) {
+                permuted_to_expanded[first_row + row] = -1;
+                permuted_to_token[first_row + row] = -1;
+            }
+            const int32_t vec_start = pad_start >> 2;
+            const int32_t vec_end = total_rows >> 2;
+            if ((((reinterpret_cast<uintptr_t>(permuted_to_expanded + first_row) |
+                   reinterpret_cast<uintptr_t>(permuted_to_token + first_row)) &
+                  15u) == 0u)) {
+                int4* dst_exp = reinterpret_cast<int4*>(permuted_to_expanded + first_row);
+                int4* dst_tok = reinterpret_cast<int4*>(permuted_to_token + first_row);
+                const int4 neg1 = make_int4(-1, -1, -1, -1);
+                for (int32_t v = vec_start + lane; v < vec_end; v += 32) {
+                    dst_exp[v] = neg1;
+                    dst_tok[v] = neg1;
+                }
+                for (int32_t row = (vec_end << 2) + lane; row < total_rows; row += 32) {
+                    permuted_to_expanded[first_row + row] = -1;
+                    permuted_to_token[first_row + row] = -1;
+                }
+            } else {
+                for (int32_t row = pad_start + lane; row < total_rows; row += 32) {
+                    permuted_to_expanded[first_row + row] = -1;
+                    permuted_to_token[first_row + row] = -1;
+                }
+            }
+        }
+
+        // Place routes into permuted order (disjoint from the `r >= count` padding writes above).
+        const unsigned below = (1u << lane) - 1u;
+        const bool pow2_top = (top & (top - 1)) == 0;
+        const int top_shift = pow2_top ? (__ffs(top) - 1) : 0;
+        int pit = 0;
+        for (int32_t base = start; base < end; base += 32, ++pit) {
+            const int32_t route = base + lane;
+            const bool inside = route < end;
+            const bool filled = inside && route < live;
+            int32_t local = -1;
+            if (pit < kCachedMax) {
+                local = static_cast<int32_t>(cached_local[pit]);
+            } else if (filled) {
+                const int32_t cand = ids[route] - local_offset;
+                if (cand >= 0 && cand < local_experts) {
+                    local = cand;
+                }
+            }
+            const unsigned peers = __match_any_sync(kAll, local);
+            if (local >= 0) {
+                const int32_t row = starts[local] * tile_tokens +
+                                    static_cast<int32_t>(counts[local]) + __popc(peers & below);
+                expanded_to_permuted[route] = row;
+                permuted_to_expanded[row] = route;
+                permuted_to_token[row] =
+                    pow2_top ? (route >> top_shift)
+                             : static_cast<int32_t>(static_cast<uint32_t>(route) /
+                                                    static_cast<uint32_t>(top));
+            } else if (inside) {
+                expanded_to_permuted[route] = filled ? -1 : -2;
+            }
+            __syncwarp();
+            if (local >= 0 && lane == __ffs(peers) - 1) {
+                counts[local] = static_cast<uint16_t>(counts[local] + __popc(peers));
+            }
+            __syncwarp();
+        }
+        }
+    } else {
+        const int32_t row = static_cast<int32_t>(blockIdx.x) - 1;
+        const int32_t live_rows = (live_tokens == nullptr) ? tokens : live_tokens[0];
+        if (row < live_rows) {
+            for (int32_t base = 0; base < columns; base += kThreads * 8) {
+                const int32_t col = base + static_cast<int32_t>(threadIdx.x) * 8;
+                mxfp8_encode_vec8_bf16(
+                    hidden, x_codes, x_scales, row, col, columns, x_stride, col < columns);
+            }
+        }
+    }
+
+    __syncthreads();
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// Vectorized 128-bit Blackwell PDL BF16 element-wise `relu(x)^2` (8 BF16 elements per thread,
+// 2048 elements per 256-thread CTA).
+// Grid: `(ceil(elements / 2048), 1, 1)`, Block: `256` threads.
+extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_bf16(
+    const __nv_bfloat16* x,
+    __nv_bfloat16* __restrict__ out,
+    int64_t elements) {
+    const int64_t vec_idx =
+        static_cast<int64_t>(blockIdx.x) * blockDim.x + static_cast<int64_t>(threadIdx.x);
+    const int64_t elem = vec_idx << 3;
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (elem + 8 <= elements) {
+        const uint4 v = *reinterpret_cast<const uint4*>(x + elem);
+        *reinterpret_cast<uint4*>(out + elem) = relu2_u4(v);
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+// Vectorized 128-bit Blackwell PDL BF16 gated SiLU (`bf16_rn(silu(gate) * up)`): 8 BF16 elements
+// per thread (2048 elements per 256-thread CTA) over strided `[rows, cols]` BF16 inputs into
+// contiguous `[rows, cols]` BF16 output.
+//
+// `gate` and `up` are step-produced and intentionally not `__restrict__` so `ptxas` emits coherent
+// loads strictly after `griddepcontrol.wait`.
+//
+// Grid: `(rows, ceil(cols / 2048), 1)`, Block: `256` threads.
+extern "C" __global__ void __launch_bounds__(256) evoserve_silu_mul_bf16(
+    const __nv_bfloat16* gate,
+    const __nv_bfloat16* up,
+    __nv_bfloat16* __restrict__ out,
+    int32_t rows,
+    int32_t cols,
+    int64_t gate_stride,
+    int64_t up_stride) {
+    const int32_t row = static_cast<int32_t>(blockIdx.x);
+    const int32_t col =
+        (static_cast<int32_t>(blockIdx.y) * 256 + static_cast<int32_t>(threadIdx.x)) * 8;
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    if (row < rows && col < cols) {
+        const __nv_bfloat16* g_row = gate + static_cast<int64_t>(row) * gate_stride;
+        const __nv_bfloat16* u_row = up + static_cast<int64_t>(row) * up_stride;
+        __nv_bfloat16* o_row = out + static_cast<int64_t>(row) * cols;
+        const bool vec8 = ((cols & 7) == 0) && ((gate_stride & 7) == 0) &&
+                          ((up_stride & 7) == 0) &&
+                          ((reinterpret_cast<uintptr_t>(gate) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(up) & 15u) == 0u) &&
+                          ((reinterpret_cast<uintptr_t>(out) & 15u) == 0u);
+        if (vec8) {
+            const uint4 gv = *reinterpret_cast<const uint4*>(g_row + col);
+            const uint4 uv = *reinterpret_cast<const uint4*>(u_row + col);
+            *reinterpret_cast<uint4*>(o_row + col) = silu_mul_u4(gv, uv);
+        } else {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int32_t c = col + i;
+                if (c < cols) {
+                    const float gf = __bfloat162float(g_row[c]);
+                    const float uf = __bfloat162float(u_row[c]);
+                    o_row[c] = __float2bfloat16_rn(silu_f32(gf) * uf);
+                }
+            }
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }

@@ -17,16 +17,19 @@
 //! combine ([`combine`]).
 
 use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use evoserve::kernel::Kernel;
+use evoserve::kernel::{Kernel, call};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
 use layers::ops::{
-    FusedMoe, FusedMoeArgs, SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd,
-    SigmoidGatedAddArgs, SparseExperts, SparseExpertsArgs, TopkSigmoid, TopkSigmoidArgs,
-    TopkSoftmax, TopkSoftmaxArgs, activation,
+    ActAndMul, ActAndMulArgs, ActLinear, ActLinearArgs, FusedMoe, FusedMoeArgs, Gemm, GemmArgs,
+    SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SparseExperts,
+    SparseExpertsArgs, TopkSigmoid, TopkSigmoidArgs, TopkSoftmax, TopkSoftmaxArgs, WeightOrder,
+    activation,
 };
 
-use crate::triton::{I64_ARG, bound, native_dtype_code, numel, ptr, ptr_name, row_stride};
+use crate::triton::{
+    I64_ARG, bound, launch_act_linear_relu2, native_dtype_code, numel, ptr, ptr_name, row_stride,
+};
 
 /// The routed products' MMA tile in weight rows: every module of the library's routed GEMMs,
 /// BF16 and NVFP4, is compiled for it (`mEpilogueTileM`).
@@ -89,9 +92,9 @@ fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize
 /// (ascending): FlashInfer's choice (`flashinfer.utils.calculate_tile_tokens_dim`), the routes
 /// the busiest expert is expected to take — the even split `routes / held` scaled by
 /// [`IMBALANCE_TENTHS`] and rounded up to a power of two — or the largest tile when it takes
-/// more. From `even >= 4` up (e.g. `BS=32` at 128 tokens), Zipfian routing skew pushes hot
-/// experts past 8 rows, so starting at a 16-row tile avoids reading those experts' weights twice
-/// on SM100 MMA tiles while keeping `BS=8/16` (`even <= 2`) on the tighter 8-row tile.
+/// more. Sizing against `held` (rank-local experts) preserves wider MMA tiles and 2-CTA cluster
+/// execution (`tile >= 64`) on memory-bandwidth-bound quantized MoE blocks, avoiding weight
+/// re-reads when Zipfian routing skew sends many tokens to a single held expert.
 ///
 /// The choice reads the bucket's extents alone, never the routing, so every replay of a
 /// captured step launches the modules its capture compiled.
@@ -224,7 +227,7 @@ const ROUTES: Source = Source::Cuda {
     module: "build",
 };
 
-const SHARED_EXPERT: Source = Source::Cuda {
+pub(crate) const SHARED_EXPERT: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("build.py", "moe/shared_expert_build.py"),
         evoserve::kernel_file!("shared_expert.cu", "moe/shared_expert.cu"),
@@ -313,7 +316,7 @@ impl Kernel<TopkSoftmax> for Router {
 
 /// `topk_sigmoid` (`moe/topk_sigmoid.cu`): one warp a token, as `topk_softmax`; the step's live
 /// rows bound the expert load it adds.
-struct SigmoidRouter;
+pub(crate) struct SigmoidRouter;
 
 impl Kernel<TopkSigmoid> for SigmoidRouter {
     fn launch(&self, a: TopkSigmoidArgs<'_>) -> Result<()> {
@@ -1378,6 +1381,90 @@ fn routes_shared(
     )
 }
 
+/// `act_linear`: ungated activation followed by dense linear projection (`out = act(input) @ W`
+/// when `transposed`, else `act(input) @ W^T`) via PDL CUDA `act_and_mul` + cuBLASLt `gemm`.
+struct BuiltinActLinear;
+
+impl Kernel<ActLinear> for BuiltinActLinear {
+    fn launch(&self, a: ActLinearArgs<'_>) -> Result<()> {
+        let [tokens, k] = a.input.shape()[..] else {
+            return Err(Error::new(format!(
+                "act_linear: input is {:?}, [tokens, k] expected",
+                a.input.shape()
+            )));
+        };
+        let n = if a.transposed {
+            let [wk, wn] = a.weight.shape()[..] else {
+                return Err(Error::new(format!(
+                    "act_linear: transposed weight is {:?}, [{k}, n] expected",
+                    a.weight.shape()
+                )));
+            };
+            if wk != k {
+                return Err(Error::new(format!(
+                    "act_linear: transposed weight [{wk}, {wn}] does not match k={k}"
+                )));
+            }
+            wn
+        } else {
+            let [wn, wk] = a.weight.shape()[..] else {
+                return Err(Error::new(format!(
+                    "act_linear: weight is {:?}, [n, {k}] expected",
+                    a.weight.shape()
+                )));
+            };
+            if wk != k {
+                return Err(Error::new(format!(
+                    "act_linear: weight [{wn}, {wk}] does not match k={k}"
+                )));
+            }
+            wn
+        };
+        if a.out.shape() != [tokens, n] {
+            return Err(Error::new(format!(
+                "act_linear: out is {:?}, [{tokens}, {n}] expected",
+                a.out.shape()
+            )));
+        }
+        if tokens == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+
+        if a.activation == activation::RELU2
+            && matches!(a.input.dtype(), DType::Bf16 | DType::F32)
+            && a.weight.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16
+            && a.input.strides().last() == Some(&1)
+            && a.weight.strides().last() == Some(&1)
+            && a.out.strides().last() == Some(&1)
+        {
+            return launch_act_linear_relu2(a.input, a.weight, a.out, a.transposed, 1.0);
+        }
+
+        let unbound = Tensor::unbound();
+        let mut activated = Tensor::unbound();
+        call::<ActAndMul>(ActAndMulArgs {
+            gate: a.input,
+            value: &unbound,
+            activation: a.activation,
+            stepwise: 0,
+            out: &mut activated,
+        })?;
+        call::<Gemm>(GemmArgs {
+            input: &activated,
+            weight: a.weight,
+            bias: None,
+            alpha: 1.0,
+            order: if a.transposed {
+                WeightOrder::KxN
+            } else {
+                WeightOrder::NxK
+            },
+            out: a.out,
+        })
+    }
+}
+
 pub(crate) fn register() {
     register::kernel::<TopkSoftmax>("", Router);
     register::kernel::<TopkSigmoid>("", SigmoidRouter);
@@ -1386,6 +1473,7 @@ pub(crate) fn register() {
     register::kernel::<SparseExperts>("bf16", SparseExpertsKernel);
     register::kernel::<SigmoidGatedAdd>("", GatedAdd);
     register::kernel::<SharedExpertAdd>("", SharedExpert);
+    register::kernel::<ActLinear>("", BuiltinActLinear);
 }
 
 #[cfg(test)]

@@ -1,20 +1,21 @@
 //! Core transformer and causal-LM built-in kernels compiled into `evoserve-builtins`.
 
-use layers::ops::{
-    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceArgs,
-    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, Cat,
-    CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs, GatedResidualNorm,
-    GatedResidualNormArgs, GatedRmsNorm, GatedRmsNormArgs,
-    Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax,
-    LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
-    ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs,
-    VocabUnpad, VocabUnpadArgs,
-};
 use evoserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
 use evoserve::kernel::Kernel;
 use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, base, compute, register};
+use layers::ops::{
+    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllGatherRmsNorm,
+    AllGatherRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
+    AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, AllReduceGatedResidualNorm,
+    AllReduceGatedResidualNormArgs, Cat, CatArgs, Contiguous, ContiguousArgs, Embedding,
+    EmbeddingArgs, GatedResidualNorm, GatedResidualNormArgs, GatedRmsNorm, GatedRmsNormArgs, Gemm,
+    GemmArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax, LocalArgmaxArgs,
+    Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm,
+    RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs, VocabEmbedding,
+    VocabEmbeddingArgs, VocabUnpad, VocabUnpadArgs,
+};
 
 use crate::triton::{
     CUBLAS_WORKSPACE, F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
@@ -24,7 +25,7 @@ use crate::triton::{
 
 /// Whether the device executes the multimem instructions of a multicast all-reduce: compute
 /// capability 9.0 (Hopper) and later. Otherwise a reduction takes the communicator's path.
-fn multicast_capable() -> Result<bool> {
+pub(crate) fn multicast_capable() -> Result<bool> {
     Ok(compute::properties()?.capability >= (9, 0))
 }
 
@@ -32,23 +33,26 @@ fn multicast_capable() -> Result<bool> {
 /// every rank's memory and of the rank's own its layout takes (the module's `kRegionBytes` and
 /// `kLocalBytes`), zero-filled. Each module reserves a buffer of its own, so no two modules share
 /// memory or barrier counters.
-struct Buffer {
-    name: &'static str,
-    bytes: usize,
-    local_bytes: usize,
+pub(crate) struct Buffer {
+    pub(crate) name: &'static str,
+    pub(crate) bytes: usize,
+    pub(crate) local_bytes: usize,
 }
 
 impl Buffer {
     /// The buffer on `axis` (`collective::symmetric`), `None` where the axis has no symmetric
     /// buffers.
-    fn reserve(&self, axis: Axis) -> Result<Option<collective::Symmetric>> {
-        collective::symmetric(
-            axis,
-            self.name,
-            self.bytes,
-            self.local_bytes,
-            collective::Fill::Zero,
-        )
+    pub(crate) fn reserve(&self, axis: Axis) -> Result<Option<collective::Symmetric>> {
+        self.reserve_with(axis, collective::Fill::Zero)
+    }
+
+    /// Reserves this buffer on `axis` with an explicit initial fill pattern.
+    pub(crate) fn reserve_with(
+        &self,
+        axis: Axis,
+        fill: collective::Fill,
+    ) -> Result<Option<collective::Symmetric>> {
+        collective::symmetric(axis, self.name, self.bytes, self.local_bytes, fill)
     }
 }
 
@@ -62,6 +66,16 @@ const ALL_REDUCE_BUFFER: Buffer = Buffer {
     local_bytes: 512,
 };
 
+/// `collective/all_reduce.cu`'s 3-ring zero-barrier BF16 buffer (`Fill::Bits16(0x8000)`):
+/// three 4 MiB Multimem Lamport 1-shot slots (`12 MiB`) + three 8 MiB peer-unicast BT 2-shot
+/// slots (`24 MiB`: `4 MiB` Stage-1 mailboxes + `4 MiB` Stage-2 multicast sums; payloads `> 4 MiB`
+/// stay on SHARP hardware `multimem.ld_reduce` two-shot) and `512 B` local sequence state.
+const ALL_REDUCE_BT_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_bt",
+    bytes: 36 * MIB,
+    local_bytes: 512,
+};
+
 /// `norm/all_reduce_add_rms_norm.cu`'s buffer: two 2 MiB one-shot slots, the 24 MiB two-shot
 /// window, three 8 MiB Lamport slots and the barrier flags; one-shot, two-shot and Lamport state.
 const ALL_REDUCE_ADD_RMS_NORM_BUFFER: Buffer = Buffer {
@@ -70,12 +84,50 @@ const ALL_REDUCE_ADD_RMS_NORM_BUFFER: Buffer = Buffer {
     local_bytes: 768,
 };
 
+/// `norm/all_reduce_add_rms_norm.cu`'s 3-ring zero-barrier peer-unicast two-shot buffer
+/// (`Fill::Bits16(0x8000)`): three 20 MiB slots (`10 MiB` Stage-1 peer mailboxes + `10 MiB`
+/// Stage-2 multicast sums, covering full BS=64 wide `H=8192` without chunking) and 256 B local
+/// sequence state.
+const ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_add_rms_norm_bt",
+    bytes: 60 * MIB,
+    local_bytes: 256,
+};
+
+/// `norm/all_reduce_gated_residual_norm.cu`'s buffer: two 2 MiB one-shot slots, the 24 MiB
+/// two-shot window, three 4 MiB Lamport slots and the barrier flags; one-shot, two-shot and
+/// Lamport state.
+const ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_gated_residual_norm",
+    bytes: 40 * MIB + 384,
+    local_bytes: 768,
+};
+
+/// `norm/all_reduce_gated_residual_norm.cu`'s 3-ring zero-barrier peer-unicast two-shot buffer
+/// (`Fill::Bits16(0x8000)`): three 36 MiB slots (`18 MiB` Stage-1 peer mailboxes + `18 MiB`
+/// Stage-2 multicast sums, covering full BS=64 FFN without chunking) and 256 B local sequence
+/// state.
+const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_gated_residual_norm_bt",
+    bytes: 108 * MIB,
+    local_bytes: 256,
+};
+
 /// `collective/all_reduce_argmax.cu`'s buffer: two 512 KiB key slots, three 512 KiB Lamport
 /// slots and the barrier flags; barrier and Lamport state.
 const ALL_REDUCE_ARGMAX_BUFFER: Buffer = Buffer {
     name: "builtin-kernels/all_reduce_argmax",
     bytes: 5 * MIB / 2 + 256,
     local_bytes: 512,
+};
+
+/// Shared 3-ring zero-barrier Lamport buffer (`Fill::Bits16(0x8000)`, three 10 MiB slots + 256 B
+/// local sequence/arrival state) used by both `vocab_embedding` and `all_gather_rms_norm` to
+/// eliminate all global NVSwitch barriers across BS=1..64.
+const COLLECTIVE_LAMPORT_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/collective_lamport",
+    bytes: 30 * MIB,
+    local_bytes: 256,
 };
 
 const EMBEDDING_SOURCE: Source = Source::Triton {
@@ -225,11 +277,21 @@ const ALL_REDUCE_SOURCE: Source = Source::Cuda {
     module: "build",
 };
 
+const VOCAB_EMBEDDING_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "collective/vocab_embedding_build.py"),
+        evoserve::kernel_file!("vocab_embedding.cu", "collective/vocab_embedding.cu"),
+        evoserve::kernel_file!("vocab_embedding.h", "collective/vocab_embedding.h"),
+    ],
+    module: "build",
+};
+
 const ALL_REDUCE_ARGMAX_SOURCE: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("build.py", "collective/all_reduce_argmax_build.py"),
         evoserve::kernel_file!("all_reduce_argmax.cu", "collective/all_reduce_argmax.cu"),
         evoserve::kernel_file!("all_reduce_argmax.h", "collective/all_reduce_argmax.h"),
+        evoserve::kernel_file!("lamport.cuh", "collective/lamport.cuh"),
     ],
     module: "build",
 };
@@ -244,6 +306,30 @@ const ALL_REDUCE_ADD_RMS_NORM_SOURCE: Source = Source::Cuda {
         evoserve::kernel_file!(
             "all_reduce_add_rms_norm.h",
             "norm/all_reduce_add_rms_norm.h"
+        ),
+    ],
+    module: "build",
+};
+
+const ALL_GATHER_RMS_NORM_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "norm/all_gather_rms_norm_build.py"),
+        evoserve::kernel_file!("all_gather_rms_norm.cu", "norm/all_gather_rms_norm.cu"),
+        evoserve::kernel_file!("all_gather_rms_norm.h", "norm/all_gather_rms_norm.h"),
+    ],
+    module: "build",
+};
+
+const ALL_REDUCE_GATED_RESIDUAL_NORM_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "norm/all_reduce_gated_residual_norm_build.py"),
+        evoserve::kernel_file!(
+            "all_reduce_gated_residual_norm.cu",
+            "norm/all_reduce_gated_residual_norm.cu"
+        ),
+        evoserve::kernel_file!(
+            "all_reduce_gated_residual_norm.h",
+            "norm/all_reduce_gated_residual_norm.h"
         ),
     ],
     module: "build",
@@ -272,8 +358,9 @@ fn launch_act_and_mul(
     if elements == 0 {
         return Ok(());
     }
+    let gated = activation_name != "relu2";
     let gate_stride = row_stride(gate);
-    let value_stride = row_stride(value);
+    let value_stride = if gated { row_stride(value) } else { 0 };
     let widest = elements.max(num_rows.saturating_mul(gate_stride.max(value_stride)));
     let wide = widest >= (1usize << 31);
     let word = |v: usize| Value::Type {
@@ -281,9 +368,69 @@ fn launch_act_and_mul(
         aligned: v.is_multiple_of(16),
     };
     let dtype = out.dtype();
+    if activation_name == "relu2"
+        && !stepwise
+        && dtype == DType::Bf16
+        && gate.dtype() == DType::Bf16
+        && gate.strides() == [width, 1]
+        && out.strides() == [width, 1]
+        && elements.is_multiple_of(8)
+    {
+        let program = compute::module(
+            crate::moe::SHARED_EXPERT,
+            &[
+                ("KERNEL", Value::Text("evoserve_relu2_bf16")),
+                ("SHARED", Value::from(0)),
+            ],
+        )?;
+        return compute::launch(
+            &program,
+            Grid::linear(elements.div_ceil(2048)),
+            &mut [Arg::Read(gate), Arg::Write(out), Arg::from(elements)],
+        );
+    }
+    if activation_name == "silu"
+        && !stepwise
+        && !wide
+        && dtype == DType::Bf16
+        && gate.dtype() == DType::Bf16
+        && value.dtype() == DType::Bf16
+        && num_rows <= i32::MAX as usize
+        && width <= i32::MAX as usize
+        && gate.shape().len() == 2
+        && value.shape().len() == 2
+        && out_shape.len() == 2
+        && gate.strides()[1] == 1
+        && value.strides()[1] == 1
+        && out.strides() == [width, 1]
+    {
+        let program = compute::module(
+            crate::moe::SHARED_EXPERT,
+            &[
+                ("KERNEL", Value::Text("evoserve_silu_mul_bf16")),
+                ("SHARED", Value::from(0)),
+            ],
+        )?;
+        return compute::launch(
+            &program,
+            Grid::new([num_rows, width.div_ceil(2048), 1]),
+            &mut [
+                Arg::Read(gate),
+                Arg::Read(value),
+                Arg::Write(out),
+                Arg::from(num_rows as i32),
+                Arg::from(width as i32),
+                Arg::from(gate_stride as i64),
+                Arg::from(value_stride as i64),
+            ],
+        );
+    }
     let constants: [Constant; 13] = [
         ("gate_ptr", ptr_unaligned(dtype)),
-        ("value_ptr", ptr_unaligned(dtype)),
+        (
+            "value_ptr",
+            ptr_unaligned(if gated { value.dtype() } else { dtype }),
+        ),
         ("out_ptr", ptr_unaligned(dtype)),
         ("elements", word(elements)),
         ("gate_row_stride", word(gate_stride)),
@@ -302,7 +449,7 @@ fn launch_act_and_mul(
         Grid::linear(elements.div_ceil(PACKED_BLOCK)),
         &mut [
             Arg::Read(gate),
-            Arg::Read(value),
+            if gated { Arg::Read(value) } else { Arg::from(0) },
             Arg::Write(out),
             Arg::from(elements),
             Arg::from(gate_stride),
@@ -409,6 +556,14 @@ pub(crate) fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
     }
 }
 
+pub(crate) fn batched_row_gather_kernel(dtype: DType) -> Option<&'static str> {
+    match dtype {
+        DType::U32 => Some("evoserve_batched_row_gather_u32_u256"),
+        DType::I64 => Some("evoserve_batched_row_gather_i64_u256"),
+        _ => None,
+    }
+}
+
 pub(crate) fn elem_gather_kernel(index_dtype: DType, elem_size: usize) -> Option<&'static str> {
     match (index_dtype, elem_size) {
         (DType::U32, 1) => Some("evoserve_elem_gather_u32_b1"),
@@ -466,11 +621,7 @@ impl Kernel<Embedding> for BuiltinEmbedding {
         }
         // Small batches launch 1 token per CTA with a 1024-column tile to avoid
         // masked rows and sequential column passes on single-request decode.
-        let (block, tile): (usize, usize) = if tokens <= 16 {
-            (1, 1024)
-        } else {
-            (4, 512)
-        };
+        let (block, tile): (usize, usize) = if tokens <= 16 { (1, 1024) } else { (4, 512) };
         let constants: [Constant; 11] = [
             ("ids_ptr", ptr_unaligned(a.ids.dtype())),
             ("weight_ptr", ptr_unaligned(a.table.dtype())),
@@ -862,6 +1013,69 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
             return Ok(());
         }
 
+        // Vectorized 1-CTA-per-row Blackwell PDL CUDA path (`norm/rms_norm_cuda.cu`): preloads
+        // FP32 weights via `__ldg` and precomputes `sigmoid(gate)`/`r(gate)` before the PDL wait.
+        let contig_row = |t: &Tensor| t.strides() == [columns, 1];
+        let fast_cuda = columns <= 8192
+            && columns.is_multiple_of(8)
+            && a.next.dtype() == DType::Bf16
+            && a.next_weight.dtype() == DType::F32
+            && a.next_weight.strides() == [1]
+            && contig_row(a.residual)
+            && contig_row(a.next)
+            && (!branch
+                || (contig_row(a.branch)
+                    && a.post_weight.dtype() == DType::F32
+                    && a.post_weight.strides() == [1]
+                    && a.gate.dtype() == DType::F32
+                    && a.gate.strides() == [1]))
+            && (!shared
+                || (contig_row(a.shared)
+                    && a.shared_weight.dtype() == DType::F32
+                    && a.shared_weight.strides() == [1]));
+        if fast_cuda {
+            // For `4097..=8192`, `w32` (1024 threads, 1 CTA/SM) stays 100% register-resident in
+            // one wave up to 148 rows; above 148 rows `w16c2` (512 threads, <=64 regs, 2 CTAs/SM)
+            // halves wave count and beats both `w32` and Triton.
+            let wide_chunked = num_rows > 148;
+            let kernel = match (branch, shared, columns, wide_chunked) {
+                (false, _, ..=2048, _) => "evoserve_gated_residual_norm_plain_w8_bf16",
+                (false, _, ..=4096, _) => "evoserve_gated_residual_norm_plain_w16_bf16",
+                (false, _, _, false) => "evoserve_gated_residual_norm_plain_w32_bf16",
+                (false, _, _, true) => "evoserve_gated_residual_norm_plain_w16c2_bf16",
+                (true, false, ..=2048, _) => "evoserve_gated_residual_norm_branch_w8_bf16",
+                (true, false, ..=4096, _) => "evoserve_gated_residual_norm_branch_w16_bf16",
+                (true, false, _, false) => "evoserve_gated_residual_norm_branch_w32_bf16",
+                (true, false, _, true) => "evoserve_gated_residual_norm_branch_w16c2_bf16",
+                (true, true, ..=2048, _) => "evoserve_gated_residual_norm_shared_w8_bf16",
+                (true, true, ..=4096, _) => "evoserve_gated_residual_norm_shared_w16_bf16",
+                (true, true, _, false) => "evoserve_gated_residual_norm_shared_w32_bf16",
+                (true, true, _, true) => "evoserve_gated_residual_norm_shared_w16c2_bf16",
+            };
+            let program = compute::module(RMS_NORM_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
+            let opt_read = |tensor, present: bool| match present {
+                true => Arg::Read(tensor),
+                false => Arg::from(0),
+            };
+            return compute::launch(
+                &program,
+                Grid::linear(num_rows),
+                &mut [
+                    opt_read(a.branch, branch),
+                    opt_read(a.shared, shared),
+                    opt_read(a.shared_weight, shared),
+                    opt_read(a.post_weight, branch),
+                    opt_read(a.gate, branch),
+                    Arg::Write(a.residual),
+                    Arg::Read(a.next_weight),
+                    Arg::Write(a.next),
+                    Arg::from(num_rows),
+                    Arg::from(columns),
+                    Arg::from(a.eps),
+                ],
+            );
+        }
+
         // An operand the program does not read is passed as one it does: the residual, whose
         // pointer type the program's constants state, is never dereferenced through it.
         let unread = |tensor: &'_ Tensor, read: bool| -> Value {
@@ -871,7 +1085,7 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
             }
         };
         let tile = columns.next_power_of_two();
-        let constants: [Constant; 15] = [
+        let constants: [Constant; 16] = [
             ("branch_ptr", unread(a.branch, branch)),
             ("shared_ptr", unread(a.shared, shared)),
             ("shared_weight_ptr", ptr(DType::F32)),
@@ -885,6 +1099,7 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
             ("BRANCH", Value::Bool(branch)),
             ("SHARED", Value::Bool(shared)),
             ("BLOCK", Value::from(tile)),
+            ("PDL", Value::Bool(true)),
             (
                 "num_warps",
                 Value::Integer(if tile >= 4096 { 16 } else { row_warps(tile) }),
@@ -921,6 +1136,135 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
 /// the kernel (SM90+, aligned BF16 or FP32 buffers), falling back to `collective::all_reduce`
 /// (`ncclAllReduce`) otherwise. The buffer is reserved whenever the device could launch the
 /// kernel, whatever the call's operand, so every forward of the model reserves alike.
+/// `vocab_embedding` (`collective/vocab_embedding.cu`): sparse-owner 1-shot NVSwitch multicast
+/// vocabulary-parallel embedding lookup with optional F32 <-> BF16 conversion, sharing
+/// `ALL_REDUCE_BUFFER`'s 24 MiB two-shot symmetric window and barrier state (zero extra GPU
+/// memory). Falls back to `BuiltinEmbedding` + optional cast + `BuiltinAllReduce` when multicast
+/// is unavailable or operands do not fit.
+struct BuiltinVocabEmbedding;
+impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
+    fn launch(&self, a: VocabEmbeddingArgs<'_>) -> Result<()> {
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("vocab_embedding: unknown axis {}", a.axis)))?;
+        let tokens = a.ids.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let table_shape = a.table.shape();
+        if table_shape.len() != 2 {
+            return Err(Error::new(format!(
+                "vocab_embedding expects a 2-D table, got {table_shape:?}"
+            )));
+        }
+        let (table_rows, hidden) = (table_shape[0], table_shape[1]);
+        let ids_ok = matches!(a.ids.dtype(), DType::U32 | DType::I32 | DType::I64)
+            && a.ids.shape() == [tokens]
+            && (tokens <= 1 || a.ids.strides() == [1]);
+        let dtypes_ok = matches!(a.table.dtype(), DType::F32 | DType::Bf16)
+            && matches!(a.out.dtype(), DType::F32 | DType::Bf16);
+        let fits = ids_ok
+            && dtypes_ok
+            && hidden > 0
+            && hidden.is_multiple_of(8)
+            && is_row_major_contiguous(&table_shape, &a.table.strides())
+            && a.out.shape() == [tokens, hidden]
+            && a.out.strides() == [hidden, 1];
+
+        let buffer = if multicast_capable()? {
+            ALL_REDUCE_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+        match buffer.filter(|_| fits) {
+            Some(mut buffer) => {
+                let mut lamport = COLLECTIVE_LAMPORT_BUFFER
+                    .reserve_with(axis, collective::Fill::Bits16(0x8000))
+                    .ok()
+                    .flatten();
+                let program = compute::module(VOCAB_EMBEDDING_SOURCE, &[])?;
+                let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let (lp_uc, lp_mc, lp_local, lp_region, lp_local_bytes) = match lamport.as_mut() {
+                    Some(lp) => {
+                        let (r, l) = (lp.unicast.len(), lp.local.len());
+                        (
+                            Arg::Write(&mut lp.unicast),
+                            Arg::Write(&mut lp.multicast),
+                            Arg::Write(&mut lp.local),
+                            Arg::from(r),
+                            Arg::from(l),
+                        )
+                    }
+                    None => (
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                    ),
+                };
+                let ids_dtype = crate::triton::native_dtype_code(a.ids.dtype());
+                let table_dtype = crate::triton::native_dtype_code(a.table.dtype());
+                let out_dtype = crate::triton::native_dtype_code(a.out.dtype());
+                collective::launch(
+                    axis,
+                    &program,
+                    Grid::linear(1),
+                    &mut [
+                        Arg::Read(a.ids),
+                        Arg::Read(a.table),
+                        Arg::Write(a.out),
+                        Arg::Write(&mut buffer.unicast),
+                        Arg::Write(&mut buffer.multicast),
+                        Arg::Write(&mut buffer.local),
+                        Arg::from(region),
+                        Arg::from(local),
+                        Arg::from(buffer.rank),
+                        Arg::from(buffer.ranks),
+                        Arg::from(tokens),
+                        Arg::from(hidden),
+                        Arg::from(a.first),
+                        Arg::from(table_rows),
+                        Arg::from(a.vocab),
+                        Arg::from(ids_dtype),
+                        Arg::from(table_dtype),
+                        Arg::from(out_dtype),
+                        lp_uc,
+                        lp_mc,
+                        lp_local,
+                        lp_region,
+                        lp_local_bytes,
+                    ],
+                )
+            }
+            None => {
+                if a.out.dtype() == a.table.dtype() {
+                    BuiltinEmbedding.launch(EmbeddingArgs {
+                        ids: a.ids,
+                        table: a.table,
+                        first: a.first,
+                        out: a.out,
+                    })?;
+                } else {
+                    use layers::ops::TensorExt;
+                    let mut tmp = Tensor::temporary(&[tokens, hidden], a.table.dtype());
+                    BuiltinEmbedding.launch(EmbeddingArgs {
+                        ids: a.ids,
+                        table: a.table,
+                        first: a.first,
+                        out: &mut tmp,
+                    })?;
+                    let cast = tmp.to_dtype(a.out.dtype())?;
+                    copy(&cast, a.out)?;
+                }
+                BuiltinAllReduce.launch(AllReduceArgs {
+                    axis: a.axis,
+                    x: a.out,
+                })
+            }
+        }
+    }
+}
+
 struct BuiltinAllReduce;
 impl Kernel<AllReduce> for BuiltinAllReduce {
     fn launch(&self, a: AllReduceArgs<'_>) -> Result<()> {
@@ -945,27 +1289,67 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
         } else {
             None
         };
+        let bt_buffer = if buffer.is_some() {
+            ALL_REDUCE_BT_BUFFER
+                .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+        } else {
+            None
+        };
         match buffer.filter(|_| dtype_code.is_some()) {
             Some(mut buffer) => {
                 let program = compute::module(ALL_REDUCE_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
-                collective::launch(
-                    axis,
-                    &program,
-                    Grid::linear(1),
-                    &mut [
-                        Arg::Write(a.x),
-                        Arg::Write(&mut buffer.unicast),
-                        Arg::Write(&mut buffer.multicast),
-                        Arg::Write(&mut buffer.local),
-                        Arg::from(region),
-                        Arg::from(local),
-                        Arg::from(buffer.rank),
-                        Arg::from(buffer.ranks),
-                        Arg::from(count),
-                        Arg::from(dtype_code.unwrap_or(0)),
-                    ],
-                )
+                match bt_buffer {
+                    Some(mut bt) => {
+                        let (bt_region, bt_local) = (bt.unicast.len(), bt.local.len());
+                        collective::launch(
+                            axis,
+                            &program,
+                            Grid::linear(1),
+                            &mut [
+                                Arg::Write(a.x),
+                                Arg::Write(&mut buffer.unicast),
+                                Arg::Write(&mut buffer.multicast),
+                                Arg::Write(&mut buffer.local),
+                                Arg::from(region),
+                                Arg::from(local),
+                                Arg::from(buffer.rank),
+                                Arg::from(buffer.ranks),
+                                Arg::from(count),
+                                Arg::from(dtype_code.unwrap_or(0)),
+                                Arg::Write(&mut bt.unicast),
+                                Arg::Write(&mut bt.multicast),
+                                Arg::Write(&mut bt.peers),
+                                Arg::Write(&mut bt.local),
+                                Arg::from(bt_region),
+                                Arg::from(bt_local),
+                            ],
+                        )
+                    }
+                    None => collective::launch(
+                        axis,
+                        &program,
+                        Grid::linear(1),
+                        &mut [
+                            Arg::Write(a.x),
+                            Arg::Write(&mut buffer.unicast),
+                            Arg::Write(&mut buffer.multicast),
+                            Arg::Write(&mut buffer.local),
+                            Arg::from(region),
+                            Arg::from(local),
+                            Arg::from(buffer.rank),
+                            Arg::from(buffer.ranks),
+                            Arg::from(count),
+                            Arg::from(dtype_code.unwrap_or(0)),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                        ],
+                    ),
+                }
             }
             None => collective::all_reduce(axis, a.x),
         }
@@ -987,31 +1371,60 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
         let axis = Axis::of(a.axis as u32).ok_or_else(|| {
             Error::new(format!("all_reduce_add_rms_norm: unknown axis {}", a.axis))
         })?;
-        let rows = a.x.len();
-        let hidden = a.x.width();
-        let bf16 = [
-            a.x.dtype(),
-            a.residual.dtype(),
-            a.weight.dtype(),
-            a.out.dtype(),
-        ]
-        .iter()
-        .all(|dtype| *dtype == DType::Bf16);
+        let skip_publish = !a.x.is_bound();
+        let rows = a.residual.len();
+        let hidden = a.residual.width();
+        let bf16 = (skip_publish || a.x.dtype() == DType::Bf16)
+            && a.residual.dtype() == DType::Bf16
+            && a.weight.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16;
         let fits = bf16 && hidden > 0 && hidden <= MAX_HIDDEN && hidden.is_multiple_of(8);
 
-        match ALL_REDUCE_ADD_RMS_NORM_BUFFER
-            .reserve(axis)?
-            .filter(|_| fits)
-        {
+        let buffer = ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve(axis)?;
+        let bt_buffer = if buffer.as_ref().is_some_and(|b| matches!(b.ranks, 2 | 4 | 8)) {
+            ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER
+                .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+        } else {
+            None
+        };
+        match buffer.filter(|_| fits) {
             Some(mut buffer) => {
                 let program = compute::module(ALL_REDUCE_ADD_RMS_NORM_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let x_arg = if skip_publish {
+                    Arg::from(0)
+                } else {
+                    Arg::Read(a.x)
+                };
+                let mut bt_buffer = bt_buffer;
+                let (bt_uc, bt_mc, bt_peers, bt_local, bt_region, bt_local_bytes) =
+                    match bt_buffer.as_mut() {
+                        Some(bt) => {
+                            let (bt_r, bt_l) = (bt.unicast.len(), bt.local.len());
+                            (
+                                Arg::Write(&mut bt.unicast),
+                                Arg::Write(&mut bt.multicast),
+                                Arg::Write(&mut bt.peers),
+                                Arg::Write(&mut bt.local),
+                                Arg::from(bt_r),
+                                Arg::from(bt_l),
+                            )
+                        }
+                        None => (
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                        ),
+                    };
                 collective::launch(
                     axis,
                     &program,
                     Grid::linear(1),
                     &mut [
-                        Arg::Read(a.x),
+                        x_arg,
                         Arg::Write(a.residual),
                         Arg::Read(a.weight),
                         Arg::Write(a.out),
@@ -1026,10 +1439,22 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
                         Arg::from(hidden),
                         Arg::from(a.eps),
                         Arg::from(usize::from(a.centred)),
+                        Arg::from(usize::from(skip_publish)),
+                        bt_uc,
+                        bt_mc,
+                        bt_peers,
+                        bt_local,
+                        bt_region,
+                        bt_local_bytes,
                     ],
                 )
             }
             None => {
+                if skip_publish {
+                    return Err(Error::new(
+                        "all_reduce_add_rms_norm: skip_publish requires the symmetric Lamport path",
+                    ));
+                }
                 collective::all_reduce(axis, a.x)?;
                 BuiltinAddRmsNorm.launch(AddRmsNormArgs {
                     x: a.x,
@@ -1039,6 +1464,311 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
                     centred: a.centred,
                     out: a.out,
                 })
+            }
+        }
+    }
+}
+
+/// `all_gather_rms_norm` (`norm/all_gather_rms_norm.cu`): gathers each rank's `[rows, block]`
+/// BF16 column shard over NVSwitch multicast directly into `[rows, ranks * block]` and applies
+/// RMSNorm in one PDL kernel, sharing `ALL_REDUCE_ADD_RMS_NORM_BUFFER`'s 24 MiB two-shot window
+/// and barrier state (zero extra GPU memory). Falls back to `collective::all_gather`, transpose,
+/// contiguous copy, and `BuiltinRmsNorm` when symmetric multicast is unavailable or operands do
+/// not fit.
+struct BuiltinAllGatherRmsNorm;
+impl Kernel<AllGatherRmsNorm> for BuiltinAllGatherRmsNorm {
+    fn launch(&self, a: AllGatherRmsNormArgs<'_>) -> Result<()> {
+        const MAX_HIDDEN: usize = 8192;
+
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("all_gather_rms_norm: unknown axis {}", a.axis)))?;
+        let rows = a.x.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let block = a.x.width();
+        let hidden = a.out.width();
+        let ranks = if block > 0 && hidden.is_multiple_of(block) {
+            hidden / block
+        } else {
+            return Err(Error::new(format!(
+                "all_gather_rms_norm: out width {hidden} is not a multiple of block {block}"
+            )));
+        };
+        let fits = a.x.dtype() == DType::Bf16
+            && a.weight.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16
+            && block > 0
+            && block.is_multiple_of(8)
+            && hidden <= MAX_HIDDEN
+            && a.x.shape() == [rows, block]
+            && a.x.strides() == [block, 1]
+            && a.out.shape() == [rows, hidden]
+            && a.out.strides() == [hidden, 1]
+            && a.weight.shape() == [hidden]
+            && a.weight.strides() == [1];
+
+        let buffer = if multicast_capable()? {
+            ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+        match buffer.filter(|b| fits && b.ranks == ranks as u64) {
+            Some(mut buffer) => {
+                let mut lamport = COLLECTIVE_LAMPORT_BUFFER
+                    .reserve_with(axis, collective::Fill::Bits16(0x8000))
+                    .ok()
+                    .flatten();
+                let program = compute::module(ALL_GATHER_RMS_NORM_SOURCE, &[])?;
+                let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let (lp_uc, lp_mc, lp_local, lp_region, lp_local_bytes) = match lamport.as_mut() {
+                    Some(lp) => {
+                        let (r, l) = (lp.unicast.len(), lp.local.len());
+                        (
+                            Arg::Write(&mut lp.unicast),
+                            Arg::Write(&mut lp.multicast),
+                            Arg::Write(&mut lp.local),
+                            Arg::from(r),
+                            Arg::from(l),
+                        )
+                    }
+                    None => (
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                    ),
+                };
+                collective::launch(
+                    axis,
+                    &program,
+                    Grid::linear(1),
+                    &mut [
+                        Arg::Read(a.x),
+                        Arg::Read(a.weight),
+                        Arg::Write(a.out),
+                        Arg::Write(&mut buffer.unicast),
+                        Arg::Write(&mut buffer.multicast),
+                        Arg::Write(&mut buffer.local),
+                        Arg::from(region),
+                        Arg::from(local),
+                        Arg::from(buffer.rank),
+                        Arg::from(buffer.ranks),
+                        Arg::from(rows),
+                        Arg::from(block),
+                        Arg::from(a.eps),
+                        Arg::from(usize::from(a.centred)),
+                        lp_uc,
+                        lp_mc,
+                        lp_local,
+                        lp_region,
+                        lp_local_bytes,
+                    ],
+                )
+            }
+            None => {
+                use layers::ops::TensorExt;
+                let mut gathered = Tensor::temporary(&[ranks * rows, block], a.x.dtype());
+                collective::all_gather(axis, a.x, &mut gathered)?;
+                let projected = gathered
+                    .reshape(&[ranks, rows, block])?
+                    .transpose(0, 1)?
+                    .contiguous()?
+                    .reshape(&[rows, hidden])?;
+                drop(gathered);
+                BuiltinRmsNorm.launch(RmsNormArgs {
+                    x: &projected,
+                    weight: a.weight,
+                    eps: a.eps,
+                    centred: a.centred,
+                    out: a.out,
+                })
+            }
+        }
+    }
+}
+
+/// `all_reduce_gated_residual_norm` (`norm/all_reduce_gated_residual_norm.cu`): reduces the
+/// partial sublayer output (and optional shared-expert partial packed as `[branch; shared]`)
+/// inside the gated FP32 residual update and next-sublayer RMSNorm over NVSwitch multicast when
+/// the axis carries symmetric buffers and operands fit (`BF16` partial/next, `F32` residual and
+/// weights, contiguous rows of a multiple of 8 features up to 8192); otherwise reduces `partial`
+/// once via `collective::all_reduce` and launches `BuiltinGatedResidualNorm`.
+struct BuiltinAllReduceGatedResidualNorm;
+impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
+    fn launch(&self, a: AllReduceGatedResidualNormArgs<'_>) -> Result<()> {
+        const MAX_HIDDEN: usize = 8192;
+
+        let axis = Axis::of(a.axis as u32).ok_or_else(|| {
+            Error::new(format!(
+                "all_reduce_gated_residual_norm: unknown axis {}",
+                a.axis
+            ))
+        })?;
+        let rows = a.residual.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let hidden = a.residual.width();
+        let has_shared = a.shared_weight.is_bound();
+        let expected_partial_rows = if has_shared { 2 * rows } else { rows };
+        if a.partial.len() != expected_partial_rows || a.partial.width() != hidden {
+            return Err(Error::new(format!(
+                "all_reduce_gated_residual_norm: expected partial [{expected_partial_rows}, {hidden}], got {:?}",
+                a.partial.shape()
+            )));
+        }
+        let contig_row = |t: &Tensor, expected_rows: usize| {
+            t.shape() == [expected_rows, hidden] && t.strides() == [hidden, 1]
+        };
+        let captured_fits = match a.captured.as_deref() {
+            None => true,
+            Some(cap) => {
+                cap.dtype() == DType::Bf16
+                    && cap.shape() == [rows, hidden]
+                    && cap.strides().get(1) == Some(&1)
+                    && (rows <= 1
+                        || (cap.strides()[0] >= hidden && cap.strides()[0].is_multiple_of(8)))
+            }
+        };
+        let fits = hidden > 0
+            && hidden <= MAX_HIDDEN
+            && hidden.is_multiple_of(8)
+            && a.partial.dtype() == DType::Bf16
+            && a.next.dtype() == DType::Bf16
+            && a.residual.dtype() == DType::F32
+            && a.post_weight.dtype() == DType::F32
+            && a.gate.dtype() == DType::F32
+            && a.next_weight.dtype() == DType::F32
+            && (!has_shared || a.shared_weight.dtype() == DType::F32)
+            && contig_row(a.partial, expected_partial_rows)
+            && contig_row(a.residual, rows)
+            && contig_row(a.next, rows)
+            && a.post_weight.strides() == [1]
+            && a.gate.strides() == [1]
+            && a.next_weight.strides() == [1]
+            && (!has_shared || a.shared_weight.strides() == [1])
+            && captured_fits;
+
+        let buffer = if multicast_capable()? {
+            ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+        let bt_buffer = if buffer.as_ref().is_some_and(|b| matches!(b.ranks, 2 | 4 | 8)) {
+            ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER
+                .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+        } else {
+            None
+        };
+        match buffer.filter(|_| fits) {
+            Some(mut buffer) => {
+                let program = compute::module(ALL_REDUCE_GATED_RESIDUAL_NORM_SOURCE, &[])?;
+                let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let shared_w = if has_shared {
+                    Arg::Read(a.shared_weight)
+                } else {
+                    Arg::from(0)
+                };
+                let captured_stride = a.captured.as_deref().map_or(0, |cap| cap.strides()[0]);
+                let captured_arg = match a.captured {
+                    Some(cap) => Arg::Write(cap),
+                    None => Arg::from(0),
+                };
+                let mut bt_buffer = bt_buffer;
+                let (bt_uc, bt_mc, bt_peers, bt_local, bt_region, bt_local_bytes) =
+                    match bt_buffer.as_mut() {
+                        Some(bt) => {
+                            let (bt_r, bt_l) = (bt.unicast.len(), bt.local.len());
+                            (
+                                Arg::Write(&mut bt.unicast),
+                                Arg::Write(&mut bt.multicast),
+                                Arg::Write(&mut bt.peers),
+                                Arg::Write(&mut bt.local),
+                                Arg::from(bt_r),
+                                Arg::from(bt_l),
+                            )
+                        }
+                        None => (
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                        ),
+                    };
+                collective::launch(
+                    axis,
+                    &program,
+                    Grid::linear(1),
+                    &mut [
+                        Arg::Read(a.partial),
+                        shared_w,
+                        Arg::Read(a.post_weight),
+                        Arg::Read(a.gate),
+                        Arg::Write(a.residual),
+                        Arg::Read(a.next_weight),
+                        Arg::Write(a.next),
+                        Arg::Write(&mut buffer.unicast),
+                        Arg::Write(&mut buffer.multicast),
+                        Arg::Write(&mut buffer.local),
+                        Arg::from(region),
+                        Arg::from(local),
+                        Arg::from(buffer.rank),
+                        Arg::from(buffer.ranks),
+                        Arg::from(rows),
+                        Arg::from(hidden),
+                        Arg::from(a.eps),
+                        Arg::from(usize::from(has_shared)),
+                        captured_arg,
+                        Arg::from(captured_stride),
+                        bt_uc,
+                        bt_mc,
+                        bt_peers,
+                        bt_local,
+                        bt_region,
+                        bt_local_bytes,
+                    ],
+                )
+            }
+            None => {
+                collective::all_reduce(axis, a.partial)?;
+                let unbound = Tensor::unbound();
+                if has_shared {
+                    let branch = a.partial.narrow(0, 0, rows)?;
+                    let shared = a.partial.narrow(0, rows, rows)?;
+                    BuiltinGatedResidualNorm.launch(GatedResidualNormArgs {
+                        branch: &branch,
+                        shared: &shared,
+                        shared_weight: a.shared_weight,
+                        post_weight: a.post_weight,
+                        gate: a.gate,
+                        residual: a.residual,
+                        next_weight: a.next_weight,
+                        eps: a.eps,
+                        next: a.next,
+                    })?;
+                } else {
+                    BuiltinGatedResidualNorm.launch(GatedResidualNormArgs {
+                        branch: a.partial,
+                        shared: &unbound,
+                        shared_weight: &unbound,
+                        post_weight: a.post_weight,
+                        gate: a.gate,
+                        residual: a.residual,
+                        next_weight: a.next_weight,
+                        eps: a.eps,
+                        next: a.next,
+                    })?;
+                }
+                if let Some(cap) = a.captured {
+                    use layers::ops::TensorExt;
+                    let cast = a.residual.to_dtype(cap.dtype())?;
+                    copy(&cast, cap)?;
+                }
+                Ok(())
             }
         }
     }
@@ -1147,29 +1877,50 @@ pub(crate) struct BuiltinQkNormRope;
 impl Kernel<QkNormRope> for BuiltinQkNormRope {
     fn launch(&self, a: QkNormRopeArgs<'_>) -> Result<()> {
         const QK_NORM_ROWS: usize = 16;
-        let q_shape = a.query.shape();
         let k_shape = a.key.shape();
-        if q_shape.len() != 3 || k_shape.len() != 3 {
+        if k_shape.len() != 3 {
             return Err(Error::new(format!(
-                "qk_norm_rope expects 3D [tokens, heads, head_dim], got {q_shape:?} and {k_shape:?}"
+                "qk_norm_rope expects 3D [tokens, heads, head_dim] key, got {k_shape:?}"
             )));
         }
-        let (tokens, q_heads, head_dim) = (q_shape[0], q_shape[1], q_shape[2]);
-        let k_heads = k_shape[1];
-        let q_strides = a.query.strides();
+        let (tokens, k_heads, head_dim) = (k_shape[0], k_shape[1], k_shape[2]);
         let k_strides = a.key.strides();
-        if q_strides[2] != 1 || (q_heads > 1 && q_strides[1] != head_dim) {
-            return Err(Error::new(format!(
-                "qk_norm_rope: query must be contiguous within each token's heads, got strides {q_strides:?}"
-            )));
-        }
         if k_strides[2] != 1 || (k_heads > 1 && k_strides[1] != head_dim) {
             return Err(Error::new(format!(
                 "qk_norm_rope: key must be contiguous within each token's heads, got strides {k_strides:?}"
             )));
         }
-        let q_token_stride = q_strides[0];
         let k_token_stride = k_strides[0];
+
+        let (q_heads, q_token_stride, q_dtype, q_weight_dtype) = match a.query.as_deref() {
+            Some(query) => {
+                let q_shape = query.shape();
+                if q_shape.len() != 3 || q_shape[0] != tokens || q_shape[2] != head_dim {
+                    return Err(Error::new(format!(
+                        "qk_norm_rope expects 3D [{tokens}, q_heads, {head_dim}] query, got {q_shape:?}"
+                    )));
+                }
+                let q_heads = q_shape[1];
+                let q_strides = query.strides();
+                if q_strides[2] != 1 || (q_heads > 1 && q_strides[1] != head_dim) {
+                    return Err(Error::new(format!(
+                        "qk_norm_rope: query must be contiguous within each token's heads, got strides {q_strides:?}"
+                    )));
+                }
+                if !a.query_weight.is_bound() {
+                    return Err(Error::new(
+                        "qk_norm_rope: query_weight must be bound when query is present",
+                    ));
+                }
+                (
+                    q_heads,
+                    q_strides[0],
+                    query.dtype(),
+                    a.query_weight.dtype(),
+                )
+            }
+            None => (0, 0, a.key.dtype(), a.key_weight.dtype()),
+        };
         if a.cos.is_bound() != a.sin.is_bound() {
             return Err(Error::new(
                 "qk_norm_rope: the cosine and sine factors are bound together or not at all",
@@ -1180,14 +1931,15 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         }
         let programs =
             (tokens * q_heads).div_ceil(QK_NORM_ROWS) + (tokens * k_heads).div_ceil(QK_NORM_ROWS);
+        let has_query = a.query.is_some();
 
         // A call without factors (NoPE) normalizes and turns nothing: its own program, which
         // has no factor ports.
         if !a.cos.is_bound() {
             let constants: [Constant; 15] = [
-                ("query_ptr", ptr_unaligned(a.query.dtype())),
+                ("query_ptr", ptr_unaligned(q_dtype)),
                 ("key_ptr", ptr_unaligned(a.key.dtype())),
-                ("q_weight_ptr", ptr_unaligned(a.query_weight.dtype())),
+                ("q_weight_ptr", ptr_unaligned(q_weight_dtype)),
                 ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
                 ("tokens", I64_ARG),
                 ("q_token_stride", I64_ARG),
@@ -1206,9 +1958,16 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
                 &program,
                 Grid::linear(programs),
                 &mut [
-                    Arg::Write(a.query),
+                    match a.query {
+                        Some(query) => Arg::Write(query),
+                        None => Arg::from(0),
+                    },
                     Arg::Write(a.key),
-                    Arg::Read(a.query_weight),
+                    if has_query {
+                        Arg::Read(a.query_weight)
+                    } else {
+                        Arg::from(0)
+                    },
                     Arg::Read(a.key_weight),
                     Arg::from(tokens),
                     Arg::from(q_token_stride),
@@ -1228,9 +1987,9 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         let narrowed = rotated != head_dim;
 
         let mut constants: Vec<Constant> = vec![
-            ("query_ptr", ptr_unaligned(a.query.dtype())),
+            ("query_ptr", ptr_unaligned(q_dtype)),
             ("key_ptr", ptr_unaligned(a.key.dtype())),
-            ("q_weight_ptr", ptr_unaligned(a.query_weight.dtype())),
+            ("q_weight_ptr", ptr_unaligned(q_weight_dtype)),
             ("k_weight_ptr", ptr_unaligned(a.key_weight.dtype())),
             ("cosine_ptr", ptr_unaligned(a.cos.dtype())),
             ("sine_ptr", ptr_unaligned(a.sin.dtype())),
@@ -1262,9 +2021,16 @@ impl Kernel<QkNormRope> for BuiltinQkNormRope {
         };
         let program = compute::module(source, &constants)?;
         let mut arguments = vec![
-            Arg::Write(a.query),
+            match a.query {
+                Some(query) => Arg::Write(query),
+                None => Arg::from(0),
+            },
             Arg::Write(a.key),
-            Arg::Read(a.query_weight),
+            if has_query {
+                Arg::Read(a.query_weight)
+            } else {
+                Arg::from(0)
+            },
             Arg::Read(a.key_weight),
             Arg::Read(a.cos),
             Arg::Read(a.sin),
@@ -1462,11 +2228,12 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         let axis = Axis::of(a.axis as u32)
             .ok_or_else(|| Error::new(format!("all_reduce_argmax: unknown axis {}", a.axis)))?;
         let dtype_code = match a.local_logits.dtype() {
-            dtype @ (DType::Bf16 | DType::F16 | DType::F32) => {
+            dtype @ (DType::Bf16 | DType::F16 | DType::F32 | DType::I32) => {
                 Some(crate::triton::native_dtype_code(dtype))
             }
             _ => None,
         };
+        let pairs_input = a.local_logits.dtype() == DType::I32;
         // The buffer is reserved whenever the device could launch the kernel, whatever the
         // call's rows and logits, so every forward of the model reserves alike.
         let buffer = if multicast_capable()? {
@@ -1474,7 +2241,9 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         } else {
             None
         };
-        let fits = dtype_code.is_some() && rows <= MAX_MULTICAST_ROWS;
+        let fits = dtype_code.is_some()
+            && rows <= MAX_MULTICAST_ROWS
+            && (!pairs_input || a.local_logits.width() == 2);
 
         if let Some(mut buffer) = buffer.filter(|_| fits) {
             let program = compute::module(ALL_REDUCE_ARGMAX_SOURCE, &[])?;
@@ -1505,6 +2274,25 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
         }
 
         let ranks = a.ranks;
+        if pairs_input {
+            if ranks <= 1 {
+                return BuiltinReduceArgmax.launch(ReduceArgmaxArgs {
+                    all_best: a.local_logits,
+                    out_tok: a.out_tok,
+                    ranks: 1,
+                    vocab: a.vocab,
+                });
+            }
+            let mut all_best = Tensor::temporary(&[rows, 2 * ranks], DType::I32);
+            collective::all_gather(axis, a.local_logits, &mut all_best)?;
+            return BuiltinReduceArgmax.launch(ReduceArgmaxArgs {
+                all_best: &all_best,
+                out_tok: a.out_tok,
+                ranks,
+                vocab: a.vocab,
+            });
+        }
+
         let mut local_best = Tensor::temporary(&[rows, 2], DType::I32);
         BuiltinLocalArgmax.launch(LocalArgmaxArgs {
             local_logits: a.local_logits,
@@ -1536,6 +2324,7 @@ pub(crate) fn register() {
     register::kernel::<Add>("", BuiltinAdd);
     register::kernel::<Cat>("", BuiltinCat);
     register::kernel::<Embedding>("", BuiltinEmbedding);
+    register::kernel::<VocabEmbedding>("", BuiltinVocabEmbedding);
     register::kernel::<Gemm>("", BuiltinGemm);
     register::kernel::<Mxfp8Gemm>("", BuiltinMxfp8Gemm);
     register::kernel::<IndexSelect>("", BuiltinIndexSelect);
@@ -1544,6 +2333,8 @@ pub(crate) fn register() {
     register::kernel::<GatedResidualNorm>("", BuiltinGatedResidualNorm);
     register::kernel::<AllReduce>("", BuiltinAllReduce);
     register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
+    register::kernel::<AllGatherRmsNorm>("", BuiltinAllGatherRmsNorm);
+    register::kernel::<AllReduceGatedResidualNorm>("", BuiltinAllReduceGatedResidualNorm);
     register::kernel::<AllReduceArgmax>("", BuiltinAllReduceArgmax);
     register::kernel::<SiluAndMul>("", BuiltinSiluAndMul);
     register::kernel::<InvFreq>("", BuiltinInvFreq);

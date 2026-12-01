@@ -28,35 +28,35 @@ use crate::{
 
 /// Upper bound a rank waits for peers in [`rendezvous`] before the communicator goes without a
 /// heap (its collectives then take NCCL's paths).
-const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const RENDEZVOUS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The size stated to `cuMulticastGetGranularity` when the team's granularity is read: one
 /// granule of current devices. The granularity depends on the team's devices, not on the size.
-const NOMINAL_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const NOMINAL_BYTES: usize = 2 * 1024 * 1024;
 
 /// `CU_MULTICAST_GRANULARITY_MINIMUM`.
-const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
+pub(super) const CU_MULTICAST_GRANULARITY_MINIMUM: u32 = 0;
 
 /// CUDA 13 `CUmulticastObjectProp` layout (32 bytes on LP64).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct CuMulticastObjectProp {
-    num_devices: u32,
-    _pad: u32,
-    size: usize,
-    handle_types: u64,
-    flags: u64,
+pub(super) struct CuMulticastObjectProp {
+    pub(super) num_devices: u32,
+    pub(super) _pad: u32,
+    pub(super) size: usize,
+    pub(super) handle_types: u64,
+    pub(super) flags: u64,
 }
 
 /// Optional multicast entry points resolved dynamically from `driver.rs`'s
 /// already-loaded `libcuda.so.1` handle.
-struct MulticastApi {
-    get_granularity:
+pub(super) struct MulticastApi {
+    pub(super) get_granularity:
         unsafe extern "C" fn(*mut usize, *const CuMulticastObjectProp, u32) -> CuResult,
-    create: unsafe extern "C" fn(*mut u64, *const CuMulticastObjectProp) -> CuResult,
-    add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
-    bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
-    unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
+    pub(super) create: unsafe extern "C" fn(*mut u64, *const CuMulticastObjectProp) -> CuResult,
+    pub(super) add_device: unsafe extern "C" fn(u64, i32) -> CuResult,
+    pub(super) bind_mem: unsafe extern "C" fn(u64, usize, u64, usize, usize, u64) -> CuResult,
+    pub(super) unbind: unsafe extern "C" fn(u64, i32, usize, usize) -> CuResult,
 }
 
 // SAFETY: driver function pointers are immutable process-wide symbols kept
@@ -66,7 +66,7 @@ unsafe impl Send for MulticastApi {}
 unsafe impl Sync for MulticastApi {}
 
 impl MulticastApi {
-    fn get() -> Option<&'static Self> {
+    pub(super) fn get() -> Option<&'static Self> {
         static API: OnceLock<Option<MulticastApi>> = OnceLock::new();
         API.get_or_init(|| {
             // Reuse the primary driver table's already-opened `libcuda.so.1` handle.
@@ -142,7 +142,7 @@ impl Reservation {
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] naming the buffer and both reservations when they differ.
-    fn admits(&self, name: &str, asked: &Self) -> Result<()> {
+    pub(super) fn admits(&self, name: &str, asked: &Self) -> Result<()> {
         if self == asked {
             return Ok(());
         }
@@ -693,8 +693,17 @@ impl Team {
 /// no CUDA graph can record, so the engine reserves every buffer in its profile run, before any
 /// capture, and a capture only finds buffers ([`Self::reserved`]).
 #[derive(Clone)]
+enum HeapBackend {
+    Local(Arc<Team>),
+    Fabric {
+        team: Arc<super::fabric::FabricTeam>,
+        local_idx: usize,
+    },
+}
+
+#[derive(Clone)]
 pub struct SymmetricHeap {
-    team: Arc<Team>,
+    backend: HeapBackend,
     rank: usize,
     /// What every window's ranges are leased from: the communicator's destruction waits for and
     /// refuses while a lease of any symmetric buffer is held.
@@ -703,16 +712,33 @@ pub struct SymmetricHeap {
 
 impl fmt::Debug for SymmetricHeap {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (ranks, granularity) = match &self.backend {
+            HeapBackend::Local(team) => (team.devices.len(), team.granularity),
+            HeapBackend::Fabric { team, .. } => (team.ranks(), team.granularity()),
+        };
         formatter
             .debug_struct("SymmetricHeap")
             .field("rank", &self.rank)
-            .field("ranks", &self.team.devices.len())
-            .field("granularity", &self.team.granularity)
+            .field("ranks", &ranks)
+            .field("granularity", &granularity)
             .finish_non_exhaustive()
     }
 }
 
 impl SymmetricHeap {
+    pub(super) fn from_fabric(
+        team: Arc<super::fabric::FabricTeam>,
+        rank: usize,
+        local_idx: usize,
+        lender: Arc<Lender>,
+    ) -> Self {
+        Self {
+            backend: HeapBackend::Fabric { team, local_idx },
+            rank,
+            lender,
+        }
+    }
+
     /// This rank's index in the communicator.
     pub fn rank(&self) -> usize {
         self.rank
@@ -720,7 +746,10 @@ impl SymmetricHeap {
 
     /// The communicator's ranks.
     pub fn ranks(&self) -> usize {
-        self.team.devices.len()
+        match &self.backend {
+            HeapBackend::Local(team) => team.devices.len(),
+            HeapBackend::Fabric { team, .. } => team.ranks(),
+        }
     }
 
     /// The bytes of each rank's memory a reservation of `bytes` takes: `bytes` rounded up to the
@@ -730,7 +759,10 @@ impl SymmetricHeap {
     ///
     /// [`Error::InvalidArgument`] for no bytes, or an extent that overflows.
     pub fn extent(&self, bytes: usize) -> Result<usize> {
-        self.team.extent(bytes)
+        match &self.backend {
+            HeapBackend::Local(team) => team.extent(bytes),
+            HeapBackend::Fabric { team, .. } => team.extent(bytes),
+        }
     }
 
     /// The buffer `name` as this rank reaches it, made by this reservation when no earlier one
@@ -742,16 +774,23 @@ impl SymmetricHeap {
     /// message names the buffer and both), or `reservation` asks no bytes; the driver's error
     /// when the buffer cannot be made, in which case no part of it stays.
     pub fn reserve(&self, name: &str, reservation: Reservation) -> Result<SymmetricWindow> {
-        let mut buffers = lock(&self.team.buffers);
-        if let Some(made) = buffers.get(name) {
-            made.reservation.admits(name, &reservation)?;
-            return Ok(self.window(made));
-        }
+        match &self.backend {
+            HeapBackend::Local(team) => {
+                let mut buffers = lock(&team.buffers);
+                if let Some(made) = buffers.get(name) {
+                    made.reservation.admits(name, &reservation)?;
+                    return Ok(self.window(made));
+                }
 
-        let made = self.team.make(reservation)?;
-        let window = self.window(&made);
-        buffers.insert(name.to_owned(), made);
-        Ok(window)
+                let made = team.make(reservation)?;
+                let window = self.window(&made);
+                buffers.insert(name.to_owned(), made);
+                Ok(window)
+            }
+            HeapBackend::Fabric { team, local_idx } => {
+                team.reserve(name, reservation, self.rank, *local_idx, &self.lender)
+            }
+        }
     }
 
     /// Refuses while any lease lent from this rank's symmetric buffers is still held.
@@ -771,12 +810,19 @@ impl SymmetricHeap {
         name: &str,
         reservation: Reservation,
     ) -> Result<Option<SymmetricWindow>> {
-        let buffers = lock(&self.team.buffers);
-        let Some(made) = buffers.get(name) else {
-            return Ok(None);
-        };
-        made.reservation.admits(name, &reservation)?;
-        Ok(Some(self.window(made)))
+        match &self.backend {
+            HeapBackend::Local(team) => {
+                let buffers = lock(&team.buffers);
+                let Some(made) = buffers.get(name) else {
+                    return Ok(None);
+                };
+                made.reservation.admits(name, &reservation)?;
+                Ok(Some(self.window(made)))
+            }
+            HeapBackend::Fabric { team, local_idx } => {
+                team.reserved(name, reservation, self.rank, *local_idx, &self.lender)
+            }
+        }
     }
 
     fn window(&self, made: &Made) -> SymmetricWindow {
@@ -847,7 +893,11 @@ pub(super) fn rendezvous(
             // multicast buffers mapped until the final lease drops, even if the communicator or
             // heap drops while a lease is still live.
             let lender = Arc::new(Lender::keeping(Arc::clone(&team)));
-            Some(SymmetricHeap { team, rank, lender })
+            Some(SymmetricHeap {
+                backend: HeapBackend::Local(team),
+                rank,
+                lender,
+            })
         },
     )
 }
@@ -1030,7 +1080,7 @@ where
     if all_ready { built } else { None }
 }
 
-fn wait_condvar_timeout<'a, T>(
+pub(super) fn wait_condvar_timeout<'a, T>(
     condvar: &Condvar,
     guard: std::sync::MutexGuard<'a, T>,
     timeout: Duration,
@@ -1044,18 +1094,41 @@ fn wait_condvar_timeout<'a, T>(
         .expect("a thread panicked while it held a multicast rendezvous lock")
 }
 
-/// Maps `handle` at `addr` for `bytes` and grants the access of every descriptor in `access`;
-/// on failure nothing stays mapped and the caller still owns the reservation.
-fn map_and_grant(
+/// Fills `bytes` at `addr` on `device` with `fill` and synchronizes the fill stream.
+pub(super) fn fill_device_memory(
+    addr: u64,
+    bytes: usize,
+    fill: Fill,
+    device: DeviceId,
+) -> Result<()> {
+    let stream = Stream::new(device)?;
+    // SAFETY: `addr` is mapped read-write for `bytes` bytes on `device`, and `bytes` is a whole
+    // number of granules (a multiple of both 2 and 4 bytes).
+    unsafe {
+        match fill {
+            Fill::Zero => memset_d8(addr, 0, bytes, &stream)?,
+            Fill::Bits16(bits) => memset_d16(addr, bits, bytes / 2, &stream)?,
+            Fill::Bits32(bits) => memset_d32(addr, bits, bytes / 4, &stream)?,
+        }
+    }
+    stream.synchronize()
+}
+
+/// Maps `handle` starting at `offset` onto `addr` for `bytes` and grants the access of every
+/// descriptor in `access`; on failure nothing stays mapped and the caller still owns the
+/// reservation.
+pub(super) fn map_and_grant_at(
     driver: &Driver,
     addr: u64,
     bytes: usize,
+    offset: usize,
     handle: u64,
     access: &[sys::CUmemAccessDesc],
 ) -> Result<()> {
     driver.check(
-        // SAFETY: `addr` was reserved for `bytes` and is not yet mapped.
-        unsafe { (driver.mem_map)(addr, bytes, 0, handle, 0) },
+        // SAFETY: `addr` was reserved for `bytes` and is not yet mapped; `offset` and `bytes`
+        // are multiples of the allocation granularity.
+        unsafe { (driver.mem_map)(addr, bytes, offset, handle, 0) },
         "cuMemMap",
     )?;
     if let Err(err) = driver.check(
@@ -1070,6 +1143,18 @@ fn map_and_grant(
     Ok(())
 }
 
+/// Maps `handle` at `addr` for `bytes` and grants the access of every descriptor in `access`;
+/// on failure nothing stays mapped and the caller still owns the reservation.
+fn map_and_grant(
+    driver: &Driver,
+    addr: u64,
+    bytes: usize,
+    handle: u64,
+    access: &[sys::CUmemAccessDesc],
+) -> Result<()> {
+    map_and_grant_at(driver, addr, bytes, 0, handle, access)
+}
+
 fn gcd(mut a: usize, mut b: usize) -> usize {
     while b != 0 {
         let r = a % b;
@@ -1079,7 +1164,7 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-fn lcm(a: usize, b: usize) -> usize {
+pub(super) fn lcm(a: usize, b: usize) -> usize {
     a / gcd(a, b) * b
 }
 

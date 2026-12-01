@@ -32,6 +32,14 @@ struct evoserve_all_reduce_call {
   int64_t count;
   /// Element type code (`EVOSERVE_DTYPE_BF16` or `EVOSERVE_DTYPE_F32`).
   int64_t dtype;
+  /// Dedicated zero-barrier 3-ring Lamport + peer-unicast BT two-shot buffer
+  /// (`Fill::Bits16(0x8000)`, optional: null falls back to barrier paths).
+  void *bt_unicast;
+  void *bt_multicast;
+  void *bt_peers;
+  void *bt_local;
+  int64_t bt_region_bytes;
+  int64_t bt_local_bytes;
   /// NUL-terminated refusal message on a nonzero return.
   char error[EVOSERVE_MESSAGE];
 };
@@ -40,5 +48,6 @@ static_assert(offsetof(evoserve_all_reduce_call, x) == 0, "the package's packing
 static_assert(offsetof(evoserve_all_reduce_call, local) == 24, "the package's packing of evoserve_all_reduce_call");
 static_assert(offsetof(evoserve_all_reduce_call, count) == 64, "the package's packing of evoserve_all_reduce_call");
 static_assert(offsetof(evoserve_all_reduce_call, dtype) == 72, "the package's packing of evoserve_all_reduce_call");
-static_assert(offsetof(evoserve_all_reduce_call, error) == 80, "the package's packing of evoserve_all_reduce_call");
-static_assert(sizeof(evoserve_all_reduce_call) == 592, "the package's packing of evoserve_all_reduce_call");
+static_assert(offsetof(evoserve_all_reduce_call, bt_unicast) == 80, "the package's packing of evoserve_all_reduce_call");
+static_assert(offsetof(evoserve_all_reduce_call, error) == 128, "the package's packing of evoserve_all_reduce_call");
+static_assert(sizeof(evoserve_all_reduce_call) == 640, "the package's packing of evoserve_all_reduce_call");

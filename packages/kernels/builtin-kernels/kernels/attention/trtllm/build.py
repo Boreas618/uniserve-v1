@@ -47,6 +47,7 @@ ENUMERATIONS = (
 DATA_TYPES = {
     "bf16": "Data_type::DATA_TYPE_BF16",
     "f16": "Data_type::DATA_TYPE_FP16",
+    "f8e4m3": "Data_type::DATA_TYPE_E4M3",
 }
 
 
@@ -61,16 +62,16 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
     They are the options the entry fixes in the runner's parameters
     (`entry.cu`): the element types, the head width, a paged cache of the
     constants' page, and none of the variants it never asks for (skipped
-    softmax, sparse attention, an FP16 softmax, compressed pages, the
-    BF16-query FP8-cache transforms). The runner chooses among the rest --
-    tiles, schedulers, the multi-CTA split -- for each call's shape, so every
-    kernel that differs only in those is published.
+    softmax, sparse attention, an FP16 softmax, compressed pages). The runner
+    chooses among the rest -- tiles, schedulers, the multi-CTA split -- for
+    each call's shape, so every kernel that differs only in those is published.
 
     The decode is the generation kernels, which take a causal mask whatever
     the call's: with one query token per request, a dense and a causal mask
-    cover the same keys, and the entry hands them a causal one. The
-    prefill's mask is the call's. The queries, the cache and the output are
-    one element type, the only pairs the library holds dense kernels for.
+    cover the same keys, and the entry hands them a causal one. The prefill's
+    mask is the call's. For a BF16 query and output over a unit-scale E4M3
+    cache on decode, the entry selects ``Bf16QFp8KvTransformMode::SeparateKv``
+    so multi-token verification groups tokens and heads per CTA.
 
     A windowed module's kernels are the sliding-window ones
     (``SlidingOrChunkedCausal``) in both phases: a causal mask bounded on the
@@ -78,7 +79,15 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
     """
     decode = fields["phase"] == "decode"
     causal = decode or fields["causal"]
-    dtype = DATA_TYPES[fields["dtype"]]
+    q_dtype_name = fields["dtype"]
+    kv_dtype_name = fields.get("kv_dtype", q_dtype_name)
+    out_dtype_name = fields.get("out_dtype", q_dtype_name)
+    q_dtype = DATA_TYPES[q_dtype_name]
+    kv_dtype = DATA_TYPES[kv_dtype_name]
+    out_dtype = DATA_TYPES[out_dtype_name]
+    separate_transformed_kv = (
+        decode and q_dtype_name == "bf16" and kv_dtype_name == "f8e4m3"
+    )
     if fields["windowed"]:
         mask = "TrtllmGenAttentionMaskType::SlidingOrChunkedCausal"
     elif causal:
@@ -86,9 +95,9 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
     else:
         mask = "TrtllmGenAttentionMaskType::Dense"
     return {
-        "mDataTypeQ": dtype,
-        "mDataTypeKv": dtype,
-        "mDataTypeO": dtype,
+        "mDataTypeQ": q_dtype,
+        "mDataTypeKv": kv_dtype,
+        "mDataTypeO": out_dtype,
         "mHeadDimQk": fields["head_dim"],
         "mHeadDimV": fields["head_dim"],
         "mQkvLayout": "QkvLayout::PagedKv",
@@ -109,7 +118,7 @@ def options(fields: dict[str, Any]) -> dict[str, Any]:
         "mFusesDsv4InvRopeFp8Quant": False,
         "mUsesDsv4Ue8m0ScaleO": False,
         "mEnablesBf16QFp8KvKOnlyTransform": False,
-        "mSeparateTransformedKv": False,
+        "mSeparateTransformedKv": separate_transformed_kv,
     }
 
 

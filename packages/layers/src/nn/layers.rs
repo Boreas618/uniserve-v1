@@ -4,30 +4,99 @@ use evoserve::Result;
 use std::ops::Range;
 
 use evoserve::checkpoint::{Selection, Weights};
-use evoserve::compute::collective;
+use evoserve::compute::{self, collective};
 use evoserve::context::{Context, Slice};
 use evoserve::kernel::call;
 use evoserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
-use evoserve::primitives::Unary;
 use evoserve::tensor::{DType, Tensor};
 
 use super::quantized::{Share, Weight};
 use crate::ops::{
-    AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
-    AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution, DistributionArgs,
-    Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs,
-    KEYS, KvWrite, KvWriteArgs, LocalArgmax, LocalArgmaxArgs, PagedAttention, PagedAttentionArgs,
-    QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs,
-    RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors,
-    RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt, VALUES,
-    VocabUnpad, VocabUnpadArgs, concat, made,
+    ActAndMul, ActAndMulArgs, ActLinear, ActLinearArgs, AddRmsNorm, AddRmsNormArgs,
+    AllGatherRmsNorm, AllGatherRmsNormArgs, AllReduce, AllReduceAddRmsNorm,
+    AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution,
+    DistributionArgs, Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs,
+    InvFreq, InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs, ReduceArgmax, ReduceArgmaxArgs,
+    RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, RopeKvStage,
+    RopeKvStageArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample,
+    SampleArgs, SiluAndMul, SiluAndMulArgs, StagedAttention, StagedAttentionArgs, TensorExt,
+    VALUES, VocabEmbedding, VocabEmbeddingArgs, VocabUnpad, VocabUnpadArgs, activation, concat,
+    made,
 };
 use crate::quantization::{Quantization, Scheme};
+
+/// Descriptor of a named multicast symmetric buffer whose two-shot window occupies `[4 MiB, 28 MiB)`.
+#[derive(Clone, Copy)]
+pub struct SymmetricStaging {
+    pub name: &'static str,
+    pub region_bytes: usize,
+    pub local_bytes: usize,
+}
+
+/// Symmetric staging descriptor for [`crate::ops::AllReduceGatedResidualNorm`].
+pub const AR_GRN_STAGING: SymmetricStaging = SymmetricStaging {
+    name: "builtin-kernels/all_reduce_gated_residual_norm",
+    region_bytes: 40 * 1024 * 1024 + 384,
+    local_bytes: 768,
+};
+
+/// Symmetric staging descriptor for [`crate::ops::AllReduceAddRmsNorm`].
+pub const AR_ADD_RMS_NORM_STAGING: SymmetricStaging = SymmetricStaging {
+    name: "builtin-kernels/all_reduce_add_rms_norm",
+    region_bytes: 52 * 1024 * 1024 + 384,
+    local_bytes: 768,
+};
+
+/// Returns a writable `[rows, hidden]` BF16 view into `spec`'s two-shot unicast window
+/// (`[4 MiB, 28 MiB)`) when the immediately following fused multicast all-reduce will execute its
+/// two-shot path directly on it (`1 MiB < bytes <= 24 MiB` on SM90+), eliminating Step-1 staging
+/// copy traffic; otherwise allocates a normal temporary `[rows, hidden]` tensor.
+///
+/// Caller obligation: the returned tensor must be consumed by the matching fused all-reduce
+/// collective before any subsequent call reuses the same symmetric buffer, so the collective's
+/// exit barrier guarantees no peer rank still reads or writes this rank's unicast window.
+pub fn symmetric_staging_or_temp(
+    axis: Axis,
+    spec: SymmetricStaging,
+    rows: usize,
+    hidden: usize,
+    dtype: DType,
+) -> Result<Tensor> {
+    const MIB: usize = 1024 * 1024;
+    const TWO_SHOT_OFFSET: usize = 4 * MIB;
+    const TWO_SHOT_MIN: usize = MIB;
+    const TWO_SHOT_MAX: usize = 24 * MIB;
+
+    let bytes = rows.saturating_mul(hidden).saturating_mul(2);
+    if dtype == DType::Bf16
+        && hidden > 0
+        && hidden <= 8192
+        && hidden.is_multiple_of(8)
+        && bytes > TWO_SHOT_MIN
+        && bytes <= TWO_SHOT_MAX
+        && compute::properties()?.capability >= (9, 0)
+        && let Some(sym) = collective::symmetric(
+            axis,
+            spec.name,
+            spec.region_bytes,
+            spec.local_bytes,
+            collective::Fill::Zero,
+        )?
+    {
+        return sym
+            .unicast
+            .narrow(0, TWO_SHOT_OFFSET, bytes)?
+            .view_as(DType::Bf16)?
+            .reshape(&[rows, hidden]);
+    }
+    Ok(Tensor::temporary(&[rows, hidden], dtype))
+}
 
 /// A token embedding table, whole or split by vocabulary rows over the tensor axis.
 pub struct Embedding {
     table: Tensor,
     first: usize,
+    vocab: usize,
     split: bool,
 }
 
@@ -39,6 +108,7 @@ impl Embedding {
                 .at("weight")
                 .tensor(&[vocabulary, width], Parallel::None)?,
             first: 0,
+            vocab: vocabulary,
             split: false,
         })
     }
@@ -63,6 +133,7 @@ impl Embedding {
         Ok(Self {
             table,
             first: rows.start,
+            vocab: vocabulary,
             split: split.parts > 1,
         })
     }
@@ -80,6 +151,26 @@ impl Embedding {
 
     /// The rows of `ids`, `[tokens, width]`, all-reduced when split.
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
+        self.forward_as(ids, self.table.dtype())
+    }
+
+    /// The rows of `ids`, `[tokens, width]` in `dtype`, broadcasting each token's row directly
+    /// from its single owning vocabulary shard when split (bit-exact with local lookup + optional
+    /// cast + all-reduce).
+    pub fn forward_as(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        if self.split {
+            let mut out = Tensor::temporary(&[ids.len(), self.table.width()], dtype);
+            call::<VocabEmbedding>(VocabEmbeddingArgs {
+                axis: Axis::Tensor.code() as usize,
+                ids,
+                table: &self.table,
+                first: self.first,
+                vocab: self.vocab,
+                out: &mut out,
+            })?;
+            return Ok(out);
+        }
+
         let mut out = Tensor::temporary(&[ids.len(), self.table.width()], self.table.dtype());
 
         call::<EmbeddingOp>(EmbeddingArgs {
@@ -89,11 +180,8 @@ impl Embedding {
             out: &mut out,
         })?;
 
-        if self.split {
-            call::<AllReduce>(AllReduceArgs {
-                axis: Axis::Tensor.code() as usize,
-                x: &mut out,
-            })?;
+        if dtype != self.table.dtype() {
+            out = out.to_dtype(dtype)?;
         }
         Ok(out)
     }
@@ -292,6 +380,27 @@ impl Linear {
         }
     }
 
+    /// A linear map over an already-loaded `[in_features, out_features]` transposed (`kxn`) dense
+    /// weight tensor.
+    pub fn from_transposed_weight(weight: Tensor) -> Self {
+        Self {
+            parts: vec![Weight::Transposed(weight)],
+            bias: None,
+        }
+    }
+
+    /// The raw `[in_features, out_features]` weight tensor when this unbiased single-part
+    /// projection is stored transposed (`kxn`).
+    pub fn transposed_weight(&self) -> Option<&Tensor> {
+        if self.bias.is_some() {
+            return None;
+        }
+        match self.parts.as_slice() {
+            [Weight::Transposed(weight)] => Some(weight),
+            _ => None,
+        }
+    }
+
     /// Attaches `bias` to an already-constructed linear map.
     pub fn with_bias(self, bias: Tensor) -> Self {
         Self {
@@ -347,6 +456,18 @@ impl Linear {
     /// Output features on this rank.
     pub fn features(&self) -> usize {
         self.parts.iter().map(Weight::features).sum()
+    }
+
+    /// A zero-copy view of `len` output rows starting at `start` for a single dense unbiased
+    /// weight (`None` for encoded, transposed, multi-part, or biased maps).
+    pub fn narrow_rows(&self, start: usize, len: usize) -> Result<Option<Self>> {
+        if self.bias.is_some() {
+            return Ok(None);
+        }
+        match self.parts.as_slice() {
+            [Weight::Dense(weight)] => Ok(Some(Self::from_weight(weight.narrow(0, start, len)?))),
+            _ => Ok(None),
+        }
     }
 
     /// A tensor of the weight, whose device the map computes on.
@@ -411,9 +532,23 @@ impl RowLinear {
         })
     }
 
+    /// Writes this rank's addend of `x · weightᵀ` into `out` (`[rows, out_features]` contiguous),
+    /// returning the axis the sum runs over (`None` for a map no rank splits).
+    pub fn forward_into(&self, x: &Tensor, out: &mut Tensor) -> Result<Option<Axis>> {
+        self.weight.forward_into(x, None, out)?;
+        Ok(self.over)
+    }
+
     /// This rank's addend of `x · weightᵀ`, `[rows, out_features]`.
     pub fn forward(&self, x: &Tensor) -> Result<Partial> {
-        Ok(Partial::new(self.weight.forward(x, None)?, self.over))
+        let mut out = Tensor::temporary(&[x.len(), self.weight.features()], x.dtype());
+        let over = self.forward_into(x, &mut out)?;
+        Ok(Partial::new(out, over))
+    }
+
+    /// Output features of this projection.
+    pub fn features(&self) -> usize {
+        self.weight.features()
     }
 
     /// The axis the output's sum runs over, `None` for a map no rank splits.
@@ -425,6 +560,14 @@ impl RowLinear {
     pub fn dense_weight(&self) -> Option<&Tensor> {
         match &self.weight {
             Weight::Dense(weight) => Some(weight),
+            _ => None,
+        }
+    }
+
+    /// The raw `[local_in_features, out_features]` weight tensor when stored transposed.
+    pub fn transposed_weight(&self) -> Option<&Tensor> {
+        match &self.weight {
+            Weight::Transposed(weight) => Some(weight),
             _ => None,
         }
     }
@@ -467,6 +610,26 @@ impl RmsNorm {
             out: &mut out,
         })?;
 
+        Ok(out)
+    }
+
+    /// Gathers each rank's `[rows, block]` column shard along `axis` into `[rows, ranks * block]`
+    /// and returns its RMS-normalized output in one fused collective operation.
+    pub fn gather_forward(&self, axis: Axis, local: &Tensor, ranks: usize) -> Result<Tensor> {
+        let rows = local.len();
+        let block = local.width();
+        if ranks <= 1 || rows == 0 {
+            return self.forward(local);
+        }
+        let mut out = Tensor::temporary(&[rows, ranks * block], local.dtype());
+        call::<AllGatherRmsNorm>(AllGatherRmsNormArgs {
+            axis: axis.code() as usize,
+            x: local,
+            weight: &self.weight,
+            eps: self.eps,
+            centred: self.centred,
+            out: &mut out,
+        })?;
         Ok(out)
     }
 
@@ -806,13 +969,23 @@ pub struct Placement<'a> {
     pub span: usize,
 }
 
+/// How an attention layer stores its Q, K, and V input projections: one dense matrix
+/// (`[queries | keys | values]`) whose output is sliced zero-copy, or three separate maps when
+/// quantized or exchanging per-projection heads across sequence ranks.
+enum Projections {
+    Fused(Linear),
+    Separate {
+        query: Linear,
+        key: Linear,
+        value: Linear,
+    },
+}
+
 /// Causal self-attention with per-head Q/K RMSNorm, a position encoding ([`Rotation`]) and a
 /// paged KV context, attending every earlier key or a sliding window of them
 /// ([`Attention::window`]).
 pub struct Attention {
-    query: Linear,
-    key: Linear,
-    value: Linear,
+    projections: Projections,
     output: RowLinear,
     query_norm: RmsNorm,
     key_norm: RmsNorm,
@@ -864,29 +1037,36 @@ impl Attention {
         let kv = kv_split(tensor, heads.heads, heads.kv_heads)?;
         let query_width = heads.heads * heads.head_dim;
         let kv_width = heads.kv_heads * heads.head_dim;
+        let (q_mod, k_mod, v_mod) = (
+            weights.at("q_proj"),
+            weights.at("k_proj"),
+            weights.at("v_proj"),
+        );
+        let projections = if quantization.scheme(&q_mod)? == Scheme::Dense
+            && quantization.scheme(&k_mod)? == Scheme::Dense
+            && quantization.scheme(&v_mod)? == Scheme::Dense
+        {
+            let q_rows = [tensor.range(query_width)];
+            let kv_rows = [kv.range(kv_width)];
+            Projections::Fused(Linear::concat(
+                quantization,
+                hidden,
+                &[
+                    (q_mod, &q_rows[..]),
+                    (k_mod, &kv_rows[..]),
+                    (v_mod, &kv_rows[..]),
+                ],
+            )?)
+        } else {
+            Projections::Separate {
+                query: Linear::new(q_mod, quantization, hidden, query_width, columns(tensor))?,
+                key: Linear::new(k_mod, quantization, hidden, kv_width, columns(kv))?,
+                value: Linear::new(v_mod, quantization, hidden, kv_width, columns(kv))?,
+            }
+        };
 
         Ok(Self {
-            query: Linear::new(
-                weights.at("q_proj"),
-                quantization,
-                hidden,
-                query_width,
-                columns(tensor),
-            )?,
-            key: Linear::new(
-                weights.at("k_proj"),
-                quantization,
-                hidden,
-                kv_width,
-                columns(kv),
-            )?,
-            value: Linear::new(
-                weights.at("v_proj"),
-                quantization,
-                hidden,
-                kv_width,
-                columns(kv),
-            )?,
+            projections,
             output: RowLinear::new(
                 weights.at("o_proj"),
                 quantization,
@@ -931,24 +1111,34 @@ impl Attention {
         // Each rank's block of every part's rows: its query heads' rows, then the rows of the
         // key/value heads those queries read ([`kv_split`]: a block of them, or the one head
         // the rank shares when the split outnumbers them) in the keys' and the values' parts.
-        let query = tensor_split.range(query_width);
+        let q_rows = tensor_split.range(query_width);
         let keys = kv_split(tensor_split, heads.heads, heads.kv_heads)?.range(kv_width);
         let part = |start: usize, rows: &Range<usize>| start + rows.start..start + rows.end;
+        let k_rows = part(query_width, &keys);
+        let v_rows = part(query_width + kv_width, &keys);
         let fused = weights.at(projections.0);
-        let project = |rows: Range<usize>| -> Result<Linear> {
-            Linear::concat(
-                quantization,
-                hidden,
-                &[(fused.clone(), std::slice::from_ref(&rows))],
-            )
+        let qkv = if quantization.scheme(&fused)? == Scheme::Dense {
+            let runs = [q_rows, k_rows, v_rows];
+            Projections::Fused(Linear::concat(quantization, hidden, &[(fused, &runs[..])])?)
+        } else {
+            let project = |rows: Range<usize>| -> Result<Linear> {
+                Linear::concat(
+                    quantization,
+                    hidden,
+                    &[(fused.clone(), std::slice::from_ref(&rows))],
+                )
+            };
+            Projections::Separate {
+                query: project(q_rows)?,
+                key: project(k_rows)?,
+                value: project(v_rows)?,
+            }
         };
         let norm =
             |name: &str| RmsNorm::new(weights.at(name).with_dtype(DType::F32), heads.head_dim, eps);
 
         Ok(Self {
-            query: project(query)?,
-            key: project(part(query_width, &keys))?,
-            value: project(part(query_width + kv_width, &keys))?,
+            projections: qkv,
             output: RowLinear::new(
                 weights.at(projections.1),
                 quantization,
@@ -994,29 +1184,37 @@ impl Attention {
         };
         let query_width = heads.heads * heads.head_dim;
         let kv_width = heads.kv_heads * heads.head_dim;
+        let (q_mod, k_mod, v_mod) = (
+            weights.at("q_proj"),
+            weights.at("k_proj"),
+            weights.at("v_proj"),
+        );
+        let projections = if mesh.projection == Projection::Gather
+            && quantization.scheme(&q_mod)? == Scheme::Dense
+            && quantization.scheme(&k_mod)? == Scheme::Dense
+            && quantization.scheme(&v_mod)? == Scheme::Dense
+        {
+            let q_rows = [split.range(query_width)];
+            let kv_rows = [kv.range(kv_width)];
+            Projections::Fused(Linear::concat(
+                quantization,
+                hidden,
+                &[
+                    (q_mod, &q_rows[..]),
+                    (k_mod, &kv_rows[..]),
+                    (v_mod, &kv_rows[..]),
+                ],
+            )?)
+        } else {
+            Projections::Separate {
+                query: Linear::new(q_mod, quantization, hidden, query_width, query_columns)?,
+                key: Linear::new(k_mod, quantization, hidden, kv_width, kv_columns)?,
+                value: Linear::new(v_mod, quantization, hidden, kv_width, kv_columns)?,
+            }
+        };
 
         Ok(Self {
-            query: Linear::new(
-                weights.at("q_proj"),
-                quantization,
-                hidden,
-                query_width,
-                query_columns,
-            )?,
-            key: Linear::new(
-                weights.at("k_proj"),
-                quantization,
-                hidden,
-                kv_width,
-                kv_columns,
-            )?,
-            value: Linear::new(
-                weights.at("v_proj"),
-                quantization,
-                hidden,
-                kv_width,
-                kv_columns,
-            )?,
+            projections,
             output: RowLinear::new(
                 weights.at("o_proj"),
                 quantization,
@@ -1075,6 +1273,36 @@ impl Attention {
     ///
     /// A rotating layer given no factors, a context that keeps fewer positions than the layer's
     /// window, and any failure of the layer's operators.
+    /// The axis the output's sum runs over, `None` for a map no rank splits.
+    pub fn over(&self) -> Option<Axis> {
+        self.output.over()
+    }
+
+    /// Local key/value head count on this rank.
+    pub fn kv_heads(&self) -> usize {
+        self.heads.kv_heads
+    }
+
+    /// Per-head feature dimension.
+    pub fn head_dim(&self) -> usize {
+        self.heads.head_dim
+    }
+
+    /// Key RMSNorm epsilon.
+    pub fn key_norm_eps(&self) -> f32 {
+        self.key_norm.eps()
+    }
+
+    /// Whether the key RMSNorm uses zero-centred (`1 + weight`) gains.
+    pub fn key_norm_is_centred(&self) -> bool {
+        self.key_norm.is_centred()
+    }
+
+    /// Whether this layer applies adjacent-pair (`Rotation::Pairs`) rotation.
+    pub fn rotation_is_pairs(&self) -> bool {
+        self.rotation == Rotation::Pairs
+    }
+
     pub fn forward(
         &self,
         x: &Tensor,
@@ -1082,7 +1310,22 @@ impl Attention {
         context: &mut Context,
         layer: usize,
     ) -> Result<Partial> {
-        self.attend(x, rope, context, layer, None)
+        let mut out = Tensor::temporary(&[x.len(), self.output.features()], x.dtype());
+        let over = self.attend_into(x, rope, context, layer, None, &mut out)?;
+        Ok(Partial::new(out, over))
+    }
+
+    /// Writes this rank's addend of [`Attention::forward`] directly into `out` (`[rows, hidden]`),
+    /// returning the axis the sum runs over.
+    pub fn forward_into(
+        &self,
+        x: &Tensor,
+        rope: Option<(&Tensor, &Tensor)>,
+        context: &mut Context,
+        layer: usize,
+        out: &mut Tensor,
+    ) -> Result<Option<Axis>> {
+        self.attend_into(x, rope, context, layer, None, out)
     }
 
     /// [`Attention::forward`] of queries `placement` places in the context: a drafter's block,
@@ -1099,7 +1342,23 @@ impl Attention {
         layer: usize,
         placement: &Placement<'_>,
     ) -> Result<Partial> {
-        self.attend(x, rope, context, layer, Some(placement))
+        let mut out = Tensor::temporary(&[x.len(), self.output.features()], x.dtype());
+        let over = self.attend_into(x, rope, context, layer, Some(placement), &mut out)?;
+        Ok(Partial::new(out, over))
+    }
+
+    /// Writes this rank's addend of [`Attention::forward_at`] directly into `out`
+    /// (`[rows, hidden]`), returning the axis the sum runs over.
+    pub fn forward_at_into(
+        &self,
+        x: &Tensor,
+        rope: Option<(&Tensor, &Tensor)>,
+        context: &mut Context,
+        layer: usize,
+        placement: &Placement<'_>,
+        out: &mut Tensor,
+    ) -> Result<Option<Axis>> {
+        self.attend_into(x, rope, context, layer, Some(placement), out)
     }
 
     /// Writes the keys and values of `x`'s rows into the context at the step's own tokens'
@@ -1119,42 +1378,55 @@ impl Attention {
         layer: usize,
     ) -> Result<()> {
         let Heads {
-            kv_heads, head_dim, ..
+            heads,
+            kv_heads,
+            head_dim,
+            ..
         } = self.heads;
         let factors = self.factors(rope, layer)?;
         let tokens = x.len();
 
-        let mut key = self
-            .key
-            .forward(x)?
-            .reshape(&[tokens, kv_heads, head_dim])?;
-        let value = self
-            .value
-            .forward(x)?
-            .reshape(&[tokens, kv_heads, head_dim])?;
+        let (key, value) = match &self.projections {
+            Projections::Fused(qkv) => {
+                let q_width = heads * head_dim;
+                let kv_width = kv_heads * head_dim;
+                let kv = match qkv.narrow_rows(q_width, 2 * kv_width)? {
+                    Some(kv_proj) => {
+                        kv_proj
+                            .forward(x)?
+                            .reshape(&[tokens, 2 * kv_heads, head_dim])?
+                    }
+                    None => qkv
+                        .forward(x)?
+                        .reshape(&[tokens, heads + 2 * kv_heads, head_dim])?
+                        .narrow(1, heads, 2 * kv_heads)?,
+                };
+                (
+                    kv.narrow(1, 0, kv_heads)?,
+                    kv.narrow(1, kv_heads, kv_heads)?,
+                )
+            }
+            Projections::Separate { key, value, .. } => (
+                key.forward(x)?.reshape(&[tokens, kv_heads, head_dim])?,
+                value.forward(x)?.reshape(&[tokens, kv_heads, head_dim])?,
+            ),
+        };
 
-        // The key's norm and turn, the same operator over the same weights as the queries'
-        // keys: the normalized copy in the query's place is dropped.
-        let mut companion = key.contiguous()?;
+        // Fuse key RMSNorm + optional RoPE + paged KV cache write into a single launch.
         let unbound = Tensor::unbound();
         let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
-        call::<QkNormRope>(QkNormRopeArgs {
-            query: &mut companion,
-            key: &mut key,
-            query_weight: self.key_norm.weight(),
+        let (past, present) = context.split();
+        call::<RopeKvStage>(RopeKvStageArgs {
+            query: &unbound,
+            key: &key,
+            value: &value,
+            query_weight: &unbound,
             key_weight: self.key_norm.weight(),
             cos,
             sin,
             eps: self.key_norm.eps(),
             centred: self.key_norm.is_centred(),
             interleaved: self.rotation == Rotation::Pairs,
-        })?;
-        drop(companion);
-
-        let (past, present) = context.split();
-        call::<KvWrite>(KvWriteArgs {
-            key: &key,
-            value: &value,
             past,
             present,
             layer,
@@ -1162,6 +1434,8 @@ impl Attention {
             offsets: &unbound,
             queries: &unbound,
             slots: &unbound,
+            span: crate::ops::DEFAULT_SPAN,
+            out: None,
         })
     }
 
@@ -1181,20 +1455,22 @@ impl Attention {
         }
     }
 
-    /// The layer's output over `x` at the context's lent coordinates or at `placement`.
-    fn attend(
+    /// The layer's output over `x` at the context's lent coordinates or at `placement`, written
+    /// directly into `out`.
+    fn attend_into(
         &self,
         x: &Tensor,
         rope: Option<(&Tensor, &Tensor)>,
         context: &mut Context,
         layer: usize,
         placement: Option<&Placement<'_>>,
-    ) -> Result<Partial> {
+        out: &mut Tensor,
+    ) -> Result<Option<Axis>> {
         let Heads {
             heads,
-            kv_heads,
             head_dim,
             max_kv_len,
+            ..
         } = self.heads;
 
         // A context that releases what lies before its window must keep every key the layer's
@@ -1225,27 +1501,11 @@ impl Attention {
         };
 
         let [query, key, value] = self.project(x, tokens)?;
-        let mut query = query.reshape(&[tokens, heads, head_dim])?;
-        let mut key = key.reshape(&[tokens, kv_heads, head_dim])?;
-        let value = value.reshape(&[tokens, kv_heads, head_dim])?;
 
-        // Unbound factors (NoPE) select the norm alone.
+        // Unbound factors (NoPE) select per-head normalization without rotation.
         let unbound = Tensor::unbound();
         let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
-        call::<QkNormRope>(QkNormRopeArgs {
-            query: &mut query,
-            key: &mut key,
-            query_weight: self.query_norm.weight(),
-            key_weight: self.key_norm.weight(),
-            cos,
-            sin,
-            eps: self.query_norm.eps(),
-            centred: self.query_norm.is_centred(),
-            interleaved: self.rotation == Rotation::Pairs,
-        })?;
-
         let (past, present) = context.split();
-        let mut attended = query.like();
 
         // The context's lent coordinates, or the ones the caller places the queries at.
         let (lengths, offsets, queries, slots, span) = match placement {
@@ -1264,10 +1524,34 @@ impl Attention {
                 crate::ops::DEFAULT_SPAN,
             ),
         };
-        call::<PagedAttention>(PagedAttentionArgs {
+        let out_dtype = query.dtype();
+        let mut staged_q = Tensor::unbound();
+        call::<RopeKvStage>(RopeKvStageArgs {
             query: &query,
             key: &key,
             value: &value,
+            query_weight: self.query_norm.weight(),
+            key_weight: self.key_norm.weight(),
+            cos,
+            sin,
+            eps: self.query_norm.eps(),
+            centred: self.query_norm.is_centred(),
+            interleaved: self.rotation == Rotation::Pairs,
+            past,
+            present,
+            layer,
+            lengths,
+            offsets,
+            queries,
+            slots,
+            span,
+            out: Some(&mut staged_q),
+        })?;
+        drop((query, key, value));
+
+        let mut attended = Tensor::temporary(&[tokens, heads, head_dim], out_dtype);
+        call::<StagedAttention>(StagedAttentionArgs {
+            query: &staged_q,
             past,
             present,
             layer,
@@ -1280,18 +1564,42 @@ impl Attention {
             slots,
             span,
             window: self.window,
+            unstage: true,
         })?;
-        drop((query, key, value));
+        drop(staged_q);
 
-        self.project_out(&attended.reshape(&[tokens, heads * head_dim])?, own)
+        self.project_out_into(&attended.reshape(&[tokens, heads * head_dim])?, own, out)
     }
 
     fn project(&self, x: &Tensor, rows: usize) -> Result<[Tensor; 3]> {
-        let projections = [&self.query, &self.key, &self.value];
+        let Heads {
+            heads,
+            kv_heads,
+            head_dim,
+            ..
+        } = self.heads;
+        let split_qkv = |input: &Tensor| -> Result<[Tensor; 3]> {
+            match &self.projections {
+                Projections::Fused(qkv) => {
+                    let projected =
+                        qkv.forward(input)?
+                            .reshape(&[rows, heads + 2 * kv_heads, head_dim])?;
+                    Ok([
+                        projected.narrow(1, 0, heads)?,
+                        projected.narrow(1, heads, kv_heads)?,
+                        projected.narrow(1, heads + kv_heads, kv_heads)?,
+                    ])
+                }
+                Projections::Separate { query, key, value } => Ok([
+                    query.forward(input)?.reshape(&[rows, heads, head_dim])?,
+                    key.forward(input)?.reshape(&[rows, kv_heads, head_dim])?,
+                    value.forward(input)?.reshape(&[rows, kv_heads, head_dim])?,
+                ]),
+            }
+        };
         let members = self.sequence.parts as usize;
         if members <= 1 {
-            let [query, key, value] = projections.map(|projection| projection.forward(x));
-            return Ok([query?, key?, value?]);
+            return split_qkv(x);
         }
 
         match self.projection {
@@ -1299,52 +1607,61 @@ impl Attention {
                 let mut gathered = Tensor::temporary(&[members * x.len(), x.width()], x.dtype());
                 collective::all_gather(Axis::Sequence, x, &mut gathered)?;
                 let sequence = gathered.narrow(0, 0, rows)?;
-                let [query, key, value] =
-                    projections.map(|projection| projection.forward(&sequence));
-                Ok([query?, key?, value?])
+                split_qkv(&sequence)
             }
             Projection::Exchange => {
+                let Projections::Separate { query, key, value } = &self.projections else {
+                    return Err(evoserve::Error::new(
+                        "sequence-exchange attention requires separate Q, K, and V projections",
+                    ));
+                };
                 let own = x.len();
-                let head_dim = self.heads.head_dim;
                 // Member `m` receives block `m` of each projection's features. A projection of
                 // fewer heads than members (replicated key/value heads) repeats each head for
                 // the `replicas` consecutive members that share it first, `[own, heads, head_dim]`
                 // → `[own, heads · replicas, head_dim]`, so block `m` is head `m / replicas`.
-                let deliver = |projection: &Linear, replicas: usize| -> Result<Tensor> {
-                    let mut projected = projection.forward(x)?;
-                    if replicas > 1 {
-                        let heads = projected.width() / head_dim;
-                        projected = projected
-                            .reshape(&[own, heads, 1, head_dim])?
-                            .broadcast_as(&[own, heads, replicas, head_dim])?
-                            .contiguous()?
-                            .reshape(&[own, heads * replicas * head_dim])?;
-                    }
-                    let block = projected.width() / members;
-                    let blocks = projected
-                        .reshape(&[own, members, block])?
-                        .transpose(0, 1)?
-                        .contiguous()?;
-                    let mut received = blocks.like();
-                    collective::all_to_all(Axis::Sequence, &blocks, &mut received)?;
+                let deliver =
+                    |projection: &Linear, replicas: usize, out_heads: usize| -> Result<Tensor> {
+                        let mut projected = projection.forward(x)?;
+                        if replicas > 1 {
+                            let local_heads = projected.width() / head_dim;
+                            projected = projected
+                                .reshape(&[own, local_heads, 1, head_dim])?
+                                .broadcast_as(&[own, local_heads, replicas, head_dim])?
+                                .contiguous()?
+                                .reshape(&[own, local_heads * replicas * head_dim])?;
+                        }
+                        let block = projected.width() / members;
+                        let blocks = projected
+                            .reshape(&[own, members, block])?
+                            .transpose(0, 1)?
+                            .contiguous()?;
+                        let mut received = blocks.like();
+                        collective::all_to_all(Axis::Sequence, &blocks, &mut received)?;
 
-                    received
-                        .reshape(&[members * own, block])?
-                        .narrow(0, 0, rows)
-                };
+                        received
+                            .reshape(&[members * own, block])?
+                            .narrow(0, 0, rows)?
+                            .reshape(&[rows, out_heads, head_dim])
+                    };
                 Ok([
-                    deliver(&self.query, 1)?,
-                    deliver(&self.key, self.kv_replicas)?,
-                    deliver(&self.value, self.kv_replicas)?,
+                    deliver(query, 1, heads)?,
+                    deliver(key, self.kv_replicas, kv_heads)?,
+                    deliver(value, self.kv_replicas, kv_heads)?,
                 ])
             }
         }
     }
 
-    fn project_out(&self, attended: &Tensor, own: usize) -> Result<Partial> {
+    fn project_out_into(
+        &self,
+        attended: &Tensor,
+        own: usize,
+        out: &mut Tensor,
+    ) -> Result<Option<Axis>> {
         let members = self.sequence.parts as usize;
         if members <= 1 {
-            return self.output.forward(attended);
+            return self.output.forward_into(attended, out);
         }
 
         let (rows, width) = (attended.len(), attended.width());
@@ -1371,7 +1688,7 @@ impl Attention {
             .transpose(0, 1)?
             .contiguous()?
             .reshape(&[own, members * width])?;
-        self.output.forward(&merged)
+        self.output.forward_into(&merged, out)
     }
 }
 
@@ -1421,8 +1738,14 @@ impl Mlp {
         })
     }
 
-    /// This rank's addend of `down(silu(gate(x)) · up(x))`, a sum over the tensor axis.
-    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
+    /// The axis the output's sum runs over, `None` for a map no rank splits.
+    pub fn over(&self) -> Option<Axis> {
+        self.down.over()
+    }
+
+    /// Writes this rank's addend of `down(silu(gate(x)) · up(x))` into `out`
+    /// (`[rows, hidden]` contiguous), returning the axis the sum runs over.
+    pub fn forward_into(&self, x: &Tensor, out: &mut Tensor) -> Result<Option<Axis>> {
         let both = self.gate_up.forward(x)?;
         let gate = both.narrow(1, 0, self.local_intermediate)?;
         let up = both.narrow(1, self.local_intermediate, self.local_intermediate)?;
@@ -1435,7 +1758,14 @@ impl Mlp {
         })?;
         drop((gate, up, both));
 
-        self.down.forward(&hidden)
+        self.down.forward_into(&hidden, out)
+    }
+
+    /// This rank's addend of `down(silu(gate(x)) · up(x))`, a sum over the tensor axis.
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
+        let mut out = Tensor::temporary(&[x.len(), self.down.features()], x.dtype());
+        let over = self.forward_into(x, &mut out)?;
+        Ok(Partial::new(out, over))
     }
 }
 
@@ -1479,12 +1809,43 @@ impl UngatedMlp {
         )))
     }
 
+    /// The axis this network's output sum runs over (`None` for a map no rank splits).
+    pub fn over(&self) -> Option<Axis> {
+        self.down.over()
+    }
+
+    /// Writes this rank's addend of `down(relu(up(x))²)` into `out` (contiguous `[rows, hidden]`),
+    /// returning the axis the sum runs over.
+    pub fn forward_into(&self, x: &Tensor, out: &mut Tensor) -> Result<Option<Axis>> {
+        let up = self.up.forward(x)?;
+        if let Some(weight) = self.down.transposed_weight() {
+            call::<ActLinear>(ActLinearArgs {
+                input: &up,
+                weight,
+                activation: activation::RELU2,
+                transposed: true,
+                out,
+            })?;
+            return Ok(self.down.over());
+        }
+        let unbound = Tensor::unbound();
+        let mut activated = Tensor::unbound();
+        call::<ActAndMul>(ActAndMulArgs {
+            gate: &up,
+            value: &unbound,
+            activation: activation::RELU2,
+            stepwise: 0,
+            out: &mut activated,
+        })?;
+        drop(up);
+        self.down.forward_into(&activated, out)
+    }
+
     /// This rank's addend of `down(relu(up(x))²)`, a sum over the tensor axis.
     pub fn forward(&self, x: &Tensor) -> Result<Partial> {
-        let up = self.up.forward(x)?;
-        let activated = up.unary(Unary::Relu)?.unary(Unary::Sqr)?;
-        drop(up);
-        self.down.forward(&activated)
+        let mut out = Tensor::temporary(&[x.len(), self.down.features()], x.dtype());
+        let over = self.forward_into(x, &mut out)?;
+        Ok(Partial::new(out, over))
     }
 }
 
@@ -1563,9 +1924,14 @@ impl Head {
     }
 
     /// Pure-greedy distributed argmax over every row of `hidden` without a preceding row gather.
+    /// Respects [`Head::fp32`] so models that keep logits in FP32 run the local argmax over the
+    /// same FP32 product without rounding through the activations' type.
     pub fn greedy_argmax_rows(&self, hidden: &Tensor) -> Result<Tensor> {
         let count = hidden.len();
-        let local_logits = self.projection.forward(hidden)?;
+        let local_logits = match self.product {
+            Some(dtype) => self.projection.forward_as(hidden, dtype)?,
+            None => self.projection.forward(hidden)?,
+        };
 
         let shard_step = self.vocabulary.div_ceil(self.ranks);
         let rank_base = self.rank * shard_step;

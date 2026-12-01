@@ -32,6 +32,7 @@ vanilla Markov head adds a BF16 base and a BF16 bias in), none for FP32 steps.
 
 import triton
 import triton.language as tl
+from evoserve_kernels import dependent_launch
 
 # The id of no token, the slot of no entry and the table entry of no page.
 NONE = tl.constexpr(0xFFFFFFFF)
@@ -76,6 +77,7 @@ def draft_block(
     DRAWS: tl.constexpr,  # noqa: N803
     VERIFY: tl.constexpr,  # noqa: N803
     SCAN: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """The block row ``r`` of a step drafts after its last standing token.
 
@@ -103,6 +105,7 @@ def draft_block(
     temperature 0. A row's anchor past the vocabulary embeds as 0.
     ``WIDTH`` is a power of two at least ``width``. Grid: ``[rows]``.
     """
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0).to(tl.int64)
     start = tl.load(offsets + row).to(tl.int64)
     end = tl.load(offsets + row + 1).to(tl.int64)
@@ -191,6 +194,7 @@ def block_slots(
     page,
     width,
     WIDTH: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """The cache slot of each token of row ``r``'s block in one layer.
 
@@ -199,6 +203,7 @@ def block_slots(
     elsewhere, past the table and for a row of no queries. ``WIDTH`` is a
     power of two at least ``width``. Grid: ``[rows]``.
     """
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0).to(tl.int64)
     j = tl.arange(0, WIDTH)
     lane = j < width
@@ -236,6 +241,7 @@ def markov_correct(
     BLOCK_M: tl.constexpr,  # noqa: N803
     BLOCK_N: tl.constexpr,  # noqa: N803
     BLOCK_K: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """One depth's corrected logits on one rank's vocabulary shard.
 
@@ -245,6 +251,7 @@ def markov_correct(
     shard's padded width. Grid: ``[ceil(stride / BLOCK_N), ceil(rows /
     BLOCK_M)]``.
     """
+    dependent_launch.prologue(PDL)
     n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
     live = m < rows
@@ -297,6 +304,7 @@ def markov_sample(
     row_stride,
     KEEPS: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """One draft of row ``r`` from its corrected logits ``x``, and its law.
 
@@ -311,6 +319,7 @@ def markov_sample(
     draws from ``q`` as it computes it. A token of zero mass is never drawn.
     Grid: ``[rows]``.
     """
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0).to(tl.int64)
     source = logits + row * vocabulary
     written = distributions + row * row_stride
@@ -396,6 +405,7 @@ def markov_shard_draw(
     columns,
     first,
     BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """One depth's draw of row ``r`` on one rank's vocabulary shard.
 
@@ -412,29 +422,39 @@ def markov_shard_draw(
     zero the largest logit: the law ``markov_sample`` draws from, without the
     whole logits on any rank. Grid: ``[rows]``.
     """
+    dependent_launch.prologue(PDL)
     row = tl.program_id(0).to(tl.int64)
     source = logits + row * stride
     temperature = tl.load(temperatures + row)
-    seed = tl.load(uniforms + row).to(tl.int32, bitcast=True)
-    sampled = temperature != 0.0
-    scale = tl.where(sampled, 1.0 / temperature, 1.0)
 
     # The largest key, the lowest column among equals.
     key_best = tl.full([1], float("-inf"), tl.float32)
     index_best = tl.full([1], 0, tl.int64)
-    for start in range(0, columns, BLOCK):
-        at = start + tl.arange(0, BLOCK)
-        inside = at < columns
-        x = tl.load(source + at, mask=inside, other=float("-inf"))
-        noise = tl.rand(seed, (first + at).to(tl.uint32))
-        gumbel = -tl.log(-tl.log(noise))
-        key = tl.where(sampled, x * scale + gumbel, x)
-        key = tl.where(inside, key, float("-inf"))
-        largest = tl.max(key, axis=0)
-        index = tl.min(tl.where(key == largest, at, columns), axis=0)
-        take = largest > key_best
-        key_best = tl.where(take, largest, key_best)
-        index_best = tl.where(take, index, index_best)
+    if temperature == 0.0:
+        for start in range(0, columns, BLOCK):
+            at = start + tl.arange(0, BLOCK)
+            inside = at < columns
+            key = tl.load(source + at, mask=inside, other=float("-inf"))
+            largest = tl.max(key, axis=0)
+            index = tl.min(tl.where(key == largest, at, columns), axis=0)
+            take = largest > key_best
+            key_best = tl.where(take, largest, key_best)
+            index_best = tl.where(take, index, index_best)
+    else:
+        seed = tl.load(uniforms + row).to(tl.int32, bitcast=True)
+        scale = 1.0 / temperature
+        for start in range(0, columns, BLOCK):
+            at = start + tl.arange(0, BLOCK)
+            inside = at < columns
+            x = tl.load(source + at, mask=inside, other=float("-inf"))
+            noise = tl.rand(seed, (first + at).to(tl.uint32))
+            gumbel = -tl.log(-tl.log(noise))
+            key = tl.where(inside, x * scale + gumbel, float("-inf"))
+            largest = tl.max(key, axis=0)
+            index = tl.min(tl.where(key == largest, at, columns), axis=0)
+            take = largest > key_best
+            key_best = tl.where(take, largest, key_best)
+            index_best = tl.where(take, index, index_best)
 
     pair = tl.arange(0, 2)
     value = tl.where(

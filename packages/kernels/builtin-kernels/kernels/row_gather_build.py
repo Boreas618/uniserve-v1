@@ -19,6 +19,11 @@ ELEM_GATHER_TYPES = {
     "evoserve_elem_gather_i64_b8": ("*i64", "*u64"),
 }
 
+BATCHED_GATHER_TYPES = {
+    "evoserve_batched_row_gather_u32_u256": "*u32",
+    "evoserve_batched_row_gather_i64_u256": "*i64",
+}
+
 
 def compile(request):
     name = str(request.field("KERNEL"))
@@ -42,6 +47,17 @@ def compile(request):
             "out": elem_ty,
             "count": "i64",
             "src_len": "i64",
+        }
+    elif name in BATCHED_GATHER_TYPES:
+        signature = {
+            "ids": BATCHED_GATHER_TYPES[name],
+            "src": "*u8",
+            "out": "*u8",
+            "outer": "i64",
+            "count": "i64",
+            "src_rows": "i64",
+            "row_bytes": "i64",
+            "tiles_per_row": "i64",
         }
     else:
         raise ValueError(f"unknown row_gather kernel: {name}")
