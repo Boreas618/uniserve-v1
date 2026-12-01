@@ -519,10 +519,41 @@ int collective(Call* call, cudaStream_t stream) {
     int packs = rows * H / 8;
     switch (call->stage) {
     case EVOSERVE_SPARSE_OUTPUT:
-        if (rows != 4) return refuse(call, "the four-row output projection takes four rows, not %d", rows);
-        CHECKED(launch(dense_four_collective_kernel, dim3(H / 16), dim3(256), 0, stream, true, true,
-            as<bf16>(call->attended), as<uint4>(call->o_tiles), as<bf16>(call->reduce_output),
-            multicast, unicast, state, stride, rank, rows));
+        if (rows == 4) {
+            CHECKED(launch(dense_four_collective_kernel, dim3(H / 16), dim3(256), 0, stream, true,
+                true, as<bf16>(call->attended), as<uint4>(call->o_tiles),
+                as<bf16>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
+        } else if (rows <= 128 && call->reduce_input != nullptr) {
+            constexpr int K_DIM = 6 * HD;  // 1536
+            const int bn = rows <= 32 ? 16 : (rows <= 64 ? 32 : 64);
+            CUtensorMap w_map{}, x_map{};
+            CUresult wr = o_proj_fused::encode_bf16_2d(&w_map, call->reduce_input, H, K_DIM, 64, 64);
+            CUresult xr = o_proj_fused::encode_bf16_2d(&x_map, call->attended, rows, K_DIM, bn, 64);
+            if (wr != CUDA_SUCCESS || xr != CUDA_SUCCESS)
+                return refuse(call, "sparse_layer: o_proj tensor maps failed: %d, %d", int(wr), int(xr));
+            const dim3 grid(H / 64, (rows + bn - 1) / bn);
+            if (bn == 16) {
+                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<16, 3>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<16, 3>);
+                CHECKED(ensure_smem(k, smem));
+                CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
+                    as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
+            } else if (bn == 32) {
+                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<32, 3>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<32, 3>);
+                CHECKED(ensure_smem(k, smem));
+                CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
+                    as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
+            } else {
+                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 3>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<64, 3>);
+                CHECKED(ensure_smem(k, smem));
+                CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
+                    as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
+            }
+        } else {
+            return refuse(call, "the fused output projection takes 4..=128 rows, not %d", rows);
+        }
         return 0;
     case EVOSERVE_SPARSE_REDUCE:
         CHECKED(launch(allreduce_packed_kernel, dim3((packs + 127) / 128), dim3(128), 0, stream,
