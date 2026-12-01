@@ -16,10 +16,10 @@ use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, kernel_file, register};
 use layers::ops::{
-    BlockSlots, BlockSlotsArgs, Contiguous, ContiguousArgs, DraftBlock, DraftBlockArgs, Gemm,
-    GemmArgs, IndexSelect, IndexSelectArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovChain,
-    MarkovChainArgs, MarkovCorrect, MarkovCorrectArgs, MarkovSample, MarkovSampleArgs,
-    MarkovShardDraw, MarkovShardDrawArgs, ReduceArgmax, ReduceArgmaxArgs,
+    BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs, Gemm, GemmArgs, IndexSelect,
+    IndexSelectArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovChain, MarkovChainArgs, MarkovCorrect,
+    MarkovCorrectArgs, MarkovSample, MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs,
+    ReduceArgmax, ReduceArgmaxArgs,
 };
 
 use crate::core::{Buffer, multicast_capable};
@@ -861,10 +861,7 @@ impl Kernel<MarkovChain> for Chain {
                 vocab: vocabulary,
             })?;
         }
-        call::<Contiguous>(ContiguousArgs {
-            x: &by_depth.transpose(0, 1)?,
-            out: a.drafts,
-        })
+        crate::triton::copy(&by_depth.transpose(0, 1)?, a.drafts)
     }
 }
 
