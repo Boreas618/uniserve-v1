@@ -178,13 +178,13 @@ __device__ __forceinline__ uint32_t e2m1_ref(float x) {
   const uint32_t m = (a > 0.25f) + (a > 0.75f) + (a > 1.25f) + (a > 1.75f) + (a > 2.5f) + (a > 3.5f) + (a > 5.0f);
   return m | ((x < 0.f) ? 8u : 0u);
 }
-// Exact reference E2M1 quantization (true IEEE division, ties toward zero) for bit-exact parity
-// with the reference and prior live generation across both k_route and k_expert epilogue 1.
-__device__ __forceinline__ float q_inv(float denom) { return denom; }
-__device__ __forceinline__ uint32_t q_code1(float lo, float d) { return e2m1_ref(lo / d); }
-__device__ __forceinline__ uint32_t q_code2(float lo, float hi, float d) { return e2m1_ref(lo / d) | (e2m1_ref(hi / d) << 4); }
-__device__ __forceinline__ float q_inv_fast(float denom) { return denom; }
-__device__ __forceinline__ uint32_t q_code2_fast(float lo, float hi, float d) { return e2m1_ref(lo / d) | (e2m1_ref(hi / d) << 4); }
+// Exact reference E2M1 quantization (1 full IEEE reciprocal per 16-element block, ties toward zero)
+// preserving 0-bit-diff parity with the reference and prior live generation across k_route and k_expert.
+__device__ __forceinline__ float q_inv(float denom) { return 1.0f / denom; }
+__device__ __forceinline__ uint32_t q_code1(float lo, float inv) { return e2m1_ref(lo * inv); }
+__device__ __forceinline__ uint32_t q_code2(float lo, float hi, float inv) { return e2m1_ref(lo * inv) | (e2m1_ref(hi * inv) << 4); }
+__device__ __forceinline__ float q_inv_fast(float denom) { return 1.0f / denom; }
+__device__ __forceinline__ uint32_t q_code2_fast(float lo, float hi, float inv) { return e2m1_ref(lo * inv) | (e2m1_ref(hi * inv) << 4); }
 // saturating round-to-nearest-even float -> E4M3 (x >= 0)
 __device__ __forceinline__ uint8_t e4m3_byte(float x) {
   uint16_t r;

@@ -281,11 +281,13 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
     for (int i = 0; i < G_NSLOT; i++) { mbar_init(&full[i], 1); mbar_init(&empty[i], 1); }
     mbar_init(done, 1);
     fence_mbar_init();
-    // weights never depend on the previous kernel: stage initial chunks and prefetch the rest into L2 via TMA
+    // Weights never depend on the previous kernel: stage initial chunks (evict-first so single-use
+    // BF16 weights do not displace hot activations/states in L2) and prefetch the rest into L2.
+    const uint64_t wpol = policy_evict_first();
     for (int ci = 0; ci < min(nchunk, G_NSLOT); ci++) {
       const int n = min(sps, nk - ci * sps);
       mbar_expect_tx(&full[ci], n * step);
-      bulk_g2s(ring + ci * slot_bytes, Asrc + (size_t)ci * sps * a_step, n * a_step, &full[ci]);
+      bulk_g2s_hint(ring + ci * slot_bytes, Asrc + (size_t)ci * sps * a_step, n * a_step, &full[ci], wpol);
     }
     if (p.touch) {
       const uint32_t staged = (uint32_t)min(nk, G_NSLOT * sps) * a_step, total = (uint32_t)nk * a_step;
@@ -305,6 +307,7 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
     if (p.zero) for (uint32_t o = worker * 16; o < p.zero_bytes; o += workers * 16) *reinterpret_cast<uint4*>(p.zero + o) = make_uint4(0, 0, 0, 0);
   }
   if (threadIdx.x == 32) {
+    const uint64_t wpol = policy_evict_first();
     for (int ci = 0; ci < min(nchunk, G_NSLOT); ci++) {
       const int n = min(sps, nk - ci * sps);
       bulk_g2s(ring + ci * slot_bytes + sps * a_step, Bsrc + (size_t)ci * sps * b_step, n * b_step, &full[ci]);
@@ -315,7 +318,7 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
       uint8_t* pl = ring + ps * slot_bytes;
       const int n2 = min(sps, nk - nx * sps);
       mbar_expect_tx(&full[ps], n2 * step);
-      bulk_g2s(pl, Asrc + (size_t)nx * sps * a_step, n2 * a_step, &full[ps]);
+      bulk_g2s_hint(pl, Asrc + (size_t)nx * sps * a_step, n2 * a_step, &full[ps], wpol);
       bulk_g2s(pl + sps * a_step, Bsrc + (size_t)nx * sps * b_step, n2 * b_step, &full[ps]);
     }
   }
@@ -758,7 +761,9 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up(const __grid_constant__ Up
   const int u0 = blockIdx.x;
   auto issue_w = [&](int tile, int ci, int s) {
     mbar_expect_tx(&full[s], Fuse ? p.sps * w_step : slot_bytes);
-    bulk_g2s(ring + s * slot_bytes, p.W + ((size_t)tile * UP_KS + ci * p.sps) * w_step, p.sps * w_step, &full[s]);
+    const uint8_t* wsrc = p.W + ((size_t)tile * UP_KS + ci * p.sps) * w_step;
+    if (ntt == 1) bulk_g2s_hint(ring + s * slot_bytes, wsrc, p.sps * w_step, &full[s], policy_evict_first());
+    else bulk_g2s(ring + s * slot_bytes, wsrc, p.sps * w_step, &full[s]);
   };
   auto issue_a = [&](int tt, int ci, int s) {
     bulk_g2s(ring + s * slot_bytes + p.sps * w_step, p.lowop + (((size_t)tt * (HC_RANK / 8) + 2 * ci * p.sps) * M) * 16, p.sps * a_step, &full[s]);
@@ -1322,17 +1327,24 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
     for (int t = 0; t < 4; t++) { const float sq = warp_sum(c4 < 2 ? o4[t] * o4[t] : 0.f); if (lane == 0) part[warp * 4 + t] = sq; }
     __syncthreads();
     if (k == 0) probe(p.tr, 3);
-    // gated RMS norm into the out-projection's operand: thread i takes (token, row) = (i / 128, i % 128), twice
+    // Gated RMS norm into the out-projection's operand: pack 8 consecutive channels via warp shuffles
+    // so one thread per 8 writes a single coalesced 16-byte uint4 (8x fewer store transactions).
 #pragma unroll
     for (int kq = 0; kq < 2; kq++) {
       const int i = tid + kq * GD_THREADS, t = i >> 7, v = i & 127;
       float tot = 0.f;
 #pragma unroll
       for (int w = 0; w < 8; w++) tot += part[w * 4 + t];
-      if (t >= p.span) continue;
-      const float y = os[t * HD + v] * rsqrtf(tot * (1.0f / HD) + RMS_EPS) * gw * sigmoidf_(kq ? zc1 : zc0);
-      const int tok = b * p.span + t, wo = tok / p.NWo, no = tok - wo * p.NWo, kb = hv * 16 + (v >> 3);
-      reinterpret_cast<uint16_t*>(p.oop + (((size_t)wo * (Z_DIM / 8) + kb) * p.NWo + no) * 16)[v & 7] = f2bf(y);
+      const float y = t < p.span ? (os[t * HD + v] * rsqrtf(tot * (1.0f / HD) + RMS_EPS) * gw * sigmoidf_(kq ? zc1 : zc0)) : 0.f;
+      const float y_hi = __shfl_xor_sync(0xffffffffu, y, 1);
+      const uint32_t p0 = pack_bf2(y, y_hi);
+      const uint32_t p1 = __shfl_xor_sync(0xffffffffu, p0, 2);
+      const uint32_t p2 = __shfl_xor_sync(0xffffffffu, p0, 4);
+      const uint32_t p3 = __shfl_xor_sync(0xffffffffu, p1, 4);
+      if (t < p.span && (lane & 7) == 0) {
+        const int tok = b * p.span + t, wo = tok / p.NWo, no = tok - wo * p.NWo, kb = hv * 16 + (v >> 3);
+        *reinterpret_cast<uint4*>(p.oop + (((size_t)wo * (Z_DIM / 8) + kb) * p.NWo + no) * 16) = make_uint4(p0, p1, p2, p3);
+      }
     }
     __syncthreads();   // the work area is free for the next unit
   }
@@ -1599,20 +1611,26 @@ __device__ __forceinline__ uint32_t canon_bf16x2(uint32_t w) {   // -0.0 is the 
   if ((w >> 16) == 0x8000) w &= 0x0000FFFFu;
   return w;
 }
+// Exact SWAR 16-bit sentinel (-0.0bf16 = 0x8000) detector across all 8 lanes of a uint4.
 __device__ __forceinline__ bool has_sentinel(uint4 v) {
-  const uint32_t w[4] = {v.x, v.y, v.z, v.w};
-  bool s = false;
-#pragma unroll
-  for (int i = 0; i < 4; i++) s |= ((w[i] & 0xFFFF) == 0x8000) | ((w[i] >> 16) == 0x8000);
-  return s;
+  const uint32_t y0 = v.x ^ 0x80008000u, y1 = v.y ^ 0x80008000u, y2 = v.z ^ 0x80008000u, y3 = v.w ^ 0x80008000u;
+  const uint32_t m = ((y0 - 0x00010001u) & ~y0) | ((y1 - 0x00010001u) & ~y1) |
+                     ((y2 - 0x00010001u) & ~y2) | ((y3 - 0x00010001u) & ~y3);
+  return (m & 0x80008000u) != 0u;
 }
 __device__ __forceinline__ void mc_st_v4(void* a, uint4 v) {
-  asm volatile("multimem.st.global.v4.f32 [%0], {%1,%2,%3,%4};" :: "l"(a), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+  asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+               :: "l"(a), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
-__device__ __forceinline__ uint4 ld_volatile_v4(const void* p) {
+__device__ __forceinline__ uint4 ld_sys_v4(const void* p) {
   uint4 v;
-  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
+  asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p) : "memory");
   return v;
+}
+__device__ __forceinline__ void st_gpu_v4(void* p, uint4 v) {
+  asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
+               :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
 __device__ __forceinline__ uint32_t sum4_bf16x2(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
@@ -1694,25 +1712,34 @@ __device__ __forceinline__ void allreduce_body(const ArP& p) {
       }
     }
     uint4 mine = make_uint4(canon_bf16x2(pack_bf2(a.x, a.y)), canon_bf16x2(pack_bf2(a.z, a.w)), canon_bf16x2(pack_bf2(b.x, b.y)), canon_bf16x2(pack_bf2(b.z, b.w)));
-    uint4 res = mine;
     if (p.live) {
       mc_st_v4(p.mc + (size_t)p.rank * AR_SLOT + (size_t)i * 16, mine);
-      uint4 w[4];
-#pragma unroll
-      for (int g = 0; g < 4; g++) w[g] = ld_volatile_v4(p.uc + g * AR_SLOT + (size_t)i * 16);
-#pragma unroll
-      for (int g = 0; g < 4; g++) {
-        uint8_t* slot = p.uc + g * AR_SLOT + (size_t)i * 16;
-        while (has_sentinel(w[g])) w[g] = ld_volatile_v4(slot);
-        *reinterpret_cast<uint4*>(slot) = arm;
+      uint8_t* const ubase = p.uc + (size_t)i * 16;
+      uint4 w0 = ld_sys_v4(ubase + 0 * AR_SLOT);
+      uint4 w1 = ld_sys_v4(ubase + 1 * AR_SLOT);
+      uint4 w2 = ld_sys_v4(ubase + 2 * AR_SLOT);
+      uint4 w3 = ld_sys_v4(ubase + 3 * AR_SLOT);
+      uint32_t pend = (has_sentinel(w0) ? 1u : 0u) | (has_sentinel(w1) ? 2u : 0u) |
+                      (has_sentinel(w2) ? 4u : 0u) | (has_sentinel(w3) ? 8u : 0u);
+      while (pend != 0u) {
+        if (pend & 1u) { w0 = ld_sys_v4(ubase + 0 * AR_SLOT); if (!has_sentinel(w0)) pend &= ~1u; }
+        if (pend & 2u) { w1 = ld_sys_v4(ubase + 1 * AR_SLOT); if (!has_sentinel(w1)) pend &= ~2u; }
+        if (pend & 4u) { w2 = ld_sys_v4(ubase + 2 * AR_SLOT); if (!has_sentinel(w2)) pend &= ~4u; }
+        if (pend & 8u) { w3 = ld_sys_v4(ubase + 3 * AR_SLOT); if (!has_sentinel(w3)) pend &= ~8u; }
       }
-      res = make_uint4(
-          sum4_bf16x2(w[0].x, w[1].x, w[2].x, w[3].x),
-          sum4_bf16x2(w[0].y, w[1].y, w[2].y, w[3].y),
-          sum4_bf16x2(w[0].z, w[1].z, w[2].z, w[3].z),
-          sum4_bf16x2(w[0].w, w[1].w, w[2].w, w[3].w));
+      const uint4 res = make_uint4(
+          sum4_bf16x2(w0.x, w1.x, w2.x, w3.x),
+          sum4_bf16x2(w0.y, w1.y, w2.y, w3.y),
+          sum4_bf16x2(w0.z, w1.z, w2.z, w3.z),
+          sum4_bf16x2(w0.w, w1.w, w2.w, w3.w));
+      *reinterpret_cast<uint4*>(p.out + (size_t)i * 8) = res;
+      st_gpu_v4(ubase + 0 * AR_SLOT, arm);
+      st_gpu_v4(ubase + 1 * AR_SLOT, arm);
+      st_gpu_v4(ubase + 2 * AR_SLOT, arm);
+      st_gpu_v4(ubase + 3 * AR_SLOT, arm);
+    } else {
+      *reinterpret_cast<uint4*>(p.out + (size_t)i * 8) = mine;
     }
-    *reinterpret_cast<uint4*>(p.out + (size_t)i * 8) = res;
   }
   stage_done(p.sy);
   trace_end(p.tr);
@@ -1734,9 +1761,7 @@ struct RouteP {
   const uint8_t* binop;      // MoE input [window][320][NWb][16 B]
   int NWb;                   // its token window
   uint32_t* cnt;             // [512] tokens per expert, zero at entry
-  int32_t* list_tok;         // [512][T_MAX]
-  float* list_w;             // [512][T_MAX]
-  int32_t* list_slot;        // [512][T_MAX] deterministic (token * TOPK + slot) index
+  uint2* list_pack;          // [512][T_MAX]: {.x = tok | (slot << 16), .y = float_bits(w)} in kL.list_tok+list_w
   int32_t* sel;              // out: [T][10] the token's experts
   float* selw;               // out: [T][10] their routing weights times the experts' output scales
   float2* sela;              // out: [T][10] the experts' GEMM1 output scales of their gate and up rows
@@ -1921,9 +1946,7 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
           const float2 a1 = p.alpha1[e];
           const float a2 = p.alpha2[e];
           const uint32_t pos = atomicAdd(p.cnt + e, 1u);
-          p.list_tok[(size_t)e * T_MAX + pos] = t;
-          p.list_w[(size_t)e * T_MAX + pos] = w / sum;
-          p.list_slot[(size_t)e * T_MAX + pos] = t * TOPK + lane;
+          p.list_pack[(size_t)e * T_MAX + pos] = make_uint2((uint32_t)t | ((uint32_t)(t * TOPK + lane) << 16), __float_as_uint(w / sum));
           p.sel[t * TOPK + lane] = e;
           p.selw[t * TOPK + lane] = w / sum * a2;
           p.sela[t * TOPK + lane] = a1;
@@ -2029,9 +2052,7 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
         const float2 a1 = p.alpha1[e];
         const float a2 = p.alpha2[e];
         const uint32_t pos = atomicAdd(p.cnt + e, 1u);
-        p.list_tok[(size_t)e * T_MAX + pos] = t;
-        p.list_w[(size_t)e * T_MAX + pos] = w / sum;
-        p.list_slot[(size_t)e * T_MAX + pos] = t * TOPK + lane;
+        p.list_pack[(size_t)e * T_MAX + pos] = make_uint2((uint32_t)t | ((uint32_t)(t * TOPK + lane) << 16), __float_as_uint(w / sum));
         p.sel[t * TOPK + lane] = e;
         p.selw[t * TOPK + lane] = w / sum * a2;
         p.sela[t * TOPK + lane] = a1;
@@ -2099,9 +2120,7 @@ struct ExpertP {
   const float* alpha2;       // [512] GEMM2 output scale
   const uint32_t* cnt;
   uint32_t* next_job;        // dynamic work-stealing counter (zeroed by router() at kL.cnt + NE * 4)
-  const int32_t* list_tok;
-  const float* list_w;
-  const int32_t* list_slot;
+  const uint2* list_pack;    // [512][T_MAX]: {.x = tok | (slot << 16), .y = float_bits(w)}
   const int32_t* sel;        // [T][10] the experts of each token
   const float* selw;         // [T][10] their routing weights times the experts' output scales
   const float2* sela;        // [T][10] the experts' GEMM1 output scales
@@ -2115,7 +2134,7 @@ struct ExpertP {
   Sync sy;
   Trace tr;
 };
-constexpr int X_NS = 4, X_SLOT = 32768, X_Q = 4;
+constexpr int X_NS = 3, X_SLOT = 46080, X_Q = 4;
 constexpr int X_COMPUTE = 256, X_ISSUER = 256, X_PRODUCER = 320, X_THREADS = 352;
 constexpr int X_OPC = 40 * 512, X_OPS = 40 * 256 + 256;        // a group's token operand: codes [40][2][16 rows][16 B], scales [40][16 rows][16 B]
 constexpr int X_STG = EXP_N * XQ_ROW;                            // the group's tokens' quantized rows as copied
@@ -2130,10 +2149,10 @@ struct XSmem {
   int gsum_h[16], gsum_l[16];
 };
 __device__ __forceinline__ void compute_sync() { asm volatile("bar.sync 1, 256;" ::: "memory"); }
-__host__ __device__ constexpr int x_kg(int j) { return j < 2 ? 7 : 12; }      // K-steps per GEMM1 chunk
-__host__ __device__ constexpr int x_n1(int j) { return j < 2 ? 6 : 4; }       // GEMM1 chunks
-__host__ __device__ constexpr int x_tg(int j) { return j < 2 ? 7 : 12; }      // row tiles per GEMM2 chunk
-__host__ __device__ constexpr int x_n2(int j) { return j < 2 ? 3 : 2; }       // GEMM2 chunks
+__host__ __device__ constexpr int x_kg(int j) { return j < 2 ? 10 : 14; }     // K-steps per GEMM1 chunk (<= 14 -> 56 TMEM cols/issuer)
+__host__ __device__ constexpr int x_n1(int j) { return j < 2 ? 4 : 3; }       // GEMM1 chunks
+__host__ __device__ constexpr int x_tg(int j) { return j < 2 ? 10 : 14; }     // row tiles per GEMM2 chunk
+__host__ __device__ constexpr int x_n2(int j) { return j < 2 ? 2 : 2; }       // GEMM2 chunks
 
 __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__ ExpertP p) {
 #if GDN_TARGET
@@ -2158,17 +2177,14 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
   if (warp == 8) tmem_alloc_keep(&sm.tmem, 512);
   for (int i = tid; i < 2048 / 4; i += X_THREADS) reinterpret_cast<uint32_t*>(zero)[i] = 0;
   fence_proxy_async_smem();
-  // Before the wait only immutable packed weights: at T >= 128 almost every expert in 0..gridDim.x-1 is
-  // claimed in the first wave, so prefetching w13 into L2 hides ~68 MB of DRAM latency behind k_route.
-  if (p.touch && tid == X_PRODUCER && blockIdx.x < NE) {
-    bulk_prefetch_l2(p.w13 + (size_t)blockIdx.x * W13_E, p.split_parts ? (uint32_t)(40 * PB(0)) : (uint32_t)W13_E);
-  }
+  // Skip pre-wait L2 prefetch of w13 (wave0_direct streams straight into SMEM at 7+ TB/s during
+  // assemble(0) without evicting xq/list_pack/src.matrices or stealing HBM BW from k_route/k_snap).
   pdl_wait(p.sy);   // routing is complete; __syncthreads() inside pdl_wait also publishes sm.tmem
   trace_wait(p.tr);
   probe(p.tr, 0);
   fence_after();
   const uint32_t tm = sm.tmem;
-  const uint32_t SF = tm + 64, SFB2 = tm + 160, D2 = tm + 192;
+  const uint32_t SF = tm + 64, SFB2 = tm + 176, D2 = tm + 192;
 
   // the quantized rows of group in ring slot `slot`, from thread 0
   auto issue_rows = [&](int slot) {
@@ -2212,10 +2228,10 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         }
         if (lane < EXP_N) {
           const bool v = lane < gn;
-          const size_t at = (size_t)ge * T_MAX + lane;
-          g.tok[lane] = v ? p.list_tok[at] : 0;
-          g.slot[lane] = v ? (p.split_parts ? (p.list_slot[at] * 3) : p.list_slot[at]) : 0;
-          g.sc[lane] = v ? p.list_w[at] * p.alpha2[ge] : 0.f;
+          const uint2 lp = v ? p.list_pack[(size_t)ge * T_MAX + lane] : make_uint2(0, 0);
+          g.tok[lane] = (int)(lp.x & 0xFFFFu);
+          g.slot[lane] = p.split_parts ? ((int)(lp.x >> 16) * 3) : (int)(lp.x >> 16);
+          g.sc[lane] = v ? __uint_as_float(lp.y) * p.alpha2[ge] : 0.f;
         }
         __syncwarp();
         if (lane == 0) {
@@ -2331,10 +2347,10 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         gpa = __shfl_sync(0xffffffffu, gpa, 0);
         if (lane < EXP_N) {
           const bool v = lane < gn;
-          const size_t at = (size_t)ge * T_MAX + gc * EXP_N + lane;
-          g.tok[lane] = v ? p.list_tok[at] : 0;
-          g.slot[lane] = v ? (p.split_parts ? (p.list_slot[at] * 3 + gpa) : p.list_slot[at]) : 0;
-          g.sc[lane] = v ? p.list_w[at] * p.alpha2[ge] : 0.f;
+          const uint2 lp = v ? p.list_pack[(size_t)ge * T_MAX + gc * EXP_N + lane] : make_uint2(0, 0);
+          g.tok[lane] = (int)(lp.x & 0xFFFFu);
+          g.slot[lane] = p.split_parts ? ((int)(lp.x >> 16) * 3 + gpa) : (int)(lp.x >> 16);
+          g.sc[lane] = v ? __uint_as_float(lp.y) * p.alpha2[ge] : 0.f;
         }
       }
       __syncwarp();
@@ -2485,7 +2501,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
     // ---- tensor-core work: this issuer's half of every slot, in the producer's order
     const int me = (tid - X_ISSUER) >> 5;
     const uint32_t id1 = idesc_nvf4(128, EXP_N);
-    const uint32_t sfa = SF + me * 48;
+    const uint32_t sfa = SF + me * 56;
     uint32_t G = 0, pc[3] = {0, 0, 0};
     for (int gi = 0; ; gi++) {
       const int slot = gi & (X_Q - 1);
@@ -2572,8 +2588,9 @@ namespace {
 enum { S_COMBINE1, S_DOWN1, S_LOW1, S_UP1, S_INPROJ, S_DELTA, S_OUTPROJ, S_AR1, S_COMBINE2, S_DOWN2, S_LOW2, S_UP2, S_ROUTER,
        S_ROUTE, S_EXPERT, S_SHARED, S_AR2, S_SNAP };
 
-// Consecutive kernels share an SM, 224 KB between them: an up projection runs beside the GEMM before and after it.
-constexpr int CHAIN_SMEM_MAX = 92 * 1024, UP_SMEM_MAX = 132 * 1024;
+// Consecutive kernels share an SM, 224 KB between them: inproj/router use 92 KB beside k_up (132 KB),
+// outproj uses 128 KB beside k_gdn (92.6 KB), and down1/2 use up to 192 KB beside k_combine (<= 21 KB).
+constexpr int CHAIN_SMEM_MAX = 192 * 1024, CHAIN_SMEM_DEF = 92 * 1024, UP_SMEM_MAX = 132 * 1024;
 // The chain's two all-reduces each take [4 ranks][T_MAX][2560] bf16 of the symmetric buffer.
 constexpr int64_t AR_BYTES = 2 * 4 * (int64_t)AR_SLOT;
 
@@ -2603,6 +2620,7 @@ cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int sme
 // first call of a process sets them, before any of its kernels is launched, and every later call only reads them.
 cudaError_t set_attributes() {
   const std::pair<const void*, int> kernels[] = {{(const void*)k_combine<1>, 0},
+                                                 {(const void*)k_combine<2>, 2 * 321 * 16},
                                                  {(const void*)k_combine<4>, 4 * 322 * 16},
                                                  {(const void*)k_gemm, CHAIN_SMEM_MAX},
                                                  {(const void*)k_gemm_reduce_v4, 0}, {(const void*)k_gemm_reduce_coop, 0},
@@ -2673,7 +2691,7 @@ struct Runner {
     for (int t = (p.ngroup - 1) * TG; t < ntile; t++) last += ((min(128, rows - 128 * t) + 7) / 8) * 256;
     p.a_step_last = last;
     const uint32_t step = max(p.a_step, p.a_step_last) + NW * 32;
-    const int cap = smem_cap ? smem_cap : CHAIN_SMEM_MAX;
+    const int cap = smem_cap ? smem_cap : CHAIN_SMEM_DEF;
     const int nk_max = (KS + grid / ncell - 1) / max(1, grid / ncell);   // K-steps of the largest unit
     // the whole unit in one chunk if it fits (a chunk's setup is scalar code on one thread), else a ring of three
     const bool whole = 128 + nk_max * (int)step + G_PAD <= cap;
@@ -2721,9 +2739,13 @@ struct Runner {
     // programmatic dependence, so they are complete when it starts.
     p.early = first;
     p.tr = Trace{nullptr, which ? S_COMBINE2 : S_COMBINE1};
-    if (T >= 128 && (NWd & 3) == 0) {
+    if (T > 128 && (NWd & 3) == 0) {
       const int cgrid = min(2 * nsm, ((T + 3) / 4) * HC);
       return go(k_combine<4>, p, cgrid, COMBINE_THREADS, 4 * 322 * 16, s);
+    }
+    if (T >= 128 && (NWd & 1) == 0) {
+      const int cgrid = min(2 * nsm, ((T + 1) / 2) * HC);
+      return go(k_combine<2>, p, cgrid, COMBINE_THREADS, 2 * 321 * 16, s);
     }
     const int cgrid = min(2 * nsm, T * HC);
     return go(k_combine<1>, p, cgrid, COMBINE_THREADS, 0, s);
@@ -2734,8 +2756,8 @@ struct Runner {
     // cooperative reducer so 80 CTAs of k_up<true> do not each re-read 148 split-K parts.
     const uint8_t* xop = scr + (which ? kL.x2op : kL.x1op);
     const int id = which ? S_DOWN2 : S_DOWN1, a = which ? A_DOWN2 : A_DOWN1;
-    if (T >= 64) return gemm(w<uint8_t>(kW.down_t[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 1, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 0, true, fuse_low);
-    return gemm(w<uint8_t>(kW.down_k[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 3, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 0, true, fuse_low);
+    if (T >= 64) return gemm(w<uint8_t>(kW.down_t[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 1, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 192 * 1024, true, fuse_low);
+    return gemm(w<uint8_t>(kW.down_k[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 3, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 192 * 1024, true, fuse_low);
   }
   int lowop(int which) {
     LowP p{};
@@ -2869,7 +2891,7 @@ struct Runner {
     // When 2 * ncell > nsm (e.g. T=256, NW2=64 -> 80 cells), run 1 CTA/cell directly into A_OUT
     // (avoiding split-K partials); otherwise k_allreduce(0) reduces split-K partials directly.
     const bool split_k = (HIDDEN / 128) * (N / NW2) * 2 <= nsm;
-    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, acc(A_OUT), ACC_STRIDE, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 0, split_k, false);
+    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, acc(A_OUT), ACC_STRIDE, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 128 * 1024, split_k, false);
   }
   int router() {
     // At T <= 4 (fuse_sh), all 148 CTAs of k_route<true> read the shared-expert rows, so reduce once via
@@ -2891,9 +2913,7 @@ struct Runner {
     p.binop = scr + kL.bin2op;
     p.NWb = NW2;
     p.cnt = reinterpret_cast<uint32_t*>(scr + kL.cnt);
-    p.list_tok = reinterpret_cast<int32_t*>(scr + kL.list_tok);
-    p.list_w = reinterpret_cast<float*>(scr + kL.list_w);
-    p.list_slot = reinterpret_cast<int32_t*>(scr + kL.list_slot);
+    p.list_pack = reinterpret_cast<uint2*>(scr + kL.list_tok);
     p.sel = reinterpret_cast<int32_t*>(scr + kL.sel);
     p.selw = reinterpret_cast<float*>(scr + kL.selw);
     p.sela = reinterpret_cast<float2*>(scr + kL.sela);
@@ -2930,9 +2950,7 @@ struct Runner {
     p.scales = w<float>(kW.scales);
     p.cnt = reinterpret_cast<const uint32_t*>(scr + kL.cnt);
     p.next_job = reinterpret_cast<uint32_t*>(scr + kL.cnt) + NE;
-    p.list_tok = reinterpret_cast<const int32_t*>(scr + kL.list_tok);
-    p.list_w = reinterpret_cast<const float*>(scr + kL.list_w);
-    p.list_slot = reinterpret_cast<const int32_t*>(scr + kL.list_slot);
+    p.list_pack = reinterpret_cast<const uint2*>(scr + kL.list_tok);
     p.sel = reinterpret_cast<const int32_t*>(scr + kL.sel);
     p.selw = reinterpret_cast<const float*>(scr + kL.selw);
     p.sela = reinterpret_cast<const float2*>(scr + kL.sela);
