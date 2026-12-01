@@ -721,7 +721,7 @@ fn unit_spans(
         let from_runs = handoff::RunIndex::new(&from_rank.runs);
         let to_runs = handoff::RunIndex::new(&to_rank.runs);
         for &(read, write, count) in &pairs {
-            for span in super::spans_indexed(&from_runs, &to_runs, (read, write), count)? {
+            for span in handoff::spans_indexed(&from_runs, &to_runs, (read, write), count)? {
                 placed.push(Span {
                     source: handoff::region_at(
                         from_rank.endpoint.as_deref(),
