@@ -633,6 +633,9 @@ cudaError_t qsa_first_split_partials(const uint8_t* a, const uint8_t* sfa, const
     cudaError_t status = cudaFuncSetAttribute(smalln::first_split_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
     if (status != cudaSuccess) return status;
+    status = cudaFuncSetAttribute(smalln::first_split_kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    if (status != cudaSuccess) return status;
     return launch_dependent(smalln::first_split_kernel, dim3(6, groups), dim3(128), shared, stream,
         a, sfa, full13, counts, active, first_scales, route_rows, route_slots, rows, partial,
         nullptr, nullptr);
