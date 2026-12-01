@@ -1,0 +1,238 @@
+//! Algebraic `out_proj` + `route_lin` + `shared_gu` fusion with direct 3-ring zero-barrier
+//! Lamport NVSwitch publish & RMSNorm epilogue for Qwen3.6-35B-A3B TP4 (`tokens <= 16`).
+//!
+//! Eliminates all 43 `fused_in` (`[T, 2048] -> [T, 520]`) GEMM launches per decode step at low
+//! batch sizes (`tokens <= 16`) by pre-folding the post-attention centred RMSNorm gain `(1 + w)`
+//! and `out_proj` weight into a per-rank `[1288, 1536]` BF16 matrix at model open:
+//!
+//! ```text
+//! W_lin    = [router (256) | sg_pad (8) | shared_gu_r0..r3 (4 * 256)]   [1288, 2048]
+//! A        = W_lin * diag(1 + w_norm)                                   [1288, 2048]
+//! B_r      = A @ W_out_r^T                                              [1288, 1024]
+//! C_r      = A[:, 512*r : 512*(r+1)]                                    [1288,  512]
+//! W_rlin_r = [B_r | C_r]                                                [1288, 1536]
+//! ```
+//!
+//! At step time (`1 <= tokens <= 16`), a single Tensor-Core (`mma.m16n8k16`) launch reads `W_out`
+//! and `W_rlin` once across all `tokens` rows (`m=1..16` 0-ULP bit-exact invariance) and directly
+//! publishes `out_r` + `router+sg` via `multimem.st` and each peer's `shared_gu` via peer-unicast
+//! `st` into a dedicated `1.5 MiB` (`2 MiB` multicast-aligned) symmetric buffer
+//! (`"qwen36/route_lin_ar_norm"`). A single-phase 12-warp Lamport consumer then polls all 4 ranks
+//! concurrently, updates `residual`, and emits both `out_norm [T, 2048]` and `combined [T, 520]`.
+
+use std::ops::Range;
+
+use evoserve::checkpoint::Selection;
+use evoserve::compute::{self, Arg, Grid, Source, Value, collective};
+use layers::nn::RmsNorm;
+use layers::prelude::*;
+use layers::quantization::{Quantization, Scheme};
+
+use crate::config::TextConfig;
+
+const NRANKS: u32 = 4;
+const HIDDEN: usize = 2048;
+const CORE_K: usize = 1024;
+const SLICE_K: usize = 512;
+const RLIN_K: usize = CORE_K + SLICE_K;
+const RLIN_ROWS: usize = 1288;
+const COMBINED_COLS: usize = 520;
+const EXPERTS: usize = 256;
+const GATE_STRIDE: usize = 8;
+const SHARED_INTERMEDIATE: usize = 512;
+const LOCAL_SHARED: usize = 128;
+
+/// Maximum token count served by the fused `m16n8k16` path (exact single-pass Tensor Core tile).
+pub(crate) const MAX_TOKENS: usize = 16;
+
+/// Dedicated symmetric Lamport buffer name (strictly isolated from `all_reduce_add_rms_norm`).
+const SYMMETRIC_NAME: &str = "qwen36/route_lin_ar_norm";
+/// 3 ring slots x 4 rank lanes x 128 KiB/lane = 1.5 MiB (rounds to 2 MiB multicast granularity).
+const SYMMETRIC_BYTES: usize = 3 * 512 * 1024;
+/// `lstate[0]` = seq, `lstate[1]` = arrive, `lstate[2..4]` = `slot_clear_tokens[3]`.
+const SYMMETRIC_LOCAL_BYTES: usize = 256;
+/// Pre-filled `-0.0bf16` sentinel (`0x8000` in every 16-bit halfword) -> zero init barrier needed.
+const SENTINEL_FILL: collective::Fill = collective::Fill::Bits32(0x8000_8000);
+
+const ROUTE_LIN_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "route_lin_build.py"),
+        evoserve::kernel_file!("route_lin.cu", "route_lin.cu"),
+    ],
+    module: "build",
+};
+
+type RowPart<'a> = (Weights<'a>, [(usize, &'a [Range<usize>]); 1]);
+
+/// Pre-folded `[1288, 1536]` BF16 projection weights for one Qwen3.6 decoder layer.
+pub(crate) struct RouteLin {
+    w_rlin: Tensor,
+    rank: i32,
+}
+
+impl RouteLin {
+    /// Attempts to pre-fold `[1288, 1536]` BF16 weights for one TP4 Qwen3.6 decoder layer.
+    ///
+    /// Returns `Ok(None)` cleanly whenever the layer shape, TP degree, norm kind, or quantization
+    /// scheme falls outside the exact dense BF16 TP4 contract.
+    pub(crate) fn try_open(
+        config: &TextConfig,
+        mlp: Weights<'_>,
+        quantization: &Quantization,
+        mesh: &DeviceMesh,
+        post_attention_layernorm: &RmsNorm,
+        out_proj_weight: Option<&Tensor>,
+    ) -> Result<Option<Self>> {
+        if compute::properties()?.capability < (9, 0)
+            || mesh.tensor.parts != NRANKS
+            || config.hidden_size != HIDDEN
+            || config.num_experts != EXPERTS
+            || config.shared_expert_intermediate_size != SHARED_INTERMEDIATE
+            || mlp.dtype() != DType::Bf16
+            || !post_attention_layernorm.is_centred()
+            || post_attention_layernorm.weight().dtype() != DType::Bf16
+        {
+            return Ok(None);
+        }
+
+        let Some(w_out) = out_proj_weight else {
+            return Ok(None);
+        };
+        if w_out.dtype() != DType::Bf16 || w_out.shape() != [HIDDEN, CORE_K] {
+            return Ok(None);
+        }
+
+        let gate = mlp.at("gate");
+        let shared_gate = mlp.at("shared_expert_gate");
+        let shared = mlp.at("shared_expert");
+        let shared_gate_proj = shared.at("gate_proj");
+        let shared_up_proj = shared.at("up_proj");
+
+        if quantization.scheme(&gate)? != Scheme::Dense
+            || quantization.scheme(&shared_gate)? != Scheme::Dense
+            || quantization.scheme(&shared_gate_proj)? != Scheme::Dense
+            || quantization.scheme(&shared_up_proj)? != Scheme::Dense
+        {
+            return Ok(None);
+        }
+
+        // Assemble `W_lin [1288, 2048]`:
+        //   [router (256) | sg_pad (8) | rank0 (gate 128, up 128) | ... | rank3 (gate 128, up 128)]
+        let router_run = 0..EXPERTS;
+        let sg_runs: Vec<Range<usize>> = (0..GATE_STRIDE).map(|_| 0..1).collect();
+        let rank_runs: [Range<usize>; NRANKS as usize] =
+            std::array::from_fn(|r| r * LOCAL_SHARED..(r + 1) * LOCAL_SHARED);
+
+        let mut parts: Vec<RowPart<'_>> = Vec::with_capacity(10);
+        parts.push((gate.at("weight"), [(0, std::slice::from_ref(&router_run))]));
+        parts.push((shared_gate.at("weight"), [(0, sg_runs.as_slice())]));
+        for run in &rank_runs {
+            let slice = std::slice::from_ref(run);
+            parts.push((shared_gate_proj.at("weight"), [(0, slice)]));
+            parts.push((shared_up_proj.at("weight"), [(0, slice)]));
+        }
+        let selected: Vec<(Weights<'_>, Selection<'_>)> =
+            parts.iter().map(|(w, sel)| (w.clone(), &sel[..])).collect();
+        let w_lin = Weights::concat(&[RLIN_ROWS, HIDDEN], &selected)?;
+
+        let rank = mesh.tensor.index as i32;
+        let h0_slice_offset = rank * (SLICE_K as i32);
+        let mut w_rlin = Tensor::new(&[RLIN_ROWS, RLIN_K], DType::Bf16);
+        let fold = compute::module(
+            ROUTE_LIN_SOURCE,
+            &[("KERNEL", Value::Text("evoserve_fold_route_lin_bf16"))],
+        )?;
+        compute::launch(
+            &fold,
+            Grid::new([RLIN_ROWS, 6, 1]),
+            &mut [
+                Arg::Read(&w_lin),
+                Arg::Read(post_attention_layernorm.weight()),
+                Arg::Read(w_out),
+                Arg::Write(&mut w_rlin),
+                Arg::from(h0_slice_offset),
+            ],
+        )?;
+        drop(w_lin);
+
+        Ok(Some(Self { w_rlin, rank }))
+    }
+
+    /// Reserves the dedicated symmetric Lamport buffer on `Axis::Tensor`.
+    ///
+    /// Callers MUST invoke this unconditionally before filtering on `tokens <= MAX_TOKENS` so
+    /// every profile run reserves the buffer before any CUDA-graph capture begins.
+    pub(crate) fn reserve_symmetric(&self) -> Result<Option<collective::Symmetric>> {
+        collective::symmetric(
+            Axis::Tensor,
+            SYMMETRIC_NAME,
+            SYMMETRIC_BYTES,
+            SYMMETRIC_LOCAL_BYTES,
+            SENTINEL_FILL,
+        )
+    }
+
+    /// Executes the fused 2-kernel path (`out_proj + route_lin + shared_gu` direct Lamport publish
+    /// followed by single-phase 12-warp Lamport AllReduce + AddRmsNorm + `combined` scaling).
+    ///
+    /// Updates `residual` in place (`h1 = sum_r(z_r @ W_out_r^T) + h0`) and returns
+    /// `(out_norm [T, 2048], combined [T, 520])` in BF16.
+    pub(crate) fn forward(
+        &self,
+        z_r: &Tensor,
+        residual: &mut Tensor,
+        w_out: &Tensor,
+        w_norm: &Tensor,
+        eps: f32,
+        mut sym: collective::Symmetric,
+    ) -> Result<(Tensor, Tensor)> {
+        let tokens = z_r.len();
+        let region_bytes = sym.unicast.len() as i64;
+
+        let publish = compute::module(
+            ROUTE_LIN_SOURCE,
+            &[("KERNEL", Value::Text("evoserve_oproj_rlin_publish_bf16"))],
+        )?;
+        collective::launch(
+            Axis::Tensor,
+            &publish,
+            Grid::linear(256 + 33 + 128),
+            &mut [
+                Arg::Read(z_r),
+                Arg::Read(residual),
+                Arg::Read(w_out),
+                Arg::Read(&self.w_rlin),
+                Arg::Write(&mut sym.multicast),
+                Arg::Write(&mut sym.peers),
+                Arg::Write(&mut sym.local),
+                Arg::from(region_bytes),
+                Arg::from(tokens as i32),
+                Arg::from(self.rank),
+            ],
+        )?;
+
+        let mut out_norm = Tensor::temporary(&[tokens, HIDDEN], DType::Bf16);
+        let mut combined = Tensor::temporary(&[tokens, COMBINED_COLS], DType::Bf16);
+        let ar_norm = compute::module(
+            ROUTE_LIN_SOURCE,
+            &[("KERNEL", Value::Text("evoserve_lamport_ar_norm_rlin_bf16"))],
+        )?;
+        collective::launch(
+            Axis::Tensor,
+            &ar_norm,
+            Grid::linear(tokens),
+            &mut [
+                Arg::Write(residual),
+                Arg::Read(w_norm),
+                Arg::Write(&mut out_norm),
+                Arg::Write(&mut combined),
+                Arg::Write(&mut sym.unicast),
+                Arg::Write(&mut sym.local),
+                Arg::from(tokens as i32),
+                Arg::from(eps),
+            ],
+        )?;
+
+        Ok((out_norm, combined))
+    }
+}
