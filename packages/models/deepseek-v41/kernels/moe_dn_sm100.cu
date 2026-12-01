@@ -246,12 +246,18 @@ bool encode_tmap_u4_2d(
 
 // Coherent non-`.nc` global loads for upstream-produced buffers (`accum_ptr`, `partials_ptr`) so
 // `ptxas` never emits `LDG.E.CONSTANT` or hoists reads above `griddepcontrol.wait`.
-__device__ __forceinline__ float4 ld_global_f32x4(const void* ptr) {
+template <typename T>
+__device__ __forceinline__ const T* launder_after_wait(const T* ptr) {
+  const T* out;
+  asm volatile("mov.u64 %0, %1;" : "=l"(out) : "l"(ptr) : "memory");
+  return out;
+}
+
+__device__ __forceinline__ float4 ld_global_weak_f32x4(const void* ptr) {
   float4 v;
-  asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
-               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-               : "l"(ptr)
-               : "memory");
+  asm("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+      : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+      : "l"(ptr));
   return v;
 }
 
@@ -268,15 +274,15 @@ __host__ __device__ __forceinline__ int dn_2sm_strips_per_sup(int n_tiles_256) {
 }
 
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-__device__ __forceinline__ uint32_t ld_global_u32(const void* ptr) {
+__device__ __forceinline__ uint32_t ld_global_weak_u32(const void* ptr) {
   uint32_t v;
-  asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  asm("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
   return v;
 }
 
-__device__ __forceinline__ uint16_t ld_global_u16(const void* ptr) {
+__device__ __forceinline__ uint16_t ld_global_weak_u16(const void* ptr) {
   uint16_t v;
-  asm volatile("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr) : "memory");
+  asm("ld.global.u16 %0, [%1];" : "=h"(v) : "l"(ptr));
   return v;
 }
 
@@ -515,6 +521,8 @@ __device__ __forceinline__ int find_live_blocks(const int32_t* blocks_ptr, int n
 }
 
 // Coherent load of an 18-byte upstream activation scale row (`h_scales_ptr`, `depth = 576`).
+// Callers launder `h_scales_ptr` after `griddepcontrol.wait` so the 5 non-volatile loads issue in
+// parallel without `asm volatile(... ::: "memory")` serialization or pre-wait hoisting.
 __device__ __forceinline__ void load_row_18b_coh(
     const uint8_t* p,
     uint32_t& s0,
@@ -523,17 +531,17 @@ __device__ __forceinline__ void load_row_18b_coh(
     uint32_t& s3,
     uint32_t& s4) {
   if ((reinterpret_cast<uintptr_t>(p) & 3u) == 0u) {
-    s0 = ld_global_u32(p + 0);
-    s1 = ld_global_u32(p + 4);
-    s2 = ld_global_u32(p + 8);
-    s3 = ld_global_u32(p + 12);
-    s4 = static_cast<uint32_t>(ld_global_u16(p + 16)) | 0x7F7F0000u;
+    s0 = ld_global_weak_u32(p + 0);
+    s1 = ld_global_weak_u32(p + 4);
+    s2 = ld_global_weak_u32(p + 8);
+    s3 = ld_global_weak_u32(p + 12);
+    s4 = static_cast<uint32_t>(ld_global_weak_u16(p + 16)) | 0x7F7F0000u;
   } else {
-    uint32_t a0 = static_cast<uint32_t>(ld_global_u16(p));
-    uint32_t a1 = ld_global_u32(p + 2);
-    uint32_t a2 = ld_global_u32(p + 6);
-    uint32_t a3 = ld_global_u32(p + 10);
-    uint32_t a4 = ld_global_u32(p + 14);
+    uint32_t a0 = static_cast<uint32_t>(ld_global_weak_u16(p));
+    uint32_t a1 = ld_global_weak_u32(p + 2);
+    uint32_t a2 = ld_global_weak_u32(p + 6);
+    uint32_t a3 = ld_global_weak_u32(p + 10);
+    uint32_t a4 = ld_global_weak_u32(p + 14);
     s0 = a0 | (a1 << 16);
     s1 = __funnelshift_r(a1, a2, 16);
     s2 = __funnelshift_r(a2, a3, 16);
@@ -694,7 +702,12 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
   const uint32_t total_w_rows = static_cast<uint32_t>(held * width);
   const int n_tiles_128 = static_cast<int>(width >> 7);
 
-  // Initialize mbarriers strictly before `griddepcontrol.wait` with zero global memory traffic.
+  // Pre-wait descriptor prefetch + mbarrier init with zero global memory traffic (`gemm2_pipe`).
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&w_tmap));
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&w_tail_tmap));
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&a_tmap));
+  }
   if (tid == 32) {
     for (int s = 0; s < STAGES; ++s) {
       // Arrival count 1: Warp 4 pure TMA (`expect_tx`) only — zero Warp-4 scale barrier!
@@ -724,6 +737,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
   }
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  h_scales_ptr = launder_after_wait(h_scales_ptr);
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
@@ -1288,7 +1302,12 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
   const uint32_t total_w_rows = static_cast<uint32_t>(held * width);
   const int n_tiles_128 = static_cast<int>(width >> 7);
 
-  // Initialize mbarriers strictly before `griddepcontrol.wait` with zero global memory traffic.
+  // Pre-wait descriptor prefetch + mbarrier init with zero global memory traffic (`gemm2_pipe`).
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&w_tmap));
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&w_tail_tmap));
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&a_tmap));
+  }
   if (tid == 32) {
     for (int s = 0; s < STAGES; ++s) {
       mbar_init(smem_u32(&s_mbars[s]), 1);
@@ -1313,6 +1332,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
   }
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  h_scales_ptr = launder_after_wait(h_scales_ptr);
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
@@ -1903,7 +1923,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
 // - Total dynamic SMEM = `210,304 B` (`205.375 KiB`; `+ 1,024 B` reserved = `211,328 <= 233,472 B`
 //   under `MaxShared` carveout; `0 B` static SMEM; max SMEM desc offset `0x31A0 <= 0x3FFF`).
 template <int TOP, int STAGES, bool TMA_WS>
-__global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
+__global__ void __maxnreg__(96) __cluster_dims__(2, 1, 1)
     expert_dn_accum_2sm_lpt_kernel(
         const __grid_constant__ CUtensorMap w_tmap,
         const __grid_constant__ CUtensorMap w_tail_tmap,
@@ -1990,7 +2010,12 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
   const uint32_t mb_sfa_emp = smem_u32(&s_mbars[2 * STAGES + 15]);
   const uint32_t mb_ws_full = TMA_WS ? smem_u32(&s_mbars[2 * STAGES + 19]) : 0u;
 
-  // Initialize mbarriers strictly before `griddepcontrol.wait` with zero global memory traffic.
+  // Pre-wait descriptor prefetch + mbarrier init with zero global memory traffic (`gemm2_pipe`).
+  if (tid == 0) {
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&w_tmap));
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&w_tail_tmap));
+    asm volatile("prefetch.tensormap [%0];" : : "l"(&a_tmap_8));
+  }
   if (tid == 32) {
 #pragma unroll
     for (int s = 0; s < STAGES; ++s) {
@@ -2023,6 +2048,7 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
   // The cluster barrier below it aligns the 2SM pair before collective TMEM allocation and
   // publishes all initialized cluster mbarriers across both CTAs.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  h_scales_ptr = launder_after_wait(h_scales_ptr);
   cluster_barrier_relaxed();
   if (warp == 0) {
     uint32_t addr_smem = smem_u32(s_tmem_addr);
@@ -2652,45 +2678,33 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
         const uint32_t td_base = tmem_base + static_cast<uint32_t>(acc_buf) * 64u + my_row_tmem;
         const int col_base = pid_n2 * 256 + cta_col_off;
 
-        // Register-first TMEM drain: load all active `nb in {1..4}` blocks into `d0..d3` with a
-        // single `tcgen05.wait::ld` and release `mb_demp` BEFORE any `bar.sync` / row store so
-        // `Warp 5` immediately reuses `acc_buf` without waiting on epilogue global stores.
-        float d0[16], d1[16], d2[16], d3[16];
-        if (v0 != 0u) {
-          tcgen05_ld_x16(d0, td_base + 0u);
-        }
-        if (v1 != 0u) {
-          tcgen05_ld_x16(d1, td_base + 16u);
-        }
-        if (v2 != 0u) {
-          tcgen05_ld_x16(d2, td_base + 32u);
-        }
-        if (v3 != 0u) {
-          tcgen05_ld_x16(d3, td_base + 48u);
-        }
-        asm volatile("tcgen05.wait::ld.sync.aligned;" : : : "memory");
-        asm volatile("tcgen05.fence::before_thread_sync;" : : : "memory");
-        __syncwarp();
-        if (lane == 0) {
-          const uint32_t mb = mb_demp + static_cast<uint32_t>(acc_buf) * 8u;
-          if (is_leader) {
-            mbar_arrive(mb);
-          } else {
-            mbar_arrive_cluster(mapa_cluster(mb, 0u));
+        // Register-pool TMEM drain (`__maxnreg__(96)` -> `82..85` regs/thr, `0` spills): drain
+        // one 16-row block at a time and release `mb_demp` immediately after the final active
+        // block completes `tcgen05.ld`, freeing ~11K registers/SM for co-running PDL CTAs while
+        // keeping `nb == 1` release timing identical to multi-block preload.
+        const int last_b = (v3 != 0u) ? 3 : (v2 != 0u) ? 2 : (v1 != 0u) ? 1 : 0;
+        for (int b = 0; b <= last_b; ++b) {
+          const uint32_t vb = (b == 0) ? v0 : (b == 1) ? v1 : (b == 2) ? v2 : v3;
+          float d[16];
+          if (vb != 0u) {
+            tcgen05_ld_x16(d, td_base + static_cast<uint32_t>(b * 16));
+            asm volatile("tcgen05.wait::ld.sync.aligned;" : : : "memory");
           }
-        }
-
-        if (v0 != 0u) {
-          flush_block(d0, v0, tok_lo, 0, col_base);
-        }
-        if (v1 != 0u) {
-          flush_block(d1, v1, tok_lo, 16, col_base);
-        }
-        if (v2 != 0u) {
-          flush_block(d2, v2, tok_hi, 0, col_base);
-        }
-        if (v3 != 0u) {
-          flush_block(d3, v3, tok_hi, 16, col_base);
+          if (b == last_b) {
+            asm volatile("tcgen05.fence::before_thread_sync;" : : : "memory");
+            __syncwarp();
+            if (lane == 0) {
+              const uint32_t mb = mb_demp + static_cast<uint32_t>(acc_buf) * 8u;
+              if (is_leader) {
+                mbar_arrive(mb);
+              } else {
+                mbar_arrive_cluster(mapa_cluster(mb, 0u));
+              }
+            }
+          }
+          if (vb != 0u) {
+            flush_block(d, vb, (b < 2) ? tok_lo : tok_hi, (b & 1) * 16, col_base);
+          }
         }
 
         if (++acc_buf == 2) {
@@ -2740,19 +2754,34 @@ __global__ void __launch_bounds__(256) combine_routes_kernel(
     int64_t width) {
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  accum_ptr = launder_after_wait(accum_ptr);
+  partials_ptr = launder_after_wait(partials_ptr);
   const int64_t quads = width >> 2;
   const int64_t total = tokens * quads;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * 256;
   for (int64_t i = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x; i < total; i += stride) {
     const int64_t t = i / quads;
     const int64_t c = (i - t * quads) << 2;
-    float4 acc = ld_global_f32x4(accum_ptr + t * width + c);
-    for (int64_t k = 0; k < top; ++k) {
-      const float4 p = ld_global_f32x4(partials_ptr + (t * top + k) * width + c);
-      acc.x += p.x;
-      acc.y += p.y;
-      acc.z += p.z;
-      acc.w += p.w;
+    float4 acc = ld_global_weak_f32x4(accum_ptr + t * width + c);
+    if (top == 6) {
+      const float4 p0 = ld_global_weak_f32x4(partials_ptr + (t * 6 + 0) * width + c);
+      const float4 p1 = ld_global_weak_f32x4(partials_ptr + (t * 6 + 1) * width + c);
+      const float4 p2 = ld_global_weak_f32x4(partials_ptr + (t * 6 + 2) * width + c);
+      const float4 p3 = ld_global_weak_f32x4(partials_ptr + (t * 6 + 3) * width + c);
+      const float4 p4 = ld_global_weak_f32x4(partials_ptr + (t * 6 + 4) * width + c);
+      const float4 p5 = ld_global_weak_f32x4(partials_ptr + (t * 6 + 5) * width + c);
+      acc.x = (((((acc.x + p0.x) + p1.x) + p2.x) + p3.x) + p4.x) + p5.x;
+      acc.y = (((((acc.y + p0.y) + p1.y) + p2.y) + p3.y) + p4.y) + p5.y;
+      acc.z = (((((acc.z + p0.z) + p1.z) + p2.z) + p3.z) + p4.z) + p5.z;
+      acc.w = (((((acc.w + p0.w) + p1.w) + p2.w) + p3.w) + p4.w) + p5.w;
+    } else {
+      for (int64_t k = 0; k < top; ++k) {
+        const float4 p = ld_global_weak_f32x4(partials_ptr + (t * top + k) * width + c);
+        acc.x += p.x;
+        acc.y += p.y;
+        acc.z += p.z;
+        acc.w += p.w;
+      }
     }
     __nv_bfloat162 h[2] = {
         __floats2bfloat162_rn(acc.x, acc.y),
