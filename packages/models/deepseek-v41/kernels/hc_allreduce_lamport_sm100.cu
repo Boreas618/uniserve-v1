@@ -198,29 +198,59 @@ int cached_sm_count() {
 // Match `cudaSharedmemCarveoutMaxShared` (`228 KiB` SMEM / `28 KiB` L1D on `sm_100a`) across
 // surrounding `tcgen05` / cuBLASLt / `RouterOverlap` / `SharedOverlap` kernels so PDL entry from
 // `wo_b`/`ExpertDown` and early `PREEXIT` into `wq_kv`/`RouterOverlap` never trigger a hardware
-// SMEM/L1 carveout drain. Capture-safe via `cudaStreamCaptureModeRelaxed` and lock-free once-init.
-void ensure_max_shared_carveout(const void* fn, int slot_id) {
-  static std::atomic<uint8_t> ready[64 * 32]{};
+// SMEM/L1 carveout drain. Capture-safe via `cudaStreamCaptureModeRelaxed` and lock-free once-init
+// per `(device, Fn)` instantiation; when `non_portable_cluster` is true, also opts the kernel into
+// cluster sizes > 8 (e.g. `ClusterY = 10` on `sm_100a`) and returns whether that succeeded.
+template <auto Fn>
+bool ensure_kernel_attrs(bool non_portable_cluster = false) {
+  static std::atomic<uint8_t> ready[64]{};
   int device = 0;
-  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64 ||
-      slot_id < 0 || slot_id >= 32) {
-    return;
+  if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
+    return false;
   }
-  const int idx = device * 32 + slot_id;
-  if (ready[idx].load(std::memory_order_acquire) != 0) {
-    return;
+  const uint8_t state = ready[device].load(std::memory_order_acquire);
+  if (state != 0) {
+    return state == 2;
   }
   cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&mode) == cudaSuccess);
-  const cudaError_t err = cudaFuncSetAttribute(
-      fn, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-  if (err != cudaSuccess) {
+  const void* fn_ptr = reinterpret_cast<const void*>(Fn);
+  const cudaError_t e1 = cudaFuncSetAttribute(
+      fn_ptr, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+  if (e1 != cudaSuccess) {
     (void)cudaGetLastError();
+  }
+  bool np_ok = true;
+  if (non_portable_cluster) {
+    const cudaError_t e2 = cudaFuncSetAttribute(
+        fn_ptr, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
+    if (e2 != cudaSuccess) {
+      (void)cudaGetLastError();
+      np_ok = false;
+    }
   }
   if (swapped) {
     (void)cudaThreadExchangeStreamCaptureMode(&mode);
   }
-  ready[idx].store(1, std::memory_order_release);
+  ready[device].store(np_ok ? 2 : 1, std::memory_order_release);
+  return np_ok;
+}
+
+// Prevent `ptxas` from sinking a static pre-`ACQBULK` weight load (e.g. `gamma_ptr`) past
+// `griddepcontrol.wait` when register pressure would otherwise delay it. The predicate is always
+// false for any non-null weight pointer (`never != 0`).
+__device__ __forceinline__ void pin_before_wait(uint32_t dep, uint64_t never) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      :
+      : "r"(dep), "l"(never)
+      : "memory");
+#else
+  (void)dep;
+  (void)never;
+#endif
 }
 
 __device__ __forceinline__ float ld_global_f32(const float* p) {
@@ -304,6 +334,138 @@ __device__ __forceinline__ bool has_neg_zero_u4(uint4 v) {
   const uint32_t m2 = (~((v.z & 0x7FFF7FFFu) + 0x7FFF7FFFu)) & v.z;
   const uint32_t m3 = (~((v.w & 0x7FFF7FFFu) + 0x7FFF7FFFu)) & v.w;
   return (((m0 | m1) | (m2 | m3)) & 0x80008000u) != 0u;
+}
+
+struct u4x2_t {
+  uint4 lo;
+  uint4 hi;
+};
+
+__device__ __forceinline__ u4x2_t ld_global_v4u64_cs(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  uint64_t q0, q1, q2, q3;
+  asm volatile("ld.global.cs.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3)
+               : "l"(p)
+               : "memory");
+  u4x2_t r;
+  r.lo = make_uint4(
+      static_cast<uint32_t>(q0),
+      static_cast<uint32_t>(q0 >> 32),
+      static_cast<uint32_t>(q1),
+      static_cast<uint32_t>(q1 >> 32));
+  r.hi = make_uint4(
+      static_cast<uint32_t>(q2),
+      static_cast<uint32_t>(q2 >> 32),
+      static_cast<uint32_t>(q3),
+      static_cast<uint32_t>(q3 >> 32));
+  return r;
+#else
+  const uint4* q = reinterpret_cast<const uint4*>(p);
+  return u4x2_t{ld_global_cs_u4(q), ld_global_cs_u4(q + 1)};
+#endif
+}
+
+__device__ __forceinline__ u4x2_t ld_global_v4u64_nc(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  uint64_t q0, q1, q2, q3;
+  asm volatile("ld.global.nc.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3)
+               : "l"(p));
+  u4x2_t r;
+  r.lo = make_uint4(
+      static_cast<uint32_t>(q0),
+      static_cast<uint32_t>(q0 >> 32),
+      static_cast<uint32_t>(q1),
+      static_cast<uint32_t>(q1 >> 32));
+  r.hi = make_uint4(
+      static_cast<uint32_t>(q2),
+      static_cast<uint32_t>(q2 >> 32),
+      static_cast<uint32_t>(q3),
+      static_cast<uint32_t>(q3 >> 32));
+  return r;
+#else
+  const uint4* q = reinterpret_cast<const uint4*>(p);
+  return u4x2_t{__ldg(q), __ldg(q + 1)};
+#endif
+}
+
+__device__ __forceinline__ u4x2_t ld_relaxed_sys_v4u64(const void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  uint64_t q0, q1, q2, q3;
+  asm volatile("ld.relaxed.sys.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+               : "=l"(q0), "=l"(q1), "=l"(q2), "=l"(q3)
+               : "l"(p));
+  u4x2_t r;
+  r.lo = make_uint4(
+      static_cast<uint32_t>(q0),
+      static_cast<uint32_t>(q0 >> 32),
+      static_cast<uint32_t>(q1),
+      static_cast<uint32_t>(q1 >> 32));
+  r.hi = make_uint4(
+      static_cast<uint32_t>(q2),
+      static_cast<uint32_t>(q2 >> 32),
+      static_cast<uint32_t>(q3),
+      static_cast<uint32_t>(q3 >> 32));
+  return r;
+#else
+  const uint4* q = reinterpret_cast<const uint4*>(p);
+  uint32_t a0, b0, c0, d0, a1, b1, c1, d1;
+  asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(a0), "=r"(b0), "=r"(c0), "=r"(d0)
+               : "l"(q));
+  asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+               : "=r"(a1), "=r"(b1), "=r"(c1), "=r"(d1)
+               : "l"(q + 1));
+  return u4x2_t{make_uint4(a0, b0, c0, d0), make_uint4(a1, b1, c1, d1)};
+#endif
+}
+
+__device__ __forceinline__ void st_relaxed_sys_v4u64(void* p, u4x2_t v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  const uint64_t q0 = static_cast<uint64_t>(v.lo.x) | (static_cast<uint64_t>(v.lo.y) << 32);
+  const uint64_t q1 = static_cast<uint64_t>(v.lo.z) | (static_cast<uint64_t>(v.lo.w) << 32);
+  const uint64_t q2 = static_cast<uint64_t>(v.hi.x) | (static_cast<uint64_t>(v.hi.y) << 32);
+  const uint64_t q3 = static_cast<uint64_t>(v.hi.z) | (static_cast<uint64_t>(v.hi.w) << 32);
+  asm volatile("st.relaxed.sys.global.v4.u64 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(p), "l"(q0), "l"(q1), "l"(q2), "l"(q3)
+               : "memory");
+#else
+  uint4* q = reinterpret_cast<uint4*>(p);
+  asm volatile("st.relaxed.sys.global.v4.b32 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(q), "r"(v.lo.x), "r"(v.lo.y), "r"(v.lo.z), "r"(v.lo.w)
+               : "memory");
+  asm volatile("st.relaxed.sys.global.v4.b32 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(q + 1), "r"(v.hi.x), "r"(v.hi.y), "r"(v.hi.z), "r"(v.hi.w)
+               : "memory");
+#endif
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_negzero_v4u64(void* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  const uint64_t s64 = 0x8000800080008000ULL;
+  asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
+               :
+               : "l"(p), "l"(s64)
+               : "memory");
+#else
+  uint4* q = reinterpret_cast<uint4*>(p);
+  asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(q), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
+               : "memory");
+  asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
+               :
+               : "l"(q + 1), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
+               : "memory");
+#endif
+}
+
+__device__ __forceinline__ bool has_neg_zero_u4x2(u4x2_t v) {
+  return has_neg_zero_u4(v.lo) || has_neg_zero_u4(v.hi);
 }
 
 __device__ __forceinline__ bool has_sentinel_word_u4(uint4 v) {
@@ -499,6 +661,72 @@ __device__ __forceinline__ uint4 ld_f32x8_as_bf16_u4_rc(
   out2[2] = __floats2bfloat162_rn(acc.v[4], acc.v[5]);
   out2[3] = __floats2bfloat162_rn(acc.v[6], acc.v[7]);
   return *reinterpret_cast<const uint4*>(out2);
+}
+
+// Coalesced 64-byte (16 contiguous FP32) routed sum -> BF16x16 (`u4x2_t`). Loads both halves of
+// each 64-byte slice per route so every 128B cache line is consumed once without 2x strided `ld.cs`
+// re-fetches, while preserving exact `((f + r_0) + r_1) + ... + r_{top-1}` FP32 addition order
+// (`0 ULP` bit-identical to `ld_f32x8_as_bf16_u4_rc`).
+template <bool HasRoutes>
+__device__ __forceinline__ u4x2_t ld_f32x16_as_bf16_u4x2_rc(
+    const float* f32_ptr, const float* routes_ptr, int32_t top, int64_t row, int c16) {
+  constexpr int64_t kRowF32 = 5120;
+  const float* fp = f32_ptr + row * kRowF32 + c16;
+  f32x8_t a0 = ld_global_cs_f32x8(fp);
+  f32x8_t a1 = ld_global_cs_f32x8(fp + 8);
+  if constexpr (HasRoutes) {
+    const float* q = routes_ptr + row * static_cast<int64_t>(top) * kRowF32 + c16;
+    if (top == 6) {
+#pragma unroll
+      for (int b = 0; b < 6; b += 2) {
+        const f32x8_t r0_0 = ld_global_cs_f32x8(q + static_cast<int64_t>(b + 0) * kRowF32);
+        const f32x8_t r0_1 = ld_global_cs_f32x8(q + static_cast<int64_t>(b + 0) * kRowF32 + 8);
+        const f32x8_t r1_0 = ld_global_cs_f32x8(q + static_cast<int64_t>(b + 1) * kRowF32);
+        const f32x8_t r1_1 = ld_global_cs_f32x8(q + static_cast<int64_t>(b + 1) * kRowF32 + 8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a0.v[i] = (a0.v[i] + r0_0.v[i]) + r1_0.v[i];
+          a1.v[i] = (a1.v[i] + r0_1.v[i]) + r1_1.v[i];
+        }
+      }
+    } else if (top == 3) {
+      const f32x8_t r0_0 = ld_global_cs_f32x8(q + 0 * kRowF32);
+      const f32x8_t r0_1 = ld_global_cs_f32x8(q + 0 * kRowF32 + 8);
+      const f32x8_t r1_0 = ld_global_cs_f32x8(q + 1 * kRowF32);
+      const f32x8_t r1_1 = ld_global_cs_f32x8(q + 1 * kRowF32 + 8);
+      const f32x8_t r2_0 = ld_global_cs_f32x8(q + 2 * kRowF32);
+      const f32x8_t r2_1 = ld_global_cs_f32x8(q + 2 * kRowF32 + 8);
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        a0.v[i] = ((a0.v[i] + r0_0.v[i]) + r1_0.v[i]) + r2_0.v[i];
+        a1.v[i] = ((a1.v[i] + r0_1.v[i]) + r1_1.v[i]) + r2_1.v[i];
+      }
+    } else {
+#pragma unroll 1
+      for (int k = 0; k < top; ++k) {
+        const f32x8_t rk0 = ld_global_cs_f32x8(q + static_cast<int64_t>(k) * kRowF32);
+        const f32x8_t rk1 = ld_global_cs_f32x8(q + static_cast<int64_t>(k) * kRowF32 + 8);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          a0.v[i] += rk0.v[i];
+          a1.v[i] += rk1.v[i];
+        }
+      }
+    }
+  } else {
+    (void)routes_ptr;
+    (void)top;
+  }
+  __nv_bfloat162 o0[4], o1[4];
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    o0[i] = __floats2bfloat162_rn(a0.v[2 * i], a0.v[2 * i + 1]);
+    o1[i] = __floats2bfloat162_rn(a1.v[2 * i], a1.v[2 * i + 1]);
+  }
+  u4x2_t res;
+  res.lo = *reinterpret_cast<const uint4*>(o0);
+  res.hi = *reinterpret_cast<const uint4*>(o1);
+  return res;
 }
 
 // NVIDIA sm_100a VEC32_UE8M0 128x4 swizzle byte index for `hidden = 5120` (`k_sf = 160`,
@@ -1083,6 +1311,7 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_lamport_1k(
   uint4 rg = make_uint4(0u, 0u, 0u, 0u);
   if constexpr (DoNorm) {
     rg = __ldg(reinterpret_cast<const uint4*>(gamma_ptr + c8));
+    pin_before_wait(rg.x ^ rg.w, reinterpret_cast<uint64_t>(gamma_ptr));
   }
   if (tid == 0) {
     asm volatile("prefetch.global.L2 [%0];" : : "l"(weights_ptr + tok * 24));
@@ -1800,9 +2029,264 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_consumer_320_nonorm(
   }
 }
 
+// Single-kernel 1-wave 320-thread (`10` warps, `>= 2 CTAs/SM` = `296` co-resident CTAs on GB200)
+// fused zero-barrier Peer-Unicast BT 2-Shot + mHC + RMSNorm + MXFP8 quant (`NRanks <= 4`):
+//   - Eliminates the Stage-1 / Stage-2 kernel split and full-grid PDL drain between
+//     `dsv41_bt_pub_reduce` and `dsv41_bt_consumer_320`.
+//   - Uses 256-bit `v4.u64` peer push/poll/self-clean and coalesced 64-byte routed loads.
+//   - Owner CTAs (`25%`) reduce and fire Stage-2 `multimem.st` FIRST (zero residual-load delay on
+//     broadcast to peers), keeping `rf` directly in registers; non-owner CTAs (`75%`) overlap
+//     `weights` + half-0 `residual` loads with NVLink round-trip.
+//   - Emits early `griddepcontrol.launch_dependents` right after `griddepcontrol.wait` on `DoQuant`
+//     so downstream `tcgen05` kernels overlap pre-`ACQBULK` weight loads while preserving full-grid
+//     serialization before their `ACQBULK`. Bit-for-bit (`0 ULP`) identical to 2-kernel BT.
+template <int NRanks, bool WriteHOut, bool DoQuant, bool HasRoutes>
+__global__ void __launch_bounds__(320, 2) dsv41_bt_fused_320(
+    const void* __restrict__ f_ptr,
+    const float* __restrict__ routes_ptr,
+    int32_t top,
+    const __nv_bfloat16* residual_ptr,
+    const float* weights_ptr,
+    const __nv_bfloat16* __restrict__ gamma_ptr,
+    __nv_bfloat16* __restrict__ h_out_ptr,
+    __nv_bfloat16* __restrict__ x_out_ptr,
+    uint8_t* __restrict__ codes_ptr,
+    uint8_t* __restrict__ scales_ptr,
+    void* __restrict__ peers_base,
+    void* __restrict__ uc_lamport_base,
+    void* __restrict__ mc_lamport_base,
+    uint64_t* __restrict__ lstate,
+    int64_t region_bytes,
+    int64_t rank,
+    int64_t rows,
+    float eps,
+    int32_t flags) {
+  static_assert(NRanks <= 4, "dsv41_bt_fused_320 targets NRanks in {2, 4} for <=96 regs / 2 CTA/SM");
+  constexpr int kRankShift = (NRanks == 2) ? 1 : 2;
+  constexpr int64_t kBtInLaneU4 = (kBtInBytes / NRanks) >> 4;
+  constexpr int kRowU4 = 5120 / 8;  // 640
+
+  const int64_t tok = static_cast<int64_t>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int c16 = tid * 16;
+  const int frag0 = tid * 2;
+  const int64_t idx0 = tok * kRowU4 + frag0;
+  const int owner = static_cast<int>(tok & (NRanks - 1));
+  const int64_t local_row = tok >> kRankShift;
+  const bool is_owner = (owner == static_cast<int>(rank));
+  const bool f_is_f32 = (flags & static_cast<int32_t>(kFlagInputF32)) != 0;
+  const bool swizzle_scales = (flags & static_cast<int32_t>(kFlagSwizzleScales)) != 0;
+
+  __shared__ float s_w[24];
+  __shared__ float s_warp[10];
+
+  // Pre-PDL prologue: pin static `gamma_ptr` load above `ACQBULK` (`LDG_pre = 1`) and warm L2 via
+  // address-only prefetches; zero dynamic reads before `griddepcontrol.wait`.
+  const uint32_t g_probe = __ldg(reinterpret_cast<const uint32_t*>(gamma_ptr + c16));
+  pin_before_wait(g_probe, reinterpret_cast<uint64_t>(gamma_ptr));
+  if (tid == 0) {
+    asm volatile("prefetch.global.L2 [%0];" : : "l"(weights_ptr + tok * 24));
+  }
+  if ((tid & 3) == 0) {
+    asm volatile("prefetch.global.L2 [%0];" : : "l"(gamma_ptr + c16));
+    if constexpr (HasRoutes) {
+      asm volatile("prefetch.global.L2 [%0];"
+                   :
+                   : "l"(reinterpret_cast<const float*>(f_ptr) + tok * 5120 + c16));
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      asm volatile("prefetch.global.L2 [%0];"
+                   :
+                   : "l"(residual_ptr + (tok * 4 + s) * 5120 + c16));
+    }
+  }
+
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  if constexpr (DoQuant) {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
+
+  uint64_t seq;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
+  const int slot = static_cast<int>(seq % 3ULL);
+  const int64_t slot_off = static_cast<int64_t>(slot) * kDataSlotBytes;
+
+  u4x2_t x_self;
+  if constexpr (HasRoutes) {
+    (void)f_is_f32;
+    x_self = ld_f32x16_as_bf16_u4x2_rc<true>(
+        reinterpret_cast<const float*>(f_ptr), routes_ptr, top, tok, c16);
+    x_self.lo = scrub_neg_zero_u4(x_self.lo);
+    x_self.hi = scrub_neg_zero_u4(x_self.hi);
+  } else if (f_is_f32) {
+    x_self = ld_f32x16_as_bf16_u4x2_rc<false>(
+        reinterpret_cast<const float*>(f_ptr), nullptr, 0, tok, c16);
+    x_self.lo = scrub_neg_zero_u4(x_self.lo);
+    x_self.hi = scrub_neg_zero_u4(x_self.hi);
+  } else {
+    x_self = ld_global_v4u64_cs(reinterpret_cast<const uint4*>(f_ptr) + idx0);
+    x_self.lo = scrub_neg_zero_u4(x_self.lo);
+    x_self.hi = scrub_neg_zero_u4(x_self.hi);
+  }
+
+  uint4* uc_slot = reinterpret_cast<uint4*>(static_cast<char*>(uc_lamport_base) + slot_off);
+  uint4* mc_slot = reinterpret_cast<uint4*>(static_cast<char*>(mc_lamport_base) + slot_off);
+  uint4* poll_out0 = uc_slot + kBtOutOffsetU4 + idx0;
+
+  uint4 rh0[4];
+  u4x2_t rf;
+  if (is_owner) {
+    int peer_ranks[NRanks - 1];
+    uint4* poll_p[NRanks - 1];
+    u4x2_t peers[NRanks - 1];
+#pragma unroll
+    for (int i = 0; i < NRanks - 1; ++i) {
+      peer_ranks[i] = (static_cast<int>(rank) + 1 + i) & (NRanks - 1);
+      poll_p[i] =
+          uc_slot + static_cast<int64_t>(peer_ranks[i]) * kBtInLaneU4 + local_row * kRowU4 + frag0;
+      peers[i] = ld_relaxed_sys_v4u64(poll_p[i]);
+    }
+    uint32_t pending = 0u;
+#pragma unroll
+    for (int i = 0; i < NRanks - 1; ++i) {
+      if (has_neg_zero_u4x2(peers[i])) pending |= (1u << i);
+    }
+    while (pending != 0u) {
+#pragma unroll
+      for (int i = 0; i < NRanks - 1; ++i) {
+        if (pending & (1u << i)) {
+          peers[i] = ld_relaxed_sys_v4u64(poll_p[i]);
+        }
+      }
+#pragma unroll
+      for (int i = 0; i < NRanks - 1; ++i) {
+        if ((pending & (1u << i)) && !has_neg_zero_u4x2(peers[i])) {
+          pending &= ~(1u << i);
+        }
+      }
+    }
+    uint4 plo[NRanks - 1], phi[NRanks - 1];
+#pragma unroll
+    for (int i = 0; i < NRanks - 1; ++i) {
+      plo[i] = peers[i].lo;
+      phi[i] = peers[i].hi;
+    }
+    rf.lo = scrub_neg_zero_u4(
+        reduce_canonical_bf16x8_to_u4<NRanks>(x_self.lo, plo, static_cast<int>(rank)));
+    rf.hi = scrub_neg_zero_u4(
+        reduce_canonical_bf16x8_to_u4<NRanks>(x_self.hi, phi, static_cast<int>(rank)));
+    uint4* dst = mc_slot + kBtOutOffsetU4 + idx0;
+    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                 :
+                 : "l"(dst), "r"(rf.lo.x), "r"(rf.lo.y), "r"(rf.lo.z), "r"(rf.lo.w)
+                 : "memory");
+    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                 :
+                 : "l"(dst + 1), "r"(rf.hi.x), "r"(rf.hi.y), "r"(rf.hi.z), "r"(rf.hi.w)
+                 : "memory");
+    if (tid < 24) {
+      s_w[tid] = ld_global_cg_f32(weights_ptr + tok * 24 + tid);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      rh0[s] = ld_global_cg_u4(residual_ptr + (tok * 4 + s) * 5120 + c16);
+    }
+  } else {
+    uint4* owner_slot = reinterpret_cast<uint4*>(
+        static_cast<char*>(peers_base) +
+        static_cast<int64_t>(owner) * region_bytes + kDataLamportOffset + slot_off);
+    uint4* dst = owner_slot + rank * kBtInLaneU4 + local_row * kRowU4 + frag0;
+    st_relaxed_sys_v4u64(dst, x_self);
+    if (tid < 24) {
+      s_w[tid] = ld_global_cg_f32(weights_ptr + tok * 24 + tid);
+    }
+#pragma unroll
+    for (int s = 0; s < 4; ++s) {
+      rh0[s] = ld_global_cg_u4(residual_ptr + (tok * 4 + s) * 5120 + c16);
+    }
+    do {
+      rf = ld_relaxed_sys_v4u64(poll_out0);
+    } while (has_neg_zero_u4x2(rf));
+  }
+
+  uint4 x0_u4 = make_uint4(0u, 0u, 0u, 0u);
+  uint4 x1_u4 = make_uint4(0u, 0u, 0u, 0u);
+  float sq0 = 0.0f;
+  float sq1 = 0.0f;
+  __syncthreads();
+  dsv41_hc_post_reduce_streaming_u4<WriteHOut, true>(
+      rf.lo, rh0, s_w, h_out_ptr, tok, c16, x0_u4, sq0);
+
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    rh0[s] = ld_global_cg_u4(residual_ptr + (tok * 4 + s) * 5120 + c16 + 8);
+  }
+  dsv41_hc_post_reduce_streaming_u4<WriteHOut, true>(
+      rf.hi, rh0, s_w, h_out_ptr, tok, c16 + 8, x1_u4, sq1);
+
+  float sq = sq0 + sq1;
+#pragma unroll
+  for (int d = 16; d >= 1; d >>= 1) {
+    sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+  }
+  if (lane == 0) s_warp[warp] = sq;
+  __syncthreads();
+
+  float sv = (lane < 10) ? s_warp[lane] : 0.0f;
+#pragma unroll
+  for (int d = 8; d >= 1; d >>= 1) {
+    sv += __shfl_xor_sync(0xFFFFFFFFu, sv, d);
+  }
+  const float full_sq = __shfl_sync(0xFFFFFFFFu, sv, 0);
+  const float rstd = rsqrtf(full_sq * (1.0f / 5120.0f) + eps);
+  const int scale_col = tid >> 1;
+
+  const u4x2_t rg = ld_global_v4u64_nc(gamma_ptr + c16);
+  dsv41_norm_quant_u4x2<DoQuant>(
+      x0_u4, x1_u4, rg.lo, rg.hi, rstd, x_out_ptr, codes_ptr, scales_ptr,
+      tok, c16, tid, scale_col, swizzle_scales);
+
+  if constexpr (DoQuant) {
+    if (swizzle_scales && (tid & 1) == 0) {
+      const int64_t m_pad = (rows + 127LL) & ~127LL;
+#pragma unroll 1
+      for (int64_t pr = rows + tok; pr < m_pad; pr += rows) {
+        scales_ptr[dsv41_sf_swizzle_idx_5120(pr, scale_col)] = static_cast<uint8_t>(127u);
+      }
+    }
+  }
+
+  // Self-clean Stage-2 output slot (waiting for own `multimem.st` loopback on `is_owner` so a
+  // delayed local copy can never overwrite the sentinel after clear) and Stage-1 peer input lanes.
+  if (is_owner) {
+    u4x2_t self_chk;
+    do {
+      self_chk = ld_relaxed_sys_v4u64(poll_out0);
+    } while (has_neg_zero_u4x2(self_chk));
+  }
+  st_relaxed_gpu_negzero_v4u64(poll_out0);
+  if (is_owner) {
+#pragma unroll
+    for (int i = 1; i < NRanks; ++i) {
+      const int peer = (static_cast<int>(rank) + i) & (NRanks - 1);
+      uint4* p0 =
+          uc_slot + static_cast<int64_t>(peer) * kBtInLaneU4 + local_row * kRowU4 + frag0;
+      st_relaxed_gpu_negzero_v4u64(p0);
+    }
+  }
+
+  __syncthreads();
+  if (tid == 0) {
+    bt_retire_sequence(lstate, seq, slot);
+  }
+}
+
 template <int NRanks, bool WriteHOut, bool DoQuant, bool ReducedInput, bool SelfPublish, int ClusterY = 5, bool HasRoutes = false>
 __global__ void __cluster_dims__(1, ClusterY, 1)
-    __launch_bounds__(640 / ClusterY, ((640 / ClusterY) <= 160) ? 4 : 2)
+    __launch_bounds__(640 / ClusterY, ((640 / ClusterY) <= 160) ? 4 : 1)
 dsv41_lamport_mhc_consumer(
     const void* __restrict__ f_ptr,
     const float* __restrict__ routes_ptr,
@@ -1823,8 +2307,8 @@ dsv41_lamport_mhc_consumer(
     int32_t flags) {
   static_assert(!(ReducedInput && SelfPublish), "ReducedInput cannot self-publish");
   static_assert(!(HasRoutes && !SelfPublish), "HasRoutes requires SelfPublish");
-  static_assert(ClusterY == 5 || ClusterY == 4 || ClusterY == 2,
-                "ClusterY must divide 640 into warp-aligned blocks (5->128, 4->160, 2->320)");
+  static_assert(ClusterY == 10 || ClusterY == 5 || ClusterY == 4 || ClusterY == 2,
+                "ClusterY must divide 640 into warp-aligned blocks (10->64, 5->128, 4->160, 2->320)");
   constexpr int kBlockThreads = 640 / ClusterY;
   constexpr int kNumWarps = kBlockThreads / 32;
   constexpr int64_t kLlLaneU4 = (kBtInBytes / NRanks) >> 4;
@@ -1841,14 +2325,29 @@ dsv41_lamport_mhc_consumer(
   const bool f_is_f32 = (flags & static_cast<int32_t>(kFlagInputF32)) != 0;
   const bool swizzle_scales = (flags & static_cast<int32_t>(kFlagSwizzleScales)) != 0;
 
-  // Pre-PDL prologue: preload static `gamma_ptr` and warm L2 for `residual_ptr`, `weights_ptr`,
-  // and already-completed `shared_out` (`f_ptr` when `HasRoutes`) — address-only prefetches only,
-  // zero dynamic `LDG`s before `ACQBULK`.
+  // Pre-PDL prologue: set up `hop_mbar` cluster mbarrier (hidden behind upstream kernel + NVSwitch
+  // RTT), pin static `gamma_ptr` load above `ACQBULK` (`LDG_pre = 1`), and issue address-only L2
+  // prefetches (zero dynamic `LDG`s before `ACQBULK`).
   __shared__ float s_w[24];
   __shared__ __align__(16) float s_warp[kNumWarps];
   __shared__ __align__(16) float s_cluster_sq[20];
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  __shared__ __align__(8) uint64_t s_mbar;
+  if (tid == 0) {
+    const uint32_t mbar_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_mbar));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" : : "r"(mbar_addr) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    // Expect 20 warp partial sums (`20 * 4 = 80` bytes) via async DSMEM stores.
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :
+                 : "r"(mbar_addr), "r"(80u)
+                 : "memory");
+  }
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+#endif
 
   const uint4 rg = __ldg(reinterpret_cast<const uint4*>(gamma_ptr + c8));
+  pin_before_wait(rg.x ^ rg.w, reinterpret_cast<uint64_t>(gamma_ptr));
   if (tid == 0) {
     asm volatile("prefetch.global.L2 [%0];" : : "l"(weights_ptr + tok * 24));
   }
@@ -1869,6 +2368,11 @@ dsv41_lamport_mhc_consumer(
   }
 
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Emit early `launch_dependents` on `op=0` (`DoQuant`) so downstream `tcgen05` kernels co-launch
+  // pre-`ACQBULK` weight loads onto idle SMs; omit on `op=3` (`!DoQuant`, before non-PDL `lm_head`).
+  if constexpr (DoQuant) {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
 
   uint64_t seq;
   if constexpr (SelfPublish) {
@@ -1908,7 +2412,7 @@ dsv41_lamport_mhc_consumer(
   uint4 rh[4];
 #pragma unroll
   for (int s = 0; s < 4; ++s) {
-    rh[s] = ld_global_cs_u4(residual_ptr + (tok * 4 + s) * 5120 + c8);
+    rh[s] = ld_global_cg_u4(residual_ptr + (tok * 4 + s) * 5120 + c8);
   }
   if (tid < 24) {
     s_w[tid] = ld_global_f32(weights_ptr + tok * 24 + tid);
@@ -1979,53 +2483,10 @@ dsv41_lamport_mhc_consumer(
     }
     rf = reduce_canonical_bf16x8_to_u4<NRanks>(x_self, peers, static_cast<int>(rank));
   }
-  if constexpr (!SelfPublish) {
-    if (tok == 0 && cluster_rank == 0 && tid == 0) {
-      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
-                   :
-                   : "l"(lstate + 5 + slot), "l"(0ULL)
-                   : "memory");
-      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
-                   :
-                   : "l"(lstate + 2), "l"((seq + 1ULL) * static_cast<uint64_t>(kArrivalStride))
-                   : "memory");
-      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
-                   :
-                   : "l"(lstate + 1), "l"(seq + 1ULL)
-                   : "memory");
-    }
-  }
 
   uint4 x_acc_u4 = make_uint4(0u, 0u, 0u, 0u);
   float sq = 0.0f;
   __syncthreads();
-  if constexpr (SelfPublish) {
-    // Advance `lstate[1]` strictly after every CTA has read `seq` (guaranteed by `__syncthreads()`
-    // + all-CTA arrival counter) and strictly before `griddepcontrol.launch_dependents`.
-    if (tid == 0) {
-      const uint64_t total_ctas =
-          static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(gridDim.y);
-      const uint64_t arrive_inc =
-          (tok == 0 && cluster_rank == 0)
-              ? (static_cast<uint64_t>(kArrivalStride) - total_ctas + 1ULL)
-              : 1ULL;
-      uint64_t arrive_prev = 0ULL;
-      asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], %2;"
-                   : "=l"(arrive_prev)
-                   : "l"(lstate + 2), "l"(arrive_inc)
-                   : "memory");
-      if (arrive_prev + arrive_inc == (seq + 1ULL) * static_cast<uint64_t>(kArrivalStride)) {
-        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
-                     :
-                     : "l"(lstate + 5 + slot), "l"(0ULL)
-                     : "memory");
-        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
-                     :
-                     : "l"(lstate + 1), "l"(seq + 1ULL)
-                     : "memory");
-      }
-    }
-  }
   dsv41_hc_post_reduce_u4<WriteHOut, true>(
       rf, rh, s_w, h_out_ptr, tok, c8, x_acc_u4, sq);
 
@@ -2037,22 +2498,46 @@ dsv41_lamport_mhc_consumer(
   __syncthreads();
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  // Broadcast all warp partial sums via DSMEM so every CTA reconstructs the exact 20-warp array
-  // `s_cluster_sq[0..19]` and runs the identical 5-step `shfl_xor(16,8,4,2,1)` reduction tree
-  // (0 ULP bit-exact with 640-thread RMSNorm).
-  if constexpr (ClusterY == 5) {
+  // Broadcast all 20 warp partial sums via `st.async.shared::cluster.mbarrier::complete_tx::bytes`
+  // (`hop_mbar`) so every CTA reconstructs the exact `s_cluster_sq[0..19]` array (`0 ULP`
+  // bit-exact with 640-thread RMSNorm) without a synchronous `barrier.cluster.arrive/wait` pair.
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+  const uint32_t local_mbar = static_cast<uint32_t>(__cvta_generic_to_shared(&s_mbar));
+  if constexpr (ClusterY == 10) {
+    if (tid < 10) {
+      const float2 w2 = *reinterpret_cast<const float2*>(&s_warp[0]);
+      const uint32_t local_addr =
+          static_cast<uint32_t>(__cvta_generic_to_shared(&s_cluster_sq[cluster_rank * 2]));
+      uint32_t r_dst, r_bar;
+      asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                   : "=r"(r_dst)
+                   : "r"(local_addr), "r"(static_cast<uint32_t>(tid)));
+      asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                   : "=r"(r_bar)
+                   : "r"(local_mbar), "r"(static_cast<uint32_t>(tid)));
+      asm volatile(
+          "st.async.shared::cluster.mbarrier::complete_tx::bytes.v2.f32 [%0], {%1,%2}, [%3];"
+          :
+          : "r"(r_dst), "f"(w2.x), "f"(w2.y), "r"(r_bar)
+          : "memory");
+    }
+  } else if constexpr (ClusterY == 5) {
     if (tid < 5) {
       const float4 w4 = *reinterpret_cast<const float4*>(&s_warp[0]);
       const uint32_t local_addr =
           static_cast<uint32_t>(__cvta_generic_to_shared(&s_cluster_sq[cluster_rank * 4]));
-      uint32_t remote_addr;
+      uint32_t r_dst, r_bar;
       asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                   : "=r"(remote_addr)
+                   : "=r"(r_dst)
                    : "r"(local_addr), "r"(static_cast<uint32_t>(tid)));
-      asm volatile("st.shared::cluster.v4.f32 [%0], {%1,%2,%3,%4};"
-                   :
-                   : "r"(remote_addr), "f"(w4.x), "f"(w4.y), "f"(w4.z), "f"(w4.w)
-                   : "memory");
+      asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                   : "=r"(r_bar)
+                   : "r"(local_mbar), "r"(static_cast<uint32_t>(tid)));
+      asm volatile(
+          "st.async.shared::cluster.mbarrier::complete_tx::bytes.v4.f32 [%0], {%1,%2,%3,%4}, [%5];"
+          :
+          : "r"(r_dst), "f"(w4.x), "f"(w4.y), "f"(w4.z), "f"(w4.w), "r"(r_bar)
+          : "memory");
     }
   } else {
     // 20 threads in warp 0 each send one warp partial to one target CTA (`ClusterY * kNumWarps == 20`).
@@ -2062,37 +2547,29 @@ dsv41_lamport_mhc_consumer(
       const float wv = s_warp[w_idx];
       const uint32_t local_addr = static_cast<uint32_t>(
           __cvta_generic_to_shared(&s_cluster_sq[cluster_rank * kNumWarps + w_idx]));
-      uint32_t remote_addr;
+      uint32_t r_dst, r_bar;
       asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
-                   : "=r"(remote_addr)
+                   : "=r"(r_dst)
                    : "r"(local_addr), "r"(static_cast<uint32_t>(dst_rank)));
-      asm volatile("st.shared::cluster.f32 [%0], %1;"
-                   :
-                   : "r"(remote_addr), "f"(wv)
-                   : "memory");
+      asm volatile("mapa.shared::cluster.u32 %0, %1, %2;"
+                   : "=r"(r_bar)
+                   : "r"(local_mbar), "r"(static_cast<uint32_t>(dst_rank)));
+      asm volatile(
+          "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];"
+          :
+          : "r"(r_dst), "f"(wv), "r"(r_bar)
+          : "memory");
     }
   }
-  asm volatile("barrier.cluster.arrive.aligned;" ::: "memory");
-
-  // Overlap local Lamport peer-lane self-clean with DSMEM RTT.
-  if constexpr (ReducedInput) {
-    uint4* p = uc_slot + kBtOutOffsetU4 + idx;
-    asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
-                 :
-                 : "l"(p), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
-                 : "memory");
-  } else {
-#pragma unroll
-    for (int i = 0; i < NRanks - 1; ++i) {
-      uint4* p = uc_slot + static_cast<int64_t>(peer_ranks[i]) * kLlLaneU4 + idx;
-      asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
-                   :
-                   : "l"(p), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
-                   : "memory");
-    }
-  }
-
-  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+  uint32_t mbar_done = 0u;
+  do {
+    asm volatile(
+        "{ .reg .pred p; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%1], 0; "
+        "selp.u32 %0, 1, 0, p; }"
+        : "=r"(mbar_done)
+        : "r"(local_mbar)
+        : "memory");
+  } while (mbar_done == 0u);
   float sv = 0.0f;
   if (lane < 20) {
     const uint32_t saddr =
@@ -2128,11 +2605,64 @@ dsv41_lamport_mhc_consumer(
     }
   }
 
-  // Emit `launch_dependents` strictly AFTER `x_out`/`codes`/`scales` writes (`op=0`), and omit
-  // for `op=3` (`!WriteHOut && !DoQuant`, final norm before non-PDL `lm_head`).
-  if constexpr (DoQuant) {
-    __syncthreads();
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  // Off-critical-path local Lamport peer-lane self-clean + sequence retirement (the dependent
+  // kernel's `ACQBULK` still waits for full grid exit before reading `lstate` or any output).
+  if constexpr (ReducedInput) {
+    uint4* p = uc_slot + kBtOutOffsetU4 + idx;
+    asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
+                 :
+                 : "l"(p), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
+                 : "memory");
+  } else {
+#pragma unroll
+    for (int i = 0; i < NRanks - 1; ++i) {
+      uint4* p = uc_slot + static_cast<int64_t>(peer_ranks[i]) * kLlLaneU4 + idx;
+      asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
+                   :
+                   : "l"(p), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2), "r"(kNegZero2)
+                   : "memory");
+    }
+  }
+  __syncthreads();
+  if (tid == 0) {
+    if constexpr (!SelfPublish) {
+      if (tok == 0 && cluster_rank == 0) {
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                     :
+                     : "l"(lstate + 5 + slot), "l"(0ULL)
+                     : "memory");
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                     :
+                     : "l"(lstate + 2), "l"((seq + 1ULL) * static_cast<uint64_t>(kArrivalStride))
+                     : "memory");
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                     :
+                     : "l"(lstate + 1), "l"(seq + 1ULL)
+                     : "memory");
+      }
+    } else {
+      const uint64_t total_ctas =
+          static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(gridDim.y);
+      const uint64_t arrive_inc =
+          (tok == 0 && cluster_rank == 0)
+              ? (static_cast<uint64_t>(kArrivalStride) - total_ctas + 1ULL)
+              : 1ULL;
+      uint64_t arrive_prev = 0ULL;
+      asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], %2;"
+                   : "=l"(arrive_prev)
+                   : "l"(lstate + 2), "l"(arrive_inc)
+                   : "memory");
+      if (arrive_prev + arrive_inc == (seq + 1ULL) * static_cast<uint64_t>(kArrivalStride)) {
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                     :
+                     : "l"(lstate + 5 + slot), "l"(0ULL)
+                     : "memory");
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                     :
+                     : "l"(lstate + 1), "l"(seq + 1ULL)
+                     : "memory");
+      }
+    }
   }
 }
 
@@ -3147,14 +3677,45 @@ cudaError_t dispatch_hc_mode(
   const unsigned rows_u = static_cast<unsigned>(call->rows_or_count);
 
   // 1) Small/mid decode (`rows <= 76`, BS=1..16): 1-kernel PDL zero-barrier 1-shot LL with
-  //    multi-CTA Cluster `(1, ClusterY, 1)` DSMEM RMSNorm (peer-only lanes, 0 self-loopback wait):
-  //      - `rows <= 30` (`rows * 5 <= sms`, BS=1..4 + BS=8 draft 24): `ClusterY=5` (`128` thr).
-  //        Supports `kFlagSkipPublish` (`wo_b` `op=6` pre-published `lstate[8]`, `!HasRoutes`).
-  //      - `rows = 31..38` (`rows * 4 <= sms`, BS=8 verify 32 -> `128` CTAs = 4x SMs): `ClusterY=4` (`160` thr).
-  //      - `rows = 39..76` (`rows * 2 <= sms`, BS=16 draft 48 / verify 64 -> `96/128` CTAs = 2x SMs):
-  //        `ClusterY=2` (`320` thr).
+  //    multi-CTA Cluster `(1, ClusterY, 1)` `hop_mbar` async-DSMEM RMSNorm, early PDL trigger, and
+  //    `MaxShared` carveout (peer-only lanes, 0 self-loopback wait):
+  //      - `rows <= 14` (`rows * 10 <= sms`, BS=1..3): `ClusterY=10` (`64` thr, non-portable cluster;
+  //        falls through to `ClusterY=5` if hardware rejects non-portable cluster size).
+  //      - `rows <= 30` (`rows * 5 <= sms`, BS=4 + BS=8 draft 24): `ClusterY=5` (`128` thr).
+  //      - `rows = 31..38` (`rows * 4 <= sms`, BS=8 verify 32 -> `128` CTAs): `ClusterY=4` (`160` thr).
+  //      - `rows = 39..76` (`rows * 2 <= sms`, BS=16 draft 48 / verify 64): `ClusterY=2` (`320` thr).
+  //    All four tiers support `kFlagSkipPublish` (`wo_b` `op=6` pre-published `lstate[8]`, `!HasRoutes`).
   constexpr int64_t kLlMaxRows = (kBtInBytes / NRanks) / (5120LL * 2LL);
   const bool skip_publish = (flags & static_cast<int32_t>(kFlagSkipPublish)) != 0;
+  if (call->rows_or_count <= 14LL && call->rows_or_count <= kLlMaxRows &&
+      call->rows_or_count * 10LL <= static_cast<int64_t>(sms) &&
+      call->rows_or_count * 10LL <= static_cast<int64_t>(kArrivalStride)) {
+    if constexpr (DoNorm) {
+      if (skip_publish) {
+        if constexpr (HasRoutes) {
+          return cudaErrorInvalidValue;
+        } else {
+          constexpr auto fn =
+              &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 10, false>;
+          if (ensure_kernel_attrs<fn>(true)) {
+            return launch_pdl_cluster<10>(
+                fn, dim3(rows_u, 10u, 1u), dim3(64u, 1u, 1u), stream,
+                f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
+                call->rows_or_count, call->eps, flags);
+          }
+        }
+      } else {
+        constexpr auto fn =
+            &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 10, HasRoutes>;
+        if (ensure_kernel_attrs<fn>(true)) {
+          return launch_pdl_cluster<10>(
+              fn, dim3(rows_u, 10u, 1u), dim3(64u, 1u, 1u), stream,
+              f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
+              call->rows_or_count, call->eps, flags);
+        }
+      }
+    }
+  }
   if (call->rows_or_count <= 30LL && call->rows_or_count <= kLlMaxRows &&
       call->rows_or_count * 5LL <= static_cast<int64_t>(sms) &&
       call->rows_or_count * 5LL <= static_cast<int64_t>(kArrivalStride)) {
@@ -3163,20 +3724,20 @@ cudaError_t dispatch_hc_mode(
         if constexpr (HasRoutes) {
           return cudaErrorInvalidValue;
         } else {
+          constexpr auto fn =
+              &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 5, false>;
+          ensure_kernel_attrs<fn>(false);
           return launch_pdl_cluster<5>(
-              dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 5, false>,
-              dim3(rows_u, 5u, 1u),
-              dim3(128u, 1u, 1u),
-              stream,
+              fn, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
               f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
               call->rows_or_count, call->eps, flags);
         }
       }
+      constexpr auto fn =
+          &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 5, HasRoutes>;
+      ensure_kernel_attrs<fn>(false);
       return launch_pdl_cluster<5>(
-          dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 5, HasRoutes>,
-          dim3(rows_u, 5u, 1u),
-          dim3(128u, 1u, 1u),
-          stream,
+          fn, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
           f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
           call->rows_or_count, call->eps, flags);
     } else {
@@ -3184,19 +3745,17 @@ cudaError_t dispatch_hc_mode(
         if constexpr (HasRoutes) {
           return cudaErrorInvalidValue;
         } else {
+          constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 128, false, false>;
+          ensure_kernel_attrs<fn>(false);
           return launch_pdl(
-              dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 128, false, false>,
-              dim3(rows_u, 5u, 1u),
-              dim3(128u, 1u, 1u),
-              stream,
+              fn, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
               f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
         }
       }
+      constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 128, true, HasRoutes>;
+      ensure_kernel_attrs<fn>(false);
       return launch_pdl(
-          dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 128, true, HasRoutes>,
-          dim3(rows_u, 5u, 1u),
-          dim3(128u, 1u, 1u),
-          stream,
+          fn, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
           f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
     }
   }
@@ -3208,20 +3767,20 @@ cudaError_t dispatch_hc_mode(
         if constexpr (HasRoutes) {
           return cudaErrorInvalidValue;
         } else {
+          constexpr auto fn =
+              &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 4, false>;
+          ensure_kernel_attrs<fn>(false);
           return launch_pdl_cluster<4>(
-              dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 4, false>,
-              dim3(rows_u, 4u, 1u),
-              dim3(160u, 1u, 1u),
-              stream,
+              fn, dim3(rows_u, 4u, 1u), dim3(160u, 1u, 1u), stream,
               f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
               call->rows_or_count, call->eps, flags);
         }
       }
+      constexpr auto fn =
+          &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 4, HasRoutes>;
+      ensure_kernel_attrs<fn>(false);
       return launch_pdl_cluster<4>(
-          dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 4, HasRoutes>,
-          dim3(rows_u, 4u, 1u),
-          dim3(160u, 1u, 1u),
-          stream,
+          fn, dim3(rows_u, 4u, 1u), dim3(160u, 1u, 1u), stream,
           f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
           call->rows_or_count, call->eps, flags);
     } else {
@@ -3229,19 +3788,17 @@ cudaError_t dispatch_hc_mode(
         if constexpr (HasRoutes) {
           return cudaErrorInvalidValue;
         } else {
+          constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 160, false, false>;
+          ensure_kernel_attrs<fn>(false);
           return launch_pdl(
-              dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 160, false, false>,
-              dim3(rows_u, 4u, 1u),
-              dim3(160u, 1u, 1u),
-              stream,
+              fn, dim3(rows_u, 4u, 1u), dim3(160u, 1u, 1u), stream,
               f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
         }
       }
+      constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 160, true, HasRoutes>;
+      ensure_kernel_attrs<fn>(false);
       return launch_pdl(
-          dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 160, true, HasRoutes>,
-          dim3(rows_u, 4u, 1u),
-          dim3(160u, 1u, 1u),
-          stream,
+          fn, dim3(rows_u, 4u, 1u), dim3(160u, 1u, 1u), stream,
           f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
     }
   }
@@ -3254,20 +3811,20 @@ cudaError_t dispatch_hc_mode(
         if constexpr (HasRoutes) {
           return cudaErrorInvalidValue;
         } else {
+          constexpr auto fn =
+              &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 2, false>;
+          ensure_kernel_attrs<fn>(false);
           return launch_pdl_cluster<2>(
-              dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 2, false>,
-              dim3(rows_u, 2u, 1u),
-              dim3(320u, 1u, 1u),
-              stream,
+              fn, dim3(rows_u, 2u, 1u), dim3(320u, 1u, 1u), stream,
               f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
               call->rows_or_count, call->eps, flags);
         }
       }
+      constexpr auto fn =
+          &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 2, HasRoutes>;
+      ensure_kernel_attrs<fn>(false);
       return launch_pdl_cluster<2>(
-          dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, true, 2, HasRoutes>,
-          dim3(rows_u, 2u, 1u),
-          dim3(320u, 1u, 1u),
-          stream,
+          fn, dim3(rows_u, 2u, 1u), dim3(320u, 1u, 1u), stream,
           f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
           call->rows_or_count, call->eps, flags);
     } else {
@@ -3275,19 +3832,17 @@ cudaError_t dispatch_hc_mode(
         if constexpr (HasRoutes) {
           return cudaErrorInvalidValue;
         } else {
+          constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 320, false, false>;
+          ensure_kernel_attrs<fn>(false);
           return launch_pdl(
-              dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 320, false, false>,
-              dim3(rows_u, 2u, 1u),
-              dim3(320u, 1u, 1u),
-              stream,
+              fn, dim3(rows_u, 2u, 1u), dim3(320u, 1u, 1u), stream,
               f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
         }
       }
+      constexpr auto fn = &dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 320, true, HasRoutes>;
+      ensure_kernel_attrs<fn>(false);
       return launch_pdl(
-          dsv41_lamport_mhc_consumer_nonorm<NRanks, false, 320, true, HasRoutes>,
-          dim3(rows_u, 2u, 1u),
-          dim3(320u, 1u, 1u),
-          stream,
+          fn, dim3(rows_u, 2u, 1u), dim3(320u, 1u, 1u), stream,
           f, routes, top, res, w, ho, uc_base, mc_base, lstate, call->rank, flags);
     }
   }
@@ -3295,12 +3850,36 @@ cudaError_t dispatch_hc_mode(
     return cudaErrorInvalidValue;
   }
 
-  // 2) Mid-size decode (`rows = 77..102`, e.g. BS=32 draft 96) or fallback when `peers == nullptr`:
-  //    single-kernel 1-shot LL (`640` thr, 1 NVLink hop, 0 Stage-2 launch overhead).
+  // 2a) Single-kernel 1-wave fused 256-bit Peer-Unicast BT 2-Shot (`NRanks <= 4`, `rows <= 2 * sms`,
+  //     co-resident at 2 CTAs/SM <= 96 regs):
+  //       - Plain BF16/F32 (`!HasRoutes`): `rows = 77..min(kBtMaxRows, 2*sms)` (BS=32 draft 96 /
+  //         verify 128, BS=64 draft 192 / verify 256).
+  //       - MoE routed (`HasRoutes`): `rows = 201..min(kBtMaxRows, 2*sms)` (BS=64 verify 256;
+  //         at `rows = 96..192` the pipelined 6-route 2-kernel BT / 1-shot LL stays faster).
+  if constexpr (NRanks <= 4 && DoNorm) {
+    const bool use_bt_fused = HasRoutes ? (call->rows_or_count > 200LL) : true;
+    if (use_bt_fused && call->peers != nullptr && call->rows_or_count <= kBtMaxRows &&
+        call->rows_or_count <= static_cast<int64_t>(2 * sms)) {
+      constexpr auto fn = &dsv41_bt_fused_320<NRanks, WriteHOut, DoQuant, HasRoutes>;
+      ensure_kernel_attrs<fn>(false);
+      return launch_pdl(
+          fn,
+          dim3(rows_u, 1u, 1u),
+          dim3(320u, 1u, 1u),
+          stream,
+          f, routes, top, res, w, g, ho, xo, co, so, call->peers, uc_base, mc_base, lstate,
+          call->region_bytes, call->rank, call->rows_or_count, call->eps, flags);
+    }
+  }
+
+  // 2b) Mid-size decode (`rows = 77..102`, e.g. BS=32 draft 96 `HasRoutes` or `peers == nullptr`):
+  //     single-kernel 1-shot LL (`640` thr, 1 NVLink hop, 0 Stage-2 launch overhead).
   if (call->rows_or_count <= kLlMaxRows &&
       call->rows_or_count <= std::min<int>(kArrivalStride, sms)) {
+    constexpr auto fn = &dsv41_ar_hc_lamport_1k<NRanks, WriteHOut, DoNorm, DoQuant, HasRoutes>;
+    ensure_kernel_attrs<fn>(false);
     return launch_pdl(
-        dsv41_ar_hc_lamport_1k<NRanks, WriteHOut, DoNorm, DoQuant, HasRoutes>,
+        fn,
         dim3(rows_u, 1u, 1u),
         dim3(640u, 1u, 1u),
         stream,
@@ -3308,46 +3887,49 @@ cudaError_t dispatch_hc_mode(
         call->rows_or_count, call->eps, flags);
   }
 
-  // 3) Large decode (`rows = 103..408`: BS=32 verify 128, BS=64 draft 192 / verify 256):
-  //    2-kernel PDL-overlapped zero-barrier NVLink Peer-Unicast BT 2-Shot:
-  //      - Kernel 1: 1-wave fused `dsv41_bt_pub_reduce` kept at `<= sms` CTAs (`128` CTAs at
-  //        `rows=128` via `BlockThreads=160`, `96/128` CTAs at `rows=192/256` via `320`) so
-  //        `dsv41_bt_consumer_320`'s pre-wait L2 prefetches co-launch immediately upon
-  //        `griddepcontrol.launch_dependents`.
-  //      - Kernel 2: 1-wave 320-thread (`>= 2 CTAs/SM`, `STG.128` FP8) consumer, blocked on
-  //        `griddepcontrol.wait` until Kernel 1 completes, then reading `lstate[1]` directly.
+  // 3) Large decode (`rows = 103..408`: `HasRoutes` rows=128/192, `rows=297..408`, `NRanks==8`,
+  //    or `!DoNorm`): 2-kernel PDL-overlapped zero-barrier NVLink Peer-Unicast BT 2-Shot with
+  //    `MaxShared` carveout parity on both launches.
   const int64_t owned_rows_i64 = (call->rows_or_count + NRanks - 1LL) / NRanks;
   if (call->peers != nullptr && call->rows_or_count <= kBtMaxRows &&
       owned_rows_i64 <= static_cast<int64_t>(sms)) {
     cudaError_t st = cudaSuccess;
     const unsigned owned_rows = static_cast<unsigned>(owned_rows_i64);
     if (owned_rows_i64 <= 30LL && owned_rows_i64 * 5LL <= static_cast<int64_t>(sms)) {
+      constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 128, HasRoutes>;
+      ensure_kernel_attrs<fn_pub>(false);
       st = launch_pdl(
-          dsv41_bt_pub_reduce<NRanks, 128, HasRoutes>,
+          fn_pub,
           dim3(owned_rows, 5u, 1u),
           dim3(128u, 1u, 1u),
           stream,
           f, routes, top, call->peers, uc_base, mc_base, lstate, call->region_bytes,
           call->rank, call->rows_or_count, flags);
     } else if (owned_rows_i64 <= 37LL && owned_rows_i64 * 4LL <= static_cast<int64_t>(sms)) {
+      constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 160, HasRoutes>;
+      ensure_kernel_attrs<fn_pub>(false);
       st = launch_pdl(
-          dsv41_bt_pub_reduce<NRanks, 160, HasRoutes>,
+          fn_pub,
           dim3(owned_rows, 4u, 1u),
           dim3(160u, 1u, 1u),
           stream,
           f, routes, top, call->peers, uc_base, mc_base, lstate, call->region_bytes,
           call->rank, call->rows_or_count, flags);
     } else if (owned_rows_i64 * 2LL <= static_cast<int64_t>(sms)) {
+      constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 320, HasRoutes>;
+      ensure_kernel_attrs<fn_pub>(false);
       st = launch_pdl(
-          dsv41_bt_pub_reduce<NRanks, 320, HasRoutes>,
+          fn_pub,
           dim3(owned_rows, 2u, 1u),
           dim3(320u, 1u, 1u),
           stream,
           f, routes, top, call->peers, uc_base, mc_base, lstate, call->region_bytes,
           call->rank, call->rows_or_count, flags);
     } else {
+      constexpr auto fn_pub = &dsv41_bt_pub_reduce<NRanks, 640, HasRoutes>;
+      ensure_kernel_attrs<fn_pub>(false);
       st = launch_pdl(
-          dsv41_bt_pub_reduce<NRanks, 640, HasRoutes>,
+          fn_pub,
           dim3(owned_rows, 1u, 1u),
           dim3(640u, 1u, 1u),
           stream,
@@ -3356,16 +3938,20 @@ cudaError_t dispatch_hc_mode(
     }
     if (st != cudaSuccess) return st;
     if constexpr (DoNorm) {
+      constexpr auto fn_con = &dsv41_bt_consumer_320<NRanks, WriteHOut, DoQuant>;
+      ensure_kernel_attrs<fn_con>(false);
       return launch_pdl(
-          dsv41_bt_consumer_320<NRanks, WriteHOut, DoQuant>,
+          fn_con,
           dim3(rows_u, 1u, 1u),
           dim3(320u, 1u, 1u),
           stream,
           res, w, g, ho, xo, co, so, uc_base, lstate, call->rank, call->rows_or_count, call->eps,
           flags);
     } else {
+      constexpr auto fn_con = &dsv41_bt_consumer_320_nonorm<NRanks>;
+      ensure_kernel_attrs<fn_con>(false);
       return launch_pdl(
-          dsv41_bt_consumer_320_nonorm<NRanks>,
+          fn_con,
           dim3(rows_u, 1u, 1u),
           dim3(320u, 1u, 1u),
           stream,
@@ -3376,16 +3962,12 @@ cudaError_t dispatch_hc_mode(
   // Prefill (`rows > 408`, e.g. 512 / 2048): the two-shot buffer.
   void* uc_ts = static_cast<char*>(call->two_shot_unicast) + kTwoShotOffset;
   void* mc_ts = static_cast<char*>(call->two_shot_multicast) + kTwoShotOffset;
-  constexpr int kRankSlot = (NRanks == 2) ? 0 : (NRanks == 4) ? 1 : 2;
-  constexpr int kModeSlot = DoQuant ? 0 : (DoNorm ? 1 : 2);
-  constexpr int kBaseSlot = kRankSlot * 3 + kModeSlot;
   const int max_ts_grid = std::min<int>(kTwoShotMaxCtas, sms);
   const int grid = static_cast<int>(
       std::min<int64_t>(call->rows_or_count, static_cast<int64_t>(max_ts_grid)));
 
-  auto* fn_ts = &dsv41_ar_hc_twoshot<NRanks, WriteHOut, DoNorm, DoQuant, HasRoutes>;
-  ensure_max_shared_carveout(
-      reinterpret_cast<const void*>(fn_ts), (HasRoutes ? 9 : 18) + kBaseSlot);
+  constexpr auto fn_ts = &dsv41_ar_hc_twoshot<NRanks, WriteHOut, DoNorm, DoQuant, HasRoutes>;
+  ensure_kernel_attrs<fn_ts>(false);
   auto* mc_flag = reinterpret_cast<uint64_t*>(
       static_cast<char*>(call->two_shot_multicast) + kTwoShotFlagOffset);
   auto* uc_flag = reinterpret_cast<uint64_t*>(
