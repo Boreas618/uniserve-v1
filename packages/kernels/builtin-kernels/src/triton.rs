@@ -1,11 +1,11 @@
 //! Shared Triton/CUDA source descriptors, type helpers, strided traversal helpers, and shape
 //! arithmetic for built-in kernels compiled into `evoserve-builtins`.
 
-use layers::ops::activation;
 use evoserve::compute::{Arg, Constant, File, Grid, Source, Value};
 use evoserve::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, abi, compute, kernel};
+use layers::ops::activation;
 
 pub(crate) const I32_ARG: Value = Value::Type {
     name: "i32",
