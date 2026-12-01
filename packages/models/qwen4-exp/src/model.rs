@@ -1,10 +1,12 @@
 //! The model: open, declare, next, forward.
 
+use std::ops::Range;
+
 use evoserve::compute::collective;
 use evoserve::context;
 use layers::nn::{
     Embedding, ExpertShape, FUSED_SPAN, FUSED_STEP_TOKENS, GatedDeltaMoeLayer, GatedDeltaNet, Head,
-    IndexedMoeLayer, IndexedShape, Linear, Mlp, Moe, Rotary, Routing, SparseMoe, StreamShape,
+    IndexedMoeLayer, IndexedShape, Linear, Moe, Rotary, Routing, RowLinear, SparseMoe, StreamShape,
     kv_split, sample, token_history,
 };
 use layers::ops::MATRICES;
@@ -417,34 +419,41 @@ fn sparse_moe(
             &columns,
         )?,
     };
-    let shared = match mesh.tensor.parts {
-        1 => Parallel::None,
-        _ => Parallel::Column(mesh.tensor),
-    };
+    // Fuse the MoE router (`[experts, hidden]`), shared-expert gate padded to 8 rows (keeping `N`
+    // and every strided output slice 16-byte aligned for Blackwell `tcgen05` GEMM, `topk_softmax`,
+    // and `silu_and_mul`), and shared-expert `gate_proj` + `up_proj` into one input projection
+    // (eliminating two GEMMs per MTP/unfused layer).
+    let shared_rows = mesh.tensor.range(config.shared_expert_intermediate_size);
+    let local_shared = shared_rows.len();
+    let gate_stride = (experts + 1).next_multiple_of(8) - experts;
+    let gate_run = 0..experts;
+    let shared_gate_runs: Vec<Range<usize>> = (0..gate_stride).map(|_| 0..1).collect();
+    let shared_runs = std::slice::from_ref(&shared_rows);
+    let shared_weights = weights.at("shared_expert");
+    let fused_in = Linear::concat(
+        quantization,
+        config.hidden_size,
+        &[
+            (weights.at("gate"), std::slice::from_ref(&gate_run)),
+            (weights.at("shared_expert_gate"), shared_gate_runs.as_slice()),
+            (shared_weights.at("gate_proj"), shared_runs),
+            (shared_weights.at("up_proj"), shared_runs),
+        ],
+    )?;
+    let shared_down = RowLinear::new(
+        shared_weights.at("down_proj"),
+        quantization,
+        config.shared_expert_intermediate_size,
+        config.hidden_size,
+        mesh.tensor,
+    )?;
 
-    Ok(SparseMoe::new(
+    Ok(SparseMoe::fused_with_shared(
         Moe::new(stacks, routing, &held, mesh)?,
-        Linear::new(
-            weights.at("gate"),
-            quantization,
-            config.hidden_size,
-            experts,
-            Parallel::None,
-        )?,
-        Mlp::new(
-            weights.at("shared_expert"),
-            quantization,
-            config.hidden_size,
-            config.shared_expert_intermediate_size,
-            shared,
-        )?,
-        Linear::new(
-            weights.at("shared_expert_gate"),
-            quantization,
-            config.hidden_size,
-            1,
-            Parallel::None,
-        )?,
+        fused_in,
+        gate_stride,
+        local_shared,
+        shared_down,
     ))
 }
 
@@ -662,11 +671,12 @@ impl Model for Qwen4Exp {
                 )
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed_tokens = Embedding::vocab_parallel(
+        // Replicate the untied input embedding table across tensor-parallel ranks (773 MB BF16)
+        // to avoid four `all_reduce` collectives per speculative step (target + three MTP passes).
+        let embed_tokens = Embedding::new(
             weights.at("embed_tokens"),
             text.vocab_size,
             text.hidden_size,
-            mesh.tensor,
         )?;
         // The key/value heads a rank holds: its share, or the one head its consecutive ranks
         // share when the split exceeds them. The gated delta layers' state is the rank's share
