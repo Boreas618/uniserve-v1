@@ -979,11 +979,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
     asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
   }
 
-#if __CUDA_ARCH__ >= 900
-  // Release dependent pre-wait prologues onto idle SMs during NVSwitch flight & GRN.
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
-
   const int slot = static_cast<int>(seq % 3ULL);
   const int clear_slot = (slot == 0) ? 2 : (slot - 1);
 
@@ -1131,6 +1126,9 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
                  ::"l"(lstate + 1), "l"(seq + 1ULL)
                  : "memory");
   }
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 
 // Path 2: Zero-barrier 3-ring Peer-Unicast BT Two-Shot All-Reduce + GatedResidualNorm.
