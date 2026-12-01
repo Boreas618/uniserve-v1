@@ -27,6 +27,30 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+// Keep static weight loads pinned above `griddepcontrol.wait` (`ACQBULK`): without a
+// never-taken trap depending on the loaded value and a non-null weight pointer, `ptxas` may sink
+// `ld.global.nc` weight preloads below `ACQBULK`, defeating Blackwell PDL prologue overlap.
+__device__ __forceinline__ void pin_before_wait(uint32_t dep, uint64_t never) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile(
+        "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+        "and.pred a, a, b; @a trap; }"
+        :: "r"(dep), "l"(never)
+        : "memory");
+#else
+    (void)dep;
+    (void)never;
+#endif
+}
+
+// Compiler barrier on a step-produced pointer after `griddepcontrol.wait`: prevents hoisting any
+// coherent activation or routing load above `ACQBULK` without adding runtime instructions.
+template <typename U>
+__device__ __forceinline__ const U* launder_ptr(const U* p) {
+    asm volatile("" : "+l"(p));
+    return p;
+}
+
 __device__ __forceinline__ float warp_reduce_sum(float v) {
     #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
@@ -185,14 +209,18 @@ __device__ __forceinline__ void routes_up_gate(
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
+    hidden = launder_ptr(hidden);
+    ids = launder_ptr(ids);
 
     extern __shared__ uint4 s_x[];
     const int32_t token = route / top;
 
-    // Fast path for hidden_size == 2048 or 2560 (32-byte aligned): stage 128 or 160 x 256-bit
-    // vectors in one coalesced pass, then software-pipeline 256-bit streaming weight loads
-    // (4-6 LDG.256 in flight) while staying within 64 registers (0 spills, 4 blocks/SM).
+    // Fast path for hidden_size == 2048 or 2560 (32-byte aligned, full 8-column CTA): stage 128 or
+    // 160 x 256-bit vectors while resolving `ids[route]`, issue the first 2 streaming 256-bit
+    // weight loads BEFORE `__syncthreads()` to overlap `s_x8` staging, then keep 4-6 LDG.256 in
+    // flight within 64 registers (0 spills, 4 blocks/SM).
     if ((hidden_size == 2048 || hidden_size == 2560) &&
+        (blockIdx.x * 8 + 8) <= intermediate &&
         (reinterpret_cast<uintptr_t>(hidden) & 31) == 0 &&
         (reinterpret_cast<uintptr_t>(up_gate) & 31) == 0) {
         const int32_t x_vecs8 = hidden_size >> 4;  // 128 or 160
@@ -210,10 +238,6 @@ __device__ __forceinline__ void routes_up_gate(
             }
             return;
         }
-        __syncthreads();
-        if (col >= intermediate) {
-            return;
-        }
 
         const int64_t rows_m = static_cast<int64_t>(2 * intermediate);
         const int64_t expert_stride = rows_m * hidden_size;
@@ -229,6 +253,7 @@ __device__ __forceinline__ void routes_up_gate(
 
         const u64x4 u0 = ld256_weight_na(up_p + 0 * kb_step);
         const u64x4 g0 = ld256_weight_na(gt_p + 0 * kb_step);
+        __syncthreads();
         const u64x4 u1 = ld256_weight_na(up_p + 1 * kb_step);
         const u64x4 g1 = ld256_weight_na(gt_p + 1 * kb_step);
         const u64x4 x0 = s_x8[lane + 0];
@@ -642,6 +667,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) evoserve_routes_down_shared
             }
         }
     }
+    pin_before_wait(
+        sw_preloaded.x ^ sw_preloaded.w ^ sw_preloaded_hi.x ^ sw_preloaded_hi.w,
+        reinterpret_cast<uint64_t>(shared_down));
 
     // A dependent launch may start while earlier kernels of the step still run; the wait makes all
     // their writes visible. Before it the kernel may read only what no kernel of the step writes:
@@ -650,6 +678,12 @@ extern "C" __global__ void __launch_bounds__(256, 4) evoserve_routes_down_shared
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
+    gated = launder_ptr(gated);
+    ids = launder_ptr(ids);
+    weights = launder_ptr(weights);
+    shared_gate = launder_ptr(shared_gate);
+    shared_up = launder_ptr(shared_up);
+    router_gate = launder_ptr(router_gate);
 
     const bool aligned_gu =
         ((shared_gate_stride & 7) == 0) && ((shared_up_stride & 7) == 0) &&
