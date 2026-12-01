@@ -17,7 +17,7 @@ use crate::executor::Route;
 use crate::executor::peers::Remote;
 use crate::memory::client::unit_runs;
 use crate::memory::graph_pool::GraphPool;
-use crate::memory::host_pages::HostParts;
+use crate::memory::pool::host_pages::HostParts;
 use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement};
 use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};

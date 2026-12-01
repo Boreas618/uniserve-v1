@@ -17,7 +17,7 @@ use storage::runtime::Page;
 
 use crate::error::{Error, Result};
 use crate::memory::client::StorageClient;
-use crate::memory::host_pages::{self, HostPart, HostParts};
+use super::host_pages::{self, HostPart, HostParts};
 
 /// The rank's parts of the classes' host regions, by region name, and the stream their copies
 /// run on.
