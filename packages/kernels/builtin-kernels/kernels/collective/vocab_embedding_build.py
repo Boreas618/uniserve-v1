@@ -32,6 +32,11 @@ def compile(request):
             "ids_dtype": "i64",
             "table_dtype": "i64",
             "out_dtype": "i64",
+            "lamport_unicast": "*u8",
+            "lamport_multicast": "*u8",
+            "lamport_local": "*u8",
+            "lamport_region_bytes": "i64",
+            "lamport_local_bytes": "i64",
         },
         "error_bytes": 512,
     }

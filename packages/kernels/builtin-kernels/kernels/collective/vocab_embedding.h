@@ -35,6 +35,11 @@ typedef struct evoserve_vocab_embedding_call {
   int64_t ids_dtype;
   int64_t table_dtype;
   int64_t out_dtype;
+  void* lamport_unicast;
+  void* lamport_multicast;
+  void* lamport_local;
+  int64_t lamport_region_bytes;
+  int64_t lamport_local_bytes;
   char error[512];
 } evoserve_vocab_embedding_call;
 
