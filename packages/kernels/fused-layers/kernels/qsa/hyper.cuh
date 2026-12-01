@@ -405,6 +405,142 @@ __device__ __forceinline__ void hc_up_mix_packed_four(const bf16* low, const uin
     }
 }
 
+/// Split-K PDL down projection (`[rows, 10240] @ [324, 10240]^T -> partial [rows, K_SPLITS, 336]`)
+/// for medium batch sizes (`4 < rows <= 64`): each CTA preloads 32 KB of immutable `weight` into
+/// shared memory before `cudaGridDependencySynchronize()`, hiding HBM weight fetch behind
+/// `combine_norm_vector_kernel` and eliminating the non-PDL cuBLASLt GEMM.
+template<int K_SPLITS, int RowsPerZ>
+__global__ __launch_bounds__(256, 2) void hc_down_splitk_kernel(
+    const bf16* x, const bf16* weight, float* partial, int rows) {
+    constexpr int HC_K = HC * H;                 // 10240
+    constexpr int K_PER_CTA = HC_K / K_SPLITS;   // 1024
+    constexpr int K_PER_WARP = K_PER_CTA / 8;    // 128 BF16 = 8 k-tiles of 16
+    constexpr int W_STRIDE_U32 = 68;             // 64 + 4 pad (16B aligned, bank-conflict free)
+    constexpr int GROUPS = RowsPerZ / 8;
+
+    __shared__ __align__(128) uint32_t w_smem[8][16][W_STRIDE_U32];
+
+    const int m_tile = int(blockIdx.x);   // 0..20
+    const int k_split = int(blockIdx.y);  // 0..K_SPLITS-1
+    const int row0 = int(blockIdx.z) * RowsPerZ;
+    if (row0 >= rows) return;
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n0 = m_tile * 16;
+    const int k_warp = k_split * K_PER_CTA + warp * K_PER_WARP;
+
+    // Preload all 32 KB of immutable `weight` before waiting on `combine_norm_vector_kernel`.
+    #pragma unroll
+    for (int r = 0; r < 16; r += 2) {
+        const int rr = r + (lane >> 4);
+        const int u = lane & 15;
+        const int nn = n0 + rr;
+        const bool v = nn < HC_DOWN_ROWS;
+        const bf16* src = weight + int64_t(v ? nn : 0) * HC_K + k_warp + u * 8;
+        const uint32_t dst_addr = uint32_t(__cvta_generic_to_shared(&w_smem[warp][rr][u * 4]));
+        const int bytes = v ? 16 : 0;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
+            :: "r"(dst_addr), "l"(src), "r"(bytes) : "memory");
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();
+
+    const int m = lane >> 2;
+    const int k_col = lane & 3;
+    float c[GROUPS][4];
+    #pragma unroll
+    for (int g = 0; g < GROUPS; ++g)
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) c[g][j] = 0.f;
+
+    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x);
+    #pragma unroll
+    for (int kt = 0; kt < 8; ++kt) {
+        const int ko = kt * 8 + k_col;
+        const uint32_t a0 = w_smem[warp][m][ko];
+        const uint32_t a1 = w_smem[warp][m + 8][ko];
+        const uint32_t a2 = w_smem[warp][m][ko + 4];
+        const uint32_t a3 = w_smem[warp][m + 8][ko + 4];
+        const int gk = (k_warp >> 1) + ko;
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g) {
+            const int r_in = row0 + g * 8 + m;
+            const uint32_t* xp = x_u32 + int64_t(r_in < rows ? r_in : 0) * (HC_K / 2) + gk;
+            const uint32_t b0 = (r_in < rows) ? xp[0] : 0u;
+            const uint32_t b1 = (r_in < rows) ? xp[4] : 0u;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                : "+f"(c[g][0]), "+f"(c[g][1]), "+f"(c[g][2]), "+f"(c[g][3])
+                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        }
+    }
+
+    __syncthreads();
+    float* red = reinterpret_cast<float*>(w_smem);
+    #pragma unroll
+    for (int g = 0; g < GROUPS; ++g) {
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) red[(warp * 4 + j) * 32 + lane] = c[g][j];
+        __syncthreads();
+        if (warp == 0) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float s0 = red[(0 * 4 + j) * 32 + lane] + red[(1 * 4 + j) * 32 + lane];
+                float s1 = red[(2 * 4 + j) * 32 + lane] + red[(3 * 4 + j) * 32 + lane];
+                float s2 = red[(4 * 4 + j) * 32 + lane] + red[(5 * 4 + j) * 32 + lane];
+                float s3 = red[(6 * 4 + j) * 32 + lane] + red[(7 * 4 + j) * 32 + lane];
+                float sum = (s0 + s1) + (s2 + s3);
+                const int r_out = row0 + g * 8 + (lane & 3) * 2 + (j & 1);
+                const int col = n0 + m + (j >> 1) * 8;
+                if (r_out < rows && col < HC_DOWN_ROWS) {
+                    partial[(int64_t(r_out) * K_SPLITS + k_split) * 336 + col] = sum;
+                }
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/// Reduces the `K_SPLITS` partials from `hc_down_splitk_kernel` into `low` (`silu(x * 0.25)`) and
+/// `injection` (`x`) in one PDL launch, allowing `hc_up_mix_wsmem_kernel` to start preloading its
+/// 40 KB of up-projection tiles immediately.
+template<int K_SPLITS>
+__global__ __launch_bounds__(160, 6) void hc_low_reduce_kernel(
+    const float* partial, bf16* low, bf16* injection, int rows) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+    const int row = int(blockIdx.x);
+    if (row >= rows) return;
+    const int tid = int(threadIdx.x);
+    const float* base = partial + int64_t(row) * K_SPLITS * 336;
+    float a = 0.f, b = 0.f;
+    #pragma unroll
+    for (int ks = 0; ks < K_SPLITS; ++ks) {
+        const float2 v = *reinterpret_cast<const float2*>(base + ks * 336 + tid * 2);
+        a += v.x;
+        b += v.y;
+    }
+    reinterpret_cast<uint32_t*>(low + int64_t(row) * HR)[tid] =
+        pack_bf16_pair(silu(a * .25f), silu(b * .25f));
+    if (tid < 2) {
+        float c0 = 0.f, c1 = 0.f;
+        #pragma unroll
+        for (int ks = 0; ks < K_SPLITS; ++ks) {
+            const float2 v = *reinterpret_cast<const float2*>(base + ks * 336 + HR + tid * 2);
+            c0 += v.x;
+            c1 += v.y;
+        }
+        reinterpret_cast<uint32_t*>(injection + int64_t(row) * HC)[tid] = pack_bf16_pair(c0, c1);
+    }
+}
+
 /// Both products of a four-token step in one cooperative launch: 324 blocks of the down
 /// projection, a grid barrier, then 320 blocks of the up projection and mixture.
 __global__ __launch_bounds__(128, 6) void hc_down_up_four_kernel(const bf16* norm,

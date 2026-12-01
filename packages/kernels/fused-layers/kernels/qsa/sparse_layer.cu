@@ -214,9 +214,18 @@ int hyper(Call* call, cudaStream_t stream) {
                 as<bf16>(call->hc_low), as<bf16>(call->hc_injection), as<bf16>(call->hc_mixed)));
         return 0;
     case EVOSERVE_SPARSE_HYPER_LOW:
-        CHECKED(launch(hc_low_kernel, dim3(rows), dim3(160), 0, stream, false, true,
-            as<float>(call->hc_product), as<bf16>(call->hc_low), as<bf16>(call->hc_injection),
-            HC_DOWN_ROWS));
+        if (rows <= 64 && call->hc_normed != nullptr && call->hc_down != nullptr) {
+            CHECKED(launch(hc_down_splitk_kernel<10, 16>, dim3(21, 10, (rows + 15) / 16),
+                dim3(256), 0, stream, false, true, as<bf16>(call->hc_normed),
+                as<bf16>(call->hc_down), as<float>(call->hc_product), rows));
+            CHECKED(launch(hc_low_reduce_kernel<10>, dim3(rows), dim3(160), 0, stream, false, true,
+                as<float>(call->hc_product), as<bf16>(call->hc_low), as<bf16>(call->hc_injection),
+                rows));
+        } else {
+            CHECKED(launch(hc_low_kernel, dim3(rows), dim3(160), 0, stream, false, true,
+                as<float>(call->hc_product), as<bf16>(call->hc_low), as<bf16>(call->hc_injection),
+                HC_DOWN_ROWS));
+        }
         return 0;
     case EVOSERVE_SPARSE_HYPER_MIX: {
         int chunks = (rows + 31) / 32;
