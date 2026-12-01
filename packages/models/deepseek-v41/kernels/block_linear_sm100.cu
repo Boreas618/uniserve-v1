@@ -2176,26 +2176,6 @@ __global__ void __cluster_dims__(1, 1, 8) __launch_bounds__(224, 1)
       out_pitch, 1);
 }
 
-template <int BM, bool SWIZZLE_SCALES>
-__global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
-    block_linear_c4_dsmem_quant_kernel(
-        const __grid_constant__ CUtensorMap w_tmap,
-        const __grid_constant__ CUtensorMap a_tmap,
-        const uint8_t* a_sc_ptr,
-        const uint8_t* __restrict__ w_sc_ptr,
-        uint8_t* __restrict__ out_codes_ptr,
-        uint8_t* __restrict__ out_scales_ptr,
-        int64_t rows,
-        int64_t width,
-        int64_t depth,
-        int64_t s_pitch,
-        int64_t out_pitch,
-        int64_t groups) {
-  block_linear_cluster_dsmem_body<4, BM, true, SWIZZLE_SCALES>(
-      w_tmap, a_tmap, a_sc_ptr, w_sc_ptr, nullptr, out_codes_ptr, out_scales_ptr, rows, width,
-      depth, s_pitch, out_pitch, groups);
-}
-
 // ---------------------------------------------------------------------------
 // 2. Vectorized PDL split-K reductions (4-way batched coherent loads, 0 64b div)
 // ---------------------------------------------------------------------------
@@ -3154,27 +3134,6 @@ cudaError_t launch_c8_dsmem_bf16_variant(
       call->s_pitch, call->out_pitch);
 }
 
-template <int BM, bool SWIZZLE_SCALES>
-cudaError_t launch_c4_dsmem_quant_variant(
-    DeviceState& state,
-    int kid,
-    const evoserve_block_linear_call* call,
-    const CUtensorMap& w_tmap,
-    const CUtensorMap& a_tmap,
-    unsigned n_tiles_total,
-    unsigned tiles_m,
-    cudaStream_t stream) {
-  constexpr size_t kSmem = bl_c4_dsmem_smem_bytes<BM>();
-  auto kernel = block_linear_c4_dsmem_quant_kernel<BM, SWIZZLE_SCALES>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/BM >= 64);
-  if (attr_err != cudaSuccess) return attr_err;
-  return launch_pdl_cluster_z<4>(
-      kernel, dim3(n_tiles_total, tiles_m, 4u), 224, kSmem, stream, w_tmap, a_tmap,
-      static_cast<const uint8_t*>(call->a_sc_ptr), static_cast<const uint8_t*>(call->w_sc_ptr),
-      static_cast<uint8_t*>(call->out_ptr), static_cast<uint8_t*>(call->out_scales_ptr),
-      call->rows, call->width, call->depth, call->s_pitch, call->out_pitch, call->groups);
-}
-
 bool encode_tmap_u8_2d(
     CUtensorMap* map,
     const void* base,
@@ -3465,64 +3424,6 @@ extern "C" int32_t evoserve_launch(evoserve_block_linear_call* call, void* raw_s
                       state, 59, call, w_tmap, a_tmap, n_tiles, tiles_m, stream)
                 : launch_c4_dsmem_variant<128, false>(
                       state, 58, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
-    }
-    return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
-  }
-
-  if (call->op == 11) {
-    // Single-kernel grouped `cluster=(1,1,4)` DSMEM split-K=4 MXFP8 `tcgen05` + inline BF16 round
-    // + per-32 MXFP8 quant (`wo_a`, `groups >= 1`, `bm in {32, 64, 128}`, `depth % 512 == 0`).
-    // `grid_blocks != 0` selects 1D 128x4 swizzled `out_scales_ptr`.
-    const bool swizzle_out = (call->grid_blocks != 0);
-    if (call->groups < 1 || (call->bm != 32 && call->bm != 64 && call->bm != 128) ||
-        (call->width & 127) != 0 || call->depth < 512 || (call->depth & 511) != 0 ||
-        (call->a_pitch & 127) != 0 || (call->out_pitch & 31) != 0) {
-      return fail(call, "block_linear_sm100: op=11 invalid shape or alignment");
-    }
-    if (call->a_ptr == nullptr || call->a_sc_ptr == nullptr || call->w_ptr == nullptr ||
-        call->w_sc_ptr == nullptr || call->out_ptr == nullptr || call->out_scales_ptr == nullptr) {
-      return fail(call, "block_linear_sm100: null operand pointer for op=11");
-    }
-    if ((reinterpret_cast<uintptr_t>(call->a_ptr) & 15u) != 0 ||
-        (reinterpret_cast<uintptr_t>(call->w_ptr) & 15u) != 0 ||
-        (reinterpret_cast<uintptr_t>(call->out_ptr) & 3u) != 0) {
-      return fail(call, "block_linear_sm100: unaligned operand pointer for op=11");
-    }
-    CUtensorMap w_tmap{};
-    if (!encode_tmap_u8_2d(
-            &w_tmap, call->w_ptr, static_cast<uint64_t>(call->depth),
-            static_cast<uint64_t>(call->groups * call->width), static_cast<uint64_t>(call->depth),
-            128u, 128u)) {
-      return fail(call, "block_linear_sm100: cuTensorMapEncodeTiled failed for op=11 weight");
-    }
-    CUtensorMap a_tmap{};
-    if (!encode_tmap_u8_2d(
-            &a_tmap, call->a_ptr, static_cast<uint64_t>(call->a_pitch),
-            static_cast<uint64_t>(call->rows), static_cast<uint64_t>(call->a_pitch), 128u,
-            static_cast<uint32_t>(call->bm))) {
-      return fail(call, "block_linear_sm100: cuTensorMapEncodeTiled failed for op=11 activation");
-    }
-    const unsigned n_tiles_total = static_cast<unsigned>(call->groups * (call->width >> 7));
-    const unsigned tiles_m = static_cast<unsigned>((call->rows + call->bm - 1) / call->bm);
-    cudaError_t err = cudaSuccess;
-    if (call->bm == 32) {
-      err = swizzle_out
-                ? launch_c4_dsmem_quant_variant<32, true>(
-                      state, 67, call, w_tmap, a_tmap, n_tiles_total, tiles_m, stream)
-                : launch_c4_dsmem_quant_variant<32, false>(
-                      state, 66, call, w_tmap, a_tmap, n_tiles_total, tiles_m, stream);
-    } else if (call->bm == 64) {
-      err = swizzle_out
-                ? launch_c4_dsmem_quant_variant<64, true>(
-                      state, 69, call, w_tmap, a_tmap, n_tiles_total, tiles_m, stream)
-                : launch_c4_dsmem_quant_variant<64, false>(
-                      state, 68, call, w_tmap, a_tmap, n_tiles_total, tiles_m, stream);
-    } else {
-      err = swizzle_out
-                ? launch_c4_dsmem_quant_variant<128, true>(
-                      state, 71, call, w_tmap, a_tmap, n_tiles_total, tiles_m, stream)
-                : launch_c4_dsmem_quant_variant<128, false>(
-                      state, 70, call, w_tmap, a_tmap, n_tiles_total, tiles_m, stream);
     }
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
