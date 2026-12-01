@@ -327,7 +327,10 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
     // A bulk launch is a programmatic dependent of the first projection. The routing metadata
     // (`counts`, `active`, `route_slots`) is the step's, read only after the dependency wait like
     // the routed activations, and the expert's weights, which it names, are copied after it.
-    if constexpr (Bulk) cudaGridDependencySynchronize();
+    if constexpr (Bulk) {
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
     int group = blockIdx.y;
     if (group >= counts[512]) return;
     int e = active[group], count = counts[e], m0 = blockIdx.x * (128 * Parts);
