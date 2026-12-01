@@ -115,10 +115,10 @@ def compile(request):
             )
         cluster_reduce = bool(request.fields.get("CLUSTER_REDUCE", False))
         parts = base_defs["DSV41_PARTS"]
-        if cluster_reduce and (not fuse_quant or parts not in (2, 4)):
+        if cluster_reduce and (not fuse_quant or parts not in (2, 4, 8)):
             raise SystemExit(
                 "attend_h16_8w_cuda CLUSTER_REDUCE requires FUSE_QUANT=True "
-                f"and PARTS in (2, 4), got FUSE_QUANT={fuse_quant}, "
+                f"and PARTS in (2, 4, 8), got FUSE_QUANT={fuse_quant}, "
                 f"PARTS={parts}"
             )
         unit = cuda.Unit(

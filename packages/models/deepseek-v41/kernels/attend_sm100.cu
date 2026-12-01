@@ -1147,8 +1147,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
 #if DSV41_CLUSTER_REDUCE
   static_assert(
-      DSV41_HEADS == 16 && DSV41_FUSE_QUANT == 1 && (DSV41_PARTS == 2 || DSV41_PARTS == 4),
-      "dsv41_attend_h16_8w_cuda CLUSTER_REDUCE requires HEADS=16, FUSE_QUANT=1, PARTS in {2,4}");
+      DSV41_HEADS == 16 && DSV41_FUSE_QUANT == 1 &&
+          (DSV41_PARTS == 2 || DSV41_PARTS == 4 || DSV41_PARTS == 8),
+      "dsv41_attend_h16_8w_cuda CLUSTER_REDUCE requires HEADS=16, FUSE_QUANT=1, PARTS in {2,4,8}");
   const int64_t token = static_cast<int64_t>(blockIdx.x / DSV41_PARTS);
   const int head_grp = 0;
   const int part = static_cast<int>(blockIdx.x % DSV41_PARTS);
@@ -1775,9 +1776,20 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
     float denom;
     if constexpr (DSV41_PARTS == 2) {
       denom = (ml[0].y * w[0] + __expf(sink - mx)) + ml[1].y * w[1];
+    } else if constexpr (DSV41_PARTS == 4) {
+      // Match `dsv41_attend_reduce_inv_quant_cuda` `shfl_xor(16,8,4,2,1)` exact tree order.
+      const float d0 = __fadd_rn(__fmul_rn(ml[0].y, w[0]), __expf(sink - mx));
+      denom = __fadd_rn(
+          __fadd_rn(d0, __fmul_rn(ml[2].y, w[2])),
+          __fadd_rn(__fmul_rn(ml[1].y, w[1]), __fmul_rn(ml[3].y, w[3])));
     } else {
-      denom = ((ml[0].y * w[0] + __expf(sink - mx)) + ml[1].y * w[1]) +
-              (ml[2].y * w[2] + ml[3].y * w[3]);
+      // Match `dsv41_attend_reduce_inv_quant_cuda` `shfl_xor(16,8,4,2,1)` exact tree order.
+      const float d0 = __fadd_rn(__fmul_rn(ml[0].y, w[0]), __expf(sink - mx));
+      const float d04 = __fadd_rn(d0, __fmul_rn(ml[4].y, w[4]));
+      const float d26 = __fadd_rn(__fmul_rn(ml[2].y, w[2]), __fmul_rn(ml[6].y, w[6]));
+      const float d15 = __fadd_rn(__fmul_rn(ml[1].y, w[1]), __fmul_rn(ml[5].y, w[5]));
+      const float d37 = __fadd_rn(__fmul_rn(ml[3].y, w[3]), __fmul_rn(ml[7].y, w[7]));
+      denom = __fadd_rn(__fadd_rn(d04, d26), __fadd_rn(d15, d37));
     }
     const float inv = 1.0f / denom;
 
@@ -1835,7 +1847,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
       if ((tl & 1) == 0) {
         out_scales_ptr[head_g * 16 + part * 8 + (tl >> 1)] = ec;
       }
-    } else {
+    } else if constexpr (DSV41_PARTS == 4) {
       float a[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
       const int c4_base = tl * 2;
 #pragma unroll
@@ -1885,6 +1897,47 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
           make_uint2(p01, p23);
       if ((tl & 3) == 0) {
         out_scales_ptr[head_g * 16 + part * 4 + (tl >> 2)] = ec;
+      }
+    } else {
+      // `PARTS == 8`: each CTA owns 64 channels (16 `float4`), 1 `float4` = 4 channels per thread.
+      float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+      const int sw_c4 = dsv41_sw_f4(h, tl);
+#pragma unroll
+      for (int p = 0; p < 8; ++p) {
+        if (w[p] != 0.0f) {
+          const float4 v = s_recv[p][h][sw_c4];
+          a0 += v.x * w[p];
+          a1 += v.y * w[p];
+          a2 += v.z * w[p];
+          a3 += v.w * w[p];
+        }
+      }
+      float2 f[2];
+      f[0] = __bfloat1622float2(__floats2bfloat162_rn(a0 * inv, a1 * inv));
+      f[1] = __bfloat1622float2(__floats2bfloat162_rn(a2 * inv, a3 * inv));
+      if (part == 7) {
+        const int pb = tl * 2;
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+          const float c = s_cos[pb + j];
+          const float ns = s_sin[pb + j];
+          f[j] = __bfloat1622float2(
+              __floats2bfloat162_rn(f[j].x * c - f[j].y * ns, f[j].x * ns + f[j].y * c));
+        }
+      }
+      float amax = fmaxf(
+          1e-4f, fmaxf(fmaxf(fabsf(f[0].x), fabsf(f[0].y)), fmaxf(fabsf(f[1].x), fabsf(f[1].y))));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 8));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 8));
+      amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4, 8));
+      const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
+      const float inv_sc = dsv41_inv_e8m0(ec);
+      const uint32_t p01 =
+          static_cast<uint32_t>(dsv41_pack_e4m3x2(f[0].x * inv_sc, f[0].y * inv_sc)) |
+          (static_cast<uint32_t>(dsv41_pack_e4m3x2(f[1].x * inv_sc, f[1].y * inv_sc)) << 16);
+      *reinterpret_cast<uint32_t*>(out_codes_ptr + head_g * 512 + part * 64 + tl * 4) = p01;
+      if ((tl & 7) == 0) {
+        out_scales_ptr[head_g * 16 + part * 2 + (tl >> 3)] = ec;
       }
     }
   }

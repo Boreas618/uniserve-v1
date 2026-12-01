@@ -677,7 +677,7 @@ fn launch_attend_inv_quant(
                 1
             }
         } else if tokens <= 4 {
-            10
+            8
         } else if tokens <= 32 {
             5
         } else if tokens <= 64 {
@@ -697,11 +697,11 @@ fn launch_attend_inv_quant(
         };
         // Fuse split-K reduction + inverse RoPE + MXFP8 quantization directly in Blackwell
         // thread-block cluster DSMEM (`num_ctas = parts`) for `heads == 16` when `parts` is
-        // `2/4/8` (`g4_k64` at BS=16/32/64) or `2/4` (`h16_8w`), eliminating both the FP32
+        // `2/4/8` (`g4_k64` at BS=16/32/64 and `h16_8w` at BS=1/8/16), eliminating both the FP32
         // partial HBM round-trip and the second reducer launch.
         let cluster_reduce = heads == 16
             && ((use_g4 && matches!(parts, 2 | 4 | 8))
-                || (!use_g4 && !use_h32 && (parts == 2 || parts == 4)));
+                || (!use_g4 && !use_h32 && matches!(parts, 2 | 4 | 8)));
         let grid_blocks = if use_g4 {
             let cap = if cluster_reduce {
                 (sms / parts) * parts
