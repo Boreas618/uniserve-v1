@@ -16,7 +16,7 @@ use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
 
 use super::layers::{Linear, RmsNorm};
-use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt, concat};
+use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
 use crate::quantization::Quantization;
 
 const HYPER_CUDA: Source = Source::Cuda {
@@ -73,9 +73,13 @@ impl HyperStreams {
     }
 
     /// Expands `[tokens, hidden]` into `[tokens, streams * hidden]` by repeating `x` across
-    /// every stream.
+    /// every stream in a single strided copy instead of `streams` per-slice copies.
     pub fn expand_flat(self, x: &Tensor) -> Result<Tensor> {
-        concat(&vec![x; self.streams], 1)
+        let tokens = x.len();
+        x.reshape(&[tokens, 1, self.hidden])?
+            .broadcast_as(&[tokens, self.streams, self.hidden])?
+            .contiguous()?
+            .reshape(&[tokens, self.width()])
     }
 
     /// Adds `addend` (`[tokens, hidden]`) to every stream of `streams` (`[tokens, C * hidden]`)

@@ -1135,7 +1135,7 @@ impl Attention {
 
         // The key's norm and turn, the same operator over the same weights as the queries'
         // keys: the normalized copy in the query's place is dropped.
-        let mut companion = key.contiguous()?;
+        let mut companion = key.duplicate()?;
         let unbound = Tensor::unbound();
         let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
         call::<QkNormRope>(QkNormRopeArgs {
