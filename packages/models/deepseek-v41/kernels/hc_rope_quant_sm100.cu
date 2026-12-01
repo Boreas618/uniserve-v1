@@ -246,6 +246,27 @@ __device__ __forceinline__ int32_t dsv41_find_request_i32(
     return lo;
 }
 
+// Pin pre-`ACQBULK` immutable weight loads strictly above `griddepcontrol.wait` via a never-taken
+// predicated trap (`non_null_ptr == 0 && dep == 1`) so `ptxas` cannot sink weight LDGs past wait.
+[[maybe_unused]] __device__ __forceinline__ void dsv41_pin_before_wait(
+    uint32_t dep, const void* non_null_ptr) {
+    const uint64_t never = reinterpret_cast<uint64_t>(non_null_ptr);
+    asm volatile(
+        "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+        "and.pred a, a, b; @a trap; }"
+        :
+        : "r"(dep), "l"(never)
+        : "memory");
+}
+
+[[maybe_unused]] __device__ __forceinline__ uint4 dsv41_ld_nc_pin_u4(const void* p) {
+    uint4 v;
+    asm("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p));
+    return v;
+}
+
 __device__ __forceinline__ uint4 dsv41_ld_nc_u4(const void* p) {
     uint4 v;
     asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -578,8 +599,12 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
     // Preload static RMSNorm gains before the PDL wait; `v` and `y` stay packed as BF16
     // `uint4` values (matching exact BF16 rounding boundaries) to eliminate register spills.
     uint4 rg_pre[2];
-    rg_pre[0] = dsv41_ld_nc_u4(gamma_ptr + tid * 16 + 0);
-    rg_pre[1] = dsv41_ld_nc_u4(gamma_ptr + tid * 16 + 8);
+    rg_pre[0] = dsv41_ld_nc_pin_u4(gamma_ptr + tid * 16 + 0);
+    rg_pre[1] = dsv41_ld_nc_pin_u4(gamma_ptr + tid * 16 + 8);
+    dsv41_pin_before_wait(
+        rg_pre[0].x ^ rg_pre[0].y ^ rg_pre[0].z ^ rg_pre[0].w ^
+            rg_pre[1].x ^ rg_pre[1].y ^ rg_pre[1].z ^ rg_pre[1].w,
+        gamma_ptr);
 
     uint4 v_bf16[2];
     float sq = 0.0f;
@@ -967,16 +992,25 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     const int warp = tid >> 5;    // 0..9
     const int lane = tid & 31;    // 0..31
 
-    // Prefetch branch, residual streams, and static norm gains into L2 before the PDL wait.
+    // Preload static RMSNorm gains into SMEM (`10 KiB`, 0 extra live registers across the main
+    // loop so 320 threads x 4 CTAs/SM stays at 48 regs / 0 spills) and L2-prefetch branch +
+    // residual streams before `ACQBULK`.
+    __shared__ uint4 s_gamma[2][320];
     {
         const int64_t branch = tok * 5120 + tid * 16;
         asm volatile("prefetch.global.L2 [%0];" : : "l"(f_ptr + branch));
-        asm volatile("prefetch.global.L2 [%0];" : : "l"(gamma_ptr + tid * 16));
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
             asm volatile("prefetch.global.L2 [%0];"
                          : : "l"(residual_ptr + (tok * 4 + s) * 5120 + tid * 16));
         }
+        const uint4 rg0 = dsv41_ld_nc_pin_u4(gamma_ptr + tid * 16 + 0);
+        const uint4 rg1 = dsv41_ld_nc_pin_u4(gamma_ptr + tid * 16 + 8);
+        s_gamma[0][tid] = rg0;
+        s_gamma[1][tid] = rg1;
+        dsv41_pin_before_wait(
+            rg0.x ^ rg0.y ^ rg0.z ^ rg0.w ^ rg1.x ^ rg1.y ^ rg1.z ^ rg1.w,
+            gamma_ptr);
     }
 
     // The mix weights and branch output come from upstream grids; stage the 24 CTA-uniform
@@ -1069,7 +1103,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     #pragma unroll
     for (int p = 0; p < 2; ++p) {
         const int c8 = tid * 16 + p * 8;
-        uint4 rg = __ldg(reinterpret_cast<const uint4*>(gamma_ptr + c8));
+        const uint4 rg = s_gamma[p][tid];
         const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&rg);
         const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&x_bf16[p]);
         __nv_bfloat162 x2[4];

@@ -783,7 +783,9 @@ __device__ __forceinline__ void radix_topk_row(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_full(
+// 1 CTA/SM gives 64 regs/thread (0 spills vs 7 spills at 2 CTAs/SM / 32-reg cap) while still
+// fitting up to 148 queries in a single GB200 wave.
+extern "C" __global__ void __launch_bounds__(1024, 1) dsv41_select_topk_full(
     const uint32_t* __restrict__ scores,
     const int32_t* __restrict__ slots,
     const int32_t* __restrict__ positions,
@@ -816,7 +818,9 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_full(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_candidate_blocks(
+// 1 CTA/SM gives 64 regs/thread (0 spills vs 4 spills at 2 CTAs/SM / 32-reg cap) while still
+// fitting up to 148 queries in a single GB200 wave.
+extern "C" __global__ void __launch_bounds__(1024, 1) dsv41_select_candidate_blocks(
     const uint32_t* __restrict__ scores,
     uint32_t* __restrict__ block_scores,
     const int32_t* __restrict__ slots,

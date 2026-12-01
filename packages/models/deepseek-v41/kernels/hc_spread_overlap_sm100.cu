@@ -111,20 +111,47 @@ __device__ __forceinline__ float dsv41_fast_exp2(float x) {
   return r;
 }
 
-// Coherent non-`.nc` global loads for upstream-produced tensors (`x_ptr`, `partial_ptr`) so `ptxas`
-// never emits `LDG.E.CONSTANT` or hoists dynamic reads above `DSV41_PDL_WAIT()`.
+// Pin pre-`ACQBULK` immutable weight loads strictly above `griddepcontrol.wait` via a never-taken
+// predicated trap (`non_null_ptr == 0 && dep == 1`) so `ptxas` cannot sink weight LDGs past wait.
+__device__ __forceinline__ void dsv41_pin_before_wait(uint32_t dep, const void* non_null_ptr) {
+  const uint64_t never = reinterpret_cast<uint64_t>(non_null_ptr);
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      :
+      : "r"(dep), "l"(never)
+      : "memory");
+}
+
+// Launder a step-written pointer strictly after `griddepcontrol.wait` so downstream non-volatile
+// `ld.global.*` instructions stay below `ACQBULK` without per-load `"memory"` serialization.
+template <typename T>
+__device__ __forceinline__ const T* dsv41_launder_after_wait(const T* ptr) {
+  asm volatile("" : "+l"(ptr) : : "memory");
+  return ptr;
+}
+
+__device__ __forceinline__ float4 dsv41_ld_nc_noalloc_f4(const void* ptr) {
+  float4 v;
+  asm("ld.global.nc.L1::no_allocate.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];"
+      : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+      : "l"(ptr));
+  return v;
+}
+
+// Coherent weak non-`.nc` global loads for laundered upstream-produced tensors (`x_ptr`,
+// `partial_ptr`): emits weak `LDG.E` (never `.CONSTANT` or `.STRONG.SM`) with full LDG MLP.
 __device__ __forceinline__ uint4 dsv41_ld_u4(const void* ptr) {
   uint4 v;
-  asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(ptr)
-               : "memory");
+  asm("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(ptr));
   return v;
 }
 
 __device__ __forceinline__ float dsv41_ld_f32(const float* ptr) {
   float v;
-  asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+  asm("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
   return v;
 }
 
@@ -194,14 +221,19 @@ __device__ __forceinline__ void hc_mix_body(
   }
   if (k_start < k_end) {
     const int64_t kl0 = k_start + lane * 4;
+    uint32_t w_dep = 0u;
 #pragma unroll
     for (int m = 0; m < CH_PER_WARP; ++m) {
-      w[m] = __ldg(reinterpret_cast<const float4*>(fn_base + static_cast<int64_t>(m) * width + kl0));
+      w[m] = dsv41_ld_nc_noalloc_f4(fn_base + static_cast<int64_t>(m) * width + kl0);
+      w_dep ^= __float_as_uint(w[m].x) ^ __float_as_uint(w[m].y) ^ __float_as_uint(w[m].z) ^
+               __float_as_uint(w[m].w);
     }
+    dsv41_pin_before_wait(w_dep, fn_ptr);
   }
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
+  x_ptr = dsv41_launder_after_wait(x_ptr);
 
   int buf = 0;
   for (int64_t k = k_start; k < k_end; k += 128) {
@@ -239,7 +271,7 @@ __device__ __forceinline__ void hc_mix_body(
       const int64_t kl = k + lane * 4;
 #pragma unroll
       for (int m = 0; m < CH_PER_WARP; ++m) {
-        w[m] = __ldg(reinterpret_cast<const float4*>(fn_base + static_cast<int64_t>(m) * width + kl));
+        w[m] = dsv41_ld_nc_noalloc_f4(fn_base + static_cast<int64_t>(m) * width + kl);
       }
     }
     __syncthreads();
@@ -417,10 +449,14 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_sm100(
     s1 = __ldg(scale_ptr + 1);
     s2 = __ldg(scale_ptr + 2);
     b = (lane < 24) ? __ldg(base_ptr + lane) : 0.0f;
+    dsv41_pin_before_wait(
+        __float_as_uint(s0) ^ __float_as_uint(s1) ^ __float_as_uint(s2) ^ __float_as_uint(b),
+        scale_ptr);
   }
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
+  partial_ptr = dsv41_launder_after_wait(partial_ptr);
 
   float acc = 0.0f;
   if (col >= 0) {
@@ -466,9 +502,13 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
   const float s1 = __ldg(scale_ptr + 1);
   const float s2 = __ldg(scale_ptr + 2);
   const float b = (lane < 24) ? __ldg(base_ptr + lane) : 0.0f;
+  dsv41_pin_before_wait(
+      __float_as_uint(s0) ^ __float_as_uint(s1) ^ __float_as_uint(s2) ^ __float_as_uint(b),
+      scale_ptr);
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
+  partial_ptr = dsv41_launder_after_wait(partial_ptr);
 
   if (tok < tokens) {
     const int col = (lane < 24) ? lane : ((lane == 24) ? 32 : -1);
