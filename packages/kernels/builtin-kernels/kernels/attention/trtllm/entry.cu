@@ -310,11 +310,14 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
     // Allow multi-wave KV splitting for unwindowed BF16-Q long-context attention; keep
     // sliding-window layers and native FP8-Q (`QkvE4m3OBfloat16`, Kv256 tiles) on FlashInfer's
     // zero-scratch 1-wave policy where 1-wave splitting avoids multi-wave GMEM reduction overhead.
+    // A short sliding window (`window_left <= 1024`, e.g. 2-4 Kv256 tiles) fits in a single CTA;
+    // disabling multi-CTA KV split avoids 2-CTA cluster/GMEM reduction overhead across all batch sizes.
+    const bool short_window = windowed && call->window_left <= 1024;
     params.mMaskType = windowed ? TrtllmGenAttentionMaskType::SlidingOrChunkedCausal
                                 : TrtllmGenAttentionMaskType::Causal;
     params.mKernelType = FmhaKernelType::Generation;
-    params.mTileScheduler = TileScheduler::Static;
-    params.mMultiCtasKvMode = true;
+    params.mTileScheduler = short_window ? TileScheduler::Persistent : TileScheduler::Static;
+    params.mMultiCtasKvMode = !short_window;
     params.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(arena);
     params.multiCtasKvScratchPtr = arena + counter;
     params.mMultiCtasKvScratchBytes =

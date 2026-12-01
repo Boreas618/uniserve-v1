@@ -387,6 +387,27 @@ __device__ __forceinline__ void scan_slice<__half>(
   }
 }
 
+__device__ __forceinline__ void update_f32x8(
+    const float* vals,
+    uint32_t col_base,
+    float& best_v,
+    uint32_t& best_i) {
+  const float m0 = fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3]));
+  const float m1 = fmaxf(fmaxf(vals[4], vals[5]), fmaxf(vals[6], vals[7]));
+  const float vmax = fmaxf(m0, m1);
+  if (vmax > best_v || (best_i == 0xFFFFFFFFu && !isnan(vmax))) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float v = vals[j];
+      const uint32_t gi = col_base + static_cast<uint32_t>(j);
+      if (better_pair(v, gi, best_v, best_i)) {
+        best_v = v;
+        best_i = gi;
+      }
+    }
+  }
+}
+
 template <>
 __device__ __forceinline__ void scan_slice<float>(
     const float* row_ptr,
@@ -397,18 +418,52 @@ __device__ __forceinline__ void scan_slice<float>(
     uint32_t& best_i) {
   const int tid = threadIdx.x;
   int64_t c = col_start;
-  if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 15u) == 0u) && ((col_start & 3) == 0)) {
-    const int64_t vec_count = (col_end - col_start) >> 2;
-    const float4* r4 = reinterpret_cast<const float4*>(row_ptr + col_start);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 31u) == 0u) &&
+      ((col_start & 7) == 0)) {
+    const int64_t vec8_count = (col_end - col_start) >> 3;
+    const u64x4* r8 = reinterpret_cast<const u64x4*>(row_ptr + col_start);
+    int64_t vi = tid;
+    for (; vi + kThreads < vec8_count; vi += 2 * kThreads) {
+      const u64x4 raw0 = load_256_nalloc(r8 + vi);
+      const u64x4 raw1 = load_256_nalloc(r8 + vi + kThreads);
+      update_f32x8(
+          reinterpret_cast<const float*>(&raw0),
+          static_cast<uint32_t>(rank_base + col_start + (vi << 3)),
+          best_v,
+          best_i);
+      update_f32x8(
+          reinterpret_cast<const float*>(&raw1),
+          static_cast<uint32_t>(rank_base + col_start + ((vi + kThreads) << 3)),
+          best_v,
+          best_i);
+    }
+    if (vi < vec8_count) {
+      const u64x4 raw = load_256_nalloc(r8 + vi);
+      update_f32x8(
+          reinterpret_cast<const float*>(&raw),
+          static_cast<uint32_t>(rank_base + col_start + (vi << 3)),
+          best_v,
+          best_i);
+    }
+    c = col_start + (vec8_count << 3);
+  }
+#endif
+  if (((reinterpret_cast<uintptr_t>(row_ptr + c) & 15u) == 0u) && ((c & 3) == 0)) {
+    const int64_t vec_count = (col_end - c) >> 2;
+    const float4* r4 = reinterpret_cast<const float4*>(row_ptr + c);
     for (int64_t vi = tid; vi < vec_count; vi += kThreads) {
       const float4 v = r4[vi];
-      const uint32_t c0 = static_cast<uint32_t>(rank_base + col_start + (vi << 2));
-      if (better_pair(v.x, c0 + 0u, best_v, best_i)) { best_v = v.x; best_i = c0 + 0u; }
-      if (better_pair(v.y, c0 + 1u, best_v, best_i)) { best_v = v.y; best_i = c0 + 1u; }
-      if (better_pair(v.z, c0 + 2u, best_v, best_i)) { best_v = v.z; best_i = c0 + 2u; }
-      if (better_pair(v.w, c0 + 3u, best_v, best_i)) { best_v = v.w; best_i = c0 + 3u; }
+      const uint32_t c0 = static_cast<uint32_t>(rank_base + c + (vi << 2));
+      const float vmax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+      if (vmax > best_v || (best_i == 0xFFFFFFFFu && !isnan(vmax))) {
+        if (better_pair(v.x, c0 + 0u, best_v, best_i)) { best_v = v.x; best_i = c0 + 0u; }
+        if (better_pair(v.y, c0 + 1u, best_v, best_i)) { best_v = v.y; best_i = c0 + 1u; }
+        if (better_pair(v.z, c0 + 2u, best_v, best_i)) { best_v = v.z; best_i = c0 + 2u; }
+        if (better_pair(v.w, c0 + 3u, best_v, best_i)) { best_v = v.w; best_i = c0 + 3u; }
+      }
     }
-    c = col_start + (vec_count << 2);
+    c += (vec_count << 2);
   }
   for (int64_t col = c + tid; col < col_end; col += kThreads) {
     const float v = row_ptr[col];
@@ -997,6 +1052,9 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_lam
                  :: "l"(lstate + 1), "l"(seq + 1ULL)
                  : "memory");
   }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 
 int refuse(evoserve_all_reduce_argmax_call* call, const char* message) {

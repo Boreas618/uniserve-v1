@@ -153,6 +153,48 @@ impl Op for Embedding {
     }
 }
 
+/// Vocabulary-parallel embedding lookup across `axis`: each rank holds rows
+/// `[first, first + table.len())` of a `vocab`-row table and outputs `[ids.len(), table.width()]`
+/// in `out.dtype()` (bit-exact with local lookup + optional cast + all-reduce).
+pub struct VocabEmbedding;
+
+pub struct VocabEmbeddingArgs<'a> {
+    pub axis: usize,
+    pub ids: &'a Tensor,
+    pub table: &'a Tensor,
+    pub first: usize,
+    pub vocab: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for VocabEmbedding {
+    const NAME: &'static str = "vocab_embedding";
+    type Args<'a> = VocabEmbeddingArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut VocabEmbeddingArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::from(arguments.axis),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.table),
+            Arg::from(arguments.first),
+            Arg::from(arguments.vocab),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<VocabEmbeddingArgs<'a>> {
+        let [axis, ids, table, first, vocab, out] = listed(Self::NAME, arguments)?;
+        Ok(VocabEmbeddingArgs {
+            axis: axis.integer()?,
+            ids: ids.read()?,
+            table: table.read()?,
+            first: first.integer()?,
+            vocab: vocab.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
 pub use evoserve::primitives::{Gemm, GemmArgs, WeightOrder};
 
 /// Block-scaled MXFP8 dense product: `out[:, g] = (codes[:, g] · a_scale) · (weight[g] ·

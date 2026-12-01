@@ -13,7 +13,8 @@ use layers::ops::{
     EmbeddingArgs, GatedResidualNorm, GatedResidualNormArgs, GatedRmsNorm, GatedRmsNormArgs, Gemm,
     GemmArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax, LocalArgmaxArgs,
     Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm,
-    RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
+    RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs, VocabEmbedding,
+    VocabEmbeddingArgs, VocabUnpad, VocabUnpadArgs,
 };
 
 use crate::triton::{
@@ -230,6 +231,15 @@ const ALL_REDUCE_SOURCE: Source = Source::Cuda {
         evoserve::kernel_file!("build.py", "collective/all_reduce_build.py"),
         evoserve::kernel_file!("all_reduce.cu", "collective/all_reduce.cu"),
         evoserve::kernel_file!("all_reduce.h", "collective/all_reduce.h"),
+    ],
+    module: "build",
+};
+
+const VOCAB_EMBEDDING_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "collective/vocab_embedding_build.py"),
+        evoserve::kernel_file!("vocab_embedding.cu", "collective/vocab_embedding.cu"),
+        evoserve::kernel_file!("vocab_embedding.h", "collective/vocab_embedding.h"),
     ],
     module: "build",
 };
@@ -499,6 +509,14 @@ pub(crate) fn row_gather_kernel(dtype: DType) -> Option<&'static str> {
         DType::U32 => Some("evoserve_row_gather_u32_u128"),
         DType::I32 => Some("evoserve_row_gather_i32_u128"),
         DType::I64 => Some("evoserve_row_gather_i64_u128"),
+        _ => None,
+    }
+}
+
+pub(crate) fn batched_row_gather_kernel(dtype: DType) -> Option<&'static str> {
+    match dtype {
+        DType::U32 => Some("evoserve_batched_row_gather_u32_u256"),
+        DType::I64 => Some("evoserve_batched_row_gather_i64_u256"),
         _ => None,
     }
 }
@@ -1075,6 +1093,107 @@ impl Kernel<GatedResidualNorm> for BuiltinGatedResidualNorm {
 /// the kernel (SM90+, aligned BF16 or FP32 buffers), falling back to `collective::all_reduce`
 /// (`ncclAllReduce`) otherwise. The buffer is reserved whenever the device could launch the
 /// kernel, whatever the call's operand, so every forward of the model reserves alike.
+/// `vocab_embedding` (`collective/vocab_embedding.cu`): sparse-owner 1-shot NVSwitch multicast
+/// vocabulary-parallel embedding lookup with optional F32 <-> BF16 conversion, sharing
+/// `ALL_REDUCE_BUFFER`'s 24 MiB two-shot symmetric window and barrier state (zero extra GPU
+/// memory). Falls back to `BuiltinEmbedding` + optional cast + `BuiltinAllReduce` when multicast
+/// is unavailable or operands do not fit.
+struct BuiltinVocabEmbedding;
+impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
+    fn launch(&self, a: VocabEmbeddingArgs<'_>) -> Result<()> {
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("vocab_embedding: unknown axis {}", a.axis)))?;
+        let tokens = a.ids.len();
+        if tokens == 0 {
+            return Ok(());
+        }
+        let table_shape = a.table.shape();
+        if table_shape.len() != 2 {
+            return Err(Error::new(format!(
+                "vocab_embedding expects a 2-D table, got {table_shape:?}"
+            )));
+        }
+        let (table_rows, hidden) = (table_shape[0], table_shape[1]);
+        let ids_ok = matches!(a.ids.dtype(), DType::U32 | DType::I32 | DType::I64)
+            && a.ids.shape() == [tokens]
+            && (tokens <= 1 || a.ids.strides() == [1]);
+        let dtypes_ok = matches!(a.table.dtype(), DType::F32 | DType::Bf16)
+            && matches!(a.out.dtype(), DType::F32 | DType::Bf16);
+        let fits = ids_ok
+            && dtypes_ok
+            && hidden > 0
+            && hidden.is_multiple_of(8)
+            && is_row_major_contiguous(&table_shape, &a.table.strides())
+            && a.out.shape() == [tokens, hidden]
+            && a.out.strides() == [hidden, 1];
+
+        let buffer = if multicast_capable()? {
+            ALL_REDUCE_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+        match buffer.filter(|_| fits) {
+            Some(mut buffer) => {
+                let program = compute::module(VOCAB_EMBEDDING_SOURCE, &[])?;
+                let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let ids_dtype = crate::triton::native_dtype_code(a.ids.dtype());
+                let table_dtype = crate::triton::native_dtype_code(a.table.dtype());
+                let out_dtype = crate::triton::native_dtype_code(a.out.dtype());
+                collective::launch(
+                    axis,
+                    &program,
+                    Grid::linear(1),
+                    &mut [
+                        Arg::Read(a.ids),
+                        Arg::Read(a.table),
+                        Arg::Write(a.out),
+                        Arg::Write(&mut buffer.unicast),
+                        Arg::Write(&mut buffer.multicast),
+                        Arg::Write(&mut buffer.local),
+                        Arg::from(region),
+                        Arg::from(local),
+                        Arg::from(buffer.rank),
+                        Arg::from(buffer.ranks),
+                        Arg::from(tokens),
+                        Arg::from(hidden),
+                        Arg::from(a.first),
+                        Arg::from(table_rows),
+                        Arg::from(a.vocab),
+                        Arg::from(ids_dtype),
+                        Arg::from(table_dtype),
+                        Arg::from(out_dtype),
+                    ],
+                )
+            }
+            None => {
+                if a.out.dtype() == a.table.dtype() {
+                    BuiltinEmbedding.launch(EmbeddingArgs {
+                        ids: a.ids,
+                        table: a.table,
+                        first: a.first,
+                        out: a.out,
+                    })?;
+                } else {
+                    use layers::ops::TensorExt;
+                    let mut tmp = Tensor::temporary(&[tokens, hidden], a.table.dtype());
+                    BuiltinEmbedding.launch(EmbeddingArgs {
+                        ids: a.ids,
+                        table: a.table,
+                        first: a.first,
+                        out: &mut tmp,
+                    })?;
+                    let cast = tmp.to_dtype(a.out.dtype())?;
+                    copy(&cast, a.out)?;
+                }
+                BuiltinAllReduce.launch(AllReduceArgs {
+                    axis: a.axis,
+                    x: a.out,
+                })
+            }
+        }
+    }
+}
+
 struct BuiltinAllReduce;
 impl Kernel<AllReduce> for BuiltinAllReduce {
     fn launch(&self, a: AllReduceArgs<'_>) -> Result<()> {
@@ -1990,6 +2109,7 @@ pub(crate) fn register() {
     register::kernel::<Add>("", BuiltinAdd);
     register::kernel::<Cat>("", BuiltinCat);
     register::kernel::<Embedding>("", BuiltinEmbedding);
+    register::kernel::<VocabEmbedding>("", BuiltinVocabEmbedding);
     register::kernel::<Gemm>("", BuiltinGemm);
     register::kernel::<Mxfp8Gemm>("", BuiltinMxfp8Gemm);
     register::kernel::<IndexSelect>("", BuiltinIndexSelect);

@@ -20,7 +20,8 @@ use crate::ops::{
     RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, RopeKvStage,
     RopeKvStageArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample,
     SampleArgs, SiluAndMul, SiluAndMulArgs, StagedAttention, StagedAttentionArgs, TensorExt,
-    VALUES, VocabUnpad, VocabUnpadArgs, activation, concat, made,
+    VALUES, VocabEmbedding, VocabEmbeddingArgs, VocabUnpad, VocabUnpadArgs, activation, concat,
+    made,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -95,6 +96,7 @@ pub fn symmetric_staging_or_temp(
 pub struct Embedding {
     table: Tensor,
     first: usize,
+    vocab: usize,
     split: bool,
 }
 
@@ -106,6 +108,7 @@ impl Embedding {
                 .at("weight")
                 .tensor(&[vocabulary, width], Parallel::None)?,
             first: 0,
+            vocab: vocabulary,
             split: false,
         })
     }
@@ -130,6 +133,7 @@ impl Embedding {
         Ok(Self {
             table,
             first: rows.start,
+            vocab: vocabulary,
             split: split.parts > 1,
         })
     }
@@ -150,10 +154,23 @@ impl Embedding {
         self.forward_as(ids, self.table.dtype())
     }
 
-    /// The rows of `ids`, `[tokens, width]` in `dtype`, casting this rank's non-zero vocabulary
-    /// shard before the all-reduce when `dtype` differs from the table's type (bit-exact because
-    /// every non-owning rank contributes exact zeros).
+    /// The rows of `ids`, `[tokens, width]` in `dtype`, broadcasting each token's row directly
+    /// from its single owning vocabulary shard when split (bit-exact with local lookup + optional
+    /// cast + all-reduce).
     pub fn forward_as(&self, ids: &Tensor, dtype: DType) -> Result<Tensor> {
+        if self.split {
+            let mut out = Tensor::temporary(&[ids.len(), self.table.width()], dtype);
+            call::<VocabEmbedding>(VocabEmbeddingArgs {
+                axis: Axis::Tensor.code() as usize,
+                ids,
+                table: &self.table,
+                first: self.first,
+                vocab: self.vocab,
+                out: &mut out,
+            })?;
+            return Ok(out);
+        }
+
         let mut out = Tensor::temporary(&[ids.len(), self.table.width()], self.table.dtype());
 
         call::<EmbeddingOp>(EmbeddingArgs {
@@ -165,13 +182,6 @@ impl Embedding {
 
         if dtype != self.table.dtype() {
             out = out.to_dtype(dtype)?;
-        }
-
-        if self.split {
-            call::<AllReduce>(AllReduceArgs {
-                axis: Axis::Tensor.code() as usize,
-                x: &mut out,
-            })?;
         }
         Ok(out)
     }

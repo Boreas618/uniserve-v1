@@ -630,8 +630,16 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
         const int64_t slot64 = static_cast<int64_t>(raw_slot);
         if (raw_slot != 0xffffffffu && slot64 < num_pages * static_cast<int64_t>(page)) {
             const int32_t kv_h = head_idx - q_heads;
-            const int64_t page_of = slot64 / page;
-            const int64_t offset_of = slot64 - page_of * page;
+            int64_t page_of;
+            int64_t offset_of;
+            if ((page & (page - 1)) == 0) {
+                const int32_t page_shift = __ffs(page) - 1;
+                page_of = slot64 >> page_shift;
+                offset_of = slot64 & (static_cast<int64_t>(page) - 1);
+            } else {
+                page_of = slot64 / page;
+                offset_of = slot64 - page_of * page;
+            }
             const int64_t cache_off = page_of * cache_page_stride +
                                       offset_of * cache_pos_stride +
                                       static_cast<int64_t>(kv_h) * cache_head_stride;

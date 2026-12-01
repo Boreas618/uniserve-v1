@@ -172,110 +172,31 @@ __device__ __forceinline__ void copy_u4_256(
 }
 
 template <bool kBf16>
-__device__ __forceinline__ void twoshot_pipe2_512(
+__device__ __forceinline__ void twoshot_reduce_broadcast_512(
     void* mc_buf, int64_t r_base, int64_t r_end, int32_t bid, int32_t tid, int32_t act) {
   constexpr int kThreads = 512;
-  constexpr int kU = 4;
-  const int64_t r_len = r_end - r_base;
-  if (bid >= act || r_len <= 0) {
+  if (bid >= act) {
     return;
   }
-  const int64_t per_cta =
-      (((r_len + static_cast<int64_t>(act) - 1) / static_cast<int64_t>(act)) + 31LL) & ~31LL;
-  const int64_t c_start = r_base + static_cast<int64_t>(bid) * per_cta;
-  if (c_start >= r_end) {
-    return;
-  }
-  const int64_t c_end = (c_start + per_cta < r_end) ? (c_start + per_cta) : r_end;
-  const int64_t step = static_cast<int64_t>(kU) * kThreads;
-  int64_t v = c_start + tid;
-
-  auto ld_op = [&](int64_t idx, uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+  const int64_t stride = static_cast<int64_t>(act) * kThreads;
+  for (int64_t v = r_base + static_cast<int64_t>(bid) * kThreads + tid; v < r_end; v += stride) {
     if constexpr (kBf16) {
-      uint32_t* p = reinterpret_cast<uint32_t*>(mc_buf) + idx * 4;
+      uint32_t* p = reinterpret_cast<uint32_t*>(mc_buf) + v * 4;
+      uint32_t a, b, c, d;
       asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
                    : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
                    : "l"(p));
+      asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                   ::"l"(p), "r"(a), "r"(b), "r"(c), "r"(d));
     } else {
-      float* p = reinterpret_cast<float*>(mc_buf) + idx * 4;
+      float* p = reinterpret_cast<float*>(mc_buf) + v * 4;
       float fa, fb, fc, fd;
       asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.f32 {%0,%1,%2,%3}, [%4];"
                    : "=f"(fa), "=f"(fb), "=f"(fc), "=f"(fd)
                    : "l"(p));
-      a = __float_as_uint(fa);
-      b = __float_as_uint(fb);
-      c = __float_as_uint(fc);
-      d = __float_as_uint(fd);
-    }
-  };
-  auto st_op = [&](int64_t idx, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    if constexpr (kBf16) {
-      uint32_t* p = reinterpret_cast<uint32_t*>(mc_buf) + idx * 4;
-      asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                   ::"l"(p), "r"(a), "r"(b), "r"(c), "r"(d));
-    } else {
-      float* p = reinterpret_cast<float*>(mc_buf) + idx * 4;
       asm volatile("multimem.st.relaxed.sys.global.v4.f32 [%0], {%1,%2,%3,%4};"
-                   ::"l"(p), "f"(__uint_as_float(a)), "f"(__uint_as_float(b)),
-                     "f"(__uint_as_float(c)), "f"(__uint_as_float(d)));
+                   ::"l"(p), "f"(fa), "f"(fb), "f"(fc), "f"(fd));
     }
-  };
-
-  if (v + static_cast<int64_t>(kU - 1) * kThreads < c_end) {
-    uint32_t a0[kU], b0[kU], c0[kU], d0[kU];
-    uint32_t a1[kU], b1[kU], c1[kU], d1[kU];
-#pragma unroll
-    for (int u = 0; u < kU; ++u) {
-      ld_op(v + u * kThreads, a0[u], b0[u], c0[u], d0[u]);
-    }
-    int64_t vp = v;
-    v += step;
-    for (; v + step + static_cast<int64_t>(kU - 1) * kThreads < c_end; v += 2 * step) {
-#pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        ld_op(v + u * kThreads, a1[u], b1[u], c1[u], d1[u]);
-      }
-#pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        st_op(vp + u * kThreads, a0[u], b0[u], c0[u], d0[u]);
-      }
-      vp = v;
-      const int64_t v2 = v + step;
-#pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        ld_op(v2 + u * kThreads, a0[u], b0[u], c0[u], d0[u]);
-      }
-#pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        st_op(vp + u * kThreads, a1[u], b1[u], c1[u], d1[u]);
-      }
-      vp = v2;
-    }
-    if (v + static_cast<int64_t>(kU - 1) * kThreads < c_end) {
-#pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        ld_op(v + u * kThreads, a1[u], b1[u], c1[u], d1[u]);
-      }
-#pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        st_op(vp + u * kThreads, a0[u], b0[u], c0[u], d0[u]);
-      }
-#pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        st_op(v + u * kThreads, a1[u], b1[u], c1[u], d1[u]);
-      }
-      v += step;
-    } else {
-#pragma unroll
-      for (int u = 0; u < kU; ++u) {
-        st_op(vp + u * kThreads, a0[u], b0[u], c0[u], d0[u]);
-      }
-    }
-  }
-  for (; v < c_end; v += kThreads) {
-    uint32_t a, b, c, d;
-    ld_op(v, a, b, c, d);
-    st_op(v, a, b, c, d);
   }
 }
 
@@ -432,9 +353,11 @@ __global__ void __launch_bounds__(512) evoserve_ar_twoshot(
     uint64_t* mc_flag,
     uint64_t* local_flag,
     uint64_t* state_ptr,
-    int64_t rank,
+    int64_t r_base,
+    int64_t r_end,
     int64_t nranks,
-    int64_t n_elems) {
+    int64_t n_elems,
+    int32_t act) {
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int64_t n_u4 = kBf16 ? (n_elems >> 3) : (n_elems >> 2);
@@ -460,21 +383,7 @@ __global__ void __launch_bounds__(512) evoserve_ar_twoshot(
       (seq * 2ULL - 1ULL) * static_cast<uint64_t>(gridDim.x),
       (seq * 2ULL - 1ULL) * static_cast<uint64_t>(nranks));
 
-  const int64_t r_base = (rank * n_u4) / nranks;
-  const int64_t r_end = ((rank + 1) * n_u4) / nranks;
-  const int64_t r_len = r_end - r_base;
-  int32_t act = static_cast<int32_t>(r_len / (3LL * 4LL * 512LL));
-  if (act < 8) {
-    act = 8;
-  }
-  if (act > 16) {
-    act = 16;
-  }
-  if (act > static_cast<int32_t>(gridDim.x)) {
-    act = static_cast<int32_t>(gridDim.x);
-  }
-
-  twoshot_pipe2_512<kBf16>(mc_buf, r_base, r_end, bid, tid, act);
+  twoshot_reduce_broadcast_512<kBf16>(mc_buf, r_base, r_end, bid, tid, act);
 
   const uint64_t arrive_inc2 =
       (bid == 0) ? (static_cast<uint64_t>(static_cast<int32_t>(gridDim.x) - act) + 1ULL) : 1ULL;
@@ -616,12 +525,29 @@ int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
   for (int64_t offset_elems = 0; offset_elems < call->count; offset_elems += chunk_elems) {
     const int64_t this_elems =
         call->count - offset_elems < chunk_elems ? call->count - offset_elems : chunk_elems;
+    const int64_t n_u4 = is_bf16 ? (this_elems >> 3) : (this_elems >> 2);
+    const int64_t r_base = (call->rank * n_u4) / call->ranks;
+    const int64_t r_end = ((call->rank + 1) * n_u4) / call->ranks;
+    const int64_t max_len = (n_u4 + call->ranks - 1) / call->ranks;
+    const int64_t waves = (max_len + kThreads - 1) / kThreads;
+    const int32_t max_act = 64 < grid ? 64 : grid;
+    int32_t act = 1;
+    if (waves > 0) {
+      const int64_t passes = (waves + max_act - 1) / max_act;
+      act = static_cast<int32_t>((waves + passes - 1) / passes);
+      if (act < 1) {
+        act = 1;
+      }
+      if (act > max_act) {
+        act = max_act;
+      }
+    }
     const int64_t byte_offset = offset_elems * elem_bytes;
     char* slice = static_cast<char*>(call->x) + byte_offset;
     cudaError_t status = launch_pdl(
         kernel, grid, stream, static_cast<const void*>(slice), static_cast<void*>(slice),
         static_cast<void*>(uc + kTwoShotOffset), static_cast<void*>(mc + kTwoShotOffset),
-        mc_flag, uc_flag, state, call->rank, call->ranks, this_elems);
+        mc_flag, uc_flag, state, r_base, r_end, call->ranks, this_elems, act);
     if (status != cudaSuccess) {
       return refuse(call, cudaGetErrorString(status));
     }
