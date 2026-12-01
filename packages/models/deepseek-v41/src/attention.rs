@@ -609,7 +609,7 @@ impl Attention {
             drop(projections);
             if sm100
                 && dim == 512
-                && tokens >= 128
+                && tokens >= 64
                 && heads == 16
                 && sel.width() == 512
                 && rotation.freq.len() == 32
@@ -692,7 +692,7 @@ impl Attention {
             };
             let prededup = match (fuse_rope_q, source, dedup.as_ref()) {
                 (true, Some(s), Some((d_ratio, d_window, meta, upack)))
-                    if tokens >= 128
+                    if tokens >= 64
                         && heads == 16
                         && list.width() == 512
                         && *d_ratio == s.ratio

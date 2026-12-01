@@ -210,6 +210,30 @@ def compile(request):
         )
         return
 
+    if kernel == "attend_h16_lean_cuda":
+        unit = cuda.Unit(
+            source=source,
+            standard="c++20",
+            definitions={
+                **base_defs,
+                "EVOSERVE_KERNEL_ATTEND_H16_LEAN": 1,
+            },
+        )
+        signature = _attend_signature(fuse_quant, rope_q, False)
+        cuda.cubin(
+            request,
+            unit,
+            cuda.Kernel(
+                "dsv41_attend_h16_lean_cuda",
+                16,
+                signature,
+                shared=95232,
+                pdl=True,
+                constant=_constant(signature),
+            ),
+        )
+        return
+
     if kernel == "dedup_selection_g4_cuda":
         unit = cuda.Unit(
             source=source,
@@ -304,7 +328,7 @@ def compile(request):
                     if is_tok
                     else "dsv41_attend_reduce_inv_quant_cuda"
                 ),
-                16 if is_tok else 2,
+                16 if is_tok else 4,
                 signature,
                 shared=0,
                 pdl=True,
