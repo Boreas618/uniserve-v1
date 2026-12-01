@@ -30,6 +30,12 @@ def compile(request):
             "ranks": "i64",
             "count": "i64",
             "dtype": "i64",
+            "bt_unicast": "*u8",
+            "bt_multicast": "*u8",
+            "bt_peers": "*u8",
+            "bt_local": "*u8",
+            "bt_region_bytes": "i64",
+            "bt_local_bytes": "i64",
         },
         "error_bytes": 512,
     }
