@@ -31,8 +31,7 @@ use layers::ops::{
     INDEX_KEYS, KEYS, KvWrite, KvWriteArgs, PackDenseTiles, PackDenseTilesArgs, PackExperts,
     PackExpertsArgs, PackStreamGates, PackStreamGatesArgs, RING_KEYS, RING_POSITIONS,
     SPARSE_GATE_RANK, SPARSE_GATE_ROWS, SPARSE_HIDDEN, SPARSE_PROJECTION_ROWS, SPARSE_STREAMS,
-    SparseLayer, SparseLayerArgs, SparseLayerAttention, SparseLayerAttentionArgs, TensorExt,
-    VALUES, concat,
+    SparseLayer, SparseLayerArgs, SparseLayerAttention, SparseLayerAttentionArgs, VALUES,
 };
 
 /// The module: its build module, its translation units and every file they include.
@@ -455,16 +454,6 @@ fn splits_of(rows: usize) -> usize {
     }
 }
 
-/// A step's input `[tokens, columns]` padded with zero rows to `rows`: the four-row kernels read
-/// four rows, and a padding row's results are no token's.
-fn padded(input: &Tensor, rows: usize) -> Result<Tensor> {
-    if input.len() == rows {
-        return input.narrow(0, 0, rows);
-    }
-    let zeros = input.zeros_on(&[rows - input.len(), input.width()], input.dtype())?;
-    concat(&[&input.contiguous()?, &zeros], 0)
-}
-
 /// The shared inputs of the attention and hyper-connection stages of [`SparseLayer`] and
 /// [`SparseAttention`].
 struct AttentionInputs<'a> {
@@ -710,26 +699,22 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         false => 4,
     };
 
-    // The attention block's hyper-connection.
-    let hidden = padded(a.hidden, rows)?;
-    let pending_padded = match has_pending {
-        true => Some((padded(a.block_output, rows)?, padded(a.logits, rows)?)),
-        false => None,
-    };
+    // The attention block's hyper-connection: `combine_norm_vector_kernel` handles `row >= tokens`
+    // by zeroing the padded output rows without reading past `tokens`, so `hidden`, `block_output`,
+    // and `logits` need no upfront zero-padding copies.
     let mut attention = Hyper::new(rows);
     hyper(
         &module,
         at,
         &HyperInputs {
-            hidden: &hidden,
-            pending: pending_padded.as_ref().map(|(b, l)| (b, l)),
+            hidden: a.hidden,
+            pending: has_pending.then_some((a.block_output, a.logits)),
             norm: a.attention_norm,
             down: a.attention_down,
             up_tiles: a.attention_up_tiles,
         },
         &mut attention,
     )?;
-    drop((hidden, pending_padded));
 
     // The dense projection, then the queries, the staged keys and values, the index keys and
     // the ring.
