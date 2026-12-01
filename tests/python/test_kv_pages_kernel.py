@@ -193,9 +193,16 @@ def launch_write(
     value: torch.Tensor,
     slots: torch.Tensor,
     flags: torch.Tensor,
+    scales: torch.Tensor | None = None,
+    unit_fp8: bool = False,
 ) -> None:
     tokens = key.shape[0]
     tile = 64
+    scale_buf = (
+        scales
+        if scales is not None
+        else torch.empty(1, dtype=torch.float32, device=key.device)
+    )
     write._kv_write_kernel[(tokens, -(-KV_HEADS * HEAD_DIM // tile), 1)](
         key,
         value,
@@ -204,6 +211,8 @@ def launch_write(
         slots,
         flags,
         flags,
+        scale_buf,
+        scale_buf,
         tokens,
         key.stride(0),
         value.stride(0),
@@ -214,6 +223,7 @@ def launch_write(
         HEAD_DIM,
         TILE=tile,
         PDL=False,
+        UNIT_FP8=unit_fp8,
     )
 
 
@@ -746,3 +756,136 @@ def test_index_put_places_rows_by_block_and_group_in_a_strided_view(
     torch.cuda.synchronize()
 
     assert torch.equal(arena, expected)
+
+
+def test_unit_fp8_write_clamps_sets_unit_scales_and_matches_triton_read(
+    write: ModuleType,
+    paged: ModuleType,
+) -> None:
+    arena = Arena(count=12, dtype=torch.float8_e4m3fn)
+    rows, max_pages = 2, 3
+    tables = layer_tables(arena, rows, max_pages, seed=11)
+    lengths, counts = [20, 5], [20, 5]
+    tokens = sum(counts)
+    generator = torch.Generator(device="cuda").manual_seed(13)
+    key = (
+        torch.randn(
+            tokens, KV_HEADS, HEAD_DIM, device="cuda", generator=generator
+        )
+        * 2.0
+    ).to(torch.bfloat16)
+    value = (
+        torch.randn(
+            tokens, KV_HEADS, HEAD_DIM, device="cuda", generator=generator
+        )
+        * 2.0
+    ).to(torch.bfloat16)
+    # Out-of-range magnitudes must clamp to [-448, 448] without NaNs.
+    key[0, 0, 0] = 600.0
+    value[0, 0, 1] = -700.0
+
+    slots = slots_of(tables[0], lengths, counts)
+    flags = torch.zeros(arena.keys.shape[0], dtype=torch.uint8, device="cuda")
+    key_scales = torch.zeros(
+        arena.keys.shape[0], dtype=torch.float32, device="cuda"
+    )
+    val_scales = torch.zeros(
+        arena.keys.shape[0], dtype=torch.float32, device="cuda"
+    )
+    tile = 64
+    write._kv_write_kernel[(tokens, -(-KV_HEADS * HEAD_DIM // tile), 1)](
+        key,
+        value,
+        arena.keys,
+        arena.values,
+        as_i32(slots),
+        flags,
+        flags,
+        key_scales,
+        val_scales,
+        tokens,
+        key.stride(0),
+        value.stride(0),
+        PAGE,
+        arena.keys.shape[0],
+        arena.keys.stride(0),
+        KV_HEADS,
+        HEAD_DIM,
+        TILE=tile,
+        PDL=False,
+        UNIT_FP8=True,
+    )
+    torch.cuda.synchronize()
+
+    written_pages = {slot // PAGE for slot in slots}
+    assert set(flags.nonzero().flatten().tolist()) == written_pages
+    for page_idx in written_pages:
+        assert key_scales[page_idx].item() == 1.0
+        assert val_scales[page_idx].item() == 1.0
+
+    expected_k = key.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    expected_v = value.float().clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+    for t, slot in enumerate(slots):
+        p, off = slot // PAGE, slot % PAGE
+        assert torch.equal(
+            arena.keys[p, off].view(torch.uint8),
+            expected_k[t].view(torch.uint8),
+        )
+        assert torch.equal(
+            arena.values[p, off].view(torch.uint8),
+            expected_v[t].view(torch.uint8),
+        )
+
+    q_heads = KV_HEADS * 2
+    query = torch.randn(
+        rows, q_heads, HEAD_DIM, device="cuda", generator=generator
+    ).to(torch.bfloat16)
+    out = torch.empty_like(query)
+    scale = 1.0 / math.sqrt(HEAD_DIM)
+    paged._paged_attention_decode_kernel[(rows, q_heads)](
+        out,
+        query,
+        arena.keys,
+        arena.values,
+        key_scales,
+        val_scales,
+        as_i32([e for row in tables[0] for e in row]).reshape(rows, max_pages),
+        as_i32(lengths),
+        query.stride(0),
+        query.stride(1),
+        query.stride(2),
+        arena.keys.stride(0),
+        arena.keys.stride(1),
+        arena.keys.stride(2),
+        arena.keys.stride(3),
+        arena.values.stride(0),
+        arena.values.stride(1),
+        arena.values.stride(2),
+        arena.values.stride(3),
+        out.stride(0),
+        out.stride(1),
+        out.stride(2),
+        max_pages,
+        PAGE,
+        scale,
+        HEAD_DIM=HEAD_DIM,
+        PAGE=PAGE,
+        GROUP=q_heads // KV_HEADS,
+        QUANTIZED=True,
+        OUT_BF16=True,
+        WINDOW=0,
+        num_warps=4,
+        num_stages=3,
+    )
+    torch.cuda.synchronize()
+    offset = 0
+    for r, length in enumerate(lengths):
+        k_ref = expected_k[offset : offset + length].float()
+        v_ref = expected_v[offset : offset + length].float()
+        offset += length
+        for h in range(q_heads):
+            kv_h = h // (q_heads // KV_HEADS)
+            scores = (query[r, h].float() @ k_ref[:, kv_h].T) * scale
+            probs = torch.softmax(scores, dim=-1)
+            ref = (probs @ v_ref[:, kv_h]).to(torch.bfloat16)
+            torch.testing.assert_close(out[r, h], ref, atol=2e-2, rtol=2e-2)

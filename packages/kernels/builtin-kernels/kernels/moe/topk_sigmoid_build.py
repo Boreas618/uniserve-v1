@@ -44,5 +44,12 @@ def compile(request):
     cuda.cubin(
         request,
         unit,
-        cuda.Kernel("evoserve_topk_sigmoid", warps, signature, pdl=True),
+        cuda.Kernel(
+            "evoserve_topk_sigmoid",
+            warps,
+            signature,
+            pdl=True,
+            # The selection bias, a model parameter no kernel of a step writes.
+            constant=("bias",),
+        ),
     )

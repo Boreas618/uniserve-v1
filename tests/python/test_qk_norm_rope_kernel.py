@@ -197,3 +197,78 @@ def test_an_interleaved_call_turns_adjacent_channel_pairs(
 
     torch.testing.assert_close(query, expected_query.to(torch.bfloat16))
     torch.testing.assert_close(key, expected_key.to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("rotate", [False, True])
+def test_key_only_call_normalizes_keys_without_query(
+    kernels: ModuleType, rotate: bool
+) -> None:
+    tokens = 29
+    generator = torch.Generator(device="cuda").manual_seed(17)
+    fused_kv = (
+        3.0
+        * torch.randn(
+            tokens, 2 * K_HEADS * DIM, device="cuda", generator=generator
+        )
+    ).to(torch.bfloat16)
+    untouched_v = fused_kv[:, K_HEADS * DIM :].clone()
+    key = fused_kv[:, : K_HEADS * DIM].view(tokens, K_HEADS, DIM)
+    k_weight = torch.randn(DIM, device="cuda", generator=generator)
+
+    grid = (-(-tokens * K_HEADS // ROWS),)
+    if rotate:
+        positions = torch.arange(tokens, device="cuda").float() * 41.0
+        frequencies = 10000.0 ** (
+            -torch.arange(0, DIM, 2, device="cuda").float() / DIM
+        )
+        angles = positions[:, None] * frequencies[None, :]
+        cos, sin = angles.cos().contiguous(), angles.sin().contiguous()
+        expected_key = _turned_pairs(
+            _normed(key, k_weight, False), cos, sin
+        ).to(torch.bfloat16)
+        kernels._qk_norm_rope_inplace_kernel[grid](
+            None,
+            key,
+            None,
+            k_weight,
+            cos,
+            sin,
+            tokens,
+            0,
+            fused_kv.stride(0),
+            EPS,
+            Q_HEADS=0,
+            K_HEADS=K_HEADS,
+            DIM=DIM,
+            ROTATED=DIM,
+            PAIRS=DIM // 2,
+            ROWS=ROWS,
+            INTERLEAVED=True,
+            AFFINE=True,
+            CENTRED=False,
+            PDL=True,
+            num_warps=4,
+        )
+    else:
+        expected_key = _normed(key, k_weight, False).to(torch.bfloat16)
+        kernels._qk_norm_inplace_kernel[grid](
+            None,
+            key,
+            None,
+            k_weight,
+            tokens,
+            0,
+            fused_kv.stride(0),
+            EPS,
+            Q_HEADS=0,
+            K_HEADS=K_HEADS,
+            DIM=DIM,
+            ROWS=ROWS,
+            CENTRED=False,
+            PDL=True,
+            num_warps=4,
+        )
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(key, expected_key)
+    assert torch.equal(fused_kv[:, K_HEADS * DIM :], untouched_v)

@@ -277,7 +277,7 @@ impl TextEncoder {
             .reshape(&[tokens, kv_heads, head_dim])?;
 
         call::<QkNormRope>(QkNormRopeArgs {
-            query: &mut query,
+            query: Some(&mut query),
             key: &mut key,
             query_weight: attention.query_norm.weight(),
             key_weight: attention.key_norm.weight(),

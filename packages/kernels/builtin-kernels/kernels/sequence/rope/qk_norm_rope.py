@@ -211,36 +211,14 @@ def _norm_rope(
     spreads its heads over the device instead of traversing them in one program.
     """
     program = tl.program_id(0).to(tl.int64)
-    query_rows = tokens * Q_HEADS
-    query_programs = tl.cdiv(query_rows, ROWS)
-    if program < query_programs:
-        _turned_rows(
-            query_ptr,
-            q_weight_ptr,
-            cosine_ptr,
-            sine_ptr,
-            q_out_ptr,
-            program * ROWS,
-            query_rows,
-            q_token_stride,
-            Q_HEADS,
-            DIM,
-            ROTATED,
-            PAIRS,
-            ROWS,
-            INTERLEAVED,
-            AFFINE,
-            CENTRED,
-            epsilon,
-        )
-    else:
+    if Q_HEADS == 0:
         _turned_rows(
             key_ptr,
             k_weight_ptr,
             cosine_ptr,
             sine_ptr,
             k_out_ptr,
-            (program - query_programs) * ROWS,
+            program * ROWS,
             tokens * K_HEADS,
             k_token_stride,
             K_HEADS,
@@ -253,6 +231,49 @@ def _norm_rope(
             CENTRED,
             epsilon,
         )
+    else:
+        query_rows = tokens * Q_HEADS
+        query_programs = tl.cdiv(query_rows, ROWS)
+        if program < query_programs:
+            _turned_rows(
+                query_ptr,
+                q_weight_ptr,
+                cosine_ptr,
+                sine_ptr,
+                q_out_ptr,
+                program * ROWS,
+                query_rows,
+                q_token_stride,
+                Q_HEADS,
+                DIM,
+                ROTATED,
+                PAIRS,
+                ROWS,
+                INTERLEAVED,
+                AFFINE,
+                CENTRED,
+                epsilon,
+            )
+        else:
+            _turned_rows(
+                key_ptr,
+                k_weight_ptr,
+                cosine_ptr,
+                sine_ptr,
+                k_out_ptr,
+                (program - query_programs) * ROWS,
+                tokens * K_HEADS,
+                k_token_stride,
+                K_HEADS,
+                DIM,
+                ROTATED,
+                PAIRS,
+                ROWS,
+                INTERLEAVED,
+                AFFINE,
+                CENTRED,
+                epsilon,
+            )
 
 
 @triton.jit
@@ -588,26 +609,11 @@ def _qk_norm_inplace_kernel(
     """
     dependent_launch.prologue(PDL)
     program = tl.program_id(0).to(tl.int64)
-    query_rows = tokens * Q_HEADS
-    query_programs = tl.cdiv(query_rows, ROWS)
-    if program < query_programs:
-        _normed_rows(
-            query_ptr,
-            q_weight_ptr,
-            program * ROWS,
-            query_rows,
-            q_token_stride,
-            Q_HEADS,
-            DIM,
-            ROWS,
-            CENTRED,
-            epsilon,
-        )
-    else:
+    if Q_HEADS == 0:
         _normed_rows(
             key_ptr,
             k_weight_ptr,
-            (program - query_programs) * ROWS,
+            program * ROWS,
             tokens * K_HEADS,
             k_token_stride,
             K_HEADS,
@@ -616,6 +622,35 @@ def _qk_norm_inplace_kernel(
             CENTRED,
             epsilon,
         )
+    else:
+        query_rows = tokens * Q_HEADS
+        query_programs = tl.cdiv(query_rows, ROWS)
+        if program < query_programs:
+            _normed_rows(
+                query_ptr,
+                q_weight_ptr,
+                program * ROWS,
+                query_rows,
+                q_token_stride,
+                Q_HEADS,
+                DIM,
+                ROWS,
+                CENTRED,
+                epsilon,
+            )
+        else:
+            _normed_rows(
+                key_ptr,
+                k_weight_ptr,
+                (program - query_programs) * ROWS,
+                tokens * K_HEADS,
+                k_token_stride,
+                K_HEADS,
+                DIM,
+                ROWS,
+                CENTRED,
+                epsilon,
+            )
 
 
 @triton.jit
