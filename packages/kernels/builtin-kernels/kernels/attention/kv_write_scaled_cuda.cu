@@ -63,6 +63,16 @@ __device__ __forceinline__ int64_t warp_max_i64(int64_t v) {
   return v;
 }
 
+__device__ __forceinline__ uint32_t reencode_lut_u32(
+    uint32_t packed,
+    const uint8_t* __restrict__ lut) {
+  const uint32_t b0 = lut[packed & 0xffu];
+  const uint32_t b1 = lut[(packed >> 8) & 0xffu];
+  const uint32_t b2 = lut[(packed >> 16) & 0xffu];
+  const uint32_t b3 = lut[packed >> 24];
+  return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
 template <typename T>
 __device__ __forceinline__ void kv_write_scaled_impl(
     const T* key_src,
@@ -102,10 +112,16 @@ __device__ __forceinline__ void kv_write_scaled_impl(
   const int64_t pages = is_value ? value_pages : key_pages;
   const int64_t page_stride = is_value ? value_page_stride : key_page_stride;
   const int64_t max_slot = pages * static_cast<int64_t>(page);
+  const bool pow2_page = (page > 0) && ((page & (page - 1)) == 0);
+  const int page_shift = pow2_page ? (__ffs(page) - 1) : 0;
+  auto slot_to_page = [&](int64_t s) __attribute__((always_inline)) -> int64_t {
+    return pow2_page ? (s >> page_shift) : (s / page);
+  };
 
   __shared__ int64_t s_last[8];
   __shared__ float s_max[8];
   __shared__ uint32_t s_hit_mask;
+  __shared__ uint8_t s_lut[256];
 
   bool is_owner = false;
   int64_t page_of = -1;
@@ -113,11 +129,11 @@ __device__ __forceinline__ void kv_write_scaled_impl(
   if (token < tokens && page > 0) {
     const int64_t slot = static_cast<int64_t>(slots[token]);
     if (slot >= 0 && slot < max_slot) {
-      page_of = slot / page;
+      page_of = slot_to_page(slot);
       bool prev_same = false;
       if (token > 0) {
         const int64_t prev = static_cast<int64_t>(slots[token - 1]);
-        prev_same = (prev >= 0 && prev < max_slot && (prev / page) == page_of);
+        prev_same = (prev >= 0 && prev < max_slot && slot_to_page(prev) == page_of);
       }
       if (!prev_same) {
         // Confirm no earlier token in `[0, token)` targets `page_of` in parallel across all 256
@@ -125,7 +141,7 @@ __device__ __forceinline__ void kv_write_scaled_impl(
         bool earlier_hit = false;
         for (int64_t i = tid; i < token; i += 256) {
           const int64_t oi = static_cast<int64_t>(slots[i]);
-          if (oi >= 0 && oi < max_slot && (oi / page) == page_of) {
+          if (oi >= 0 && oi < max_slot && slot_to_page(oi) == page_of) {
             earlier_hit = true;
             break;
           }
@@ -136,17 +152,27 @@ __device__ __forceinline__ void kv_write_scaled_impl(
   }
 
   if (is_owner) {
-    // Locate the last token targeting `page_of` in `[token, tokens)` in parallel.
+    // Locate the last token targeting `page_of` in `[token, tokens)` and simultaneously collect
+    // warp 0's 32-token hit ballot for the decode/verify fast path in a single CTA barrier.
     int64_t local_last = token;
+    bool hit0 = false;
     for (int64_t i = token + tid; i < tokens; i += 256) {
       const int64_t oi = static_cast<int64_t>(slots[i]);
-      if (oi >= 0 && oi < max_slot && (oi / page) == page_of) {
+      const bool hit = (oi >= 0 && oi < max_slot && slot_to_page(oi) == page_of);
+      if (hit) {
         local_last = i;
       }
+      if (warp == 0 && i == token + lane) {
+        hit0 = hit;
+      }
     }
+    const uint32_t mask0 = (warp == 0) ? __ballot_sync(0xffffffffu, hit0) : 0u;
     const int64_t wlast = warp_max_i64(local_last);
     if (lane == 0) {
       s_last[warp] = wlast;
+      if (warp == 0) {
+        s_hit_mask = mask0;
+      }
     }
     __syncthreads();
 
@@ -158,27 +184,10 @@ __device__ __forceinline__ void kv_write_scaled_impl(
       }
     }
 
-    // Fast path for decode/verify (`row_width <= 256`, span `< 32`, at most 4 tokens on this
-    // page): collect matching `(position, offset)` pairs in one warp ballot and keep each
-    // thread's incoming values in registers so `source` is read only once.
+    // Fast path for decode/verify (`row_width <= 256`, span `<= 32`, at most 4 tokens on this
+    // page): keep each thread's incoming values in registers so `source` is read only once.
     const int64_t span = last - token + 1;
-    uint32_t hit_mask = 0u;
-    if (span <= 32) {
-      if (warp == 0) {
-        bool hit = false;
-        if (lane < span) {
-          const int64_t oi = static_cast<int64_t>(slots[token + lane]);
-          hit = (oi >= 0 && oi < max_slot && (oi / page) == page_of);
-        }
-        const uint32_t mask = __ballot_sync(0xffffffffu, hit);
-        if (lane == 0) {
-          s_hit_mask = mask;
-        }
-      }
-      __syncthreads();
-      hit_mask = s_hit_mask;
-    }
-
+    const uint32_t hit_mask = (span <= 32) ? s_hit_mask : 0u;
     const int32_t fast_count = (span <= 32 && row_width <= 256) ? __popc(hit_mask) : 0;
     const bool use_fast = (fast_count >= 1 && fast_count <= 4);
 
@@ -204,7 +213,7 @@ __device__ __forceinline__ void kv_write_scaled_impl(
     } else {
       for (int64_t pos = token; pos <= last; ++pos) {
         const int64_t oi = static_cast<int64_t>(slots[pos]);
-        if (oi >= 0 && oi < max_slot && (oi / page) == page_of) {
+        if (oi >= 0 && oi < max_slot && slot_to_page(oi) == page_of) {
           const T* row_ptr = source + pos * source_row_stride;
           for (int32_t col = tid; col < row_width; col += 256) {
             local_max = fmaxf(local_max, fabsf(to_f32(row_ptr[col])));
@@ -233,30 +242,49 @@ __device__ __forceinline__ void kv_write_scaled_impl(
 
     const int64_t base = page_of * page_stride;
 
-    // 3. Re-encode existing rows of the page in parallel when the scale grew.
+    // 3. Re-encode existing rows of the page in parallel when the scale grew. Because E4M3 has
+    //    only 256 distinct byte encodings and the CTA has 256 threads, each thread evaluates one
+    //    exact `(decode_e4m3(b) * stored) / scale` lookup entry in SMEM, eliminating all per-byte
+    //    FP32 divisions in the page sweep while remaining bit-exact over all 256 byte values.
     if (flag != 0u && scale > stored) {
+      s_lut[tid] = encode_e4m3((decode_e4m3(static_cast<uint8_t>(tid)) * stored) / scale);
+      __syncthreads();
+
+      const bool zero_identity = (s_lut[0] == 0u);
       const int64_t total_elems = static_cast<int64_t>(page) * row_width;
       uint8_t* page_ptr = cache + base;
-      if (((reinterpret_cast<uintptr_t>(page_ptr) & 3u) == 0u) && ((total_elems & 3) == 0)) {
+      if (((reinterpret_cast<uintptr_t>(page_ptr) & 15u) == 0u) && ((total_elems & 15) == 0)) {
+        uint4* page_u4 = reinterpret_cast<uint4*>(page_ptr);
+        const int64_t total_u4 = total_elems >> 4;
+        for (int64_t idx = tid; idx < total_u4; idx += 256) {
+          const uint4 z = page_u4[idx];
+          if (zero_identity && (z.x | z.y | z.z | z.w) == 0u) {
+            continue;
+          }
+          uint4 out;
+          out.x = reencode_lut_u32(z.x, s_lut);
+          out.y = reencode_lut_u32(z.y, s_lut);
+          out.z = reencode_lut_u32(z.z, s_lut);
+          out.w = reencode_lut_u32(z.w, s_lut);
+          page_u4[idx] = out;
+        }
+      } else if (((reinterpret_cast<uintptr_t>(page_ptr) & 3u) == 0u) && ((total_elems & 3) == 0)) {
         uint32_t* page_u32 = reinterpret_cast<uint32_t*>(page_ptr);
         const int64_t total_u32 = total_elems >> 2;
         for (int64_t idx = tid; idx < total_u32; idx += 256) {
           const uint32_t packed = page_u32[idx];
-          const float v0 = (decode_e4m3(static_cast<uint8_t>(packed & 0xffu)) * stored) / scale;
-          const float v1 =
-              (decode_e4m3(static_cast<uint8_t>((packed >> 8) & 0xffu)) * stored) / scale;
-          const float v2 =
-              (decode_e4m3(static_cast<uint8_t>((packed >> 16) & 0xffu)) * stored) / scale;
-          const float v3 =
-              (decode_e4m3(static_cast<uint8_t>((packed >> 24) & 0xffu)) * stored) / scale;
-          const uint16_t lo = encode_e4m3x2(v0, v1);
-          const uint16_t hi = encode_e4m3x2(v2, v3);
-          page_u32[idx] = static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+          if (zero_identity && packed == 0u) {
+            continue;
+          }
+          page_u32[idx] = reencode_lut_u32(packed, s_lut);
         }
       } else {
         for (int64_t idx = tid; idx < total_elems; idx += 256) {
-          const float decoded = decode_e4m3(page_ptr[idx]) * stored;
-          page_ptr[idx] = encode_e4m3(decoded / scale);
+          const uint8_t b = page_ptr[idx];
+          if (zero_identity && b == 0u) {
+            continue;
+          }
+          page_ptr[idx] = s_lut[b];
         }
       }
       __syncthreads();
@@ -273,7 +301,7 @@ __device__ __forceinline__ void kv_write_scaled_impl(
     } else {
       for (int64_t pos = token; pos <= last; ++pos) {
         const int64_t oi = static_cast<int64_t>(slots[pos]);
-        if (oi >= 0 && oi < max_slot && (oi / page) == page_of) {
+        if (oi >= 0 && oi < max_slot && slot_to_page(oi) == page_of) {
           const int64_t offset = oi - page_of * page;
           const T* row_ptr = source + pos * source_row_stride;
           uint8_t* dst_ptr = cache + base + offset * row_width;
