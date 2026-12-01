@@ -66,6 +66,16 @@ const ALL_REDUCE_BUFFER: Buffer = Buffer {
     local_bytes: 512,
 };
 
+/// `collective/all_reduce.cu`'s 3-ring zero-barrier BF16 buffer (`Fill::Bits16(0x8000)`):
+/// three 4 MiB Multimem Lamport 1-shot slots (`12 MiB`) + three 8 MiB peer-unicast BT 2-shot
+/// slots (`24 MiB`: `4 MiB` Stage-1 mailboxes + `4 MiB` Stage-2 multicast sums; payloads `> 4 MiB`
+/// stay on SHARP hardware `multimem.ld_reduce` two-shot) and `512 B` local sequence state.
+const ALL_REDUCE_BT_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_bt",
+    bytes: 36 * MIB,
+    local_bytes: 512,
+};
+
 /// `norm/all_reduce_add_rms_norm.cu`'s buffer: two 2 MiB one-shot slots, the 24 MiB two-shot
 /// window, three 8 MiB Lamport slots and the barrier flags; one-shot, two-shot and Lamport state.
 const ALL_REDUCE_ADD_RMS_NORM_BUFFER: Buffer = Buffer {
@@ -1279,27 +1289,67 @@ impl Kernel<AllReduce> for BuiltinAllReduce {
         } else {
             None
         };
+        let bt_buffer = if buffer.is_some() {
+            ALL_REDUCE_BT_BUFFER
+                .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+        } else {
+            None
+        };
         match buffer.filter(|_| dtype_code.is_some()) {
             Some(mut buffer) => {
                 let program = compute::module(ALL_REDUCE_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
-                collective::launch(
-                    axis,
-                    &program,
-                    Grid::linear(1),
-                    &mut [
-                        Arg::Write(a.x),
-                        Arg::Write(&mut buffer.unicast),
-                        Arg::Write(&mut buffer.multicast),
-                        Arg::Write(&mut buffer.local),
-                        Arg::from(region),
-                        Arg::from(local),
-                        Arg::from(buffer.rank),
-                        Arg::from(buffer.ranks),
-                        Arg::from(count),
-                        Arg::from(dtype_code.unwrap_or(0)),
-                    ],
-                )
+                match bt_buffer {
+                    Some(mut bt) => {
+                        let (bt_region, bt_local) = (bt.unicast.len(), bt.local.len());
+                        collective::launch(
+                            axis,
+                            &program,
+                            Grid::linear(1),
+                            &mut [
+                                Arg::Write(a.x),
+                                Arg::Write(&mut buffer.unicast),
+                                Arg::Write(&mut buffer.multicast),
+                                Arg::Write(&mut buffer.local),
+                                Arg::from(region),
+                                Arg::from(local),
+                                Arg::from(buffer.rank),
+                                Arg::from(buffer.ranks),
+                                Arg::from(count),
+                                Arg::from(dtype_code.unwrap_or(0)),
+                                Arg::Write(&mut bt.unicast),
+                                Arg::Write(&mut bt.multicast),
+                                Arg::Write(&mut bt.peers),
+                                Arg::Write(&mut bt.local),
+                                Arg::from(bt_region),
+                                Arg::from(bt_local),
+                            ],
+                        )
+                    }
+                    None => collective::launch(
+                        axis,
+                        &program,
+                        Grid::linear(1),
+                        &mut [
+                            Arg::Write(a.x),
+                            Arg::Write(&mut buffer.unicast),
+                            Arg::Write(&mut buffer.multicast),
+                            Arg::Write(&mut buffer.local),
+                            Arg::from(region),
+                            Arg::from(local),
+                            Arg::from(buffer.rank),
+                            Arg::from(buffer.ranks),
+                            Arg::from(count),
+                            Arg::from(dtype_code.unwrap_or(0)),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                        ],
+                    ),
+                }
             }
             None => collective::all_reduce(axis, a.x),
         }
