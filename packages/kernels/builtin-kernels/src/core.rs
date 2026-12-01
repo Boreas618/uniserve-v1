@@ -43,13 +43,16 @@ impl Buffer {
     /// The buffer on `axis` (`collective::symmetric`), `None` where the axis has no symmetric
     /// buffers.
     pub(crate) fn reserve(&self, axis: Axis) -> Result<Option<collective::Symmetric>> {
-        collective::symmetric(
-            axis,
-            self.name,
-            self.bytes,
-            self.local_bytes,
-            collective::Fill::Zero,
-        )
+        self.reserve_with(axis, collective::Fill::Zero)
+    }
+
+    /// Reserves this buffer on `axis` with an explicit initial fill pattern.
+    pub(crate) fn reserve_with(
+        &self,
+        axis: Axis,
+        fill: collective::Fill,
+    ) -> Result<Option<collective::Symmetric>> {
+        collective::symmetric(axis, self.name, self.bytes, self.local_bytes, fill)
     }
 }
 
@@ -78,6 +81,16 @@ const ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER: Buffer = Buffer {
     name: "builtin-kernels/all_reduce_gated_residual_norm",
     bytes: 40 * MIB + 384,
     local_bytes: 768,
+};
+
+/// `norm/all_reduce_gated_residual_norm.cu`'s 3-ring zero-barrier peer-unicast two-shot buffer
+/// (`Fill::Bits16(0x8000)`): three 36 MiB slots (`18 MiB` Stage-1 peer mailboxes + `18 MiB`
+/// Stage-2 multicast sums, covering full BS=64 FFN without chunking) and 256 B local sequence
+/// state.
+const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_gated_residual_norm_bt",
+    bytes: 108 * MIB,
+    local_bytes: 256,
 };
 
 /// `collective/all_reduce_argmax.cu`'s buffer: two 512 KiB key slots, three 512 KiB Lamport
@@ -1477,6 +1490,12 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
         } else {
             None
         };
+        let bt_buffer = if buffer.as_ref().is_some_and(|b| matches!(b.ranks, 2 | 4 | 8)) {
+            ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER
+                .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+        } else {
+            None
+        };
         match buffer.filter(|_| fits) {
             Some(mut buffer) => {
                 let program = compute::module(ALL_REDUCE_GATED_RESIDUAL_NORM_SOURCE, &[])?;
@@ -1491,6 +1510,29 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
                     Some(cap) => Arg::Write(cap),
                     None => Arg::from(0),
                 };
+                let mut bt_buffer = bt_buffer;
+                let (bt_uc, bt_mc, bt_peers, bt_local, bt_region, bt_local_bytes) =
+                    match bt_buffer.as_mut() {
+                        Some(bt) => {
+                            let (bt_r, bt_l) = (bt.unicast.len(), bt.local.len());
+                            (
+                                Arg::Write(&mut bt.unicast),
+                                Arg::Write(&mut bt.multicast),
+                                Arg::Write(&mut bt.peers),
+                                Arg::Write(&mut bt.local),
+                                Arg::from(bt_r),
+                                Arg::from(bt_l),
+                            )
+                        }
+                        None => (
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                        ),
+                    };
                 collective::launch(
                     axis,
                     &program,
@@ -1516,6 +1558,12 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
                         Arg::from(usize::from(has_shared)),
                         captured_arg,
                         Arg::from(captured_stride),
+                        bt_uc,
+                        bt_mc,
+                        bt_peers,
+                        bt_local,
+                        bt_region,
+                        bt_local_bytes,
                     ],
                 )
             }
