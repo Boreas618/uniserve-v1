@@ -12,9 +12,8 @@ use std::time::Duration;
 
 use tracing::warn;
 
-use super::bridge::{InFlightGuard, http_error_response};
 use super::choices::{ChoiceHandoff, Choices};
-use super::handoff::StreamHandoff;
+use super::handoff::{StreamHandoff, StreamPauser};
 use crate::clock;
 use crate::connections::ConnectionManager;
 use crate::leader::Leader;
@@ -214,6 +213,108 @@ impl ActiveStreams {
         };
         (handed, guard)
     }
+}
+
+impl StreamPauser for ActiveStreams {
+    fn pause<'a>(
+        self: Arc<Self>,
+        connections: &'a Arc<ConnectionManager>,
+    ) -> futures::future::BoxFuture<'a, (Vec<StreamHandoff>, Box<dyn Send + Sync>)> {
+        Box::pin(async move {
+            let (streams, guard) = self.pause_all(connections).await;
+            (streams, Box::new(guard) as Box<dyn Send + Sync>)
+        })
+    }
+}
+
+/// Unconditional in-flight compute-task tracker enforcing optional concurrency limits and
+/// signalling graceful shutdown once all active responder tasks finish.
+#[derive(Default)]
+pub(super) struct InFlightTracker {
+    count: std::sync::atomic::AtomicUsize,
+    drained: tokio::sync::Notify,
+}
+
+impl InFlightTracker {
+    pub(super) fn count(&self) -> usize {
+        self.count.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(super) fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<InFlightGuard> {
+        let mut current = self.count.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            if current >= limit {
+                return None;
+            }
+            match self.count.compare_exchange_weak(
+                current,
+                current + 1,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(InFlightGuard(Arc::clone(self))),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+
+    pub(super) fn acquire_unbounded(self: &Arc<Self>) -> InFlightGuard {
+        self.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        InFlightGuard(Arc::clone(self))
+    }
+
+    pub(super) async fn drained(&self) {
+        loop {
+            let notified = self.drained.notified();
+            if self.count() == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+pub(super) struct InFlightGuard(Arc<InFlightTracker>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self
+            .0
+            .count
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
+pub(super) fn http_error_response(
+    status: u16,
+    reason: &str,
+    code: &str,
+    message: &str,
+    retry_after_secs: Option<u64>,
+    close: bool,
+) -> Vec<u8> {
+    let body = serde_json::json!({
+        "error": {
+            "message": message,
+            "type": "server_error",
+            "param": serde_json::Value::Null,
+            "code": code,
+        }
+    })
+    .to_string();
+    let retry_hdr = retry_after_secs
+        .map(|secs| format!("retry-after: {secs}\r\n"))
+        .unwrap_or_default();
+    let close_hdr = if close { "connection: close\r\n" } else { "" };
+    format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{retry_hdr}{close_hdr}content-length: {}\r\n\r\n{body}",
+        body.len(),
+    )
+    .into_bytes()
 }
 
 /// Ends a response that cannot go on, whose request bytes were committed: a response whose head

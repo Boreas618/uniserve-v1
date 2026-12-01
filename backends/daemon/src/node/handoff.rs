@@ -106,13 +106,23 @@ fn monotonic_ns() -> u64 {
         .saturating_add(u64::try_from(ts.tv_nsec).unwrap_or(0))
 }
 
+/// Pauses active response streams during daemon `exec` once inbound accepts have drained and
+/// before outbound sockets flush; dropping the returned guard resumes paused streams if `exec`
+/// fails before replacing the process.
+pub(crate) trait StreamPauser: Send + Sync {
+    fn pause<'a>(
+        self: Arc<Self>,
+        connections: &'a Arc<ConnectionManager>,
+    ) -> futures::future::BoxFuture<'a, (Vec<StreamHandoff>, Box<dyn Send + Sync>)>;
+}
+
 /// Plain snapshot of the live node state passed into [`exec`].
 pub(crate) struct ExecContext {
     pub(crate) address: AdminConfig,
     pub(crate) deployment: String,
     pub(crate) instance: PathBuf,
     pub(crate) connections: Arc<ConnectionManager>,
-    pub(crate) active_streams: Arc<crate::node::responses::ActiveStreams>,
+    pub(crate) active_streams: Arc<dyn StreamPauser>,
     pub(crate) listeners: [(ListenerHandoff, Vec<OwnedFd>); 3],
     pub(crate) leader: Arc<Leader>,
     pub(crate) daemon: Arc<Mutex<Option<Daemon>>>,
@@ -892,7 +902,7 @@ pub(crate) async fn exec(
     let _driving = connections.stop_driving_accepts().await;
     // Pause in-flight compute streams at clean event boundaries while engines and sockets are
     // still live, then flush any outbound socket writes before freezing `Connections`.
-    let (streams, _streams_paused) = active_streams.pause_all(&connections).await;
+    let (streams, _streams_paused) = active_streams.pause(&connections).await;
     connections.flush_outbound().await;
     // Then the drivers of the running jobs, whose records go over with their streams.
     let jobs = leader.jobs().pause().await;

@@ -3,6 +3,7 @@
 
 mod derives;
 mod exec;
+mod exposures;
 mod kv_storage;
 mod ledger;
 mod moves;
@@ -21,21 +22,22 @@ use std::net::TcpListener;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use rustix::event::{PollFd, PollFlags, poll};
 
 use ::storage::protocol::{
     Allocation, Child, Claim, ClientMessage, ErrorKind, Event, Hello, Key, Location, Priority,
-    Refusal, Request, Response, Role, Scope, ServerMessage, StorageRecord, TaskStatus, Usage,
-    VERSIONS, Welcome,
+    Refusal, Request, Response, Role, ServerMessage, StorageRecord, TaskStatus, Usage, VERSIONS,
+    Welcome,
 };
 use evoserve_core::device_storage::{ProcIdentity, Refusal as LedgerRefusal};
-use service::{Connection, Endpoint, Endpoints, State};
+use service::{Connection, Endpoint};
 
 use crate::ClientId;
 use crate::child::{Children, Program};
+pub use crate::control::Control;
+use crate::control::{bind_tcp, drain, invalid, readiness, resource, stale_claim};
 use crate::{child, directory, memory};
 pub use exec::Handoff;
 use kv_storage::{KvStorage, Task};
@@ -44,69 +46,6 @@ pub use serve::{Rendering, Storage, list};
 use shoot::ShootDowns;
 
 type StorageId = u64;
-
-/// What the owner of a server's thread asks of its loop, and the descriptor that wakes it to
-/// read the ask: to stop, or to pass the server on across an exec.
-pub struct Control {
-    /// An eventfd: written when the owner asks, drained by the loop.
-    wake: OwnedFd,
-    stop: AtomicBool,
-    /// The exec asked for, with the settings the server serves with after it; taken by the loop.
-    exec: Mutex<Option<Option<::storage::Settings>>>,
-}
-
-impl Control {
-    /// A control that asks nothing yet.
-    ///
-    /// # Errors
-    ///
-    /// Fails when the eventfd cannot be created.
-    pub fn new() -> io::Result<Self> {
-        let wake = rustix::event::eventfd(
-            0,
-            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
-        )?;
-        Ok(Self {
-            wake,
-            stop: AtomicBool::new(false),
-            exec: Mutex::new(None),
-        })
-    }
-
-    /// The descriptor the loop waits on beside its clients.
-    fn wake(&self) -> BorrowedFd<'_> {
-        self.wake.as_fd()
-    }
-
-    /// Whether the owner asked the server to stop.
-    fn stopping(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
-    }
-
-    /// The exec the owner asked for since the last call, with the settings it names.
-    fn exec(&self) -> Option<Option<::storage::Settings>> {
-        service::lock(&self.exec).take()
-    }
-
-    /// Asks the server to stop.
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Release);
-        self.notify();
-    }
-
-    /// Asks the server to pass itself on across an exec, serving with `settings` after it, or
-    /// with its own when unset.
-    pub fn ask_exec(&self, settings: Option<::storage::Settings>) {
-        *service::lock(&self.exec) = Some(settings);
-        self.notify();
-    }
-
-    fn notify(&self) {
-        if let Err(error) = rustix::io::write(&self.wake, &1_u64.to_ne_bytes()) {
-            tracing::warn!(%error, "waking the storage server's thread failed");
-        }
-    }
-}
 
 struct Client {
     connection: Connection,
@@ -132,6 +71,27 @@ struct Client {
     challenge: Option<peers::Challenge>,
 }
 
+impl Client {
+    fn new(
+        connection: Connection,
+        pid: i32,
+        pidfd: Option<Arc<OwnedFd>>,
+        child: Option<Child>,
+    ) -> Self {
+        Self {
+            connection,
+            pid,
+            pidfd,
+            role: None,
+            version: 0,
+            child,
+            queue: VecDeque::new(),
+            held: false,
+            challenge: None,
+        }
+    }
+}
+
 /// What handling a request came to.
 enum Handling {
     Response(Response, Vec<Attachment>),
@@ -150,6 +110,12 @@ enum Handling {
     /// A response whose descriptors travel with it and are not the
     /// server's to keep: the queue pairs of a session.
     Descriptors(Response, Vec<OwnedFd>),
+}
+
+impl Handling {
+    fn ok(response: Response) -> Self {
+        Self::Response(response, Vec::new())
+    }
 }
 
 /// A descriptor that travels with a reply or an event.
@@ -536,20 +502,7 @@ impl Server {
             };
             let id = self.next_client;
             self.next_client += 1;
-            self.clients.insert(
-                id,
-                Client {
-                    connection,
-                    pid: 0,
-                    pidfd: None,
-                    role: None,
-                    version: 0,
-                    child: None,
-                    queue: VecDeque::new(),
-                    held: false,
-                    challenge: None,
-                },
-            );
+            self.clients.insert(id, Client::new(connection, 0, None, None));
         }
     }
 
@@ -575,17 +528,7 @@ impl Server {
             self.next_client += 1;
             self.clients.insert(
                 id,
-                Client {
-                    connection,
-                    pid: pid.cast_signed(),
-                    pidfd: Some(pidfd),
-                    role: None,
-                    version: 0,
-                    child: Some(child),
-                    queue: VecDeque::new(),
-                    held: false,
-                    challenge: None,
-                },
+                Client::new(connection, pid.cast_signed(), Some(pidfd), Some(child)),
             );
         }
     }
@@ -596,17 +539,12 @@ impl Server {
         let credentials = rustix::net::sockopt::socket_peercred(&stream)?;
         let pid = credentials.pid;
         let pidfd = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())?;
-        Ok(Client {
-            connection: Connection::new(stream)?,
-            pid: pid.as_raw_nonzero().get(),
-            pidfd: Some(Arc::new(pidfd)),
-            role: None,
-            version: 0,
-            child: None,
-            queue: VecDeque::new(),
-            held: false,
-            challenge: None,
-        })
+        Ok(Client::new(
+            Connection::new(stream)?,
+            pid.as_raw_nonzero().get(),
+            Some(Arc::new(pidfd)),
+            None,
+        ))
     }
 
     /// Read what a client sent and queue its requests. A client whose
@@ -876,7 +814,7 @@ impl Server {
                 Ok(Handling::Descriptors(reply, descriptors)) => {
                     let borrowed: Vec<BorrowedFd<'_>> =
                         descriptors.iter().map(AsFd::as_fd).collect();
-                    self.respond_with(id, request_id, reply, &borrowed);
+                    send_reply(&mut self.clients, id, request_id, reply, &borrowed);
                     self.send_events();
                 }
                 Ok(Handling::Exposing(exposing)) => {
@@ -923,17 +861,6 @@ impl Server {
         send_reply(&mut self.clients, id, request, reply, &descriptors);
     }
 
-    /// Send a reply with `descriptors`, in order.
-    fn respond_with(
-        &mut self,
-        id: ClientId,
-        request: u64,
-        reply: Response,
-        descriptors: &[BorrowedFd<'_>],
-    ) {
-        send_reply(&mut self.clients, id, request, reply, descriptors);
-    }
-
     /// Handle request `request` of client `id`. A request the ledger has wait for fences
     /// changes nothing and returns [`Handling::Wait`].
     fn handle(
@@ -950,19 +877,13 @@ impl Server {
             .clone()
             .ok_or_else(|| invalid("a request precedes the client's hello"))?;
         match (request, role) {
-            (Request::List, _) => Ok(Handling::Response(
-                Response::Listing(self.listing()),
-                Vec::new(),
-            )),
+            (Request::List, _) => Ok(Handling::ok(Response::Listing(self.listing()))),
             (Request::Weights { deployment }, role @ Role::Peer { .. }) => {
                 Self::peer_of(&role, deployment)?;
                 self.retained_weights(deployment)
             }
             (Request::Status, _) => match &self.readiness {
-                Some(readiness) => Ok(Handling::Response(
-                    Response::Status(Box::new(readiness.clone())),
-                    Vec::new(),
-                )),
+                Some(readiness) => Ok(Handling::ok(Response::Status(Box::new(readiness.clone())))),
                 None => Err(resource(io::Error::other("the server does not serve yet"))),
             },
             (Request::Claim { .. }, Role::Head { .. }) if !local => Err(invalid(
@@ -1210,14 +1131,11 @@ impl Server {
                     .as_deref()
                     .map(|deployment| self.transfers.totals(deployment))
                     .unwrap_or_default();
-                Ok(Handling::Response(
-                    Response::Usage(Usage {
-                        quotas,
-                        host: self.host_storage().map_err(resource)?,
-                        tasks,
-                    }),
-                    Vec::new(),
-                ))
+                Ok(Handling::ok(Response::Usage(Usage {
+                    quotas,
+                    host: self.host_storage().map_err(resource)?,
+                    tasks,
+                })))
             }
             (
                 Request::Quota {
@@ -1252,21 +1170,17 @@ impl Server {
                 reservations,
             ),
             (Request::Program { program }, Role::Head { .. }) => match program {
-                None => Ok(Handling::Response(
-                    Response::Programmed { start: None },
-                    Vec::new(),
-                )),
+                None => Ok(Handling::ok(Response::Programmed { start: None })),
                 Some(_) => Err(invalid("Storage Server executes no KV program packages")),
             },
-            (Request::ProgramRecords, Role::Head { .. }) => Ok(Handling::Response(
-                Response::ProgramRecords {
+            (Request::ProgramRecords, Role::Head { .. }) => {
+                Ok(Handling::ok(Response::ProgramRecords {
                     records: Vec::new(),
-                },
-                Vec::new(),
-            )),
+                }))
+            }
             (Request::Spans { since }, Role::Head { .. }) => {
                 let spans = service::span::spans_in(&service::span::records(), *since, None);
-                Ok(Handling::Response(Response::Spans { spans }, Vec::new()))
+                Ok(Handling::ok(Response::Spans { spans }))
             }
             (
                 Request::Holdings {
@@ -1279,7 +1193,7 @@ impl Server {
                 Self::peer_of(&role, deployment)?;
                 self.directory
                     .record(deployment, node.clone(), Some(id), tiers.clone());
-                Ok(Handling::Response(Response::Recorded, Vec::new()))
+                Ok(Handling::ok(Response::Recorded))
             }
             (Request::Hits { chains }, Role::Head { deployment, .. }) => {
                 if !self.directory.has_leader() && self.directory.needs_local_refresh() {
@@ -1292,7 +1206,7 @@ impl Server {
                 }
                 let shapes = self.sessions.deployment_shapes(&deployment);
                 let hits = self.directory.hits(&deployment, chains, &shapes);
-                Ok(Handling::Response(Response::Hits { hits }, Vec::new()))
+                Ok(Handling::ok(Response::Hits { hits }))
             }
             (request, Role::Worker { scope, epoch, .. }) => {
                 if !local {
@@ -1640,6 +1554,20 @@ impl Server {
             self.allocation_released(Allocation::Storage { storage });
             if let Some((connector, event)) = self.kv_storage.release(pool) {
                 self.events.push((connector, event, Vec::new()));
+            }
+        }
+    }
+
+    /// Frees the storages the ledger released: their descriptors close, the Transfer Server
+    /// unmaps each it was given once no task copies it, and releases the creating handle of
+    /// each it recorded a fabric handle of.
+    fn release_storages(&mut self, storages: &[StorageId]) {
+        for storage in storages {
+            if let Some(backing) = self.storages.remove(storage) {
+                self.allocation_released(Allocation::Storage { storage: *storage });
+                if backing.record.fabric.is_some() {
+                    self.storage_released(*storage);
+                }
             }
         }
     }
@@ -2048,36 +1976,6 @@ impl Server {
     }
 }
 
-/// Binds the TCP `endpoint` other hosts reach the server at (port 0 picks one).
-pub(super) fn bind_tcp(endpoint: &Endpoint) -> io::Result<TcpListener> {
-    match endpoint {
-        Endpoint::Tcp { host, port } => TcpListener::bind((host.as_str(), *port)),
-        Endpoint::Unix(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("other hosts reach a server over TCP, not at {endpoint}"),
-        )),
-    }
-}
-
-/// The readiness record of a server of this process on `socket`, accepting other hosts on
-/// `peer`, serving with `settings`.
-pub(super) fn readiness(
-    socket: &Path,
-    peer: Option<Endpoint>,
-    settings: &::storage::Settings,
-) -> ::storage::Readiness {
-    service::Readiness::of_process(
-        State::Serving,
-        None,
-        Endpoints {
-            storage: Some(Endpoint::unix(socket)),
-            peer,
-            ..Endpoints::default()
-        },
-        settings.clone(),
-    )
-}
-
 /// Send client `id` the reply to `request`, with `descriptors` in order.
 fn send_reply(
     clients: &mut BTreeMap<ClientId, Client>,
@@ -2096,27 +1994,4 @@ fn send_reply(
     if let Err(error) = client.connection.send_with(&message, descriptors) {
         tracing::warn!(pid = client.pid, %error, "a reply to a storage client failed");
     }
-}
-
-fn invalid(message: &str) -> (ErrorKind, String) {
-    (ErrorKind::Invalid, message.to_owned())
-}
-
-/// The refusal of a request of process `pid` of `scope`, whose claim is not its deployment's
-/// current one.
-fn stale_claim(pid: i32, scope: &Scope) -> (ErrorKind, String) {
-    (
-        ErrorKind::Invalid,
-        format!("process {pid} of {scope} belongs to a previous head of its deployment"),
-    )
-}
-
-fn resource(error: io::Error) -> (ErrorKind, String) {
-    (ErrorKind::Resource, error.to_string())
-}
-
-/// Read everything a wake descriptor holds.
-fn drain(wake: BorrowedFd<'_>) {
-    let mut buffer = [0_u8; 64];
-    while matches!(rustix::io::read(wake, &mut buffer), Ok(n) if n > 0) {}
 }

@@ -106,15 +106,16 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use storage::ServerSettings;
 use storage::protocol::{
-    BufferPoolListing, ErrorKind, Holding, Key, PageShape, Region, Response, RetainedWeights,
-    Segment, Span, UnitLayout, UnitRun,
+    BufferPoolListing, ErrorKind, Holding, Key, PageShape, Response, RetainedWeights, Segment,
+    Span, UnitLayout, UnitRun,
 };
 use storage::runtime::{Medium, Open, RequestId};
 
-use crate::Secrets;
 use super::{Handling, StorageId, invalid, resource};
 use crate::ClientId;
+use crate::Secrets;
 use crate::buffer_pool::{ClientId as PoolSession, NamedPage, NamedRun, QueueId, Revoke};
+use handoff::{PartHost, Place, one_of_each, part_shape, unit_key};
 use hosts::Here;
 use polling::HostPart;
 
@@ -127,10 +128,6 @@ const BLOCK_TOKENS: u16 = 64;
 
 /// A task of a pool: the session's queue pair and the request that started it.
 pub(super) type PoolTask = (QueueId, RequestId);
-
-/// Where a rank states the units of a device region lie: its deployment, the
-/// region, the device memory and the part (the rank's index in its group).
-type Place = (String, String, String, u32);
 
 /// A session: its deployment and its epoch.
 pub(super) type Session = (String, u64);
@@ -147,10 +144,6 @@ type Pages = (Vec<(Key, u32)>, Vec<usize>);
 /// A host region a session stated: the limit of its numbering, its bytes of
 /// a unit, summed over the parts, and the bytes of one part.
 type HostRegion = (u32, u64, u64);
-
-/// Where a part of a host region lies: its index, the endpoint of its host's
-/// Storage Server (none for this host) and its bytes of a unit.
-type PartHost = (u32, Option<String>, u64);
 
 /// Where the parts of a host region lie ([`Sessions::part_hosts`]): how many
 /// parts a unit has, and each part known.
@@ -495,21 +488,7 @@ impl Sessions {
     ///
     /// A region no session of the deployment stated, or a page that covers no whole units.
     pub(super) fn units(&self, deployment: &str, page: &NamedPage) -> Result<NamedRun, String> {
-        let (region, offset, bytes) = page;
-        let part = *self
-            .part_bytes
-            .get(&(deployment.to_owned(), region.clone()))
-            .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
-        let whole = part > 0 && offset % part == 0 && bytes % part == 0;
-        let first = u32::try_from(offset / part.max(1)).ok();
-        let count = u32::try_from(bytes / part.max(1)).ok();
-        match (whole, first, count) {
-            (true, Some(first), Some(count)) => Ok((region.clone(), first, count)),
-            _ => Err(format!(
-                "the page of {region} at byte {offset} of {bytes} bytes covers no whole units of \
-                 {part} bytes, which its ranks place"
-            )),
-        }
+        handoff::units(&self.part_bytes, deployment, page)
     }
 
     /// The units of the pages `pages` of `deployment`, in order ([`Self::units`]).
@@ -522,106 +501,20 @@ impl Sessions {
         deployment: &str,
         pages: &[NamedPage],
     ) -> Result<Vec<NamedRun>, String> {
-        pages
-            .iter()
-            .map(|page| self.units(deployment, page))
-            .collect()
+        handoff::runs(&self.part_bytes, deployment, pages)
     }
 
     /// The tensor byte ranges, on this host, of the pages `pages` of `deployment`'s regions in
     /// the memories `memories` (every memory that maps a region, for none named): per local rank
     /// of each, every field's bytes of the units the page covers, as `(tensor key, location,
-    /// first byte, end)` with bytes counted from the tensor's first. None when a page covers no
-    /// whole units ([`Self::units`]): the ranks place no bytes of it alone.
+    /// first byte, end)` with bytes counted from the tensor's first.
     pub(super) fn run_bytes(
         &self,
         deployment: &str,
         memories: &[String],
         pages: &[NamedPage],
     ) -> Vec<(Key, storage::Location, u64, u64)> {
-        let Ok(runs) = self.runs(deployment, pages) else {
-            return self.page_bytes(deployment, memories, pages);
-        };
-        let mut bytes = Vec::new();
-        for ((of, region, memory, _), rank) in &self.places {
-            if of != deployment
-                || rank.endpoint.is_some()
-                || !(memories.is_empty() || memories.iter().any(|named| named == memory))
-            {
-                continue;
-            }
-            for (named, first, count) in &runs {
-                if named != region {
-                    continue;
-                }
-                let end = first.saturating_add(*count);
-                for run in &rank.runs {
-                    let (from, to) = (
-                        (*first).max(run.first),
-                        end.min(run.first.saturating_add(run.count)),
-                    );
-                    if from >= to {
-                        continue;
-                    }
-                    let start = run.offset + u64::from(from - run.first) * run.bytes;
-                    let stop = start + u64::from(to - from) * run.bytes;
-                    bytes.push((run.key, run.location, start, stop));
-                }
-            }
-        }
-        bytes
-    }
-
-    /// [`Self::run_bytes`] of pages that lie inside units (an arena region's): per local rank
-    /// that maps each page's region in `memories`, the page's bytes in the rank's one field of
-    /// the region, unit by unit. A rank whose units hold several fields places no page's bytes.
-    fn page_bytes(
-        &self,
-        deployment: &str,
-        memories: &[String],
-        pages: &[NamedPage],
-    ) -> Vec<(Key, storage::Location, u64, u64)> {
-        let mut bytes = Vec::new();
-        for ((of, region, memory, _), rank) in &self.places {
-            if of != deployment
-                || rank.endpoint.is_some()
-                || !(memories.is_empty() || memories.iter().any(|named| named == memory))
-            {
-                continue;
-            }
-            let Some(field) = rank.runs.first().map(|run| run.field.as_str()) else {
-                continue;
-            };
-            if rank.runs.iter().any(|run| run.field != field) {
-                continue;
-            }
-            let runs = handoff::RunIndex::new(&rank.runs);
-            let Some(unit_bytes) = runs.unit_bytes(field).filter(|bytes| *bytes > 0) else {
-                continue;
-            };
-            for (named, offset, length) in pages {
-                if named != region {
-                    continue;
-                }
-                let mut done = 0;
-                while done < *length {
-                    let byte = offset + done;
-                    let within = byte % unit_bytes;
-                    let Some(run) = u32::try_from(byte / unit_bytes)
-                        .ok()
-                        .and_then(|unit| runs.find(field, unit).map(|run| (unit, run)))
-                    else {
-                        break;
-                    };
-                    let (unit, run) = run;
-                    let stretch = (length - done).min(run.bytes - within);
-                    let start = run.offset + u64::from(unit - run.first) * run.bytes + within;
-                    bytes.push((run.key, run.location, start, start + stretch));
-                    done += stretch;
-                }
-            }
-        }
-        bytes
+        handoff::run_bytes(&self.part_bytes, &self.places, deployment, memories, pages)
     }
 
     /// The head published `epoch` of `deployment`: its update is committed,
@@ -1875,11 +1768,7 @@ impl Sessions {
     /// The ranks of a deployment's memory that placed a region's units,
     /// by rank index, with where their units lie.
     fn ranks(&self, deployment: &str, region: &str, memory: &str) -> BTreeMap<u32, &handoff::Rank> {
-        self.places
-            .iter()
-            .filter(|((of, name, at, _), _)| of == deployment && name == region && at == memory)
-            .map(|((_, _, _, rank), placed)| (*rank, placed))
-            .collect()
+        handoff::ranks(&self.places, deployment, region, memory)
     }
 
     /// A pool's task starts: a transfer goes to the Transfer Servers of the
@@ -1902,7 +1791,8 @@ impl Sessions {
         let running = Running::new(session.clone(), task, keys);
         self.running.insert(number, running);
         let started = if copies.iter().all(|copy| copy.key.is_none()) {
-            self.transfer_blocks(&session, number, &copies)
+            handoff::transfer_blocks(&self.part_bytes, &self.places, &session.0, &copies)
+                .map(|tasks| self.prepare_transfer(&session, number, tasks))
         } else if copies.iter().all(|copy| copy.reads.is_empty()) {
             // Copies that read nothing are a prefetch's from the remote store.
             self.move_pages(&session, number, &copies, false, connector_connected)
@@ -1922,90 +1812,6 @@ impl Sessions {
                 None
             }
         }
-    }
-
-    /// Builds transfer spans across local and remote Transfer Servers for a pool task.
-    fn transfer_blocks(
-        &mut self,
-        session: &Session,
-        number: u64,
-        copies: &[polling::Copy],
-    ) -> Result<Option<Dispatch>, String> {
-        let deployment = session.0.as_str();
-        let mut tasks: BTreeMap<Option<String>, Vec<(Span, Here)>> = BTreeMap::new();
-        for polling::Copy {
-            reads,
-            writes,
-            from: (from, _),
-            to: (to, _),
-            ..
-        } in copies
-        {
-            let Some(to) = to.first() else {
-                // The slot row: memory of the ranks' own processes.
-                continue;
-            };
-            let (reads, writes) = (
-                self.runs(deployment, reads)?,
-                self.runs(deployment, writes)?,
-            );
-            for write in &writes {
-                let (region, first, count) = write;
-                let read = match (reads.iter().find(|read| *read == write), reads.as_slice()) {
-                    (Some(read), _) | (None, [read]) => read,
-                    _ => return Err(format!("no run the copy reads fills {region}'s")),
-                };
-                let (source_region, source_first, source_count) = read;
-                if source_count != count {
-                    return Err(format!(
-                        "{count} units of {region} would hold {source_count} of {source_region}"
-                    ));
-                }
-
-                // The content is read from a memory that holds it and whose
-                // ranks placed the region's units.
-                let destinations = self.ranks(deployment, region, to);
-                let source = from
-                    .iter()
-                    .map(|memory| (memory, self.ranks(deployment, source_region, memory)))
-                    .find(|(_, sources)| !sources.is_empty());
-                let Some((from, sources)) = source else {
-                    if destinations.is_empty() && read == write {
-                        continue;
-                    }
-                    return Err(format!(
-                        "no rank of a memory that holds {source_region}'s units placed them"
-                    ));
-                };
-                if destinations.is_empty() {
-                    return Err(format!("no rank of {to} placed the units of {region}"));
-                }
-                for (rank, destination) in destinations {
-                    let source = sources.get(&rank).ok_or_else(|| {
-                        format!("rank {rank} of {from} placed no unit of {source_region}")
-                    })?;
-                    let (source_at, at) = (&source.endpoint, &destination.endpoint);
-                    let firsts = (*source_first, *first);
-                    for mut span in spans(&source.runs, &destination.runs, firsts, *count)? {
-                        let here = match (source_at, at) {
-                            (source_at, at) if source_at == at => Here::Neither,
-                            // A media deployment's products cross hosts over NIXL.
-                            (Some(endpoint), _) => {
-                                span.source = Region::Remote {
-                                    endpoint: endpoint.clone(),
-                                    region: Box::new(span.source),
-                                    transport: evoserve::kv::Transport::Nixl,
-                                };
-                                Here::Neither
-                            }
-                            (None, _) => Here::Source(evoserve::kv::Transport::Nixl),
-                        };
-                        tasks.entry(at.clone()).or_default().push((span, here));
-                    }
-                }
-            }
-        }
-        Ok(self.prepare_transfer(session, number, tasks))
     }
 
     /// Records the waiting count for `tasks` and packages local/remote transfers into a
@@ -2164,106 +1970,4 @@ impl Sessions {
         }
         Some(*number)
     }
-}
-
-/// The key of unit `unit` of a block of `key` in the remote store: the
-/// block's key for its first unit, and a key derived from it for each other
-/// one, so that every unit is one object of the store.
-fn unit_key(key: &Key, unit: u32) -> Key {
-    if unit == 0 {
-        return *key;
-    }
-    let mut digest = storage::key::Digest::new(b"evoserve block unit");
-    digest.bytes(&key.0);
-    digest.number(u64::from(unit));
-    digest.key()
-}
-
-/// What a part of a host region is to the connector: a pool of pages of one
-/// unit's bytes of the part each, whose layout is the region's name, so
-/// that a region of one name on every host stores its blocks under the same
-/// objects.
-fn part_shape(region: &str, rank: u32, bytes: u64) -> PageShape {
-    let mut layout = storage::key::Digest::new(b"evoserve host region");
-    layout.text(region);
-    PageShape {
-        layout: layout.key(),
-        kv_head_offset: rank,
-        kv_head_count: 1,
-        page_bytes: bytes,
-    }
-}
-
-/// Spans that copy `count` units from the runs of one memory (`from`),
-/// from unit `firsts.0` on, into the runs of another (`to`), from unit
-/// `firsts.1` on: per field the destination holds, one span per stretch of
-/// units one run of each holds.
-fn spans(
-    from: &[UnitRun],
-    to: &[UnitRun],
-    firsts: (u32, u32),
-    count: u32,
-) -> Result<Vec<Span>, String> {
-    let from = handoff::RunIndex::new(from);
-    let to = handoff::RunIndex::new(to);
-    spans_indexed(&from, &to, firsts, count)
-}
-
-/// [`spans`] over pre-indexed runs so callers copying many unit pairs across segmented ranks
-/// resolve each stretch in O(log segments) instead of rescanning every run per unit.
-fn spans_indexed(
-    from: &handoff::RunIndex<'_>,
-    to: &handoff::RunIndex<'_>,
-    (source_first, first): (u32, u32),
-    count: u32,
-) -> Result<Vec<Span>, String> {
-    let fields = to.fields();
-    let mut spans = Vec::new();
-    for field in fields {
-        let mut done = 0;
-        while done < count {
-            let (read, unit) = (source_first + done, first + done);
-            let (Some(source), Some(destination)) = (from.find(field, read), to.find(field, unit))
-            else {
-                return Err(format!(
-                    "unit {read}'s {field}, or unit {unit}'s it fills, lies in no run of its rank"
-                ));
-            };
-            if source.bytes != destination.bytes {
-                return Err(format!(
-                    "the ranks hold {field} at {} and {} bytes a unit",
-                    source.bytes, destination.bytes
-                ));
-            }
-            let stretch = (count - done)
-                .min(source.first + source.count - read)
-                .min(destination.first + destination.count - unit);
-            spans.push(Span {
-                source: Region::Tensor {
-                    key: source.key,
-                    at: Some(source.location),
-                },
-                source_offset: source.offset + u64::from(read - source.first) * source.bytes,
-                destination: Region::Tensor {
-                    key: destination.key,
-                    at: Some(destination.location),
-                },
-                destination_offset: destination.offset
-                    + u64::from(unit - destination.first) * destination.bytes,
-                bytes: u64::from(stretch) * source.bytes,
-                rows: 1,
-                source_pitch: 0,
-                destination_pitch: 0,
-            });
-            done += stretch;
-        }
-    }
-    Ok(spans)
-}
-
-/// Keeps of the parts `hosts` states one of each part index, this host's
-/// where it holds one: the parts a read of a copy all of them hold takes.
-fn one_of_each(hosts: &mut Vec<PartHost>) {
-    hosts.sort_by_key(|(part, at, _)| (*part, at.is_some()));
-    hosts.dedup_by_key(|(part, ..)| *part);
 }

@@ -2,7 +2,7 @@
 //! [`nn::canonical`] of every matrix of a stack as one launch of the gather of runs
 //! (`sequence/gather_runs` of `builtin-kernels`), which a derivation of a weight whose partition
 //! changes runs between the encoded copies of its sources and its own encoding
-//! ([`super::derive`]).
+//! ([`crate::memory::derive`]).
 //!
 //! A conversion is a gather of equal runs of bytes ([`nn::Runs`]): run `j` of every converted
 //! matrix is a run of the same matrix of the input, or zeros where the layout pads. The host
