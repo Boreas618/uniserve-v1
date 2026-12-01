@@ -81,6 +81,62 @@ __device__ __forceinline__ float dot8(uint4 a, uint4 b) {
 
 __device__ __forceinline__ float dot8_bf16(uint4 a, uint4 b) { return dot8<__nv_bfloat16>(a, b); }
 
+/// 128-bit streaming global load bypassing L1 with 256B L2 sector prefetch on sm_100a+,
+/// used strictly for single-use routed expert weight stacks (`up_gate`, `down`).
+__device__ __forceinline__ uint4 ld128_weight_na(const uint4* ptr) {
+#if __CUDA_ARCH__ >= 1000
+    uint4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                 : "l"(ptr));
+    return v;
+#else
+    return __ldg(ptr);
+#endif
+}
+
+struct alignas(32) u64x4 {
+    uint64_t a, b, c, d;
+};
+
+/// 256-bit streaming global load bypassing L1 with 256B L2 sector prefetch on sm_100a+,
+/// requiring 32-byte alignment. Used for single-use routed `up_gate` weights.
+__device__ __forceinline__ u64x4 ld256_weight_na(const u64x4* ptr) {
+#if __CUDA_ARCH__ >= 1000
+    u64x4 v;
+    asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u64 {%0,%1,%2,%3}, [%4];"
+                 : "=l"(v.a), "=l"(v.b), "=l"(v.c), "=l"(v.d)
+                 : "l"(ptr));
+    return v;
+#else
+    const uint4* p = reinterpret_cast<const uint4*>(ptr);
+    const uint4 lo = __ldg(p);
+    const uint4 hi = __ldg(p + 1);
+    u64x4 v;
+    v.a = (static_cast<uint64_t>(lo.y) << 32) | lo.x;
+    v.b = (static_cast<uint64_t>(lo.w) << 32) | lo.z;
+    v.c = (static_cast<uint64_t>(hi.y) << 32) | hi.x;
+    v.d = (static_cast<uint64_t>(hi.w) << 32) | hi.z;
+    return v;
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ float dot16_u64x4(u64x4 a, u64x4 b) {
+    using Pair = typename Element<T>::Pair;
+    const Pair* a2 = reinterpret_cast<const Pair*>(&a);
+    const Pair* b2 = reinterpret_cast<const Pair*>(&b);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        float2 fa = Element<T>::widen(a2[i]);
+        float2 fb = Element<T>::widen(b2[i]);
+        acc = fmaf(fa.x, fb.x, acc);
+        acc = fmaf(fa.y, fb.y, acc);
+    }
+    return acc;
+}
+
 /// The stored row of logical row `r` of an expert's matrix: its place after the epilogue
 /// tile's permutation of each block of 32 rows (the module documentation).
 __device__ __forceinline__ int32_t stored_row(int32_t r) {
@@ -132,6 +188,82 @@ __device__ __forceinline__ void routes_up_gate(
 
     extern __shared__ uint4 s_x[];
     const int32_t token = route / top;
+
+    // Fast path for hidden_size == 2048 (32-byte aligned): stage 128 x 256-bit vectors in one
+    // coalesced pass, then issue all 8 independent 256-bit streaming weight loads (4 up + 4 gate)
+    // back-to-back before dot products for maximum memory-level parallelism.
+    if (hidden_size == 2048 && (reinterpret_cast<uintptr_t>(hidden) & 31) == 0 &&
+        (reinterpret_cast<uintptr_t>(up_gate) & 31) == 0) {
+        u64x4* s_x8 = reinterpret_cast<u64x4*>(s_x);
+        const u64x4* x_row8 = reinterpret_cast<const u64x4*>(
+            hidden + static_cast<int64_t>(token) * 2048);
+        if (threadIdx.x < 128) {
+            s_x8[threadIdx.x] = x_row8[threadIdx.x];
+        }
+
+        const int32_t local_e = static_cast<int32_t>(ids[route]) - first_expert;
+        if (local_e < 0 || local_e >= held_experts) {
+            if (lane == 0 && col < intermediate) {
+                gated[static_cast<int64_t>(route) * intermediate + col] = Element<T>::narrow(0.0f);
+            }
+            return;
+        }
+        __syncthreads();
+        if (col >= intermediate) {
+            return;
+        }
+
+        const int64_t rows_m = static_cast<int64_t>(2 * intermediate);
+        const int64_t expert_stride = rows_m * 2048;
+        const u64x4* e_base = reinterpret_cast<const u64x4*>(
+            up_gate + static_cast<int64_t>(local_e) * expert_stride);
+        const int64_t r_up = stored_row(2 * col);
+        const int64_t r_gate = stored_row(2 * col + 1);
+        const int64_t inner = static_cast<int64_t>(lane & 3);
+        const int64_t kb_base = static_cast<int64_t>(lane >> 2);
+        const int64_t kb_step = 8 * rows_m * 4;
+        const u64x4* up_p = e_base + (kb_base * rows_m + r_up) * 4 + inner;
+        const u64x4* gt_p = e_base + (kb_base * rows_m + r_gate) * 4 + inner;
+
+        // Software-pipelined 256-bit loads: keep 4-6 LDG.256 in flight simultaneously while
+        // staying within 64 registers (0 spills, 4 blocks/SM = 592 CTAs/wave on GB200).
+        const u64x4 u0 = ld256_weight_na(up_p + 0 * kb_step);
+        const u64x4 g0 = ld256_weight_na(gt_p + 0 * kb_step);
+        const u64x4 u1 = ld256_weight_na(up_p + 1 * kb_step);
+        const u64x4 g1 = ld256_weight_na(gt_p + 1 * kb_step);
+        const u64x4 x0 = s_x8[lane + 0];
+        const u64x4 u2 = ld256_weight_na(up_p + 2 * kb_step);
+        const u64x4 g2 = ld256_weight_na(gt_p + 2 * kb_step);
+        float up_acc = dot16_u64x4<T>(x0, u0);
+        float gate_acc = dot16_u64x4<T>(x0, g0);
+
+        const u64x4 x1 = s_x8[lane + 32];
+        const u64x4 u3 = ld256_weight_na(up_p + 3 * kb_step);
+        const u64x4 g3 = ld256_weight_na(gt_p + 3 * kb_step);
+        up_acc += dot16_u64x4<T>(x1, u1);
+        gate_acc += dot16_u64x4<T>(x1, g1);
+
+        const u64x4 x2 = s_x8[lane + 64];
+        up_acc += dot16_u64x4<T>(x2, u2);
+        gate_acc += dot16_u64x4<T>(x2, g2);
+
+        const u64x4 x3 = s_x8[lane + 96];
+        up_acc += dot16_u64x4<T>(x3, u3);
+        gate_acc += dot16_u64x4<T>(x3, g3);
+        up_acc = warp_reduce_sum(up_acc);
+        gate_acc = warp_reduce_sum(gate_acc);
+
+        if (lane == 0) {
+            float silu_g = gate_acc / (1.0f + __expf(-gate_acc));
+            gated[static_cast<int64_t>(route) * intermediate + col] =
+                Element<T>::narrow(silu_g * up_acc);
+        }
+#if __CUDA_ARCH__ >= 900
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+        return;
+    }
+
     const int32_t vecs = hidden_size >> 3;
     const uint4* x_row = reinterpret_cast<const uint4*>(
         hidden + static_cast<int64_t>(token) * hidden_size);
@@ -162,6 +294,7 @@ __device__ __forceinline__ void routes_up_gate(
     const int64_t r_gate = stored_row(2 * col + 1);
     float up_acc = 0.0f;
     float gate_acc = 0.0f;
+
     int32_t i = lane;
     for (; i + 32 < vecs; i += 64) {
         const int64_t kb0 = static_cast<int64_t>(i >> 3);
@@ -290,19 +423,42 @@ __device__ __forceinline__ void routes_down(
         float lane_total = 0.0f;
 
         int32_t r = 0;
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+        for (; r + 7 < top; r += 8) {
+            const int32_t e0 = s_local_e[r + 0];
+            const int32_t e1 = s_local_e[r + 1];
+            const int32_t e2 = s_local_e[r + 2];
+            const int32_t e3 = s_local_e[r + 3];
+            const int32_t e4 = s_local_e[r + 4];
+            const int32_t e5 = s_local_e[r + 5];
+            const int32_t e6 = s_local_e[r + 6];
+            const int32_t e7 = s_local_e[r + 7];
+            const uint4 w0 = (e0 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e0) * expert_u4 + col_off) : zero4;
+            const uint4 w1 = (e1 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e1) * expert_u4 + col_off) : zero4;
+            const uint4 w2 = (e2 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e2) * expert_u4 + col_off) : zero4;
+            const uint4 w3 = (e3 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off) : zero4;
+            const uint4 w4 = (e4 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e4) * expert_u4 + col_off) : zero4;
+            const uint4 w5 = (e5 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e5) * expert_u4 + col_off) : zero4;
+            const uint4 w6 = (e6 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e6) * expert_u4 + col_off) : zero4;
+            const uint4 w7 = (e7 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e7) * expert_u4 + col_off) : zero4;
+            if (e0 >= 0) lane_total = fmaf(s_weights[r + 0], dot8<T>(s_gated[(r + 0) * 16 + lane16], w0), lane_total);
+            if (e1 >= 0) lane_total = fmaf(s_weights[r + 1], dot8<T>(s_gated[(r + 1) * 16 + lane16], w1), lane_total);
+            if (e2 >= 0) lane_total = fmaf(s_weights[r + 2], dot8<T>(s_gated[(r + 2) * 16 + lane16], w2), lane_total);
+            if (e3 >= 0) lane_total = fmaf(s_weights[r + 3], dot8<T>(s_gated[(r + 3) * 16 + lane16], w3), lane_total);
+            if (e4 >= 0) lane_total = fmaf(s_weights[r + 4], dot8<T>(s_gated[(r + 4) * 16 + lane16], w4), lane_total);
+            if (e5 >= 0) lane_total = fmaf(s_weights[r + 5], dot8<T>(s_gated[(r + 5) * 16 + lane16], w5), lane_total);
+            if (e6 >= 0) lane_total = fmaf(s_weights[r + 6], dot8<T>(s_gated[(r + 6) * 16 + lane16], w6), lane_total);
+            if (e7 >= 0) lane_total = fmaf(s_weights[r + 7], dot8<T>(s_gated[(r + 7) * 16 + lane16], w7), lane_total);
+        }
         for (; r + 3 < top; r += 4) {
             const int32_t e0 = s_local_e[r + 0];
             const int32_t e1 = s_local_e[r + 1];
             const int32_t e2 = s_local_e[r + 2];
             const int32_t e3 = s_local_e[r + 3];
-            const uint4 w0 = (e0 >= 0) ? __ldg(down4 + static_cast<int64_t>(e0) * expert_u4 + col_off)
-                                       : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 w1 = (e1 >= 0) ? __ldg(down4 + static_cast<int64_t>(e1) * expert_u4 + col_off)
-                                       : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 w2 = (e2 >= 0) ? __ldg(down4 + static_cast<int64_t>(e2) * expert_u4 + col_off)
-                                       : make_uint4(0u, 0u, 0u, 0u);
-            const uint4 w3 = (e3 >= 0) ? __ldg(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off)
-                                       : make_uint4(0u, 0u, 0u, 0u);
+            const uint4 w0 = (e0 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e0) * expert_u4 + col_off) : zero4;
+            const uint4 w1 = (e1 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e1) * expert_u4 + col_off) : zero4;
+            const uint4 w2 = (e2 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e2) * expert_u4 + col_off) : zero4;
+            const uint4 w3 = (e3 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off) : zero4;
             if (e0 >= 0) lane_total = fmaf(s_weights[r + 0], dot8<T>(s_gated[(r + 0) * 16 + lane16], w0), lane_total);
             if (e1 >= 0) lane_total = fmaf(s_weights[r + 1], dot8<T>(s_gated[(r + 1) * 16 + lane16], w1), lane_total);
             if (e2 >= 0) lane_total = fmaf(s_weights[r + 2], dot8<T>(s_gated[(r + 2) * 16 + lane16], w2), lane_total);
@@ -355,7 +511,7 @@ __device__ __forceinline__ void routes_down(
 // The per-route products' entries, one for each element type of the stacks and activations.
 
 #define EVOSERVE_ROUTES_UP_GATE(name, T)                                                        \
-    extern "C" __global__ void __launch_bounds__(256) name(                                   \
+    extern "C" __global__ void __launch_bounds__(256, 4) name(                                \
         const T* hidden, const T* __restrict__ up_gate, const uint32_t* ids,                  \
         T* __restrict__ gated, int32_t tokens, int32_t top,                                   \
         int32_t hidden_size, int32_t intermediate, int32_t first_expert,                      \
@@ -365,7 +521,7 @@ __device__ __forceinline__ void routes_down(
     }
 
 #define EVOSERVE_ROUTES_DOWN(name, T)                                                           \
-    extern "C" __global__ void __launch_bounds__(256) name(                                   \
+    extern "C" __global__ void __launch_bounds__(256, 4) name(                                \
         const T* gated, const T* __restrict__ down, const uint32_t* ids,                      \
         const float* weights,                                                                 \
         T* __restrict__ out, int32_t tokens, int32_t top, int32_t hidden_size,                \
@@ -412,7 +568,7 @@ __device__ __forceinline__ uint4 silu_mul_u4_r(uint4 gv, uint4 uv) {
 ///
 /// Grid `(ceil(hidden / 16), tokens)`, 256 threads. Dynamic shared memory:
 /// `(top * intermediate + shared_k) * 2 + top * 8 + 4` bytes (rounded up to 16 bytes).
-extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf16(
+extern "C" __global__ void __launch_bounds__(256, 4) evoserve_routes_down_shared_bf16(
     const __nv_bfloat16* gated,
     const __nv_bfloat16* __restrict__ down,
     const uint32_t* ids,
@@ -454,12 +610,18 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf
     const uint4* sw_row = reinterpret_cast<const uint4*>(
         shared_down + static_cast<int64_t>(h) * shared_k);
 
-    // The shared down projection's weights are loaded with the model, so the half-warp prefetches
-    // its row into L2 (one 128-byte line, 8 vectors, per lane and step) while the preceding kernel
-    // finishes.
+    // The shared down projection's weights are immutable model parameters (`constant`). For the
+    // common `shared_k == 128` (16 uint4 vectors, 1 per half-warp lane), preload directly into
+    // registers with `__ldg` while the preceding kernel finishes (reused across tokens at T > 1,
+    // so L1/L2 caching helps); for other widths prefetch into L2.
+    uint4 sw_preloaded = make_uint4(0u, 0u, 0u, 0u);
     if (valid_h) {
-        for (int32_t i = lane16 * 8; i < shared_vecs; i += 16 * 8) {
-            asm volatile("prefetch.global.L2 [%0];" ::"l"(sw_row + i));
+        if (shared_vecs == 16) {
+            sw_preloaded = __ldg(sw_row + lane16);
+        } else {
+            for (int32_t i = lane16 * 8; i < shared_vecs; i += 16 * 8) {
+                asm volatile("prefetch.global.L2 [%0];" ::"l"(sw_row + i));
+            }
         }
     }
 
@@ -475,6 +637,78 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf
         ((shared_gate_stride & 7) == 0) && ((shared_up_stride & 7) == 0) &&
         ((reinterpret_cast<uintptr_t>(shared_gate) & 15) == 0) &&
         ((reinterpret_cast<uintptr_t>(shared_up) & 15) == 0);
+
+    // Fast path for the common Qwen3.6 shape (`top == 8`, `intermediate == 128`, `shared_k == 128`,
+    // 16B-aligned shared activations): fixed single-pass staging, issue all 8 streaming routed
+    // weight loads BEFORE consuming the preloaded `shared_down` vector so their HBM latency
+    // overlaps with shared-expert arithmetic, then accumulate in exact route order (bit-exact).
+    if (top == 8 && i_vecs == 16 && shared_vecs == 16 && aligned_gu) {
+        if (threadIdx.x < 16) {
+            const uint4* sg4 = reinterpret_cast<const uint4*>(
+                shared_gate + static_cast<int64_t>(token) * shared_gate_stride);
+            const uint4* su4 = reinterpret_cast<const uint4*>(
+                shared_up + static_cast<int64_t>(token) * shared_up_stride);
+            s_shared_h[threadIdx.x] = silu_mul_u4_r(sg4[threadIdx.x], su4[threadIdx.x]);
+        }
+        if (threadIdx.x < 8) {
+            const int32_t r = threadIdx.x;
+            const int32_t local_e = static_cast<int32_t>(ids[token * 8 + r]) - first_expert;
+            s_local_e[r] = (local_e >= 0 && local_e < held_experts) ? local_e : -1;
+            s_weights[r] = weights[token * 8 + r];
+        }
+        if (threadIdx.x == 0) {
+            s_router_sig[0] = sigmoid_f32_r(
+                __bfloat162float(router_gate[static_cast<int64_t>(token) * router_gate_stride]));
+        }
+        const uint4* g_base = reinterpret_cast<const uint4*>(
+            gated + static_cast<int64_t>(token) * 8 * 128);
+        if (threadIdx.x < 128) {
+            s_gated[threadIdx.x] = g_base[threadIdx.x];
+        }
+        __syncthreads();
+        if (!valid_h) {
+            return;
+        }
+
+        const int64_t rows_m = static_cast<int64_t>(hidden_size);
+        const int64_t r_down = stored_row(h);
+        const int64_t col_off16 =
+            ((static_cast<int64_t>(lane16 >> 3)) * rows_m + r_down) * 8 + (lane16 & 7);
+        const uint4* down4 = reinterpret_cast<const uint4*>(down);
+        const int64_t expert_u4 = (rows_m * 128) >> 3;
+        const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+        const int32_t e0 = s_local_e[0], e1 = s_local_e[1], e2 = s_local_e[2], e3 = s_local_e[3];
+        const int32_t e4 = s_local_e[4], e5 = s_local_e[5], e6 = s_local_e[6], e7 = s_local_e[7];
+        const uint4 w0 = (e0 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e0) * expert_u4 + col_off16) : zero4;
+        const uint4 w1 = (e1 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e1) * expert_u4 + col_off16) : zero4;
+        const uint4 w2 = (e2 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e2) * expert_u4 + col_off16) : zero4;
+        const uint4 w3 = (e3 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off16) : zero4;
+        const uint4 w4 = (e4 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e4) * expert_u4 + col_off16) : zero4;
+        const uint4 w5 = (e5 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e5) * expert_u4 + col_off16) : zero4;
+        const uint4 w6 = (e6 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e6) * expert_u4 + col_off16) : zero4;
+        const uint4 w7 = (e7 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e7) * expert_u4 + col_off16) : zero4;
+
+        float lane_total = s_router_sig[0] * dot8_bf16(s_shared_h[lane16], sw_preloaded);
+        if (e0 >= 0) lane_total = fmaf(s_weights[0], dot8_bf16(s_gated[0 * 16 + lane16], w0), lane_total);
+        if (e1 >= 0) lane_total = fmaf(s_weights[1], dot8_bf16(s_gated[1 * 16 + lane16], w1), lane_total);
+        if (e2 >= 0) lane_total = fmaf(s_weights[2], dot8_bf16(s_gated[2 * 16 + lane16], w2), lane_total);
+        if (e3 >= 0) lane_total = fmaf(s_weights[3], dot8_bf16(s_gated[3 * 16 + lane16], w3), lane_total);
+        if (e4 >= 0) lane_total = fmaf(s_weights[4], dot8_bf16(s_gated[4 * 16 + lane16], w4), lane_total);
+        if (e5 >= 0) lane_total = fmaf(s_weights[5], dot8_bf16(s_gated[5 * 16 + lane16], w5), lane_total);
+        if (e6 >= 0) lane_total = fmaf(s_weights[6], dot8_bf16(s_gated[6 * 16 + lane16], w6), lane_total);
+        if (e7 >= 0) lane_total = fmaf(s_weights[7], dot8_bf16(s_gated[7 * 16 + lane16], w7), lane_total);
+
+        const float total = halfwarp_reduce_sum(lane_total);
+        if (lane16 == 0) {
+            out[static_cast<int64_t>(token) * hidden_size + h] = __float2bfloat16(total);
+        }
+#if __CUDA_ARCH__ >= 900
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+        return;
+    }
+
     if (aligned_gu) {
         const uint4* sg4 = reinterpret_cast<const uint4*>(
             shared_gate + static_cast<int64_t>(token) * shared_gate_stride);
@@ -512,8 +746,12 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf
     float lane_total = 0.0f;
     if (valid_h) {
         float sh_acc = 0.0f;
-        for (int32_t i = lane16; i < shared_vecs; i += 16) {
-            sh_acc += dot8_bf16(s_shared_h[i], __ldg(sw_row + i));
+        if (shared_vecs == 16) {
+            sh_acc = dot8_bf16(s_shared_h[lane16], sw_preloaded);
+        } else {
+            for (int32_t i = lane16; i < shared_vecs; i += 16) {
+                sh_acc += dot8_bf16(s_shared_h[i], __ldg(sw_row + i));
+            }
         }
         lane_total = s_router_sig[0] * sh_acc;
     }
@@ -533,17 +771,44 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_routes_down_shared_bf
     }
 
     if (i_vecs == 16) {
-        // Weight loads issue across batches of 4 routes before their products accumulate.
+        // Issue all 8 single-use routed weight loads back-to-back with L1 bypass + 256B L2
+        // prefetch, then accumulate in exact route order for bit-exact parity.
         int32_t r = 0;
+        for (; r + 7 < top; r += 8) {
+            const int32_t e0 = s_local_e[r + 0];
+            const int32_t e1 = s_local_e[r + 1];
+            const int32_t e2 = s_local_e[r + 2];
+            const int32_t e3 = s_local_e[r + 3];
+            const int32_t e4 = s_local_e[r + 4];
+            const int32_t e5 = s_local_e[r + 5];
+            const int32_t e6 = s_local_e[r + 6];
+            const int32_t e7 = s_local_e[r + 7];
+            const uint4 w0 = (e0 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e0) * expert_u4 + col_off16) : zero4;
+            const uint4 w1 = (e1 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e1) * expert_u4 + col_off16) : zero4;
+            const uint4 w2 = (e2 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e2) * expert_u4 + col_off16) : zero4;
+            const uint4 w3 = (e3 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off16) : zero4;
+            const uint4 w4 = (e4 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e4) * expert_u4 + col_off16) : zero4;
+            const uint4 w5 = (e5 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e5) * expert_u4 + col_off16) : zero4;
+            const uint4 w6 = (e6 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e6) * expert_u4 + col_off16) : zero4;
+            const uint4 w7 = (e7 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e7) * expert_u4 + col_off16) : zero4;
+            if (e0 >= 0) lane_total = fmaf(s_weights[r + 0], dot8_bf16(s_gated[(r + 0) * 16 + lane16], w0), lane_total);
+            if (e1 >= 0) lane_total = fmaf(s_weights[r + 1], dot8_bf16(s_gated[(r + 1) * 16 + lane16], w1), lane_total);
+            if (e2 >= 0) lane_total = fmaf(s_weights[r + 2], dot8_bf16(s_gated[(r + 2) * 16 + lane16], w2), lane_total);
+            if (e3 >= 0) lane_total = fmaf(s_weights[r + 3], dot8_bf16(s_gated[(r + 3) * 16 + lane16], w3), lane_total);
+            if (e4 >= 0) lane_total = fmaf(s_weights[r + 4], dot8_bf16(s_gated[(r + 4) * 16 + lane16], w4), lane_total);
+            if (e5 >= 0) lane_total = fmaf(s_weights[r + 5], dot8_bf16(s_gated[(r + 5) * 16 + lane16], w5), lane_total);
+            if (e6 >= 0) lane_total = fmaf(s_weights[r + 6], dot8_bf16(s_gated[(r + 6) * 16 + lane16], w6), lane_total);
+            if (e7 >= 0) lane_total = fmaf(s_weights[r + 7], dot8_bf16(s_gated[(r + 7) * 16 + lane16], w7), lane_total);
+        }
         for (; r + 3 < top; r += 4) {
             const int32_t e0 = s_local_e[r + 0];
             const int32_t e1 = s_local_e[r + 1];
             const int32_t e2 = s_local_e[r + 2];
             const int32_t e3 = s_local_e[r + 3];
-            const uint4 w0 = (e0 >= 0) ? __ldg(down4 + static_cast<int64_t>(e0) * expert_u4 + col_off16) : zero4;
-            const uint4 w1 = (e1 >= 0) ? __ldg(down4 + static_cast<int64_t>(e1) * expert_u4 + col_off16) : zero4;
-            const uint4 w2 = (e2 >= 0) ? __ldg(down4 + static_cast<int64_t>(e2) * expert_u4 + col_off16) : zero4;
-            const uint4 w3 = (e3 >= 0) ? __ldg(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off16) : zero4;
+            const uint4 w0 = (e0 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e0) * expert_u4 + col_off16) : zero4;
+            const uint4 w1 = (e1 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e1) * expert_u4 + col_off16) : zero4;
+            const uint4 w2 = (e2 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e2) * expert_u4 + col_off16) : zero4;
+            const uint4 w3 = (e3 >= 0) ? ld128_weight_na(down4 + static_cast<int64_t>(e3) * expert_u4 + col_off16) : zero4;
             if (e0 >= 0) lane_total = fmaf(s_weights[r + 0], dot8_bf16(s_gated[(r + 0) * 16 + lane16], w0), lane_total);
             if (e1 >= 0) lane_total = fmaf(s_weights[r + 1], dot8_bf16(s_gated[(r + 1) * 16 + lane16], w1), lane_total);
             if (e2 >= 0) lane_total = fmaf(s_weights[r + 2], dot8_bf16(s_gated[(r + 2) * 16 + lane16], w2), lane_total);
