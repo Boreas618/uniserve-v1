@@ -2137,9 +2137,27 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
     d[ni][3] = 0.0f;
   }
 
+  // Pre-wait prologue: preload the first two static weight slabs into SMEM (`s_w[0..1]`) and warm
+  // the remaining static weight slabs (`2..n_slabs-1`) into L2 behind upstream `AllReduceHc`.
   if (n_slabs > 0) {
     load_w(0, k_start);
+    if (n_slabs > 1) {
+      load_w(1, k_start + kBK);
+    }
     cp_async_commit();
+    if (ld_c8 == 0) {
+      for (int32_t pf = 2; pf < n_slabs; ++pf) {
+        const int32_t k_pf = k_start + pf * kBK;
+#pragma unroll
+        for (int r_off = 0; r_off < kBN; r_off += kRowsPerPass) {
+          const int32_t r = r_off + ld_r;
+          if (n_base + r < n) {
+            const void* addr = weight + static_cast<int64_t>(n_base + r) * k + k_pf;
+            asm volatile("prefetch.global.L2 [%0];" : : "l"(addr));
+          }
+        }
+      }
+    }
   }
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
@@ -2154,7 +2172,6 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
     load_x(0, k_start);
     cp_async_commit();
     if (n_slabs > 1) {
-      load_w(1, k_start + kBK);
       load_x(1, k_start + kBK);
       cp_async_commit();
     }

@@ -3140,7 +3140,8 @@ mxfp8_warp_splitk_c2_quant_sm100(
         const int src_bytes = (global_r < static_cast<int>(rows)) ? 16 : 0;
         const uint8_t* src =
             a_ptr + static_cast<int64_t>(safe_r) * a_pitch + k_byte + col16 * 2;
-        cp_async_cg16_zfill(stage_sB_u32 + static_cast<uint32_t>(dst16 * 2), src, src_bytes);
+        cp_async_cg16_zfill_hint(
+            stage_sB_u32 + static_cast<uint32_t>(dst16 * 2), src, src_bytes, L2_EVICT_LAST);
       }
       const int k_sf_off = a_sc_k_base + kt * (K_TILE >> 5);
 #pragma unroll

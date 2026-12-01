@@ -86,13 +86,20 @@ cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t sme
     return cudaSuccess;
   }
   // `cudaFuncSetAttribute` can run on first graph capture; swap to `Relaxed` and restore.
-  // Keep default L1 carveout (no `MaxShared`) so L1-sensitive `a_sc`/`w_sc` loads retain >=156 KiB.
+  // Align `MaxShared` (`228 KiB` SMEM) with `router_gate_tcgen05`, concurrent `route_align_sk_16w`,
+  // `SharedDown`, and `ExpertUp` to eliminate per-layer SMEM/L1 carveout drains (`84`/step at BS=64).
   cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  const cudaError_t err = cudaFuncSetAttribute(
+  cudaError_t err = cudaFuncSetAttribute(
       reinterpret_cast<const void*>(kernel),
       cudaFuncAttributeMaxDynamicSharedMemorySize,
       static_cast<int>(smem));
+  if (err == cudaSuccess) {
+    err = cudaFuncSetAttribute(
+        reinterpret_cast<const void*>(kernel),
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared);
+  }
   if (swapped) {
     cudaStreamCaptureMode restore_mode = prev_mode;
     (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
@@ -2167,13 +2174,14 @@ extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stre
   const bool swizzle = call->swizzle_scales != 0;
   const int64_t n_tiles = call->inter >> 6;
   const int64_t tiles_m = (call->rows + call->bm - 1) / call->bm;
-  // Cap cluster=(1,1,4) count at <= 28 clusters (112 CTAs across 8 GPCs on GB200) so 1-CTA/SM
-  // clusters never spill into a 2nd GPC wave or contend with concurrent `router_aux` (`rows=256`
-  // with `bm=128` uses 18 clusters = 72 CTAs with 2x less weight TMA and 10 K-slabs/CTA).
+  // Allow up to `36` `cluster=(1,1,4)` groups (`144` CTAs <= `148` SMs single wave on GB200) so
+  // BS=64 (`rows=256`, `bm=64`, `n_tiles=9`, `tiles_m=4`) runs `144` triple-buffered `STAGES=3`
+  // CTAs (`CHUNK=16`, `75 KiB` SMEM, `128` TMEM cols, `MaxShared`) and co-schedules concurrently
+  // with `16`-CTA `MaxShared` `route_align_sk_16w` with zero carveout drains.
   const bool use_c4_dsmem =
       is_split && (call->bm == 32 || call->bm == 64 || call->bm == 128) && (call->rows >= 17) &&
       (call->rows <= 256) && (call->depth >= 512) && ((call->depth & 511) == 0) && (n_tiles > 0) &&
-      (tiles_m > 0) && (n_tiles * tiles_m <= 28);
+      (tiles_m > 0) && (n_tiles * tiles_m <= 36);
   const bool use_c2_dsmem = !use_c4_dsmem && is_split && (call->bm == 64) && (call->rows >= 129) &&
                             (call->rows <= 256) && (call->depth >= 256) &&
                             ((call->depth & 255) == 0) && (n_tiles > 0) && (tiles_m > 0) &&
