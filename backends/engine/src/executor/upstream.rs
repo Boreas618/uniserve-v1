@@ -147,14 +147,17 @@ impl Upstream {
     /// ranks, running each data plane's operation with `operate`; a close of the connection
     /// marks `liveness` lost, and the scheduler node's orderly close marks it closed.
     ///
-    /// Four threads: the link, which owns the connection and hands every job to the ranks in
-    /// the order it arrived; the responder, which waits for each job in that order (each worker
-    /// takes its jobs in that order) and gives its response to the link, with the group's ended
-    /// sequence as this process knows it then; the readiness responder, which waits in the same
-    /// way for each question whether a generation's buckets are ready
-    /// ([`MainProcessRequest::Ready`]), which no job's response waits behind; and the
-    /// operations thread, which runs the data plane's operations one at a time in the order
-    /// they arrived.
+    /// Five threads: the link, which owns the connection and hands every job to the ranks in
+    /// the order it arrived; the responder, which waits for each batch and generation job in that
+    /// order (each worker takes its jobs in that order) and gives its response to the link, with
+    /// the group's ended sequence as this process knows it then; the table responder, which waits
+    /// for [`MainProcessRequest::Stamp`] and [`MainProcessRequest::Map`] in arrival order without
+    /// waiting behind an in-flight batch whose device work still runs (matching `WorkerExecutor`'s
+    /// dedicated stamp waiter so a step's `Commit`/`Release` stamps and subsequent `Grow`s never
+    /// stall behind the active GPU batch on a remote host); the readiness responder, which waits
+    /// in the same way for each question whether a generation's buckets are ready
+    /// ([`MainProcessRequest::Ready`]), which no job's response waits behind; and the operations
+    /// thread, which runs the data plane's operations one at a time in the order they arrived.
     ///
     /// # Errors
     ///
@@ -167,6 +170,7 @@ impl Upstream {
     ) -> Result<Self> {
         let (responses, responded) = crossbeam_channel::unbounded::<FromPeer>();
         let (waiting, awaited) = crossbeam_channel::unbounded::<Awaited>();
+        let (tables, tabled) = crossbeam_channel::unbounded::<Awaited>();
         let (readying, readiness) = crossbeam_channel::unbounded::<Awaited>();
         let (operations, operating) = crossbeam_channel::unbounded::<(u64, DataOperation)>();
         let closing = Arc::new(AtomicBool::new(false));
@@ -175,6 +179,12 @@ impl Upstream {
         let responder = respond(
             "peer-responder",
             awaited,
+            (responses.clone(), wake.clone()),
+            Arc::clone(&route),
+        )?;
+        let table_responder = respond(
+            "peer-tables",
+            tabled,
             (responses.clone(), wake.clone()),
             Arc::clone(&route),
         )?;
@@ -218,7 +228,7 @@ impl Upstream {
                     upstream_link(
                         channel,
                         route.as_ref(),
-                        (&waiting, &readying, &operations),
+                        (&waiting, &tables, &readying, &operations),
                         &responded,
                         &liveness,
                         &closing,
@@ -231,7 +241,7 @@ impl Upstream {
             closing,
             wake,
             link: Mutex::new(Some(link)),
-            threads: Mutex::new(vec![responder, readiness, operator]),
+            threads: Mutex::new(vec![responder, table_responder, readiness, operator]),
             held: Mutex::new(None),
         })
     }
@@ -326,7 +336,12 @@ fn respond(
 fn upstream_link(
     mut channel: Connection,
     route: &Route,
-    (waiting, readying, operations): (&Sender<Awaited>, &Sender<Awaited>, &Sender<Operation>),
+    (waiting, tables, readying, operations): (
+        &Sender<Awaited>,
+        &Sender<Awaited>,
+        &Sender<Awaited>,
+        &Sender<Operation>,
+    ),
     responded: &Receiver<FromPeer>,
     liveness: &Liveness,
     closing: &AtomicBool,
@@ -370,18 +385,42 @@ fn upstream_link(
                     slot,
                     request,
                     completion,
-                } => (
-                    Some(group),
-                    mapped(route, group, slot, request.as_deref(), &completion),
-                ),
-                MainProcessRequest::Stamp { group, requests } => (
-                    Some(group),
-                    messages::decode_requests(&requests)
+                } => {
+                    // Workers apply maps immediately while an overlapping batch computes on the
+                    // device (`Runner::start`); returning them on `tables` avoids trapping map
+                    // acknowledgements behind an active GPU batch in `waiting`.
+                    match mapped(route, group, slot, request.as_deref(), &completion) {
+                        Ok(submission) => {
+                            if tables.send((id, Some(group), submission)).is_err() {
+                                failed = Some("the peer's table responder ended".into());
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(error) => (Some(group), Err(error)),
+                    }
+                }
+                MainProcessRequest::Stamp { group, requests } => {
+                    // Workers apply stamps immediately while an overlapping batch computes on the
+                    // device (`Runner::start`), matching `WorkerExecutor`'s dedicated stamp waiter
+                    // so `Commit`/`Release` stamps and subsequent `Grow`s never stall behind an
+                    // active GPU batch in `waiting`.
+                    match messages::decode_requests(&requests)
                         .map_err(|error| {
                             Error::transport_source("reading the requests of a stamp", error)
                         })
-                        .and_then(|requests| route.stamp(group, requests)),
-                ),
+                        .and_then(|requests| route.stamp(group, requests))
+                    {
+                        Ok(submission) => {
+                            if tables.send((id, Some(group), submission)).is_err() {
+                                failed = Some("the peer's table responder ended".into());
+                                break;
+                            }
+                            continue;
+                        }
+                        Err(error) => (Some(group), Err(error)),
+                    }
+                }
                 MainProcessRequest::Switch { generation } => (None, route.switch(generation)),
                 MainProcessRequest::SwitchBuckets {
                     generation,

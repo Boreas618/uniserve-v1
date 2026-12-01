@@ -46,8 +46,15 @@ const FAILING: u64 = 13;
 /// does not wait for: it ends once its test calls the waker the runner holds in [`HELD`].
 const RUNNING: u64 = 17;
 
+/// Distinct overlapping batch id for the remote-peer stamp test so parallel tests never contend
+/// on [`HELD`].
+const REMOTE_RUNNING: u64 = 19;
+
 /// The wakers that end batch [`RUNNING`]'s work, one per rank that started it.
 static HELD: std::sync::Mutex<Vec<crate::error::Waker>> = std::sync::Mutex::new(Vec::new());
+
+/// The wakers that end batch [`REMOTE_RUNNING`]'s work on a remote peer.
+static REMOTE_HELD: std::sync::Mutex<Vec<crate::error::Waker>> = std::sync::Mutex::new(Vec::new());
 
 /// A decode runner that holds no device and no model: every call of a batch samples the batch's
 /// number, and a copy is issued with the batch.
@@ -98,11 +105,15 @@ impl Runner for Stub {
         _: &mut Vec<Arc<crate::runner::CopyWait>>,
         resume: crate::error::Waker,
     ) -> crate::worker::Result<bool> {
-        if batch.id.0 != RUNNING {
-            return Ok(false);
+        if batch.id.0 == RUNNING {
+            HELD.lock().unwrap().push(resume);
+            return Ok(true);
         }
-        HELD.lock().unwrap().push(resume);
-        Ok(true)
+        if batch.id.0 == REMOTE_RUNNING {
+            REMOTE_HELD.lock().unwrap().push(resume);
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn execute(&mut self, batch: &Batch, _: &BlockTables) -> crate::worker::Result<BatchOutput> {
@@ -523,4 +534,109 @@ fn a_peer_passes_a_video_encode_its_ranks_do_not_serve_and_refuses_host_work_it_
 
     let track = host_batch(2, GROUP, "audio_encode", false);
     assert!(route.run(2, track, false).is_err());
+}
+
+/// Across a multi-node peer link (`Remote` <-> `Upstream`), a `Stamp` submitted after an
+/// overlapping batch still executing on the peer's workers must return via `peer-tables` without
+/// waiting for the running batch's output in `peer-responder`, matching `WorkerExecutor`'s
+/// separate stamp waiter so post-commit `Grow`s never stall behind an active remote GPU step.
+#[test]
+fn a_remote_peer_returns_stamps_while_a_batch_still_runs() {
+    use super::peers::{Liveness, Remote, accept, register};
+    use super::upstream::{Operate, Upstream};
+    use service::{Endpoint, Listener};
+
+    let (peer_route, _peer_workers) = node(1);
+
+    let listener = Listener::bind(&Endpoint::Tcp {
+        host: "127.0.0.1".into(),
+        port: 0,
+    })
+    .expect("peer listener");
+    let address = listener.endpoint().to_string();
+    let peer_liveness = Liveness::new(Arc::new(|| {}));
+    let head_liveness = Liveness::new(Arc::new(|| {}));
+
+    let peer_addr = address.clone();
+    let peer_route_bg = Arc::clone(&peer_route);
+    let peer_handle = std::thread::spawn(move || {
+        let channel = register(&peer_addr, 1, 9, LONG).expect("peer registers");
+        let operate: Operate = Box::new(|_| Ok(Vec::new()));
+        Upstream::serve(channel, peer_route_bg, peer_liveness, operate).expect("peer serves")
+    });
+    let (_, channel) = accept(&listener, 1, 9, LONG)
+        .expect("accept peer")
+        .pop()
+        .expect("one peer");
+    let upstream = peer_handle.join().expect("peer thread");
+    let remote = Remote::spawn(1, channel, head_liveness).expect("remote link");
+
+    let sequences = Sequences::new(GROUP, 1, Vec::new());
+    let head_route = Arc::new(
+        Route::new(
+            vec![sequences],
+            Vec::new(),
+            vec![(vec![GROUP], Arc::clone(&remote))],
+        )
+        .expect("head route"),
+    );
+    let (inbox, messages) = crossbeam_channel::unbounded();
+    let groups = WorkerExecutor::new(head_route, &[GROUP], inbox).expect("executor");
+
+    let release = |after| Request::Release {
+        owner: OwnerId(1),
+        class: 0,
+        at: 0,
+        count: 1,
+        after,
+    };
+    groups.map(
+        GROUP,
+        2,
+        runtime::RequestId(1),
+        Some(Request::Attach {
+            owner: OwnerId(1),
+            group: GROUP,
+        }),
+        Completion::Attached { slot: 2 },
+    );
+    groups.map(
+        GROUP,
+        2,
+        runtime::RequestId(2),
+        Some(Request::Grow {
+            group: GROUP,
+            stamp: 1,
+            items: vec![(OwnerId(1), vec![(0, 1)])],
+        }),
+        Completion::Place {
+            owner: OwnerId(1),
+            through: 1,
+            blocks: vec![(0, 0, vec![page((DEVICE, 7, 1))])],
+        },
+    );
+
+    // Launch an overlapping batch that parks on the peer, then immediately submit a `Stamp`.
+    groups.submit(decode(REMOTE_RUNNING, 1));
+    groups.stamp(GROUP, vec![release(Vec::new())]);
+
+    let first = messages.recv_timeout(LONG);
+
+    // Release the held batch on the peer before asserting so threads always clean up cleanly.
+    for resume in REMOTE_HELD.lock().unwrap().drain(..) {
+        resume();
+    }
+    let Ok(Message::Submit(stamped)) = &first else {
+        panic!("expected peer stamp to return while remote batch is in flight: {first:?}");
+    };
+    assert_eq!(stamped, &[release(vec![(GROUP, 1)])]);
+
+    let sent = sent(groups, &messages);
+    let [Message::Output(batch, Ok(_))] = sent.as_slice() else {
+        panic!("expected running remote batch output after stamp: {sent:?}");
+    };
+    assert_eq!(batch.id, BatchId(REMOTE_RUNNING));
+
+    remote.close();
+    upstream.close();
 }
