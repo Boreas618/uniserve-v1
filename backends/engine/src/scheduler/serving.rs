@@ -178,6 +178,28 @@ impl Blocks {
         id
     }
 
+    /// The identity of a published block by its key, if currently tracked.
+    fn id_of(&self, key: &Key) -> Option<usize> {
+        self.ids.get(key).copied()
+    }
+
+    /// The key of a published block by its identity, if currently tracked.
+    fn key_of(&self, id: usize) -> Option<Key> {
+        self.keys.get(&id).map(|(key, ..)| *key)
+    }
+
+    /// The number of published blocks currently tracked.
+    fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Iterates `(id, key, published_at)` for every published block currently tracked.
+    fn iter(&self) -> impl Iterator<Item = (usize, Key, Instant)> + '_ {
+        self.keys
+            .iter()
+            .map(|(&id, &(key, _, published))| (id, key, published))
+    }
+
     /// The context class recorded for block `id`, if still published.
     fn class_of(&self, id: usize) -> Option<u8> {
         self.keys.get(&id).map(|&(_, class, _)| class)
@@ -2181,7 +2203,7 @@ impl Scheduler {
         let vanished: Vec<usize> = keys
             .iter()
             .skip(pinned)
-            .filter_map(|key| self.blocks.ids.get(key).copied())
+            .filter_map(|key| self.blocks.id_of(key))
             .collect();
         let Some(entry) = self.cache.get_mut(&id).filter(|entry| !entry.missed) else {
             return false;
@@ -2267,7 +2289,7 @@ impl Scheduler {
             .map(|(digest, _)| digest)
             .collect();
         for block in missing.into_iter().flat_map(|(.., blocks)| blocks) {
-            let Some(key) = self.blocks.keys.get(&block).map(|(key, ..)| *key) else {
+            let Some(key) = self.blocks.key_of(block) else {
                 continue;
             };
             self.vanished.insert(block);
@@ -3553,7 +3575,7 @@ impl Scheduler {
         };
 
         // The tail is a miss the request computes here, settled with the rest of its map.
-        let block = self.blocks.ids.get(&key).copied();
+        let block = self.blocks.id_of(&key);
         let missed = self.cache.get(&id).is_some_and(|entry| entry.missed);
         match block {
             Some(block) if !missed && self.serving.preemptible().contains(&id.0) => {
@@ -4582,10 +4604,9 @@ impl Scheduler {
         let contexts = self.serving.contexts();
         let blocks: Vec<(usize, Block)> = self
             .blocks
-            .keys
             .iter()
-            .filter_map(|(&id, (key, _, published))| {
-                let at = evoserve::time::Instant::from_nanos(registry::clock::at(*published));
+            .filter_map(|(id, key, published)| {
+                let at = evoserve::time::Instant::from_nanos(registry::clock::at(published));
                 let holders =
                     u32::try_from(contexts.holder_count(index, &evoserve_core::key::Key(key.0)))
                         .unwrap_or(u32::MAX);
@@ -4742,7 +4763,7 @@ impl Scheduler {
                 group = index,
                 top,
                 held_requests = self.groups.get(index).map_or(0, |group| group.held),
-                published = self.blocks.keys.len(),
+                published = self.blocks.len(),
                 ?arenas,
                 "a shortage found nothing that gives way"
             );
@@ -4878,12 +4899,11 @@ impl Scheduler {
         let contexts = self.serving.contexts();
         let unheld: Vec<usize> = self
             .blocks
-            .keys
             .iter()
-            .filter(|(_, (key, ..))| {
+            .filter(|&(_, key, _)| {
                 contexts.holder_count(index, &evoserve_core::key::Key(key.0)) == 0
             })
-            .map(|(&id, _)| id)
+            .map(|(id, ..)| id)
             .collect();
         for block in unheld {
             self.reclaim(block);
@@ -5002,9 +5022,8 @@ impl Scheduler {
         let contexts = self.serving.contexts();
         let held_blocks = self
             .blocks
-            .keys
-            .values()
-            .filter(|(key, ..)| contexts.holder_count(index, &evoserve_core::key::Key(key.0)) > 0)
+            .iter()
+            .filter(|&(_, key, _)| contexts.holder_count(index, &evoserve_core::key::Key(key.0)) > 0)
             .count();
         tracing::warn!(
             request = id.0,
@@ -5013,9 +5032,9 @@ impl Scheduler {
             answer,
             // Per arena: its number, the bytes the context needs there, those held, its bytes.
             ?arenas,
-            published = self.blocks.keys.len(),
+            published = self.blocks.len(),
             published_held = held_blocks,
-            published_unheld = self.blocks.keys.len() - held_blocks,
+            published_unheld = self.blocks.len() - held_blocks,
             running = self.groups.get(index).map_or(0, |group| group.held),
             "a request's pages found no room"
         );

@@ -50,10 +50,10 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::time::{Duration, Instant};
 
-use storage::QueuePair;
 use storage::runtime::{self, Completion, GroupId, OwnerId, Page};
+use storage::{Interest, QueuePair, Signals};
 
-use super::types::{Error, GrowItem, stamps_of, storage_error};
+use super::types::{Error, GrowItem, Relay, stamps_of, storage_error};
 use super::{Executor, LENGTH_WORD};
 
 /// The slot row no owner holds: a completion that names no owner is mapped under it.
@@ -312,9 +312,25 @@ impl Pair {
         self.copies.values().map(|(_, _, bound)| *bound).min()
     }
 
-    /// The queue pair itself, whose doorbell and signals the loop waits on.
-    pub(super) fn queue(&self) -> &QueuePair {
-        &self.queue
+    /// Starts the doorbell relay forwarding queue-pair wakeups to the scheduler loop.
+    pub(super) fn start_relay(&self) -> std::io::Result<Relay> {
+        Relay::start(&self.queue)
+    }
+
+    /// Reads the buffer pool's current signal word.
+    pub(super) fn signals(&self) -> Signals {
+        self.queue.signals()
+    }
+
+    /// Arms the queue pair's doorbell for `interest` relative to `seen`, returning whether the
+    /// scheduler may park immediately (`true`) or must take another pass (`false`).
+    pub(super) fn arm(&self, interest: Interest, seen: Signals) -> bool {
+        self.queue.arm(interest, seen)
+    }
+
+    /// Disarms the queue pair's doorbell after waking.
+    pub(super) fn disarm(&self) {
+        self.queue.disarm();
     }
 
     /// Whether the pool owes a response to a written request.

@@ -355,7 +355,7 @@ impl Scheduler {
             .samples
             .extend(std::mem::take(&mut self.committed).samples());
         report.samples.extend(self.ledger.samples());
-        report.samples.extend(self.schedule.boundary().samples());
+        report.samples.extend(self.schedule.boundary_samples());
         report.samples.extend(super::cost::ROUTES.samples());
 
         // The worker counters are absent when none changed in the interval.
