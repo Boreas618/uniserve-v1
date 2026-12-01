@@ -82,7 +82,7 @@ __global__ void pack_first_tiles_kernel(const uint8_t* w, const uint8_t* ws, uin
 }
 __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
     const uint8_t* x, const uint8_t* xs, const uint8_t* tiled,
-    int e, int rp, int m0, int n0, int count, int k0, const int* route_rows, int rows) {
+    int e, int m0, int chunk_len, int k0, const int* chunk_rows) {
     int producer = threadIdx.x - 64;
     auto sb = make_tensor(make_smem_ptr(stage.b.begin()), LB{});
     auto sb16 = recast<uint128_t>(sb);
@@ -105,8 +105,8 @@ __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
     for (int i = producer; i < 128; i += 64) {
         // Adjacent lanes copy one 32-byte row segment into distinct banks.
         int r = (i % 32) / 2, k = (i / 32) * 64 + (i % 2) * 32;
-        bool valid = n0 + r < count;
-        int source_row = valid ? route_rows[e * rows + n0 + r] : 0;
+        bool valid = r < chunk_len;
+        int source_row = valid ? chunk_rows[r] : 0;
         copy16(&sb16(make_coord(r, (k % 64) / 32), 0, k / 64),
             x + int64_t(source_row) * 1280 + (k0 + k) / 2, valid);
     }
@@ -114,10 +114,10 @@ __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
         #pragma unroll
         for (int kb = 0; kb < 4; ++kb) {
             int row = producer;
-            bool active_row = n0 + row < count;
+            bool active_row = row < chunk_len;
             uint32_t destination = uint32_t(__cvta_generic_to_shared(
                 reinterpret_cast<uint8_t*>(stage.sfb.begin()) + sf_offset(row, kb * 64, 256)));
-            int source_row = active_row ? route_rows[e * rows + n0 + row] : 0;
+            int source_row = active_row ? chunk_rows[row] : 0;
             const uint8_t* source = xs + int64_t(source_row) * 160
                 + k0 / 16 + kb * 4;
             int bytes = active_row ? 4 : 0;
@@ -133,7 +133,8 @@ __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
 
 __device__ __forceinline__ void first_tile(Shared& sm, const uint8_t* x, const uint8_t* xs,
     const uint8_t* tiled, const float* gs, uint8_t* activation, uint8_t* activation_sf,
-    const int* route_rows, int rows, int e, int count, int m0, int n0) {
+    const int* chunk_rows, int e, int chunk_len, int segment) {
+    int m0 = segment * 128;
     Mma mma;
     auto cta = mma.get_slice(0);
     auto identity = make_identity_tensor(Shape<_128,_16>{});
@@ -143,9 +144,11 @@ __device__ __forceinline__ void first_tile(Shared& sm, const uint8_t* x, const u
     auto tsb = make_tensor<typename Mma::FrgTypeSFB>(shape(LSB{}));
     if (threadIdx.x < 36)
         reinterpret_cast<uint4*>(activation)[threadIdx.x] = make_uint4(0,0,0,0);
-    #pragma unroll
-    for (int slot = 0; slot < 2; ++slot)
-        reinterpret_cast<uint4*>(sm.stages[slot].sfb.begin())[threadIdx.x] = make_uint4(0,0,0,0);
+    if (segment == 0) {
+        #pragma unroll
+        for (int slot = 0; slot < 2; ++slot)
+            reinterpret_cast<uint4*>(sm.stages[slot].sfb.begin())[threadIdx.x] = make_uint4(0,0,0,0);
+    }
     if (m0 == 256) {
         #pragma unroll
         for (int slot = 0; slot < 2; ++slot) {
@@ -168,13 +171,13 @@ __device__ __forceinline__ void first_tile(Shared& sm, const uint8_t* x, const u
     auto source = thread_copy.partition_S(acc);
     auto values = make_tensor<float>(shape(coordinates));
     {
-        int iteration = (n0 / 16) * 3 + m0 / 128;
+        int iteration = segment;
         if (threadIdx.x >= 64) {
             #pragma unroll 1
             for (int tile = 0; tile < 10; ++tile) {
                 int slot = tile % 2, cycle = iteration * 5 + tile / 2;
                 if (tile >= 2) wait_barrier(sm.empty[slot], (cycle - 1) & 1);
-                prefetch(sm.stages[slot],sm.full[slot],x,xs,tiled,e,0,m0,n0,count,tile * 256,route_rows,rows);
+                prefetch(sm.stages[slot],sm.full[slot],x,xs,tiled,e,m0,chunk_len,tile * 256,chunk_rows);
             }
         } else if (threadIdx.x < 32) {
             #pragma unroll 1
@@ -234,13 +237,14 @@ __device__ __forceinline__ void first_tile(Shared& sm, const uint8_t* x, const u
         __syncthreads();
         // The matrix instructions have finished with both stage buffers.
         copy(t2r, source, values);
+        cutlass::arch::fence_view_async_tmem_load();
         float input_scale = gs[e];
         const float global = gs[EXPERT_COUNT];
         int split = m0 < 256 ? 64 : 32;
         #pragma unroll
         for (int i = 0; i < size(values); i += 2) {
             int m = get<0>(coordinates(i)), first_n = get<1>(coordinates(i));
-            if (n0 + first_n < count) {
+            if (first_n < chunk_len) {
                 bool first_half = (m & 16) == 0;
                 int n = first_half ? first_n : get<1>(coordinates(i + 1));
                 int d = (m / 32) * 16 + m % 16;
@@ -248,7 +252,7 @@ __device__ __forceinline__ void first_tile(Shared& sm, const uint8_t* x, const u
                 float exchanged = first_half ? values(i + 1) : values(i);
                 float paired = __shfl_xor_sync(0xffffffff,exchanged,16);
                 float value = 0.f;
-                if (n0 + n < count && d < split) {
+                if (n < chunk_len && d < split) {
                     float a = (first_half ? local : paired) * input_scale;
                     float b = first_half ? paired : local;
                     value = (a * __fdividef(1.f,1.f + __expf(-a))) * b * input_scale;
@@ -306,9 +310,9 @@ __device__ __forceinline__ void load_down_weight(DownWeight& stage, uint64_t& re
 }
 
 __device__ __forceinline__ void down_all(DownStorage& sm, uint32_t tmem,
-    uint64_t* weights_ready, uint64_t& matrix_done, int& matrix_phase,
+    uint64_t* weights_ready, uint64_t& matrix_done,
     uint8_t* activation, uint8_t* activation_sf, const uint8_t* tiled,
-    const int* route_slots, int rows, int e, int n0, int count, float* out) {
+    const int* chunk_slots, int e, int chunk_len, float* out) {
     DownMma mma;
     auto cta = mma.get_slice(0);
     auto partition = cta.partition_C(make_identity_tensor(Shape<_128,_16>{}));
@@ -350,13 +354,14 @@ __device__ __forceinline__ void down_all(DownStorage& sm, uint32_t tmem,
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncthreads();
     if (threadIdx.x < 32 && elect_one_sync()) copy(cb,cbs,cbd);
+    int matrix_phase = 0;
     #pragma unroll 1
     for (int tile = 0; tile < 20; ++tile) {
         int slot = tile % 2;
         // The preceding iteration has finished reading the other shared stage.
         if (tile + 1 < 20)
             load_down_weight(sm.weights[1 - slot],weights_ready[1 - slot],tiled,e,tile + 1);
-        wait_barrier(weights_ready[slot],((n0 / 16) * 10 + tile / 2) & 1);
+        wait_barrier(weights_ready[slot],(tile / 2) & 1);
         if (threadIdx.x < 32) {
             auto sa = make_tensor(make_smem_ptr(sm.weights[slot].a.begin()),DownLA{});
             auto ra = cta.make_fragment_A(sa);
@@ -382,11 +387,12 @@ __device__ __forceinline__ void down_all(DownStorage& sm, uint32_t tmem,
         auto coordinates = slice.partition_D(partition);
         auto values = make_tensor<float>(shape(coordinates));
         copy(t2r,slice.partition_S(acc),values);
+        cutlass::arch::fence_view_async_tmem_load();
         #pragma unroll
         for (int i = 0; i < size(values); ++i) {
             int m = get<0>(coordinates(i)), n = get<1>(coordinates(i));
-            if (n0 + n < count) {
-                int output_slot = route_slots[e * rows + n0 + n];
+            if (n < chunk_len) {
+                int output_slot = chunk_slots[n];
                 out[int64_t(output_slot) * 2560 + tile * 128 + m] = values(i);
             }
         }
@@ -402,21 +408,79 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
     // Wait for routing and input quantization before reading `counts`, `active`, `route_*`, `x`.
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
-    int group = blockIdx.y;
-    if (group >= counts[512]) return;
-    int e = active[group], count = counts[e];
+
     extern __shared__ __align__(256) uint8_t storage[];
+    const int tid = int(threadIdx.x);
+    const int chunk_id = int(blockIdx.y);
+    const int num_active = counts[EXPERT_COUNT];
+    if (num_active <= 0) return;
+
+    // Parallel inclusive prefix sum over active experts' 16-token chunk counts (`num_active <= 512`)
+    // stored temporarily in `storage` before `first_tile` uses it, splitting skewed hot experts
+    // across independent 64-col TMEM CTAs instead of serializing `n0 = 0, 16, 32, ...` on one SM.
+    int* pref = reinterpret_cast<int*>(storage);
+    const int base = tid * 4;
+    const int v0 = (base + 0 < num_active) ? ((counts[active[base + 0]] + 15) >> 4) : 0;
+    const int v1 = (base + 1 < num_active) ? ((counts[active[base + 1]] + 15) >> 4) : 0;
+    const int v2 = (base + 2 < num_active) ? ((counts[active[base + 2]] + 15) >> 4) : 0;
+    const int v3 = (base + 3 < num_active) ? ((counts[active[base + 3]] + 15) >> 4) : 0;
+    const int s0 = v0, s1 = s0 + v1, s2 = s1 + v2, s3 = s2 + v3;
+    const int lane = tid & 31, warp = tid >> 5;
+    int wsum = s3;
+    #pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        int n = __shfl_up_sync(0xffffffffu, wsum, d);
+        if (lane >= d) wsum += n;
+    }
+    __shared__ int warp_totals[4];
+    if (lane == 31) warp_totals[warp] = wsum;
+    __syncthreads();
+    const int w_off = (warp == 0) ? 0
+        : (warp == 1) ? warp_totals[0]
+        : (warp == 2) ? (warp_totals[0] + warp_totals[1])
+        : (warp_totals[0] + warp_totals[1] + warp_totals[2]);
+    const int total_chunks = warp_totals[0] + warp_totals[1] + warp_totals[2] + warp_totals[3];
+    if (chunk_id >= total_chunks) return;
+
+    const int excl = w_off + (wsum - s3);
+    pref[base + 0] = excl + s0;
+    pref[base + 1] = excl + s1;
+    pref[base + 2] = excl + s2;
+    pref[base + 3] = excl + s3;
+    __syncthreads();
+
+    int lo = 0, hi = num_active - 1;
+    #pragma unroll
+    for (int step = 0; step < 9; ++step) {
+        int mid = (lo + hi) >> 1;
+        if (pref[mid] <= chunk_id) lo = mid + 1;
+        else hi = mid;
+    }
+    const int prev_chunks = (lo > 0) ? pref[lo - 1] : 0;
+    const int e = active[lo];
+    const int count = counts[e];
+    const int n0 = (chunk_id - prev_chunks) * 16;
+    const int chunk_len = min(16, count - n0);
+
+    __shared__ int chunk_rows[16], chunk_slots[16];
+    if (tid < 16) {
+        int idx = n0 + tid;
+        chunk_rows[tid] = (idx < count) ? route_rows[e * rows + idx] : 0;
+        chunk_slots[tid] = (idx < count) ? route_slots[e * rows + idx] : 0;
+    }
+    __syncthreads();
+
     auto& sm = *reinterpret_cast<Shared*>(storage);
     auto& down = *reinterpret_cast<DownStorage*>(storage);
     auto* activation = storage + ActivationOffset;
     auto* scales = activation + 16 * 32;
     __shared__ uint64_t weights_ready[2], matrix_done;
     TMEM::Allocator1Sm allocator;
-    if (threadIdx.x < 32) {
+    if (tid < 32) {
         allocator.allocate(64,&sm.tmem);
         allocator.release_allocation_lock();
     }
-    if (threadIdx.x == 0) {
+    if (tid == 0) {
         for (int slot = 0; slot < 2; ++slot) {
             initialize_barrier(sm.full[slot],65);
             initialize_barrier(sm.empty[slot],1);
@@ -426,16 +490,13 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
         initialize_barrier(matrix_done,1);
     }
     __syncthreads();
-    int matrix_phase = 0;
-    for (int n0 = 0; n0 < count; n0 += 16) {
-        #pragma unroll 1
-        for (int segment = 0; segment < 3; ++segment)
-            first_tile(sm,x,xs,first_weights,gs,activation + segment * 16 * 36,
-                scales + segment * 16 * 36,route_rows,rows,e,count,segment * 128,n0);
-        down_all(down,sm.tmem,weights_ready,matrix_done,matrix_phase,
-            activation,scales,down_weights,route_slots,rows,e,n0,count,out);
-    }
-    if (threadIdx.x < 32) allocator.free(sm.tmem,64);
+    #pragma unroll 1
+    for (int segment = 0; segment < 3; ++segment)
+        first_tile(sm,x,xs,first_weights,gs,activation + segment * 16 * 36,
+            scales + segment * 16 * 36,chunk_rows,e,chunk_len,segment);
+    down_all(down,sm.tmem,weights_ready,matrix_done,
+        activation,scales,down_weights,chunk_slots,e,chunk_len,out);
+    if (tid < 32) allocator.free(sm.tmem,64);
 #endif  // __CUDA_ARCH_FEAT_SM100_ALL
 }
 } // namespace fused_fp4
@@ -450,15 +511,24 @@ cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t
     const uint8_t* down_tiled, const int* counts, const int* active, const float* first_scales,
     int groups, const int* route_rows, const int* route_slots, int rows, float* out,
     cudaStream_t stream) {
-    // Set on every launch: a module holds no state between calls.
-    cudaError_t status = cudaFuncSetAttribute(fused_fp4::expert_fused_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, fused_fp4::SharedBytes);
+    cudaFuncAttributes func_attr{};
+    cudaError_t status = cudaFuncGetAttributes(&func_attr, fused_fp4::expert_fused_kernel);
     if (status != cudaSuccess) return status;
+    if (func_attr.maxDynamicSharedSizeBytes < fused_fp4::SharedBytes) {
+        status = cudaFuncSetAttribute(fused_fp4::expert_fused_kernel,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, fused_fp4::SharedBytes);
+        if (status != cudaSuccess) return status;
+    }
+    // Tight upper bound on total 16-token chunks across all active experts:
+    // sum_i ceil(c_i / 16) <= m + floor((rows * 10 - m) / 16), maximized at m = min(512, rows * 10).
+    const int total_routes = rows * 10;
+    const int max_active = groups < total_routes ? groups : total_routes;
+    const int max_chunks = max_active + (total_routes - max_active) / 16;
     cudaLaunchAttribute attr{};
     attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
     attr.val.programmaticStreamSerializationAllowed = 1;
     cudaLaunchConfig_t config{};
-    config.gridDim = dim3(1, groups);
+    config.gridDim = dim3(1, max_chunks);
     config.blockDim = dim3(128);
     config.dynamicSmemBytes = fused_fp4::SharedBytes;
     config.stream = stream;
