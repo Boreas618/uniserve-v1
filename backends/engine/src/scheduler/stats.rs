@@ -50,6 +50,15 @@ pub(super) fn empty() -> SchedulerStats {
 }
 
 impl Scheduler {
+    /// Updates the interval's peak batches in flight after a group admits a batch to its
+    /// executor (`Scheduler::submit_queued`).
+    pub(super) fn record_batches_in_flight(&mut self) {
+        self.stats.peak_batches_in_flight = self
+            .stats
+            .peak_batches_in_flight
+            .max(self.batches_in_flight());
+    }
+
     /// Counts a batch passed to its executor: one more batch submitted, and its calls launched in
     /// its function's domain, where each holds a credit until its output is applied. `formed` is the
     /// start of the step that formed the batch: each call is charged the scheduler's time from
@@ -58,10 +67,7 @@ impl Scheduler {
         let calls = batch.requests.len() as u64;
         let waited = micros(formed.elapsed());
         add(&mut self.stats.step_counter, 1);
-        self.stats.peak_batches_in_flight = self
-            .stats
-            .peak_batches_in_flight
-            .max(self.batches_in_flight());
+        self.record_batches_in_flight();
 
         let domain = &mut self.stats.domain_stats[domain_of(&batch.shape)];
         add(&mut domain.launched_calls, calls);

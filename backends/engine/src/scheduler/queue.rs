@@ -684,7 +684,14 @@ impl Pair {
     /// a stamp is held once its stamped copy returns, with its stamps, followed by the requests
     /// that waited behind it. A request no stamp was asked for (a `Moved` the workers return
     /// after carrying a move out) is held as it is.
+    ///
+    /// Processed in two passes so every returned stamped request lands in `self.held` before the
+    /// `following` chains are re-enqueued, and any ready `Request::Grow` items released across
+    /// owners of the same `(group, stamp)` are coalesced back into ring-sized batched `Grow`
+    /// requests (preventing `K` serial allocator `Ask`/`Answer` roundtrips when `submit_grows`
+    /// queued individual post-stamp `Grow`s behind commits or releases).
     pub(super) fn stamped(&mut self, requests: Vec<runtime::Request>) {
+        let mut followed = Vec::new();
         for mut request in requests {
             let stamps = stamps_of(&mut request)
                 .map(std::mem::take)
@@ -708,20 +715,88 @@ impl Pair {
                     after.extend(stamps);
                 }
                 self.held.push(waiting.request);
-                // What waited behind it is queued again, so that a stamped request among it goes
-                // to its own stamp and the rest waits behind that one. Any `behind_stamps`
-                // eviction or resize waiting on `key` must also wait for any new stamps or growth
-                // holds produced by that `following` chain.
-                let owned = waiting.owner.map(|owner| (owner, waiting.group));
-                let had_following = !waiting.following.is_empty();
-                let before_next = self.next_submission;
-                for following in waiting.following {
-                    self.enqueue(following, owned);
-                }
-                if had_following {
-                    self.stamp_followed(key, waiting.owner, before_next);
+                if !waiting.following.is_empty() {
+                    followed.push((key, waiting.owner, waiting.group, waiting.following));
                 }
             }
+        }
+        // Re-enqueue what waited behind each returned stamp, transferring any `behind_stamps`
+        // eviction or resize waiter onto new stamps or growth holds produced by `following`.
+        let grow_start = self.held.len();
+        for (key, owner, group, following) in followed {
+            let owned = owner.map(|owner| (owner, group));
+            let before_next = self.next_submission;
+            for request in following {
+                self.enqueue(request, owned);
+            }
+            self.stamp_followed(key, owner, before_next);
+        }
+        self.coalesce_held_grows(grow_start);
+    }
+
+    /// Coalesces consecutive `Request::Grow` entries added to `self.held[from..]` that share the
+    /// same `(group, stamp)` and disjoint owners into ring-sized batches (`ring / 4` response
+    /// budget, matching [`Pair::submit_grows`]). Does not touch requests submitted directly before
+    /// `from` (such as single-item `grow_alone` retries).
+    fn coalesce_held_grows(&mut self, from: usize) {
+        if self.held.len().saturating_sub(from) < 2 {
+            return;
+        }
+        let ring = self.ring();
+        let bound = ring / 4;
+        let tail = self.held.split_off(from);
+        let mut active_sizes: Option<GrowBytes> = None;
+
+        for request in tail {
+            let runtime::Request::Grow {
+                group,
+                stamp,
+                items,
+            } = request
+            else {
+                active_sizes = None;
+                self.held.push(request);
+                continue;
+            };
+            let Some(add_sizes) = items
+                .iter()
+                .try_fold(GrowBytes::default(), |acc, (_, reaches)| {
+                    Some(acc.with(self.item_bytes(reaches)?))
+                })
+            else {
+                active_sizes = None;
+                self.held.push(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items,
+                });
+                continue;
+            };
+            if let (
+                Some(sizes),
+                Some(runtime::Request::Grow {
+                    group: prev_group,
+                    stamp: prev_stamp,
+                    items: prev_items,
+                }),
+            ) = (active_sizes, self.held.last_mut())
+                && *prev_group == group
+                && *prev_stamp == stamp
+                && sizes.with(add_sizes).total(ring) <= bound
+                && items
+                    .iter()
+                    .all(|(owner, _)| !prev_items.iter().any(|(prev, _)| prev == owner))
+            {
+                prev_items.extend(items);
+                active_sizes = Some(sizes.with(add_sizes));
+                continue;
+            }
+            active_sizes = Some(add_sizes);
+            self.held.push(runtime::Request::Grow {
+                group,
+                stamp,
+                items,
+            });
         }
     }
 
@@ -1519,5 +1594,84 @@ mod tests {
             ),
             "expected Detach before Evict and Resize: {written_after:?}"
         );
+    }
+
+    /// When several owners commit/release in the same step and `submit_grows` queues their next
+    /// step's `Grow` items behind their pending stamps, returning the batched stamp coalesces
+    /// those owners' `Grow` items back into one batched `Request::Grow` after every stamped
+    /// `Commit`/`Release` rather than issuing `K` separate `Grow` requests (and `K` serial
+    /// allocator `Ask`/`Answer` roundtrips).
+    #[test]
+    fn post_stamp_grows_coalesce_into_a_single_batched_grow_after_stamps() {
+        let (mut pair, mut pool) = test_pair();
+        let group = GroupId(0);
+        let owners = [OwnerId(1), OwnerId(2), OwnerId(3), OwnerId(4)];
+
+        for &owner in &owners {
+            pair.submit(runtime::Request::Attach { owner, group });
+        }
+        pair.post().unwrap();
+        let _ = drain_pool(&mut pool);
+
+        // Each owner commits a block from step 1 -> enters `stamping`.
+        let mut commits = Vec::new();
+        for (i, &owner) in owners.iter().enumerate() {
+            let commit = runtime::Request::Commit {
+                owner,
+                class: 0,
+                at: 0,
+                key: storage::Key([i as u8 + 1; 32]),
+                tokens: 16,
+                after: Vec::new(),
+            };
+            pair.submit(commit.clone());
+            commits.push(commit);
+        }
+
+        // Next decision calls `submit_grows` for step 2 while all four commits are stamping.
+        let grow_items: Vec<GrowItem> =
+            owners.iter().map(|&owner| (owner, vec![(0, 32)])).collect();
+        pair.submit_grows(group, 2, grow_items);
+        pair.post().unwrap();
+        assert!(
+            drain_pool(&mut pool).is_empty(),
+            "grows must wait for each owner's pending stamp"
+        );
+
+        // The single batched stamp returns for all four commits.
+        for commit in &mut commits {
+            if let Some(after) = stamps_of(commit) {
+                after.push((group, 1));
+            }
+        }
+        pair.stamped(commits);
+        pair.post().unwrap();
+
+        let written = drain_pool(&mut pool);
+        // Expected: 4 `Commit` records followed by exactly 1 coalesced `Grow` holding all 4 items.
+        assert_eq!(
+            written.len(),
+            5,
+            "expected 4 commits + 1 coalesced grow: {written:?}"
+        );
+        assert!(
+            written[..4]
+                .iter()
+                .all(|req| matches!(req, runtime::Request::Commit { .. })),
+            "all commits must precede the coalesced grow: {written:?}"
+        );
+        match &written[4] {
+            runtime::Request::Grow {
+                group: g,
+                stamp,
+                items,
+            } => {
+                assert_eq!(*g, group);
+                assert_eq!(*stamp, 2);
+                let got: Vec<OwnerId> = items.iter().map(|(owner, _)| *owner).collect();
+                assert_eq!(got, owners);
+            }
+            other => panic!("expected coalesced Request::Grow, got {other:?}"),
+        }
     }
 }

@@ -759,6 +759,7 @@ impl Scheduler {
                 return;
             };
             group.in_flight += 1;
+            self.record_batches_in_flight();
             self.pending_carriers.remove(&batch.group);
             if let Some(formed) = self.queued_at.remove(&batch.id.0) {
                 super::spans::submitted(batch.id.0, formed);
