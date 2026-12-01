@@ -132,11 +132,37 @@ __device__ __forceinline__ uint2 ovl_ld_nc_u2(const void* p) {
   return v;
 }
 
+// Pin pre-`ACQBULK` immutable weight loads strictly above `griddepcontrol.wait` via a never-taken
+// predicated trap so `ptxas` cannot sink them below `ACQBULK`.
+__device__ __forceinline__ void ovl_pin_before_wait(uint32_t dep, const void* non_null_ptr) {
+  const uint64_t never = reinterpret_cast<uint64_t>(non_null_ptr);
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      :
+      : "r"(dep), "l"(never)
+      : "memory");
+}
+
+template <typename T>
+__device__ __forceinline__ const T* ovl_launder_after_wait(const T* ptr) {
+  asm volatile("" : "+l"(ptr) : : "memory");
+  return ptr;
+}
+
 __device__ __forceinline__ uint4 ovl_ld_nc_noalloc_u4(const void* p) {
   uint4 v;
-  asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(p));
+  asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(p));
+  return v;
+}
+
+__device__ __forceinline__ uint4 ovl_ld_weak_u4(const void* p) {
+  uint4 v;
+  asm("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(p));
   return v;
 }
 
@@ -172,10 +198,12 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
   if (k_warp < k32_total) {
     w_cur = ovl_ld_nc_noalloc_u4(
         w_row + static_cast<size_t>(k_warp) * 32u + static_cast<size_t>(tid4) * 8u);
+    ovl_pin_before_wait(w_cur.x ^ w_cur.y ^ w_cur.z ^ w_cur.w, w_ptr);
   }
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   ATTN_OVL_PDL_WAIT();
+  x_ptr = ovl_launder_after_wait(x_ptr);
 
   const bool r0_ok = (m0 + gid) < rows;
   const bool r1_ok = (m0 + gid + 8) < rows;
@@ -210,8 +238,8 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
 
   for (int k32 = k_warp; k32 < k32_total; k32 += kWarps) {
     const size_t col_off = static_cast<size_t>(k32) * 32u + static_cast<size_t>(tid4) * 8u;
-    const uint4 a0_raw = r0_ok ? ovl_ld_u4(x_row0 + col_off) : make_uint4(0u, 0u, 0u, 0u);
-    const uint4 a1_raw = r1_ok ? ovl_ld_u4(x_row1 + col_off) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 a0_raw = r0_ok ? ovl_ld_weak_u4(x_row0 + col_off) : make_uint4(0u, 0u, 0u, 0u);
+    const uint4 a1_raw = r1_ok ? ovl_ld_weak_u4(x_row1 + col_off) : make_uint4(0u, 0u, 0u, 0u);
     const int next_k32 = k32 + kWarps;
     uint4 w_next = make_uint4(0u, 0u, 0u, 0u);
     if (next_k32 < k32_total) {
