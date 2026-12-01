@@ -370,6 +370,20 @@ fn word(operator: &str, what: &str, value: usize) -> Result<usize> {
     Ok(value)
 }
 
+/// Precomputed unsigned-division constants `(mul, shift)` such that
+/// `((u64::from(n) * u64::from(mul)) >> (32 + shift)) == n / d` for every `0 <= n < 2^31` and
+/// every `d >= 2` (returns `(0, 0)` when `d < 2`, where callers skip division).
+fn fast_div_u31(d: usize) -> (u32, u32) {
+    if d < 2 {
+        return (0, 0);
+    }
+    let d64 = d as u64;
+    let l = u64::BITS - (d64 - 1).leading_zeros();
+    let mul = ((1u128 << (31 + l)) + u128::from(d64) - 1) / u128::from(d64);
+    debug_assert!(mul <= u128::from(u32::MAX));
+    (mul as u32, l - 1)
+}
+
 /// The heads and the head width of `x`, the tensor `name` of `[tokens, heads, head_dim]`, each
 /// token's heads contiguous after one another.
 fn heads_of(operator: &str, name: &str, x: &Tensor) -> Result<(usize, usize, usize)> {
@@ -1053,6 +1067,7 @@ fn stage(
         };
         let module = compute::module(FUSED_ATTENTION, &[("KERNEL", Value::Text(kernel_name))])?;
         let (source_stride, target_stride) = (source.strides()[0], target.strides()[0]);
+        let (span_mul, span_shift) = fast_div_u31(span);
         return compute::launch(
             &module,
             grid,
@@ -1064,6 +1079,8 @@ fn stage(
                 Arg::from(target_stride),
                 Arg::from(word("stage", "width", width)?),
                 Arg::from(word("stage", "span", span)?),
+                Arg::from(span_mul),
+                Arg::from(span_shift),
             ],
         );
     }
@@ -1833,6 +1850,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 && a.query_weight.strides() == [1]
                 && q_stride.is_multiple_of(4));
 
+        let num_pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
         let fast_128 = head_dim == 128
             && query_ok_128
             && a.key.dtype() == DType::Bf16
@@ -1849,6 +1867,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             && cache_strides[0].is_multiple_of(4)
             && cache_strides[1].is_multiple_of(4)
             && cache_strides[2].is_multiple_of(4)
+            && num_pages.saturating_mul(page) <= i32::MAX as usize
             && out_contig;
 
         if fast_128 {
@@ -1858,28 +1877,65 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 None
             };
             let weight_f32 = a.key_weight.dtype() == DType::F32;
-            let use_w4 = tokens >= 64 && tokens.is_multiple_of(4);
-            let kernel_name = match (weight_f32, unit_fp8, query_fp8, use_w4) {
-                (true, true, true, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
-                (true, true, true, false) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q",
-                (true, true, false, true) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
-                (true, true, false, false) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
-                (true, false, _, true) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
-                (true, false, _, false) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
-                (false, true, true, true) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
-                (false, true, true, false) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q",
-                (false, true, false, true) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
-                (false, true, false, false) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
-                (false, false, _, true) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
-                (false, false, _, false) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
-            };
-            let grid = if use_w4 {
-                Grid::new([tokens / 4, q_heads + kv_heads, 1])
+            let rope_mode: usize = if !has_rope {
+                0
+            } else if a.interleaved {
+                2
             } else {
-                Grid::new([tokens, q_heads + kv_heads, 1])
+                1
             };
-            let module = compute::module(FUSED_ATTENTION, &[("KERNEL", Value::Text(kernel_name))])?;
-            let num_pages = keys.blocks.shape()[0].min(values.blocks.shape()[0]);
+            let v16_ok = tokens >= 256
+                && (!has_query || q_stride.is_multiple_of(8))
+                && k_stride.is_multiple_of(8)
+                && v_stride.is_multiple_of(8)
+                && cache_strides[0].is_multiple_of(8)
+                && cache_strides[1].is_multiple_of(8)
+                && cache_strides[2].is_multiple_of(8)
+                && (!has_rope
+                    || (a.interleaved && pairs.is_multiple_of(4))
+                    || (!a.interleaved && pairs.is_multiple_of(8)));
+            // 3 tiers: 1-warp/32-lane (`tokens < 64`), 4-warp/32-lane (`64..256`), and
+            // 4-warp/16-lane (`tokens >= 256`, 8 tokens/CTA with 256-bit weight & 128-bit IO).
+            let tier: u8 = if v16_ok {
+                2
+            } else if tokens >= 64 {
+                1
+            } else {
+                0
+            };
+            let kernel_name = match (weight_f32, unit_fp8, query_fp8, tier) {
+                (true, true, true, 2) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_v16_w4",
+                (true, true, true, 1) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
+                (true, true, true, _) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q",
+                (true, true, false, 2) => "evoserve_rope_kv_stage_128_f32w_fp8kv_v16_w4",
+                (true, true, false, 1) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
+                (true, true, false, _) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
+                (true, false, _, 2) => "evoserve_rope_kv_stage_128_f32w_bf16kv_v16_w4",
+                (true, false, _, 1) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
+                (true, false, _, _) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
+                (false, true, true, 2) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_v16_w4",
+                (false, true, true, 1) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
+                (false, true, true, _) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q",
+                (false, true, false, 2) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_v16_w4",
+                (false, true, false, 1) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
+                (false, true, false, _) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
+                (false, false, _, 2) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_v16_w4",
+                (false, false, _, 1) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
+                (false, false, _, _) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
+            };
+            let grid = match tier {
+                2 => Grid::new([tokens.div_ceil(8), q_heads + kv_heads, 1]),
+                1 => Grid::new([tokens.div_ceil(4), q_heads + kv_heads, 1]),
+                _ => Grid::new([tokens, q_heads + kv_heads, 1]),
+            };
+            let module = compute::module(
+                FUSED_ATTENTION,
+                &[
+                    ("KERNEL", Value::Text(kernel_name)),
+                    ("ROPE_MODE", Value::Integer(rope_mode as i64)),
+                    ("CENTRED", Value::Integer(i64::from(a.centred))),
+                ],
+            )?;
             let Pages {
                 blocks: ref mut key_blocks,
                 written: ref mut key_written,
@@ -1923,13 +1979,8 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             } else {
                 (Arg::from(0), Arg::from(0))
             };
-            let rope_mode: usize = if !has_rope {
-                0
-            } else if a.interleaved {
-                2
-            } else {
-                1
-            };
+            let (page_mul, page_shift) = fast_div_u31(page);
+            let (span_mul, span_shift) = fast_div_u31(stage_span);
             column(NAME, "slots", &slots, tokens)?;
             compute::launch(
                 &module,
@@ -1958,10 +2009,15 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                     Arg::from(cache_strides[1]),
                     Arg::from(cache_strides[2]),
                     Arg::from(num_pages),
+                    Arg::from(word(NAME, "tokens", tokens)?),
                     Arg::from(word(NAME, "q_heads", q_heads)?),
                     Arg::from(word(NAME, "pairs", pairs)?),
                     Arg::from(word(NAME, "page", page)?),
+                    Arg::from(page_mul),
+                    Arg::from(page_shift),
                     Arg::from(word(NAME, "span", stage_span)?),
+                    Arg::from(span_mul),
+                    Arg::from(span_shift),
                     Arg::from(rope_mode),
                     Arg::from(usize::from(a.centred)),
                     Arg::from(a.eps),
@@ -2254,6 +2310,7 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
             };
             let module = compute::module(FUSED_ATTENTION, &[("KERNEL", Value::Text(kernel_name))])?;
             let gate_stride = a.gate.strides()[0];
+            let (span_mul, span_shift) = fast_div_u31(stage_span);
             compute::launch(
                 &module,
                 grid,
@@ -2265,6 +2322,8 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
                     Arg::from(gate_stride),
                     Arg::from(word(NAME, "width", width)?),
                     Arg::from(word(NAME, "span", stage_span)?),
+                    Arg::from(span_mul),
+                    Arg::from(span_shift),
                 ],
             )?;
             if let Some(tmp) = allocated {
