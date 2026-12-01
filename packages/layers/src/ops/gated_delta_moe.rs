@@ -58,14 +58,13 @@ operator! {
     /// - the router's rows, then the rank's rows of the shared expert's gate and up projections,
     ///   then the shared expert's gate row, `[experts + 2 · shared + 1, H]`, and the shared
     ///   expert's down projection columns of the rank, `[H, shared]`;
-    /// - every routed expert's NVFP4 share of the rank's intermediate columns: its gate rows then
-    ///   its up rows, `[experts, 2 · width, H / 2]` U8 pairs of E2M1 values with their E4M3 block
-    ///   scales `[experts, 2 · width, H / 16]`, its down projection's columns, `[experts, H,
-    ///   width / 2]` with `[experts, H, width / 16]`; the tensor scales of the gate and up
-    ///   projections, `[2, experts]` F32, and of the down projection, `[experts]` F32; and the
-    ///   activation scales of the two products, `[1]` F32 each (`hidden_scale` the input's,
-    ///   `gated_scale` the intermediate's), with which every token is encoded whichever experts
-    ///   it routes to.
+    /// - every routed expert's NVFP4 share of the rank's intermediate columns in
+    ///   [`super::Nvfp4FusedMoe`] layout (`UP_GATE` / `UP_GATE_SCALES` and `DOWN` /
+    ///   `DOWN_SCALES`), borrowed from the layer's already-loaded routed stacks so the checkpoint
+    ///   is read once; the tensor scales of the up and gate projections (`[2, experts]` F32, up
+    ///   then gate) and of the down projection (`[experts]` F32); and the activation scales of the
+    ///   two products, `[1]` F32 each (`hidden_scale` the input's, `gated_scale` the
+    ///   intermediate's), with which every token is encoded whichever experts it routes to.
     GatedDeltaMoePack, GatedDeltaMoePackArgs = "gated_delta_moe_pack" {
         attn_down: read,
         attn_up: read,

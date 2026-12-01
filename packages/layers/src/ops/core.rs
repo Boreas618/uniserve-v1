@@ -1029,6 +1029,22 @@ operator! {
     }
 }
 
+operator! {
+    /// Fused BF16 vocabulary-parallel `lm_head` projection + greedy argmax across `axis` in one
+    /// PDL launch without materializing `[rows, shard]` logits in HBM, writing `[rows]` U32
+    /// global token IDs.
+    LmHeadArgmax, LmHeadArgmaxArgs = "lm_head_argmax" {
+        axis: integer,
+        hidden: read,
+        weight: read,
+        out_tok: write,
+        valid_cols: integer,
+        rank_base: integer,
+        ranks: integer,
+        vocab: integer,
+    }
+}
+
 /// Unpads vocabulary shards into FP32 `[rows, vocabulary]` logits.
 pub struct VocabUnpad;
 
