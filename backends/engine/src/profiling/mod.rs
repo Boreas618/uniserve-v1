@@ -27,7 +27,9 @@
 pub(crate) mod copies;
 pub(crate) mod counters;
 pub(crate) mod markers;
+pub(crate) mod probes;
 pub(crate) mod ranges;
+pub(crate) mod stats;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
