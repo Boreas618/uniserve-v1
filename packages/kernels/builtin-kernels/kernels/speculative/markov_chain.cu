@@ -9,25 +9,26 @@
 //   prev_0 = anchors, prev_{d+1} = draft_d
 //
 // `step` rounds to BF16 when `rounded` (the chain of a BF16 head) and is the identity otherwise,
-// exactly as `markov_argmax` computes one depth. The per-depth composition it replaces is one
-// `markov_argmax` (two launches), one cross-rank reduction (`all_gather` + `reduce_argmax`, or
-// `all_reduce_argmax`) and one column copy a depth; this kernel runs all depths in one launch:
+// exactly as `markov_argmax` computes one depth. This persistent kernel runs all depths (`<= 8`)
+// for vocabularies up to `131,072` in one launch:
 //
 // - CTA `b` owns column tiles `2b` and `2b + 1` (128 columns each) of this rank's shard and keeps
 //   their `[128, 256]` BF16 head rows resident in shared memory for the whole chain. They are
-//   loaded before `griddepcontrol.wait` (the head is an immutable weight), overlapping the head
-//   GEMM that writes `base`, so no depth re-reads the head from L2 or HBM.
+//   loaded with `cp.async.cg` before `griddepcontrol.wait` (the head is an immutable weight),
+//   overlapping the head GEMM that writes `base`.
 // - Each depth gathers the previous tokens' embeddings, computes the correction with
-//   `mma.sync.m16n8k16` (head rows as M, requests as N), adds the base logits, and reduces each
-//   request's best `(value, token)` key over the CTA, then into a per-depth global key with a
-//   64-bit `atomicMax` (keys order by value, then by the lower token).
-// - CTA 0 waits for every CTA's key of the depth, then publishes each request's key to every
-//   rank's lane with one 8-byte `multimem.st` (a one-way NVSwitch Lamport round over a 3-slot
-//   ring, the protocol of `collective/lamport.cuh`), and every CTA polls the ranks' lanes in its
-//   own memory to read the depth's drafts, which are the next depth's previous tokens.
-//
-// Every CTA must be resident at once (CTA 0 spins on the others' arrivals), which the entry
-// guarantees by launching at most one CTA per multiprocessor (its shared memory admits one).
+//   `mma.sync.m16n8k16`, adds the base logits, and reduces each request's best 49-bit
+//   `(ordered_f32[63:32], inv_token[31:15])` key over the CTA and into a rank-local `combine`
+//   array via 64-bit `atomicMax`.
+// - The last-arriving CTA of the depth atomically claims and zeroes `combine[depth][r]` and
+//   `arrivals[depth]`, advances `depth_seq[depth]`, and directly publishes every row's 64-bit
+//   epoch-tagged key `(raw_key | tag)` to all ranks via `multimem.st.relaxed.sys.global.b64` into
+//   a 2-parity zero-initialized symmetric buffer `[parity 2][depth 8][row 64][rank 8]`.
+//   Epoch tagging (`1..32767`, period `65,534` with 2-parity) eliminates the init barrier,
+//   per-depth slot clearing, and per-depth `fence.acq_rel.sys`.
+// - Every CTA polls `[parity][depth][row][rank]` in rank-contiguous cache lines (`64 B`/row),
+//   speculatively L2-prefetches candidate next-depth embeddings while peers are in flight, and
+//   reduces across ranks via warp shuffle.
 //
 // The step-produced operands (`anchors`, `base`) are read only after `griddepcontrol.wait` with
 // ordinary coherent loads.
@@ -49,31 +50,36 @@ namespace lamport = evoserve::lamport;
 
 constexpr int kWarps = 8;
 constexpr int kThreads = kWarps * 32;
-constexpr int kRank = 256;              // the Markov head's rank (K)
-constexpr int kTileColumns = 128;       // head rows (shard columns) per tile
+constexpr int kRank = 256;          // the Markov head's rank (K)
+constexpr int kTileColumns = 128;   // head rows (shard columns) per tile
 constexpr int kTilesPerCta = 2;
-constexpr int kMaxRows = 64;            // requests a chain serves
+constexpr int kMaxRows = 64;        // requests a chain serves
+constexpr int kMaxDepths = 8;       // depths per persistent chain
 constexpr int kMaxRanks = 8;
+constexpr uint32_t kTagBits = 15u;
+constexpr uint32_t kTagMask = (1u << kTagBits) - 1u;       // 0x7FFF
+constexpr uint32_t kIndexBits = 17u;
+constexpr uint32_t kIndexMask = (1u << kIndexBits) - 1u;   // 131,071 (vocab <= 131,072)
+constexpr int64_t kMaxVocab = static_cast<int64_t>(kIndexMask) + 1LL;
+
 // Shared-memory row stride in BF16: 256 + 8 so the 16-byte `ldmatrix` rows of 8 consecutive
 // rows fall in distinct banks (528 bytes = 132 words, 132 mod 32 = 4).
 constexpr int kStride = kRank + 8;
 
-// The symmetric buffer's layout (`MARKOV_CHAIN_BUFFER` in `speculative.rs`).
-constexpr size_t kSlotKeys = static_cast<size_t>(kMaxRows) * kMaxRanks;  // 512 keys a slot
-constexpr size_t kSlotBytes = kSlotKeys * sizeof(uint64_t);              // 4 KiB
-constexpr size_t kLaneKeys = kMaxRows;                                   // one lane a rank
-constexpr size_t kInitFlagOffset = 3 * kSlotBytes;
-constexpr size_t kMinRegionBytes = kInitFlagOffset + 128;
-// The rank's own memory: the ring state, then the two per-depth key arrays.
-constexpr size_t kKeysOffset = 256;
-constexpr size_t kMinLocalBytes = kKeysOffset + 2 * kMaxRows * sizeof(uint64_t);
+// Symmetric buffer layout (`MARKOV_CHAIN_BUFFER` in `speculative.rs`, Fill::Zero):
+// `uint64_t slots[2][kMaxDepths][kMaxRows][kMaxRanks]` = 64 KiB.
+constexpr size_t kStepWords = static_cast<size_t>(kMaxRows) * kMaxRanks;  // 512 u64s / depth
+constexpr size_t kParityWords = static_cast<size_t>(kMaxDepths) * kStepWords;
+constexpr size_t kMinRegionBytes = 2 * kParityWords * sizeof(uint64_t);   // 65,536 B
 
-// Ring state words (`uint64_t`, rank-local).
-constexpr int kStateInit = 0;      // nonzero once the slots hold the not-ready key
-constexpr int kStateSeq = 1;       // the ring round of the next depth
-constexpr int kStateArrive = 2;    // monotonic CTA arrivals, `kArrivalStride` a round
-constexpr int kStateSlotKeys = 3;  // [3]: the keys a lane of each slot was last written with
-constexpr uint64_t kArrivalStride = 1024;
+// Rank-local memory layout (zeroed when reserved):
+//   [0..127]    uint32_t depth_seq[kMaxDepths]
+//   [128..255]  uint32_t arrivals[kMaxDepths]
+//   [256..4351] uint64_t combine[kMaxDepths][kMaxRows]
+constexpr size_t kArrivalsOffset = 128;
+constexpr size_t kCombineOffset = 256;
+constexpr size_t kMinLocalBytes =
+    kCombineOffset + static_cast<size_t>(kMaxDepths) * kMaxRows * sizeof(uint64_t);
 
 template <int NT>
 struct Smem {
@@ -81,6 +87,7 @@ struct Smem {
   __nv_bfloat16 embed[NT * 8][kStride];
   uint64_t warp_keys[kWarps][NT * 8];
   uint32_t prev[NT * 8];
+  uint32_t seq[kMaxDepths];
 };
 
 __device__ __forceinline__ void cp_async_16(void* smem, const void* gmem) {
@@ -117,6 +124,22 @@ __device__ __forceinline__ float ld_f32(const float* p) {
   return v;
 }
 
+__device__ __forceinline__ uint32_t ld_relaxed_gpu_u32(const uint32_t* p) {
+  uint32_t v;
+  asm volatile("ld.relaxed.gpu.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+  return v;
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_u32(uint32_t* p, uint32_t v) {
+  asm volatile("st.relaxed.gpu.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
+}
+
+__device__ __forceinline__ uint64_t ld_relaxed_sys_u64(const uint64_t* p) {
+  uint64_t v;
+  asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
+}
+
 __device__ __forceinline__ float bf16_round(float x) {
   return __bfloat162float(__float2bfloat16_rn(x));
 }
@@ -129,6 +152,41 @@ __device__ __forceinline__ float corrected(float base, float bias) {
     return bf16_round(bf16_round(base) + bf16_round(bias));
   } else {
     return bias + base;
+  }
+}
+
+// Order-preserving untagged 49-bit key in `[63:15]` (`[63:32]` ordered FP32 with `-0.0 -> +0.0`,
+// `[31:15]` inverted 17-bit token so lower token wins ties, `[14:0]` = 0 for the 15-bit epoch tag).
+__device__ __forceinline__ uint64_t pack_raw_key(float value, uint32_t token) {
+  if (token > kIndexMask || isnan(value)) {
+    return 0ULL;
+  }
+  const float canon = value + 0.0f;
+  const uint32_t bits = __float_as_uint(canon);
+  const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
+  return (static_cast<uint64_t>(ordered) << 32) |
+         (static_cast<uint64_t>(kIndexMask - token) << kTagBits);
+}
+
+// Nonzero 15-bit epoch tag (`1..32767`); coprime with 2-parity (`seq & 1`), giving period 65,534.
+__device__ __forceinline__ uint32_t epoch_tag(uint32_t seq) {
+  return 1u + (seq % 32767u);
+}
+
+__device__ __forceinline__ uint32_t decode_token(uint64_t tagged, int32_t vocab) {
+  const uint64_t raw = tagged & ~static_cast<uint64_t>(kTagMask);
+  if (raw == 0ULL) {
+    return 0u;
+  }
+  const uint32_t tok = kIndexMask - static_cast<uint32_t>((raw >> kTagBits) & kIndexMask);
+  return (tok < static_cast<uint32_t>(vocab)) ? tok : 0u;
+}
+
+__device__ __forceinline__ void prefetch_embed_row_l2(const __nv_bfloat16* row) {
+  const char* p = reinterpret_cast<const char*>(row);
+#pragma unroll
+  for (int line = 0; line < (kRank * 2) / 128; ++line) {
+    asm volatile("prefetch.global.L2 [%0];" ::"l"(p + line * 128));
   }
 }
 
@@ -145,10 +203,9 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
     uint32_t* __restrict__ drafts,
     uint64_t* __restrict__ uc_slots,
     uint64_t* __restrict__ mc_slots,
-    uint64_t* __restrict__ uc_init_flag,
-    uint64_t* __restrict__ mc_init_flag,
-    uint64_t* __restrict__ state,
-    uint64_t* __restrict__ keys,
+    uint32_t* __restrict__ depth_seq,
+    uint32_t* __restrict__ arrivals,
+    uint64_t* __restrict__ combine,
     int32_t rank,
     int32_t rows,
     int64_t stride,
@@ -188,30 +245,11 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
 
-  // The ring's first use on this rank: CTA 0 fills its slots with the not-ready key behind a
-  // barrier of every rank (no rank publishes before every rank has filled), the others wait.
-  if (lamport::load_acquire_gpu(state + kStateInit) == 0ULL) {
-    if (bid == 0) {
-      if (tid == 0) {
-        for (size_t i = 0; i < 3 * kSlotKeys; ++i) {
-          lamport::store_relaxed_gpu(uc_slots + i, lamport::kNotReady);
-        }
-        lamport::rank_barrier(mc_init_flag, uc_init_flag, NRanks);
-        lamport::store_release_gpu(state + kStateInit, 1ULL);
-      }
-    } else if (tid == 0) {
-      while (lamport::load_acquire_gpu(state + kStateInit) == 0ULL) {
-      }
-    }
-    __syncthreads();
+  // Every CTA snapshots `depth_seq[0..depths-1]` before any CTA can arrive at depth 0, so the
+  // last-arriving CTA of each depth can advance `depth_seq[depth]` immediately without racing.
+  if (tid < depths) {
+    s.seq[tid] = ld_relaxed_gpu_u32(depth_seq + tid);
   }
-
-  // Every CTA reads the round before any CTA can advance it: CTA 0 advances the state only after
-  // every CTA has arrived at the first depth.
-  const uint64_t seq0 = lamport::load_relaxed_gpu(state + kStateSeq);
-  const uint64_t arrive_inc = (bid == 0) ? (kArrivalStride - static_cast<uint64_t>(ctas) + 1ULL)
-                                         : 1ULL;
-
   if (tid < NT * 8) {
     uint32_t token = (tid < rows) ? anchors[tid] : 0u;
     s.prev[tid] = (token < static_cast<uint32_t>(vocab)) ? token : static_cast<uint32_t>(vocab - 1);
@@ -220,11 +258,15 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
   __syncthreads();
 
   for (int depth = 0; depth < depths; ++depth) {
-    const uint64_t round = seq0 + static_cast<uint64_t>(depth);
-    const int slot = static_cast<int>(round % 3ULL);
-    uint64_t* depth_keys = keys + (depth & 1) * kMaxRows;
+    const uint32_t seq_d = s.seq[depth];
+    const uint32_t tag = epoch_tag(seq_d);
+    const size_t step_offset =
+        static_cast<size_t>(seq_d & 1u) * kParityWords + static_cast<size_t>(depth) * kStepWords;
+    uint64_t* const mc_step = mc_slots + step_offset;
+    const uint64_t* const uc_step = uc_slots + step_offset;
+    uint64_t* const combine_depth = combine + static_cast<size_t>(depth) * kMaxRows;
 
-    // 1. The previous tokens' embeddings, `[8 · NT, 256]` BF16 (rows past `rows` are 0).
+    // 1. Gather the previous tokens' embeddings (`[8 · NT, 256]` BF16, L2-warmed during prior poll).
     for (int idx = tid; idx < NT * 8 * (kRank / 8); idx += kThreads) {
       const int r = idx >> 5;
       const int chunk = idx & 31;
@@ -236,8 +278,7 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
     }
     __syncthreads();
 
-    // 2. The correction of the CTA's columns: warp `w` computes head rows `16w..16w+15` of each
-    //    tile against every request, accumulating K = 256 in sixteen k16 steps in order.
+    // 2. Compute the correction for the CTA's 256 columns across all `8 * NT` request rows.
     float acc[kTilesPerCta][NT][4];
 #pragma unroll
     for (int t = 0; t < kTilesPerCta; ++t) {
@@ -264,9 +305,7 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
       }
     }
 
-    // 3. Each request's best key over the thread's columns, then over the warp's 16 columns of
-    //    both tiles. Fragment `(t, n, e)` holds column `tile·128 + 16·warp + lane/4 + 8·(e/2)`
-    //    of request `8n + 2·(lane%4) + e%2`.
+    // 3. Add base logits and reduce each request's best untagged key over warp -> CTA -> rank.
     uint64_t best[NT][2];
 #pragma unroll
     for (int n = 0; n < NT; ++n) {
@@ -285,8 +324,8 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
           if (column < columns && r < rows) {
             const float b = ld_f32(base_depth + static_cast<int64_t>(r) * depths * stride + column);
             const float value = corrected<Rounded>(b, acc[t][n][e]);
-            best[n][e & 1] = umax(best[n][e & 1],
-                                  lamport::pack_argmax_key(value, static_cast<uint32_t>(first + column)));
+            best[n][e & 1] =
+                umax(best[n][e & 1], pack_raw_key(value, static_cast<uint32_t>(first + column)));
           }
         }
       }
@@ -312,67 +351,95 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
         k = umax(k, s.warp_keys[w][tid]);
       }
       if (k != 0ULL) {
-        atomicMax(reinterpret_cast<unsigned long long*>(depth_keys + tid),
+        atomicMax(reinterpret_cast<unsigned long long*>(combine_depth + tid),
                   static_cast<unsigned long long>(k));
       }
     }
 
-    // 4. Arrive. CTA 0 waits for every CTA, then reads and resets the depth's keys, clears its
-    //    copy of the ring slot of the round before (every CTA has finished polling it), and
-    //    publishes the keys to every rank's lane of this round's slot.
+    // 4. Last-arriving CTA directly publishes every row's epoch-tagged key via `multimem.st`
+    //    (zero CTA-0 spin, zero slot clears, zero `fence.acq_rel.sys`).
     __syncthreads();
-    if (tid == 0) {
-      __threadfence();
-      lamport::add_relaxed_gpu(state + kStateArrive, arrive_inc);
-    }
-    if (bid == 0) {
-      if (tid == 0) {
-        const uint64_t target = (round + 1ULL) * kArrivalStride;
-        while (lamport::load_acquire_gpu(state + kStateArrive) < target) {
+    if (warp == 0) {
+      int is_last = 0;
+      if (lane == 0) {
+        __threadfence();
+        is_last = (atomicAdd(arrivals + depth, 1u) == static_cast<uint32_t>(ctas - 1)) ? 1 : 0;
+      }
+      is_last = __shfl_sync(0xFFFFFFFFu, is_last, 0);
+      if (is_last) {
+        if (lane == 0) {
+          __threadfence();
+          atomicExch(arrivals + depth, 0u);
+          st_relaxed_gpu_u32(depth_seq + depth, seq_d + 1u);
+        }
+        __syncwarp();
+        // Rewrite all `kMaxRows` slots of this parity/depth so varying batch sizes can never
+        // observe a stale matching epoch tag 65,534 launches later.
+        for (int r = lane; r < kMaxRows; r += 32) {
+          uint64_t rk = 0ULL;
+          if (r < rows) {
+            rk = static_cast<uint64_t>(atomicExch(
+                reinterpret_cast<unsigned long long*>(combine_depth + r), 0ULL));
+          }
+          lamport::multimem_store(mc_step + r * kMaxRanks + rank, rk | static_cast<uint64_t>(tag));
         }
       }
-      __syncthreads();
-      const int clear_slot = static_cast<int>((round + 2ULL) % 3ULL);
-      const int clear_keys = static_cast<int>(lamport::load_relaxed_gpu(state + kStateSlotKeys + clear_slot));
-      for (int idx = tid; idx < clear_keys * NRanks; idx += kThreads) {
-        const int lane_index = idx / clear_keys;
-        const int key = idx - lane_index * clear_keys;
-        lamport::store_relaxed_gpu(
-            uc_slots + clear_slot * kSlotKeys + lane_index * kLaneKeys + key, lamport::kNotReady);
-      }
-      uint64_t key = 0ULL;
-      if (tid < rows) {
-        key = lamport::load_relaxed_gpu(depth_keys + tid);
-        lamport::store_relaxed_gpu(depth_keys + tid, 0ULL);
-      }
-      // The clears and resets land before any rank can see this round's keys (and so before any
-      // rank can write the cleared slot again, two rounds later).
-      lamport::fence_acq_rel_sys();
-      if (tid < rows) {
-        lamport::multimem_store(mc_slots + slot * kSlotKeys + rank * kLaneKeys + tid, key);
-      }
-      if (tid == 0) {
-        lamport::store_relaxed_gpu(state + kStateSlotKeys + slot, static_cast<uint64_t>(rows));
+    } else if (depth + 1 < depths) {
+      // Non-publishing warps prefetch this CTA's next-depth `base` lines into L2 while NVSwitch
+      // delivers the current depth's epoch-tagged keys (128 B = 32 FP32 columns per line).
+      const int col_start = bid * kTilesPerCta * kTileColumns;
+      const int col_end = (col_start + kTilesPerCta * kTileColumns) < columns
+                              ? (col_start + kTilesPerCta * kTileColumns)
+                              : columns;
+      const int num_lines = (col_end - col_start + 31) >> 5;
+      const int worker = tid - 32;
+      const int workers = kThreads - 32;
+      const float* base_next = base + static_cast<int64_t>(depth + 1) * stride + col_start;
+      const int total_lines = rows * num_lines;
+      for (int idx = worker; idx < total_lines; idx += workers) {
+        const int r = idx / num_lines;
+        const int l = idx - r * num_lines;
+        asm volatile("prefetch.global.L2 [%0];" ::"l"(
+            base_next + static_cast<int64_t>(r) * depths * stride + l * 32));
       }
     }
 
-    // 5. Every CTA reads the round's keys of every rank from its own memory: the depth's drafts.
-    if (tid < rows) {
-      const uint64_t key =
-          lamport::poll_max<NRanks>(uc_slots + slot * kSlotKeys + tid, static_cast<int64_t>(kLaneKeys));
-      const uint32_t winner = (key == 0ULL) ? 0xFFFFFFFFu : ~static_cast<uint32_t>(key);
-      const uint32_t token = (winner < static_cast<uint32_t>(vocab)) ? winner : 0u;
-      s.prev[tid] = token;
-      if (bid == 0) {
-        drafts[static_cast<int64_t>(tid) * depths + depth] = token;
+    // 5. Every CTA polls the rank-contiguous `[row][rank]` cache lines in parallel, speculatively
+    //    prefetches candidate next-depth embeddings, and reduces across `NRanks` via warp shuffle.
+    const int total_polls = rows * NRanks;
+    for (int base_pair = 0; base_pair < total_polls; base_pair += kThreads) {
+      const int pair = base_pair + tid;
+      const bool active_poll = (pair < total_polls);
+      const int r = pair / NRanks;
+      const int other = pair - r * NRanks;
+      uint64_t v = 0ULL;
+      if (active_poll) {
+        const uint64_t* cell = uc_step + r * kMaxRanks + other;
+        v = ld_relaxed_sys_u64(cell);
+        while ((v & kTagMask) != tag) {
+          v = ld_relaxed_sys_u64(cell);
+        }
+        if (depth + 1 < depths && (v & ~static_cast<uint64_t>(kTagMask)) != 0ULL) {
+          prefetch_embed_row_l2(embed + static_cast<int64_t>(decode_token(v, vocab)) * kRank);
+        }
+      }
+      // `NRanks` in `{2, 4, 8}` divides 32, so each row's `NRanks` lanes are warp-aligned and
+      // all 32 lanes converge for the full-mask shuffle.
+#pragma unroll
+      for (int offset = 1; offset < NRanks; offset <<= 1) {
+        v = umax(v, lamport::shfl_xor_u64(v, offset));
+      }
+      if (active_poll && other == 0) {
+        const uint32_t token = decode_token(v, vocab);
+        s.prev[r] = token;
+        if (bid == 0) {
+          drafts[static_cast<int64_t>(r) * depths + depth] = token;
+        }
       }
     }
     __syncthreads();
   }
 
-  if (bid == 0 && tid == 0) {
-    lamport::store_relaxed_gpu(state + kStateSeq, seq0 + static_cast<uint64_t>(depths));
-  }
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
@@ -403,8 +470,6 @@ template <int NT, int NRanks, bool Rounded>
 cudaError_t launch_typed(const evoserve_markov_chain_call* call, int ctas, cudaStream_t stream) {
   auto kernel = evoserve_markov_chain_kernel<NT, NRanks, Rounded>;
   const size_t smem = sizeof(Smem<NT>);
-  // The attribute is set on every launch: it is a host call of a few microseconds that a
-  // captured graph does not replay, and it keeps the module free of per-device state.
   cudaError_t err = cudaFuncSetAttribute(
       reinterpret_cast<const void*>(kernel), cudaFuncAttributeMaxDynamicSharedMemorySize,
       static_cast<int>(smem));
@@ -435,10 +500,9 @@ cudaError_t launch_typed(const evoserve_markov_chain_call* call, int ctas, cudaS
       static_cast<uint32_t*>(call->drafts),
       reinterpret_cast<uint64_t*>(uc),
       reinterpret_cast<uint64_t*>(mc),
-      reinterpret_cast<uint64_t*>(uc + kInitFlagOffset),
-      reinterpret_cast<uint64_t*>(mc + kInitFlagOffset),
-      reinterpret_cast<uint64_t*>(local),
-      reinterpret_cast<uint64_t*>(local + kKeysOffset),
+      reinterpret_cast<uint32_t*>(local),
+      reinterpret_cast<uint32_t*>(local + kArrivalsOffset),
+      reinterpret_cast<uint64_t*>(local + kCombineOffset),
       static_cast<int32_t>(call->rank),
       static_cast<int32_t>(call->rows),
       call->stride,
@@ -486,18 +550,22 @@ int launch_impl(evoserve_markov_chain_call* call, void* stream) {
   }
   if (static_cast<size_t>(call->region_bytes) < kMinRegionBytes ||
       static_cast<size_t>(call->local_bytes) < kMinLocalBytes) {
-    return refuse(call, "markov_chain lays out 12 KiB + 128 bytes of its symmetric buffer and "
-                        "1280 bytes of the rank's own");
+    return refuse(call, "markov_chain requires 64 KiB of symmetric buffer and 4352 bytes of "
+                        "rank-local memory");
   }
   if (call->rows > kMaxRows) {
     return refuse(call, "markov_chain serves at most 64 rows");
+  }
+  if (call->depths > kMaxDepths) {
+    return refuse(call, "markov_chain serves at most 8 depths");
   }
   if (call->ranks != 2 && call->ranks != 4 && call->ranks != 8) {
     return refuse(call, "markov_chain reduces over 2, 4 or 8 ranks");
   }
   if (call->rank < 0 || call->rank >= call->ranks || call->columns <= 0 ||
-      call->columns > call->stride || call->vocab <= 0) {
-    return refuse(call, "markov_chain received an inconsistent shard");
+      call->columns > call->stride || call->vocab <= 0 || call->vocab > kMaxVocab ||
+      call->first < 0 || call->first + call->columns > kMaxVocab) {
+    return refuse(call, "markov_chain received an inconsistent shard or vocab > 131072");
   }
   const int64_t tiles = (call->columns + kTileColumns - 1) / kTileColumns;
   const int64_t ctas = (tiles + kTilesPerCta - 1) / kTilesPerCta;
