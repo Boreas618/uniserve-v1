@@ -1,11 +1,321 @@
-//! Engram n-gram hashing, MXFP8 table lookup, and signed-sqrt stream gating kernels.
+//! Engram n-gram hashing, MXFP8 table lookup, side-stream prefetch + NVSwitch mailbox exchange,
+//! and signed-sqrt stream gating kernels.
 
-use evoserve::compute::{self, Arg, Grid, Value};
+use evoserve::compute::{self, Arg, Grid, Source, Started, Value, collective};
 use evoserve::kernel::Kernel;
-use evoserve::tensor::DType;
-use evoserve::{Result, register};
+use evoserve::mesh::Axis;
+use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result, register};
 
 use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, request_lanes, warps};
+
+/// Blackwell `sm_100a` native CUDA side-stream Engram lookup, zero-TMEM TP-sharded WKV quarter
+/// with NVSwitch tagged mailbox publish, and fused PDL mailbox-collect + signed-sqrt gate.
+const ENGRAM_OVERLAP_SM100: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("engram_overlap_build.py", "engram_overlap_build.py"),
+        evoserve::kernel_file!("engram_overlap_sm100.cu", "engram_overlap_sm100.cu"),
+    ],
+    module: "engram_overlap_build",
+};
+
+/// Dedicated zero-filled symmetric buffer holding the 2-stage tagged Engram WKV mailbox and
+/// per-layer device epoch counters.
+const ENGRAM_MAILBOX: &str = "deepseek-v41/engram_mailbox";
+
+/// Maximum Engram layers supported in one combined multi-layer lookup / mailbox reservation.
+pub const ENGRAM_MAX_LAYERS: usize = 4;
+
+/// Maximum batch tokens for side-stream WKV prefetch overlap (`<= 8` avoids overlapping HBM-heavy
+/// WKV quarters against compute/HBM-saturated MoE at larger batch sizes).
+pub const ENGRAM_PREFETCH_MAX_ROWS: usize = 8;
+
+/// Maximum batch tokens using zero-TMEM fused `quant + wkv_quarter + multimem_publish` (`op = 1`);
+/// `33..=ENGRAM_SHARDED_MAX_ROWS` uses `BlockLinear` `tcgen05` on the TP quarter + `op = 3` publish.
+pub const ENGRAM_FUSED_WKV_MAX_ROWS: usize = 32;
+
+/// Maximum batch tokens served by the TP-sharded symmetric Engram mailbox (`2 * 2 * 64 * 25600 * 4`
+/// = `25 MiB` for 2 Engram layers). Larger batches (prefill) run inline `engram.forward`.
+pub const ENGRAM_SHARDED_MAX_ROWS: usize = 64;
+
+/// Layers ahead of a late Engram layer (e.g. layer 14 -> layer 10) to fork its side-stream WKV
+/// quarter projection and NVSwitch mailbox publish.
+pub const ENGRAM_LATE_LEAD: usize = 4;
+
+/// Control state stride per Engram layer in `mailbox.local` (`MailboxControl`, 64 B aligned).
+const ENGRAM_CONTROL_STRIDE_BYTES: usize = 64;
+
+/// Reserves the symmetric Engram mailbox on `axis` when Blackwell `sm_100+` symmetric memory over
+/// `2`, `4`, or `8` tensor-parallel ranks is available.
+pub(crate) fn engram_mailbox(
+    axis: Axis,
+    num_layers: usize,
+    wkv_out: usize,
+) -> Result<Option<collective::Symmetric>> {
+    if !is_sm100()? || num_layers == 0 || num_layers > ENGRAM_MAX_LAYERS {
+        return Ok(None);
+    }
+    let region_bytes = num_layers * 2 * ENGRAM_SHARDED_MAX_ROWS * wkv_out * 4;
+    let local_bytes = num_layers * ENGRAM_CONTROL_STRIDE_BYTES;
+    let mailbox = collective::symmetric(
+        axis,
+        ENGRAM_MAILBOX,
+        region_bytes,
+        local_bytes,
+        collective::Fill::Zero,
+    )?;
+    Ok(mailbox.filter(|m| matches!(m.ranks, 2 | 4 | 8)))
+}
+
+/// One Engram layer's table shard for [`start_engram_lookup_all`].
+pub struct EngramLookupSource<'a> {
+    pub table: &'a Tensor,
+    pub scale: &'a Tensor,
+    pub first: usize,
+}
+
+/// Starts a single-launch multi-layer MXFP8 Engram lookup (`op = 0`) on a branch stream, writing
+/// `[num_layers * tokens, cols * dim]` BF16 while Layer 0 Attention runs on the main stream.
+pub fn start_engram_lookup_all<'a>(
+    hashes: &'a Tensor,
+    layers: &[EngramLookupSource<'a>],
+    out: &'a mut Tensor,
+) -> Result<Started<'a>> {
+    let tokens = hashes.len();
+    let num_layers = layers.len();
+    if num_layers == 0 || num_layers > ENGRAM_MAX_LAYERS {
+        return Err(Error::new(format!(
+            "engram_lookup_all supports 1..={ENGRAM_MAX_LAYERS} layers, got {num_layers}"
+        )));
+    }
+    let cols = hashes.shape()[2];
+    let dim = layers[0].table.width();
+    let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
+
+    let mut args = Vec::with_capacity(33);
+    args.push(Arg::Read(hashes));
+    for slot in 0..ENGRAM_MAX_LAYERS {
+        if let Some(src) = layers.get(slot) {
+            args.push(Arg::Read(src.table));
+            args.push(Arg::Read(src.scale));
+        } else {
+            args.push(Arg::from(0usize));
+            args.push(Arg::from(0usize));
+        }
+    }
+    args.push(Arg::Write(out));
+    args.push(Arg::from(0usize)); // aux_ptr
+    args.push(Arg::from(0usize)); // unicast_ptr
+    args.push(Arg::from(0usize)); // multicast_ptr
+    args.push(Arg::from(0usize)); // peers_ptr
+    args.push(Arg::from(0usize)); // local_ptr
+    args.push(Arg::from(0usize)); // region_bytes
+    args.push(Arg::from(0usize)); // local_bytes
+    for slot in 0..ENGRAM_MAX_LAYERS {
+        if let Some(src) = layers.get(slot) {
+            args.push(Arg::from(src.first));
+            args.push(Arg::from(src.table.len()));
+        } else {
+            args.push(Arg::from(0usize));
+            args.push(Arg::from(0usize));
+        }
+    }
+    args.push(Arg::from(tokens));
+    args.push(Arg::from(num_layers));
+    args.push(Arg::from(cols));
+    args.push(Arg::from(dim));
+    args.push(Arg::from(0usize)); // rank
+    args.push(Arg::from(1usize)); // ranks
+    args.push(Arg::from(0.0f32)); // eps
+    args.push(Arg::from(0usize)); // op = 0 (lookup_all)
+
+    compute::start(&module, Grid::linear(1), args)
+}
+
+/// Arguments for [`start_engram_wkv_publish`] and [`launch_engram_wkv_publish`] (`op = 1`).
+pub struct EngramWkvPublishArgs<'a> {
+    pub lookup_all: &'a Tensor,
+    pub lookup_row_offset: usize,
+    pub tokens: usize,
+    pub w_quarter: &'a Tensor,
+    pub w_scale_quarter: &'a Tensor,
+    pub q_codes: &'a mut Tensor,
+    pub q_scales: &'a mut Tensor,
+    pub mailbox: &'a mut collective::Symmetric,
+    pub start_col: usize,
+    pub wkv_out: usize,
+    pub layer_slot: usize,
+}
+
+fn pack_wkv_publish_args<'a>(a: EngramWkvPublishArgs<'a>) -> Vec<Arg<'a>> {
+    let quarter_cols = a.w_quarter.len();
+    let depth = a.w_quarter.width();
+    let region_bytes = a.mailbox.unicast.len();
+    let local_bytes = a.mailbox.local.len();
+    let rank = a.mailbox.rank as usize;
+    let ranks = a.mailbox.ranks as usize;
+    vec![
+        Arg::from(0usize),            // hashes_ptr
+        Arg::Read(a.w_quarter),       // table0_ptr = w_ptr
+        Arg::Read(a.w_scale_quarter), // scale0_ptr = w_sc_ptr
+        Arg::Read(a.lookup_all),      // table1_ptr = lookup_all
+        Arg::from(0usize),            // scale1_ptr
+        Arg::from(0usize),            // table2_ptr
+        Arg::from(0usize),            // scale2_ptr
+        Arg::from(0usize),            // table3_ptr
+        Arg::from(0usize),            // scale3_ptr
+        Arg::Write(a.q_codes),        // out_ptr = scratch codes
+        Arg::Write(a.q_scales),       // aux_ptr = scratch scales
+        Arg::from(0usize),            // unicast_ptr
+        Arg::Write(&mut a.mailbox.multicast),
+        Arg::Write(&mut a.mailbox.peers),
+        Arg::Read(&a.mailbox.local),
+        Arg::from(region_bytes),
+        Arg::from(local_bytes),
+        Arg::from(a.start_col),             // first0
+        Arg::from(quarter_cols),            // rows0
+        Arg::from(depth),                   // first1
+        Arg::from(a.wkv_out),               // rows1
+        Arg::from(ENGRAM_SHARDED_MAX_ROWS), // first2 = max_rows
+        Arg::from(a.layer_slot),            // rows2 = layer_slot
+        Arg::from(a.lookup_row_offset),     // first3 = lookup_row_offset
+        Arg::from(0usize),                  // rows3
+        Arg::from(a.tokens),
+        Arg::from(0usize), // num_layers
+        Arg::from(0usize), // cols
+        Arg::from(0usize), // dim
+        Arg::from(rank),
+        Arg::from(ranks),
+        Arg::from(0.0f32), // eps
+        Arg::from(1usize), // op = 1 (quant_wkv_publish)
+    ]
+}
+
+/// Starts `quant + zero-TMEM wkv_quarter + NVSwitch tagged mailbox publish` (`op = 1`) on a branch
+/// stream (zero cross-GPU wait, zero TMEM contention).
+pub fn start_engram_wkv_publish<'a>(a: EngramWkvPublishArgs<'a>) -> Result<Started<'a>> {
+    let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
+    let args = pack_wkv_publish_args(a);
+    compute::start(&module, Grid::linear(1), args)
+}
+
+/// Launches `quant + zero-TMEM wkv_quarter + NVSwitch tagged mailbox publish` (`op = 1`) inline
+/// on the main stream (for mid-size batches where side-stream overlap would contend with MoE).
+pub fn launch_engram_wkv_publish(a: EngramWkvPublishArgs<'_>) -> Result<()> {
+    let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
+    let mut args = pack_wkv_publish_args(a);
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Publishes a precomputed local BF16 WKV quarter `[tokens, quarter_cols]` into the symmetric
+/// Engram mailbox (`op = 3`).
+pub fn launch_engram_publish_bf16(
+    quarter_bf16: &Tensor,
+    mailbox: &mut collective::Symmetric,
+    start_col: usize,
+    wkv_out: usize,
+    layer_slot: usize,
+) -> Result<()> {
+    let tokens = quarter_bf16.len();
+    let quarter_cols = quarter_bf16.width();
+    let region_bytes = mailbox.unicast.len();
+    let local_bytes = mailbox.local.len();
+    let rank = mailbox.rank as usize;
+    let ranks = mailbox.ranks as usize;
+    let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
+    let mut args = vec![
+        Arg::from(0usize),       // hashes_ptr
+        Arg::Read(quarter_bf16), // table0_ptr
+        Arg::from(0usize),       // scale0_ptr
+        Arg::from(0usize),       // table1_ptr
+        Arg::from(0usize),       // scale1_ptr
+        Arg::from(0usize),       // table2_ptr
+        Arg::from(0usize),       // scale2_ptr
+        Arg::from(0usize),       // table3_ptr
+        Arg::from(0usize),       // scale3_ptr
+        Arg::from(0usize),       // out_ptr
+        Arg::from(0usize),       // aux_ptr
+        Arg::from(0usize),       // unicast_ptr
+        Arg::Write(&mut mailbox.multicast),
+        Arg::Write(&mut mailbox.peers),
+        Arg::Read(&mailbox.local),
+        Arg::from(region_bytes),
+        Arg::from(local_bytes),
+        Arg::from(start_col),               // first0
+        Arg::from(quarter_cols),            // rows0
+        Arg::from(0usize),                  // first1
+        Arg::from(wkv_out),                 // rows1
+        Arg::from(ENGRAM_SHARDED_MAX_ROWS), // first2 = max_rows
+        Arg::from(layer_slot),              // rows2 = layer_slot
+        Arg::from(0usize),                  // first3
+        Arg::from(0usize),                  // rows3
+        Arg::from(tokens),
+        Arg::from(0usize), // num_layers
+        Arg::from(0usize), // cols
+        Arg::from(0usize), // dim
+        Arg::from(rank),
+        Arg::from(ranks),
+        Arg::from(0.0f32), // eps
+        Arg::from(3usize), // op = 3 (publish_bf16)
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
+
+/// Fused PDL mailbox-collect + signed-sqrt Engram stream gate (`op = 2`) on the main stream.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_engram_collect_gate(
+    h: &Tensor,
+    q_weight: &Tensor,
+    k_weight: &Tensor,
+    out: &mut Tensor,
+    mailbox: &mut collective::Symmetric,
+    layer_slot: usize,
+    eps: f32,
+) -> Result<()> {
+    let shape = h.shape();
+    let (tokens, hc, hidden) = (shape[0], shape[1], shape[2]);
+    let region_bytes = mailbox.unicast.len();
+    let local_bytes = mailbox.local.len();
+    let rank = mailbox.rank as usize;
+    let ranks = mailbox.ranks as usize;
+    let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
+    let mut args = vec![
+        Arg::from(0usize),   // hashes_ptr
+        Arg::Read(h),        // table0_ptr = h
+        Arg::Read(q_weight), // scale0_ptr = q_weight
+        Arg::Read(k_weight), // table1_ptr = k_weight
+        Arg::from(0usize),   // scale1_ptr
+        Arg::from(0usize),   // table2_ptr
+        Arg::from(0usize),   // scale2_ptr
+        Arg::from(0usize),   // table3_ptr
+        Arg::from(0usize),   // scale3_ptr
+        Arg::Write(out),     // out_ptr
+        Arg::from(0usize),   // aux_ptr
+        Arg::Read(&mailbox.unicast),
+        Arg::from(0usize), // multicast_ptr
+        Arg::from(0usize), // peers_ptr
+        Arg::Write(&mut mailbox.local),
+        Arg::from(region_bytes),
+        Arg::from(local_bytes),
+        Arg::from(0usize),                  // first0
+        Arg::from(0usize),                  // rows0
+        Arg::from(0usize),                  // first1
+        Arg::from(0usize),                  // rows1
+        Arg::from(ENGRAM_SHARDED_MAX_ROWS), // first2 = max_rows
+        Arg::from(layer_slot),              // rows2 = layer_slot
+        Arg::from(hc),                      // first3 = hc
+        Arg::from(hidden),                  // rows3 = hidden
+        Arg::from(tokens),
+        Arg::from(0usize), // num_layers
+        Arg::from(0usize), // cols
+        Arg::from(0usize), // dim
+        Arg::from(rank),
+        Arg::from(ranks),
+        Arg::from(eps),
+        Arg::from(2usize), // op = 2 (collect_gate)
+    ];
+    compute::launch(&module, Grid::linear(1), &mut args)
+}
 
 operator! {
     EngramHash, EngramHashArgs = "engram_hash" {
