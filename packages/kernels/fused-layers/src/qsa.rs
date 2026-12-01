@@ -422,14 +422,29 @@ fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper
         return Ok(());
     }
 
-    let down = product(&out.normed, inputs.down, DType::F32)?;
-    Launch::new(Stage::HyperLow)
-        .step(at.rows, at.tokens, at.multiprocessors)
-        .read(Field::HcProduct, &down)
-        .write(Field::HcLow, &mut out.low)
-        .write(Field::HcInjection, &mut out.injection)
-        .run(module)?;
-    drop(down);
+    if at.rows <= 64 {
+        // Run split-K PDL `hc_down` + `hc_low_reduce` directly in the module so weight preload
+        // overlaps `combine_norm_vector_kernel` without a non-PDL cuBLASLt GEMM barrier.
+        let mut partial = Tensor::temporary(&[at.rows, 10 * 336], DType::F32);
+        Launch::new(Stage::HyperLow)
+            .step(at.rows, at.tokens, at.multiprocessors)
+            .read(Field::HcNormed, &out.normed)
+            .read(Field::HcDown, inputs.down)
+            .write(Field::HcProduct, &mut partial)
+            .write(Field::HcLow, &mut out.low)
+            .write(Field::HcInjection, &mut out.injection)
+            .run(module)?;
+        drop(partial);
+    } else {
+        let down = product(&out.normed, inputs.down, DType::F32)?;
+        Launch::new(Stage::HyperLow)
+            .step(at.rows, at.tokens, at.multiprocessors)
+            .read(Field::HcProduct, &down)
+            .write(Field::HcLow, &mut out.low)
+            .write(Field::HcInjection, &mut out.injection)
+            .run(module)?;
+        drop(down);
+    }
     Launch::new(Stage::HyperMix)
         .step(at.rows, at.tokens, at.multiprocessors)
         .read(Field::HcLow, &out.low)
