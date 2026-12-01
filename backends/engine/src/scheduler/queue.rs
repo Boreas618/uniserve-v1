@@ -414,12 +414,14 @@ impl Pair {
             self.unmapped.remove(owner);
         }
         // An eviction or an arena's resize reaches the pool after the releases and detaches
-        // submitted before it: a block or a page they give up is not still held when it is
-        // taken.
+        // submitted before it (and in FIFO order behind any earlier queued eviction or resize):
+        // a block or a page they give up is not still held when it is taken.
         if matches!(
             request,
             runtime::Request::Evict { .. } | runtime::Request::Resize { .. }
-        ) && (!self.stamping.is_empty() || !self.behind_grows.is_empty())
+        ) && (!self.stamping.is_empty()
+            || !self.behind_grows.is_empty()
+            || !self.behind_stamps.is_empty())
         {
             let waits = self.stamping.keys().copied().collect();
             let growing = self.behind_grows.keys().copied().collect();
@@ -691,10 +693,44 @@ impl Pair {
                 }
                 self.held.push(waiting.request);
                 // What waited behind it is queued again, so that a stamped request among it goes
-                // to its own stamp and the rest waits behind that one.
+                // to its own stamp and the rest waits behind that one. Any `behind_stamps`
+                // eviction or resize waiting on `key` must also wait for any new stamps or growth
+                // holds produced by that `following` chain.
                 let owned = waiting.owner.map(|owner| (owner, waiting.group));
+                let had_following = !waiting.following.is_empty();
+                let before_next = self.next_submission;
                 for following in waiting.following {
                     self.enqueue(following, owned);
+                }
+                if had_following {
+                    self.stamp_followed(key, waiting.owner, before_next);
+                }
+            }
+        }
+    }
+
+    /// Transfers `behind_stamps` waiters of `finished` onto any new `stamping` keys (and any
+    /// renewed `behind_grows` hold on `owner`) created when `finished`'s `following` chain was
+    /// re-enqueued, so an `Evict` or `Resize` submitted behind an owner's chain never overtakes a
+    /// chained `Release`, `Commit`, `Lend`, or `Detach`.
+    fn stamp_followed(&mut self, finished: u64, owner: Option<OwnerId>, from_key: u64) {
+        let added: Vec<u64> = self
+            .stamping
+            .range(from_key..)
+            .map(|(&key, _)| key)
+            .collect();
+        let growing_owner = owner.filter(|owner| self.behind_grows.contains_key(owner));
+        if added.is_empty() && growing_owner.is_none() {
+            return;
+        }
+        for (waits, growing, _) in &mut self.behind_stamps {
+            if waits.contains(&finished) {
+                waits.retain(|&key| key != finished);
+                waits.extend(added.iter().copied());
+                if let Some(owner) = growing_owner
+                    && !growing.contains(&owner)
+                {
+                    growing.push(owner);
                 }
             }
         }
@@ -1356,4 +1392,116 @@ fn gives_up(request: &runtime::Request) -> bool {
         request,
         runtime::Request::Release { .. } | runtime::Request::Lend { .. }
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_pair() -> (Pair, QueuePair) {
+        let mut pool = QueuePair::create(1 << 20, 1).unwrap();
+        let engine = QueuePair::open(pool.duplicate().unwrap(), true).unwrap();
+        let classes = vec![Some(ClassShape {
+            pages: 1,
+            positions: Some(16),
+        })];
+        let pair = Pair::new(engine, HashMap::new(), classes);
+        // Drain any initial state; return engine-side Pair and pool-side QueuePair.
+        let mut scratch = Vec::new();
+        while pool.next_request(&mut scratch).unwrap() {}
+        (pair, pool)
+    }
+
+    fn drain_pool(pool: &mut QueuePair) -> Vec<runtime::Request> {
+        let mut out = Vec::new();
+        let mut record = Vec::new();
+        while pool.next_request(&mut record).unwrap() {
+            let (_, req) = runtime::Request::decode(&record).unwrap();
+            out.push(req);
+        }
+        out
+    }
+
+    /// An `Evict` or `Resize` submitted while an owner has a chain of requests behind a stamp
+    /// (`Release` -> non-stamped request -> `Detach`) must still wait for the chained `Detach`
+    /// once the leading `Release` returns its stamp; releasing it early sends `Evict`/`Resize(0)`
+    /// to the pool ahead of the owner's `Detach`.
+    #[test]
+    fn evict_and_resize_wait_for_stamped_requests_queued_behind_an_earlier_stamp() {
+        let (mut pair, mut pool) = test_pair();
+        let owner = OwnerId(7);
+        let group = GroupId(0);
+        let key = storage::Key([1u8; 32]);
+
+        pair.submit(runtime::Request::Attach { owner, group });
+        // First stamped request for `owner` enters `stamping`.
+        let release = runtime::Request::Release {
+            owner,
+            class: 0,
+            at: 0,
+            count: 1,
+            after: Vec::new(),
+        };
+        pair.submit(release.clone());
+        // A non-stamped request for `owner` queues in `waiting.following`, forcing the subsequent
+        // `Detach` into `waiting.following` behind it rather than straight into `stamping`.
+        pair.submit(runtime::Request::Pin {
+            owner,
+            class: 0,
+            keys: vec![key],
+            at: 0,
+        });
+        let detach = runtime::Request::Detach {
+            owner,
+            after: Vec::new(),
+        };
+        pair.submit(detach.clone());
+
+        // Now submit `Evict` and `Resize(0)` — both must reach the pool AFTER `Detach`.
+        pair.submit(runtime::Request::Evict { keys: vec![key] });
+        pair.submit(runtime::Request::Resize { arena: 0, bytes: 0 });
+
+        // First stamp (`Release`) returns; `Detach` is now queued for its own stamp.
+        let mut stamped_release = release;
+        if let Some(after) = stamps_of(&mut stamped_release) {
+            after.push((group, 1));
+        }
+        pair.stamped(vec![stamped_release]);
+        pair.post().unwrap();
+
+        let written = drain_pool(&mut pool);
+        assert!(
+            !written.iter().any(|request| matches!(
+                request,
+                runtime::Request::Evict { .. } | runtime::Request::Resize { .. }
+            )),
+            "Evict/Resize jumped ahead of the owner's queued Detach: {written:?}"
+        );
+
+        // Once `Detach` returns its stamp, `Detach` reaches the pool ahead of `Evict`/`Resize`.
+        let mut stamped_detach = detach;
+        if let Some(after) = stamps_of(&mut stamped_detach) {
+            after.push((group, 1));
+        }
+        pair.stamped(vec![stamped_detach]);
+        pair.post().unwrap();
+
+        let written_after = drain_pool(&mut pool);
+        let detach_pos = written_after
+            .iter()
+            .position(|r| matches!(r, runtime::Request::Detach { .. }));
+        let evict_pos = written_after
+            .iter()
+            .position(|r| matches!(r, runtime::Request::Evict { .. }));
+        let resize_pos = written_after
+            .iter()
+            .position(|r| matches!(r, runtime::Request::Resize { .. }));
+        assert!(
+            matches!(
+                (detach_pos, evict_pos, resize_pos),
+                (Some(d), Some(e), Some(r)) if d < e && d < r
+            ),
+            "expected Detach before Evict and Resize: {written_after:?}"
+        );
+    }
 }

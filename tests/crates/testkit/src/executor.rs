@@ -146,6 +146,9 @@ struct State {
     holding_detaches: bool,
     /// The stamped `Detach`es kept while `holding_detaches`, in the order they were stamped.
     held_detaches: Vec<Request>,
+    /// When `Some`, the frozen `completed` sequence per group reported to the buffer pool, as
+    /// when a batch's device retirement lags behind its `Message::Output` or stamp.
+    held_completed: Option<BTreeMap<GroupId, u64>>,
 
     submitted: Vec<Batch>,
     mapped: Vec<(GroupId, u32, runtime::RequestId, Request, Completion)>,
@@ -186,6 +189,7 @@ impl FakeExecutor {
             held: VecDeque::new(),
             holding_detaches: false,
             held_detaches: Vec::new(),
+            held_completed: None,
             submitted: Vec::new(),
             mapped: Vec::new(),
             stamps: Vec::new(),
@@ -354,9 +358,31 @@ impl FakeExecutor {
             .unwrap_or_default()
     }
 
+    /// Freezes the `completed` sequence each group exposes to the buffer pool at its current
+    /// value until [`Self::release_completed`], modelling device retirement lagging behind the
+    /// scheduler's `Message::Output` or stamped `Detach`/`Release`.
+    pub fn hold_completed(&self) {
+        let mut state = self.lock();
+        let snapshot = state
+            .groups
+            .iter()
+            .map(|(group, tables)| (*group, tables.completed))
+            .collect();
+        state.held_completed = Some(snapshot);
+    }
+
+    /// Exposes every group's live `completed` sequence to the buffer pool again.
+    pub fn release_completed(&self) {
+        self.lock().held_completed = None;
+    }
+
     /// `group`'s `completed` sequence: the last batch that ended with every earlier one ended.
     pub fn completed(&self, group: GroupId) -> u64 {
-        self.lock()
+        let state = self.lock();
+        if let Some(held) = &state.held_completed {
+            return held.get(&group).copied().unwrap_or(0);
+        }
+        state
             .groups
             .get(&group)
             .map_or(0, |tables| tables.completed)
