@@ -565,6 +565,9 @@ cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t
             cudaFuncAttributeMaxDynamicSharedMemorySize, fused_fp4::SharedBytes);
         if (status != cudaSuccess) return status;
     }
+    status = cudaFuncSetAttribute(fused_fp4::expert_fused_kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    if (status != cudaSuccess) return status;
     // Tight upper bound on total 16-token chunks across all active experts:
     // sum_i ceil(c_i / 16) <= m + floor((rows * 10 - m) / 16), maximized at m = min(512, rows * 10).
     const int total_routes = rows * 10;
