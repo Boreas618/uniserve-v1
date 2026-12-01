@@ -420,6 +420,7 @@ struct GemmRedP {
   int acc_stride;
   int T, NW, nwin;
   int ngroup, TG, rows, nsm_gemm;
+  int two_way;             // 1: exact 2-way accumulation order (even/odd parts) matching route_reduce_group
   Sync sy;
   Trace tr;
 };
@@ -532,7 +533,15 @@ __global__ void __launch_bounds__(GR_THREADS, 2) k_gemm_reduce_coop(const __grid
     if (warp == 0) {
       const int nsw = min(32, parts);
       float sum = 0.f;
-      for (int k = 0; k < nsw; k++) sum += red_sm[k][lane];
+      if (p.two_way) {
+        float s0 = 0.f, s1 = 0.f;
+        int k = 0;
+        for (; k + 1 < nsw; k += 2) { s0 += red_sm[k][lane]; s1 += red_sm[k + 1][lane]; }
+        if (k < nsw) s0 += red_sm[k][lane];
+        sum = s0 + s1;
+      } else {
+        for (int k = 0; k < nsw; k++) sum += red_sm[k][lane];
+      }
       if (p.tokscale) sum *= p.tokscale[t];
       if (row_base + lane < p.rows) p.acc[(size_t)t * p.acc_stride + row_base + lane] = sum;
     }
@@ -1898,7 +1907,9 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
         probe(p.tr, 3);
         const float top0_v = __shfl_sync(0xffffffffu, my_v, 0);
         const float w = lane < TOPK ? __expf(my_v - top0_v) : 0.f;
-        const float sum = warp_sum(w);
+        float sum = 0.f;
+#pragma unroll
+        for (int r = 0; r < TOPK; r++) sum += __shfl_sync(0xffffffffu, w, r);
         if (lane < TOPK) {
           const int e = my_e;
           const float2 a1 = p.alpha1[e];
@@ -2004,7 +2015,9 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
       if (t == (int)blockIdx.x) probe(p.tr, 3);
       const float top0_v = __shfl_sync(0xffffffffu, my_v, 0);
       const float w = lane < TOPK ? __expf(my_v - top0_v) : 0.f;
-      const float sum = warp_sum(w);
+      float sum = 0.f;
+#pragma unroll
+      for (int r = 0; r < TOPK; r++) sum += __shfl_sync(0xffffffffu, w, r);
       if (lane < TOPK) {
         const int e = my_e;
         const float2 a1 = p.alpha1[e];
@@ -2674,9 +2687,10 @@ struct Runner {
       rp.acc_stride = acc_stride;
       rp.T = T; rp.NW = NW; rp.nwin = nwin;
       rp.ngroup = p.ngroup; rp.TG = TG; rp.rows = rows; rp.nsm_gemm = grid;
+      rp.two_way = (id == S_ROUTER) ? 1 : 0;
       const int total_v4 = T * ((rows + 3) / 4);
       const int total_chunks = T * ((rows + 31) / 32);
-      const bool use_coop = (total_v4 < nsm * GR_THREADS) && (grid / ncell >= 8);
+      const bool use_coop = (total_v4 < nsm * GR_THREADS) && (grid / ncell >= 8) && (id != S_ROUTER || (grid + ncell - 1) / ncell <= 32);
       rp.tr = Trace{nullptr, id};
       if (use_coop) {
         const int rgrid = max(1, min(nsm * 2, total_chunks));
