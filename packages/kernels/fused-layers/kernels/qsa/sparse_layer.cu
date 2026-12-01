@@ -55,11 +55,11 @@ namespace {
 using namespace qsa;
 using Call = evoserve_sparse_layer_call;
 
-/// Selection widths the histogram selector serves (`HISTOGRAM_COLUMNS` for small steps where
-/// multi-block radix clusters stay faster at BS=1; `HISTOGRAM_COLUMNS_WIDE` = 9 × 4096 = 36864
-/// groups / 147K context for wider steps where single-CTA exact histogram avoids multi-pass
-/// partitioning), and the most the radix selector's registers hold (16 blocks × 1024 × 16).
-constexpr int64_t HISTOGRAM_COLUMNS = 20480, HISTOGRAM_COLUMNS_WIDE = 36864, RADIX_COLUMNS = 262144;
+/// Selection widths the histogram and radix selectors serve: `HISTOGRAM_COLUMNS` for short
+/// contexts (<= 82K tokens), `RADIX_WIDE_COLUMNS` for long contexts up to 262K tokens (sharded
+/// across TP4 ranks for `rows >= 32`, unsharded cluster radix for `rows <= 64`), and
+/// `RADIX_COLUMNS` for four-token steps up to 1M tokens.
+constexpr int64_t HISTOGRAM_COLUMNS = 20480, RADIX_WIDE_COLUMNS = 65536, RADIX_COLUMNS = 262144;
 
 int refuse(Call* call, const char* format, ...) {
     va_list arguments;
@@ -306,11 +306,12 @@ int attend(Call* call, cudaStream_t stream) {
     const int* position = as<int>(call->position);
     const uint8_t* live = as<uint8_t>(call->live);
 
-    // TP4 row-sharded 128K indexing + selection for `rows >= 16` (`rows % 16 == 0`): each rank
+    // TP4 row-sharded 128K indexing + selection for `rows >= 32` (`rows % 16 == 0`): each rank
     // scores and selects its own `rows / 4` rows, then multicasts the 512 int32 group indices per
     // row through the layer's symmetric Lamport buffer to reconstruct bit-identical `chosen`.
     const uint64_t l_stride = lamport_stride(call);
-    const bool sharded = (rows >= 64 && (rows % 16) == 0 && columns <= HISTOGRAM_COLUMNS_WIDE
+    const bool sharded = (rows >= 32 && (rows % 16) == 0 && columns <= RADIX_WIDE_COLUMNS
+        && (columns <= HISTOGRAM_COLUMNS || call->select_scratch != nullptr)
         && call->ranks == 4 && call->rank >= 0 && call->rank < 4
         && call->multicast != nullptr && call->unicast != nullptr && call->local != nullptr
         && l_stride >= uint64_t(rows) * BLOCK_TOPK * sizeof(int)
@@ -361,24 +362,29 @@ int attend(Call* call, cudaStream_t stream) {
     // The selection.
     int* chosen = as<int>(call->chosen);
     const float* scores = as<float>(call->scores);
-    if (sharded) {
+    if (sharded && columns <= HISTOGRAM_COLUMNS) {
         auto kernel = columns <= 4096 ? histogram_select_sharded_kernel<1>
-            : (columns <= HISTOGRAM_COLUMNS ? histogram_select_sharded_kernel<5>
-                                            : histogram_select_sharded_kernel<9>);
+                                      : histogram_select_sharded_kernel<5>;
         CHECKED(launch(kernel, dim3(chunk), dim3(1024), 0, stream, true, true, scores, position,
             live, tokens, chosen, columns, as<uint8_t>(call->multicast),
+            as<uint8_t>(call->unicast), as<uint32_t>(call->local), l_stride, int(call->rank),
+            rows, chunk));
+    } else if (sharded) {
+        CHECKED(radix::launch_select_range<true>(stream, scores, position, live, tokens, chosen,
+            as<uint32_t>(call->select_scratch), columns, row_start, chunk));
+        CHECKED(launch(allgather_chosen_lamport_kernel, dim3(chunk), dim3(256), 0, stream, true,
+            true, position, live, tokens, chosen, as<uint8_t>(call->multicast),
             as<uint8_t>(call->unicast), as<uint32_t>(call->local), l_stride, int(call->rank),
             rows, chunk));
     } else if (columns <= HISTOGRAM_COLUMNS) {
         auto kernel = columns <= 4096 ? histogram_select_kernel<1> : histogram_select_kernel<5>;
         CHECKED(launch(kernel, dim3(rows), dim3(1024), 0, stream, false, true, scores, position,
             live, tokens, chosen, columns));
-    } else if (rows <= 4 && columns <= RADIX_COLUMNS) {
-        CHECKED(radix::launch_select(stream, scores, position, live, tokens, chosen,
-            as<uint32_t>(call->select_scratch), columns, rows));
-    } else if (rows > 4 && columns <= HISTOGRAM_COLUMNS_WIDE) {
-        CHECKED(launch(histogram_select_kernel<9>, dim3(rows), dim3(1024), 0, stream, false, true,
-            scores, position, live, tokens, chosen, columns));
+    } else if (((columns <= RADIX_WIDE_COLUMNS && rows <= 64)
+                || (rows <= 4 && columns <= RADIX_COLUMNS))
+               && call->select_scratch != nullptr) {
+        CHECKED(radix::launch_select_range<false>(stream, scores, position, live, tokens, chosen,
+            as<uint32_t>(call->select_scratch), columns, 0, rows));
     } else {
         // Partitions of 4096 groups reduced to their best 512 until one partition remains, the
         // levels alternating between the two halves of the selector's buffers.
