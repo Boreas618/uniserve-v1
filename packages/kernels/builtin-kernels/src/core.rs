@@ -74,6 +74,16 @@ const ALL_REDUCE_ADD_RMS_NORM_BUFFER: Buffer = Buffer {
     local_bytes: 768,
 };
 
+/// `norm/all_reduce_add_rms_norm.cu`'s 3-ring zero-barrier peer-unicast two-shot buffer
+/// (`Fill::Bits16(0x8000)`): three 20 MiB slots (`10 MiB` Stage-1 peer mailboxes + `10 MiB`
+/// Stage-2 multicast sums, covering full BS=64 wide `H=8192` without chunking) and 256 B local
+/// sequence state.
+const ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/all_reduce_add_rms_norm_bt",
+    bytes: 60 * MIB,
+    local_bytes: 256,
+};
+
 /// `norm/all_reduce_gated_residual_norm.cu`'s buffer: two 2 MiB one-shot slots, the 24 MiB
 /// two-shot window, three 4 MiB Lamport slots and the barrier flags; one-shot, two-shot and
 /// Lamport state.
@@ -1274,31 +1284,60 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
         let axis = Axis::of(a.axis as u32).ok_or_else(|| {
             Error::new(format!("all_reduce_add_rms_norm: unknown axis {}", a.axis))
         })?;
-        let rows = a.x.len();
-        let hidden = a.x.width();
-        let bf16 = [
-            a.x.dtype(),
-            a.residual.dtype(),
-            a.weight.dtype(),
-            a.out.dtype(),
-        ]
-        .iter()
-        .all(|dtype| *dtype == DType::Bf16);
+        let skip_publish = !a.x.is_bound();
+        let rows = a.residual.len();
+        let hidden = a.residual.width();
+        let bf16 = (skip_publish || a.x.dtype() == DType::Bf16)
+            && a.residual.dtype() == DType::Bf16
+            && a.weight.dtype() == DType::Bf16
+            && a.out.dtype() == DType::Bf16;
         let fits = bf16 && hidden > 0 && hidden <= MAX_HIDDEN && hidden.is_multiple_of(8);
 
-        match ALL_REDUCE_ADD_RMS_NORM_BUFFER
-            .reserve(axis)?
-            .filter(|_| fits)
-        {
+        let buffer = ALL_REDUCE_ADD_RMS_NORM_BUFFER.reserve(axis)?;
+        let bt_buffer = if buffer.as_ref().is_some_and(|b| matches!(b.ranks, 2 | 4 | 8)) {
+            ALL_REDUCE_ADD_RMS_NORM_BT_BUFFER
+                .reserve_with(axis, collective::Fill::Bits16(0x8000))?
+        } else {
+            None
+        };
+        match buffer.filter(|_| fits) {
             Some(mut buffer) => {
                 let program = compute::module(ALL_REDUCE_ADD_RMS_NORM_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let x_arg = if skip_publish {
+                    Arg::from(0)
+                } else {
+                    Arg::Read(a.x)
+                };
+                let mut bt_buffer = bt_buffer;
+                let (bt_uc, bt_mc, bt_peers, bt_local, bt_region, bt_local_bytes) =
+                    match bt_buffer.as_mut() {
+                        Some(bt) => {
+                            let (bt_r, bt_l) = (bt.unicast.len(), bt.local.len());
+                            (
+                                Arg::Write(&mut bt.unicast),
+                                Arg::Write(&mut bt.multicast),
+                                Arg::Write(&mut bt.peers),
+                                Arg::Write(&mut bt.local),
+                                Arg::from(bt_r),
+                                Arg::from(bt_l),
+                            )
+                        }
+                        None => (
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                            Arg::from(0),
+                        ),
+                    };
                 collective::launch(
                     axis,
                     &program,
                     Grid::linear(1),
                     &mut [
-                        Arg::Read(a.x),
+                        x_arg,
                         Arg::Write(a.residual),
                         Arg::Read(a.weight),
                         Arg::Write(a.out),
@@ -1313,10 +1352,22 @@ impl Kernel<AllReduceAddRmsNorm> for BuiltinAllReduceAddRmsNorm {
                         Arg::from(hidden),
                         Arg::from(a.eps),
                         Arg::from(usize::from(a.centred)),
+                        Arg::from(usize::from(skip_publish)),
+                        bt_uc,
+                        bt_mc,
+                        bt_peers,
+                        bt_local,
+                        bt_region,
+                        bt_local_bytes,
                     ],
                 )
             }
             None => {
+                if skip_publish {
+                    return Err(Error::new(
+                        "all_reduce_add_rms_norm: skip_publish requires the symmetric Lamport path",
+                    ));
+                }
                 collective::all_reduce(axis, a.x)?;
                 BuiltinAddRmsNorm.launch(AddRmsNormArgs {
                     x: a.x,
