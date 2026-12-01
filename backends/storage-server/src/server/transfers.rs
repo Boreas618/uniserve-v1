@@ -98,23 +98,12 @@ use ::storage::protocol::{
     TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
+use super::exposures::{self, Bytes, Exposures, RegisteredOutcome, UnexposeOutcome};
+pub(super) use super::exposures::Exposing;
 use super::{Attachment, Handling, Server, StorageId, invalid, stale_claim};
 use crate::ClientId;
 use crate::buffer_pool::Revoke;
 use crate::child::Process;
-
-/// Bytes of one of this host's allocations: the allocation, and the first byte and the end
-/// of the range in it.
-type Bytes = (Allocation, u64, u64);
-
-/// Whether a range of `ranges` and a range of `others` share a byte.
-fn overlap(ranges: &[Bytes], others: &[Bytes]) -> bool {
-    ranges.iter().any(|(allocation, start, end)| {
-        others
-            .iter()
-            .any(|(other, first, stop)| allocation == other && start < stop && first < end)
-    })
-}
 
 /// A task the Transfer Server runs, as the server keeps it.
 pub(super) struct Task {
@@ -180,26 +169,12 @@ pub(super) struct Transfers {
     /// Buffer pool transfers that arrived while the Transfer Server was still starting up after
     /// server launch or exec, dispatched once it connects or fails to start.
     pub(super) pending_pool_transfers: Vec<PendingPoolTransfer>,
-    /// Peers' exposures waiting for the Transfer Server's registrations, by
-    /// the number of their [`Event::Register`].
-    exposures: BTreeMap<u64, Exposure>,
-    next_registration: u64,
-    /// Exposures registered and not ended, by that number.
-    live: BTreeMap<u64, Live>,
-    /// Written exposures whose places the Transfer Server copies into their ranges, by number.
-    landing: BTreeMap<u64, Landing>,
-    /// The peer connections whose exposures the Transfer Server placed in their staging since it
-    /// connected: each one's staging is released when its connection closes.
-    staged: BTreeSet<ClientId>,
-    /// The exposures of a Transfer Server that lost its connection, with its process, which
-    /// may hold their registrations until it exits.
-    dying: BTreeMap<u64, (Live, u32)>,
+    /// Peers' RDMA exposures, landings, staging, and borrow revocations.
+    exposures: Exposures,
     /// The tasks whose copies with another host the Transfer Server did not see end
     /// ([`TaskStatus::Lost`]), with its process and the bytes they touch: those copies may
     /// still reach the bytes until that process exits.
     lingering: BTreeMap<u64, (u32, String, Vec<Bytes>)>,
-    /// The revocations of borrows whose connections closed, until nothing reads their blocks.
-    revocations: Vec<Revocation>,
     /// The fabric-exportable storages the request being handled freed ([`Event::StorageReleased`]),
     /// whose creating handles the Transfer Server still holds: the request's response waits
     /// for their release ([`Server::respond_once_released`]). `None` while no request is
@@ -248,29 +223,6 @@ struct Total {
 }
 
 impl Transfers {
-    /// The bytes the exposures of the peer connection `peer` take of its staging: those the
-    /// Transfer Server places, those live and those it lands.
-    fn staged_bytes(&self, peer: ClientId) -> u64 {
-        let length =
-            |ranges: &[Bytes]| -> u64 { ranges.iter().map(|(_, start, end)| end - start).sum() };
-        let placing = self
-            .exposures
-            .values()
-            .filter(|exposure| exposure.client == peer)
-            .map(|exposure| length(&exposure.ranges));
-        let live = self
-            .live
-            .values()
-            .filter(|live| live.peer == peer)
-            .map(|live| length(&live.ranges));
-        let landing = self
-            .landing
-            .values()
-            .filter(|landing| landing.client == peer)
-            .map(|landing| length(&landing.live.ranges));
-        placing.chain(live).chain(landing).sum()
-    }
-
     pub(super) fn new(process: Process) -> Self {
         Self {
             process,
@@ -284,14 +236,8 @@ impl Transfers {
             contexts: Vec::new(),
             measured: false,
             pending_pool_transfers: Vec::new(),
-            exposures: BTreeMap::new(),
-            next_registration: 1,
-            live: BTreeMap::new(),
-            landing: BTreeMap::new(),
-            staged: BTreeSet::new(),
-            dying: BTreeMap::new(),
+            exposures: Exposures::new(),
             lingering: BTreeMap::new(),
-            revocations: Vec::new(),
             freeing: None,
             unsent: Vec::new(),
             releasing: BTreeSet::new(),
@@ -358,95 +304,6 @@ impl Transfers {
             entry.bytes;
         self.tasks.insert(task, entry);
     }
-
-    /// Whether a revocation of `deployment` holds a byte of `ranges`: a new reader of the
-    /// lent blocks is refused while their borrow is revoked.
-    fn revoking(&self, deployment: &str, ranges: &[Bytes]) -> bool {
-        self.revocations
-            .iter()
-            .any(|revocation| revocation.deployment == deployment && revocation.reaches(ranges))
-    }
-}
-
-/// A peer's exposure the server responds to once its Transfer Server reported
-/// the registrations: the peer's client and request, its deployment, the bytes of each range,
-/// and each range's fabric export, when its allocation's creator recorded a fabric handle.
-struct Exposure {
-    client: ClientId,
-    request: u64,
-    deployment: String,
-    ranges: Vec<Bytes>,
-    fabric: Vec<Option<FabricExport>>,
-    write: bool,
-}
-
-/// An exposure registered and not ended: its reader, its deployment, the bytes of its ranges,
-/// whether it handed a fabric handle out, which its reader copies over the NVLink fabric with
-/// its own copy engines, and whether its peer writes its places.
-struct Live {
-    peer: ClientId,
-    deployment: String,
-    ranges: Vec<Bytes>,
-    fabric: bool,
-    write: bool,
-}
-
-/// A written exposure its peer ended with its places' copy into its ranges, until the Transfer
-/// Server reports the copy: the peer's request, responded then, and what a revocation waits for.
-struct Landing {
-    client: ClientId,
-    request: Option<u64>,
-    live: Live,
-}
-
-/// A peer's exposure, checked and resolved ([`Server::expose`]), which the Transfer Server
-/// registers ([`Server::begin_exposure`]).
-pub(super) struct Exposing {
-    deployment: String,
-    /// The ranges, as the Transfer Server registers them, and as their bytes.
-    ranges: Vec<Exposed>,
-    bytes: Vec<Bytes>,
-    fabric: Vec<Option<FabricExport>>,
-    transport: evoserve::kv::Transport,
-    write: bool,
-}
-
-/// The revocation of a borrow whose connection closed ([`Server::revoke`]): what the pool
-/// asked, the bytes of the borrowed blocks on this host, and what may still read them.
-struct Revocation {
-    deployment: String,
-    asked: Revoke,
-    /// The borrowed blocks' bytes on this host.
-    bytes: Vec<Bytes>,
-    /// Whether the server knows no place of the borrowed blocks, which makes every reader of
-    /// the deployment's storage one that may read them.
-    unplaced: bool,
-    /// The exposures that may still read the blocks, until each one's deregistration is
-    /// reported or its reader ended it.
-    exposures: BTreeMap<u64, Awaited>,
-    /// The Transfer Server's tasks that may still copy the blocks, until each one's end is
-    /// reported or its process exited.
-    tasks: BTreeSet<u64>,
-}
-
-impl Revocation {
-    /// Whether the revoked blocks share a byte of `ranges`.
-    fn reaches(&self, ranges: &[Bytes]) -> bool {
-        self.unplaced || overlap(&self.bytes, ranges)
-    }
-
-    /// Whether nothing may read the revoked blocks any more.
-    fn done(&self) -> bool {
-        self.exposures.is_empty() && self.tasks.is_empty()
-    }
-}
-
-/// An exposure a revocation waits for: its reader, whether it handed a fabric handle out, and,
-/// once the Transfer Server that registered it lost its connection, that process.
-struct Awaited {
-    peer: ClientId,
-    fabric: bool,
-    process: Option<u32>,
 }
 
 /// One of the server's allocations as the Transfer Server maps it
@@ -698,12 +555,12 @@ impl Server {
             bytes.push((mapping.allocation.clone(), first, end));
             need(&mut needed, mapping);
         }
-        if self.transfers.revoking(deployment, &bytes) {
+        if self.transfers.exposures.revoking(deployment, &bytes) {
             return Err(invalid(
                 "an exposed range holds blocks of a lend whose borrow is being revoked",
             ));
         }
-        let staged = self.transfers.staged_bytes(peer);
+        let staged = self.transfers.exposures.staged_bytes(peer);
         let asked: u64 = ranges.iter().map(|range| range.bytes).sum();
         if staged > 0 && staged.saturating_add(asked) > STAGING_BYTES {
             return Err(invalid(&format!(
@@ -714,14 +571,14 @@ impl Server {
         for (allocation, mapping) in needed {
             self.give(transfer_server, allocation, &mapping);
         }
-        Ok(Handling::Exposing(Exposing {
-            deployment: deployment.to_owned(),
-            ranges: exposed,
+        Ok(Handling::Exposing(Exposing::new(
+            deployment.to_owned(),
+            exposed,
             bytes,
             fabric,
             transport,
             write,
-        }))
+        )))
     }
 
     /// Have the Transfer Server register an exposure's ranges with its agent of its transport,
@@ -735,17 +592,8 @@ impl Server {
         if let Some(entry) = self.clients.get_mut(&client) {
             entry.held = true;
         }
-        let number = self.transfers.next_registration;
-        self.transfers.next_registration += 1;
-        self.transfers.staged.insert(client);
-        let Exposing {
-            deployment,
-            ranges,
-            bytes,
-            fabric,
-            transport,
-            write,
-        } = exposing;
+        let (number, ranges, transport, write) =
+            self.transfers.exposures.begin(client, request, exposing);
         tracing::debug!(
             exposure = number,
             ranges = ranges.len(),
@@ -763,17 +611,6 @@ impl Server {
             },
             Vec::new(),
         ));
-        self.transfers.exposures.insert(
-            number,
-            Exposure {
-                client,
-                request,
-                deployment,
-                ranges: bytes,
-                fabric,
-                write,
-            },
-        );
     }
 
     /// The Transfer Server registered the ranges of exposure `number`, or failed to: the peer's
@@ -792,79 +629,25 @@ impl Server {
             failure,
             "the Transfer Server placed an exposure"
         );
-        let revoked = self
+        match self
             .transfers
-            .revocations
-            .iter()
-            .any(|revocation| revocation.exposures.contains_key(&number));
-        let Some(exposure) = self.transfers.exposures.remove(&number) else {
-            // The peer disconnected meanwhile: nobody reads what was registered for it.
-            if failure.is_none() {
-                self.deregister(number, false);
-            } else {
-                self.exposure_ended(number, None);
-            }
-            return;
-        };
-        let reply = match failure {
-            Some(message) => {
-                // Nothing of it was registered: no revocation waits for it.
-                self.exposure_ended(number, None);
-                error_reply((ErrorKind::Resource, message.to_owned()))
-            }
-            None if revoked => {
-                self.deregister(number, false);
-                error_reply((
-                    ErrorKind::Invalid,
-                    "an exposed range holds blocks of a lend whose borrow is being revoked".into(),
-                ))
-            }
-            None => {
-                // Each range's registration is the range alone, from its first byte.
-                let regions = (ranges.len() == exposure.ranges.len()
-                    && ranges
-                        .iter()
-                        .zip(&exposure.ranges)
-                        .all(|(range, (_, start, end))| range.bytes == end - start))
-                .then(|| {
-                    ranges
-                        .iter()
-                        .zip(&exposure.fabric)
-                        .map(|(range, fabric)| Registration {
-                            fabric: *fabric,
-                            ..range.clone()
-                        })
-                        .collect::<Vec<_>>()
-                });
-                match regions {
-                    Some(regions) => {
-                        self.transfers.live.insert(
-                            number,
-                            Live {
-                                peer: exposure.client,
-                                deployment: exposure.deployment.clone(),
-                                ranges: exposure.ranges.clone(),
-                                fabric: exposure.fabric.iter().any(Option::is_some),
-                                write: exposure.write,
-                            },
-                        );
-                        Response::Exposed {
-                            exposure: number,
-                            metadata: metadata.to_vec(),
-                            regions,
-                        }
-                    }
-                    None => {
-                        self.deregister(number, false);
-                        error_reply((
-                            ErrorKind::Resource,
-                            "the Transfer Server reported other ranges than the exposure's".into(),
-                        ))
-                    }
+            .exposures
+            .registered(number, metadata, ranges, failure)
+        {
+            RegisteredOutcome::Done => {}
+            RegisteredOutcome::Deregister => self.deregister(number, false),
+            RegisteredOutcome::Reply {
+                client,
+                request,
+                reply,
+                deregister,
+            } => {
+                if deregister {
+                    self.deregister(number, false);
                 }
+                self.release_exposure(client, request, *reply);
             }
-        };
-        self.release_exposure(exposure.client, exposure.request, reply);
+        }
     }
 
     /// A peer's [`Request::Unexpose`](::storage::protocol::Request::Unexpose):
@@ -874,38 +657,19 @@ impl Server {
     /// revocation waits for that copy. Otherwise its operations ended: a revocation that waits
     /// for the exposure waits no more.
     pub(super) fn unexpose(&mut self, peer: ClientId, exposure: u64, land: bool) -> Handling {
-        if self
-            .transfers
-            .live
-            .get(&exposure)
-            .is_some_and(|live| live.peer == peer)
-            && let Some(live) = self.transfers.live.remove(&exposure)
-        {
-            if land && live.write {
+        match self.transfers.exposures.unexpose(peer, exposure, land) {
+            UnexposeOutcome::Landing => {
                 self.deregister(exposure, true);
-                self.transfers.landing.insert(
-                    exposure,
-                    Landing {
-                        client: peer,
-                        request: None,
-                        live,
-                    },
-                );
-                return Handling::Landing(exposure);
+                Handling::Landing(exposure)
             }
-            self.deregister(exposure, false);
+            UnexposeOutcome::Done { deregister } => {
+                if deregister {
+                    self.deregister(exposure, false);
+                }
+                self.settle_revocations();
+                Handling::Response(Response::Unexposed, Vec::new())
+            }
         }
-        if self
-            .transfers
-            .dying
-            .get(&exposure)
-            .is_some_and(|(live, _)| live.peer == peer)
-        {
-            self.transfers.dying.remove(&exposure);
-        }
-        self.exposure_ended(exposure, Some(peer));
-        self.settle_revocations();
-        Handling::Response(Response::Unexposed, Vec::new())
     }
 
     /// Have the Transfer Server let the places of exposure `number` go, after copying them into
@@ -926,15 +690,13 @@ impl Server {
     /// The peer's request that ends exposure `number` with its landing ([`Self::unexpose`]),
     /// `request` of `client`, waits for the Transfer Server's copy, holding its connection.
     pub(super) fn begin_landing(&mut self, client: ClientId, request: u64, number: u64) {
-        match self.transfers.landing.get_mut(&number) {
-            Some(landing) => {
-                landing.request = Some(request);
-                if let Some(entry) = self.clients.get_mut(&client) {
-                    entry.held = true;
-                }
+        if self.transfers.exposures.begin_landing(number, request) {
+            if let Some(entry) = self.clients.get_mut(&client) {
+                entry.held = true;
             }
+        } else {
             // The Transfer Server ended before the copy: nothing was landed.
-            None => self.respond(
+            self.respond(
                 client,
                 request,
                 error_reply((
@@ -942,7 +704,7 @@ impl Server {
                     "the Transfer Server ended before it landed the exposure".into(),
                 )),
                 &[],
-            ),
+            );
         }
     }
 
@@ -955,39 +717,12 @@ impl Server {
             failure,
             "the Transfer Server let an exposure go"
         );
-        if let Some(landing) = self.transfers.landing.remove(&number)
-            && let Some(request) = landing.request
+        if let Some((client, request, reply)) =
+            self.transfers.exposures.deregistered(number, failure)
         {
-            let reply = match failure {
-                None => Response::Unexposed,
-                Some(message) => error_reply((ErrorKind::Resource, message.to_owned())),
-            };
-            self.release_exposure(landing.client, request, reply);
+            self.release_exposure(client, request, reply);
         }
-        self.exposure_ended(number, None);
         self.settle_revocations();
-    }
-
-    /// Exposure `number` can no longer be read: its registrations are undone (`reader` `None`),
-    /// which ends it for every revocation unless it handed a fabric handle out, or its reader
-    /// `reader` ended it, which ends it for every revocation.
-    fn exposure_ended(&mut self, number: u64, reader: Option<ClientId>) {
-        // A landing's copy ends it, whatever its reader says.
-        if reader.is_some() && self.transfers.landing.contains_key(&number) {
-            return;
-        }
-        for revocation in &mut self.transfers.revocations {
-            let ended = revocation
-                .exposures
-                .get(&number)
-                .is_some_and(|awaited| match reader {
-                    Some(peer) => awaited.peer == peer,
-                    None => !awaited.fabric,
-                });
-            if ended {
-                revocation.exposures.remove(&number);
-            }
-        }
     }
 
     /// Respond to a peer's exposure with `reply` and serve its connection on.
@@ -1011,89 +746,32 @@ impl Server {
             // knows no place of the blocks (their ranks' places went), every reader of the
             // deployment's storage.
             let unplaced = bytes.is_empty() && !revoke.pages().is_empty();
-            let reached = |of: &str, ranges: &[Bytes]| {
-                of == deployment && (unplaced || overlap(&bytes, ranges))
-            };
-            let mut exposures = BTreeMap::new();
             let mut tasks = BTreeSet::new();
-            let live: Vec<u64> = self
-                .transfers
-                .live
-                .iter()
-                .filter(|(_, live)| reached(&live.deployment, &live.ranges))
-                .map(|(&number, _)| number)
-                .collect();
-            for (&number, exposure) in &self.transfers.exposures {
-                if reached(&exposure.deployment, &exposure.ranges) {
-                    let fabric = exposure.fabric.iter().any(Option::is_some);
-                    let awaited = Awaited {
-                        peer: exposure.client,
-                        fabric,
-                        process: None,
-                    };
-                    exposures.insert(number, awaited);
-                }
-            }
-            for (&number, (live, pid)) in &self.transfers.dying {
-                if reached(&live.deployment, &live.ranges) {
-                    let awaited = Awaited {
-                        peer: live.peer,
-                        fabric: live.fabric,
-                        process: Some(*pid),
-                    };
-                    exposures.insert(number, awaited);
-                }
-            }
-            // A landing writes its ranges until the Transfer Server reports its copy.
-            for (&number, landing) in &self.transfers.landing {
-                if reached(&landing.live.deployment, &landing.live.ranges) {
-                    let awaited = Awaited {
-                        peer: landing.client,
-                        fabric: landing.live.fabric,
-                        process: None,
-                    };
-                    exposures.insert(number, awaited);
-                }
-            }
             for (&number, task) in &self.transfers.tasks {
-                if reached(&task.deployment, &task.touches) {
+                if exposures::reached(
+                    &deployment,
+                    &bytes,
+                    unplaced,
+                    &task.deployment,
+                    &task.touches,
+                ) {
                     tasks.insert(number);
                 }
             }
             for (&number, (_, of, touches)) in &self.transfers.lingering {
-                if reached(of, touches) {
+                if exposures::reached(&deployment, &bytes, unplaced, of, touches) {
                     tasks.insert(number);
                 }
             }
-            for number in live {
-                if let Some(live) = self.transfers.live.remove(&number) {
-                    self.deregister(number, false);
-                    let awaited = Awaited {
-                        peer: live.peer,
-                        fabric: live.fabric,
-                        process: None,
-                    };
-                    exposures.insert(number, awaited);
-                }
+            let cancel_tasks = tasks.clone();
+            let to_deregister =
+                self.transfers
+                    .exposures
+                    .revoke(deployment, revoke, bytes, unplaced, tasks);
+            for number in to_deregister {
+                self.deregister(number, false);
             }
-            self.cancel_where(|number, _| tasks.contains(&number));
-            let (session, owner) = revoke.lend();
-            tracing::info!(
-                deployment,
-                session,
-                owner = owner.0,
-                exposures = exposures.len(),
-                tasks = tasks.len(),
-                "a borrow's connection closed: revoking what may still read its blocks"
-            );
-            self.transfers.revocations.push(Revocation {
-                deployment,
-                asked: revoke,
-                bytes,
-                unplaced,
-                exposures,
-                tasks,
-            });
+            self.cancel_where(|number, _| cancel_tasks.contains(&number));
         }
         self.settle_revocations();
     }
@@ -1101,20 +779,8 @@ impl Server {
     /// Answers the pool for every revocation that nothing waits on any more: no exposure or
     /// task can read its blocks, and the pool releases them.
     fn settle_revocations(&mut self) {
-        let (done, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.transfers.revocations)
-            .into_iter()
-            .partition(Revocation::done);
-        self.transfers.revocations = waiting;
-        for revocation in done {
-            let (session, owner) = revocation.asked.lend();
-            tracing::info!(
-                deployment = revocation.deployment,
-                session,
-                owner = owner.0,
-                "a borrow's blocks are read no more: its lend's blocks are released"
-            );
-            self.sessions
-                .revoked(&revocation.deployment, revocation.asked);
+        for (deployment, asked) in self.transfers.exposures.take_settled() {
+            self.sessions.revoked(&deployment, asked);
         }
     }
 
@@ -1302,7 +968,7 @@ impl Server {
             });
             need(&mut needed, destination);
         }
-        if self.transfers.revoking(deployment, &touches) {
+        if self.transfers.exposures.revoking(deployment, &touches) {
             return Err(invalid(
                 "a span copies blocks of a lend whose borrow is being revoked",
             ));
@@ -1657,9 +1323,7 @@ impl Server {
 
     /// Task `task` of the Transfer Server touches nothing any more: no revocation waits for it.
     fn task_ended(&mut self, task: u64) {
-        for revocation in &mut self.transfers.revocations {
-            revocation.tasks.remove(&task);
-        }
+        self.transfers.exposures.task_ended(task);
         self.settle_revocations();
     }
 
@@ -1690,33 +1354,12 @@ impl Server {
         for session in sessions {
             self.close_transfer(session);
         }
-        // A peer that left waits for no exposure, and reads none any more:
-        // the registrations its exposures held go. A revocation that waits for one waits for
-        // its deregistration still, since the peer's host may read it until then.
-        self.transfers
-            .exposures
-            .retain(|_, exposure| exposure.client != id);
-        let ended: Vec<u64> = self
-            .transfers
-            .live
-            .iter()
-            .filter(|(_, live)| live.peer == id)
-            .map(|(number, _)| *number)
-            .collect();
+        let (ended, had_staging) = self.transfers.exposures.client_gone(id);
         for number in ended {
-            self.transfers.live.remove(&number);
             self.deregister(number, false);
         }
-        // A landing it asked for goes on, and its response with the connection.
-        for landing in self.transfers.landing.values_mut() {
-            if landing.client == id {
-                landing.request = None;
-            }
-        }
         // Its staging goes once no exposure holds it.
-        if self.transfers.staged.remove(&id)
-            && let Some(transfer_server) = self.transfers.client
-        {
+        if had_staging && let Some(transfer_server) = self.transfers.client {
             self.events
                 .push((transfer_server, Event::PeerEnded { peer: id }, Vec::new()));
         }
@@ -1753,35 +1396,8 @@ impl Server {
             entry.lost = Some(pid);
         }
         self.fabric_handles_ended();
-        // Its agent ends with it: the exposures it held end once it exited, the regions it
-        // was registering are refused, and the next one registers them when a peer asks
-        // again. A revocation that waits for one of them waits for that exit.
-        for (number, live) in std::mem::take(&mut self.transfers.live) {
-            self.transfers.dying.insert(number, (live, pid));
-        }
-        // A landing under way may write its ranges until the process exited, and is no more.
-        for (number, landing) in std::mem::take(&mut self.transfers.landing) {
-            if let Some(request) = landing.request {
-                let reply = error_reply((
-                    ErrorKind::Unavailable,
-                    "the Transfer Server ended before it landed the exposure".into(),
-                ));
-                self.release_exposure(landing.client, request, reply);
-            }
-            self.transfers.dying.insert(number, (landing.live, pid));
-        }
-        self.transfers.staged.clear();
-        for revocation in &mut self.transfers.revocations {
-            for awaited in revocation.exposures.values_mut() {
-                awaited.process.get_or_insert(pid);
-            }
-        }
-        for (_, exposure) in std::mem::take(&mut self.transfers.exposures) {
-            let reply = error_reply((
-                ErrorKind::Unavailable,
-                "the Transfer Server ended before it registered the ranges".into(),
-            ));
-            self.release_exposure(exposure.client, exposure.request, reply);
+        for (client, request, reply) in self.transfers.exposures.server_gone(pid) {
+            self.release_exposure(client, request, reply);
         }
     }
 
@@ -1851,21 +1467,13 @@ impl Server {
         for task in &lingering {
             self.transfers.lingering.remove(task);
         }
-        self.transfers.dying.retain(|_, (_, pid)| !exited(*pid));
         // The creating handles an exited Transfer Server held went with its process.
         self.respond_released(|held| held.pid.is_none_or(exited));
-        let mut changed = !ended.is_empty() || !lingering.is_empty();
-        for revocation in &mut self.transfers.revocations {
-            for task in ended.iter().chain(&lingering) {
-                revocation.tasks.remove(task);
-            }
-            let before = revocation.exposures.len();
-            revocation
-                .exposures
-                .retain(|_, awaited| awaited.fabric || !awaited.process.is_some_and(exited));
-            changed |= revocation.exposures.len() != before;
-        }
-        if changed {
+        if self
+            .transfers
+            .exposures
+            .settle_lost(&ended, &lingering, exited)
+        {
             self.settle_revocations();
         }
     }
@@ -1873,15 +1481,7 @@ impl Server {
     /// The server released `allocation`: the Transfer Server, if it was given it, unmaps it
     /// once no task copies it, and the exposures of it end at once.
     pub(super) fn allocation_released(&mut self, allocation: Allocation) {
-        let exposed: Vec<u64> = self
-            .transfers
-            .live
-            .iter()
-            .filter(|(_, live)| live.ranges.iter().any(|(of, ..)| *of == allocation))
-            .map(|(&number, _)| number)
-            .collect();
-        for number in exposed {
-            self.transfers.live.remove(&number);
+        for number in self.transfers.exposures.allocation_released(&allocation) {
             self.deregister(number, false);
         }
         if !self.transfers.given.remove(&allocation) {

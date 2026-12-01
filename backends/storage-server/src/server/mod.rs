@@ -3,6 +3,7 @@
 
 mod derives;
 mod exec;
+mod exposures;
 mod kv_storage;
 mod ledger;
 mod moves;
