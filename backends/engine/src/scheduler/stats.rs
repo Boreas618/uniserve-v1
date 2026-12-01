@@ -265,6 +265,37 @@ impl Scheduler {
             .sum()
     }
 
+    /// The pages held by published blocks in `arenas` that no running request holds, summed over
+    /// the groups: what a shortage gives up before any request gives way, and so room for a
+    /// request admitted now (`proto::report::Pages::reclaimable`). A page is a part of its arena,
+    /// as the report's used pages count it; a block takes the parts its class's page shapes fill.
+    fn reclaimable_pages(&self, arenas: &[u32]) -> u64 {
+        let contexts = self.serving.contexts();
+        let mut pages: u64 = 0;
+        for (index, group) in self.groups.iter().enumerate() {
+            for (ctx, &class) in self.contexts.iter().enumerate() {
+                let unheld = contexts.unheld_named_count(index, ctx) as u64;
+                if unheld == 0 {
+                    continue;
+                }
+                let Some(&region) = group.regions(class).first() else {
+                    continue;
+                };
+                let arena = self.arena(region);
+                if !arenas.contains(&arena) {
+                    continue;
+                }
+                let Some(shape) = self.layout_classes.get(usize::from(class)) else {
+                    continue;
+                };
+                let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
+                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+                pages = pages.saturating_add(unheld.saturating_mul(bytes.div_ceil(part)));
+            }
+        }
+        pages
+    }
+
     /// When the next report is due: the loop need not wake for statistics before it.
     pub(super) fn stats_due(&self) -> Instant {
         self.published + self.config.report_period
