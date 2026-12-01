@@ -2502,6 +2502,12 @@ namespace {
 struct alignas(16) G4Meta {
   float s_cos[4][32];        //   512 B (off    0)
   float s_sin[4][32];        //   512 B (off  512)
+  // `s_upack` stores logical `(grp << 4) | vmask` rather than physical `(held_slot << 4) | vmask`:
+  // in the unified byte-aligned arena (`align = 4096 B` for DeepSeek-V4.1's 2,494,464 B blocks),
+  // `pg = byte_offset / 4096`, so `held_slot = pg * 64 + off` exceeds 28 bits (`2^28`) at 16 GiB
+  // (`held_slot << 4` silently wraps modulo 16 GiB). Logical `grp` fits 268M+ tokens in 28 bits;
+  // `dsv41_attend_g4_k64_cuda` resolves `pg = req_table[src / DSV41_PAGE]` in 64-bit address math.
+  // `s_held_p` stores `pg` directly (not `pg * 64 + off`) to avoid `int32_t` overflow at 128 GiB.
   int32_t s_held_p[3][64];   //   768 B (off 1024)
   uint64_t s_gmask[3][4];    //    96 B (off 1792)
   uint64_t s_mbars[14];      //   112 B (off 1888): kfull[0..2], kemp[0..2], qk, pv, q, l, dsmem, semp, pfull
@@ -3335,17 +3341,6 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
             if (g + 1 < gcnt) g4_bar_sync_d128();
           }
           g4_bar_sync_d128();
-          const int32_t uc = s_ucnt;
-          for (int i = dtid; i < uc; i += 128) {
-            uint32_t pk = s_upack[i];
-            uint32_t vm = pk & 15u;
-            int32_t grp = static_cast<int32_t>(pk >> 4);
-            int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
-            int32_t pg = ld_g_i32(req_table + (src / DSV41_PAGE));
-            int32_t held_slot = pg * DSV41_PAGE + (src % DSV41_PAGE);
-            // A selection in no page (`NO_PAGE`) is no key: mask 0.
-            s_upack[i] = (pg < 0) ? 0u : ((static_cast<uint32_t>(held_slot) << 4) | vm);
-          }
         }
         __syncthreads();
       }
@@ -3429,7 +3424,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
                   if (pg < 0) {
                     vm = 0;
                   } else {
-                    h = pg * DSV41_PAGE + (src % DSV41_PAGE);
+                    h = pg;
                   }
                 }
               }
@@ -3449,8 +3444,11 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               pb[k] = make_uint4(0u, 0u, 0u, 0u);
               sc[k] = 0;
               if (vv[k]) {
-                const uint8_t* b = reinterpret_cast<const uint8_t*>(
-                    win_plane_ptr + plane_row(static_cast<int64_t>(s_held_p[buf][r]), DSV41_PAGE, page_stride, width) + window_off);
+                const int32_t src_off = (u_wstart + block * kBN + r) % DSV41_PAGE;
+                const int64_t prow = static_cast<int64_t>(s_held_p[buf][r]) * page_stride +
+                                     static_cast<int64_t>(src_off) * width;
+                const uint8_t* b =
+                    reinterpret_cast<const uint8_t*>(win_plane_ptr + prow + window_off);
                 pa[k] = ld_g_kv_u4(reinterpret_cast<const uint4*>(b + hl * 32));
                 pb[k] = ld_g_kv_u4(reinterpret_cast<const uint4*>(b + hl * 32 + 16));
                 sc[k] = ld_g_u8(b + 512 + hl);
@@ -3517,6 +3515,30 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               ldone_waited = true;
             }
             const int32_t uo_base = (block - win_blocks) * kBN;
+            // Resolve 64 logical `(grp << 4) | vmask` entries once across `ptid < kBN` via L1-cached
+            // `req_table` into Producer-private `s_held_p[buf]` (`pg`) and `s_vmask_p[buf]` (`vm`).
+            if (ptid < kBN) {
+              int32_t uo = uo_base + ptid;
+              uint32_t up = (uo < u_sparse) ? s_upack[uo] : 0u;
+              uint8_t vm = static_cast<uint8_t>(up & 15u);
+              int32_t pg = 0;
+              if (vm != 0u) {
+                int32_t grp = static_cast<int32_t>(up >> 4);
+                int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
+                int32_t pgi = src / DSV41_PAGE;
+                pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(pitch))
+                         ? ld_g_i32(req_table + pgi)
+                         : -1;
+                if (pg < 0) {
+                  vm = 0u;
+                  pg = 0;
+                }
+              }
+              s_vmask_p[buf][ptid] = vm;
+              s_held_p[buf][ptid] = pg;
+            }
+            g4_bar_sync_p256();
+
             uint4 pk[4];
             uint16_t sc[4];
             bool vv[4];
@@ -3525,12 +3547,14 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               int r = r_base + ((rot + k) & 3);
               pk[k] = make_uint4(0u, 0u, 0u, 0u);
               sc[k] = 0;
-              int32_t uo = uo_base + r;
-              uint32_t up = (uo < u_sparse) ? s_upack[uo] : 0u;
-              vv[k] = ((up & 15u) != 0u);
+              vv[k] = (s_vmask_p[buf][r] != 0u);
               if (vv[k]) {
-                const uint8_t* b = reinterpret_cast<const uint8_t*>(
-                    src_plane_ptr + plane_row(static_cast<int64_t>(up >> 4), DSV41_PAGE, page_stride, width) + entry_off);
+                int32_t grp = static_cast<int32_t>(s_upack[uo_base + r] >> 4);
+                int32_t src_off = (grp * DSV41_RATIO + (DSV41_RATIO - 1)) % DSV41_PAGE;
+                const int64_t prow = static_cast<int64_t>(s_held_p[buf][r]) * page_stride +
+                                     static_cast<int64_t>(src_off) * width;
+                const uint8_t* b =
+                    reinterpret_cast<const uint8_t*>(src_plane_ptr + prow + entry_off);
                 pk[k] = ld_g_kv_u4(reinterpret_cast<const uint4*>(b + hl * 16));
                 sc[k] = ld_g_u16(reinterpret_cast<const uint16_t*>(b + 256 + hl * 2));
               }
@@ -3549,8 +3573,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               emp_ph_mask ^= (1u << buf);
             }
             if (ptid < 64) {
-              int32_t uo = uo_base + ptid;
-              uint8_t vm = (uo < u_sparse) ? static_cast<uint8_t>(s_upack[uo] & 15u) : 0u;
+              uint8_t vm = s_vmask_p[buf][ptid];
               int hi32 = ptid >> 5;
 #pragma unroll
               for (int g = 0; g < 4; ++g) {
@@ -4609,7 +4632,8 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
     int32_t r0 = (requests == tokens)
                      ? t_base
                      : find_request(offsets_ptr, static_cast<int32_t>(requests), t_base);
-    const int32_t* tbl0 = tables_ptr + static_cast<int64_t>(r0) * pitch;
+    (void)tables_ptr;
+    (void)pitch;
     int32_t sl0 = ld_g_i32(slots_ptr + t_base);
     bool w0 = (sl0 >= 0);
     int32_t p0 = ld_g_i32(positions_ptr + t_base);
@@ -4733,51 +4757,14 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
     }
   }
 
-  // `ht_key` (16 KB) is dead after the final `__syncthreads_or`; reuse it to stage up to 4,096
-  // page-table entries (256K ctx) via one coalesced 512-thread `LDG.E.128` wave while the
-  // subsequent `__syncthreads()` also synchronizes final-pass `s_upack` `atomicOr`s.
-  const int32_t* req_table = tables_ptr + static_cast<int64_t>(s_req0) * pitch;
-  const int32_t max_pg = min(static_cast<int32_t>(pitch), (s_pos[gcnt - 1] / DSV41_PAGE) + 1);
-  const int32_t stage_pg = min(max_pg, kHashCap);
-  int32_t* s_pg = ht_key;
-  if ((reinterpret_cast<uintptr_t>(req_table) & 15u) == 0u) {
-    // `stage_pg <= kHashCap (4096)` => `n_v4 <= 1024`, so 512 threads cover it in <= 2 waves.
-    const int32_t n_v4 = stage_pg >> 2;
-    uint4* s_pg4 = reinterpret_cast<uint4*>(s_pg);
-    const uint4* r_pg4 = reinterpret_cast<const uint4*>(req_table);
-    if (tid < n_v4) s_pg4[tid] = ld_g_u4(r_pg4 + tid);
-    if (tid + 512 < n_v4) s_pg4[tid + 512] = ld_g_u4(r_pg4 + tid + 512);
-    const int32_t tail_base = n_v4 << 2;
-    if (tail_base + tid < stage_pg) {
-      s_pg[tail_base + tid] = ld_g_i32(req_table + tail_base + tid);
-    }
-  } else {
-    for (int p = tid; p < stage_pg; p += 512) {
-      s_pg[p] = ld_g_i32(req_table + p);
-    }
-  }
-  __syncthreads();
-
+  // Keep `s_upack` as logical `(grp << 4) | vmask` rather than physical `(held_slot << 4) | vmask`
+  // so 28 bits always fit any context length without wrapping at 16 GiB in the 4 KiB-aligned
+  // unified KV arena; zero only the 0..3 tail words up to the 16 B `STG.E.128` boundary before
+  // synchronizing final-pass `atomicOr`s and bursting out `dedup_upack`.
   const int32_t ucnt = s_ucnt;
   const int32_t u_pad4 = (ucnt + 3) & ~3;
-  // Pre-resolve physical KV `held_slot` from SMEM `s_pg` (with fallback for ctx > 256K), then
-  // burst out via a single coalesced 512-thread `STG.E.128` wave.
-  for (int i = tid; i < u_pad4; i += 512) {
-    uint32_t out_v = 0u;
-    if (i < ucnt) {
-      uint32_t pk = s_upack[i];
-      uint32_t vm = pk & 15u;
-      int32_t grp = static_cast<int32_t>(pk >> 4);
-      int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
-      int32_t pgi = src / DSV41_PAGE;
-      int32_t pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(stage_pg))
-                       ? s_pg[pgi]
-                       : ld_g_i32(req_table + pgi);
-      int32_t held_slot = pg * DSV41_PAGE + (src % DSV41_PAGE);
-      // A selection in no page (`NO_PAGE`) is no key: mask 0.
-      out_v = (pg < 0) ? 0u : ((static_cast<uint32_t>(held_slot) << 4) | vm);
-    }
-    s_upack[i] = out_v;
+  if (tid < 3 && (ucnt + tid) < u_pad4) {
+    s_upack[ucnt + tid] = 0u;
   }
   __syncthreads();
 

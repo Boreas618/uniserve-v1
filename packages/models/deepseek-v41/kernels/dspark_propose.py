@@ -58,9 +58,9 @@ def dspark_prepare_entries(
         unit = tl.load(
             table_base + tl.where(valid_pg, pg, 0).to(tl.int64),
             mask=valid_pg,
-            other=0,
+            other=NO_SLOT,
         ).to(tl.uint32)
-        valid_slot = valid_pg & (unit != 0)
+        valid_slot = valid_pg & (unit != NO_SLOT)
         slot_val = (unit.to(tl.int64) * page_size + page_off.to(tl.int64)).to(
             tl.uint32
         )
@@ -95,9 +95,9 @@ def dspark_prepare_entries(
             unit = tl.load(
                 table_base + tl.where(valid_pg, pg, 0).to(tl.int64),
                 mask=valid_pg,
-                other=0,
+                other=NO_SLOT,
             ).to(tl.uint32)
-            valid_slot = valid_pg & (unit != 0)
+            valid_slot = valid_pg & (unit != NO_SLOT)
             slot_val = (
                 unit.to(tl.int64) * page_size + page_off.to(tl.int64)
             ).to(tl.uint32)
