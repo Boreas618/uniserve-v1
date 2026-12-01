@@ -204,14 +204,19 @@ int hyper(Call* call, cudaStream_t stream) {
     int rows = int(call->rows);
     switch (call->stage) {
     case EVOSERVE_SPARSE_HYPER_NORM:
-        CHECKED(launch(combine_norm_vector_kernel, dim3(rows * HC), dim3(128), 0, stream, false,
-            true, as<bf16>(call->hc_hidden), as<bf16>(call->hc_block), as<bf16>(call->hc_logits),
-            as<bf16>(call->hc_norm), as<bf16>(call->hc_next), as<bf16>(call->hc_normed),
-            int(call->hc_logits_stride), int(call->tokens)));
-        if (rows == 4)
-            CHECKED(launch(hc_down_up_four_kernel, dim3(324), dim3(128), 0, stream, true, true,
-                as<bf16>(call->hc_normed), as<bf16>(call->hc_down), as<uint4>(call->hc_up_tiles),
-                as<bf16>(call->hc_low), as<bf16>(call->hc_injection), as<bf16>(call->hc_mixed)));
+        if (rows == 4) {
+            CHECKED(launch(hc_fused_four_kernel, dim3(324), dim3(128), 0, stream, true, true,
+                as<bf16>(call->hc_hidden), as<bf16>(call->hc_block), as<bf16>(call->hc_logits),
+                as<bf16>(call->hc_norm), as<bf16>(call->hc_next), as<bf16>(call->hc_normed),
+                int(call->hc_logits_stride), int(call->tokens), as<bf16>(call->hc_down),
+                as<uint4>(call->hc_up_tiles), as<bf16>(call->hc_low), as<bf16>(call->hc_injection),
+                as<bf16>(call->hc_mixed)));
+        } else {
+            CHECKED(launch(combine_norm_vector_kernel, dim3(rows * HC), dim3(128), 0, stream, false,
+                true, as<bf16>(call->hc_hidden), as<bf16>(call->hc_block), as<bf16>(call->hc_logits),
+                as<bf16>(call->hc_norm), as<bf16>(call->hc_next), as<bf16>(call->hc_normed),
+                int(call->hc_logits_stride), int(call->tokens)));
+        }
         return 0;
     case EVOSERVE_SPARSE_HYPER_LOW:
         if (rows <= 64 && call->hc_normed != nullptr && call->hc_down != nullptr) {
