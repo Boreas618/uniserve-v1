@@ -425,12 +425,9 @@ __device__ __forceinline__ void shared_up_swiglu_quant_impl(
   }
 
   const int32_t n_iters = hidden / kBK;
-  // Preload 2 static weight stages BEFORE `griddepcontrol.wait`.
+  // Preload static stage-0 weights and scales BEFORE `griddepcontrol.wait`.
   if (n_iters > 0) {
     load_w(0, 0);
-    if (n_iters > 1) {
-      load_w(1, kBK);
-    }
     cp_async_commit();
   }
 
@@ -441,13 +438,9 @@ __device__ __forceinline__ void shared_up_swiglu_quant_impl(
     load_a(0, 0);
     cp_async_commit();
     if (n_iters > 1) {
+      load_w(1, kBK);
       load_a(1, kBK);
       cp_async_commit();
-    }
-    if (n_iters <= 2) {
-      // Early release (`shared_fold_early_release`): all activation loads are in flight; let
-      // dependent `SharedDown` preload static weights before SwiGLU + quant finishes.
-      SHARED_PDL_RELEASE();
     }
 
     const int32_t wm = (kBM == 16) ? 0 : (warp >> 1);
@@ -471,9 +464,6 @@ __device__ __forceinline__ void shared_up_swiglu_quant_impl(
         load_w(nxt, k_nxt);
         load_a(nxt, k_nxt);
         cp_async_commit();
-        if (iter + 3 == n_iters) {
-          SHARED_PDL_RELEASE();
-        }
       }
 
 #pragma unroll
@@ -724,9 +714,6 @@ __device__ __forceinline__ void shared_down_f32_impl(
   const int32_t n_iters = inter / kBK;
   if (n_iters > 0) {
     load_w(0, 0);
-    if (n_iters > 1) {
-      load_w(1, kBK);
-    }
     cp_async_commit();
   }
 
@@ -737,6 +724,7 @@ __device__ __forceinline__ void shared_down_f32_impl(
     load_a(0, 0);
     cp_async_commit();
     if (n_iters > 1) {
+      load_w(1, kBK);
       load_a(1, kBK);
       cp_async_commit();
     }

@@ -654,7 +654,7 @@ fn launch_attend_inv_quant(
         //   `launch_dependents`) + 4-warp `attend_reduce_inv_quant_cuda` (early PDL overlapping
         //   `wo_a`), beating 8-CTA cluster `h16_8w` by `-8.2 us/L` (BS=1) and `-4.8 us/L` (BS=8).
         let use_g4 =
-            heads == 16 && ((topk == 512 && tokens >= 64) || (topk == 0 && tokens >= 256));
+            heads == 16 && ((topk == 512 && tokens >= 128) || (topk == 0 && tokens >= 256));
         // Hold `attend_h16_lean_cuda` off until its `1@198` (`nopage` + FP16) parity against
         // `h16_8w` (`PARTS=8` Cluster) passes the Shadow Sandbox (`l_inf <= 0.25`).
         let use_lean = false;

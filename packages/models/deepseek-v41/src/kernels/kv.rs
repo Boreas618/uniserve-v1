@@ -1,7 +1,7 @@
 //! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, fused Q/KV commit,
 //! and compression.
 
-use evoserve::compute::{self, Arg, Constant, Grid, Started, Value};
+use evoserve::compute::{self, Arg, Constant, Grid, Value};
 use evoserve::kernel::{Kernel, Op, listed};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
@@ -552,69 +552,6 @@ impl Op for SplitQKvNormCommit {
             pool_sc_plane: pool_sc_plane.write()?,
         })
     }
-}
-
-/// Starts the Blackwell `sm_100a` `split_q_kv_norm_commit_sm100` kernel beside the forward's
-/// `BlockLinearQNorm` (`wq_b` with fused q-LoRA RMSNorm + MXFP8 quant) so KV norm + RoPE + commit
-/// overlaps `wq_b` on non-indexer layers. Returns `None` if shapes or device do not qualify.
-pub fn start_split_q_kv_norm_commit<'a>(
-    a: SplitQKvNormCommitArgs<'a>,
-) -> Result<Option<Started<'a>>> {
-    let tokens = a.q_kv.len();
-    if tokens == 0 {
-        return Ok(None);
-    }
-    let q_dim = a.qr_codes.width();
-    let kv_dim = a.q_kv.width().saturating_sub(q_dim);
-    let swizzle_scales = a.qr_scales.shape().len() == 1;
-    if swizzle_scales
-        || !is_sm100()?
-        || q_dim != 1280
-        || kv_dim != 512
-        || a.rotation.freq.len() != 32
-        || a.q_kv.dtype() != DType::Bf16
-        || a.qr_codes.dtype() != DType::Fp8
-        || a.qr_scales.dtype() != DType::U8
-        || a.projections.dtype() != DType::F32
-    {
-        return Ok(None);
-    }
-    let width = a.win_plane.width();
-    let page_size = a.win_plane.shape()[1];
-    let page_stride = shared_stride(&[a.win_plane, a.pool_kv_plane, a.pool_sc_plane])?;
-    let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
-    let module = compute::module(
-        HC_ROPE_QUANT_SM100,
-        &[
-            ("kernel", Value::Text("split_q_kv_norm_commit_sm100")),
-            ("yarn", Value::Bool(a.rotation.yarn.is_some())),
-            ("ratio", Value::from(a.ratio)),
-            ("swizzle_scales", Value::Bool(false)),
-        ],
-    )?;
-    let args = vec![
-        Arg::Read(a.q_kv),
-        Arg::Read(a.q_norm),
-        Arg::Read(a.kv_norm),
-        Arg::Read(a.place.positions),
-        Arg::Read(a.place.slots),
-        Arg::Read(a.rotation.freq),
-        Arg::Read(a.projections),
-        Arg::Write(a.qr_codes),
-        Arg::Write(a.qr_scales),
-        Arg::Write(a.win_plane),
-        Arg::Write(a.pool_kv_plane),
-        Arg::Write(a.pool_sc_plane),
-        Arg::from(width),
-        Arg::from(page_size),
-        Arg::from(page_stride),
-        Arg::from(a.window),
-        Arg::from(a.eps),
-        Arg::from(factor),
-        Arg::from(low),
-        Arg::from(high),
-    ];
-    Ok(Some(compute::start(&module, Grid::linear(tokens), args)?))
 }
 
 struct SplitQKvNormCommitKernel;
