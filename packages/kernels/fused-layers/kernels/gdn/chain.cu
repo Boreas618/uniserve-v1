@@ -34,12 +34,11 @@ struct CombineP {
 constexpr int COMBINE_THREADS = 320;
 
 // Templated on G (consecutive tokens of the same stream processed per CTA):
-// - G=1 (T<=32): direct write, 0 dynamic SMEM, ~48 regs/thr.
-// - G=4 (T=64..128) and G=8 (T=256): load normw[s] once, stage PACK8(x) into bank-conflict-free
-//   SMEM [G][320+pad], and flush p.xop in coalesced 64B (G=4) or full 128B cache-line (G=8) stores
-//   instead of 2048B-strided 16B scattered writes (eliminates 8x write amp and cuts regs 158 -> ~56).
+// - G=1 (T<=64): direct write, 0 dynamic SMEM, ~63 regs/thr, 2 CTAs/SM -> up to 256 CTAs at T=64.
+// - G=4 (T>=128): load normw[s] once, stage PACK8(x) into bank-conflict-free SMEM [4][322],
+//   and flush p.xop in coalesced 64B stores at 2 CTAs/SM (20 warps/SM -> 2x HBM occupancy).
 template <int G>
-__global__ void __launch_bounds__(COMBINE_THREADS, 1) k_combine(const __grid_constant__ CombineP p) {
+__global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_constant__ CombineP p) {
 #if GDN_TARGET
   extern __shared__ __align__(128) uint4 xbuf[];
   __shared__ float wsum[COMBINE_THREADS / 32][2];
@@ -844,9 +843,20 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up(const __grid_constant__ Up
         }
       }
     }
-    if (threadIdx.x == 0) {
+    // Warp 2 (tid==64) streams weight/activation TMA chunks while warp 1 (tid==32) streams xop
+    // and warp 0 (tid==0) issues tcgen05 MMAs, overlapping TMA refills cleanly with MMA issue.
+    if (threadIdx.x == 64) {
       if (uidx) for (int ci = 0; ci < min(nchunk, p.nslot); ci++) issue_w(tile, ci, (G + ci) % p.nslot);
       if constexpr (!Fuse) for (int ci = 0; ci < min(nchunk, p.nslot); ci++) issue_a(tt, ci, (G + ci) % p.nslot);
+      for (int nx = p.nslot; nx < nchunk; nx++) {
+        const uint32_t pg = G + (uint32_t)(nx - p.nslot);
+        const int ps = pg % p.nslot;
+        mbar_wait(&empty[ps], (pg / p.nslot) & 1);
+        issue_w(tile, nx, ps);
+        if constexpr (!Fuse) issue_a(tt, nx, ps);
+      }
+      G += (uint32_t)nchunk;
+    } else if (threadIdx.x == 0) {
       const uint32_t idesc = idesc_bf16(M, nkb * 32);
       for (int ci = 0; ci < nchunk; ci++, G++) {
         const int s = G % p.nslot;
@@ -856,14 +866,6 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up(const __grid_constant__ Up
         uint32_t alo = dlo(smem_u32(sl + p.sps * w_step), M * 16), blo = dlo(smem_u32(sl), nkb * 512);
         for (int i = 0; i < p.sps; i++) { mma_bf16_lo(tm, alo, blo, idesc, (ci | i) != 0); alo += a_step >> 4; blo += w_step >> 4; }
         mma_commit(&empty[s]);
-        // refill the previous chunk's slot: its MMAs finish while this chunk's are queued
-        const int pc = ci - 1, nx = pc + p.nslot;
-        if (pc >= 0 && nx < nchunk) {
-          const uint32_t pg = G - 1;
-          mbar_wait(&empty[pg % p.nslot], (pg / p.nslot) & 1);
-          issue_w(tile, nx, pg % p.nslot);
-          if constexpr (!Fuse) issue_a(tt, nx, pg % p.nslot);
-        }
       }
       mma_commit(done);
       if (uidx == 0) probe(p.tr, 4);
@@ -1134,7 +1136,11 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
       bulk_g2s(sin + GD_W + s3 * 2048, p.conv1d + (size_t)seg0(u, s3) * 4, 2048, &bar0);
     }
   };
-  const int u0 = blockIdx.x;
+  // Interleave even/odd CTAs across the grid when nunit > gridDim.x (2 CTAs/SM) so both CTAs
+  // resident on the same SM do not both draw an extra wave unit.
+  const int u0 = (!WriteMatrices && (int)gridDim.x > 1 && ((int)gridDim.x & 1) == 0 && nunit > (int)gridDim.x)
+                     ? (((int)blockIdx.x & 1) * ((int)gridDim.x >> 1) + ((int)blockIdx.x >> 1))
+                     : (int)blockIdx.x;
   if (tid == 0) { mbar_init(&bar0, 1); fence_mbar_init(); }
   __syncthreads();
   // Before the wait only parameters: the first unit's taps on their way into L2 and the gated norm's weight.
@@ -2598,7 +2604,6 @@ cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int sme
 cudaError_t set_attributes() {
   const std::pair<const void*, int> kernels[] = {{(const void*)k_combine<1>, 0},
                                                  {(const void*)k_combine<4>, 4 * 322 * 16},
-                                                 {(const void*)k_combine<8>, 8 * 321 * 16},
                                                  {(const void*)k_gemm, CHAIN_SMEM_MAX},
                                                  {(const void*)k_gemm_reduce_v4, 0}, {(const void*)k_gemm_reduce_coop, 0},
                                                  {(const void*)k_lowop<false>, 0}, {(const void*)k_lowop<true>, 0},
@@ -2716,15 +2721,11 @@ struct Runner {
     // programmatic dependence, so they are complete when it starts.
     p.early = first;
     p.tr = Trace{nullptr, which ? S_COMBINE2 : S_COMBINE1};
-    if (T > 128 && (NWd & 7) == 0) {
-      const int cgrid = min(nsm, ((T + 7) / 8) * HC);
-      return go(k_combine<8>, p, cgrid, COMBINE_THREADS, 8 * 321 * 16, s);
-    }
-    if (T >= 64 && (NWd & 3) == 0) {
-      const int cgrid = min(nsm, ((T + 3) / 4) * HC);
+    if (T >= 128 && (NWd & 3) == 0) {
+      const int cgrid = min(2 * nsm, ((T + 3) / 4) * HC);
       return go(k_combine<4>, p, cgrid, COMBINE_THREADS, 4 * 322 * 16, s);
     }
-    const int cgrid = min(nsm, T * HC);
+    const int cgrid = min(2 * nsm, T * HC);
     return go(k_combine<1>, p, cgrid, COMBINE_THREADS, 0, s);
   }
   int down(int which) {
@@ -2858,7 +2859,7 @@ struct Runner {
     q.inproj_bf16 = inproj_uses_split() ? 1 : 0;
     q.tr = Trace{nullptr, S_SNAP};
     const bool alone = call->part == 0;
-    const int warps = (B == 1) ? 2 : (alone ? SNAP_MAXW : (B >= 16 ? 4 : 2));
+    const int warps = (B == 1) ? 2 : (alone ? SNAP_MAXW : (B >= 64 ? 6 : (B >= 32 ? 4 : 2)));
     const int w_ctas = (B * (CONV_DIM / 4) + 32 * warps - 1) / (32 * warps);
     const int m_ctas = span > 1 ? ((B * VH * (HD / 16) + warps - 1) / warps) : 0;
     const int sgrid = max(1, min(nsm, max(w_ctas, m_ctas)));
@@ -2913,7 +2914,7 @@ struct Runner {
     return go(k_route<false>, p, rgrid, R_THREADS, 0, s);
   }
   bool use_pairs() const { return T <= 16; }
-  bool use_split_parts() const { return T <= 64; }
+  bool use_split_parts() const { return T <= 16; }
   int shared() {
     // K = 160 (10 K-steps): launch 1 CTA per cell (split_k=false) so shared() writes A_EXP directly
     // without touching kL.part and can run directly after expert() as before.
@@ -2937,7 +2938,7 @@ struct Runner {
     p.sela = reinterpret_cast<const float2*>(scr + kL.sela);
     p.pairs = use_pairs();
     p.split_parts = use_split_parts();
-    p.touch = (!p.pairs && T >= 128) ? 1 : 0;
+    p.touch = (!p.pairs && !p.split_parts) ? 1 : 0;
     p.xq = scr + kL.xq;
     p.routed = reinterpret_cast<float*>(scr + kL.part);
     p.T = T;
@@ -3020,7 +3021,10 @@ int32_t run(evoserve_gdn_layer_call* call, cudaStream_t stream) {
   r.fuse_low = r.T <= 8;
   // Up to 4 tokens the shared expert is part of the routing kernel.
   r.fuse_sh = r.T <= 4;
-  r.first = true;
+  // Part 3 (`tail`) starts with `down(1)` (k_gemm), whose pre-wait phase reads only immutable
+  // weights and uses zero writes; enabling PDL lets `down(1)` overlap `combine(1)` on the main
+  // stream (griddepcontrol.wait is a safe no-op if called standalone without a predecessor).
+  r.first = (call->part != 3);
 
   int failed = 0;
   switch (call->part) {
