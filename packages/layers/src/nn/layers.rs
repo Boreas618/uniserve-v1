@@ -16,11 +16,11 @@ use crate::ops::{
     AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceAddRmsNorm, AllReduceAddRmsNormArgs,
     AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution, DistributionArgs,
     Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs,
-    KEYS, KvWrite, KvWriteArgs, LocalArgmax, LocalArgmaxArgs, PagedAttention, PagedAttentionArgs,
-    QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs,
-    RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors,
-    RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs, TensorExt, VALUES,
-    VocabUnpad, VocabUnpadArgs, concat, made,
+    KEYS, KvWrite, KvWriteArgs, LmHeadArgmax, LmHeadArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
+    PagedAttention, PagedAttentionArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax, ReduceArgmaxArgs,
+    RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, Rotary as RotaryOp,
+    RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
+    TensorExt, VALUES, VocabUnpad, VocabUnpadArgs, concat, made,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -347,6 +347,15 @@ impl Linear {
     /// Output features on this rank.
     pub fn features(&self) -> usize {
         self.parts.iter().map(Weight::features).sum()
+    }
+
+    /// The underlying dense `[out_features, in_features]` weight tensor when the map is a single
+    /// unquantized, unbiased matrix; `None` for biased, split, or quantized maps.
+    pub fn dense_weight(&self) -> Option<&Tensor> {
+        match self.parts.as_slice() {
+            [Weight::Dense(weight)] if self.bias.is_none() => Some(weight),
+            _ => None,
+        }
     }
 
     /// A tensor of the weight, whose device the map computes on.
@@ -1135,7 +1144,7 @@ impl Attention {
 
         // The key's norm and turn, the same operator over the same weights as the queries'
         // keys: the normalized copy in the query's place is dropped.
-        let mut companion = key.contiguous()?;
+        let mut companion = key.duplicate()?;
         let unbound = Tensor::unbound();
         let (cos, sin) = factors.unwrap_or((&unbound, &unbound));
         call::<QkNormRope>(QkNormRopeArgs {
@@ -1437,6 +1446,22 @@ impl Mlp {
 
         self.down.forward(&hidden)
     }
+
+    pub(crate) fn gate_up_forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.gate_up.forward(x)
+    }
+
+    pub(crate) fn local_intermediate(&self) -> usize {
+        self.local_intermediate
+    }
+
+    pub(crate) fn down_dense_weight(&self) -> Option<&Tensor> {
+        self.down.dense_weight()
+    }
+
+    pub(crate) fn over(&self) -> Option<Axis> {
+        self.down.over()
+    }
 }
 
 /// A feed-forward network without a gate: `down(act(up(x)))`, its intermediate features split
@@ -1565,13 +1590,41 @@ impl Head {
     /// Pure-greedy distributed argmax over every row of `hidden` without a preceding row gather.
     pub fn greedy_argmax_rows(&self, hidden: &Tensor) -> Result<Tensor> {
         let count = hidden.len();
-        let local_logits = self.projection.forward(hidden)?;
-
         let shard_step = self.vocabulary.div_ceil(self.ranks);
         let rank_base = self.rank * shard_step;
         let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
 
         let mut tokens = Tensor::temporary(&[count], DType::U32);
+        // Physical gate for fused 256-bit PDL `lm_head` + argmax: bandwidth-bound decode/draft
+        // batches (`<= 8` rows) avoid materializing `[rows, shard]` logits in HBM and eliminate
+        // the non-PDL cuBLASLt GEMM -> `AllReduceArgmax` drain boundary.
+        let k = hidden.width();
+        if count > 0
+            && count <= 8
+            && hidden.dtype() == DType::Bf16
+            && k >= 64
+            && k.is_multiple_of(64)
+            && valid_cols > 0
+            && let Some(weight) = self.projection.dense_weight()
+            && weight.dtype() == DType::Bf16
+            && weight.width() == k
+            && weight.len() >= valid_cols
+        {
+            call::<LmHeadArgmax>(LmHeadArgmaxArgs {
+                axis: Axis::Tensor as usize,
+                hidden,
+                weight,
+                out_tok: &mut tokens,
+                valid_cols,
+                rank_base,
+                ranks: self.ranks,
+                vocab: self.vocabulary,
+            })?;
+            return Ok(tokens);
+        }
+
+        let local_logits = self.projection.forward(hidden)?;
+
         if self.ranks == 1 {
             let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
             call::<LocalArgmax>(LocalArgmaxArgs {

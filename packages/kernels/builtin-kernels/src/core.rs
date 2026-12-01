@@ -1,20 +1,20 @@
 //! Core transformer and causal-LM built-in kernels compiled into `evoserve-builtins`.
 
-use layers::ops::{
-    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce, AllReduceArgs,
-    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, Cat,
-    CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs, GatedResidualNorm,
-    GatedResidualNormArgs, GatedRmsNorm, GatedRmsNormArgs,
-    Gemm, GemmArgs, IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LocalArgmax,
-    LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs, ReduceArgmax,
-    ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, SiluAndMul, SiluAndMulArgs,
-    VocabUnpad, VocabUnpadArgs,
-};
 use evoserve::compute::{Arg, Constant, File, Grid, Source, Value, collective};
 use evoserve::kernel::Kernel;
 use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, base, compute, register};
+use layers::ops::{
+    ActAndMul, ActAndMulArgs, Add, AddArgs, AddRmsNorm, AddRmsNormArgs, AllReduce,
+    AllReduceAddRmsNorm, AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs,
+    AllReduceArgs, Cat, CatArgs, Contiguous, ContiguousArgs, Embedding, EmbeddingArgs,
+    GatedResidualNorm, GatedResidualNormArgs, GatedRmsNorm, GatedRmsNormArgs, Gemm, GemmArgs,
+    IndexSelect, IndexSelectArgs, InvFreq, InvFreqArgs, LmHeadArgmax, LmHeadArgmaxArgs,
+    LocalArgmax, LocalArgmaxArgs, Mxfp8Gemm, Mxfp8GemmArgs, QkNormRope, QkNormRopeArgs,
+    ReduceArgmax, ReduceArgmaxArgs, RmsNorm, RmsNormArgs, Rotary, RotaryArgs, SiluAndMul,
+    SiluAndMulArgs, VocabUnpad, VocabUnpadArgs,
+};
 
 use crate::triton::{
     CUBLAS_WORKSPACE, F32_ARG, I32_ARG, I64_ARG, ROTARY_FACTORS_SOURCE, U32_ARG, U64_ARG,
@@ -166,13 +166,12 @@ const LOGITS_GATHER_SOURCE: Source = Source::Triton {
     kernel: "_logits_gather_kernel",
 };
 
-const VOCAB_UNPAD_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
-        "vocab_unpad.py",
-        "linear/logits/vocab_unpad.py"
-    )],
-    module: "vocab_unpad",
-    kernel: "_vocab_unpad_kernel",
+const VOCAB_UNPAD_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("vocab_unpad_cuda.cu", "linear/logits/vocab_unpad_cuda.cu"),
+        evoserve::kernel_file!("vocab_unpad_build.py", "linear/logits/vocab_unpad_build.py"),
+    ],
+    module: "vocab_unpad_build",
 };
 
 const LOCAL_ARGMAX_CUDA_SOURCE: Source = Source::Cuda {
@@ -230,6 +229,15 @@ const ALL_REDUCE_ARGMAX_SOURCE: Source = Source::Cuda {
         evoserve::kernel_file!("build.py", "collective/all_reduce_argmax_build.py"),
         evoserve::kernel_file!("all_reduce_argmax.cu", "collective/all_reduce_argmax.cu"),
         evoserve::kernel_file!("all_reduce_argmax.h", "collective/all_reduce_argmax.h"),
+    ],
+    module: "build",
+};
+
+const LM_HEAD_ARGMAX_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "collective/lm_head_argmax_build.py"),
+        evoserve::kernel_file!("lm_head_argmax.cu", "collective/lm_head_argmax.cu"),
+        evoserve::kernel_file!("lm_head_argmax.h", "collective/lm_head_argmax.h"),
     ],
     module: "build",
 };
@@ -466,11 +474,7 @@ impl Kernel<Embedding> for BuiltinEmbedding {
         }
         // Small batches launch 1 token per CTA with a 1024-column tile to avoid
         // masked rows and sequential column passes on single-request decode.
-        let (block, tile): (usize, usize) = if tokens <= 16 {
-            (1, 1024)
-        } else {
-            (4, 512)
-        };
+        let (block, tile): (usize, usize) = if tokens <= 16 { (1, 1024) } else { (4, 512) };
         let constants: [Constant; 11] = [
             ("ids_ptr", ptr_unaligned(a.ids.dtype())),
             ("weight_ptr", ptr_unaligned(a.table.dtype())),
@@ -1285,32 +1289,39 @@ impl Kernel<VocabUnpad> for BuiltinVocabUnpad {
     fn launch(&self, a: VocabUnpadArgs<'_>) -> Result<()> {
         let num_rows = a.projected.len();
         let padded = a.projected.width();
-        if num_rows == 0 || a.vocabulary == 0 {
+        if num_rows == 0 || a.vocabulary == 0 || a.ranks == 0 {
             return Ok(());
         }
-        const BLOCK: usize = 1024;
-        let constants: [Constant; 9] = [
-            ("gathered_ptr", ptr_unaligned(a.projected.dtype())),
-            ("out_ptr", ptr_unaligned(a.out.dtype())),
-            ("rows", I64_ARG),
-            ("padded", I32_ARG),
-            ("vocabulary", I32_ARG),
-            ("ranks", I32_ARG),
-            ("BLOCK", Value::from(BLOCK)),
-            ("PDL", Value::Bool(true)),
-            ("num_warps", Value::Integer(4)),
-        ];
-        let program = compute::module(VOCAB_UNPAD_SOURCE, &constants)?;
+        let (kernel, tile_elems) = match (a.projected.dtype(), a.out.dtype()) {
+            (DType::Bf16, DType::F32) => ("evoserve_vocab_unpad_bf16_to_f32", 256 * 16),
+            (DType::F16, DType::F32) => ("evoserve_vocab_unpad_f16_to_f32", 256 * 16),
+            (DType::F32, DType::F32) => ("evoserve_vocab_unpad_f32_to_f32", 256 * 8),
+            (DType::Bf16, DType::Bf16) => ("evoserve_vocab_unpad_bf16_to_bf16", 256 * 16),
+            (DType::F16, DType::F16) => ("evoserve_vocab_unpad_f16_to_f16", 256 * 16),
+            (DType::F32, DType::Bf16) => ("evoserve_vocab_unpad_f32_to_bf16", 256 * 8),
+            (DType::F32, DType::F16) => ("evoserve_vocab_unpad_f32_to_f16", 256 * 8),
+            (DType::Bf16, DType::F16) => ("evoserve_vocab_unpad_bf16_to_f16", 256 * 16),
+            (DType::F16, DType::Bf16) => ("evoserve_vocab_unpad_f16_to_bf16", 256 * 16),
+            (src, dst) => {
+                return Err(Error::new(format!(
+                    "vocab_unpad: unsupported conversion {src:?} -> {dst:?}"
+                )));
+            }
+        };
+        let shard = a.vocabulary.div_ceil(a.ranks);
+        let tiles_per_shard = shard.div_ceil(tile_elems);
+        let program = compute::module(VOCAB_UNPAD_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
         compute::launch(
             &program,
-            Grid::linear((num_rows * a.vocabulary).div_ceil(BLOCK)),
+            Grid::new([num_rows * tiles_per_shard, a.ranks, 1]),
             &mut [
                 Arg::Read(a.projected),
                 Arg::Write(a.out),
                 Arg::from(num_rows),
-                Arg::from(padded),
-                Arg::from(a.vocabulary),
-                Arg::from(a.ranks),
+                Arg::from(padded as i32),
+                Arg::from(a.vocabulary as i32),
+                Arg::from(a.ranks as i32),
+                Arg::from(tiles_per_shard as i32),
             ],
         )
     }
@@ -1532,6 +1543,140 @@ impl Kernel<AllReduceArgmax> for BuiltinAllReduceArgmax {
     }
 }
 
+struct BuiltinLmHeadArgmax;
+impl Kernel<LmHeadArgmax> for BuiltinLmHeadArgmax {
+    fn launch(&self, a: LmHeadArgmaxArgs<'_>) -> Result<()> {
+        const MAX_FUSED_ROWS: usize = 8;
+        const MAX_LOCAL_CTAS: usize = 1024;
+        let rows = a.out_tok.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let axis = Axis::of(a.axis as u32)
+            .ok_or_else(|| Error::new(format!("lm_head_argmax: unknown axis {}", a.axis)))?;
+        let hidden_shape = a.hidden.shape();
+        let weight_shape = a.weight.shape();
+        let hidden_size = a.hidden.width();
+
+        // Reserve `ALL_REDUCE_ARGMAX_BUFFER` unconditionally on multicast-capable multi-rank
+        // devices so every forward of the model reserves identically across batch sizes.
+        let buffer = if a.ranks > 1 && multicast_capable()? {
+            ALL_REDUCE_ARGMAX_BUFFER.reserve(axis)?
+        } else {
+            None
+        };
+
+        let blackwell = compute::properties()?.capability >= (10, 0);
+        let fits = blackwell
+            && rows <= MAX_FUSED_ROWS
+            && a.hidden.dtype() == DType::Bf16
+            && a.weight.dtype() == DType::Bf16
+            && hidden_size >= 64
+            && hidden_size.is_multiple_of(64)
+            && a.valid_cols > 0
+            && a.weight.width() == hidden_size
+            && a.weight.len() >= a.valid_cols
+            && is_row_major_contiguous(&hidden_shape, &a.hidden.strides())
+            && is_row_major_contiguous(&weight_shape, &a.weight.strides());
+
+        if fits && a.ranks == 1 {
+            let program = compute::module(LM_HEAD_ARGMAX_SOURCE, &[])?;
+            let mut cta_keys = Tensor::temporary(&[MAX_LOCAL_CTAS * rows * 8], DType::U8);
+            return compute::launch(
+                &program,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.hidden),
+                    Arg::Read(a.weight),
+                    Arg::Write(&mut cta_keys),
+                    Arg::Write(a.out_tok),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(1usize),
+                    Arg::from(rows),
+                    Arg::from(hidden_size),
+                    Arg::from(a.valid_cols),
+                    Arg::from(a.rank_base),
+                    Arg::from(a.vocab),
+                ],
+            );
+        }
+
+        if fits
+            && matches!(a.ranks, 2 | 4 | 8)
+            && let Some(mut buffer) = buffer
+        {
+            let program = compute::module(LM_HEAD_ARGMAX_SOURCE, &[])?;
+            let (region, local) = (buffer.unicast.len(), buffer.local.len());
+            return collective::launch(
+                axis,
+                &program,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(a.hidden),
+                    Arg::Read(a.weight),
+                    Arg::from(0usize),
+                    Arg::Write(a.out_tok),
+                    Arg::Write(&mut buffer.unicast),
+                    Arg::Write(&mut buffer.multicast),
+                    Arg::Write(&mut buffer.local),
+                    Arg::from(region),
+                    Arg::from(local),
+                    Arg::from(buffer.rank),
+                    Arg::from(buffer.ranks),
+                    Arg::from(rows),
+                    Arg::from(hidden_size),
+                    Arg::from(a.valid_cols),
+                    Arg::from(a.rank_base),
+                    Arg::from(a.vocab),
+                ],
+            );
+        }
+
+        // Fallback: materialize local logits via standard GEMM and reduce via AllReduceArgmax /
+        // LocalArgmax + ReduceArgmax.
+        let mut local_logits = Tensor::temporary(&[rows, a.weight.len()], a.hidden.dtype());
+        launch_gemm(
+            a.hidden,
+            a.weight,
+            None,
+            None,
+            &mut local_logits,
+            false,
+            1.0,
+        )?;
+        if a.ranks <= 1 {
+            let mut local_best = Tensor::temporary(&[rows, 2], DType::I32);
+            BuiltinLocalArgmax.launch(LocalArgmaxArgs {
+                local_logits: &local_logits,
+                out_best: &mut local_best,
+                valid_cols: a.valid_cols,
+                rank_base: a.rank_base,
+            })?;
+            BuiltinReduceArgmax.launch(ReduceArgmaxArgs {
+                all_best: &local_best,
+                out_tok: a.out_tok,
+                ranks: 1,
+                vocab: a.vocab,
+            })
+        } else {
+            BuiltinAllReduceArgmax.launch(AllReduceArgmaxArgs {
+                axis: a.axis,
+                local_logits: &local_logits,
+                out_tok: a.out_tok,
+                valid_cols: a.valid_cols,
+                rank_base: a.rank_base,
+                ranks: a.ranks,
+                vocab: a.vocab,
+            })
+        }
+    }
+}
+
 pub(crate) fn register() {
     register::kernel::<Add>("", BuiltinAdd);
     register::kernel::<Cat>("", BuiltinCat);
@@ -1545,6 +1690,7 @@ pub(crate) fn register() {
     register::kernel::<AllReduce>("", BuiltinAllReduce);
     register::kernel::<AllReduceAddRmsNorm>("", BuiltinAllReduceAddRmsNorm);
     register::kernel::<AllReduceArgmax>("", BuiltinAllReduceArgmax);
+    register::kernel::<LmHeadArgmax>("", BuiltinLmHeadArgmax);
     register::kernel::<SiluAndMul>("", BuiltinSiluAndMul);
     register::kernel::<InvFreq>("", BuiltinInvFreq);
     register::kernel::<Rotary>("", BuiltinRotary);
