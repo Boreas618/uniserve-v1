@@ -16,7 +16,7 @@ def compile(request):
         source=request.package / "engram_overlap_sm100.cu",
         standard="c++20",
     )
-    cuda.native(request, [unit])
+    cuda.native(request, [unit], libraries=["cuda"])
     metadata = {
         "name": "evoserve_launch",
         "signature": {
