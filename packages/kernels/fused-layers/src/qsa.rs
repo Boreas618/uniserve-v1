@@ -136,7 +136,6 @@ enum Stage {
     Prepare = 14,
     Attend = 15,
     Output = 16,
-    Reduce = 17,
     Experts = 18,
     Combine = 19,
 }
@@ -447,29 +446,20 @@ fn hyper(module: &Module, at: Extents, inputs: &HyperInputs<'_>, out: &mut Hyper
         return Ok(());
     }
 
-    if at.rows <= 64 {
-        // Run split-K PDL `hc_down` + `hc_low_reduce` directly in the module so weight preload
-        // overlaps `combine_norm_vector_kernel` without a non-PDL cuBLASLt GEMM barrier.
-        let mut partial = Tensor::temporary(&[at.rows, 10 * 336], DType::F32);
-        Launch::new(Stage::HyperLow)
-            .step(at.rows, at.tokens, at.multiprocessors)
-            .read(Field::HcNormed, &out.normed)
-            .read(Field::HcDown, inputs.down)
-            .write(Field::HcProduct, &mut partial)
-            .write(Field::HcLow, &mut out.low)
-            .write(Field::HcInjection, &mut out.injection)
-            .run(module)?;
-        drop(partial);
-    } else {
-        let down = product(&out.normed, inputs.down, DType::F32)?;
-        Launch::new(Stage::HyperLow)
-            .step(at.rows, at.tokens, at.multiprocessors)
-            .read(Field::HcProduct, &down)
-            .write(Field::HcLow, &mut out.low)
-            .write(Field::HcInjection, &mut out.injection)
-            .run(module)?;
-        drop(down);
-    }
+    // Run split-K `tcgen05` PDL `hc_down` + `hc_low_reduce` directly in the module for all
+    // multi-row steps (`5..=256`), overlapping weight preload with `combine_norm_vector_kernel`
+    // and eliminating all non-PDL cuBLASLt GEMM barriers.
+    let k_splits = if at.rows > 64 && at.rows <= 128 { 20 } else { 16 };
+    let mut partial = Tensor::temporary(&[at.rows, k_splits * 336], DType::F32);
+    Launch::new(Stage::HyperLow)
+        .step(at.rows, at.tokens, at.multiprocessors)
+        .read(Field::HcNormed, &out.normed)
+        .read(Field::HcDown, inputs.down)
+        .write(Field::HcProduct, &mut partial)
+        .write(Field::HcLow, &mut out.low)
+        .write(Field::HcInjection, &mut out.injection)
+        .run(module)?;
+    drop(partial);
     Launch::new(Stage::HyperMix)
         .step(at.rows, at.tokens, at.multiprocessors)
         .read(Field::HcLow, &out.low)
@@ -972,7 +962,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
             .integer(Field::Rank, buffer.rank as usize)
             .integer(Field::Ranks, buffer.ranks as usize)
             .run_along(axis, &module)?,
-        5..=128 => Launch::new(Stage::Output)
+        5..=MAX_ROWS => Launch::new(Stage::Output)
             .step(rows, tokens, at.multiprocessors)
             .read(Field::Attended, &attended)
             .read(Field::ReduceInput, a.o_proj)
@@ -985,18 +975,9 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
             .integer(Field::Ranks, buffer.ranks as usize)
             .run_along(axis, &module)?,
         _ => {
-            let projected_out = product(&attended, a.o_proj, DType::Bf16)?;
-            Launch::new(Stage::Reduce)
-                .step(rows, tokens, at.multiprocessors)
-                .read(Field::ReduceInput, &projected_out)
-                .write(Field::ReduceOutput, &mut output)
-                .write(Field::Unicast, &mut buffer.unicast)
-                .write(Field::Multicast, &mut buffer.multicast)
-                .write(Field::Local, &mut buffer.local)
-                .integer(Field::RegionBytes, region)
-                .integer(Field::Rank, buffer.rank as usize)
-                .integer(Field::Ranks, buffer.ranks as usize)
-                .run_along(axis, &module)?;
+            return Err(Error::new(format!(
+                "{name}: unexpected row count {rows} (expected 4..={MAX_ROWS})"
+            )));
         }
     }
     drop((attended, projected));

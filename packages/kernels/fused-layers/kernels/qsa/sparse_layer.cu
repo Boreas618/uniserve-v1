@@ -123,8 +123,8 @@ cudaError_t ensure_smem(Kernel kernel, int bytes) {
 template<typename T> T* as(void* pointer) { return static_cast<T*>(pointer); }
 
 /// The bytes of one of the three Lamport buffers of the symmetric buffer: a third of its region,
-/// rounded down to whole 16-byte packs.
-uint64_t lamport_stride(const Call* call) { return uint64_t(call->region_bytes) / 3 / 16 * 16; }
+/// rounded down to whole 32-byte packs so 256-bit `v4.b64` NVSwitch transfers stay aligned.
+uint64_t lamport_stride(const Call* call) { return uint64_t(call->region_bytes) / 3 / 32 * 32; }
 
 /// The splits of a token's selection the attention runs in parallel: 33 for a step of four rows
 /// (where the device would otherwise idle), 8 up to 64 rows, and 4 beyond (both BF16 and E4M3
@@ -224,17 +224,46 @@ int hyper(Call* call, cudaStream_t stream) {
         }
         return 0;
     case EVOSERVE_SPARSE_HYPER_LOW:
-        if (rows <= 64 && call->hc_normed != nullptr && call->hc_down != nullptr) {
-            CHECKED(launch(hc_down_splitk_kernel<10, 16>, dim3(21, 10, (rows + 15) / 16),
-                dim3(256), 0, stream, false, true, as<bf16>(call->hc_normed),
-                as<bf16>(call->hc_down), as<float>(call->hc_product), rows));
-            CHECKED(launch(hc_low_reduce_kernel<10>, dim3(rows), dim3(160), 0, stream, false, true,
-                as<float>(call->hc_product), as<bf16>(call->hc_low), as<bf16>(call->hc_injection),
-                rows));
+        if (call->hc_normed != nullptr && call->hc_down != nullptr) {
+            constexpr int HC_K = HC * H;
+            const int bn = rows <= 32 ? 32 : 64;
+            const int k_splits = (rows > 64 && rows <= 128) ? 20 : 16;
+            CUtensorMap w_map{}, x_map{};
+            CUresult wr = o_proj_fused::encode_bf16_2d(&w_map, call->hc_down, HC_DOWN_ROWS, HC_K, 64, 64);
+            CUresult xr = o_proj_fused::encode_bf16_2d(&x_map, call->hc_normed, rows, HC_K, bn, 64);
+            if (wr != CUDA_SUCCESS || xr != CUDA_SUCCESS)
+                return refuse(call, "sparse_layer: hc_down tensor maps failed: %d, %d", int(wr), int(xr));
+            const dim3 grid(6, k_splits, (rows + bn - 1) / bn);
+            if (bn == 32) {
+                auto k = hc_down_tcgen05_splitk_kernel<32, 3, 16>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<64, 32, 3>);
+                CHECKED(ensure_smem(k, smem));
+                CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
+                    as<float>(call->hc_product), rows));
+                CHECKED(launch(hc_low_reduce_kernel<16>, dim3(rows), dim3(160), 0, stream, false,
+                    true, as<float>(call->hc_product), as<bf16>(call->hc_low),
+                    as<bf16>(call->hc_injection), rows));
+            } else if (k_splits == 20) {
+                auto k = hc_down_tcgen05_splitk_kernel<64, 3, 20>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
+                CHECKED(ensure_smem(k, smem));
+                CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
+                    as<float>(call->hc_product), rows));
+                CHECKED(launch(hc_low_reduce_kernel<20>, dim3(rows), dim3(160), 0, stream, false,
+                    true, as<float>(call->hc_product), as<bf16>(call->hc_low),
+                    as<bf16>(call->hc_injection), rows));
+            } else {
+                auto k = hc_down_tcgen05_splitk_kernel<64, 3, 16>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
+                CHECKED(ensure_smem(k, smem));
+                CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
+                    as<float>(call->hc_product), rows));
+                CHECKED(launch(hc_low_reduce_kernel<16>, dim3(rows), dim3(160), 0, stream, false,
+                    true, as<float>(call->hc_product), as<bf16>(call->hc_low),
+                    as<bf16>(call->hc_injection), rows));
+            }
         } else {
-            CHECKED(launch(hc_low_kernel, dim3(rows), dim3(160), 0, stream, false, true,
-                as<float>(call->hc_product), as<bf16>(call->hc_low), as<bf16>(call->hc_injection),
-                HC_DOWN_ROWS));
+            return refuse(call, "sparse_layer: hc_down requires normed input and down weights");
         }
         return 0;
     case EVOSERVE_SPARSE_HYPER_MIX: {
@@ -559,36 +588,43 @@ int collective(Call* call, cudaStream_t stream) {
             CHECKED(launch(dense_four_collective_kernel, dim3(H / 16), dim3(256), 0, stream, true,
                 true, as<bf16>(call->attended), as<uint4>(call->o_tiles),
                 as<bf16>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
-        } else if (rows <= 128 && call->reduce_input != nullptr) {
+        } else if (rows <= 256 && call->reduce_input != nullptr) {
             constexpr int K_DIM = 6 * HD;  // 1536
+            const int bm = rows <= 128 ? 64 : 128;
             const int bn = rows <= 32 ? 16 : (rows <= 64 ? 32 : 64);
             CUtensorMap w_map{}, x_map{};
-            CUresult wr = o_proj_fused::encode_bf16_2d(&w_map, call->reduce_input, H, K_DIM, 64, 64);
+            CUresult wr = o_proj_fused::encode_bf16_2d(&w_map, call->reduce_input, H, K_DIM, bm, 64);
             CUresult xr = o_proj_fused::encode_bf16_2d(&x_map, call->attended, rows, K_DIM, bn, 64);
             if (wr != CUDA_SUCCESS || xr != CUDA_SUCCESS)
                 return refuse(call, "sparse_layer: o_proj tensor maps failed: %d, %d", int(wr), int(xr));
-            const dim3 grid(H / 64, (rows + bn - 1) / bn);
-            if (bn == 16) {
-                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<16, 3>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<16, 3>);
+            const dim3 grid(H / bm, (rows + bn - 1) / bn);
+            if (bm == 128) {
+                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<128, 64, 3>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<128, 64, 3>);
+                CHECKED(ensure_smem(k, smem));
+                CHECKED(launch(k, grid, dim3(256), smem, stream, true, true, w_map, x_map,
+                    as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
+            } else if (bn == 16) {
+                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 16, 3>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<64, 16, 3>);
                 CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             } else if (bn == 32) {
-                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<32, 3>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<32, 3>);
+                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 32, 3>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<64, 32, 3>);
                 CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             } else {
-                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 3>;
-                constexpr int smem = sizeof(o_proj_fused::Shared<64, 3>);
+                auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 64, 3>;
+                constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
                 CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             }
         } else {
-            return refuse(call, "the fused output projection takes 4..=128 rows, not %d", rows);
+            return refuse(call, "the fused output projection takes 4..=256 rows, not %d", rows);
         }
         return 0;
     case EVOSERVE_SPARSE_REDUCE:
