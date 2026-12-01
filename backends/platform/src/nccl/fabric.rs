@@ -48,11 +48,10 @@ use crate::{
     PrimaryContext, Result, Stream, lock, reclaim,
 };
 
-/// Default per-rank MNNVL fabric multicast arena extent (144 MiB = 72 × 2 MiB granules): covers
-/// all built-in and model symmetric collective buffers (`all_reduce` 28 MiB,
-/// `all_reduce_add_rms_norm` 52 MiB, `all_reduce_argmax` 2 MiB, and fused boundary reductions
-/// ~40 MiB) with spare granules for hot updates while using < 0.08% of HBM.
-const ARENA_BYTES: usize = 144 * 1024 * 1024;
+/// Default per-rank MNNVL fabric multicast arena extent (384 MiB = 192 × 2 MiB granules): covers
+/// all built-in and model symmetric collective buffers plus zero-barrier 3-ring peer-unicast
+/// Lamport 2-shot rings (`<= 120 MiB`) with spare granules for hot updates while using < 0.2% of HBM.
+const ARENA_BYTES: usize = 384 * 1024 * 1024;
 
 /// Byte length of a CUDA `CUmemFabricHandle`.
 const FABRIC_HANDLE_BYTES: usize = 64;
