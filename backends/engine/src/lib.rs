@@ -36,18 +36,17 @@ pub mod memory;
 pub mod modules;
 mod package;
 mod parallel;
-mod probes;
 mod process;
 mod profiling;
 mod reaper;
 pub mod runner;
 pub mod scheduler;
-mod stats;
 pub mod worker;
 
 pub use process::handlers;
 pub use process::ranks::text_layout;
 pub use process::{Engine, Failed, Start, connect, run, serve};
+pub(crate) use profiling::{probes, stats};
 pub use scheduler::Error;
 
 /// The collective partitioning of one model function on one rank: the axes its block declares,

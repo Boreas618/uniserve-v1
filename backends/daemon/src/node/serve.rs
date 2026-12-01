@@ -18,9 +18,9 @@ use proto::checkpoint::Locks;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use super::bridge::{Bridge, InFlightTracker, service_unavailable};
+use super::bridge::{Bridge, service_unavailable};
 use super::handoff::{self, Change, ExecContext, Next, Resumed, StreamHandoff, Submitted};
-use super::responses::ActiveStreams;
+use super::responses::{ActiveStreams, InFlightTracker};
 use super::status::{self, NodeState};
 use crate::config::{AdminConfig, Config, ServerConfig, Stated};
 use crate::connections::command::{self, CommandService};
@@ -1672,7 +1672,7 @@ impl Node {
             deployment: self.deployment.clone(),
             instance: self.instance.clone(),
             connections: Arc::clone(&self.connections),
-            active_streams: Arc::clone(&self.active_streams),
+            active_streams: Arc::clone(&self.active_streams) as Arc<dyn handoff::StreamPauser>,
             listeners: self.listeners()?,
             leader: Arc::clone(&live.leader),
             daemon: Arc::clone(&live.daemon),

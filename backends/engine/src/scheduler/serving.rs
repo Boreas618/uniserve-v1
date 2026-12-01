@@ -4367,6 +4367,7 @@ impl Scheduler {
                     }
                 }
                 // A drain waits for the kept blocks before its shrink to nothing.
+                self.retry_drain_shrink();
                 self.respond_to_drain();
             }
             (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
@@ -4413,9 +4414,12 @@ impl Scheduler {
                 // what the freed places leave unheld.
                 self.give_back();
                 self.approach_bounds(true);
-                // Freed places may be the last holder of a kept block letting go.
+                // Freed places may be the last holder of a kept block letting go or the last
+                // retiring page a shrinking drain waits on before its final shrink to zero.
                 self.asked_idle.clear();
                 self.evict_kept();
+                self.retry_drain_shrink();
+                self.respond_to_drain();
                 answers
             }
             Completion::Move { page, to, .. } => {

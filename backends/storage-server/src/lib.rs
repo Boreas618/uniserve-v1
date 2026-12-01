@@ -24,6 +24,7 @@
 pub mod buffer_pool;
 mod child;
 pub mod command;
+mod control;
 #[cfg(feature = "verification")]
 pub mod device_trace;
 mod directory;

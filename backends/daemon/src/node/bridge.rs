@@ -21,8 +21,9 @@ use tracing::warn;
 
 use super::handoff::StreamHandoff;
 use super::responses::{
-    ActiveStreams, Response, Resume, drive_compute_request, drive_subscription, end_unfinished,
-    refuse_compute, response_head_deadline, resume_compute_request, serve_job,
+    ActiveStreams, InFlightTracker, Response, Resume, drive_compute_request, drive_subscription,
+    end_unfinished, http_error_response, refuse_compute, response_head_deadline,
+    resume_compute_request, serve_job,
 };
 use crate::config::ServerConfig;
 use crate::connections::{ADMIN_LISTENER, ByteDecision, ConnectionManager, Consumer, StreamStart};
@@ -797,68 +798,6 @@ impl Bridge {
 /// (`ComputeTask::reply_to`): the peer that sent the request listens for it.
 const REPLY_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Unconditional in-flight compute-task tracker enforcing optional concurrency limits and
-/// signalling graceful shutdown once all active responder tasks finish.
-#[derive(Default)]
-pub(super) struct InFlightTracker {
-    count: std::sync::atomic::AtomicUsize,
-    drained: tokio::sync::Notify,
-}
-
-impl InFlightTracker {
-    pub(super) fn count(&self) -> usize {
-        self.count.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn try_acquire(self: &Arc<Self>, limit: usize) -> Option<InFlightGuard> {
-        let mut current = self.count.load(std::sync::atomic::Ordering::Acquire);
-        loop {
-            if current >= limit {
-                return None;
-            }
-            match self.count.compare_exchange_weak(
-                current,
-                current + 1,
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(InFlightGuard(Arc::clone(self))),
-                Err(observed) => current = observed,
-            }
-        }
-    }
-
-    pub(super) fn acquire_unbounded(self: &Arc<Self>) -> InFlightGuard {
-        self.count.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        InFlightGuard(Arc::clone(self))
-    }
-
-    pub(super) async fn drained(&self) {
-        loop {
-            let notified = self.drained.notified();
-            if self.count() == 0 {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
-
-pub(super) struct InFlightGuard(Arc<InFlightTracker>);
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        if self
-            .0
-            .count
-            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
-            == 1
-        {
-            self.0.drained.notify_waiters();
-        }
-    }
-}
-
 /// Extracts the HTTP request target path from the first line when complete enough to inspect
 /// routing hints without parsing headers or body in the daemon.
 fn request_path_prefix(bytes: &[u8]) -> Option<&str> {
@@ -934,32 +873,4 @@ pub(super) fn service_unavailable(
         ),
         close_after: true,
     }
-}
-
-pub(super) fn http_error_response(
-    status: u16,
-    reason: &str,
-    code: &str,
-    message: &str,
-    retry_after_secs: Option<u64>,
-    close: bool,
-) -> Vec<u8> {
-    let body = serde_json::json!({
-        "error": {
-            "message": message,
-            "type": "server_error",
-            "param": serde_json::Value::Null,
-            "code": code,
-        }
-    })
-    .to_string();
-    let retry_hdr = retry_after_secs
-        .map(|secs| format!("retry-after: {secs}\r\n"))
-        .unwrap_or_default();
-    let close_hdr = if close { "connection: close\r\n" } else { "" };
-    format!(
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n{retry_hdr}{close_hdr}content-length: {}\r\n\r\n{body}",
-        body.len(),
-    )
-    .into_bytes()
 }
