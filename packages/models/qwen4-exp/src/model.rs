@@ -789,8 +789,7 @@ impl Model for Qwen4Exp {
         // The read-out is row-wise, so it runs on the rows whose tokens are chosen.
         let rows = streams.take(batch.logits, 0)?;
         let chosen = if batch.sampling.shape().len() == 2 && batch.sampling.width() == 0 {
-            let mixer = &self.hyper_connection_mixer;
-            let (mixed, _) = mixer.mix(&mixer.norm(&rows)?)?;
+            let mixed = self.hyper_connection_mixer.norm_mix(&rows)?;
             self.lm_head.greedy_argmax_rows(&mixed)?
         } else {
             let logits = self.compute_logits(&rows)?;
@@ -855,8 +854,7 @@ impl Model for Qwen4Exp {
     /// The logits of `rows`, rows of the streams `[rows, C · H]` the forward returns, normalized
     /// and mixed by the read-out first.
     fn compute_logits(&self, rows: &Tensor) -> Result<Tensor> {
-        let mixer = &self.hyper_connection_mixer;
-        let (mixed, _) = mixer.mix(&mixer.norm(rows)?)?;
+        let mixed = self.hyper_connection_mixer.norm_mix(rows)?;
 
         self.lm_head.project(&mixed)
     }
