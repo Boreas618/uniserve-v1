@@ -148,6 +148,7 @@ def _own_slots_kernel(
     page,
     steps,
     BLOCK: tl.constexpr,  # noqa: N803
+    PDL: tl.constexpr = False,  # noqa: N803
 ):
     """Keep each stated slot where it is its token's own, else ``NO_SLOT``.
 
@@ -168,6 +169,7 @@ def _own_slots_kernel(
     ``[rows + 1]``, ``lengths`` and ``queries`` ``[rows]``, ``slots`` and
     ``owned`` ``[tokens]`` U32. Grid: ``[ceil(tokens / BLOCK), 1, 1]``.
     """
+    dependent_launch.prologue(PDL)
     t = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     inside = t < tokens
     slot = tl.load(slots_ptr + t, mask=inside, other=NO_SLOT).to(tl.int64)

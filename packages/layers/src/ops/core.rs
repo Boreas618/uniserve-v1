@@ -1139,6 +1139,83 @@ impl Op for RopeKvStage {
     }
 }
 
+/// Fused multi-layer key RMSNorm + optional RoPE (split-half or adjacent-pair) + paged KV cache
+/// write from one stacked `[tokens, layers * 2 * kv_heads, head_dim]` projection (`[K_0, V_0,
+/// K_1, V_1, ...]`) and `[layers, head_dim]` key RMSNorm weights. Unbound `cos`/`sin` select
+/// normalization without rotation.
+pub struct RopeKvWrite;
+
+pub struct RopeKvWriteArgs<'a> {
+    /// `[tokens, layers * 2 * kv_heads, head_dim]` stacked per-layer keys and values.
+    pub kv: &'a Tensor,
+    /// `[layers, head_dim]` key RMSNorm gain per layer.
+    pub key_weights: &'a Tensor,
+    pub cos: &'a Tensor,
+    pub sin: &'a Tensor,
+    pub eps: f32,
+    pub centred: bool,
+    /// Adjacent-pair (`true`) or split-half (`false`) rotation when `cos`/`sin` are bound.
+    pub interleaved: bool,
+    pub past: &'a Tensor,
+    pub present: &'a mut Tensor,
+    pub first_layer: usize,
+    pub layers: usize,
+    pub kv_heads: usize,
+}
+
+impl Op for RopeKvWrite {
+    const NAME: &'static str = "rope_kv_write";
+    type Args<'a> = RopeKvWriteArgs<'a>;
+
+    fn arguments<'a>(arguments: &'a mut RopeKvWriteArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.kv),
+            Arg::Read(arguments.key_weights),
+            Arg::read_bound(arguments.cos),
+            Arg::read_bound(arguments.sin),
+            Arg::from(arguments.eps),
+            Arg::from(usize::from(arguments.centred)),
+            Arg::from(usize::from(arguments.interleaved)),
+            Arg::Read(arguments.past),
+            Arg::Write(arguments.present),
+            Arg::from(arguments.first_layer),
+            Arg::from(arguments.layers),
+            Arg::from(arguments.kv_heads),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<RopeKvWriteArgs<'a>> {
+        let [
+            kv,
+            key_weights,
+            cos,
+            sin,
+            eps,
+            centred,
+            interleaved,
+            past,
+            present,
+            first_layer,
+            layers,
+            kv_heads,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(RopeKvWriteArgs {
+            kv: kv.read()?,
+            key_weights: key_weights.read()?,
+            cos: cos.bound()?,
+            sin: sin.bound()?,
+            eps: eps.float()?,
+            centred: centred.integer::<u64>()? != 0,
+            interleaved: interleaved.integer::<u64>()? != 0,
+            past: past.read()?,
+            present: present.write()?,
+            first_layer: first_layer.integer()?,
+            layers: layers.integer()?,
+            kv_heads: kv_heads.integer()?,
+        })
+    }
+}
+
 /// Fused attention output un-staging (matching [`RopeKvStage`]) + sigmoid gating `attended * sigmoid(gate)`.
 pub struct GatedScatter;
 

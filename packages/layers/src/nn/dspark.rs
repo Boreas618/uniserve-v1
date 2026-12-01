@@ -38,20 +38,21 @@
 
 use std::ops::Range;
 
+use evoserve::checkpoint::Selection;
 use evoserve::model::Proposal;
 use evoserve::progress::Drafting;
 use serde::Deserialize;
 
 use super::layers::{
     AR_ADD_RMS_NORM_STAGING, Attention, Embedding, Head, Heads, Linear, Mlp, Partial, Placement,
-    RmsNorm, Rotary, attention_context, symmetric_staging_or_temp,
+    RmsNorm, Rotary, attention_context, kv_split, symmetric_staging_or_temp,
 };
 use crate::ops::{
     AllReduceArgmax, AllReduceArgmaxArgs, BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs,
-    KEYS, LocalArgmax, LocalArgmaxArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovChain, MarkovChainArgs,
-    MarkovCorrect,
-    MarkovCorrectArgs, MarkovSample, MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs,
-    ReduceArgmax, ReduceArgmaxArgs, TensorExt, VocabUnpad, VocabUnpadArgs, concat,
+    KEYS, LocalArgmax, LocalArgmaxArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovChain,
+    MarkovChainArgs, MarkovCorrect, MarkovCorrectArgs, MarkovSample, MarkovSampleArgs,
+    MarkovShardDraw, MarkovShardDrawArgs, ReduceArgmax, ReduceArgmaxArgs, RopeKvWrite,
+    RopeKvWriteArgs, TensorExt, VocabUnpad, VocabUnpadArgs, concat,
 };
 use crate::prelude::*;
 use crate::quantization::Quantization;
@@ -566,6 +567,11 @@ pub struct Drafter {
     /// The ranks `fc`'s output features are split over.
     fc_ranks: usize,
     hidden_norm: RmsNorm,
+    /// Stacked `[layers * 2 * local_kv_width, hidden]` projection (`[K_0, V_0, ...]`) and
+    /// `[layers, head_dim]` key RMSNorm gains so context-entry KV writes across all draft layers
+    /// run in one GEMM and one multi-layer PDL kernel.
+    context_kv: Option<Linear>,
+    context_k_weights: Option<Tensor>,
     layers: Vec<DraftLayer>,
     norm: RmsNorm,
     markov: Markov,
@@ -659,6 +665,29 @@ impl Drafter {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let (context_kv, context_k_weights) = if config.num_hidden_layers > 1 {
+            let kv = kv_split(mesh.tensor, heads.heads, heads.kv_heads)?;
+            let kv_width = heads.kv_heads * heads.head_dim;
+            let kv_rows = [kv.range(kv_width)];
+            let mut kv_modules: Vec<(Weights<'_>, &[Range<usize>])> =
+                Vec::with_capacity(config.num_hidden_layers * 2);
+            let whole: Selection<'_> = &[];
+            let mut k_norm_parts: Vec<(Weights<'_>, Selection<'_>)> =
+                Vec::with_capacity(config.num_hidden_layers);
+            for index in 0..config.num_hidden_layers {
+                let attn = weights.at("layers").at(index).at("self_attn");
+                kv_modules.push((attn.at("k_proj"), &kv_rows[..]));
+                kv_modules.push((attn.at("v_proj"), &kv_rows[..]));
+                k_norm_parts.push((attn.at("k_norm").at("weight"), whole));
+            }
+            let stacked_kv = Linear::concat(&Quantization::DENSE, hidden, &kv_modules)?;
+            let stacked_k_norm =
+                Weights::concat(&[config.num_hidden_layers * heads.head_dim], &k_norm_parts)?
+                    .reshape(&[config.num_hidden_layers, heads.head_dim])?;
+            (Some(stacked_kv), Some(stacked_k_norm))
+        } else {
+            (None, None)
+        };
         let targets = &config.dflash_config.target_layer_ids;
         let markov = weights.at("markov_head");
 
@@ -674,6 +703,8 @@ impl Drafter {
             )?,
             fc_ranks: mesh.tensor.parts.max(1) as usize,
             hidden_norm: RmsNorm::new(weights.at("hidden_norm"), hidden, eps)?,
+            context_kv,
+            context_k_weights,
             layers,
             norm: RmsNorm::new(weights.at("norm"), hidden, eps)?,
             // SGLang adds a BF16 bias to the BF16 base logits of a BF16 head and keeps their sum
@@ -742,13 +773,43 @@ impl Drafter {
 
         // 1. Each position's context entry: the projection of the target's states, gathered
         //    across the tensor axis and RMS-normalized in one fused NVSwitch kernel, then written
-        //    as each layer's keys and values at the position's own slot.
+        //    as every layer's keys and values at the position's own slot.
         let entries = self.project_and_norm(step.captured)?;
         let (cos, sin) = self.rotary.forward(step.positions)?;
-        for (index, layer) in self.layers.iter().enumerate() {
-            layer
-                .attention
-                .write(&entries, Some((&cos, &sin)), context, index)?;
+        if let (Some(context_kv), Some(context_k_weights), Some(first)) = (
+            &self.context_kv,
+            &self.context_k_weights,
+            self.layers.first(),
+        ) {
+            let entry_tokens = entries.len();
+            let kv_heads = first.attention.kv_heads();
+            let head_dim = first.attention.head_dim();
+            let kv = context_kv.forward(&entries)?.reshape(&[
+                entry_tokens,
+                self.layers.len() * 2 * kv_heads,
+                head_dim,
+            ])?;
+            let (past, present) = context.split();
+            call::<RopeKvWrite>(RopeKvWriteArgs {
+                kv: &kv,
+                key_weights: context_k_weights,
+                cos: &cos,
+                sin: &sin,
+                eps: first.attention.key_norm_eps(),
+                centred: first.attention.key_norm_is_centred(),
+                interleaved: first.attention.rotation_is_pairs(),
+                past,
+                present,
+                first_layer: 0,
+                layers: self.layers.len(),
+                kv_heads,
+            })?;
+        } else {
+            for (index, layer) in self.layers.iter().enumerate() {
+                layer
+                    .attention
+                    .write(&entries, Some((&cos, &sin)), context, index)?;
+            }
         }
         drop((entries, cos, sin));
 
