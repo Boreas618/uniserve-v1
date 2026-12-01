@@ -54,6 +54,7 @@
 mod arena;
 mod blocks;
 pub(crate) mod host;
+pub(crate) mod host_pages;
 pub(crate) mod info;
 pub mod layout;
 pub mod segments;
@@ -74,6 +75,7 @@ pub use self::arena::View;
 pub(crate) use self::arena::{Extent, SplitRelease, SplitRestore};
 pub use self::blocks::Blocks;
 use self::host::HostTier;
+use self::host_pages::HostParts;
 pub use self::layout::{CacheLayout, Stored};
 pub(crate) use self::segments::PlaneSegment;
 pub use self::step::StepCounts;
@@ -84,7 +86,6 @@ use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 use crate::memory::client::StorageClient;
 use crate::memory::exclusive::{CachePlaneRun, ExclusiveStorage};
-use crate::memory::host_pages::HostParts;
 use crate::memory::tables::{BlockTables, Change};
 
 /// The bytes the trtllm-gen paged-attention kernel takes as its workspace: what

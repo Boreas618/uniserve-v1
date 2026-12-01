@@ -12,7 +12,6 @@
 //! | [`context`] | The layout of the contexts a model declares, as the base derives it: what backs each one ([`Backing`](context::Backing)) and the fields of an overwritten context's layers |
 //! | [`client`] | [`StorageClient`](client::StorageClient): the rank's connection to the Storage Server, the exclusive storages it takes there and its share of each GPU's quota |
 //! | [`exclusive`] | [`ExclusiveStorage`](exclusive::ExclusiveStorage): how an owner takes exclusive storage, at the server or local to the process |
-//! | [`host_pages`] | [`HostPart`](host_pages::HostPart): a rank's mapping of its part of one host region |
 //! | [`division`] | How a GPU's quota is divided when a rank starts: the weights, the runners' regions, the storages sized by request slots, and the cache's units from what remains |
 //! | [`graph_pool`] | [`GraphPool`](graph_pool::GraphPool): the runners' regions and the resident pool of one device, mapped at fixed addresses and reserved in the GPU's quota |
 //! | [`weights`] | [`WeightStore`](weights::WeightStore): the retained weights of one device, which `nn::WeightLoader` publishes to and maps from |
@@ -51,12 +50,10 @@
 pub(crate) mod allocation;
 pub mod client;
 pub mod context;
-pub(crate) mod convert;
 pub(crate) mod derive;
 pub mod division;
 pub mod exclusive;
 pub mod graph_pool;
-pub(crate) mod host_pages;
 pub(crate) mod manifest;
 pub mod offload;
 pub mod pool;
