@@ -43,6 +43,29 @@ operator! {
 }
 
 operator! {
+    /// The whole greedy Markov chain over `depths` depths, reduced over the ranks of `axis`:
+    /// `drafts` `[rows, depths]` U32, row `r`'s draft at depth `d` the largest corrected logit
+    /// over every rank's shard (the lowest token among equals) with depth `d − 1`'s draft (the
+    /// row's anchor in `anchors` `[rows]` U32 at depth 0) as the previous token, as `depths`
+    /// [`MarkovArgmax`] steps each followed by a reduction of their pairs over `axis` compute it.
+    /// `ranks` is the ranks of `axis` the vocabulary is split over; the other operands are
+    /// [`MarkovArgmax`]'s.
+    MarkovChain, MarkovChainArgs = "markov_chain" {
+        axis: integer,
+        embed: read,
+        anchors: read,
+        head: read,
+        base: read,
+        drafts: write,
+        columns: integer,
+        first: integer,
+        depths: integer,
+        ranks: integer,
+        rounded: integer,
+    }
+}
+
+operator! {
     /// One depth's corrected logits on the rank's shard, `out` `[rows, stride]` F32: the shard's
     /// `columns` held columns, then `-inf` up to `stride`. `rounded` is 1 for a BF16 step and 0
     /// for an FP32 one; the other operands are [`MarkovArgmax`]'s.

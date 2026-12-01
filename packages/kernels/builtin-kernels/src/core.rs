@@ -25,7 +25,7 @@ use crate::triton::{
 
 /// Whether the device executes the multimem instructions of a multicast all-reduce: compute
 /// capability 9.0 (Hopper) and later. Otherwise a reduction takes the communicator's path.
-fn multicast_capable() -> Result<bool> {
+pub(crate) fn multicast_capable() -> Result<bool> {
     Ok(compute::properties()?.capability >= (9, 0))
 }
 
@@ -33,16 +33,16 @@ fn multicast_capable() -> Result<bool> {
 /// every rank's memory and of the rank's own its layout takes (the module's `kRegionBytes` and
 /// `kLocalBytes`), zero-filled. Each module reserves a buffer of its own, so no two modules share
 /// memory or barrier counters.
-struct Buffer {
-    name: &'static str,
-    bytes: usize,
-    local_bytes: usize,
+pub(crate) struct Buffer {
+    pub(crate) name: &'static str,
+    pub(crate) bytes: usize,
+    pub(crate) local_bytes: usize,
 }
 
 impl Buffer {
     /// The buffer on `axis` (`collective::symmetric`), `None` where the axis has no symmetric
     /// buffers.
-    fn reserve(&self, axis: Axis) -> Result<Option<collective::Symmetric>> {
+    pub(crate) fn reserve(&self, axis: Axis) -> Result<Option<collective::Symmetric>> {
         collective::symmetric(
             axis,
             self.name,
@@ -249,6 +249,7 @@ const ALL_REDUCE_ARGMAX_SOURCE: Source = Source::Cuda {
         evoserve::kernel_file!("build.py", "collective/all_reduce_argmax_build.py"),
         evoserve::kernel_file!("all_reduce_argmax.cu", "collective/all_reduce_argmax.cu"),
         evoserve::kernel_file!("all_reduce_argmax.h", "collective/all_reduce_argmax.h"),
+        evoserve::kernel_file!("lamport.cuh", "collective/lamport.cuh"),
     ],
     module: "build",
 };

@@ -48,7 +48,8 @@ use super::layers::{
 };
 use crate::ops::{
     AllReduceArgmax, AllReduceArgmaxArgs, BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs,
-    KEYS, LocalArgmax, LocalArgmaxArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovCorrect,
+    KEYS, LocalArgmax, LocalArgmaxArgs, MarkovArgmax, MarkovArgmaxArgs, MarkovChain, MarkovChainArgs,
+    MarkovCorrect,
     MarkovCorrectArgs, MarkovSample, MarkovSampleArgs, MarkovShardDraw, MarkovShardDrawArgs,
     ReduceArgmax, ReduceArgmaxArgs, TensorExt, VocabUnpad, VocabUnpadArgs, concat,
 };
@@ -183,6 +184,34 @@ impl Markov {
             }
             drafts.push(reduce(&best)?);
         }
+        Ok(drafts)
+    }
+
+    /// The greedy chain over `depths` depths reduced over the tensor axis, as [`Markov::greedy`]
+    /// with [`reduce_best`] computes it, in one operator: `[rows, depths]` U32, row `r`'s draft
+    /// at depth `d` at `[r, d]`. On Blackwell NVSwitch it is one kernel a rank for every depth
+    /// and every reduction (`MarkovChain`).
+    ///
+    /// `base` and `anchors` are [`Markov::greedy`]'s.
+    ///
+    /// # Errors
+    ///
+    /// Any failure of the chain's operator.
+    pub fn chain(&self, base: &Tensor, anchors: &Tensor, depths: usize) -> Result<Tensor> {
+        let mut drafts = Tensor::temporary(&[anchors.len(), depths], DType::U32);
+        call::<MarkovChain>(MarkovChainArgs {
+            axis: Axis::Tensor.code() as usize,
+            embed: &self.embed,
+            anchors,
+            head: &self.head,
+            base,
+            drafts: &mut drafts,
+            columns: self.shard.len(),
+            first: self.shard.start,
+            depths,
+            ranks: self.ranks,
+            rounded: usize::from(self.step == DType::Bf16),
+        })?;
         Ok(drafts)
     }
 
@@ -857,26 +886,34 @@ impl Drafter {
         // so without kept distributions the sampled draw equals the fused greedy argmax.
         let all_greedy =
             step.parameters.shape().len() == 2 && step.parameters.width() == 0;
-        let drafts = match (sampled, distributions.as_mut()) {
+        // A chain of `[rows]` drafts a depth, as the sampled chains return them, as the
+        // `[rows, width]` proposal; the greedy chain returns that layout itself.
+        let by_row = |drafts: Vec<Tensor>| -> Result<Tensor> {
+            let columns = drafts
+                .iter()
+                .map(|column| column.reshape(&[rows, 1]))
+                .collect::<Result<Vec<_>>>()?;
+            concat(&columns.iter().collect::<Vec<_>>(), 1)
+        };
+        let tokens = match (sampled, distributions.as_mut()) {
             // The verifications read the distributions: drawn from the whole logits.
-            (true, Some(kept)) => {
-                self.markov
-                    .sample(&base, &anchors, (&temperatures, &uniforms), Some(kept))?
-            }
-            (true, None) if all_greedy => self.markov.greedy(&base, &anchors, width, reduce)?,
-            (true, None) => {
-                self.markov
-                    .draw(&base, &anchors, (&temperatures, &uniforms), reduce)?
-            }
-            (false, _) => self.markov.greedy(&base, &anchors, width, reduce)?,
+            (true, Some(kept)) => by_row(self.markov.sample(
+                &base,
+                &anchors,
+                (&temperatures, &uniforms),
+                Some(kept),
+            )?)?,
+            (true, None) if all_greedy => self.markov.chain(&base, &anchors, width)?,
+            (true, None) => by_row(self.markov.draw(
+                &base,
+                &anchors,
+                (&temperatures, &uniforms),
+                reduce,
+            )?)?,
+            (false, _) => self.markov.chain(&base, &anchors, width)?,
         };
         drop((base, anchors, temperatures, uniforms));
 
-        let columns = drafts
-            .iter()
-            .map(|column| column.reshape(&[rows, 1]))
-            .collect::<Result<Vec<_>>>()?;
-        let tokens = concat(&columns.iter().collect::<Vec<_>>(), 1)?;
         let proposal = Proposal::new(tokens, parents);
         Ok(match distributions {
             Some(distributions) => proposal.drawn_from(distributions),
