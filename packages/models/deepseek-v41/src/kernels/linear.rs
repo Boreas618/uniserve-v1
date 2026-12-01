@@ -621,10 +621,47 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         }
 
         // Small-batch (`rows <= 16`, BS=1..4) grouped `wo_a` (`groups=2, N=1024, K=4096`):
-        // zero-TMEM single-launch `CpAsyncMxFp8WarpSplitK` (`op=5`, `OUTPUT_TILE=32`, inline
-        // 32-col warp MXFP8 quant) eliminates 16-way FP32 partials and `linear_sum_quant_sm100`.
+        // single-kernel `cluster=(1,1,8)` DSMEM split-K=8 MXFP8 `tcgen05` + inline quant (`op=12`,
+        // 128 CTAs in 1 wave, 4 K-slabs/CTA, 0 reuse, 0 partials, 0-bit exact vs `op=5`) when
+        // `groups * (columns / 128) * 8 <= sms`, falling back to `CpAsyncMxFp8WarpSplitK` (`op=5`).
         let a_pitch = a.codes.width();
         let s_pitch = a.a_scale.width();
+        let sms = device_sms()?;
+        if rows <= 16
+            && !swizzle_scales
+            && depth >= 1024
+            && depth.is_multiple_of(1024)
+            && columns >= 128
+            && columns.is_multiple_of(128)
+            && a_pitch.is_multiple_of(128)
+            && out_pitch.is_multiple_of(32)
+            && a.groups * (columns / 128) * 8 <= sms
+        {
+            let bm = if rows <= 8 { 8i64 } else { 16i64 };
+            let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+            let mut args = vec![
+                Arg::Read(a.codes),
+                Arg::Read(a.a_scale),
+                Arg::Read(a.weight),
+                Arg::Read(a.scale),
+                Arg::Write(a.out_codes),
+                Arg::Write(a.out_scales),
+                Arg::from(0i64),
+                Arg::from(rows),
+                Arg::from(columns),
+                Arg::from(depth),
+                Arg::from(a_pitch),
+                Arg::from(s_pitch),
+                Arg::from(out_pitch),
+                Arg::from(a.groups),
+                Arg::from(8i64),
+                Arg::from(depth / 8),
+                Arg::from(bm),
+                Arg::from(0i64),
+                Arg::from(12i64),
+            ];
+            return compute::launch(&module, Grid::linear(1), &mut args);
+        }
         if rows <= 16
             && !swizzle_scales
             && depth.is_multiple_of(512)
@@ -656,8 +693,6 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             ];
             return compute::launch(&module, Grid::linear(1), &mut args);
         }
-
-        let sms = device_sms()?;
         let bm = if rows <= 8 {
             8usize
         } else if rows <= 16 {
@@ -1101,9 +1136,61 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
     }
 }
 
+operator! {
+    /// Low-latency `wq_b` (`rows <= 8`, `depth == 1280`) with bit-exact q-LoRA RMSNorm + per-32
+    /// MXFP8 quantization fused directly into the WarpSplitK kernel (`op=14`).
+    BlockLinearQNorm, BlockLinearQNormArgs = "block_linear_qnorm" {
+        q_kv: read,
+        q_norm: read,
+        weight: read,
+        scale: read,
+        out: write,
+        eps: float,
+    }
+}
+
+struct BlockLinearQNormKernel;
+
+impl Kernel<BlockLinearQNorm> for BlockLinearQNormKernel {
+    fn launch(&self, a: BlockLinearQNormArgs<'_>) -> Result<()> {
+        let rows = a.q_kv.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let columns = a.out.width();
+        let depth = a.q_norm.len();
+        let a_pitch = a.q_kv.width();
+        let out_pitch = a.out.width();
+        let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+        let mut args = vec![
+            Arg::Read(a.q_kv),
+            Arg::Read(a.q_norm),
+            Arg::Read(a.weight),
+            Arg::Read(a.scale),
+            Arg::Write(&mut *a.out),
+            Arg::from(0i64),
+            Arg::from(0i64),
+            Arg::from(rows),
+            Arg::from(columns),
+            Arg::from(depth),
+            Arg::from(a_pitch),
+            Arg::from(0i64),
+            Arg::from(out_pitch),
+            Arg::from(1i64),
+            Arg::from(1i64),
+            Arg::from(a.eps.to_bits() as i64),
+            Arg::from(8i64),
+            Arg::from(0i64),
+            Arg::from(14i64),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut args)
+    }
+}
+
 pub(super) fn register() {
     register::kernel::<Quantize>("", QuantizeKernel);
     register::kernel::<BlockLinear>("", BlockLinearKernel);
+    register::kernel::<BlockLinearQNorm>("", BlockLinearQNormKernel);
     register::kernel::<BlockLinearPublish>("", BlockLinearPublishKernel);
     register::kernel::<BlockLinearQuant>("", BlockLinearQuantKernel);
     register::kernel::<Bf16Linear>("", Bf16LinearKernel);
