@@ -224,7 +224,16 @@ int hyper(Call* call, cudaStream_t stream) {
         }
         return 0;
     case EVOSERVE_SPARSE_HYPER_LOW:
-        if (call->hc_normed != nullptr && call->hc_down != nullptr) {
+        if (call->hc_normed != nullptr && call->hc_down != nullptr && rows <= 16) {
+            constexpr int K_SPLITS = 10;
+            dim3 grid((HC_DOWN_ROWS + 15) / 16, K_SPLITS, 1);
+            CHECKED(launch(hc_down_splitk_kernel<K_SPLITS, 16>, grid, dim3(256), 0, stream, false,
+                true, as<bf16>(call->hc_normed), as<bf16>(call->hc_down),
+                as<float>(call->hc_product), rows));
+            CHECKED(launch(hc_low_reduce_kernel<K_SPLITS>, dim3(rows), dim3(160), 0, stream, false,
+                true, as<float>(call->hc_product), as<bf16>(call->hc_low),
+                as<bf16>(call->hc_injection), rows));
+        } else if (call->hc_normed != nullptr && call->hc_down != nullptr) {
             constexpr int HC_K = HC * H;
             const int bn = rows <= 32 ? 32 : 64;
             const int k_splits = (rows > 64 && rows <= 128) ? 20 : 16;
