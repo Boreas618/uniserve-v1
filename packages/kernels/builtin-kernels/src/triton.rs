@@ -304,7 +304,7 @@ pub(crate) fn use_small_bf16_gemv(m: usize, n: usize, k: usize) -> bool {
     if n <= 1024 {
         weight_elems <= 4_194_304 || (m == 1 && weight_elems <= 8_388_608)
     } else {
-        m == 1 && n <= 4096 && k <= 512
+        m == 1 && n <= 4096 && (k <= 512 || (k >= 2048 && weight_elems <= 16_777_216))
     }
 }
 
