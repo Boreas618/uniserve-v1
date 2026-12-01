@@ -1464,14 +1464,25 @@ impl Scheduler {
                 held,
             } => {
                 let read = service::span::now();
-                let inputs = self.inputs();
-                self.schedule.serve(inputs);
-                let owners = &self.owners_index();
-                let answers = self
-                    .allocator
-                    .answer((question, migrate), &demands, held, |owner| {
-                        owners.get(&owner).copied()
-                    });
+                // Built-in `slab` never moves pages on an empty periodic `migrate(&[])`, so avoid
+                // snapshotting all request records and indexing owners on every step completion.
+                let answers = if migrate && demands.is_empty() && self.allocator.uses_builtin() {
+                    self.allocator
+                        .answer((question, true), &demands, held, |_| None)
+                } else {
+                    let inputs = self.inputs();
+                    self.schedule.serve(inputs);
+                    if demands.is_empty() {
+                        self.allocator
+                            .answer((question, migrate), &demands, held, |_| None)
+                    } else {
+                        let owners = &self.owners_index();
+                        self.allocator
+                            .answer((question, migrate), &demands, held, |owner| {
+                                owners.get(&owner).copied()
+                            })
+                    }
+                };
                 super::spans::answered(question, &demands, read);
                 answers
             }
