@@ -110,6 +110,9 @@ __device__ __forceinline__ void gpu_mc_barrier(
                          : "=l"(v)
                          : "l"(local_flag)
                          : "memory");
+            if (v == 0xffffffffffffffffULL) {
+                *gpu_done = v;
+            }
         }
     }
     __syncthreads();
@@ -1866,6 +1869,550 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
+// Wide (`2048 < hidden <= 8192`) 1024-thread helpers for Ergo-DSpark and other wide-hidden models.
+// All narrow (`hidden <= 2048`) kernels above remain unchanged.
+namespace {
+
+constexpr int kWideThreads = 1024;
+constexpr int kWideWarps = kWideThreads / 32;  // 32 warps (1 CTA/SM)
+
+__device__ __forceinline__ float block_reduce_sum_w32(float val, float* slot, int warp, int lane) {
+    const float w = warp_reduce_sum_f32(val);
+    if (lane == 0) {
+        slot[warp] = w;
+    }
+    __syncthreads();
+    float total = slot[lane];
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        total += __shfl_xor_sync(0xffffffffu, total, offset);
+    }
+    return total;
+}
+
+template <int NRanks>
+__device__ __forceinline__ void clear_lamport_peers_w32(
+    uint4* uc_clear,
+    int32_t rank,
+    int64_t kLaneU4,
+    int64_t clear_n_u4,
+    int32_t bid,
+    int32_t tid,
+    int32_t grid_x) {
+    const int64_t cstride = static_cast<int64_t>(grid_x) * kWideThreads;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const uint64_t nz64 = 0x8000800080008000ULL;
+    const int64_t clear_n_u8 = clear_n_u4 >> 1;
+    for (int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid; v < clear_n_u8; v += cstride) {
+        #pragma unroll 1
+        for (int i = 0; i < NRanks - 1; ++i) {
+            const int pr = (rank + 1 + i) & (NRanks - 1);
+            uint4* p = uc_clear + static_cast<int64_t>(pr) * kLaneU4 + (v << 1);
+            asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
+                         :: "l"(p), "l"(nz64)
+                         : "memory");
+        }
+    }
+    if ((clear_n_u4 & 1LL) != 0LL && bid == 0 && tid == 0) {
+        const uint32_t nz = 0x80008000u;
+        const int64_t last = clear_n_u4 - 1;
+        #pragma unroll 1
+        for (int i = 0; i < NRanks - 1; ++i) {
+            const int pr = (rank + 1 + i) & (NRanks - 1);
+            uint4* p = uc_clear + static_cast<int64_t>(pr) * kLaneU4 + last;
+            asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%1,%1,%1};"
+                         :: "l"(p), "r"(nz)
+                         : "memory");
+        }
+    }
+#else
+    const uint32_t nz = 0x80008000u;
+    for (int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid; v < clear_n_u4; v += cstride) {
+        #pragma unroll
+        for (int i = 0; i < NRanks - 1; ++i) {
+            const int pr = (rank + 1 + i) & (NRanks - 1);
+            uint4* p = uc_clear + static_cast<int64_t>(pr) * kLaneU4 + v;
+            asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%1,%1,%1};"
+                         :: "l"(p), "r"(nz)
+                         : "memory");
+        }
+    }
+#endif
+}
+
+// Zero-barrier 3-ring Multimem Lamport BF16 All-Reduce + AddRmsNorm for wide hidden
+// (`2048 < hidden <= 8192`, `rows <= grid`, `NRanks * bytes <= 8 MiB`).
+// 1024 threads/CTA (1 uint4/thread, 0 dynamic SMEM -> full PDL co-residency, 0 spills).
+template <int NRanks>
+__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_lamport_wide_bf16(
+    const void* src_ptr,
+    void* residual_ptr,
+    const void* __restrict__ weight_ptr,
+    void* out_ptr,
+    void* uc_lamport_base,
+    void* mc_lamport_base,
+    uint64_t* mc_init_flag,
+    uint64_t* uc_init_flag,
+    uint64_t* lstate,
+    int64_t rank,
+    int64_t rows,
+    int64_t hidden,
+    float eps,
+    int32_t centred,
+    int32_t arrival_stride) {
+    constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
+    constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
+
+    const int32_t bid = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t row_u4 = static_cast<int32_t>(hidden >> 3);
+    const int64_t n_u4 = rows * static_cast<int64_t>(row_u4);
+    const bool active = (bid < rows) && (tid < row_u4);
+    const int64_t idx = static_cast<int64_t>(bid) * row_u4 + tid;
+
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(weight_ptr);
+    const uint4 wv = active ? __ldg(w_u4 + tid) : make_uint4(0u, 0u, 0u, 0u);
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    const uint64_t arrive_inc =
+        (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
+                   : 1ULL;
+
+    uint64_t init_done, seq;
+    asm volatile("ld.relaxed.gpu.global.v2.u64 {%0, %1}, [%2];"
+                 : "=l"(init_done), "=l"(seq)
+                 : "l"(lstate + 0));
+    if (init_done == 0ULL) {
+        const int64_t fill_u4 = (3LL * kSlotBytes) >> 4;
+        const int64_t fstride = static_cast<int64_t>(gridDim.x) * kWideThreads;
+        const uint32_t nz = 0x80008000u;
+        uint4* base4 = reinterpret_cast<uint4*>(uc_lamport_base);
+        for (int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid; v < fill_u4; v += fstride) {
+            uint4* p = base4 + v;
+            asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%2,%3,%4};"
+                         :: "l"(p), "r"(nz), "r"(nz), "r"(nz), "r"(nz)
+                         : "memory");
+        }
+        gpu_mc_barrier(
+            lstate + 3,
+            lstate + 4,
+            mc_init_flag,
+            uc_init_flag,
+            lstate + 0,
+            1ULL,
+            arrive_inc,
+            static_cast<uint64_t>(arrival_stride),
+            static_cast<uint64_t>(NRanks));
+        asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
+    }
+
+    const int slot = static_cast<int>(seq % 3ULL);
+    const int clear_slot = (slot == 0) ? 2 : (slot - 1);
+    uint4* mc_slot = reinterpret_cast<uint4*>(
+        static_cast<char*>(mc_lamport_base) + static_cast<int64_t>(slot) * kSlotBytes);
+    uint4* uc_slot = reinterpret_cast<uint4*>(
+        static_cast<char*>(uc_lamport_base) + static_cast<int64_t>(slot) * kSlotBytes);
+    uint4* uc_clear = reinterpret_cast<uint4*>(
+        static_cast<char*>(uc_lamport_base) + static_cast<int64_t>(clear_slot) * kSlotBytes);
+
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(src_ptr);
+    uint4* res_u4 = reinterpret_cast<uint4*>(residual_ptr);
+    uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
+
+    uint4 x_self_raw = make_uint4(0u, 0u, 0u, 0u);
+    if (active) {
+        x_self_raw = src_u4[idx];
+        const uint4 x_send = scrub_neg_zero_u4(x_self_raw);
+        uint4* dst_mc = mc_slot + rank * kLaneU4 + idx;
+        asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                     :: "l"(dst_mc), "r"(x_send.x), "r"(x_send.y), "r"(x_send.z), "r"(x_send.w)
+                     : "memory");
+    }
+
+    // Overlap residual read and prior-ring 256-bit clears with NVSwitch flight.
+    const bool distinct_res = (src_ptr != residual_ptr);
+    const uint4 rv = (active && distinct_res) ? res_u4[idx] : x_self_raw;
+
+    uint64_t clear_n_u4_raw;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+                 : "=l"(clear_n_u4_raw)
+                 : "l"(lstate + 5 + clear_slot));
+    const int64_t clear_n_u4 = static_cast<int64_t>(clear_n_u4_raw);
+    const int32_t rank32 = static_cast<int32_t>(rank);
+    if (clear_n_u4 > 0) {
+        clear_lamport_peers_w32<NRanks>(
+            uc_clear, rank32, kLaneU4, clear_n_u4, bid, tid, static_cast<int32_t>(gridDim.x));
+    }
+
+    float c[8];
+    float ss = 0.0f;
+    if (active) {
+        const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&x_self_raw);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 vf = __bfloat1622float2(s2[i]);
+            c[2 * i + 0] = vf.x;
+            c[2 * i + 1] = vf.y;
+        }
+        uint32_t pending = (1u << (NRanks - 1)) - 1u;
+        while (pending != 0u) {
+            #pragma unroll
+            for (int i = 0; i < NRanks - 1; ++i) {
+                if ((pending & (1u << i)) != 0u) {
+                    const int pr = (rank32 + 1 + i) & (NRanks - 1);
+                    const uint4* p = uc_slot + static_cast<int64_t>(pr) * kLaneU4 + idx;
+                    uint32_t a, b, c0, d;
+                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                                 : "=r"(a), "=r"(b), "=r"(c0), "=r"(d)
+                                 : "l"(p));
+                    const uint4 v = make_uint4(a, b, c0, d);
+                    if (!has_neg_zero_u4(v)) {
+                        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+                        #pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const float2 pf = __bfloat1622float2(p2[j]);
+                            c[2 * j + 0] += pf.x;
+                            c[2 * j + 1] += pf.y;
+                        }
+                        pending &= ~(1u << i);
+                    }
+                }
+            }
+        }
+        const __nv_bfloat162* r2 = reinterpret_cast<const __nv_bfloat162*>(&rv);
+        uint4 new_r;
+        __nv_bfloat162* nr2 = reinterpret_cast<__nv_bfloat162*>(&new_r);
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 rf = __bfloat1622float2(r2[i]);
+            c[2 * i + 0] += rf.x;
+            c[2 * i + 1] += rf.y;
+            ss = fmaf(c[2 * i + 0], c[2 * i + 0], ss);
+            ss = fmaf(c[2 * i + 1], c[2 * i + 1], ss);
+            nr2[i] = __floats2bfloat162_rn(c[2 * i + 0], c[2 * i + 1]);
+        }
+        res_u4[idx] = new_r;
+    }
+
+    __shared__ float s_warp[kWideWarps];
+    const float inv_hidden = 1.0f / static_cast<float>(hidden);
+    const float inv_rms = rsqrtf(
+        block_reduce_sum_w32(ss, s_warp, tid >> 5, tid & 31) * inv_hidden + eps);
+
+    uint64_t arrive_prev = 0ULL;
+    if (tid == 0) {
+        asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], %2;"
+                     : "=l"(arrive_prev)
+                     : "l"(lstate + 2), "l"(arrive_inc)
+                     : "memory");
+    }
+    if (active) {
+        uint4 ov;
+        ov.x = norm_scale_bf16x2(c[0], c[1], wv.x, inv_rms, centred);
+        ov.y = norm_scale_bf16x2(c[2], c[3], wv.y, inv_rms, centred);
+        ov.z = norm_scale_bf16x2(c[4], c[5], wv.z, inv_rms, centred);
+        ov.w = norm_scale_bf16x2(c[6], c[7], wv.w, inv_rms, centred);
+        out_u4[idx] = ov;
+    }
+    if (tid == 0 && arrive_prev + arrive_inc == (seq + 1ULL) * static_cast<uint64_t>(arrival_stride)) {
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                     :: "l"(lstate + 5 + slot), "l"(static_cast<uint64_t>(n_u4))
+                     : "memory");
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                     :: "l"(lstate + 1), "l"(seq + 1ULL)
+                     : "memory");
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+__device__ __forceinline__ void gpu_mc_barrier_cta0_w32(
+    uint64_t* local_arrive,
+    uint64_t* gpu_done,
+    uint64_t* mc_flag,
+    uint64_t* local_flag,
+    uint64_t target_arrive,
+    uint64_t target_flag) {
+    if (threadIdx.x == 0) {
+        if (blockIdx.x == 0) {
+            asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                         :: "l"(local_arrive), "l"(target_arrive)
+                         : "memory");
+            asm volatile("multimem.red.release.sys.global.add.u64 [%0], 1;"
+                         :: "l"(mc_flag)
+                         : "memory");
+            uint64_t v = 0;
+            do {
+                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                             : "=l"(v)
+                             : "l"(local_flag)
+                             : "memory");
+            } while (v < target_flag);
+            asm volatile("st.release.gpu.global.u64 [%0], %1;"
+                         :: "l"(gpu_done), "l"(target_flag)
+                         : "memory");
+        } else {
+            uint64_t d = 0;
+            do {
+                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+                             : "=l"(d)
+                             : "l"(gpu_done)
+                             : "memory");
+            } while (d < target_flag);
+            uint64_t v = 0;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(v)
+                         : "l"(local_flag)
+                         : "memory");
+            if (v == 0xffffffffffffffffULL) {
+                *gpu_done = v;
+            }
+        }
+    }
+    __syncthreads();
+}
+
+__device__ __forceinline__ void gpu_mc_barrier_subset_w32(
+    uint64_t* local_arrive,
+    uint64_t* gpu_done,
+    uint64_t* mc_flag,
+    uint64_t* local_flag,
+    int32_t act,
+    uint64_t arrive_inc,
+    uint64_t target_arrive,
+    uint64_t target_flag) {
+    if (static_cast<int32_t>(blockIdx.x) < act) {
+        gpu_mc_barrier(
+            local_arrive, gpu_done, mc_flag, local_flag, nullptr, 0ULL,
+            arrive_inc, target_arrive, target_flag);
+    } else {
+        if (threadIdx.x == 0) {
+            uint64_t d = 0;
+            do {
+                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+                             : "=l"(d)
+                             : "l"(gpu_done)
+                             : "memory");
+            } while (d < target_flag);
+            uint64_t v = 0;
+            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
+                         : "=l"(v)
+                         : "l"(local_flag)
+                         : "memory");
+            if (v == 0xffffffffffffffffULL) {
+                *gpu_done = v;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+__device__ __forceinline__ void twoshot_reduce_broadcast_w32(
+    uint32_t* m,
+    int64_t r_base,
+    int64_t r_end,
+    int32_t bid,
+    int32_t tid,
+    int32_t act) {
+    if (bid >= act) {
+        return;
+    }
+    const int64_t stride = static_cast<int64_t>(act) * kWideThreads;
+    for (int64_t v = r_base + static_cast<int64_t>(bid) * kWideThreads + tid; v < r_end; v += stride) {
+        uint32_t* p0 = m + v * 4;
+        uint32_t a0, b0, c0, d0;
+        asm volatile("multimem.ld_reduce.relaxed.sys.global.add.v4.bf16x2 {%0,%1,%2,%3}, [%4];"
+                     : "=r"(a0), "=r"(b0), "=r"(c0), "=r"(d0)
+                     : "l"(p0));
+        asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                     :: "l"(p0), "r"(a0), "r"(b0), "r"(c0), "r"(d0));
+    }
+}
+
+// Wide (`2048 < hidden <= 8192`) 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm.
+// Uses 1024 threads/CTA (1 uint4/thread, 0 dynamic SMEM -> full PDL co-residency, 0 spills),
+// zero-copy CTA-0 Barrier 1 when `src_ptr == uc_buf`, wave-balanced coalesced Step 2 over
+// `act <= 48` active CTAs, `act`-subset Barrier 2, and single-barrier 32-warp shuffle RMSNorm.
+// Preserves `gridDim.x = ctas()` (`arrival_stride = 128`) compatibility with persisted `state2`
+// across zero-restart `effect generation` hot-updates.
+__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twoshot_wide_bf16(
+    const void* src_ptr,
+    void* residual_ptr,
+    const void* __restrict__ weight_ptr,
+    void* out_ptr,
+    void* uc_buf,
+    void* mc_buf,
+    uint64_t* mc_flag,
+    uint64_t* local_flag,
+    uint64_t* state_ptr,
+    int64_t r_base,
+    int64_t r_end,
+    int64_t nranks,
+    int64_t rows,
+    int64_t hidden,
+    float eps,
+    int32_t centred,
+    int32_t act) {
+    const int32_t bid = static_cast<int32_t>(blockIdx.x);
+    const int32_t tid = static_cast<int32_t>(threadIdx.x);
+    const int32_t row_u4 = static_cast<int32_t>(hidden >> 3);
+    const int64_t n_u4 = rows * static_cast<int64_t>(row_u4);
+    const bool valid_col = tid < row_u4;
+
+    const uint4* w_u4 = reinterpret_cast<const uint4*>(weight_ptr);
+    if (bid < 8 && valid_col && (tid & 7) == 0) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(w_u4 + tid));
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+    const uint64_t seq = state_ptr[0] + 1ULL;
+
+    // Step 1 + Barrier 1: zero-copy CTA-0 immediate Barrier 1 when `src_ptr == uc_buf`.
+    const uint4* s4 = reinterpret_cast<const uint4*>(src_ptr);
+    uint4* u4 = reinterpret_cast<uint4*>(uc_buf);
+    const uint64_t target_arr1 = (seq * 2ULL - 1ULL) * static_cast<uint64_t>(gridDim.x);
+    const uint64_t target_flag1 = (seq * 2ULL - 1ULL) * static_cast<uint64_t>(nranks);
+    if (s4 == u4) {
+        if (bid < act) {
+            gpu_mc_barrier_cta0_w32(
+                state_ptr + 16, state_ptr + 8, mc_flag, local_flag, target_arr1, target_flag1);
+        }
+    } else {
+        const int64_t stride = static_cast<int64_t>(gridDim.x) * kWideThreads;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+        if ((((reinterpret_cast<uintptr_t>(s4) | reinterpret_cast<uintptr_t>(u4)) & 31u) == 0u) &&
+            ((n_u4 & 1LL) == 0LL)) {
+            const int64_t n_u8 = n_u4 >> 1;
+            int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
+            for (; v + stride < n_u8; v += 2 * stride) {
+                uint64_t a0, b0, c0, d0, a1, b1, c1, d1;
+                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                             : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
+                             : "l"(s4 + (v << 1)));
+                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                             : "=l"(a1), "=l"(b1), "=l"(c1), "=l"(d1)
+                             : "l"(s4 + ((v + stride) << 1)));
+                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                             :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
+                             : "memory");
+                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                             :: "l"(u4 + ((v + stride) << 1)), "l"(a1), "l"(b1), "l"(c1), "l"(d1)
+                             : "memory");
+            }
+            for (; v < n_u8; v += stride) {
+                uint64_t a0, b0, c0, d0;
+                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                             : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
+                             : "l"(s4 + (v << 1)));
+                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                             :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
+                             : "memory");
+            }
+        } else
+#endif
+        {
+            int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
+            for (; v + stride < n_u4; v += 2 * stride) {
+                uint4 x0 = s4[v];
+                uint4 x1 = s4[v + stride];
+                u4[v] = x0;
+                u4[v + stride] = x1;
+            }
+            for (; v < n_u4; v += stride) {
+                u4[v] = s4[v];
+            }
+        }
+        gpu_mc_barrier(
+            state_ptr + 16, state_ptr + 8, mc_flag, local_flag, nullptr, 0ULL,
+            1ULL, target_arr1, target_flag1);
+    }
+
+    // Step 2: Wave-balanced coalesced NVSwitch scatter-reduce + broadcast over `[r_base, r_end)`.
+    twoshot_reduce_broadcast_w32(reinterpret_cast<uint32_t*>(mc_buf), r_base, r_end, bid, tid, act);
+
+    // Barrier 2: Only CTAs `0..act-1` arrive; all CTAs release on `gpu_done`.
+    const uint64_t arrive_inc2 =
+        (bid == 0) ? (static_cast<uint64_t>(static_cast<int32_t>(gridDim.x) - act) + 1ULL) : 1ULL;
+    gpu_mc_barrier_subset_w32(
+        state_ptr + 16,
+        state_ptr + 8,
+        mc_flag,
+        local_flag,
+        act,
+        arrive_inc2,
+        (seq * 2ULL) * static_cast<uint64_t>(gridDim.x),
+        (seq * 2ULL) * static_cast<uint64_t>(nranks));
+
+    // Step 3: 1 uint4/thread Add + RMSNorm with register-resident `wv` and 1-barrier shuffle sum.
+    if (bid < rows) {
+        const uint4 wv = valid_col ? __ldg(w_u4 + tid) : make_uint4(0u, 0u, 0u, 0u);
+        uint4* res_u4 = reinterpret_cast<uint4*>(residual_ptr);
+        uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
+        __shared__ float s_warp[kWideWarps];
+        const int32_t warp = tid >> 5;
+        const int32_t lane = tid & 31;
+        const float inv_hidden = 1.0f / static_cast<float>(hidden);
+
+        for (int64_t r = bid; r < rows; r += gridDim.x) {
+            const int64_t idx = r * row_u4 + tid;
+            float c[8];
+            float ss = 0.0f;
+            if (valid_col) {
+                const uint4 xv = u4[idx];
+                const uint4 rv = res_u4[idx];
+                uint4 new_r;
+                new_r.x = add_bf16x2_to_f32_and_pack(xv.x, rv.x, c[0], c[1], ss);
+                new_r.y = add_bf16x2_to_f32_and_pack(xv.y, rv.y, c[2], c[3], ss);
+                new_r.z = add_bf16x2_to_f32_and_pack(xv.z, rv.z, c[4], c[5], ss);
+                new_r.w = add_bf16x2_to_f32_and_pack(xv.w, rv.w, c[6], c[7], ss);
+                res_u4[idx] = new_r;
+            }
+            const float inv_rms =
+                rsqrtf(block_reduce_sum_w32(ss, s_warp, warp, lane) * inv_hidden + eps);
+            if (valid_col) {
+                uint4 ov;
+                ov.x = norm_scale_bf16x2(c[0], c[1], wv.x, inv_rms, centred);
+                ov.y = norm_scale_bf16x2(c[2], c[3], wv.y, inv_rms, centred);
+                ov.z = norm_scale_bf16x2(c[4], c[5], wv.z, inv_rms, centred);
+                ov.w = norm_scale_bf16x2(c[6], c[7], wv.w, inv_rms, centred);
+                out_u4[idx] = ov;
+            }
+            if (r + gridDim.x < rows) {
+                __syncthreads();
+            }
+        }
+    }
+
+    // Advance `state_ptr[0] = seq` only after ALL `gridDim.x` CTAs have read `state_ptr[0]`
+    // and passed Barrier 2. `state_ptr[24]` resets to 0 cleanly for hot-update compatibility.
+    if (tid == 0) {
+        uint64_t exit_prev;
+        asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
+                     : "=l"(exit_prev)
+                     : "l"(state_ptr + 24)
+                     : "memory");
+        if (exit_prev + 1ULL == static_cast<uint64_t>(gridDim.x)) {
+            asm volatile("st.relaxed.gpu.global.u64 [%0], 0;" :: "l"(state_ptr + 24) : "memory");
+            asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(state_ptr + 0), "l"(seq)
+                         : "memory");
+        }
+    }
+
+#if __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
+}  // namespace
+
 namespace {
 
 constexpr int64_t kMiB = 1024 * 1024;
@@ -1920,10 +2467,11 @@ int ctas() {
 }
 
 template <typename... Args>
-cudaError_t launch_pdl(void (*kernel)(Args...), int grid, cudaStream_t stream, Args... args) {
+cudaError_t launch_pdl_block(
+    void (*kernel)(Args...), int grid, unsigned block, cudaStream_t stream, Args... args) {
   cudaLaunchConfig_t config = {};
   config.gridDim = dim3(static_cast<unsigned>(grid), 1, 1);
-  config.blockDim = dim3(kThreads, 1, 1);
+  config.blockDim = dim3(block, 1, 1);
   config.dynamicSmemBytes = 0;
   config.stream = stream;
   cudaLaunchAttribute attribute = {};
@@ -1932,6 +2480,11 @@ cudaError_t launch_pdl(void (*kernel)(Args...), int grid, cudaStream_t stream, A
   config.attrs = &attribute;
   config.numAttrs = 1;
   return cudaLaunchKernelEx(&config, kernel, args...);
+}
+
+template <typename... Args>
+cudaError_t launch_pdl(void (*kernel)(Args...), int grid, cudaStream_t stream, Args... args) {
+  return launch_pdl_block(kernel, grid, kThreads, stream, args...);
 }
 
 int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream) {
@@ -2009,9 +2562,36 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     return status == cudaSuccess ? 0 : refuse(call, cudaGetErrorString(status));
   }
 
-  // Decode/verify one-shot steps (`bytes <= 2 MiB`): NVSwitch hardware in-network
-  // `multimem.ld_reduce` minimizes NVLink/DRAM traffic and keeps step latency low.
-  if (bytes <= kSlotBytes) {
+  // Wide-hidden (`2048 < hidden <= 8192`) latency-bound decode/verify steps
+  // (`rows <= grid`, `NRanks * bytes <= 8 MiB`, e.g. Ergo-DSpark BS=1 & BS=8):
+  // zero-barrier 3-ring Multimem Lamport at 1024 threads/CTA (1 uint4/thread).
+  if (call->hidden > kNarrowHidden &&
+      (call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
+      call->rows <= grid &&
+      bytes * call->ranks <= kLamportSlotBytes) {
+    const int lamport_grid = static_cast<int>(call->rows);
+    void* uc_lamport = static_cast<void*>(uc + kLamportOffset);
+    void* mc_lamport = static_cast<void*>(mc + kLamportOffset);
+    auto* mc_init_flag = reinterpret_cast<uint64_t*>(mc + kFlagOffset + kLamportInitFlagOffset);
+    auto* uc_init_flag = reinterpret_cast<uint64_t*>(uc + kFlagOffset + kLamportInitFlagOffset);
+    auto* lstate = reinterpret_cast<uint64_t*>(local + kLamportLocalOffset);
+    auto kernel = call->ranks == 2
+                      ? evoserve_ar_add_rms_norm_lamport_wide_bf16<2>
+                      : (call->ranks == 4 ? evoserve_ar_add_rms_norm_lamport_wide_bf16<4>
+                                          : evoserve_ar_add_rms_norm_lamport_wide_bf16<8>);
+    cudaError_t status = launch_pdl_block(
+        kernel, lamport_grid, kWideThreads, stream, static_cast<const void*>(call->x),
+        call->residual, static_cast<const void*>(call->weight), call->out, uc_lamport, mc_lamport,
+        mc_init_flag, uc_init_flag, lstate, call->rank, call->rows, call->hidden, eps, centred,
+        static_cast<int32_t>(grid));
+    return status == cudaSuccess ? 0 : refuse(call, cudaGetErrorString(status));
+  }
+
+  // Decode/verify one-shot steps: cap wide 8-rank payloads at 1 MiB so 2 MiB (e.g. DSpark BS=16)
+  // routes to 2-shot instead of suffering 8x NVSwitch egress amplification.
+  const int64_t oneshot_max =
+      (call->hidden > kNarrowHidden && call->ranks >= 8) ? kMiB : kSlotBytes;
+  if (bytes <= oneshot_max) {
     // Launch only as many CTAs as rows exist (up to `grid`), avoiding idle CTA
     // scheduling and atomic contention on small decode/verify batches while
     // keeping `state_ptr[16]` aligned to `seq * grid`.
@@ -2027,24 +2607,54 @@ int32_t launch(evoserve_all_reduce_add_rms_norm_call* call, cudaStream_t stream)
     return status == cudaSuccess ? 0 : refuse(call, cudaGetErrorString(status));
   }
 
-  // Larger steps (prefill chunks) go in chunks of whole rows through the two-shot window, so
-  // each row's norm stays inside one launch.
+  // Larger steps go in chunks of whole rows through the two-shot window, so each row's norm stays
+  // inside one launch. Wide-hidden calls (`hidden > 2048`) use the 1024-thread SM100a kernel.
   const int64_t chunk_rows = kTwoShotBytes / row_bytes > 0 ? kTwoShotBytes / row_bytes : 1;
   for (int64_t first = 0; first < call->rows; first += chunk_rows) {
     const int64_t rows = call->rows - first < chunk_rows ? call->rows - first : chunk_rows;
     const int64_t offset = first * row_bytes;
-    auto kernel = call->hidden <= kNarrowHidden && rows >= 2 * grid
-                      ? evoserve_ar_add_rms_norm_twoshot_warp_bf16
-                      : evoserve_ar_add_rms_norm_twoshot_bf16;
-    cudaError_t status = launch_pdl(
-        kernel, grid, stream, static_cast<const void*>(static_cast<const char*>(call->x) + offset),
-        static_cast<void*>(static_cast<char*>(call->residual) + offset),
-        static_cast<const void*>(call->weight),
-        static_cast<void*>(static_cast<char*>(call->out) + offset),
-        static_cast<void*>(uc + kTwoShotOffset), static_cast<void*>(mc + kTwoShotOffset),
-        reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(mc_flag) + kTwoShotFlagOffset),
-        reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(uc_flag) + kTwoShotFlagOffset),
-        state2, call->rank, call->ranks, rows, call->hidden, eps, centred);
+    cudaError_t status;
+    if (call->hidden > kNarrowHidden) {
+      const int64_t chunk_u4 = rows * (call->hidden >> 3);
+      const int64_t r_base = (call->rank * chunk_u4) / call->ranks;
+      const int64_t r_end = ((call->rank + 1) * chunk_u4) / call->ranks;
+      const int64_t max_len = (chunk_u4 + call->ranks - 1) / call->ranks;
+      const int64_t waves = (max_len + kWideThreads - 1) / kWideThreads;
+      const int32_t max_act = 48 < grid ? 48 : grid;
+      int32_t act = 1;
+      if (waves > 0) {
+        const int64_t passes = (waves + max_act - 1) / max_act;
+        act = static_cast<int32_t>((waves + passes - 1) / passes);
+        if (act < 1) {
+          act = 1;
+        }
+        if (act > max_act) {
+          act = max_act;
+        }
+      }
+      status = launch_pdl_block(
+          evoserve_ar_add_rms_norm_twoshot_wide_bf16, grid, kWideThreads, stream,
+          static_cast<const void*>(static_cast<const char*>(call->x) + offset),
+          static_cast<void*>(static_cast<char*>(call->residual) + offset),
+          static_cast<const void*>(call->weight),
+          static_cast<void*>(static_cast<char*>(call->out) + offset),
+          static_cast<void*>(uc + kTwoShotOffset), static_cast<void*>(mc + kTwoShotOffset),
+          reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(mc_flag) + kTwoShotFlagOffset),
+          reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(uc_flag) + kTwoShotFlagOffset),
+          state2, r_base, r_end, call->ranks, rows, call->hidden, eps, centred, act);
+    } else {
+      auto kernel = rows >= 2 * grid ? evoserve_ar_add_rms_norm_twoshot_warp_bf16
+                                     : evoserve_ar_add_rms_norm_twoshot_bf16;
+      status = launch_pdl(
+          kernel, grid, stream, static_cast<const void*>(static_cast<const char*>(call->x) + offset),
+          static_cast<void*>(static_cast<char*>(call->residual) + offset),
+          static_cast<const void*>(call->weight),
+          static_cast<void*>(static_cast<char*>(call->out) + offset),
+          static_cast<void*>(uc + kTwoShotOffset), static_cast<void*>(mc + kTwoShotOffset),
+          reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(mc_flag) + kTwoShotFlagOffset),
+          reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(uc_flag) + kTwoShotFlagOffset),
+          state2, call->rank, call->ranks, rows, call->hidden, eps, centred);
+    }
     if (status != cudaSuccess) {
       return refuse(call, cudaGetErrorString(status));
     }

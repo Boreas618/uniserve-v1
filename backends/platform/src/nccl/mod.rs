@@ -1,5 +1,6 @@
 //! Stream-ordered NCCL communicators.
 
+mod fabric;
 mod ffi;
 mod multicast;
 
@@ -171,15 +172,7 @@ pub struct Communicator {
 unsafe impl Send for Communicator {}
 
 impl Communicator {
-    /// Joins communicator `id` as `rank` of `size` on `device`. Every rank
-    /// calls this once with the same id; the call blocks until all joined.
-    ///
-    /// The communicator takes NCCL's default configuration, which `NCCL_*`
-    /// environment variables tune, except its graph usage mode
-    /// ([`GRAPH_USAGE_ONE_GRAPH`]). Its collectives run as NCCL kernels on
-    /// SMs: NCCL's copy-engine (zero-CTA) algorithms apply only to buffers
-    /// registered as symmetric windows, and this type registers none.
-    pub fn init(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
+    fn init_nccl(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
         if size <= 0 || !(0..size).contains(&rank) {
             return Err(Error::invalid(format!(
                 "rank {rank} is outside a communicator of {size} ranks"
@@ -215,15 +208,35 @@ impl Communicator {
         })
     }
 
+    /// Joins communicator `id` as `rank` of `size` on `device`. Every rank
+    /// calls this once with the same id; the call blocks until all joined.
+    ///
+    /// The communicator takes NCCL's default configuration, which `NCCL_*`
+    /// environment variables tune, except its graph usage mode
+    /// ([`GRAPH_USAGE_ONE_GRAPH`]). When `size >= 2` and every participating
+    /// device supports NVSwitch multicast with MNNVL fabric handles
+    /// (`CU_MEM_HANDLE_TYPE_FABRIC`), also establishes a cross-process/multi-host
+    /// [`SymmetricHeap`]; otherwise falls back transparently to standard NCCL.
+    pub fn init(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
+        let mut comm = Self::init_nccl(device, size, rank, id)?;
+        if size >= 2 {
+            let began = std::time::Instant::now();
+            comm.symmetric = fabric::rendezvous_fabric(&comm, device, size, rank, id);
+            comm.init_timing.multicast_ms = began.elapsed().as_millis() as u64;
+        }
+        Ok(comm)
+    }
+
     /// Joins communicator `id` as `rank` of `size` on `device` when every rank
     /// of the communicator resides in this process.
     ///
     /// Identical to [`Self::init`], and additionally gives the communicator a
     /// heap of symmetric buffers ([`Self::symmetric`]) when every participating
-    /// device supports NVSwitch multicast. Callers must only invoke this when
-    /// all `size` ranks call it concurrently in the same process.
+    /// device supports NVSwitch multicast without requiring MNNVL fabric handles.
+    /// Callers must only invoke this when all `size` ranks call it concurrently
+    /// in the same process.
     pub fn init_local(device: DeviceId, size: i32, rank: i32, id: &UniqueId) -> Result<Self> {
-        let mut comm = Self::init(device, size, rank, id)?;
+        let mut comm = Self::init_nccl(device, size, rank, id)?;
         if size >= 2 {
             let began = std::time::Instant::now();
             comm.symmetric = multicast::rendezvous(device, size, rank, id);
@@ -556,8 +569,8 @@ impl Communicator {
         let rank = position.ok_or_else(|| {
             Error::invalid("NCCL returned a communicator to a rank that did not join")
         })?;
-        let rank = i32::try_from(rank)
-            .map_err(|_| Error::invalid("split subgroup rank exceeds i32"))?;
+        let rank =
+            i32::try_from(rank).map_err(|_| Error::invalid("split subgroup rank exceeds i32"))?;
         let size = i32::try_from(ranks.len())
             .map_err(|_| Error::invalid("split subgroup size exceeds i32"))?;
         Ok(Some(Self {

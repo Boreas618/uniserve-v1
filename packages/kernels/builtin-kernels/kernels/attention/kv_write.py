@@ -25,6 +25,9 @@ import triton
 import triton.language as tl
 from evoserve_kernels import dependent_launch
 
+#: Largest finite FP8 E4M3 magnitude used for unit-scale FP8 cache writes.
+E4M3_MAX = tl.constexpr(448.0)
+
 
 @triton.jit(
     do_not_specialize=[
@@ -46,6 +49,8 @@ def _kv_write_kernel(
     slots_ptr,
     key_initialized_ptr,
     value_initialized_ptr,
+    key_scale_ptr,
+    value_scale_ptr,
     tokens,
     key_row_stride,
     value_row_stride,
@@ -54,8 +59,9 @@ def _kv_write_kernel(
     page_stride,
     heads,
     head_dim,
-    TILE: tl.constexpr,
+    TILE: tl.constexpr,  # noqa: N803
     PDL: tl.constexpr,  # noqa: N803
+    UNIT_FP8: tl.constexpr = False,  # noqa: N803
 ):
     """Scatter one tile of one token's keys and values into its page.
 
@@ -67,7 +73,11 @@ def _kv_write_kernel(
     keys and then its values, so the two caches share the stride and differ
     by the keys' part of a page. ``slots`` is the flat ``page · page_size +
     offset`` of each token (``-1`` skips it) and the flags u8, one byte per
-    page. Grid: ``[tokens, ceil(heads · head_dim / TILE), 1]``.
+    page. When ``UNIT_FP8`` is true, values are clamped to ``[-448, 448]``,
+    rounded to E4M3 at unit scale, and ``key_scale_ptr`` / ``value_scale_ptr``
+    receive ``1.0`` before the initialization flags are raised so any reader
+    that multiplies by per-page scales sees unit scale. Grid:
+    ``[tokens, ceil(heads · head_dim / TILE), 1]``.
     """
     dependent_launch.prologue(PDL)
 
@@ -90,27 +100,31 @@ def _kv_write_kernel(
     # elements from the one before; the token's offset inside it picks the row.
     target = page_of * page_stride.to(tl.int64) + offset_of * row + columns
     # One rounding into the cache's element type, Triton's default for a
-    # narrowing cast: to nearest even. A cast between two 16-bit types passes
-    # through FP32, which holds both exactly, so the rounding is of the source
-    # value itself. A cache of the keys' own type is a copy.
-    tl.store(
-        key_cache_ptr + target,
-        tl.load(key_ptr + key_source, mask=mask).to(
-            key_cache_ptr.dtype.element_ty
-        ),
-        mask=mask,
-    )
-    tl.store(
-        value_cache_ptr + target,
-        tl.load(value_ptr + value_source, mask=mask).to(
-            value_cache_ptr.dtype.element_ty
-        ),
-        mask=mask,
-    )
+    # narrowing cast: to nearest even. For unit-scale FP8 E4M3, clamp to the
+    # largest finite magnitude before rounding so finite inputs never become
+    # NaN in float8_e4m3fn.
+    k = tl.load(key_ptr + key_source, mask=mask)
+    v = tl.load(value_ptr + value_source, mask=mask)
+    if UNIT_FP8:
+        k = tl.clamp(k.to(tl.float32), -E4M3_MAX, E4M3_MAX).to(
+            key_cache_ptr.dtype.element_ty, fp_downcast_rounding="rtne"
+        )
+        v = tl.clamp(v.to(tl.float32), -E4M3_MAX, E4M3_MAX).to(
+            value_cache_ptr.dtype.element_ty, fp_downcast_rounding="rtne"
+        )
+    else:
+        k = k.to(key_cache_ptr.dtype.element_ty)
+        v = v.to(value_cache_ptr.dtype.element_ty)
+    tl.store(key_cache_ptr + target, k, mask=mask)
+    tl.store(value_cache_ptr + target, v, mask=mask)
 
-    # The first tile of a row raises both flags: the owner of a page zeroes only
-    # the storage it created, so a reader waits for this mark.
+    # The first tile of a row records unit scales (when writing FP8) and then
+    # raises both flags: the owner of a page zeroes only the storage it
+    # created, so a reader waits for this mark.
     if tile == 0:
+        if UNIT_FP8:
+            tl.store(key_scale_ptr + page_of, 1.0)
+            tl.store(value_scale_ptr + page_of, 1.0)
         tl.store(key_initialized_ptr + page_of, 1)
         tl.store(value_initialized_ptr + page_of, 1)
 

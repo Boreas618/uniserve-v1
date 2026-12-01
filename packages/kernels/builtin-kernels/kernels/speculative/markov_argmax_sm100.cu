@@ -23,6 +23,10 @@
 #include <cstdio>
 #include <mutex>
 
+#ifndef EVOSERVE_MARKOV_ROUNDED
+#define EVOSERVE_MARKOV_ROUNDED 0
+#endif
+
 typedef struct evoserve_dspark_markov_call {
   const void* markov_embed_ptr;
   const void* prev_ids_ptr;
@@ -509,7 +513,14 @@ dspark_markov_tma_kernel(
         uint32_t bi[8];
 #pragma unroll
         for (int m = 0; m < 8; ++m) {
-          bv[m] = valid_col ? (v[m] + b[m]) : neg_inf;
+#if EVOSERVE_MARKOV_ROUNDED
+          const float sum = __bfloat162float(__float2bfloat16_rn(
+              __bfloat162float(__float2bfloat16_rn(b[m])) +
+              __bfloat162float(__float2bfloat16_rn(v[m]))));
+#else
+          const float sum = v[m] + b[m];
+#endif
+          bv[m] = valid_col ? sum : neg_inf;
           bi[m] = valid_col ? gcol : 0xFFFFFFFFu;
         }
 

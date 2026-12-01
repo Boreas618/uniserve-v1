@@ -46,6 +46,7 @@
 #include <exception>
 
 #include "all_reduce_argmax.h"
+#include "lamport.cuh"
 
 namespace {
 
@@ -68,35 +69,12 @@ constexpr size_t kMinRegionBytes = kFlagOffset + 256u;
 constexpr size_t kLocalStateOffset = 0u;
 constexpr size_t kLamportLocalOffset = 256u;
 constexpr size_t kMinLocalBytes = kLamportLocalOffset + 256u;
-// Sentinel impossible for `pack_argmax_key`: max non-NaN ordered float is `+inf` (`0xFF800000`),
-// so the high 32 bits of any valid or empty key are strictly `< 0xFFFFFFFFu`.
-constexpr uint64_t kNotReady = 0xFFFFFFFFFFFFFFFFULL;
+using evoserve::lamport::kNotReady;
+using evoserve::lamport::pack_argmax_key;
+using evoserve::lamport::shfl_xor_u64;
 
 __device__ __forceinline__ bool better_pair(float v_a, uint32_t i_a, float v_b, uint32_t i_b) {
   return (v_a > v_b) || (v_a == v_b && i_a < i_b);
-}
-
-// Encodes `(best_v, best_i)` into an order-preserving `uint64_t` key where larger keys win
-// strictly according to `better_pair` (higher float value, ties broken by smaller `best_i`).
-// Canonicalizes `-0.0f` to `+0.0f` so `-0.0f == +0.0f` respects index tie-breaking.
-// Returns `0ULL` for the empty/all-NaN sentinel (`best_i == 0xFFFFFFFFu`), which is strictly
-// smaller than any valid `(-inf, idx < vocab)` key (`0x007FFFFF_xxxxxxxx`).
-__device__ __forceinline__ uint64_t pack_argmax_key(float best_v, uint32_t best_i) {
-  if (best_i == 0xFFFFFFFFu || isnan(best_v)) {
-    return 0ULL;
-  }
-  const float canon = best_v + 0.0f;  // maps -0.0f -> +0.0f under IEEE-754 RN
-  const uint32_t bits = __float_as_uint(canon);
-  const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-  return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(~best_i);
-}
-
-__device__ __forceinline__ uint64_t shfl_xor_u64(uint64_t val, int lane_mask) {
-  uint32_t lo = static_cast<uint32_t>(val);
-  uint32_t hi = static_cast<uint32_t>(val >> 32);
-  lo = __shfl_xor_sync(0xFFFFFFFFu, lo, lane_mask);
-  hi = __shfl_xor_sync(0xFFFFFFFFu, hi, lane_mask);
-  return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
 }
 
 // Single-packet GPU-aggregated NVSwitch barrier with local L2 wake-up broadcast.
@@ -387,6 +365,27 @@ __device__ __forceinline__ void scan_slice<__half>(
   }
 }
 
+__device__ __forceinline__ void update_f32x8(
+    const float* vals,
+    uint32_t col_base,
+    float& best_v,
+    uint32_t& best_i) {
+  const float m0 = fmaxf(fmaxf(vals[0], vals[1]), fmaxf(vals[2], vals[3]));
+  const float m1 = fmaxf(fmaxf(vals[4], vals[5]), fmaxf(vals[6], vals[7]));
+  const float vmax = fmaxf(m0, m1);
+  if (vmax > best_v || (best_i == 0xFFFFFFFFu && !isnan(vmax))) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float v = vals[j];
+      const uint32_t gi = col_base + static_cast<uint32_t>(j);
+      if (better_pair(v, gi, best_v, best_i)) {
+        best_v = v;
+        best_i = gi;
+      }
+    }
+  }
+}
+
 template <>
 __device__ __forceinline__ void scan_slice<float>(
     const float* row_ptr,
@@ -397,18 +396,52 @@ __device__ __forceinline__ void scan_slice<float>(
     uint32_t& best_i) {
   const int tid = threadIdx.x;
   int64_t c = col_start;
-  if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 15u) == 0u) && ((col_start & 3) == 0)) {
-    const int64_t vec_count = (col_end - col_start) >> 2;
-    const float4* r4 = reinterpret_cast<const float4*>(row_ptr + col_start);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+  if (((reinterpret_cast<uintptr_t>(row_ptr + col_start) & 31u) == 0u) &&
+      ((col_start & 7) == 0)) {
+    const int64_t vec8_count = (col_end - col_start) >> 3;
+    const u64x4* r8 = reinterpret_cast<const u64x4*>(row_ptr + col_start);
+    int64_t vi = tid;
+    for (; vi + kThreads < vec8_count; vi += 2 * kThreads) {
+      const u64x4 raw0 = load_256_nalloc(r8 + vi);
+      const u64x4 raw1 = load_256_nalloc(r8 + vi + kThreads);
+      update_f32x8(
+          reinterpret_cast<const float*>(&raw0),
+          static_cast<uint32_t>(rank_base + col_start + (vi << 3)),
+          best_v,
+          best_i);
+      update_f32x8(
+          reinterpret_cast<const float*>(&raw1),
+          static_cast<uint32_t>(rank_base + col_start + ((vi + kThreads) << 3)),
+          best_v,
+          best_i);
+    }
+    if (vi < vec8_count) {
+      const u64x4 raw = load_256_nalloc(r8 + vi);
+      update_f32x8(
+          reinterpret_cast<const float*>(&raw),
+          static_cast<uint32_t>(rank_base + col_start + (vi << 3)),
+          best_v,
+          best_i);
+    }
+    c = col_start + (vec8_count << 3);
+  }
+#endif
+  if (((reinterpret_cast<uintptr_t>(row_ptr + c) & 15u) == 0u) && ((c & 3) == 0)) {
+    const int64_t vec_count = (col_end - c) >> 2;
+    const float4* r4 = reinterpret_cast<const float4*>(row_ptr + c);
     for (int64_t vi = tid; vi < vec_count; vi += kThreads) {
       const float4 v = r4[vi];
-      const uint32_t c0 = static_cast<uint32_t>(rank_base + col_start + (vi << 2));
-      if (better_pair(v.x, c0 + 0u, best_v, best_i)) { best_v = v.x; best_i = c0 + 0u; }
-      if (better_pair(v.y, c0 + 1u, best_v, best_i)) { best_v = v.y; best_i = c0 + 1u; }
-      if (better_pair(v.z, c0 + 2u, best_v, best_i)) { best_v = v.z; best_i = c0 + 2u; }
-      if (better_pair(v.w, c0 + 3u, best_v, best_i)) { best_v = v.w; best_i = c0 + 3u; }
+      const uint32_t c0 = static_cast<uint32_t>(rank_base + c + (vi << 2));
+      const float vmax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+      if (vmax > best_v || (best_i == 0xFFFFFFFFu && !isnan(vmax))) {
+        if (better_pair(v.x, c0 + 0u, best_v, best_i)) { best_v = v.x; best_i = c0 + 0u; }
+        if (better_pair(v.y, c0 + 1u, best_v, best_i)) { best_v = v.y; best_i = c0 + 1u; }
+        if (better_pair(v.z, c0 + 2u, best_v, best_i)) { best_v = v.z; best_i = c0 + 2u; }
+        if (better_pair(v.w, c0 + 3u, best_v, best_i)) { best_v = v.w; best_i = c0 + 3u; }
+      }
     }
-    c = col_start + (vec_count << 2);
+    c += (vec_count << 2);
   }
   for (int64_t col = c + tid; col < col_end; col += kThreads) {
     const float v = row_ptr[col];
@@ -701,45 +734,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
   // from `seq` has landed locally before `seq + 1` resets this ring), reduce max, and write
   // `out_tok`.
   auto poll_all_ranks_max = [&](int64_t key_offset) -> uint64_t {
-    const uint64_t* poll_p[NRanks];
-    uint64_t vals[NRanks];
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      poll_p[r] = uc_slot + static_cast<int64_t>(r) * kLaneKeys + key_offset;
-    }
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(vals[r]) : "l"(poll_p[r]));
-    }
-    uint32_t pending = 0u;
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      if (vals[r] == kNotReady) {
-        pending |= (1u << r);
-      }
-    }
-    while (pending != 0u) {
-#pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        if (pending & (1u << r)) {
-          asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(vals[r]) : "l"(poll_p[r]));
-        }
-      }
-#pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        if ((pending & (1u << r)) && vals[r] != kNotReady) {
-          pending &= ~(1u << r);
-        }
-      }
-    }
-    uint64_t best = 0ULL;
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      if (vals[r] > best) {
-        best = vals[r];
-      }
-    }
-    return best;
+    return evoserve::lamport::poll_max<NRanks>(uc_slot + key_offset, kLaneKeys);
   };
 
   if (splits > 1) {
@@ -777,6 +772,192 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
                  :: "l"(lstate + 1), "l"(seq + 1ULL)
                  : "memory");
   }
+}
+
+// Distributed reduction of pre-computed per-rank `(f32_bits_val, global_idx)` I32 pairs
+// (`[rows, 2]`) via ping-pong multicast `multimem.ld_reduce.max.u64` (non-2/4/8 rank fallback).
+__global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_kernel(
+    const int32_t* local_pairs,
+    uint32_t* __restrict__ out_tok,
+    uint64_t* __restrict__ uc_slot0,
+    uint64_t* __restrict__ uc_slot1,
+    uint64_t* __restrict__ mc_slot0,
+    uint64_t* __restrict__ mc_slot1,
+    uint64_t* __restrict__ mc_flag,
+    uint64_t* __restrict__ local_flag,
+    uint64_t* __restrict__ state_ptr,
+    int64_t nranks,
+    int64_t rows,
+    int64_t vocab) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  uint64_t prev_seq = 0;
+  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
+               : "=l"(prev_seq)
+               : "l"(state_ptr)
+               : "memory");
+  const uint64_t seq = prev_seq + 1ULL;
+  uint64_t* uc_slot = (seq & 1ULL) ? uc_slot1 : uc_slot0;
+  uint64_t* mc_slot = (seq & 1ULL) ? mc_slot1 : mc_slot0;
+
+  const int bid = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nctas = static_cast<int>(gridDim.x);
+  const uint32_t vocab_u32 = static_cast<uint32_t>(vocab);
+  const int64_t stride = static_cast<int64_t>(nctas) * kThreads;
+
+  for (int64_t row = static_cast<int64_t>(bid) * kThreads + tid; row < rows; row += stride) {
+    const float v = __uint_as_float(static_cast<uint32_t>(local_pairs[row * 2 + 0]));
+    const uint32_t idx = static_cast<uint32_t>(local_pairs[row * 2 + 1]);
+    uc_slot[row] = (idx < vocab_u32) ? pack_argmax_key(v, idx) : 0ULL;
+  }
+
+  const uint64_t arrive_inc =
+      (bid == 0) ? (static_cast<uint64_t>(kArrivalStride - nctas) + 1ULL) : 1ULL;
+  gpu_mc_barrier(
+      state_ptr + 16,
+      state_ptr + 8,
+      mc_flag,
+      local_flag,
+      state_ptr,
+      seq,
+      arrive_inc,
+      seq * static_cast<uint64_t>(kArrivalStride),
+      seq * static_cast<uint64_t>(nranks));
+
+  for (int64_t row = static_cast<int64_t>(bid) * kThreads + tid; row < rows; row += stride) {
+    uint64_t key = 0ULL;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("multimem.ld_reduce.relaxed.sys.global.max.u64 %0, [%1];"
+                 : "=l"(key)
+                 : "l"(mc_slot + row)
+                 : "memory");
+#endif
+    const uint32_t winner = (key == 0ULL) ? 0xFFFFFFFFu : ~static_cast<uint32_t>(key);
+    out_tok[row] = (winner < vocab_u32) ? winner : 0u;
+  }
+}
+
+// Zero-barrier 3-ring Multimem Lamport reduction of pre-computed per-rank `(f32_bits_val,
+// global_idx)` I32 pairs (`[rows, 2]`): replaces NCCL `all_gather` + `ReduceArgmax` in DSpark's
+// Markov chain with one one-way 8-byte `multimem.st` per row + local L2 poll across `NRanks`.
+// Shares the `builtin-kernels/all_reduce_argmax` Lamport ring state (`lstate`) with
+// `evoserve_all_reduce_argmax_lamport_kernel`.
+template <int NRanks>
+__global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_lamport_kernel(
+    const int32_t* local_pairs,
+    uint32_t* __restrict__ out_tok,
+    uint64_t* __restrict__ uc_lamport_base,
+    uint64_t* __restrict__ mc_lamport_base,
+    uint64_t* __restrict__ mc_init_flag,
+    uint64_t* __restrict__ uc_init_flag,
+    uint64_t* __restrict__ lstate,
+    int64_t rank,
+    int64_t rows,
+    int64_t vocab) {
+  constexpr int64_t kSlotKeys = static_cast<int64_t>(kLamportSlotBytes / sizeof(uint64_t));
+  constexpr int64_t kLaneKeys = kSlotKeys / NRanks;
+
+  const int bid = static_cast<int>(blockIdx.x);
+  const int tid = static_cast<int>(threadIdx.x);
+  const int nctas = static_cast<int>(gridDim.x);
+  const uint32_t vocab_u32 = static_cast<uint32_t>(vocab);
+  const uint64_t arrive_inc =
+      (bid == 0) ? (static_cast<uint64_t>(kArrivalStride - nctas) + 1ULL) : 1ULL;
+  const int64_t stride = static_cast<int64_t>(nctas) * kThreads;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  uint64_t init_done;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(init_done) : "l"(lstate + 0));
+  if (init_done == 0ULL) {
+    const int64_t total_keys = 3LL * kSlotKeys;
+    for (int64_t v = static_cast<int64_t>(bid) * kThreads + tid; v < total_keys; v += stride) {
+      uint64_t* p = uc_lamport_base + v;
+      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(kNotReady) : "memory");
+    }
+    gpu_mc_barrier(
+        lstate + 3,
+        lstate + 4,
+        mc_init_flag,
+        uc_init_flag,
+        lstate + 0,
+        1ULL,
+        arrive_inc,
+        static_cast<uint64_t>(kArrivalStride),
+        static_cast<uint64_t>(NRanks));
+  }
+
+  uint64_t seq;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
+  const int slot = static_cast<int>(seq % 3ULL);
+  const int clear_slot = static_cast<int>((seq + 2ULL) % 3ULL);
+
+  uint64_t* uc_slot = uc_lamport_base + static_cast<int64_t>(slot) * kSlotKeys;
+  uint64_t* mc_slot = mc_lamport_base + static_cast<int64_t>(slot) * kSlotKeys;
+  uint64_t* uc_clear = uc_lamport_base + static_cast<int64_t>(clear_slot) * kSlotKeys;
+
+  // Step 1: pack and broadcast each row's `(val, idx)` key once over NVSwitch.
+  for (int64_t row = static_cast<int64_t>(bid) * kThreads + tid; row < rows; row += stride) {
+    const float v = __uint_as_float(static_cast<uint32_t>(local_pairs[row * 2 + 0]));
+    const uint32_t idx = static_cast<uint32_t>(local_pairs[row * 2 + 1]);
+    const uint64_t local_key = (idx < vocab_u32) ? pack_argmax_key(v, idx) : 0ULL;
+    uint64_t* dst_mc = mc_slot + rank * kLaneKeys + row;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("multimem.st.relaxed.sys.global.b64 [%0], %1;"
+                 :: "l"(dst_mc), "l"(local_key)
+                 : "memory");
+#endif
+  }
+
+  // Step 2: clear `(seq + 2) % 3` during NVSwitch flight time.
+  uint64_t clear_n_keys_raw;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];"
+               : "=l"(clear_n_keys_raw)
+               : "l"(lstate + 5 + clear_slot));
+  const int64_t clear_n_keys = static_cast<int64_t>(clear_n_keys_raw);
+  if (clear_n_keys > 0) {
+    for (int64_t v = static_cast<int64_t>(bid) * kThreads + tid; v < clear_n_keys; v += stride) {
+#pragma unroll
+      for (int r = 0; r < NRanks; ++r) {
+        uint64_t* p = uc_clear + static_cast<int64_t>(r) * kLaneKeys + v;
+        asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(kNotReady) : "memory");
+      }
+    }
+  }
+
+  __syncthreads();
+  uint64_t arrive_prev = 0ULL;
+  if (tid == 0) {
+    asm volatile("atom.relaxed.gpu.global.add.u64 %0, [%1], %2;"
+                 : "=l"(arrive_prev)
+                 : "l"(lstate + 2), "l"(arrive_inc)
+                 : "memory");
+  }
+
+  // Step 3: poll all `NRanks` lanes per row, reduce max, and write `out_tok`.
+  for (int64_t row = static_cast<int64_t>(bid) * kThreads + tid; row < rows; row += stride) {
+    const uint64_t best = evoserve::lamport::poll_max<NRanks>(uc_slot + row, kLaneKeys);
+    const uint32_t winner = (best == 0ULL) ? 0xFFFFFFFFu : ~static_cast<uint32_t>(best);
+    out_tok[row] = (winner < vocab_u32) ? winner : 0u;
+  }
+
+  __syncthreads();
+  if (tid == 0 && arrive_prev + arrive_inc == (seq + 1ULL) * static_cast<uint64_t>(kArrivalStride)) {
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                 :: "l"(lstate + 5 + slot), "l"(static_cast<uint64_t>(rows))
+                 : "memory");
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                 :: "l"(lstate + 1), "l"(seq + 1ULL)
+                 : "memory");
+  }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 }
 
 int refuse(evoserve_all_reduce_argmax_call* call, const char* message) {
@@ -883,6 +1064,81 @@ cudaError_t launch_typed(
       splits);
 }
 
+cudaError_t launch_pairs(
+    const evoserve_all_reduce_argmax_call* call,
+    int max_ctas,
+    cudaStream_t stream) {
+  auto* uc_bytes = static_cast<uint8_t*>(call->unicast);
+  auto* mc_bytes = static_cast<uint8_t*>(call->multicast);
+  auto* local_bytes = static_cast<uint8_t*>(call->local);
+
+  const int64_t needed = (call->rows + kThreads - 1) / kThreads;
+  const int grid = static_cast<int>(needed < max_ctas ? needed : max_ctas);
+
+  cudaLaunchConfig_t config{};
+  config.gridDim = dim3(static_cast<unsigned int>(grid));
+  config.blockDim = dim3(kThreads);
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+
+  cudaLaunchAttribute attr[1]{};
+  attr[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attr[0].val.programmaticStreamSerializationAllowed = 1;
+  config.attrs = attr;
+  config.numAttrs = 1;
+
+  const int64_t slot_keys = static_cast<int64_t>(kLamportSlotBytes / sizeof(uint64_t));
+  if ((call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
+      call->rows * call->ranks <= slot_keys) {
+    auto* uc_lamport = reinterpret_cast<uint64_t*>(uc_bytes + kLamportOffset);
+    auto* mc_lamport = reinterpret_cast<uint64_t*>(mc_bytes + kLamportOffset);
+    auto* mc_init_flag = reinterpret_cast<uint64_t*>(mc_bytes + kLamportInitFlagOffset);
+    auto* uc_init_flag = reinterpret_cast<uint64_t*>(uc_bytes + kLamportInitFlagOffset);
+    auto* lstate = reinterpret_cast<uint64_t*>(local_bytes + kLamportLocalOffset);
+    auto kernel = call->ranks == 2
+                      ? evoserve_all_reduce_argmax_pairs_lamport_kernel<2>
+                      : (call->ranks == 4 ? evoserve_all_reduce_argmax_pairs_lamport_kernel<4>
+                                          : evoserve_all_reduce_argmax_pairs_lamport_kernel<8>);
+    return cudaLaunchKernelEx(
+        &config,
+        kernel,
+        static_cast<const int32_t*>(call->local_logits),
+        static_cast<uint32_t*>(call->out_tok),
+        uc_lamport,
+        mc_lamport,
+        mc_init_flag,
+        uc_init_flag,
+        lstate,
+        call->rank,
+        call->rows,
+        call->vocab);
+  }
+
+  auto* uc_slot0 = reinterpret_cast<uint64_t*>(uc_bytes + kSlot0Offset);
+  auto* uc_slot1 = reinterpret_cast<uint64_t*>(uc_bytes + kSlot1Offset);
+  auto* mc_slot0 = reinterpret_cast<uint64_t*>(mc_bytes + kSlot0Offset);
+  auto* mc_slot1 = reinterpret_cast<uint64_t*>(mc_bytes + kSlot1Offset);
+  auto* mc_flag = reinterpret_cast<uint64_t*>(mc_bytes + kFlagOffset);
+  auto* local_flag = reinterpret_cast<uint64_t*>(uc_bytes + kFlagOffset);
+  auto* state_ptr = reinterpret_cast<uint64_t*>(local_bytes + kLocalStateOffset);
+
+  return cudaLaunchKernelEx(
+      &config,
+      evoserve_all_reduce_argmax_pairs_kernel,
+      static_cast<const int32_t*>(call->local_logits),
+      static_cast<uint32_t*>(call->out_tok),
+      uc_slot0,
+      uc_slot1,
+      mc_slot0,
+      mc_slot1,
+      mc_flag,
+      local_flag,
+      state_ptr,
+      call->ranks,
+      call->rows,
+      call->vocab);
+}
+
 int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
   call->error[0] = '\0';
   if (call->rows <= 0) {
@@ -933,8 +1189,11 @@ int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
     case EVOSERVE_DTYPE_F32:
       err = launch_typed<float>(call, grid, splits, cs);
       break;
+    case EVOSERVE_DTYPE_I32:
+      err = launch_pairs(call, max_ctas, cs);
+      break;
     default:
-      return refuse(call, "all_reduce_argmax supports bf16, fp16, or fp32 logits");
+      return refuse(call, "all_reduce_argmax supports bf16, fp16, fp32 logits or i32 pairs");
   }
   if (err != cudaSuccess) {
     return refuse(call, cudaGetErrorString(err));

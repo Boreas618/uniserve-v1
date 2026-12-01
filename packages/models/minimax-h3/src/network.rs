@@ -359,7 +359,7 @@ impl Attention {
                 drop(gathered_rows);
 
                 call::<QkNormRope>(QkNormRopeArgs {
-                    query: &mut query,
+                    query: Some(&mut query),
                     key: &mut key,
                     query_weight: query_gain,
                     key_weight: key_gain,

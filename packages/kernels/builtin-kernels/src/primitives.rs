@@ -979,22 +979,24 @@ impl Kernel<Index> for IndexTriton {
         require_elements(NAME, "destination", &destination)?;
         require_contiguous(NAME, "destination", &destination)?;
 
-        // Fast native Blackwell-PDL CUDA paths for `Indexing::Gather` along axis 0:
-        // 1. Contiguous 1-D element gather (`evoserve_elem_gather_*`),
-        // 2. Contiguous 16-byte-aligned row gather with broadcast 1-D indices
-        //    (`evoserve_row_gather_*`, exact shape of `Tensor::take(&ids, 0)`).
-        if function == Indexing::Gather && axis == 0 {
-            let count = destination.dims[0];
-            let src_rows = source.dims[0];
+        // Fast native Blackwell-PDL CUDA paths for `Indexing::Gather`:
+        // 1. Contiguous 1-D element gather along axis 0 (`evoserve_elem_gather_*`),
+        // 2. Contiguous 16-byte-aligned row gather along any axis (`[outer, src_rows, inner]` ->
+        //    `[outer, count, inner]`) with broadcast 1-D indices (`evoserve_batched_row_gather_*`,
+        //    serving both `Tensor::take(&ids, 0)` and `tables.index_select(&rows, 1)`).
+        if function == Indexing::Gather {
+            let count = destination.dims[axis];
+            let src_rows = source.dims[axis];
             let absent_fits = match indices_dtype {
                 DType::U32 => src_rows < u32::MAX as usize,
                 DType::I64 => (src_rows as u64) < i64::MAX as u64,
                 _ => false,
             };
-            if count == 0 {
+            if count == 0 || destination.numel() == 0 {
                 return Ok(());
             }
-            if absent_fits
+            if axis == 0
+                && absent_fits
                 && destination.dims.len() == 1
                 && (src_rows <= 1 || source.strides[0] == 1)
                 && (count <= 1 || indices.strides[0] == 1)
@@ -1017,33 +1019,43 @@ impl Kernel<Index> for IndexTriton {
                 );
             }
             if absent_fits
-                && destination.dims.len() >= 2
-                && (count <= 1 || indices.strides[0] == 1)
-                && indices.strides[1..].iter().all(|&s| s == 0)
+                && axis + 1 < destination.dims.len()
+                && (count <= 1 || indices.strides[axis] == 1)
+                && indices
+                    .strides
+                    .iter()
+                    .enumerate()
+                    .all(|(dim, &stride)| dim == axis || stride == 0)
                 && crate::core::is_row_major_contiguous(&source.dims, &source.strides)
-                && let Some(kernel) = crate::core::row_gather_kernel(indices_dtype)
+                && let Some(kernel) = crate::core::batched_row_gather_kernel(indices_dtype)
             {
-                let row_elems: usize = destination.dims[1..].iter().product();
+                let outer: usize = destination.dims[..axis].iter().product();
+                let row_elems: usize = destination.dims[axis + 1..].iter().product();
                 let row_bytes = row_elems.saturating_mul(dtype.size());
                 if row_bytes > 0 && row_bytes.is_multiple_of(16) {
-                    let tiles_per_row = (row_bytes / 16).div_ceil(256).max(1);
+                    let total_pairs = outer.saturating_mul(count);
+                    let max_tiles = (row_bytes / 4096).max(1);
+                    let tiles_per_row = if total_pairs >= 296 {
+                        1
+                    } else {
+                        296usize.div_ceil(total_pairs).min(max_tiles).max(1)
+                    };
                     let program = compute::module(
                         crate::core::ROW_GATHER_CUDA_SOURCE,
                         &[("KERNEL", Value::Text(kernel))],
                     )?;
                     return compute::launch(
                         &program,
-                        Grid::linear(count * tiles_per_row),
+                        Grid::linear(total_pairs * tiles_per_row),
                         &mut [
                             Arg::Read(args.indices),
                             Arg::Read(args.source),
                             Arg::Write(args.destination),
+                            Arg::from(outer),
                             Arg::from(count),
-                            Arg::from(row_bytes),
-                            Arg::from(0i64),
                             Arg::from(src_rows),
+                            Arg::from(row_bytes),
                             Arg::from(tiles_per_row),
-                            Arg::from(0i32),
                         ],
                     );
                 }
