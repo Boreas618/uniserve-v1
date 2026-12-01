@@ -11,7 +11,7 @@ use ::storage::protocol::{
     Claim, Claimant, ErrorKind, FabricHandle, HostStorage, Item, Key, Location, Mode, Response,
     Scope, Segment, StorageRecord, TensorRecord, Tensors, Usage,
 };
-use evoserve_core::device_storage::{Allocate, Done, Move, Put, Refusal};
+use evoserve_core::device_storage::{Allocate, Done, Put, Refusal};
 
 use super::ledger::{
     Answer, Backing, Input, Meta, access_of, item_id, mode_of, random_token, refused, token,
@@ -20,27 +20,19 @@ use super::{Attachment, Handling, Server, invalid, resource};
 use crate::ClientId;
 use crate::memory;
 
-/// An allocation the Transfer Server makes for the ledger, until it reports it
-/// ([`Server::allocated`]).
-pub(super) enum Pending {
-    /// For a worker's [`Request::Allocate`], request `request` of client `client`, whose
-    /// response it is.
-    ///
-    /// [`Request::Allocate`]: ::storage::protocol::Request::Allocate
-    Worker {
-        allocate: Allocate,
-        client: ClientId,
-        request: u64,
-        gpu: [u8; 16],
-        segment: Option<Segment>,
-    },
-    /// The target of copy `index` of weight move `tag`.
-    Copy { tag: u64, index: usize, copy: Move },
-    /// The storage derivation `tag` fills ([`super::derives`]).
-    Derive {
-        tag: u64,
-        derive: evoserve_core::device_storage::Derive,
-    },
+/// A worker's device storage allocation that the Transfer Server makes for the ledger, until
+/// it reports it ([`Server::worker_allocated`]).
+///
+/// For a worker's [`Request::Allocate`], request `request` of client `client`, whose response it
+/// is.
+///
+/// [`Request::Allocate`]: ::storage::protocol::Request::Allocate
+pub(super) struct Pending {
+    allocate: Allocate,
+    client: ClientId,
+    request: u64,
+    gpu: [u8; 16],
+    segment: Option<Segment>,
 }
 
 /// Who reserves on a GPU's quota ([`Server::reserve`]).
@@ -484,7 +476,7 @@ impl Server {
                 ));
                 self.allocating.insert(
                     allocate.storage(),
-                    Pending::Worker {
+                    Pending {
                         allocate,
                         client: id,
                         request,
@@ -544,80 +536,69 @@ impl Server {
         }
     }
 
-    /// The Transfer Server created the device storage of the ledger's storage `storage`
-    /// (`descriptor`, `bytes` long as it made it, exporting `fabric`), or `failure` says why it
-    /// did not. Storage with a fabric handle that the server does not retain after all is
-    /// released at once, so the Transfer Server holds no creating handle of it.
-    pub(super) fn allocated(
+    /// The Transfer Server created the device storage of a worker's pending ledger storage
+    /// `storage` (`descriptor`, `bytes` long as it made it, exporting `fabric`), or `failure`
+    /// says why it did not. Storage with a fabric handle that the server does not retain after
+    /// all is released at once, so the Transfer Server holds no creating handle of it.
+    pub(super) fn worker_allocated(
         &mut self,
         storage: u64,
         (bytes, fabric): (u64, Option<FabricHandle>),
         failure: Option<&str>,
         descriptor: Option<OwnedFd>,
     ) {
-        let Some(pending) = self.allocating.remove(&storage) else {
-            // No allocation waits for it any more: the storage is not the server's.
+        let Some(Pending {
+            allocate,
+            client,
+            request,
+            gpu,
+            segment,
+        }) = self.allocating.remove(&storage)
+        else {
             if fabric.is_some() {
                 self.storage_released(storage);
             }
             return;
         };
-        match pending {
-            Pending::Copy { tag, index, copy } => {
-                self.target_allocated((tag, index, copy), (bytes, fabric), failure, descriptor);
-            }
-            Pending::Derive { tag, derive } => {
-                self.derive_allocated((tag, derive), (bytes, fabric), failure, descriptor);
-            }
-            Pending::Worker {
-                allocate,
+        let handling = match (failure, descriptor) {
+            (None, Some(descriptor)) => self.grant(
                 client,
-                request,
-                gpu,
-                segment,
-            } => {
-                let handling = match (failure, descriptor) {
-                    (None, Some(descriptor)) => self.grant(
-                        client,
-                        allocate.done(bytes),
-                        (Location::Device { gpu }, segment, fabric),
-                        descriptor,
-                    ),
-                    (failure, _) => {
-                        self.allocation_failed(allocate);
-                        let reason =
-                            failure.unwrap_or("the device storage came without its descriptor");
-                        Handling::Response(
-                            Response::Error {
-                                kind: ErrorKind::Resource,
-                                message: format!("creating device storage: {reason}"),
-                            },
-                            Vec::new(),
-                        )
-                    }
-                };
-                // A refused grant freed the storage; the worker's next requests, served below,
-                // release a granted one through the ledger.
-                if fabric.is_some() && !self.storages.contains_key(&storage) {
-                    self.storage_released(storage);
-                }
-                if let Handling::Response(reply, attachments) = handling {
-                    self.respond(client, request, reply, &attachments);
-                }
-                if let Some(entry) = self.clients.get_mut(&client) {
-                    entry.held = false;
-                }
-                self.serve_queue(client);
+                allocate.done(bytes),
+                (Location::Device { gpu }, segment, fabric),
+                descriptor,
+            ),
+            (failure, _) => {
+                self.allocation_failed(allocate);
+                let reason = failure.unwrap_or("the device storage came without its descriptor");
+                Handling::Response(
+                    Response::Error {
+                        kind: ErrorKind::Resource,
+                        message: format!("creating device storage: {reason}"),
+                    },
+                    Vec::new(),
+                )
             }
+        };
+        // A refused grant freed the storage; the worker's next requests, served below,
+        // release a granted one through the ledger.
+        if fabric.is_some() && !self.storages.contains_key(&storage) {
+            self.storage_released(storage);
         }
+        if let Handling::Response(reply, attachments) = handling {
+            self.respond(client, request, reply, &attachments);
+        }
+        if let Some(entry) = self.clients.get_mut(&client) {
+            entry.held = false;
+        }
+        self.serve_queue(client);
     }
 
-    /// The Transfer Server ended: every allocation it owed fails, and the request or the move
-    /// that waits for it learns why.
-    pub(super) fn transfer_allocations_lost(&mut self) {
+    /// The Transfer Server ended: every worker allocation it owed fails, and the request that
+    /// waits for it learns why.
+    pub(super) fn fail_worker_allocations(&mut self) {
         let requests: Vec<u64> = self.allocating.keys().copied().collect();
         for request in requests {
-            self.allocated(request, (0, None), Some("the Transfer Server ended"), None);
+            self.worker_allocated(request, (0, None), Some("the Transfer Server ended"), None);
         }
     }
 

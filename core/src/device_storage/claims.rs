@@ -1347,6 +1347,14 @@ impl DeviceStorage {
             };
         }
         let held = cur_head == Some(head);
+        if held {
+            if let Some(d_idx) = self.find_dep(d) {
+                if set_u64_contains(&self.deployments[d_idx].1.discarded, epoch) {
+                    self.refuse(Refusal::DiscardedEpoch);
+                    return;
+                }
+            }
+        }
         if !held {
             let cur_claim = match self.find_dep(d) {
                 Some(idx) => self.deployments[idx].1.claim,
@@ -1638,11 +1646,11 @@ impl DeviceStorage {
                 dep_pair.1.wf(),
                 dep_pair.0 == d,
                 dep_pair.1.published@.to_set() =~= dep0.published@.to_set().union(epochs@.subrange(0, k as int).to_set()),
+                dep_pair.1.discarded@.to_set() =~= dep0.discarded@.to_set().difference(epochs@.subrange(0, k as int).to_set()),
                 dep_pair.1.claim == dep0.claim,
                 dep_pair.1.secret == dep0.secret,
                 dep_pair.1.head == dep0.head,
                 dep_pair.1.epochs@ == dep0.epochs@,
-                dep_pair.1.discarded@ == dep0.discarded@,
                 dep_pair.1.named@ == dep0.named@,
             decreases epochs@.len() - k,
         {
@@ -1650,11 +1658,13 @@ impl DeviceStorage {
                 newly.push(epochs[k]);
             }
             set_u64_insert(&mut dep_pair.1.published, epochs[k]);
+            set_u64_remove(&mut dep_pair.1.discarded, epochs[k]);
             proof {
                 let done = epochs@.subrange(0, k as int);
                 assert(epochs@.subrange(0, k + 1) =~= done.push(epochs@[k as int]));
                 done.lemma_push_to_set_commute(epochs@[k as int]);
                 assert(dep_pair.1.published@.to_set() =~= dep0.published@.to_set().union(epochs@.subrange(0, k + 1).to_set()));
+                assert(dep_pair.1.discarded@.to_set() =~= dep0.discarded@.to_set().difference(epochs@.subrange(0, k + 1).to_set()));
             }
             k += 1;
         }
@@ -1671,19 +1681,30 @@ impl DeviceStorage {
             assert(dep1.published@.to_set() =~= dep0.published@.to_set().union(g_epochs)) by {
                 assert(epochs@.subrange(0, epochs@.len() as int) =~= epochs@);
             };
+            assert(dep1.discarded@.to_set() =~= dep0.discarded@.to_set().difference(g_epochs)) by {
+                assert(epochs@.subrange(0, epochs@.len() as int) =~= epochs@);
+            };
             let pre = old(self).spec_view();
             let post = self.spec_view();
             assert(pre.deployments.contains_key(d) && pre.deployments[d] == dep0.spec_view());
             assert(pre.dep_of(d) == dep0.spec_view());
-            assert(dep1.spec_view() == SpecDep { published: pre.dep_of(d).published.union(g_epochs), ..pre.dep_of(d) }) by {
+            assert(dep1.spec_view() == SpecDep {
+                published: pre.dep_of(d).published.union(g_epochs),
+                discarded: pre.dep_of(d).discarded.difference(g_epochs),
+                ..pre.dep_of(d)
+            }) by {
                 assert(dep1.spec_view().published =~= dep0.spec_view().published.union(g_epochs));
                 assert(dep1.spec_view().epochs =~= dep0.spec_view().epochs);
-                assert(dep1.spec_view().discarded =~= dep0.spec_view().discarded);
+                assert(dep1.spec_view().discarded =~= dep0.spec_view().discarded.difference(g_epochs));
                 assert(dep1.spec_view().named =~= dep0.spec_view().named);
             };
             assert(post.deployments =~= pre.deployments.insert(
                 d,
-                SpecDep { published: pre.dep_of(d).published.union(g_epochs), ..pre.dep_of(d) },
+                SpecDep {
+                    published: pre.dep_of(d).published.union(g_epochs),
+                    discarded: pre.dep_of(d).discarded.difference(g_epochs),
+                    ..pre.dep_of(d)
+                },
             ));
             assert(spec_publish(pre, post, head, g_epochs));
             lemma_step_misc_preserves(pre, post);

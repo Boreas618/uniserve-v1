@@ -1012,3 +1012,111 @@ fn a_derivation_is_refused_without_a_retained_read_only_source() {
         }]
     );
 }
+
+#[test]
+fn a_discarded_epoch_cannot_be_reclaimed_under_the_same_claim_or_poison_published_visibility() {
+    let mut m = DeviceStorage::new(vec![1]);
+    m.take(Input::HeadConnect {
+        head: 1,
+        deployment: 1,
+    });
+    outputs(&mut m);
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 2,
+        retire: vec![],
+        secret: 77,
+    });
+    outputs(&mut m);
+    m.take(Input::Publish {
+        head: 1,
+        epochs: vec![2],
+    });
+    outputs(&mut m);
+
+    // Start trial epoch 3, then roll it back so epoch 3 is discarded under the current claim.
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 3,
+        retire: vec![],
+        secret: 77,
+    });
+    outputs(&mut m);
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 2,
+        retire: vec![3],
+        secret: 77,
+    });
+    outputs(&mut m);
+    assert_eq!(m.deployment(1).expect("dep").discarded, vec![3]);
+
+    // Reclaiming discarded epoch 3 under the same head/claim must be refused rather than letting
+    // it commit while remaining in `discarded` (which would leave its tensors permanently private).
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 3,
+        retire: vec![],
+        secret: 77,
+    });
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::DiscardedEpoch
+        }]
+    );
+
+    // Restoring a corrupted pre-fix image where an active/published epoch overlaps `discarded`
+    // is rejected by the ledger invariant check.
+    let mut poisoned = m.image();
+    poisoned.deployments[0].1.discarded.push(2);
+    assert!(DeviceStorage::restore(poisoned).is_none());
+
+    // Claiming a fresh epoch 4 succeeds and its published tensors are readable by epoch 5.
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 4,
+        retire: vec![],
+        secret: 77,
+    });
+    outputs(&mut m);
+    m.take(Input::Publish {
+        head: 1,
+        epochs: vec![4],
+    });
+    outputs(&mut m);
+    assert!(m.deployment(1).expect("dep").published.contains(&4));
+    assert!(!m.deployment(1).expect("dep").discarded.contains(&4));
+
+    // A new head taking over the deployment increments the claim and clears `discarded`, so it
+    // may use epoch 3 cleanly.
+    m.take(Input::HeadDisconnect { head: 1 });
+    outputs(&mut m);
+    m.take(Input::HeadConnect {
+        head: 2,
+        deployment: 1,
+    });
+    outputs(&mut m);
+    m.take(Input::Claim {
+        head: 2,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 3,
+        retire: vec![],
+        secret: 88,
+    });
+    assert!(matches!(
+        outputs(&mut m).as_slice(),
+        [Output::Done(Done::Claimed { claim: 2, .. })]
+    ));
+}

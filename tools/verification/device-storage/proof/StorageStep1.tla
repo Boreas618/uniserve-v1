@@ -151,7 +151,8 @@ THEOREM StepClaim ==
              named == Named(e, named1)
              claim1 == IF held THEN dep[d].claim ELSE dep[d].claim + 1
              tens == Drop(LAMBDA id, r : r[1] = d /\ (r[3] \in retired \/ (r[3] = e /\ r[2] \notin named)))
-  <1>1. /\ dep' = [dep EXCEPT ![d] = [claim |-> claim1, head |-> h, epochs |-> epochs1,
+  <1>1. /\ ~held \/ e \notin dep[d].disc
+        /\ dep' = [dep EXCEPT ![d] = [claim |-> claim1, head |-> h, epochs |-> epochs1,
                                       pub |-> (IF held THEN dep[d].pub ELSE {}) \cap epochs1,
                                       disc |-> IF held THEN dep[d].disc \cup (trial \cap retired) ELSE {},
                                       named |-> named1]]
@@ -161,7 +162,7 @@ THEOREM StepClaim ==
                                           THEN [y \in Slots |-> 0] ELSE lost[x]]
         /\ wonly' = {x \in wonly : x[1] # d \/ (held /\ x[2] \notin retired)}
         /\ UNCHANGED <<sess, hconn, proc, shot, res, ts, task, rs>>
-    BY DEF Claim
+    BY DesignOff DEF Claim
   <1>2. /\ TenType' /\ StoType' /\ TensorInv'
         /\ \A d0 \in Deployments, g \in Gpus :
               /\ StoragesOf(d0, g)' \subseteq StoragesOf(d0, g)
@@ -380,9 +381,10 @@ THEOREM StepPublish ==
   PROVE  CoreInv'
   <1>0. TypeInv
     BY DEF IndInv, CoreInv
-  <1>1. /\ dep' = [dep EXCEPT ![HeadOf[h]].pub = @ \cup E]
+  <1>1. /\ E \subseteq dep[HeadOf[h]].epochs
+        /\ dep' = [dep EXCEPT ![HeadOf[h]].pub = @ \cup E, ![HeadOf[h]].disc = @ \ E]
         /\ UNCHANGED <<sess, hconn, proc, shot, ten, sto, limits, res, lost, wonly, ts, task, rs>>
-    BY DEF Publish
+    BY DesignOff DEF Publish
   <1>2. TypeInv'
     <2>1. DepType'
       <3> DEFINE d == HeadOf[h]
@@ -496,4 +498,86 @@ THEOREM StepKeepWeights ==
     BY <1>1, ProcKept, TaskKept, ReservedKept DEF IndInv, CoreInv
   <1> QED
     BY <1>2, <1>3, <1>4, <1>5 DEF IndInv, CoreInv
+
+-----------------------------------------------------------------------------
+(* DepInv preservation for the four head actions that modify `dep`.         *)
+THEOREM DepHeadDisconnect ==
+  ASSUME IndInv, NEW h \in Heads, HeadDisconnect(h)
+  PROVE  DepInv'
+  <1> DEFINE d == HeadOf[h]
+  <1>1. d \in Deployments /\ dep \in [Deployments -> DepRec] /\ dep[d] \in DepRec
+    BY DEF IndInv, CoreInv, TypeInv, DepType
+  <1>2. dep' = [dep EXCEPT ![d].head = IF @ = h THEN None ELSE @]
+    BY DEF HeadDisconnect
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv, DepInv, DepRec
+
+THEOREM DepClaim ==
+  ASSUME IndInv, NEW h \in Heads, NEW cl \in Claimants, NEW S \in SUBSET Scopes,
+         NEW e \in Epochs, NEW R \in SUBSET Epochs, Claim(h, cl, S, e, R)
+  PROVE  DepInv'
+  <1> DEFINE d == HeadOf[h]
+             held == dep[d].head = h
+             trial == dep[d].epochs \ dep[d].pub
+             retired == R \cup (IF held THEN {} ELSE trial \ {e})
+             epochs1 == ((IF held THEN dep[d].epochs ELSE {}) \cup {e}) \ retired
+             named0 == IF held THEN dep[d].named ELSE [x \in Epochs |-> [c \in Claimants |-> {}]]
+             named1 == [x \in Epochs |-> IF x = e THEN [named0[x] EXCEPT ![cl] = S]
+                                         ELSE IF x \in epochs1 THEN named0[x]
+                                         ELSE [c \in Claimants |-> {}]]
+             claim1 == IF held THEN dep[d].claim ELSE dep[d].claim + 1
+  <1>1. d \in Deployments /\ dep \in [Deployments -> DepRec] /\ dep[d] \in DepRec
+    BY DEF IndInv, CoreInv, TypeInv, DepType
+  <1>2. /\ ~held \/ e \notin dep[d].disc
+        /\ dep' = [dep EXCEPT ![d] = [claim |-> claim1, head |-> h, epochs |-> epochs1,
+                                      pub |-> (IF held THEN dep[d].pub ELSE {}) \cap epochs1,
+                                      disc |-> IF held THEN dep[d].disc \cup (trial \cap retired) ELSE {},
+                                      named |-> named1]]
+    BY DesignOff DEF Claim
+  <1> SUFFICES ASSUME NEW d0 \in Deployments
+               PROVE  dep'[d0].pub \subseteq dep'[d0].epochs /\ dep'[d0].epochs \cap dep'[d0].disc = {}
+    BY DEF DepInv
+  <1>3. CASE d0 # d
+    BY <1>1, <1>2, <1>3 DEF IndInv, DepInv
+  <1>4. CASE d0 = d
+    <2>1. dep[d].epochs \cap dep[d].disc = {}
+      BY <1>1 DEF IndInv, DepInv
+    <2>2. dep'[d].epochs = epochs1
+          /\ dep'[d].pub = (IF held THEN dep[d].pub ELSE {}) \cap epochs1
+          /\ dep'[d].disc = IF held THEN dep[d].disc \cup (trial \cap retired) ELSE {}
+      BY <1>1, <1>2
+    <2> QED
+      BY <1>2, <1>4, <2>1, <2>2
+  <1> QED
+    BY <1>3, <1>4
+
+THEOREM DepUnclaim ==
+  ASSUME IndInv, NEW h \in Heads, NEW e \in Epochs, NEW S \in SUBSET Scopes, Unclaim(h, e, S)
+  PROVE  DepInv'
+  <1> DEFINE d == HeadOf[h]
+  <1>1. d \in Deployments /\ dep \in [Deployments -> DepRec] /\ dep[d] \in DepRec
+    BY DEF IndInv, CoreInv, TypeInv, DepType
+  <1>2. dep' = [dep EXCEPT ![d].named[e] = IF e \in dep[d].epochs THEN [c \in Claimants |-> @[c] \ S] ELSE @]
+    BY DEF Unclaim
+  <1> QED
+    BY <1>1, <1>2 DEF IndInv, DepInv, DepRec
+
+THEOREM DepPublish ==
+  ASSUME IndInv, NEW h \in Heads, NEW E \in SUBSET Epochs, Publish(h, E)
+  PROVE  DepInv'
+  <1> DEFINE d == HeadOf[h]
+  <1>1. d \in Deployments /\ dep \in [Deployments -> DepRec] /\ dep[d] \in DepRec
+    BY DEF IndInv, CoreInv, TypeInv, DepType
+  <1>2. /\ E \subseteq dep[d].epochs
+        /\ dep' = [dep EXCEPT ![d].pub = @ \cup E, ![d].disc = @ \ E]
+    BY DesignOff DEF Publish
+  <1> SUFFICES ASSUME NEW d0 \in Deployments
+               PROVE  dep'[d0].pub \subseteq dep'[d0].epochs /\ dep'[d0].epochs \cap dep'[d0].disc = {}
+    BY DEF DepInv
+  <1>3. CASE d0 # d
+    BY <1>1, <1>2, <1>3 DEF IndInv, DepInv
+  <1>4. CASE d0 = d
+    BY <1>1, <1>2, <1>4 DEF IndInv, DepInv, DepRec
+  <1> QED
+    BY <1>3, <1>4
 =============================================================================

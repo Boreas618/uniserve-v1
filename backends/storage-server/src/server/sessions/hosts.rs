@@ -39,7 +39,7 @@ use evoserve::kv::Transport;
 
 use super::Pages;
 use super::polling::{Notice, Notifier};
-use crate::server::peers::Secrets;
+use crate::Secrets;
 
 /// Which end of a span that runs on another host is storage of this host, which that host
 /// reaches as a region of another host ([`Region::Remote`]) at the address the connection leaves

@@ -380,14 +380,7 @@ impl Source {
     }
 }
 
-/// Which way a move between this host and another host goes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Direction {
-    /// From the other host's region into this host's allocation: a READ.
-    Read,
-    /// From this host's allocation into the other host's region: a WRITE.
-    Write,
-}
+pub(super) use super::transport::Direction;
 
 /// A task's move between another host's region and an allocation of this host's, before that
 /// host exposed its region; `hold` holds the GPU of a device allocation of this host.

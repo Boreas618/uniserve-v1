@@ -337,7 +337,7 @@ fn runtime(builtins: &Module, deployment: Option<(&Package, &Module)>) -> Option
         deployment.map(|(_, module)| module),
         &functions,
         Arc::clone(crate::stats::store()) as Arc<dyn registry::Series>,
-        crate::process::egress::egress(),
+        crate::stats::egress(),
         Budget::MODEL,
     )
     .inspect_err(|error| tracing::warn!("the engine's probes do not load: {error}"))

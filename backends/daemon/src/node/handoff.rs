@@ -281,6 +281,10 @@ struct Handoff {
     /// of its own wrote, whose next images keep the environment as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sysroot: Option<Named>,
+    /// Monotonic high-water mark of every epoch number issued or observed by this deployment,
+    /// preserved across daemon `exec` so rolled-back/discarded epoch numbers are never reused.
+    #[serde(default)]
+    highest_epoch: u64,
     descriptors: Vec<RawFd>,
 }
 
@@ -429,6 +433,9 @@ pub(crate) struct HandoverPayload {
     pub(crate) peer_secret: Option<[u8; 32]>,
     /// Engine interface versions spoken by the active engines.
     pub(crate) spoken: Vec<u32>,
+    /// Monotonic high-water mark of every epoch number issued or observed by this deployment.
+    #[serde(default)]
+    pub(crate) highest_epoch: u64,
 }
 
 /// One replica's state inside [`HandoverPayload`].
@@ -1019,6 +1026,7 @@ pub(crate) async fn exec(
         admissions_paused: leader.paused(),
         previous,
         sysroot: Some(previous_sysroot.unwrap_or(own_sysroot)),
+        highest_epoch: leader.epochs().highest_epoch(),
         descriptors: Vec::new(),
     };
     // The engines dial the request socket again once the next image runs; the dial waits in its
@@ -1836,6 +1844,7 @@ async fn restore(
         previous,
         versions,
         sysroot,
+        highest_epoch,
         ..
     } = handoff;
     let jobs = taken_jobs(jobs, &mut taken)?;
@@ -1921,6 +1930,17 @@ async fn restore(
         .filter(|(replica, _)| replica.engine != 0)
         .map(|(replica, _)| replica.served.clone())
         .collect();
+    // Pre-fix daemon images did not carry `highest_epoch` in `Handoff`; recover the deployment's
+    // highest known epoch (including discarded trial epochs) from the Storage Server handoff so
+    // the next epoch allocation never reuses a discarded epoch number.
+    let highest_epoch = if highest_epoch > 0 {
+        highest_epoch
+    } else {
+        service
+            .storage_state()
+            .and_then(|state| storage_server::Handoff::highest_epoch(state, &deployment))
+            .unwrap_or(0)
+    };
     let daemon = Daemon::resume(
         leader_host,
         Some(processes.clone()),
@@ -1949,6 +1969,9 @@ async fn restore(
     let (updates, epoch_records, awake) =
         Updater::from_daemon(&daemon, deployment.clone(), recorder.clone())
             .context("the leader's daemon commands no engine")?;
+    if highest_epoch > 0 {
+        epoch_records.observe_epoch(highest_epoch);
+    }
     spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
     let control = Arc::new(control);
     let adopted = adopt_replicas(&control, replicas, &config, &recorder).await?;
@@ -2676,5 +2699,77 @@ mod tests {
             resolved_adopted_processes(&[("10.0.0.1".to_owned(), 7)], 7, &served, "10.0.0.1"),
             vec![("10.0.0.2".to_owned(), 7)]
         );
+    }
+
+    /// Planned cross-host handover carries the monotonic `highest_epoch` watermark while
+    /// accepting pre-fix payloads that omitted the field (defaulting to `0`).
+    #[test]
+    fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
+        let config = Config {
+            model: Some("org/model".to_owned()),
+            hosts: vec!["10.0.0.2".to_owned()],
+            ..Config::default()
+        };
+        let payload = HandoverPayload {
+            format: FORMATS.newest(),
+            deployment: "model".to_owned(),
+            revision: 9,
+            elapsed_s: 1.5,
+            config: crate::config::printed(&config).unwrap(),
+            stated: Vec::new(),
+            api_key: None,
+            revisions: crate::package::revision::ExportedRevisions {
+                current: None,
+                revisions: Vec::new(),
+            },
+            replicas: Vec::new(),
+            adapters: std::collections::BTreeMap::new(),
+            admissions_paused: false,
+            jobs: Vec::new(),
+            peer_secret: None,
+            spoken: Vec::new(),
+            highest_epoch: 7,
+        };
+        let encoded = encode_handover(&payload).unwrap();
+        let (decoded, _) = decode_and_validate_handover(&encoded, "model", "10.0.0.2").unwrap();
+        assert_eq!(decoded.highest_epoch, 7);
+
+        // Encode a payload without `highest_epoch` to simulate a pre-fix leader image.
+        #[derive(Serialize)]
+        struct PreFixHandoverPayload {
+            format: u32,
+            deployment: String,
+            revision: u64,
+            elapsed_s: f64,
+            config: String,
+            stated: Vec<String>,
+            api_key: Option<String>,
+            revisions: crate::package::revision::ExportedRevisions,
+            replicas: Vec<HandoverReplica>,
+            adapters: std::collections::BTreeMap<String, Adapter>,
+            admissions_paused: bool,
+            jobs: Vec<HandoverJob>,
+            peer_secret: Option<[u8; 32]>,
+            spoken: Vec<u32>,
+        }
+        let pre_fix = service::msgpack::encode(&PreFixHandoverPayload {
+            format: payload.format,
+            deployment: payload.deployment,
+            revision: payload.revision,
+            elapsed_s: payload.elapsed_s,
+            config: payload.config,
+            stated: payload.stated,
+            api_key: payload.api_key,
+            revisions: payload.revisions,
+            replicas: payload.replicas,
+            adapters: payload.adapters,
+            admissions_paused: payload.admissions_paused,
+            jobs: payload.jobs,
+            peer_secret: payload.peer_secret,
+            spoken: payload.spoken,
+        })
+        .unwrap();
+        let (decoded_old, _) = decode_and_validate_handover(&pre_fix, "model", "10.0.0.2").unwrap();
+        assert_eq!(decoded_old.highest_epoch, 0);
     }
 }

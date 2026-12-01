@@ -9,19 +9,51 @@
 //! - [`RowTransfer`] describes a 2D row-strided READ or WRITE posted as a [`Flight`].
 //! - [`LoopbackPair`] drives RDMA calibration reads over either transport with identical timing.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ::storage::protocol::{LinkEnd, Registration};
 use ::storage::settings::Transports;
 use evoserve::kv::Transport;
+use serde::{Deserialize, Serialize};
 
 use crate::Error;
 
-use super::calibration::RemotePath;
 use super::mooncake;
-use super::network::Direction;
 use super::nixl;
-use super::storage::nixl_key;
+
+/// The key of the next NIXL registration of the process (`nixl::Region::key`):
+/// keys are never reused while the process, and with it its agent, lives.
+static NIXL_KEYS: AtomicU64 = AtomicU64::new(1);
+
+/// A key for a new NIXL registration.
+pub(super) fn nixl_key() -> u64 {
+    NIXL_KEYS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Which way a move between this host and another host goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Direction {
+    /// From the other host's region into this host's allocation: a READ.
+    Read,
+    /// From this host's allocation into the other host's region: a WRITE.
+    Write,
+}
+
+/// How a copy from another host's storage reaches this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemotePath {
+    /// Another host's device storage of the NVLink fabric, imported by its fabric handle and
+    /// copied by the copy engines of the destination's GPU.
+    Fabric,
+    /// A NIXL READ this host's agent posts through the host's RDMA ports (and a NIXL WRITE the
+    /// other way, at the same rate).
+    Read,
+    /// A READ the Transfer Engine of this host posts through the host's RDMA ports (and a WRITE
+    /// the other way, at the same rate).
+    Mooncake,
+}
 
 /// Whether a registered memory range resides in host DRAM or GPU VRAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

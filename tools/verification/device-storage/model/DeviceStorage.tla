@@ -135,6 +135,9 @@ ForeignMerge == H("ForeignMerge")
 UnclaimedSession == H("UnclaimedSession")
 \* A derived tensor is put at its derivation's submission, before its copies landed.
 EarlyPublish == H("EarlyPublish")
+\* A head reclaims an epoch it previously discarded on trial under the same claim, and
+\* publishing does not clear it from `disc`, leaving the committed epoch permanently private.
+DiscardedReuse == H("DiscardedReuse")
 
 VARIABLES
     dep,     \* [Deployments -> [claim, head, epochs, pub, disc, named]]
@@ -334,6 +337,7 @@ Claim(h, cl, S, e, R) ==
         claim1 == IF held THEN dep[d].claim ELSE dep[d].claim + 1
     IN
     /\ Claimable(h)
+    /\ ~held \/ e \notin dep[d].disc \/ DiscardedReuse
     /\ held \/ ClaimVictims(d) = {}
     /\ claim1 <= MaxClaims
     /\ dep' = [dep EXCEPT ![d] = [claim |-> claim1, head |-> h, epochs |-> epochs1,
@@ -363,7 +367,8 @@ Publish(h, E) ==
     LET d == HeadOf[h] IN
     /\ IsHead(h)
     /\ E \subseteq dep[d].epochs
-    /\ dep' = [dep EXCEPT ![d].pub = @ \cup E]
+    /\ dep' = [dep EXCEPT ![d].pub = @ \cup E,
+                          ![d].disc = IF DiscardedReuse THEN @ ELSE @ \ E]
     /\ UNCHANGED <<hconn, proc, shot, ten, sto, limits, res, lost, wonly, sess, ts, task, rs>>
 
 (* `keep_weights`: the epochs E keep their read-only tensors and the        *)

@@ -36,8 +36,7 @@ use storage::runtime::{Completion, GroupId, Open, Opened, Request, RequestId, Se
 
 use crate::batch::{Batch, BatchOutput, Capacity, ErrorCode};
 use crate::memory::pool::info::CacheTable;
-use crate::memory::room::DeviceRoom;
-use crate::process::binding::{Room, UpdateRoom, WeightsUpdated};
+use crate::memory::room::{DeviceRoom, Room, UpdateRoom, WeightsUpdated};
 use crate::worker::capture::Key;
 
 /// Engine-to-worker request envelope.

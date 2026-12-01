@@ -28,7 +28,7 @@ use proto::{MappedMedia, MediaReceiver};
 use service::{Connection, lock};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::engine::control::{ENGINE_GROUP, ProcessSocket};
+use super::{ENGINE_GROUP, ProcessSocket};
 use crate::observation::{Cursor, Store};
 
 /// One engine process on a node, by the engine number its process link is

@@ -166,5 +166,10 @@ CoreInv ==
     /\ ReservedLive
     /\ QuotaBound
 
-IndInv == CoreInv /\ DeriveInv
+(* Every deployment's published epochs are among its epochs and every active *)
+(* epoch is disjoint from `disc`, so a published epoch is never private.     *)
+DepInv ==
+    \A d \in Deployments : dep[d].pub \subseteq dep[d].epochs /\ dep[d].epochs \cap dep[d].disc = {}
+
+IndInv == CoreInv /\ DeriveInv /\ DepInv
 =============================================================================

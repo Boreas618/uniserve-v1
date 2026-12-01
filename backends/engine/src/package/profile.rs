@@ -1019,7 +1019,7 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     // device region, which an epoch's generations keep.
     let laid = |model: &Model| {
         let contexts = model.contexts();
-        let stored = crate::process::ranks::stored_types(
+        let stored = crate::memory::pool::layout::stored_types(
             &contexts,
             model.dtype(),
             &proto::config::KvCacheConfig::default(),
@@ -1042,7 +1042,7 @@ fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     assert_eq!(serving, drafting);
     assert_eq!(serving_digest, drafting_digest);
 
-    let refusal = crate::process::ranks::stored_types(
+    let refusal = crate::memory::pool::layout::stored_types(
         &serving,
         DType::BF16,
         &proto::config::KvCacheConfig {
@@ -1220,7 +1220,7 @@ fn the_ergo_package_lays_out_its_draft_cache_whatever_the_drafts() {
         let model = ergo_drafting(&tensor_experts_rank(8, 0), drafts, &acceptance)
             .unwrap_or_else(|error| panic!("Ergo of {drafts} drafts: {error}"));
         let contexts = model.contexts();
-        let stored = crate::process::ranks::stored_types(
+        let stored = crate::memory::pool::layout::stored_types(
             &contexts,
             model.dtype(),
             &proto::config::KvCacheConfig::default(),

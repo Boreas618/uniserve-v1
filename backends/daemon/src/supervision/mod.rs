@@ -548,6 +548,33 @@ impl Starting {
     }
 }
 
+/// Binds the leader's join listener for the endpoint `dist_init_addr` states: its port on
+/// every interface (port 0 picks one). Returns the listener and the endpoint members join at,
+/// the stated host with the bound port, which the leader's readiness record states.
+fn bind_join_listener(
+    dist_init_addr: &::service::Endpoint,
+) -> anyhow::Result<(Listener, ::service::Endpoint)> {
+    let ::service::Endpoint::Tcp { host, port } = dist_init_addr else {
+        anyhow::bail!("the leader's join endpoint {dist_init_addr} is no TCP endpoint");
+    };
+    let listener = Listener::bind(&::service::Endpoint::Tcp {
+        host: std::net::Ipv4Addr::UNSPECIFIED.to_string(),
+        port: *port,
+    })
+    .with_context(|| format!("binding the leader's join endpoint {dist_init_addr}"))?;
+    let bound = listener
+        .endpoint()
+        .port()
+        .context("a TCP listener has a port")?;
+    Ok((
+        listener,
+        ::service::Endpoint::Tcp {
+            host: host.clone(),
+            port: bound,
+        },
+    ))
+}
+
 impl Daemon {
     /// Binds the leader's join listener for the endpoint `dist_init_addr` states: its port on
     /// every interface (port 0 picks one). Returns the listener and the endpoint members join at,
@@ -559,25 +586,7 @@ impl Daemon {
     pub fn bind_join(
         dist_init_addr: &::service::Endpoint,
     ) -> anyhow::Result<(Listener, ::service::Endpoint)> {
-        let ::service::Endpoint::Tcp { host, port } = dist_init_addr else {
-            anyhow::bail!("the leader's join endpoint {dist_init_addr} is no TCP endpoint");
-        };
-        let listener = Listener::bind(&::service::Endpoint::Tcp {
-            host: std::net::Ipv4Addr::UNSPECIFIED.to_string(),
-            port: *port,
-        })
-        .with_context(|| format!("binding the leader's join endpoint {dist_init_addr}"))?;
-        let bound = listener
-            .endpoint()
-            .port()
-            .context("a TCP listener has a port")?;
-        Ok((
-            listener,
-            ::service::Endpoint::Tcp {
-                host: host.clone(),
-                port: bound,
-            },
-        ))
+        bind_join_listener(dist_init_addr)
     }
 
     /// Starts this node's daemon ([`Starting::run`]), for a caller that never stops it while it
@@ -1325,7 +1334,7 @@ impl Network {
         address: IpAddr,
         join: &::service::Endpoint,
     ) -> anyhow::Result<(Self, ::service::Endpoint)> {
-        let (join, endpoint) = Daemon::bind_join(join)?;
+        let (join, endpoint) = bind_join_listener(join)?;
         let processes = bind_processes(address)?;
         Ok((
             Self {

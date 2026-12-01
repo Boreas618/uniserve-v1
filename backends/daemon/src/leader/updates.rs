@@ -738,16 +738,13 @@ impl Leader {
         for epoch in &live_epochs {
             dead_epochs.remove(epoch);
         }
-        let max_known_epoch = self
-            .epochs
-            .records()
-            .keys()
-            .chain(live_epochs.iter())
+        let floor = live_epochs
+            .iter()
             .chain(dead_epochs.iter())
             .copied()
             .max()
             .unwrap_or(0);
-        let target_epoch = max_known_epoch + 1;
+        let target_epoch = self.epochs.allocate_epoch(floor);
         let launches = epoch_launches(&engine_config, target_epoch, revision).map_err(refused)?;
         if launches.len() != replicas.len() {
             return Err(UpdateError::Refused(format!(
@@ -1065,14 +1062,7 @@ impl Leader {
                 serving.number()
             )));
         }
-        let target_epoch = self
-            .epochs
-            .records()
-            .keys()
-            .copied()
-            .max()
-            .unwrap_or(serving.number())
-            + 1;
+        let target_epoch = self.epochs.allocate_epoch(serving.number());
 
         let engine = prepare_engine(
             target,

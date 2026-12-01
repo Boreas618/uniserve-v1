@@ -1366,6 +1366,102 @@ impl CallOutput {
     }
 }
 
+/// How the ranks of the block that computes a function compute its calls.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Placement {
+    /// Every rank of a model-parallel block computes its part of each call: the block's ranks'
+    /// positions in the group, ascending.
+    Every(Vec<usize>),
+    /// A block of units (`evoserve::model::Partition::Units`, or a block whose deployment
+    /// states a distribution): each rank holds the block whole, a call of a unit
+    /// (`evoserve::model::Forward::unit`) runs on the rank its unit is dealt to
+    /// ([`Placement::dealt`]), and a call of no unit, a join of the units, on the block's first
+    /// rank.
+    Dealt {
+        /// The block's name: the functions of one block deal the same units.
+        block: String,
+        /// The block's ranks' positions in the group, in the order the block lists them.
+        ranks: Vec<usize>,
+        /// The consecutive units each rank takes in a round (`units_per_rank`).
+        per_rank: usize,
+    },
+}
+
+impl Placement {
+    /// The positions of every rank that computes some call of the function.
+    pub(crate) fn ranks(&self) -> &[usize] {
+        match self {
+            Self::Every(ranks) | Self::Dealt { ranks, .. } => ranks,
+        }
+    }
+
+    /// The positions of the ranks that compute a call of `unit` (`None` for a call of no unit).
+    pub(crate) fn computing(&self, unit: Option<u32>) -> Vec<usize> {
+        match (self, unit) {
+            (Self::Every(ranks), _) => ranks.clone(),
+            (Self::Dealt { .. }, Some(unit)) => vec![self.dealt(unit)],
+            (Self::Dealt { ranks, .. }, None) => ranks.first().copied().into_iter().collect(),
+        }
+    }
+
+    /// The units of one round: `per_rank` consecutive units for each rank of a dealt block, in
+    /// the order the block lists its ranks; one for every rank of a model-parallel block.
+    fn round(&self) -> usize {
+        match self {
+            Self::Every(_) => 1,
+            Self::Dealt {
+                ranks, per_rank, ..
+            } => ranks.len().max(1) * (*per_rank).max(1),
+        }
+    }
+
+    /// The position of the rank `unit` is dealt to: the rounds deal their units to the block's
+    /// ranks in order, `per_rank` consecutive units each, so a round's units decode on every
+    /// rank at once.
+    pub(crate) fn dealt(&self, unit: u32) -> usize {
+        match self {
+            Self::Every(ranks) => ranks.first().copied().unwrap_or_default(),
+            Self::Dealt {
+                ranks, per_rank, ..
+            } => {
+                let within = unit as usize % self.round();
+                ranks[within / (*per_rank).max(1)]
+            }
+        }
+    }
+
+    /// The unit whose calls the rank at `position` computes ahead when the group reaches the
+    /// first call of `unit`: when `unit` begins a round, the rank's first unit of that round,
+    /// which it computes beside the round's other ranks' first units instead of waiting for its
+    /// calls' turn in the request's order. A rank's later units of a round, and every unit of
+    /// a block of one rank, compute in their own turn: a rank's buffers hold one unit's work
+    /// until a join reads it.
+    pub(crate) fn ahead(&self, unit: u32, position: usize) -> Option<u32> {
+        let Self::Dealt {
+            ranks, per_rank, ..
+        } = self
+        else {
+            return None;
+        };
+        if ranks.len() < 2 || !(unit as usize).is_multiple_of(self.round()) {
+            return None;
+        }
+        let place = ranks.iter().position(|rank| *rank == position)?;
+        u32::try_from(place * (*per_rank).max(1))
+            .ok()
+            .and_then(|offset| unit.checked_add(offset))
+    }
+
+    /// Whether `other` places the functions of the same dealt block: their units are one
+    /// request's units, dealt alike.
+    pub(crate) fn same_block(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Dealt { block, .. }, Self::Dealt { block: other, .. }) => block == other,
+            _ => false,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use evoserve::sampling::parameters::PARAMETER_COLUMNS;
