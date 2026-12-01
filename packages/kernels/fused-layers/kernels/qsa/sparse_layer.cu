@@ -421,9 +421,8 @@ int attend(Call* call, cudaStream_t stream) {
     const bf16* projected = as<bf16>(call->projected);
     bf16* attended = as<bf16>(call->attended);
     if (a.splits == 33) {
-        attention_merge_tiled_kernel<<<dim3(rows * 6, 8), 128, 0, stream>>>(a.partial, a.lse,
-            projected, attended);
-        CHECKED(cudaGetLastError());
+        CHECKED(launch(attention_merge_tiled_kernel, dim3(rows * 6, 8), dim3(128), 0, stream,
+            false, true, a.partial, a.lse, projected, attended));
     } else if (a.splits == 8) {
         CHECKED(launch(attention_merge_pairs_kernel<8>, dim3(rows * 6), dim3(128), 0, stream,
             false, true, a.partial, a.lse, projected, attended));
@@ -464,11 +463,10 @@ int experts(Call* call, cudaStream_t stream) {
             first_scales, second_scales, route_scales));
     } else {
         // The router's product is the runtime's GEMM, which the package ran before this stage.
-        // Quantize `x` first (dependent on the GEMM, independent of `counts`), then clear `counts`
-        // and run routing so `expert_fused_kernel` overlaps with `route_cutoff_kernel` via PDL.
+        // Quantize `x` and clear `counts` in one PDL launch so `route_cutoff_kernel` and
+        // `expert_fused_kernel` chain directly via PDL without a `cudaMemsetAsync` barrier.
         CHECKED(launch(route_quantize_kernel, dim3(rows, H / 256), dim3(256), 0, stream, false,
-            true, x, first_scales, quantized, quantized_scales));
-        CHECKED(cudaMemsetAsync(counts, 0, (EXPERTS + 1) * sizeof(int), stream));
+            true, x, first_scales, quantized, quantized_scales, counts));
         CHECKED(launch(qsa_routing::route_cutoff_kernel, dim3(rows), dim3(256), 0, stream, false,
             true, logits, counts, route_rows, route_slots, route_weights, active, slot_experts,
             slot_indices, shared_mid, rows, GATE_ROWS, second_scales, route_scales));
