@@ -544,174 +544,106 @@ impl Attention {
         } else {
             Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8)
         };
-        // On non-indexer layers at small batches (`tokens <= 8`, BS=1..2), overlap the tiny
-        // non-TMEM `SplitQKvNormCommit` (`tokens` CTAs) on the branch stream directly beside
-        // `wq_b` (`forward_qnorm`, `op=14`, fusing bit-exact q-LoRA RMSNorm + MXFP8 quant inside
-        // WarpSplitK so `wq_b` launches via PDL straight after `wq_kv`).
-        let overlap_qnorm_wq_b = sm100
-            && self.indexer.is_none()
-            && !swizzle_qr_scales
-            && tokens <= 8
-            && self.q_lora_rank == 1280
-            && q_kv.width() == 1792
-            && rotation.freq.len() == 32
-            && self.wq_b.is_fp8()
-            && q_kv.dtype() == DType::Bf16
-            && self.q_norm.dtype() == DType::Bf16;
-
-        let mut query = if overlap_qnorm_wq_b {
-            let query = {
-                let mut planes = batch.planes.borrow_mut();
-                let win_idx = self.rows.win_plane;
-                let (win_part, pool_part) = planes.split_at_mut(10);
-                let win_plane = &mut win_part[win_idx];
-                let (pool_kv_plane, pool_sc_plane) = match pools {
-                    Some(r) if r.ratio > 1 => {
-                        let kv_i = r.pool_kv_plane - 10;
-                        let sc_i = r.pool_sc_plane - 10;
-                        let (lo, hi) = pool_part.split_at_mut(sc_i);
-                        (&mut lo[kv_i], &mut hi[0])
-                    }
-                    _ => {
-                        let (lo, hi) = pool_part.split_at_mut(1);
-                        (&mut lo[0], &mut hi[0])
-                    }
-                };
-                let split_started = crate::kernels::start_split_q_kv_norm_commit(
-                    SplitQKvNormCommitArgs {
-                        q_kv: &q_kv,
-                        q_norm: &self.q_norm,
-                        kv_norm: &self.kv_norm,
-                        projections: projections.as_ref().unwrap_or(&self.sink),
-                        rotation,
-                        place,
-                        window: self.rows.win_off,
-                        ratio,
-                        eps: self.eps,
-                        qr_codes: &mut qr_codes,
-                        qr_scales: &mut qr_scales,
-                        win_plane,
-                        pool_kv_plane,
-                        pool_sc_plane,
-                    },
-                )?;
-                let query = self
-                    .wq_b
-                    .forward_qnorm(&q_kv, &self.q_norm, self.eps)?
-                    .reshape(&[tokens, heads, dim])?;
-                if let Some(started) = split_started {
-                    started.wait()?;
+        {
+            let mut planes = batch.planes.borrow_mut();
+            let win_idx = self.rows.win_plane;
+            // Disjoint plane borrows: win_plane is always in 0..10, while pool planes are in 10..16.
+            let (win_part, pool_part) = planes.split_at_mut(10);
+            let win_plane = &mut win_part[win_idx];
+            let (pool_kv_plane, pool_sc_plane) = match pools {
+                Some(r) if r.ratio > 1 => {
+                    let kv_i = r.pool_kv_plane - 10;
+                    let sc_i = r.pool_sc_plane - 10;
+                    let (lo, hi) = pool_part.split_at_mut(sc_i);
+                    (&mut lo[kv_i], &mut hi[0])
                 }
-                query
+                _ => {
+                    let (lo, hi) = pool_part.split_at_mut(1);
+                    (&mut lo[0], &mut hi[0])
+                }
             };
-            drop(q_kv);
+            call::<SplitQKvNormCommit>(SplitQKvNormCommitArgs {
+                q_kv: &q_kv,
+                q_norm: &self.q_norm,
+                kv_norm: &self.kv_norm,
+                projections: projections.as_ref().unwrap_or(&self.sink),
+                rotation,
+                place,
+                window: self.rows.win_off,
+                ratio,
+                eps: self.eps,
+                qr_codes: &mut qr_codes,
+                qr_scales: &mut qr_scales,
+                win_plane,
+                pool_kv_plane,
+                pool_sc_plane,
+            })?;
+        }
+        drop(q_kv);
+
+        let mut query = if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
+            // On indexer layers, hand `compressor` + `projections` and the `Attention::wq_b`
+            // closure into `Indexer::select` so non-TMEM `Compress` + `weights_proj` overlap
+            // `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`, started beside the forward,
+            // and non-TMEM `SelectTopk*` overlaps the forward's `Attention::wq_b` (0 concurrent
+            // TMEM).
+            let comp_proj = compressor
+                .as_ref()
+                .zip(projections.as_ref())
+                .map(|(c, p)| (*c, p));
+            let (sel, query) = indexer.select(
+                &qr_codes,
+                &qr_scales,
+                x,
+                batch,
+                rotation,
+                source,
+                candidates,
+                comp_proj,
+                || {
+                    self.wq_b
+                        .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
+                        .reshape(&[tokens, heads, dim])
+                },
+            )?;
+            drop(projections);
+            if sm100
+                && dim == 512
+                && tokens >= 128
+                && heads == 16
+                && sel.width() == 512
+                && rotation.freq.len() == 32
+                && query.dtype() == DType::Bf16
+            {
+                let num_groups = tokens.div_ceil(4);
+                let page_size = batch.planes.borrow()[self.rows.win_plane].shape()[1];
+                let mut meta = Tensor::temporary(&[num_groups, 16], DType::I32);
+                let mut upack = Tensor::temporary(&[num_groups, 2048], DType::U32);
+                call::<DedupSelectionG4>(DedupSelectionG4Args {
+                    list: &sel,
+                    place,
+                    window: self.window,
+                    ratio: source.ratio,
+                    page_size,
+                    meta: &mut meta,
+                    upack: &mut upack,
+                })?;
+                *dedup = Some((source.ratio, self.window, meta, upack));
+            } else {
+                *dedup = None;
+            }
+            *selection = Some(sel);
+            query
+        } else {
+            let query = self
+                .wq_b
+                .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
+                .reshape(&[tokens, heads, dim])?;
             if let (Some(compressor), Some(projections)) = (compressor, &projections) {
                 launch_serial_compress(compressor, projections, batch, rotation, place)?;
             }
             drop(projections);
             query
-        } else {
-            {
-                let mut planes = batch.planes.borrow_mut();
-                let win_idx = self.rows.win_plane;
-                // Disjoint plane borrows: win_plane is always in 0..10, while pool planes are in 10..16.
-                let (win_part, pool_part) = planes.split_at_mut(10);
-                let win_plane = &mut win_part[win_idx];
-                let (pool_kv_plane, pool_sc_plane) = match pools {
-                    Some(r) if r.ratio > 1 => {
-                        let kv_i = r.pool_kv_plane - 10;
-                        let sc_i = r.pool_sc_plane - 10;
-                        let (lo, hi) = pool_part.split_at_mut(sc_i);
-                        (&mut lo[kv_i], &mut hi[0])
-                    }
-                    _ => {
-                        let (lo, hi) = pool_part.split_at_mut(1);
-                        (&mut lo[0], &mut hi[0])
-                    }
-                };
-                call::<SplitQKvNormCommit>(SplitQKvNormCommitArgs {
-                    q_kv: &q_kv,
-                    q_norm: &self.q_norm,
-                    kv_norm: &self.kv_norm,
-                    projections: projections.as_ref().unwrap_or(&self.sink),
-                    rotation,
-                    place,
-                    window: self.rows.win_off,
-                    ratio,
-                    eps: self.eps,
-                    qr_codes: &mut qr_codes,
-                    qr_scales: &mut qr_scales,
-                    win_plane,
-                    pool_kv_plane,
-                    pool_sc_plane,
-                })?;
-            }
-            drop(q_kv);
-
-            if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
-                // On indexer layers, hand `compressor` + `projections` and the `Attention::wq_b`
-                // closure into `Indexer::select` so non-TMEM `Compress` + `weights_proj` overlap
-                // `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`, started beside the forward,
-                // and non-TMEM `SelectTopk*` overlaps the forward's `Attention::wq_b` (0 concurrent
-                // TMEM).
-                let comp_proj = compressor
-                    .as_ref()
-                    .zip(projections.as_ref())
-                    .map(|(c, p)| (*c, p));
-                let (sel, query) = indexer.select(
-                    &qr_codes,
-                    &qr_scales,
-                    x,
-                    batch,
-                    rotation,
-                    source,
-                    candidates,
-                    comp_proj,
-                    || {
-                        self.wq_b
-                            .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
-                            .reshape(&[tokens, heads, dim])
-                    },
-                )?;
-                drop(projections);
-                if sm100
-                    && dim == 512
-                    && tokens >= 64
-                    && heads == 16
-                    && sel.width() == 512
-                    && rotation.freq.len() == 32
-                    && query.dtype() == DType::Bf16
-                {
-                    let num_groups = tokens.div_ceil(4);
-                    let page_size = batch.planes.borrow()[self.rows.win_plane].shape()[1];
-                    let mut meta = Tensor::temporary(&[num_groups, 16], DType::I32);
-                    let mut upack = Tensor::temporary(&[num_groups, 2048], DType::U32);
-                    call::<DedupSelectionG4>(DedupSelectionG4Args {
-                        list: &sel,
-                        place,
-                        window: self.window,
-                        ratio: source.ratio,
-                        page_size,
-                        meta: &mut meta,
-                        upack: &mut upack,
-                    })?;
-                    *dedup = Some((source.ratio, self.window, meta, upack));
-                } else {
-                    *dedup = None;
-                }
-                *selection = Some(sel);
-                query
-            } else {
-                let query = self
-                    .wq_b
-                    .forward_quantized(&qr_codes, &qr_scales, 1, DType::Bf16)?
-                    .reshape(&[tokens, heads, dim])?;
-                if let (Some(compressor), Some(projections)) = (compressor, &projections) {
-                    launch_serial_compress(compressor, projections, batch, rotation, place)?;
-                }
-                drop(projections);
-                query
-            }
         };
         drop((qr_codes, qr_scales));
 
@@ -760,7 +692,7 @@ impl Attention {
             };
             let prededup = match (fuse_rope_q, source, dedup.as_ref()) {
                 (true, Some(s), Some((d_ratio, d_window, meta, upack)))
-                    if tokens >= 64
+                    if tokens >= 128
                         && heads == 16
                         && list.width() == 512
                         && *d_ratio == s.ratio
