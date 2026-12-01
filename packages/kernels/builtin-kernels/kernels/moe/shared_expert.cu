@@ -1536,13 +1536,31 @@ extern "C" __global__ void __launch_bounds__(1024) evoserve_sort_mxfp8_bf16(
     uint16_t* warp_counts = shared_u16;
     int32_t* totals = reinterpret_cast<int32_t*>(warp_counts + wc_elems);
     int32_t* starts = totals + local_experts;
+    const int32_t past = tokens * top;
+    // Small-batch bitmap fast path: fits strictly inside `shared_u16` (`>= 72 * local_experts` B)
+    // with zero extra dynamic SMEM:
+    // - `past <= 256` (`local_experts <= 256`): 4 x u64/expert (`32 * E` B) + `starts`/`totals`
+    // - `past <= 576` (`local_experts <= 32`, e.g. Ergo BS=1 `T=9` and BS=8 `T=72`): 9 x u64/expert
+    //   (`72 * E` B) using static `bm_small` for `starts`/`totals`.
+    const bool use_bm4 = (past <= 256) && (local_experts <= 256);
+    const bool use_bm9 = !use_bm4 && (past <= 576) && (local_experts <= 32);
+    const bool use_bitmap = use_bm4 || use_bm9;
+    const int bm_words = use_bm4 ? 4 : 9;
 
-    // Zero block 0's shared histogram while the preceding kernel finishes, before `wait`.
+    // Zero block 0's shared state while the preceding kernel finishes, before `wait`.
     if (blockIdx.x == 0) {
-        const int total_u32 = wc_elems >> 1;
-        uint32_t* wc_u32 = reinterpret_cast<uint32_t*>(warp_counts);
-        for (int index = static_cast<int>(threadIdx.x); index < total_u32; index += kThreads) {
-            wc_u32[index] = 0u;
+        if (use_bitmap) {
+            uint64_t* route_mask = reinterpret_cast<uint64_t*>(shared_u16);
+            const int total_u64 = local_experts * bm_words;
+            for (int idx = static_cast<int>(threadIdx.x); idx < total_u64; idx += kThreads) {
+                route_mask[idx] = 0ULL;
+            }
+        } else {
+            const int total_u32 = wc_elems >> 1;
+            uint32_t* wc_u32 = reinterpret_cast<uint32_t*>(warp_counts);
+            for (int index = static_cast<int>(threadIdx.x); index < total_u32; index += kThreads) {
+                wc_u32[index] = 0u;
+            }
         }
         __syncthreads();
     }
@@ -1552,10 +1570,161 @@ extern "C" __global__ void __launch_bounds__(1024) evoserve_sort_mxfp8_bf16(
 #endif
 
     if (blockIdx.x == 0) {
-        const int32_t past = tokens * top;
         const int32_t live = (live_tokens == nullptr) ? past : (live_tokens[0] * top);
-        const int warp = static_cast<int>(threadIdx.x) >> 5;
-        const int lane = static_cast<int>(threadIdx.x) & 31;
+        const int tid = static_cast<int>(threadIdx.x);
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+
+        if (use_bitmap) {
+            __shared__ int32_t bm_small_totals[32];
+            __shared__ int32_t bm_small_starts[32];
+            __shared__ int32_t bm_warp_sums[8];
+            uint64_t* route_mask = reinterpret_cast<uint64_t*>(shared_u16);
+            int32_t* bm_totals = use_bm9
+                                     ? bm_small_totals
+                                     : reinterpret_cast<int32_t*>(route_mask + local_experts * 4);
+            int32_t* bm_starts = use_bm9 ? bm_small_starts : (bm_totals + local_experts);
+
+            int32_t my_local = -1;
+            if (tid < past && tid < live) {
+                const int32_t cand = ids[tid] - local_offset;
+                if (cand >= 0 && cand < local_experts) {
+                    my_local = cand;
+                    atomicOr(reinterpret_cast<unsigned long long*>(
+                                 &route_mask[my_local * bm_words + (tid >> 6)]),
+                             1ULL << static_cast<uint32_t>(tid & 63));
+                }
+            }
+            __syncthreads();
+
+            if (local_experts <= 32) {
+                if (warp == 0) {
+                    int32_t my_count = 0;
+                    if (lane < local_experts) {
+                        const uint64_t* rm = route_mask + lane * bm_words;
+                        for (int w = 0; w < bm_words; ++w) {
+                            my_count += __popcll(rm[w]);
+                        }
+                        bm_totals[lane] = my_count;
+                    }
+                    const int32_t t =
+                        (lane < local_experts) ? sort_tiles_of(my_count, tile_tokens) : 0;
+                    int32_t inc = t;
+#pragma unroll
+                    for (int offset = 1; offset < 32; offset <<= 1) {
+                        const int32_t below = __shfl_up_sync(kAll, inc, offset);
+                        if (lane >= offset) {
+                            inc += below;
+                        }
+                    }
+                    if (lane < local_experts) {
+                        bm_starts[lane] = inc - t;
+                    }
+                    if (lane == 31) {
+                        total_padded_tokens[0] = inc * tile_tokens;
+                        num_non_exiting_tiles[0] = inc;
+                    }
+                }
+                __syncthreads();
+            } else {
+                int32_t my_in_warp_start = 0;
+                if (warp < 8) {
+                    int32_t my_count = 0;
+                    if (tid < local_experts) {
+                        const uint64_t* rm = route_mask + tid * 4;
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            my_count += __popcll(rm[w]);
+                        }
+                        bm_totals[tid] = my_count;
+                    }
+                    const int32_t t =
+                        (tid < local_experts) ? sort_tiles_of(my_count, tile_tokens) : 0;
+                    int32_t inc = t;
+#pragma unroll
+                    for (int offset = 1; offset < 32; offset <<= 1) {
+                        const int32_t below = __shfl_up_sync(kAll, inc, offset);
+                        if (lane >= offset) {
+                            inc += below;
+                        }
+                    }
+                    if (lane == 31) {
+                        bm_warp_sums[warp] = inc;
+                    }
+                    my_in_warp_start = inc - t;
+                }
+                __syncthreads();
+
+                if (warp < 8) {
+                    const int32_t wsum = (lane < 8) ? bm_warp_sums[lane] : 0;
+                    int32_t winc = wsum;
+#pragma unroll
+                    for (int offset = 1; offset < 8; offset <<= 1) {
+                        const int32_t below = __shfl_up_sync(kAll, winc, offset);
+                        if (lane >= offset) {
+                            winc += below;
+                        }
+                    }
+                    const int32_t warp_base = __shfl_sync(kAll, winc - wsum, warp);
+                    if (tid == 7) {
+                        total_padded_tokens[0] = winc * tile_tokens;
+                        num_non_exiting_tiles[0] = winc;
+                    }
+                    if (tid < local_experts) {
+                        bm_starts[tid] = warp_base + my_in_warp_start;
+                    }
+                }
+                __syncthreads();
+            }
+
+            // Emit tile metadata + `-1` padding in parallel across warps (disjoint from scatter).
+            for (int expert = warp; expert < local_experts; expert += kWarps) {
+                const int32_t count = bm_totals[expert];
+                if (count == 0) {
+                    continue;
+                }
+                const int32_t first_tile = bm_starts[expert];
+                const int32_t tiles = sort_tiles_of(count, tile_tokens);
+                const int32_t first_row = first_tile * tile_tokens;
+                const int32_t end_of_rows = first_row + count;
+                for (int32_t tile = lane; tile < tiles; tile += 32) {
+                    const int32_t end_of_tile = (first_tile + tile + 1) * tile_tokens;
+                    tile_to_expert[first_tile + tile] = expert;
+                    tile_to_limit[first_tile + tile] =
+                        (end_of_tile < end_of_rows) ? end_of_tile : end_of_rows;
+                }
+                const int32_t total_rows = tiles * tile_tokens;
+                for (int32_t row = count + lane; row < total_rows; row += 32) {
+                    permuted_to_expanded[first_row + row] = -1;
+                    permuted_to_token[first_row + row] = -1;
+                }
+            }
+
+            // Scatter live routes in exact ascending expanded-route order via `__popcll`.
+            if (tid < past) {
+                if (my_local >= 0) {
+                    const uint64_t* rm = route_mask + my_local * bm_words;
+                    const int my_word = tid >> 6;
+                    const uint64_t below = (1ULL << static_cast<uint32_t>(tid & 63)) - 1ULL;
+                    int32_t rank = 0;
+                    for (int w = 0; w < my_word; ++w) {
+                        rank += __popcll(rm[w]);
+                    }
+                    rank += __popcll(rm[my_word] & below);
+                    const int32_t row = bm_starts[my_local] * tile_tokens + rank;
+                    const bool pow2_top = (top & (top - 1)) == 0;
+                    const int top_shift = pow2_top ? (__ffs(top) - 1) : 0;
+                    expanded_to_permuted[tid] = row;
+                    permuted_to_expanded[row] = tid;
+                    permuted_to_token[row] =
+                        pow2_top ? (tid >> top_shift)
+                                 : static_cast<int32_t>(static_cast<uint32_t>(tid) /
+                                                        static_cast<uint32_t>(top));
+                } else {
+                    expanded_to_permuted[tid] = (tid < live) ? -1 : -2;
+                }
+            }
+        } else {
         uint16_t* counts = warp_counts + warp * stride;
 
         const int32_t groups = (past + 31) >> 5;
@@ -1758,6 +1927,7 @@ extern "C" __global__ void __launch_bounds__(1024) evoserve_sort_mxfp8_bf16(
                 counts[local] = static_cast<uint16_t>(counts[local] + __popc(peers));
             }
             __syncwarp();
+        }
         }
     } else {
         const int32_t row = static_cast<int32_t>(blockIdx.x) - 1;
