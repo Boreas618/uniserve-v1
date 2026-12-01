@@ -1264,20 +1264,13 @@ impl Scheduler {
         deadline
     }
 
-    /// What the loop waits for on the queue pair while it sleeps: completions while the pool owes
-    /// responses or the end of a drain's lend, room in the submission queue while requests are
-    /// held for it.
+    /// What the loop waits for on the queue pair while it sleeps: always completion records (the
+    /// buffer pool emits unsolicited `Completion::Ask` (`migrate(&[])`), `Completion::Freed`,
+    /// `Completion::Move`, and `Completion::Returned` records even when no request is outstanding,
+    /// and leaving an unsolicited `migrate(&[])` unread until the next step blocks subsequent
+    /// `Grow`s behind it), plus room in the submission queue while requests are held for it.
     fn interest(&self) -> Interest {
-        let mut interest = Interest::empty();
-        // A shrinking drain may wait on unsolicited `Completion::Freed` records once retired
-        // pages finish releasing on the pool, even with no request outstanding.
-        let drain_waits = self
-            .draining
-            .as_ref()
-            .is_some_and(|drain| drain.shrink || !drain.lent.is_empty());
-        if self.pair.owes() || drain_waits {
-            interest |= Interest::RECORDS;
-        }
+        let mut interest = Interest::RECORDS;
         if self.pair.holds() {
             interest |= Interest::ROOM;
         }

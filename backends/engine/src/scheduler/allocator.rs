@@ -322,6 +322,16 @@ impl Allocator {
         (count, owners)
     }
 
+    /// Whether the built-in `slab` allocator currently serves `"Allocator"` (no deployment
+    /// allocator registered, or the deployment allocator faulted and fell back).
+    ///
+    /// The built-in `slab` allocator's `migrate(&[])` has no side effects and always returns no
+    /// moves, so the scheduler can answer empty periodic migrations without snapshotting request
+    /// state or entering WebAssembly.
+    pub(super) fn uses_builtin(&self) -> bool {
+        !self.registry.resolves_in_deployment(INTERFACE, KEY)
+    }
+
     /// The answer to the pool's question `question` over `demands` (`Completion::Ask`), each
     /// demand's owner resolved to its request by `requests`: `migrate`'s moves when `migrate`,
     /// `allocate`'s offsets otherwise. `held`, stated to a new instance, replaces every place the
@@ -366,6 +376,16 @@ impl Allocator {
                 self.called = false;
                 self.indexed.clear();
             }
+        }
+        // The built-in `slab` allocator never emits proactive moves on an empty periodic
+        // `migrate(&[])`, so answer directly after applying any `held` snapshot above without
+        // entering WebAssembly.
+        if migrate && demands.is_empty() && self.uses_builtin() {
+            return Ok(vec![runtime::Request::Answer {
+                question,
+                offsets: Vec::new(),
+                moves: Vec::new(),
+            }]);
         }
         let asked: Vec<Demand> = demands
             .iter()
@@ -1073,6 +1093,61 @@ mod tests {
                 );
             }
         }
+        assert!(!allocator.fell_back);
+    }
+
+    /// An empty periodic `migrate(&[])` on the built-in `slab` allocator returns no moves without
+    /// entering WebAssembly while still applying any `held` snapshot from the pool so subsequent
+    /// allocations never overlap pages another queue pair placed.
+    #[test]
+    fn built_in_empty_migrate_skips_wasm_and_preserves_held_snapshots() {
+        const SLAB: u64 = 2 * MIB;
+
+        let mut allocator = built_in(4 * SLAB);
+        assert!(allocator.uses_builtin());
+
+        // Empty migrate before any call skips Wasmtime (`called` remains false) and returns [].
+        let answers = allocator
+            .answer((1, true), &[], None, |_| None)
+            .expect("empty migrate answers");
+        assert_eq!(
+            answers,
+            vec![runtime::Request::Answer {
+                question: 1,
+                offsets: Vec::new(),
+                moves: Vec::new(),
+            }]
+        );
+        assert!(!allocator.called);
+        assert!(!allocator.fell_back);
+
+        // Place a page via Wasmtime (`called` becomes true), then receive a new `held` snapshot
+        // on an empty migrate (e.g. shared arena lease handover): the instance resets and the
+        // next allocation avoids the newly stated page.
+        let first = allocator
+            .answer((2, false), &[demand(64 * 1024)], None, |_| None)
+            .expect("first allocation");
+        assert_eq!(offsets(first), vec![Some(0)]);
+        assert!(allocator.called);
+
+        let stated = vec![page(0, 64 * 1024), page(64 * 1024, 64 * 1024)];
+        let answers = allocator
+            .answer((3, true), &[], Some(stated), |_| None)
+            .expect("empty migrate with held snapshot");
+        assert_eq!(
+            answers,
+            vec![runtime::Request::Answer {
+                question: 3,
+                offsets: Vec::new(),
+                moves: Vec::new(),
+            }]
+        );
+        assert!(!allocator.called);
+
+        let next = allocator
+            .answer((4, false), &[demand(64 * 1024)], None, |_| None)
+            .expect("allocation after lease handover");
+        assert_eq!(offsets(next), vec![Some(128 * 1024)]);
         assert!(!allocator.fell_back);
     }
 }
