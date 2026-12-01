@@ -1,0 +1,1584 @@
+//! The daemon's service thread: the process interface it serves, on the
+//! leader to engines and other nodes' daemons, on every other node to the
+//! leader.
+//!
+//! The leader replies to an engine's request for its own node itself and
+//! forwards a request for another node to that node's daemon, tagged with
+//! the connection that asked; the reply and the node's exits come back the
+//! same way. A member daemon serves the leader's forwarded requests until the
+//! leader's connection closes, and then ends its processes.
+//!
+//! One thread does all of it. It blocks until something it can act on
+//! happens: a connection's bytes or close, a listener's pending connection,
+//! a supervised process's exit (each process's pidfd turns readable), or the
+//! service's waker, which every other thread fires once it passed the thread
+//! work (a command, a request, an ended preparation, a stop). No request
+//! waits behind another node's, and nothing is observed by a clock.
+//!
+//! Every connection of the leader's process socket is known by the identity
+//! the service gives it when it accepts it, which never changes; what the
+//! connection is follows from its hello alone ([`Role`]): an engine's process
+//! link, which commands reach by the engine number it states, an engine's
+//! request link, or a client of the socket.
+//!
+//! An exec of the daemon's process stops the thread between two rounds and
+//! hands everything it serves to the next image: its listeners and
+//! connections as descriptors, with the bytes each received and has not
+//! taken, its pending stops, its processes, its storage server and its claim
+//! ([`ServiceHandoff`]). The next image's thread goes on from there; no peer
+//! sees a connection close.
+
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+
+use anyhow::Context as _;
+use prost::Message as _;
+use proto::process::refusal::Reason;
+use proto::process::{
+    self, Downstream, Event, Exited, Forwarded, FromMember, HandoverDone, HandoverPart,
+    HandoverReply, HandoverStatus, Heartbeat, Hello, Interface, MemberExec, MemberExecCommit,
+    MemberExecReply, MemberExecRollback, Node, NodeSpans, NodesKnown, Redirect, Refusal, Released,
+    Renewal, Replied, Reply, Request, SourceCopied, Spawned, Stopped, StorageConfigured, ToMember,
+    TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport, Welcome, downstream, event,
+    from_member, hello, reply, request, to_member, upstream,
+};
+use service::{Connection, Listener, SocketHandoff, Waker};
+
+use crate::supervision::claims::{self, ClaimHolder};
+use crate::supervision::lease::Lease;
+use crate::supervision::supervisor::{Asker, Owner, ProcessesHandoff, Reaped, Supervisor};
+use crate::supervision::{Greeting, Start};
+
+mod handoff;
+mod leader;
+
+pub(crate) use handoff::{
+    ConnectionHandoff, Ended, LocalHandoff, Passed, Refused, ServiceHandoff, resume,
+};
+use leader::Held;
+pub(crate) use leader::serve_leader;
+
+/// What the service thread reads its stop from, and the waker every other thread fires once it
+/// passed the thread work.
+pub(crate) struct Stop {
+    pub(crate) requested: Arc<AtomicBool>,
+    /// Set to stop for an exec: the thread hands what it serves over
+    /// instead of ending its processes.
+    pub(crate) handoff: Arc<AtomicBool>,
+    /// Fired by a stop, a command or request the daemon sends, and a preparation that ended.
+    pub(crate) waker: Waker,
+}
+
+impl Stop {
+    pub(crate) fn requested(&self) -> bool {
+        self.requested.load(Ordering::Acquire)
+    }
+
+    fn handoff(&self) -> bool {
+        self.handoff.load(Ordering::Acquire)
+    }
+}
+
+/// The local part of the process interface: the supervisor and the claims
+/// of this node.
+pub(crate) struct Local {
+    pub(crate) supervisor: Supervisor,
+    pub(crate) claims: ClaimHolder,
+    /// This node's address other nodes reach; `None` on a single node.
+    pub(crate) address: Option<IpAddr>,
+    /// Cached end-sorted span snapshots so multi-page `Spans` queries read the daemon and
+    /// Storage Server rings once instead of on every page.
+    pub(crate) span_pager: service::span::Pager,
+}
+
+impl Local {
+    /// This node's local part: its supervisor and claims, and its address other nodes reach
+    /// (`None` on a single node).
+    pub(crate) fn new(
+        supervisor: Supervisor,
+        claims: ClaimHolder,
+        address: Option<IpAddr>,
+    ) -> Self {
+        Self {
+            supervisor,
+            claims,
+            address,
+            span_pager: service::span::Pager::new(),
+        }
+    }
+
+    /// Hands the supervisor's processes and the claims over: their state,
+    /// and their descriptors appended to `descriptors`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when a descriptor cannot be made. The supervisor then keeps every process, and the
+    /// claims are taken back from their handoff, so the service goes on serving them; a claim
+    /// whose own handoff failed is closed, which the error states.
+    fn hand_over(&mut self, descriptors: &mut Vec<OwnedFd>) -> anyhow::Result<LocalHandoff> {
+        let (claims, claim_descriptors) = self.claims.handoff()?;
+        let (processes, process_descriptors) = match self.supervisor.hand_over() {
+            Ok(handed) => handed,
+            Err(error) => {
+                // The supervisor changed nothing; the claims go on from their handoff, as the
+                // next image would take them.
+                let node = self.supervisor.host().to_owned();
+                match ClaimHolder::adopt(node, self.address, claims, claim_descriptors) {
+                    Ok(claims) => self.claims = claims,
+                    Err(again) => {
+                        return Err(anyhow::Error::new(error).context(format!(
+                            "handing the processes over; the claims were not taken back: \
+                             {again:#}"
+                        )));
+                    }
+                }
+                return Err(anyhow::Error::new(error).context("handing the processes over"));
+            }
+        };
+        let handoff = LocalHandoff {
+            claims,
+            claim_descriptors: claim_descriptors.len(),
+            processes,
+            process_descriptors: process_descriptors.len(),
+            address: self.address,
+        };
+        descriptors.extend(claim_descriptors);
+        descriptors.extend(process_descriptors);
+        Ok(handoff)
+    }
+
+    /// Has the other nodes reach this node at `address` from now on, as a leader that begins to
+    /// lead several nodes ([`super::Network`]): the sockets it reserves for a world that spans
+    /// hosts are bound there, and its Storage Server is reached there.
+    fn reach(&mut self, address: IpAddr) {
+        self.address = Some(address);
+        self.claims.reach(address);
+    }
+
+    /// Goes on with the handoff of [`Local::hand_over`], taking its
+    /// descriptors from `descriptors`.
+    fn adopt(
+        host: String,
+        handoff: LocalHandoff,
+        descriptors: &mut std::vec::IntoIter<OwnedFd>,
+        adopted_launches: &[proto::config::EngineArgs],
+    ) -> anyhow::Result<Self> {
+        let claims: Vec<OwnedFd> = descriptors
+            .by_ref()
+            .take(handoff.claim_descriptors)
+            .collect();
+        let processes: Vec<OwnedFd> = descriptors
+            .by_ref()
+            .take(handoff.process_descriptors)
+            .collect();
+        anyhow::ensure!(
+            claims.len() == handoff.claim_descriptors
+                && processes.len() == handoff.process_descriptors,
+            "the service's handoff lacks descriptors"
+        );
+        let mut supervisor = Supervisor::adopt(host.clone(), handoff.processes, processes)?;
+        let mut claims = ClaimHolder::adopt(host, handoff.address, handoff.claims, claims)?;
+        if supervisor.has_unaccounted_gpus() {
+            let retained = claims.retained_device_epochs();
+            supervisor.reconstruct_adopted(adopted_launches, retained.as_ref());
+        }
+        Ok(Self::new(supervisor, claims, handoff.address))
+    }
+
+    /// Replies to one request for this node, served for `owner` as `asker` asked: a launch's exit
+    /// report goes to its asker.
+    ///
+    /// `None` for a stop, which is replied to once the processes it ended were reaped: its reply
+    /// then comes from [`Supervisor::stopped`].
+    fn reply(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
+        let mut reply = Reply {
+            id: request.id,
+            ..Reply::default()
+        };
+        match &request.kind {
+            Some(request::Kind::Spawn(spawn)) => match self.supervisor.spawn(owner, asker, spawn) {
+                Ok(pid) => reply.kind = Some(reply::Kind::Spawned(Spawned { pid })),
+                Err(error) => reply.error = error,
+            },
+            Some(request::Kind::Stop(stop)) => {
+                self.supervisor
+                    .stop(owner, asker, (&stop.group, stop.generation), request.id);
+                return None;
+            }
+            Some(request::Kind::Reserve(reserve)) => {
+                // A reservation is filed under the engine that will spawn the process inheriting
+                // it, when the request states one: the asking connection may be the deployment's
+                // own client, and it may be re-established between the reservation and the
+                // launch without changing whose socket it is.
+                let owner = reserve.engine.map_or(owner, Owner::Engine);
+                match self.supervisor.reserve(owner, reserve, self.address) {
+                    Ok(reserved) => reply.kind = Some(reply::Kind::Reserved(reserved)),
+                    Err(error) => reply.error = error,
+                }
+            }
+            Some(request::Kind::Claim(claim)) => match self.claims.claim(owner.claimant(), claim) {
+                Ok(claimed) => {
+                    // What the claim retired or stopped naming keeps no GPU of the deployment
+                    // from here on. A claim that failed records nothing, so whatever the server
+                    // ended before its failure keeps its GPUs held until a later claim or the
+                    // daemon's stop: held longer, never shared.
+                    self.supervisor.storage_claimed(owner.claimant(), claim);
+                    reply.kind = Some(reply::Kind::Claimed(claimed));
+                }
+                Err(error) => reply.error = format!("{error:#}"),
+            },
+            Some(request::Kind::PublishEpochs(publish)) => {
+                match self
+                    .claims
+                    .publish_epochs(&publish.deployment, &publish.epochs)
+                {
+                    Ok(()) => {
+                        reply.kind = Some(reply::Kind::EpochsPublished(
+                            proto::process::EpochsPublished {},
+                        ))
+                    }
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
+            Some(request::Kind::KeepWeights(keep)) => {
+                match self.claims.keep_weights(
+                    &keep.deployment,
+                    &keep.epochs,
+                    keep.to_host,
+                    &keep.cache_keys,
+                ) {
+                    Ok(kept) => reply.kind = Some(reply::Kind::WeightsKept(kept)),
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
+            Some(request::Kind::Usage(query)) => match self
+                .claims
+                .usage(&query.deployment)
+                .and_then(|usage| Ok(storage::protocol::encode(&usage)?))
+            {
+                Ok(usage) => reply.kind = Some(reply::Kind::Usage(UsageReport { usage })),
+                Err(error) => reply.error = format!("{error:#}"),
+            },
+            Some(request::Kind::ThrottleTransfers(throttle)) => {
+                match self.claims.throttle(&throttle.deployment, throttle.halve) {
+                    Ok(()) => {
+                        reply.kind = Some(reply::Kind::TransfersThrottled(TransfersThrottled {}));
+                    }
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
+            Some(request::Kind::ConfigureStorage(configure)) => {
+                // The service waits while the server takes the settings, which the engines'
+                // requests reach meanwhile on their own connections.
+                let configured = configure
+                    .storage
+                    .as_ref()
+                    .context("the request states no settings")
+                    .and_then(|stated| {
+                        storage::Settings::try_from(stated)
+                            .map_err(anyhow::Error::msg)
+                            .context("reading the Storage Server settings")
+                    })
+                    .and_then(|settings| self.claims.configure(&configure.deployment, settings));
+                match configured {
+                    Ok(()) => {
+                        reply.kind = Some(reply::Kind::StorageConfigured(StorageConfigured {}));
+                    }
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
+            // A page of the node's spans: this daemon's own and its Storage Server's, served from
+            // a single bounded snapshot cached across pages so Storage Server is queried once per
+            // read instead of once per page.
+            Some(request::Kind::Spans(query)) => {
+                const STREAM_SPAN_PAGE_BYTES: usize = 1 << 20;
+                let page_bytes = STREAM_SPAN_PAGE_BYTES.min(proto::SPAN_PAGE_BYTES);
+                let paged = if query.deployment != self.claims.deployment() {
+                    Err(anyhow::anyhow!(
+                        "this node's daemon serves deployment {}, not {}",
+                        self.claims.deployment(),
+                        query.deployment
+                    ))
+                } else if let Some(cached) = self.span_pager.take_page(query.since, page_bytes) {
+                    cached
+                        .map(|(spans, next)| NodeSpans { spans, next })
+                        .map_err(anyhow::Error::from)
+                } else {
+                    let cutoff = service::span::now();
+                    self.claims
+                        .spans(&query.deployment, query.since)
+                        .and_then(|mut spans| {
+                            let mut daemon = service::span::spans_in(
+                                &service::span::records(),
+                                query.since,
+                                Some(cutoff),
+                            );
+                            spans.append(&mut daemon);
+                            let (spans, next) = self.span_pager.start_snapshot(
+                                spans,
+                                query.since,
+                                cutoff,
+                                page_bytes,
+                            )?;
+                            Ok(NodeSpans { spans, next })
+                        })
+                };
+                match paged {
+                    Ok(spans) => reply.kind = Some(reply::Kind::Spans(spans)),
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
+            // A request for the leader's own node carries no files: its copy is the one it keeps
+            // as it reads the package. Another node writes the copy the leader sends.
+            Some(request::Kind::CopySource(copy)) => {
+                let copied = crate::package::copy::keep_copy(copy);
+                match copied {
+                    Ok(()) => reply.kind = Some(reply::Kind::SourceCopied(SourceCopied {})),
+                    Err(error) => reply.error = format!("{error:#}"),
+                }
+            }
+            Some(request::Kind::Nodes(_)) => {
+                reply.error = "the leader replies for the deployment's nodes".to_owned();
+            }
+            None => reply.error = "an empty request".to_owned(),
+        }
+        Some(reply)
+    }
+
+    /// The descriptors whose readiness this node's part acts on: one per supervised process,
+    /// readable once it exited.
+    fn descriptors(&self) -> impl Iterator<Item = RawFd> + '_ {
+        self.supervisor.exit_descriptors()
+    }
+}
+
+/// A member daemon as the leader holds it.
+pub(crate) struct Membership {
+    pub(crate) node_rank: u32,
+    pub(crate) host: String,
+    /// The address the member declared in its join (`proto::process::Join::address`).
+    pub(crate) address: String,
+    /// The version of the engine interface the member's connection agreed on at its join.
+    pub(crate) version: u32,
+    pub(crate) connection: Connection,
+    /// The requests forwarded to the member that it has not replied to, by asker and request id:
+    /// a member that is lost replies to none of them, so the leader fails each with the node's
+    /// loss. A daemon's next image starts with none, and a request forwarded before an exec
+    /// ends with its asker's connection when its node is lost: no preparation runs across an
+    /// exec, which waits for the update in flight to end.
+    pub(crate) forwarded: Vec<(Asker, u64)>,
+    /// The launches the member replied it started and has not reported ended, each as
+    /// [`InDoubt`] names it: they become in doubt when the member is lost.
+    pub(crate) started: Vec<InDoubt>,
+    /// The term of the lease the member runs its processes under (`admin_config.node_lease`,
+    /// [`super::lease`]); `None` for a member whose join agreed on a version before
+    /// `proto::LEASES`, which holds none.
+    pub(crate) lease: Option<std::time::Duration>,
+    /// When the leader last heard the member's heartbeat, or its join (`CLOCK_MONOTONIC`, in
+    /// nanoseconds): its lease's expiry runs from here once it is lost.
+    pub(crate) heard: u64,
+    /// Handover outcome reported in the member's `Join` hello (`(revision, taken, refused)`),
+    /// if the member restarted after answering a handover (`Leadership.tla::Resume`).
+    pub(crate) rejoin_handover: Option<(u64, bool, String)>,
+    /// Whether this member daemon handles `ToMember::MemberExec` in-place upgrades and rollbacks.
+    pub(crate) supports_exec: bool,
+}
+
+/// A launch whose processes run on a node the leader lost: the node's daemon may run on (a
+/// partition, an expired keepalive) and end them only once it sees its connection fail too, or
+/// once its lease runs out ([`super::lease`]). Until the node's lease expired (`expires`), whether
+/// they ended is unknown, and no stop proves it; from then on the lease proves them ended. A node
+/// that held no lease keeps them in doubt for as long as the leader serves.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InDoubt {
+    /// The node the launch ran on.
+    pub(crate) host: String,
+    /// The worker group, rank and launch generation of the process.
+    pub(crate) group: String,
+    pub(crate) rank: u32,
+    pub(crate) generation: u64,
+    /// When the lost node's lease expired (`CLOCK_MONOTONIC`, in nanoseconds), from which the
+    /// launch counts as ended; `None` while its node is not lost, and for a node that held no
+    /// lease.
+    #[serde(default)]
+    pub(crate) expires: Option<u64>,
+}
+
+impl InDoubt {
+    /// The launch `spawn` started.
+    fn of(spawn: &process::Spawn) -> Self {
+        Self {
+            host: spawn.host.clone(),
+            group: spawn.group.clone(),
+            rank: spawn.rank,
+            generation: spawn.generation,
+            expires: None,
+        }
+    }
+
+    /// Whether a stop of `group`, of launch generation `generation` when it names one, would
+    /// end this launch.
+    fn stopped_by(&self, group: &str, generation: Option<u64>) -> bool {
+        self.group == group && generation.is_none_or(|generation| generation == self.generation)
+    }
+}
+
+impl Membership {
+    /// The deployment's node this member is, as engines learn it.
+    fn node(&self) -> Node {
+        Node {
+            node_rank: self.node_rank,
+            host: self.host.clone(),
+            address: self.address.clone(),
+            storage_tcp: String::new(),
+        }
+    }
+}
+
+/// The leader's address members join at, and the connections that have not
+/// said hello yet.
+pub(crate) struct Joins {
+    listener: Listener,
+    connecting: Vec<Connection>,
+    /// The lease a member that agreed on `proto::LEASES` or later runs its processes under
+    /// (`admin_config.node_lease`).
+    lease: std::time::Duration,
+    /// How long a request for a node that has not joined waits for its join ([`Held`]).
+    wait: std::time::Duration,
+    /// The deployment served, used to answer `HandoverQuery` probes from a restarted old leader.
+    deployment: Option<String>,
+}
+
+impl Joins {
+    pub(crate) fn new(
+        listener: Listener,
+        lease: std::time::Duration,
+        wait: std::time::Duration,
+        deployment: Option<String>,
+    ) -> Self {
+        Self {
+            listener,
+            connecting: Vec::new(),
+            lease,
+            wait,
+            deployment,
+        }
+    }
+
+    /// Accepts the connections waiting and replies to every hello that
+    /// arrived: a member of a node rank other than the leader's and every
+    /// member's in `members` joins, in the newest version of the engine
+    /// interface both speak, a `HandoverQuery` is answered from this node's
+    /// durable handover record, and any other hello is refused. Returns the
+    /// members that joined.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the listener cannot accept.
+    pub(crate) fn admit(&mut self, members: &[Membership]) -> anyhow::Result<Vec<Membership>> {
+        while let Some(connection) = self.listener.try_accept()? {
+            self.connecting.push(connection);
+        }
+        let mut joined = Vec::new();
+        let mut index = 0;
+        while index < self.connecting.len() {
+            let hello = match self.connecting[index].try_recv::<Hello>() {
+                Ok(Some(hello)) => hello,
+                Ok(None) => {
+                    index += 1;
+                    continue;
+                }
+                Err(_) => {
+                    self.connecting.swap_remove(index);
+                    continue;
+                }
+            };
+            let mut connection = self.connecting.swap_remove(index);
+            if let Some(hello::Peer::HandoverQuery(query)) = &hello.peer {
+                let agreed =
+                    agreement(&hello, |peer| matches!(peer, hello::Peer::HandoverQuery(_)));
+                let status = agreed.as_ref().ok().map(|_| {
+                    let answer = self
+                        .deployment
+                        .as_deref()
+                        .filter(|deployment| *deployment == query.deployment)
+                        .and_then(|deployment| crate::package::revision::directory(deployment).ok())
+                        .and_then(|dir| crate::package::revision::Revisions::open(dir).ok())
+                        .and_then(|revs| revs.handover_answer().ok().flatten());
+                    match answer {
+                        Some(answer) if answer.revision == query.revision => match answer.outcome {
+                            crate::package::revision::HandoverOutcome::Taken => HandoverStatus {
+                                revision: query.revision,
+                                known: true,
+                                taken: true,
+                                refused: String::new(),
+                            },
+                            crate::package::revision::HandoverOutcome::Refused { reason } => {
+                                HandoverStatus {
+                                    revision: query.revision,
+                                    known: true,
+                                    taken: false,
+                                    refused: reason,
+                                }
+                            }
+                        },
+                        _ => HandoverStatus {
+                            revision: query.revision,
+                            known: false,
+                            taken: false,
+                            refused: String::new(),
+                        },
+                    }
+                });
+                let welcome = Welcome {
+                    build: proto::BUILD.to_owned(),
+                    refusal: agreed.err(),
+                    nodes: Vec::new(),
+                    version: agreed.unwrap_or_default(),
+                    lease_ms: 0,
+                    handover_status: status,
+                };
+                let _ = connection.deliver(&welcome);
+                continue;
+            }
+            let member = match &hello.peer {
+                Some(hello::Peer::Join(join)) => Some(join.clone()),
+                _ => None,
+            };
+            let agreed = agreement(&hello, |peer| matches!(peer, hello::Peer::Join(_))).and_then(
+                |version| {
+                    let taken = member.as_ref().is_some_and(|member| {
+                        member.node_rank == 0
+                            || members
+                                .iter()
+                                .chain(&joined)
+                                .any(|known| known.node_rank == member.node_rank)
+                    });
+                    match &member {
+                        Some(member) if taken => {
+                            Err(Refusal::because(Reason::RankTaken(member.node_rank)))
+                        }
+                        _ => Ok(version),
+                    }
+                },
+            );
+            // A member that speaks leases runs its processes under one from its join on.
+            let lease = agreed
+                .as_ref()
+                .is_ok_and(|version| *version >= proto::LEASES)
+                .then_some(self.lease);
+            let welcome = Welcome {
+                build: proto::BUILD.to_owned(),
+                refusal: agreed.err(),
+                nodes: Vec::new(),
+                version: agreed.unwrap_or_default(),
+                lease_ms: lease.map_or(0, |lease| {
+                    u64::try_from(lease.as_millis()).unwrap_or(u64::MAX)
+                }),
+                handover_status: None,
+            };
+            let sent = connection.deliver(&welcome).is_ok();
+            if let (Ok(version), Some(member), true) = (agreed, member, sent) {
+                let rejoin_handover = (member.handover_revision != 0).then_some((
+                    member.handover_revision,
+                    member.handover_taken,
+                    member.handover_refused,
+                ));
+                tracing::info!(node_rank = member.node_rank, host = %member.host, address = %member.address, version, ?lease, "a node joined");
+                joined.push(Membership {
+                    node_rank: member.node_rank,
+                    host: member.host,
+                    address: member.address,
+                    version,
+                    connection,
+                    forwarded: Vec::new(),
+                    started: Vec::new(),
+                    lease,
+                    heard: super::lease::monotonic_ns(),
+                    rejoin_handover,
+                    supports_exec: member.supports_exec,
+                });
+            }
+        }
+        Ok(joined)
+    }
+
+    /// The descriptors a wait for joins polls: the listener, readable while a connection waits,
+    /// and every connection whose hello has not arrived.
+    pub(crate) fn poll_fds(&self) -> impl Iterator<Item = libc::pollfd> + '_ {
+        std::iter::once(::service::readable_fd(self.listener.as_raw_fd())).chain(
+            self.connecting
+                .iter()
+                .flat_map(|connection| connection.poll_fds()),
+        )
+    }
+
+    /// Hands the join listener to the next daemon image across an exec.
+    pub(crate) fn hand_over(self) -> (OwnedFd, ::service::Endpoint) {
+        self.listener.hand_over()
+    }
+}
+
+/// What a connection of the leader's process socket is, which its hello states and which never
+/// changes afterwards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Role {
+    /// Accepted; its hello has not arrived.
+    Greeting,
+    /// The process link of the engine of this number: the one connection commands for that
+    /// engine go down, and the one its reports come up on.
+    Process(u64),
+    /// The request link of the engine of this number, which carries its requests and is never
+    /// commanded.
+    Requests(u64),
+    /// A client of the socket that is no link of an engine: the daemon's own clients and the
+    /// clients an engine's workers open. It asks and is responded to, and nothing addresses it.
+    Client,
+}
+
+impl Role {
+    /// Whom this connection's requests are served for: the engine whose link it is, and the
+    /// deployment's head for a client.
+    fn owner(self) -> Owner {
+        match self {
+            Self::Process(engine) | Self::Requests(engine) => Owner::Engine(engine),
+            Self::Greeting | Self::Client => Owner::Head,
+        }
+    }
+
+    /// The role the hello `hello` states and the version of the engine interface it is served
+    /// in, or why it is refused: no version in common with this daemon, a peer the process socket
+    /// does not serve, a process link that states no engine number, or a link of an engine that
+    /// holds that link already (`links`).
+    fn of_hello(hello: &Hello, links: &Links) -> Result<(Self, u32), Refusal> {
+        let version = agreement(hello, |peer| matches!(peer, hello::Peer::Engine(_)))?;
+        let (stated, interface) = match &hello.peer {
+            Some(hello::Peer::Engine(engine)) => (
+                Some(engine.engine).filter(|number| *number != 0),
+                engine.interface(),
+            ),
+            _ => (None, Interface::Unspecified),
+        };
+        let role = match (interface, stated) {
+            // A link that receives commands must say which engine's commands it receives.
+            (Interface::Process, None) => {
+                return Err(Refusal::because(Reason::Unnumbered(Unnumbered {})));
+            }
+            // A process has one command link. A second one is a deployment fault, and the first
+            // keeps the commands it is serving.
+            (Interface::Process, Some(engine)) if links.has_process(engine) => {
+                return Err(Refusal::because(Reason::Linked(engine)));
+            }
+            (Interface::Process, Some(engine)) => Self::Process(engine),
+            // A process has one request link.
+            (Interface::Requests, Some(engine)) if links.has_requests(engine) => {
+                return Err(Refusal::because(Reason::Linked(engine)));
+            }
+            (Interface::Requests, Some(engine)) => Self::Requests(engine),
+            // Everything else - a worker's client, the daemon's own client, a request link that
+            // states no number - is served and never numbered.
+            _ => Self::Client,
+        };
+        Ok((role, version))
+    }
+}
+
+/// One connection of the leader's process socket.
+struct Peer {
+    connection: Connection,
+    role: Role,
+    /// The version of the engine interface the connection agreed on at its hello; 0 while it
+    /// greets.
+    version: u32,
+}
+
+/// The connection each engine's links are on, by engine number.
+#[derive(Default)]
+struct Links {
+    /// Each engine's process link: the connection its commands go down.
+    process: HashMap<u64, u64>,
+    /// Each engine's request link.
+    requests: HashMap<u64, u64>,
+}
+
+impl Links {
+    fn has_process(&self, engine: u64) -> bool {
+        self.process.contains_key(&engine)
+    }
+
+    fn has_requests(&self, engine: u64) -> bool {
+        self.requests.contains_key(&engine)
+    }
+
+    fn process_connection(&self, engine: u64) -> Option<u64> {
+        self.process.get(&engine).copied()
+    }
+
+    /// Records `role`'s link on connection `connection`.
+    fn insert(&mut self, role: Role, connection: u64) {
+        match role {
+            Role::Process(engine) => {
+                self.process.insert(engine, connection);
+            }
+            Role::Requests(engine) => {
+                self.requests.insert(engine, connection);
+            }
+            Role::Greeting | Role::Client => {}
+        }
+    }
+
+    /// Forgets `role`'s link: a link ends with its connection, so a process relaunched under the
+    /// number of one that died states that number again.
+    fn remove(&mut self, role: Role) {
+        match role {
+            Role::Process(engine) => {
+                self.process.remove(&engine);
+            }
+            Role::Requests(engine) => {
+                self.requests.remove(&engine);
+            }
+            Role::Greeting | Role::Client => {}
+        }
+    }
+}
+
+/// Reports one exit: to the asker of its launch, and to the updater, whose switch reads every
+/// exit of the deployment.
+fn report_exit(
+    asker: Asker,
+    reaped: Reaped,
+    exits: &Sender<Reaped>,
+    wake: &Sender<()>,
+    peers: &mut HashMap<u64, Peer>,
+) {
+    let exit = reaped.exit().clone();
+    let _ = exits.send(reaped);
+    let _ = wake.send(());
+    if let Asker::Connection(connection) = asker
+        && let Some(peer) = peers.get_mut(&connection)
+    {
+        let _ = peer.connection.deliver(&downstream_exit(exit));
+    }
+}
+
+/// The daemon's process table: the processes this node supervises, which
+/// `process` events report and which a daemon's next image keeps.
+pub(crate) type ProcessTable = std::sync::Arc<std::sync::Mutex<Vec<proto::admin::ManagedProcess>>>;
+
+/// Publishes the node's live processes into `table`, keeping what the
+/// updater recorded of each of them — its epoch, its build and the state it
+/// reported — and dropping the rows of processes that ended.
+fn publish(local: &Local, table: &ProcessTable) {
+    let live = local.supervisor.live();
+    let mut rows = ::service::lock(table);
+    rows.retain(|row| live.iter().any(|process| same_process(row, process)));
+    for process in live {
+        if let Some(row) = rows.iter_mut().find(|row| same_process(row, &process)) {
+            row.pid = Some(process.pid);
+            continue;
+        }
+        rows.push(proto::admin::ManagedProcess {
+            group: process.group,
+            rank: u64::from(process.rank),
+            pid: Some(process.pid),
+            // The epoch an engine serves is its own report's, which the
+            // updater records against this row.
+            epoch: None,
+            build: proto::BUILD.to_owned(),
+            generation: process.generation,
+            // The daemon sees it running; whether it serves requests, parks
+            // or failed is what the process itself reports, which the
+            // updater records against this row.
+            state: proto::admin::ProcessState::Serving,
+            interface: None,
+        });
+    }
+}
+
+/// Whether `row` and `process` are the same process: one launch generation of
+/// one worker group's rank.
+fn same_process(
+    row: &proto::admin::ManagedProcess,
+    process: &crate::supervision::supervisor::ProcessHandoff,
+) -> bool {
+    row.group == process.group
+        && row.rank == u64::from(process.rank)
+        && row.generation == process.generation
+}
+
+/// Whether `report` is an engine's outbound connection ask rather than a report the updater reads.
+fn asks_egress(report: &process::Report) -> bool {
+    use process::report::Kind;
+    matches!(
+        report.kind,
+        Some(Kind::Dial(_) | Kind::Send(_) | Kind::Receive(_) | Kind::Hangup(_))
+    )
+}
+
+/// The updater's ends of the leader's service, which the service thread holds: the commands and
+/// requests the updater sends, and where the service sends what it sees.
+pub(crate) struct Updater {
+    /// The commands the daemon sends down to engines (`supervision::ProcessCommands`), each
+    /// carried to its engine's process link.
+    pub(crate) commands: Receiver<(u64, process::Command)>,
+    /// Where each `Upstream::Report` an engine sends on its process link goes, with the engine
+    /// that sent it.
+    pub(crate) reports: Sender<(u64, process::Report)>,
+    /// Where each outbound connection ask an engine sends on its process link goes, with the
+    /// engine that sent it (`supervision::EgressLink`): the node carries it out, not the updater.
+    pub(crate) egress: Sender<(u64, process::Report)>,
+    /// The updater's requests, each with where its reply goes: a request for this node gets its
+    /// reply at once, one for another node when that node's daemon's reply arrives.
+    pub(crate) requests: Receiver<(Request, Sender<Reply>)>,
+    /// Every engine whose process link greeted the leader, with the build its hello states and
+    /// the version of the engine interface it agreed on: the updater checks the build of every
+    /// engine it starts and records the version in its process row.
+    pub(crate) greetings: Sender<Greeting>,
+    /// Every supervised process that exited, for the updater's switch.
+    pub(crate) exits: Sender<Reaped>,
+    /// Every engine a node started for another asker than the updater (the daemon's engine
+    /// control), which the updater records beside its own launches.
+    pub(crate) started: Sender<Start>,
+    /// A token per thing the updater has to read: a greeting, a report or an exit wakes the
+    /// thread that advances the switch.
+    pub(crate) wake: Sender<()>,
+    /// The daemon's process table, which this service keeps current as processes start and end.
+    pub(crate) processes: ProcessTable,
+    /// The versions the service's connections agreed on, which this service keeps current as
+    /// connections greet and close: the daemon's next image must speak each to go on with
+    /// them.
+    pub(crate) spoken: SpokenTable,
+    /// Planned leader handover commands sent from the leader node orchestration.
+    pub(crate) handover: Receiver<HandoverOp>,
+}
+
+/// Information about a joined target member ready for a planned leader handover.
+#[derive(Debug, Clone)]
+pub(crate) struct HandoverTarget {
+    pub(crate) address: String,
+    pub(crate) peer_secret: Option<[u8; 32]>,
+}
+
+/// Decisive outcome received from the target member for a planned leader handover.
+#[derive(Debug, Clone)]
+pub(crate) enum HandoverOutcome {
+    Taken {
+        requests: String,
+        process: String,
+        join: Option<String>,
+    },
+    Refused(String),
+}
+
+/// Outcome of a coordinated member-daemon `exec` or rollback round across connected members.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MemberExecOutcome {
+    /// Hosts whose member daemon replied `ok = true`.
+    pub(crate) succeeded: Vec<String>,
+    /// `(host, reason)` for every member that refused, failed, or disconnected.
+    pub(crate) errors: Vec<(String, String)>,
+}
+
+/// Commands sent from the leader node into `LeaderService` for planned leader handover and
+/// multi-node member-daemon exec coordination.
+pub(crate) enum HandoverOp {
+    Check {
+        target: String,
+        reply: Sender<anyhow::Result<HandoverTarget>>,
+    },
+    Send {
+        target: String,
+        revision: u64,
+        state: Vec<u8>,
+        reply: Sender<HandoverOutcome>,
+    },
+    Finish {
+        target: String,
+        revision: u64,
+        new_join: Option<String>,
+        new_hosts: Vec<String>,
+        done: Sender<anyhow::Result<()>>,
+    },
+    Cancel,
+    MemberExec {
+        image: String,
+        digest: String,
+        has_sysroot: bool,
+        sysroot: String,
+        reply: Sender<MemberExecOutcome>,
+    },
+    MemberExecRollback {
+        hosts: Option<Vec<String>>,
+        reply: Sender<MemberExecOutcome>,
+    },
+    MemberExecCommit,
+    MemberExecCancel,
+}
+
+/// In-flight member-daemon exec or rollback round tracked inside `LeaderService`.
+struct ActiveMemberExec {
+    id: u64,
+    pending: std::collections::BTreeSet<String>,
+    succeeded: Vec<String>,
+    errors: Vec<(String, String)>,
+    reply: Sender<MemberExecOutcome>,
+}
+
+/// Live runtime state of a member daemon service, handed between `serve_member`, `serve.rs`,
+/// and `MemberHandoff` without disturbing supervised processes, Storage Server, or the leader link.
+pub(crate) struct MemberState {
+    pub(crate) local: Local,
+    pub(crate) leader: Connection,
+    pub(crate) version: u32,
+    pub(crate) lease: Option<Lease>,
+}
+
+/// Failure returned by [`MemberState::hand_over`], carrying `state` intact when nothing was
+/// handed over yet.
+pub(crate) struct MemberHandOverError {
+    pub(crate) state: Option<Box<MemberState>>,
+    pub(crate) error: anyhow::Error,
+}
+
+impl MemberState {
+    /// Storage Server protocol version agreed on the node's active claim, if claimed.
+    pub(crate) fn storage_version(&self) -> Option<u32> {
+        self.local.claims.version()
+    }
+
+    /// Delivers a `MemberExecReply` back to the leader over the live connection.
+    pub(crate) fn reply_member_exec(
+        &mut self,
+        id: u64,
+        ok: bool,
+        error: String,
+    ) -> anyhow::Result<()> {
+        self.leader
+            .deliver(&FromMember {
+                kind: Some(from_member::Kind::MemberExecReply(MemberExecReply {
+                    id,
+                    ok,
+                    error,
+                })),
+            })
+            .map_err(anyhow::Error::from)
+    }
+
+    /// Serializes this member's service state and collects its inherited descriptors for `fexecve`.
+    /// On a pre-handoff failure returns `state: Some(self)` intact alongside the error; if
+    /// `leader`'s descriptor fails after `local` was already handed over, returns `state: None`.
+    pub(crate) fn hand_over(
+        mut self,
+    ) -> Result<(ServiceHandoff, Vec<OwnedFd>), MemberHandOverError> {
+        if !self.leader.passes_on() {
+            return Err(MemberHandOverError {
+                state: Some(Box::new(self)),
+                error: anyhow::anyhow!("the leader connection still has frames to write"),
+            });
+        }
+        let mut descriptors = Vec::new();
+        let local = match self.local.hand_over(&mut descriptors) {
+            Ok(handed) => handed,
+            Err(error) => {
+                return Err(MemberHandOverError {
+                    state: Some(Box::new(self)),
+                    error,
+                });
+            }
+        };
+        let leader = match self.leader.hand_over() {
+            Ok(handed) => handed,
+            Err(error) => {
+                return Err(MemberHandOverError {
+                    state: None,
+                    error: anyhow::Error::from(error),
+                });
+            }
+        };
+        let handoff = ServiceHandoff::Member {
+            local: Box::new(local),
+            leader: ConnectionHandoff::of(&leader),
+            version: self.version,
+            lease: self.lease,
+        };
+        let mut ordered = vec![leader.descriptor];
+        ordered.extend(descriptors);
+        Ok((handoff, ordered))
+    }
+
+    /// Restores a live [`MemberState`] from a handed-over [`ServiceHandoff::Member`].
+    pub(crate) fn adopt(
+        host: String,
+        handoff: ServiceHandoff,
+        descriptors: Vec<OwnedFd>,
+    ) -> anyhow::Result<Self> {
+        let mut descriptors = descriptors.into_iter();
+        let leader_fd = descriptors
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("the member service handoff lacks its leader socket"))?;
+        match handoff {
+            ServiceHandoff::Member {
+                leader,
+                version,
+                lease,
+                local,
+            } => {
+                let leader = leader.resume(leader_fd)?;
+                let mut rest: std::vec::IntoIter<OwnedFd> =
+                    descriptors.collect::<Vec<_>>().into_iter();
+                let local = Local::adopt(host, *local, &mut rest, &[])?;
+                Ok(Self {
+                    local,
+                    leader,
+                    version,
+                    lease,
+                })
+            }
+            ServiceHandoff::Leader { .. } => {
+                anyhow::bail!("expected a member service handoff, got a leader handoff")
+            }
+        }
+    }
+}
+
+/// An incoming `MemberExec` request delivered to a member daemon without stopping its processes.
+pub(crate) struct IncomingMemberExec {
+    pub(crate) request: MemberExec,
+    pub(crate) state: MemberState,
+}
+
+/// In-flight handover state tracked inside `LeaderService`.
+enum ActiveHandover {
+    AwaitingReply {
+        target: String,
+        revision: u64,
+        reply: Sender<HandoverOutcome>,
+    },
+    Taken {
+        target: String,
+        revision: u64,
+        done: Option<(Sender<anyhow::Result<()>>, std::time::Instant)>,
+        finished: bool,
+    },
+}
+
+/// A planned leader handover received by a member daemon, returned by [`serve_member`] without
+/// terminating this node's supervised processes or Storage Server.
+pub(crate) struct IncomingHandover {
+    pub(crate) revision: u64,
+    pub(crate) state: Vec<u8>,
+    pub(crate) local: Local,
+    pub(crate) leader: Connection,
+    pub(crate) version: u32,
+    pub(crate) lease: Option<Lease>,
+}
+
+/// The versions a node's connections agreed on, which the service publishes every round: a hot
+/// exec's next image goes on with the connections it is passed only when it speaks each.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Spoken {
+    /// The engine interface's, on the connections of the process socket (the engines' links,
+    /// their workers' and the daemon's own clients) and the members' links.
+    pub(crate) engine: std::collections::BTreeSet<u32>,
+    /// The Storage Server protocol's, on the node's claim, once an engine claimed the node.
+    pub(crate) storage: Option<u32>,
+}
+
+/// The versions the leader's service last published ([`Spoken`]), which the daemon reads.
+pub(crate) type SpokenTable = std::sync::Arc<std::sync::Mutex<Spoken>>;
+
+/// Everything the leader's service holds between two rounds.
+pub(crate) struct LeaderService {
+    host: String,
+    /// When a single-node leader grew into a multi-node leader and took its `hosts[0]` name, the
+    /// single-node name its already-running adopted engine still carries in `Shrunk` reports.
+    previous_host: Option<String>,
+    local: Local,
+    listener: Listener,
+    /// Where other nodes join the running deployment, when it names the
+    /// leader's address.
+    joins: Option<Joins>,
+    members: Vec<Membership>,
+    nodes: Vec<Node>,
+    /// Every connection of the process socket, by the identity the service gave it when it
+    /// accepted it.
+    peers: HashMap<u64, Peer>,
+    /// The identity the next accepted connection takes.
+    next_connection: u64,
+    /// The connection each engine's links are on.
+    links: Links,
+    /// Stops, by asker and request id, awaiting the members' replies.
+    stops: HashMap<(Asker, u64), PendingStop>,
+    /// The updater's requests a node has not replied to yet, by request id.
+    pending: HashMap<u64, Sender<Reply>>,
+    /// The spawns connections asked of a member, by asker and request id, awaiting the member's
+    /// reply, which names the process the updater is told of ([`LeaderService::follow_spawn`]),
+    /// each with the epoch its launch states. The launch they carry is left out.
+    spawning: HashMap<(Asker, u64), (process::Spawn, Option<u64>)>,
+    /// The launches of the nodes this leader lost, whose end no stop can prove until their
+    /// node's lease expired.
+    in_doubt: Vec<InDoubt>,
+    /// The requests awaiting the join of the node they name, in arrival order.
+    held: Vec<Held>,
+    updater: Updater,
+    /// Active planned leader handover, if one is in progress.
+    handover: Option<ActiveHandover>,
+    /// Monotonic identifier for `ToMember::MemberExec` and `MemberExecRollback` rounds.
+    next_member_exec: u64,
+    /// Coordinated member-daemon exec or rollback awaiting member replies, if in progress.
+    member_exec: Option<ActiveMemberExec>,
+}
+
+/// Runs the leader's service from `service` until `stop`.
+pub(crate) fn run_leader(mut service: LeaderService, stop: &mut Stop) -> anyhow::Result<Ended> {
+    loop {
+        // What this node supervises now, for the daemon's process table: the
+        // loop turns on events, so a reader of the table sees the processes
+        // that started and ended.
+        publish(&service.local, &service.updater.processes);
+        *::service::lock(&service.updater.spoken) = Spoken {
+            engine: service
+                .peers
+                .values()
+                .map(|peer| peer.version)
+                .chain(service.members.iter().map(|member| member.version))
+                .filter(|version| *version != 0)
+                .collect(),
+            storage: service.local.claims.version(),
+        };
+        // The service hands over between two rounds at which every connection can pass on:
+        // a round writes what a connection still had to write.
+        if stop.handoff() && service.passes_on() {
+            return Ok(match service.hand_over()? {
+                Ok(passed) => Ended::Passed(Box::new(passed)),
+                Err((service, error)) => Ended::Refused(Refused {
+                    error,
+                    serving: Box::new(move |stop| run_leader(*service, stop)),
+                }),
+            });
+        }
+        if stop.requested() {
+            service.local.supervisor.terminate_all();
+            return Ok(Ended::Stopped);
+        }
+        service.round()?;
+        if let Some(done) = service.take_finished_handover() {
+            // `Handover.tla::OldStop` strictly before `OldEnd`: drop member links without sending
+            // `Released` (target is already leader), reap every local process on the old host
+            // first, then drop `service` (which stops the old Storage Server) before acknowledging.
+            service.members.clear();
+            service.peers.clear();
+            service.local.supervisor.terminate_all();
+            drop(service);
+            let _ = done.send(Ok(()));
+            return Ok(Ended::Stopped);
+        }
+        service.wait(stop)?;
+    }
+}
+
+
+/// Runs a member's service until the leader's connection closes, its lease runs out, or
+/// `stop`. Returns what it served when `stop` asks for an exec's handoff, itself when that
+/// handoff failed with nothing passed on, and `Stopped` once it stopped.
+///
+/// A member that holds a lease (`lease`, [`super::lease`]) sends the leader a heartbeat every
+/// tenth of its term and takes the leader's renewals; once its lease runs out it ends every
+/// process it runs and stops, as when the leader's connection closes: the leader takes its
+/// launches as ended once the whole term passed since it last heard the member, which the
+/// lease's end precedes by two thirds of the term.
+pub(crate) fn serve_member(
+    mut local: Local,
+    mut leader: Connection,
+    mut version: u32,
+    mut lease: Option<Lease>,
+    stop: &mut Stop,
+) -> anyhow::Result<Ended> {
+    // Reassembled planned leader handover payload: `(revision, total_bytes, buffer)`.
+    let mut incoming_handover: Option<(u64, usize, Vec<u8>)> = None;
+    enum PendingMemberExec {
+        Exec(MemberExec),
+        Rollback(u64),
+    }
+    let mut pending_exec: Option<PendingMemberExec> = None;
+    loop {
+        if leader.passes_on()
+            && let Some(pending) = pending_exec.take()
+        {
+            let state = MemberState {
+                local,
+                leader,
+                version,
+                lease,
+            };
+            return Ok(match pending {
+                PendingMemberExec::Exec(request) => {
+                    Ended::MemberExec(Box::new(IncomingMemberExec { request, state }))
+                }
+                PendingMemberExec::Rollback(id) => Ended::MemberExecRollback {
+                    id,
+                    state: Box::new(state),
+                },
+            });
+        }
+        // The service hands over between two rounds at which the leader's connection can pass
+        // on: a round writes what it still had to write.
+        if stop.handoff() && leader.passes_on() {
+            let mut descriptors = Vec::new();
+            let local = match local.hand_over(&mut descriptors) {
+                Ok(handed) => handed,
+                Err(error) => {
+                    return Ok(Ended::Refused(Refused {
+                        error,
+                        serving: Box::new(move |stop| {
+                            serve_member(local, leader, version, lease, stop)
+                        }),
+                    }));
+                }
+            };
+            let leader = leader.hand_over()?;
+            let handoff = ServiceHandoff::Member {
+                local: Box::new(local),
+                leader: ConnectionHandoff::of(&leader),
+                version,
+                lease,
+            };
+            let mut ordered = vec![leader.descriptor];
+            ordered.extend(descriptors);
+            return Ok(Ended::Passed(Box::new(Passed {
+                handoff,
+                descriptors: ordered,
+                updater: None,
+            })));
+        }
+        if stop.requested() {
+            local.supervisor.terminate_all();
+            return Ok(Ended::Stopped);
+        }
+        loop {
+            match leader.try_recv::<ToMember>() {
+                Ok(Some(ToMember {
+                    kind:
+                        Some(to_member::Kind::Forwarded(Forwarded {
+                            connection,
+                            owner,
+                            request: Some(request),
+                        })),
+                })) => {
+                    let asker = Asker::of_wire(connection);
+                    let reply = match Owner::try_from(owner) {
+                        // A preparation is responded to once it ends, below.
+                        Ok(owner) => local.reply(owner, asker, &request),
+                        Err(error) => Some(failed(&request, error)),
+                    };
+                    if let Some(reply) = reply {
+                        leader.deliver(&FromMember {
+                            kind: Some(from_member::Kind::Replied(Replied {
+                                connection,
+                                reply: Some(reply),
+                            })),
+                        })?;
+                    }
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::Released(released)),
+                })) => local
+                    .supervisor
+                    .release(released.connection, released.engine),
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::Renewal(Renewal { sequence })),
+                })) => {
+                    if let Some(lease) = &mut lease {
+                        lease.renewed(sequence);
+                    }
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::HandoverPart(part)),
+                })) => {
+                    let total = usize::try_from(part.total).unwrap_or(usize::MAX);
+                    let entry = match &mut incoming_handover {
+                        Some(entry) if entry.0 == part.revision && entry.1 == total => entry,
+                        _ => incoming_handover.insert((
+                            part.revision,
+                            total,
+                            Vec::with_capacity(total.min(16 << 20)),
+                        )),
+                    };
+                    entry.2.extend_from_slice(&part.data);
+                    if entry.2.len() >= total {
+                        let Some((revision, _, state)) = incoming_handover.take() else {
+                            unreachable!("incoming_handover was just populated");
+                        };
+                        tracing::info!(
+                            revision,
+                            bytes = state.len(),
+                            "received planned leader handover payload from leader"
+                        );
+                        return Ok(Ended::Handover(Box::new(IncomingHandover {
+                            revision,
+                            state,
+                            local,
+                            leader,
+                            version,
+                            lease,
+                        })));
+                    }
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::Redirect(redirect)),
+                })) => {
+                    let Some(address) = local.address else {
+                        tracing::warn!("redirected member lacks its routable address; stopping");
+                        local.supervisor.terminate_all();
+                        return Ok(Ended::Stopped);
+                    };
+                    let endpoint: ::service::Endpoint = match redirect.join.parse() {
+                        Ok(endpoint) => endpoint,
+                        Err(error) => {
+                            tracing::warn!(%error, join = %redirect.join, "invalid redirect endpoint");
+                            local.supervisor.terminate_all();
+                            return Ok(Ended::Stopped);
+                        }
+                    };
+                    match super::join_endpoint(
+                        &endpoint,
+                        local.claims.deployment(),
+                        redirect.node_rank,
+                        local.supervisor.host(),
+                        address,
+                        super::JOIN_TIMEOUT,
+                        stop,
+                    ) {
+                        Ok(Some((new_leader, new_version, new_lease))) => {
+                            tracing::info!(
+                                new_leader = %endpoint,
+                                node_rank = redirect.node_rank,
+                                "redirected to new leader without stopping supervised processes"
+                            );
+                            leader = new_leader;
+                            version = new_version;
+                            lease = new_lease;
+                            incoming_handover = None;
+                            break;
+                        }
+                        Ok(None) => {
+                            local.supervisor.terminate_all();
+                            return Ok(Ended::Stopped);
+                        }
+                        Err(error) => {
+                            tracing::warn!(%error, "rejoining redirected leader failed; ending processes");
+                            local.supervisor.terminate_all();
+                            return Ok(Ended::Stopped);
+                        }
+                    }
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::MemberExec(request)),
+                })) => {
+                    if leader.passes_on() {
+                        return Ok(Ended::MemberExec(Box::new(IncomingMemberExec {
+                            request,
+                            state: MemberState {
+                                local,
+                                leader,
+                                version,
+                                lease,
+                            },
+                        })));
+                    }
+                    pending_exec = Some(PendingMemberExec::Exec(request));
+                    break;
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::MemberExecCommit(_)),
+                })) => {
+                    return Ok(Ended::MemberExecCommit(Box::new(MemberState {
+                        local,
+                        leader,
+                        version,
+                        lease,
+                    })));
+                }
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::MemberExecRollback(rollback)),
+                })) => {
+                    if leader.passes_on() {
+                        return Ok(Ended::MemberExecRollback {
+                            id: rollback.id,
+                            state: Box::new(MemberState {
+                                local,
+                                leader,
+                                version,
+                                lease,
+                            }),
+                        });
+                    }
+                    pending_exec = Some(PendingMemberExec::Rollback(rollback.id));
+                    break;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::info!(%error, "the leader's connection closed; ending this node's processes");
+                    local.supervisor.terminate_all();
+                    return Ok(Ended::Stopped);
+                }
+            }
+        }
+        // This node's exits, then the stops they ended, which the leader replies to once every
+        // node replied.
+        for (asker, reaped) in local.supervisor.exits() {
+            leader.deliver(&FromMember {
+                kind: Some(from_member::Kind::Exited(Exited {
+                    connection: asker.wire(),
+                    exit: Some(reaped.into_exit()),
+                })),
+            })?;
+        }
+        for (asker, reply) in local.supervisor.stopped() {
+            leader.deliver(&FromMember {
+                kind: Some(from_member::Kind::Replied(Replied {
+                    connection: asker.wire(),
+                    reply: Some(reply),
+                })),
+            })?;
+        }
+        // The lease: a member whose lease ran out ends every process it runs, since the leader
+        // takes them as ended from the lease's expiry on; otherwise a heartbeat that is due goes.
+        let mut wake = local.supervisor.next_look();
+        if let Some(lease) = &mut lease {
+            let now = super::lease::monotonic_ns();
+            if lease.expired(now) {
+                tracing::warn!(
+                    "the leader renewed no heartbeat of this node within its lease; ending this \
+                     node's processes"
+                );
+                local.supervisor.terminate_all();
+                return Ok(Ended::Stopped);
+            }
+            if let Some(sequence) = lease.beat(now) {
+                leader.deliver(&FromMember {
+                    kind: Some(from_member::Kind::Heartbeat(Heartbeat { sequence })),
+                })?;
+            }
+            let due = lease.wait(now);
+            wake = Some(wake.map_or(due, |look| look.min(due)));
+        }
+        // The leader's bytes or close, a process's exit, a stop, the time to look at the
+        // sessions that are ending again, or the lease's next heartbeat or end end the wait.
+        let mut descriptors = leader.poll_fds().to_vec();
+        descriptors.push(stop.waker.poll_fd());
+        descriptors.extend(local.descriptors().map(::service::readable_fd));
+        service::wait_ready(&mut descriptors, wake)?;
+        stop.waker.drain();
+    }
+}
+
+/// A stop the leader asked of every node whose members have not all replied yet.
+struct PendingStop {
+    /// The reply so far: every launch generation a node that replied reaped for the stop, and
+    /// every node's error.
+    reply: Reply,
+    /// Whether this node replied: it reaped what it ended, or its bound passed.
+    here: bool,
+    /// The node ranks of the members that have not replied yet.
+    awaiting: Vec<u32>,
+    /// The worker group the stop names, and the launch generation when it names one.
+    group: String,
+    generation: Option<u64>,
+    /// The instant (`CLOCK_MONOTONIC`, in nanoseconds) the last lease of a lost node the stop
+    /// awaits expires, from which the launches of `fenced` count as ended; `None` when it awaits
+    /// none.
+    until: Option<u64>,
+    /// The launch generations, run on lost nodes under a lease, that the stop names as ended once
+    /// `until` passed.
+    fenced: Vec<u64>,
+}
+
+impl PendingStop {
+    /// Takes one node's reply `reply` into the stop's: the processes it names as exited, and its
+    /// error.
+    fn merge(&mut self, reply: &Reply) {
+        if !reply.error.is_empty() {
+            self.fail(&reply.error);
+        }
+        if let (
+            Some(reply::Kind::Stopped(Stopped { exited })),
+            Some(reply::Kind::Stopped(merged)),
+        ) = (&reply.kind, &mut self.reply.kind)
+        {
+            merged.exited.extend_from_slice(exited);
+            merged.exited.sort_unstable();
+            merged.exited.dedup();
+        }
+    }
+
+    /// Has the stop await `expires`, the expiry of a lost node's lease, and then name `launches`,
+    /// which ran there, as ended: the lease ended them by then ([`super::lease`]).
+    fn fence<'a>(&mut self, expires: u64, launches: impl Iterator<Item = &'a InDoubt>) {
+        self.until = Some(self.until.map_or(expires, |until| until.max(expires)));
+        self.fenced.extend(launches.map(|launch| launch.generation));
+    }
+
+    /// Names the launches the stop awaited a lease for as ended: the lease expired.
+    fn expired(&mut self) {
+        self.until = None;
+        let fenced = std::mem::take(&mut self.fenced);
+        if let Some(reply::Kind::Stopped(merged)) = &mut self.reply.kind {
+            merged.exited.extend(fenced);
+            merged.exited.sort_unstable();
+            merged.exited.dedup();
+        }
+    }
+
+    /// Adds `error` to the stop's reply.
+    fn fail(&mut self, error: &str) {
+        if self.reply.error.is_empty() {
+            error.clone_into(&mut self.reply.error);
+        } else {
+            self.reply.error = format!("{}; {error}", self.reply.error);
+        }
+    }
+}
+
+/// The version of the engine interface this daemon serves the hello `hello` in, the newest both
+/// windows hold (this daemon's, [`super::engine_window`]), or why it is refused: the windows
+/// share no version, or the peer is of the wrong kind for the socket it reached.
+pub(crate) fn agreement(
+    hello: &Hello,
+    accepts: impl Fn(&hello::Peer) -> bool,
+) -> Result<u32, Refusal> {
+    let version = proto::agree(hello.oldest, hello.newest, super::engine_window())
+        .map_err(Refusal::of_versions)?;
+    match &hello.peer {
+        Some(peer) if accepts(peer) => Ok(version),
+        _ => Err(Refusal::because(Reason::Unserved(Unserved {}))),
+    }
+}
+
+fn failed(request: &Request, error: String) -> Reply {
+    Reply {
+        id: request.id,
+        error,
+        kind: None,
+        lost: false,
+    }
+}
+
+fn downstream_reply(reply: Reply) -> Downstream {
+    Downstream {
+        kind: Some(downstream::Kind::Reply(reply)),
+    }
+}
+
+fn downstream_exit(exit: proto::process::Exit) -> Downstream {
+    Downstream {
+        kind: Some(downstream::Kind::Event(Event {
+            kind: Some(event::Kind::Exit(exit)),
+        })),
+    }
+}
