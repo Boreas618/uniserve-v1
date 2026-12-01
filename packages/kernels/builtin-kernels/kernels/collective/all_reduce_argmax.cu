@@ -46,6 +46,7 @@
 #include <exception>
 
 #include "all_reduce_argmax.h"
+#include "lamport.cuh"
 
 namespace {
 
@@ -68,35 +69,12 @@ constexpr size_t kMinRegionBytes = kFlagOffset + 256u;
 constexpr size_t kLocalStateOffset = 0u;
 constexpr size_t kLamportLocalOffset = 256u;
 constexpr size_t kMinLocalBytes = kLamportLocalOffset + 256u;
-// Sentinel impossible for `pack_argmax_key`: max non-NaN ordered float is `+inf` (`0xFF800000`),
-// so the high 32 bits of any valid or empty key are strictly `< 0xFFFFFFFFu`.
-constexpr uint64_t kNotReady = 0xFFFFFFFFFFFFFFFFULL;
+using evoserve::lamport::kNotReady;
+using evoserve::lamport::pack_argmax_key;
+using evoserve::lamport::shfl_xor_u64;
 
 __device__ __forceinline__ bool better_pair(float v_a, uint32_t i_a, float v_b, uint32_t i_b) {
   return (v_a > v_b) || (v_a == v_b && i_a < i_b);
-}
-
-// Encodes `(best_v, best_i)` into an order-preserving `uint64_t` key where larger keys win
-// strictly according to `better_pair` (higher float value, ties broken by smaller `best_i`).
-// Canonicalizes `-0.0f` to `+0.0f` so `-0.0f == +0.0f` respects index tie-breaking.
-// Returns `0ULL` for the empty/all-NaN sentinel (`best_i == 0xFFFFFFFFu`), which is strictly
-// smaller than any valid `(-inf, idx < vocab)` key (`0x007FFFFF_xxxxxxxx`).
-__device__ __forceinline__ uint64_t pack_argmax_key(float best_v, uint32_t best_i) {
-  if (best_i == 0xFFFFFFFFu || isnan(best_v)) {
-    return 0ULL;
-  }
-  const float canon = best_v + 0.0f;  // maps -0.0f -> +0.0f under IEEE-754 RN
-  const uint32_t bits = __float_as_uint(canon);
-  const uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits ^ 0x80000000u);
-  return (static_cast<uint64_t>(ordered) << 32) | static_cast<uint64_t>(~best_i);
-}
-
-__device__ __forceinline__ uint64_t shfl_xor_u64(uint64_t val, int lane_mask) {
-  uint32_t lo = static_cast<uint32_t>(val);
-  uint32_t hi = static_cast<uint32_t>(val >> 32);
-  lo = __shfl_xor_sync(0xFFFFFFFFu, lo, lane_mask);
-  hi = __shfl_xor_sync(0xFFFFFFFFu, hi, lane_mask);
-  return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
 }
 
 // Single-packet GPU-aggregated NVSwitch barrier with local L2 wake-up broadcast.
@@ -756,45 +734,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
   // from `seq` has landed locally before `seq + 1` resets this ring), reduce max, and write
   // `out_tok`.
   auto poll_all_ranks_max = [&](int64_t key_offset) -> uint64_t {
-    const uint64_t* poll_p[NRanks];
-    uint64_t vals[NRanks];
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      poll_p[r] = uc_slot + static_cast<int64_t>(r) * kLaneKeys + key_offset;
-    }
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(vals[r]) : "l"(poll_p[r]));
-    }
-    uint32_t pending = 0u;
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      if (vals[r] == kNotReady) {
-        pending |= (1u << r);
-      }
-    }
-    while (pending != 0u) {
-#pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        if (pending & (1u << r)) {
-          asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(vals[r]) : "l"(poll_p[r]));
-        }
-      }
-#pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        if ((pending & (1u << r)) && vals[r] != kNotReady) {
-          pending &= ~(1u << r);
-        }
-      }
-    }
-    uint64_t best = 0ULL;
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      if (vals[r] > best) {
-        best = vals[r];
-      }
-    }
-    return best;
+    return evoserve::lamport::poll_max<NRanks>(uc_slot + key_offset, kLaneKeys);
   };
 
   if (splits > 1) {
@@ -1001,44 +941,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_lam
 
   // Step 3: poll all `NRanks` lanes per row, reduce max, and write `out_tok`.
   for (int64_t row = static_cast<int64_t>(bid) * kThreads + tid; row < rows; row += stride) {
-    const uint64_t* poll_p[NRanks];
-    uint64_t vals[NRanks];
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      poll_p[r] = uc_slot + static_cast<int64_t>(r) * kLaneKeys + row;
-    }
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(vals[r]) : "l"(poll_p[r]));
-    }
-    uint32_t pending = 0u;
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      if (vals[r] == kNotReady) {
-        pending |= (1u << r);
-      }
-    }
-    while (pending != 0u) {
-#pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        if (pending & (1u << r)) {
-          asm volatile("ld.relaxed.sys.global.u64 %0, [%1];" : "=l"(vals[r]) : "l"(poll_p[r]));
-        }
-      }
-#pragma unroll
-      for (int r = 0; r < NRanks; ++r) {
-        if ((pending & (1u << r)) && vals[r] != kNotReady) {
-          pending &= ~(1u << r);
-        }
-      }
-    }
-    uint64_t best = 0ULL;
-#pragma unroll
-    for (int r = 0; r < NRanks; ++r) {
-      if (vals[r] > best) {
-        best = vals[r];
-      }
-    }
+    const uint64_t best = evoserve::lamport::poll_max<NRanks>(uc_slot + row, kLaneKeys);
     const uint32_t winner = (best == 0ULL) ? 0xFFFFFFFFu : ~static_cast<uint32_t>(best);
     out_tok[row] = (winner < vocab_u32) ? winner : 0u;
   }
