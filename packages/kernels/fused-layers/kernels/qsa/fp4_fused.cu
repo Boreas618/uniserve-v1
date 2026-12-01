@@ -240,6 +240,7 @@ __device__ __forceinline__ void first_tile(Shared& sm, const uint8_t* x, const u
         cutlass::arch::fence_view_async_tmem_load();
         float input_scale = gs[e];
         const float global = gs[EXPERT_COUNT];
+        const float inv_6g = __frcp_rn(6.f * global);
         int split = m0 < 256 ? 64 : 32;
         #pragma unroll
         for (int i = 0; i < size(values); i += 2) {
@@ -261,8 +262,9 @@ __device__ __forceinline__ void first_tile(Shared& sm, const uint8_t* x, const u
                 #pragma unroll
                 for (int delta = 8; delta; delta >>= 1)
                     maximum = fmaxf(maximum,__shfl_xor_sync(0xffffffff,maximum,delta,16));
-                __nv_fp8_e4m3 scale(fminf(maximum / 6.f / global,448.f));
-                float magnitude = fminf(fabsf(value) / fmaxf(float(scale) * global,1.e-20f),6.f);
+                __nv_fp8_e4m3 scale(fminf(maximum * inv_6g,448.f));
+                float inv_denom = __frcp_rn(fmaxf(float(scale) * global,1.e-20f));
+                float magnitude = fminf(fabsf(value) * inv_denom,6.f);
                 unsigned code = (magnitude > .25f) + (magnitude > .75f) + (magnitude > 1.25f)
                     + (magnitude > 1.75f) + (magnitude > 2.5f) + (magnitude > 3.5f) + (magnitude > 5.f);
                 code |= value < 0.f ? 8 : 0;
@@ -310,31 +312,42 @@ __device__ __forceinline__ void load_down_weight(DownWeight& stage, uint64_t& re
 }
 
 __device__ __forceinline__ void down_all(DownStorage& sm, uint32_t tmem,
-    uint64_t* weights_ready, uint64_t& matrix_done,
+    uint64_t* weights_ready, uint64_t* matrix_done,
     uint8_t* activation, uint8_t* activation_sf, const uint8_t* tiled,
     const int* chunk_slots, int e, int chunk_len, float* out) {
     DownMma mma;
     auto cta = mma.get_slice(0);
     auto partition = cta.partition_C(make_identity_tensor(Shape<_128,_16>{}));
-    auto acc = cta.make_fragment_C(partition);
+    auto acc0 = cta.make_fragment_C(partition);
+    auto acc1 = cta.make_fragment_C(partition);
     auto tsa = make_tensor<typename DownMma::FrgTypeSFA>(shape(DownLSA{}));
     auto tsb = make_tensor<typename DownMma::FrgTypeSFB>(shape(DownLSB{}));
-    constexpr int acols = cutlass::detail::find_tmem_tensor_col_offset(decltype(acc){});
+    constexpr int acols = cutlass::detail::find_tmem_tensor_col_offset(decltype(acc0){});
     constexpr int scols = cutlass::detail::find_tmem_tensor_col_offset(decltype(tsa){});
-    static_assert(acols + 2 * scols <= 64);
-    acc.data() = tmem;
+    // Double-buffer the 16-column accumulator in the spare TMEM tail (`16 + 16 + 16 + 16 = 64`),
+    // keeping 5 CTAs/SM occupancy while overlapping tile `t` UMMA with tile `t - 1` `t2r` stores.
+    static_assert(acols * 2 + scols * 2 <= 64);
+    acc0.data() = tmem;
     tsa.data() = tmem + acols;
     tsb.data() = tmem + acols + scols;
+    acc1.data() = tmem + acols + 2 * scols;
+
     auto sb = make_tensor(make_smem_ptr(sm.b.begin()),DownLB{});
     auto sb16 = recast<uint128_t>(sb);
     auto rb = cta.make_fragment_B(sb);
     auto scb = make_tensor(make_smem_ptr(sm.sfb.begin()),filter_zeros(DownLSB{}));
     auto tcb = make_tensor(tsb.data(),filter_zeros(tsb.layout()));
+    auto tca = make_tensor(tsa.data(),filter_zeros(tsa.layout()));
     using U = SM100_UTCCP_4x32dp128bit_1cta;
     auto cb = make_utccp_copy(U{},tcb);
     auto cbs = get_utccp_smem_desc_tensor<U>(cb.get_slice(0).partition_S(scb));
     auto cbd = cb.get_slice(0).partition_D(tcb);
+    auto ca = make_utccp_copy(U{},tca);
+    auto cad = ca.get_slice(0).partition_D(tca);
+
+    // Prime both down-weight stages immediately while staging activation B and SFB.
     load_down_weight(sm.weights[0],weights_ready[0],tiled,e,0);
+    load_down_weight(sm.weights[1],weights_ready[1],tiled,e,1);
     for (int i = threadIdx.x; i < sizeof(sm.sfb) / sizeof(uint4); i += 128)
         reinterpret_cast<uint4*>(sm.sfb.begin())[i] = make_uint4(0,0,0,0);
     if (threadIdx.x < 96) {
@@ -354,50 +367,82 @@ __device__ __forceinline__ void down_all(DownStorage& sm, uint32_t tmem,
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncthreads();
     if (threadIdx.x < 32 && elect_one_sync()) copy(cb,cbs,cbd);
-    int matrix_phase = 0;
-    #pragma unroll 1
-    for (int tile = 0; tile < 20; ++tile) {
-        int slot = tile % 2;
-        // The preceding iteration has finished reading the other shared stage.
-        if (tile + 1 < 20)
-            load_down_weight(sm.weights[1 - slot],weights_ready[1 - slot],tiled,e,tile + 1);
-        wait_barrier(weights_ready[slot],(tile / 2) & 1);
-        if (threadIdx.x < 32) {
-            auto sa = make_tensor(make_smem_ptr(sm.weights[slot].a.begin()),DownLA{});
-            auto ra = cta.make_fragment_A(sa);
-            auto sca = make_tensor(make_smem_ptr(sm.weights[slot].sfa.begin()),filter_zeros(DownLSA{}));
-            auto tca = make_tensor(tsa.data(),filter_zeros(tsa.layout()));
-            auto ca = make_utccp_copy(U{},tca);
-            auto cas = get_utccp_smem_desc_tensor<U>(ca.get_slice(0).partition_S(sca));
-            auto cad = ca.get_slice(0).partition_D(tca);
-            if (elect_one_sync()) copy(ca,cas,cad);
-            mma.accumulate_ = UMMA::ScaleOut::Zero;
-            #pragma unroll
-            for (int kb = 0; kb < 3; ++kb) {
-                gemm(mma.with(mma.accumulate_,tsa(_,_,kb),tsb(_,_,kb)),
-                    ra(_,_,kb),rb(_,_,kb),acc);
-                mma.accumulate_ = UMMA::ScaleOut::One;
-            }
-            cutlass::arch::umma_arrive(&matrix_done);
+
+    auto t2r0 = make_tmem_copy(SM100_TMEM_LOAD_32dp32b16x{},acc0);
+    auto t2r1 = make_tmem_copy(SM100_TMEM_LOAD_32dp32b16x{},acc1);
+    auto slice0 = t2r0.get_slice(threadIdx.x);
+    auto slice1 = t2r1.get_slice(threadIdx.x);
+    auto coordinates = slice0.partition_D(partition);
+    auto src0 = slice0.partition_S(acc0);
+    auto src1 = slice1.partition_S(acc1);
+
+    auto issue_down = [&](int slot, int buf) {
+        auto sa = make_tensor(make_smem_ptr(sm.weights[slot].a.begin()),DownLA{});
+        auto ra = cta.make_fragment_A(sa);
+        auto sca = make_tensor(make_smem_ptr(sm.weights[slot].sfa.begin()),filter_zeros(DownLSA{}));
+        auto cas = get_utccp_smem_desc_tensor<U>(ca.get_slice(0).partition_S(sca));
+        if (elect_one_sync()) copy(ca,cas,cad);
+        auto& acc = (buf == 0) ? acc0 : acc1;
+        mma.accumulate_ = UMMA::ScaleOut::Zero;
+        #pragma unroll
+        for (int kb = 0; kb < 3; ++kb) {
+            gemm(mma.with(mma.accumulate_,tsa(_,_,kb),tsb(_,_,kb)),
+                ra(_,_,kb),rb(_,_,kb),acc);
+            mma.accumulate_ = UMMA::ScaleOut::One;
         }
-        wait_barrier(matrix_done,matrix_phase);
-        matrix_phase ^= 1;
-        auto t2r = make_tmem_copy(SM100_TMEM_LOAD_32dp32b16x{},acc);
-        auto slice = t2r.get_slice(threadIdx.x);
-        auto coordinates = slice.partition_D(partition);
+        cutlass::arch::umma_arrive(&matrix_done[buf]);
+    };
+
+    auto store_tile = [&](int tile_idx, int buf) {
         auto values = make_tensor<float>(shape(coordinates));
-        copy(t2r,slice.partition_S(acc),values);
+        if (buf == 0) copy(t2r0,src0,values);
+        else copy(t2r1,src1,values);
         cutlass::arch::fence_view_async_tmem_load();
         #pragma unroll
         for (int i = 0; i < size(values); ++i) {
             int m = get<0>(coordinates(i)), n = get<1>(coordinates(i));
             if (n < chunk_len) {
                 int output_slot = chunk_slots[n];
-                out[int64_t(output_slot) * 2560 + tile * 128 + m] = values(i);
+                out[int64_t(output_slot) * 2560 + tile_idx * 128 + m] = values(i);
             }
         }
+    };
+
+    if (threadIdx.x < 32) {
+        wait_barrier(weights_ready[0],0);
+        issue_down(0,0);
+    }
+
+    // Overlapped loop: tile `t` UMMA into `acc[t & 1]` and tile `t + 1` TMA load into the freed
+    // weight stage run concurrently with `t2r` + HBM stores of tile `t - 1` from `acc[(t - 1) & 1]`.
+    #pragma unroll 1
+    for (int tile = 1; tile < 20; ++tile) {
+        const int prev = tile - 1;
+        const int prev_buf = prev & 1;
+        const int prev_phase = (prev >> 1) & 1;
+        const int slot = tile & 1;
+        const int w_phase = (tile >> 1) & 1;
+
+        wait_barrier(matrix_done[prev_buf], prev_phase);
+        asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+
+        if (tile + 1 < 20)
+            load_down_weight(sm.weights[1 - slot], weights_ready[1 - slot], tiled, e, tile + 1);
+        if (threadIdx.x < 32) {
+            wait_barrier(weights_ready[slot], w_phase);
+            issue_down(slot, slot);
+        }
+
+        store_tile(prev, prev_buf);
+        asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
         __syncthreads();
     }
+
+    wait_barrier(matrix_done[1], (19 >> 1) & 1);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+    store_tile(19, 1);
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    __syncthreads();
 }
 
 __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
@@ -474,7 +519,7 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
     auto& down = *reinterpret_cast<DownStorage*>(storage);
     auto* activation = storage + ActivationOffset;
     auto* scales = activation + 16 * 32;
-    __shared__ uint64_t weights_ready[2], matrix_done;
+    __shared__ uint64_t weights_ready[2], matrix_done[2];
     TMEM::Allocator1Sm allocator;
     if (tid < 32) {
         allocator.allocate(64,&sm.tmem);
@@ -487,7 +532,8 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
         }
         initialize_barrier(weights_ready[0],1);
         initialize_barrier(weights_ready[1],1);
-        initialize_barrier(matrix_done,1);
+        initialize_barrier(matrix_done[0],1);
+        initialize_barrier(matrix_done[1],1);
     }
     __syncthreads();
     #pragma unroll 1
