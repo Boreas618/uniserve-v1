@@ -1576,7 +1576,6 @@ impl Kernel<LmHeadArgmax> for BuiltinLmHeadArgmax {
         if fits && a.ranks == 1 {
             let program = compute::module(LM_HEAD_ARGMAX_SOURCE, &[])?;
             let mut cta_keys = Tensor::temporary(&[MAX_LOCAL_CTAS * rows * 8], DType::U8);
-            let empty = Tensor::unbound();
             return compute::launch(
                 &program,
                 Grid::linear(1),
@@ -1585,9 +1584,9 @@ impl Kernel<LmHeadArgmax> for BuiltinLmHeadArgmax {
                     Arg::Read(a.weight),
                     Arg::Write(&mut cta_keys),
                     Arg::Write(a.out_tok),
-                    Arg::Read(&empty),
-                    Arg::Read(&empty),
-                    Arg::Read(&empty),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
+                    Arg::from(0usize),
                     Arg::from(0usize),
                     Arg::from(0usize),
                     Arg::from(0usize),
@@ -1606,7 +1605,6 @@ impl Kernel<LmHeadArgmax> for BuiltinLmHeadArgmax {
             && let Some(mut buffer) = buffer
         {
             let program = compute::module(LM_HEAD_ARGMAX_SOURCE, &[])?;
-            let empty = Tensor::unbound();
             let (region, local) = (buffer.unicast.len(), buffer.local.len());
             return collective::launch(
                 axis,
@@ -1615,7 +1613,7 @@ impl Kernel<LmHeadArgmax> for BuiltinLmHeadArgmax {
                 &mut [
                     Arg::Read(a.hidden),
                     Arg::Read(a.weight),
-                    Arg::Read(&empty),
+                    Arg::from(0usize),
                     Arg::Write(a.out_tok),
                     Arg::Write(&mut buffer.unicast),
                     Arg::Write(&mut buffer.multicast),
