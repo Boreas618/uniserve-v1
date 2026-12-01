@@ -272,9 +272,9 @@ __device__ __forceinline__ void write_group(int* out, uint32_t slot, int g) {
 // NV vectors of four scores per thread; MULTI: P blocks per row in one cluster exchanging through
 // `scratch` (rows · P · kBins histogram words, then rows · 2 counters).
 template<int NV, bool MULTI, bool TIE>
-__global__ void __launch_bounds__(kBlock) select_kernel(const float* __restrict__ scores,
-    const int* __restrict__ position, const uint8_t* __restrict__ live, int tokens,
-    int* __restrict__ chosen, uint32_t* __restrict__ scratch, int64_t stride, int parts) {
+__global__ void __launch_bounds__(kBlock) select_kernel(const float* scores,
+    const int* position, const uint8_t* live, int tokens,
+    int* chosen, uint32_t* scratch, int64_t stride, int parts) {
     __shared__ __align__(16) uint32_t hist[kBins + 1];   // one extra bin for the padding values
     __shared__ uint32_t warptot[32], warpbase[32], s_total, s_bin, s_above, s_counter[2], s_block[2];
 
@@ -282,6 +282,14 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* __restrict_
     const int rank = MULTI ? blockIdx.x : 0;
     const int P = MULTI ? parts : 1;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+
+    // Zero shared histogram before PDL wait so SMEM initialization overlaps `index_scores`.
+    for (int i = tid; i <= kBins; i += kBlock) hist[i] = 0;
+    if (tid == 0) { s_block[0] = 0; s_block[1] = 0; }
+    __syncthreads();
+
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
 
     Selected s = selected_of(position, live, tokens, row);
     const int V = s.visible;
@@ -306,9 +314,6 @@ __global__ void __launch_bounds__(kBlock) select_kernel(const float* __restrict_
         load4(scores + (long long)row * stride + 4 * vg, vhi - 4 * vg, bin[i]);
     }
 
-    for (int i = tid; i <= kBins; i += kBlock) hist[i] = 0;
-    if (tid == 0) { s_block[0] = 0; s_block[1] = 0; }
-    __syncthreads();
     #pragma unroll
     for (int i = 0; i < NV; ++i)
         #pragma unroll
@@ -493,25 +498,28 @@ inline cudaError_t launch(cudaStream_t stream, const float* scores, const int* p
     const uint8_t* live, int tokens, int* chosen, uint32_t* scratch, int64_t stride, int rows,
     int parts) {
     auto kernel = select_kernel<NV, MULTI, TIE>;
+    cudaLaunchConfig_t config{};
+    config.blockDim = dim3(kBlock);
+    config.stream = stream;
+    cudaLaunchAttribute attributes[2]{};
+    int nattrs = 0;
     if constexpr (MULTI) {
         cudaError_t status = cudaFuncSetAttribute(kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1);
         if (status != cudaSuccess) return status;
-        cudaLaunchConfig_t config{};
         config.gridDim = dim3(unsigned(parts), unsigned(rows));
-        config.blockDim = dim3(kBlock);
-        config.stream = stream;
-        cudaLaunchAttribute attribute{};
-        attribute.id = cudaLaunchAttributeClusterDimension;
-        attribute.val.clusterDim = {unsigned(parts), 1u, 1u};
-        config.attrs = &attribute;
-        config.numAttrs = 1;
-        return cudaLaunchKernelEx(&config, kernel, scores, position, live, tokens, chosen, scratch,
-            stride, parts);
+        attributes[nattrs].id = cudaLaunchAttributeClusterDimension;
+        attributes[nattrs].val.clusterDim = {unsigned(parts), 1u, 1u};
+        ++nattrs;
     } else {
-        kernel<<<dim3(unsigned(rows)), kBlock, 0, stream>>>(scores, position, live, tokens, chosen,
-            scratch, stride, parts);
-        return cudaGetLastError();
+        config.gridDim = dim3(unsigned(rows));
     }
+    attributes[nattrs].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attributes[nattrs].val.programmaticStreamSerializationAllowed = 1;
+    ++nattrs;
+    config.attrs = attributes;
+    config.numAttrs = nattrs;
+    return cudaLaunchKernelEx(&config, kernel, scores, position, live, tokens, chosen, scratch,
+        stride, parts);
 }
 
 inline cudaError_t launch_select(cudaStream_t stream, const float* scores, const int* position,

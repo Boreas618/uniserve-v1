@@ -104,64 +104,6 @@ __global__ __launch_bounds__(160) void hc_low_kernel(
     }
 }
 
-/// The down projection of four rows: one block per output column (324), its weight row in
-/// registers before the normalization it reads has finished.
-template<bool WaitNormalization = false>
-__device__ __forceinline__ void hc_down_four(const bf16* x, const bf16* weight,
-    bf16* low, bf16* injection) {
-    int n = blockIdx.x;
-    float even[4] = {}, odd[4] = {};
-    uint4 weights[10];
-    #pragma unroll
-    for (int tile = 0; tile < 10; ++tile) {
-        int k = (tile * 128 + threadIdx.x) * 8;
-        asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-            : "=r"(weights[tile].x), "=r"(weights[tile].y),
-              "=r"(weights[tile].z), "=r"(weights[tile].w)
-            : "l"(weight + n * 10240 + k));
-    }
-    // Immutable weights can arrive while the preceding normalization runs.
-    if constexpr (WaitNormalization) cudaGridDependencySynchronize();
-    #pragma unroll
-    for (int row = 0; row < 4; ++row) {
-        uint4 inputs[10];
-        #pragma unroll
-        for (int tile = 0; tile < 10; ++tile) {
-            int k = (tile * 128 + threadIdx.x) * 8;
-            asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(inputs[tile].x), "=r"(inputs[tile].y),
-                  "=r"(inputs[tile].z), "=r"(inputs[tile].w)
-                : "l"(x + row * 10240 + k));
-        }
-        #pragma unroll
-        for (int tile = 0; tile < 10; ++tile) {
-            uint4 loaded = weights[tile], v = inputs[tile];
-            uint32_t word[4] = {loaded.x, loaded.y, loaded.z, loaded.w};
-            uint32_t words[4] = {v.x, v.y, v.z, v.w};
-            #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 a = unpack_bf16_pair(words[j]);
-                float2 w = unpack_bf16_pair(word[j]);
-                even[row] = fmaf(a.x, w.x, even[row]);
-                odd[row] = fmaf(a.y, w.y, odd[row]);
-            }
-        }
-    }
-    __shared__ float sums[4][4];
-    #pragma unroll
-    for (int row = 0; row < 4; ++row) {
-        float sum = warp_sum(even[row] + odd[row]);
-        if ((threadIdx.x % 32) == 0) sums[row][threadIdx.x / 32] = sum;
-    }
-    __syncthreads();
-    if (threadIdx.x < 4) {
-        int row = threadIdx.x;
-        float value = (sums[row][0] + sums[row][1]) + (sums[row][2] + sums[row][3]);
-        if (n < 320) low[row * 320 + n] = __float2bfloat16_rn(silu(value * .25f));
-        else injection[row * 4 + n - 320] = __float2bfloat16_rn(value);
-    }
-}
-
 /// Dynamic shared memory for `hc_up_mix_wsmem_kernel`: 40 KB of preloaded `up_tiles` for 16
 /// channels (4 warps × 20 K-tiles × 32 lanes × 16 B) plus a 32-token × 320-BF16 staging tile
 /// (16B-aligned padded stride `HR/2 + 4 = 164` u32s, reused for coalesced `norm`/`out` staging).
@@ -352,7 +294,7 @@ __device__ __forceinline__ void hc_up_mix_packed_four(const bf16* low, const uin
         #pragma unroll
         for (int output_tile = 0; output_tile < Tiles; ++output_tile) {
             const uint4* ptr = weight + (((blockIdx.x * Tiles + output_tile) * 4 + warp) * 5 + tile) * 32 + lane;
-            asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+            asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
                 : "=r"(a[output_tile][tile].x), "=r"(a[output_tile][tile].y),
                   "=r"(a[output_tile][tile].z), "=r"(a[output_tile][tile].w)
                 : "l"(ptr));
@@ -541,16 +483,150 @@ __global__ __launch_bounds__(160, 6) void hc_low_reduce_kernel(
     }
 }
 
-/// Both products of a four-token step in one cooperative launch: 324 blocks of the down
-/// projection, a grid barrier, then 320 blocks of the up projection and mixture.
-__global__ __launch_bounds__(128, 6) void hc_down_up_four_kernel(const bf16* norm,
-    const bf16* down, const uint4* up, bf16* low, bf16* injection, bf16* out) {
+/// Fused four-token hyper-connection (`combine_norm_vector` + `hc_down` + `hc_up_mix`) in one
+/// cooperative PDL launch (`dim3(324), dim3(128)`): preloads 256-bit streaming `hc_down` weights
+/// on all 324 CTAs and `hc_norm` on CTAs `0..15` before `griddepcontrol.wait`, runs the residual
+/// fold + RMSNorm on CTAs `0..15`, then `hc_down` (256-bit loads) and `hc_up_mix_packed_four<2>`.
+__global__ __launch_bounds__(128, 4) void hc_fused_four_kernel(
+    const bf16* hidden, const bf16* block, const bf16* inj, const bf16* norm_w,
+    bf16* next, bf16* norm_out, int inj_stride, int tokens,
+    const bf16* down_w, const uint4* up_w, bf16* low, bf16* injection, bf16* mixed) {
+    struct alignas(32) u64x4 { uint64_t a, b, c, d; };
     cudaTriggerProgrammaticLaunchCompletion();
     auto grid = cooperative_groups::this_grid();
-    if (blockIdx.x < 324) hc_down_four<true>(norm, down, low, injection);
-    else cudaGridDependencySynchronize();
+    const int bid = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+
+    // Preload immutable `norm_w` (CTAs 0..15) and all 5 x 256-bit chunks of `down_w` (all 324 CTAs)
+    // before waiting on the preceding layer/block output.
+    constexpr int NormTiles = H / (128 * 4);
+    uint2 nw[NormTiles];
+    if (bid < 16) {
+        const int row = bid / HC, part = bid % HC;
+        if (row < tokens) {
+            #pragma unroll
+            for (int t = 0; t < NormTiles; ++t) {
+                int d = (t * 128 + tid) * 4;
+                nw[t] = *reinterpret_cast<const uint2*>(norm_w + part * H + d);
+            }
+        }
+    }
+    u64x4 dw[5];
+    #pragma unroll
+    for (int t = 0; t < 5; ++t) {
+        const int k = (t * 128 + tid) * 16;
+        asm volatile("ld.global.L1::no_allocate.L2::256B.v4.u64 {%0,%1,%2,%3}, [%4];"
+            : "=l"(dw[t].a), "=l"(dw[t].b), "=l"(dw[t].c), "=l"(dw[t].d)
+            : "l"(down_w + int64_t(bid) * 10240 + k));
+    }
+
+    cudaGridDependencySynchronize();
+
+    // Stage 0: residual fold + centred RMSNorm on CTAs 0..15 (exact match to `combine_norm_vector_kernel`).
+    if (bid < 16) {
+        const int row = bid / HC, part = bid % HC;
+        if (row >= tokens) {
+            #pragma unroll
+            for (int t = 0; t < NormTiles; ++t) {
+                int d = (t * 128 + tid) * 4;
+                *reinterpret_cast<uint2*>(next + (row * HC + part) * H + d) = make_uint2(0, 0);
+                *reinterpret_cast<uint2*>(norm_out + (row * HC + part) * H + d) = make_uint2(0, 0);
+            }
+        } else {
+            const bool has_block = (block != nullptr && inj != nullptr);
+            float gain = has_block ? 2.f * sigmoid(float(inj[row * inj_stride + part]) * .25f) : 0.f;
+            uint2 h[NormTiles], b[NormTiles];
+            #pragma unroll
+            for (int t = 0; t < NormTiles; ++t) {
+                int d = (t * 128 + tid) * 4;
+                h[t] = *reinterpret_cast<const uint2*>(hidden + (row * HC + part) * H + d);
+                b[t] = has_block ? *reinterpret_cast<const uint2*>(block + row * H + d) : make_uint2(0, 0);
+            }
+            float values[NormTiles][4], sum = 0.f;
+            #pragma unroll
+            for (int t = 0; t < NormTiles; ++t) {
+                uint2 rounded = h[t];
+                if (has_block) {
+                    float2 h0 = unpack_bf16_pair(h[t].x), h1 = unpack_bf16_pair(h[t].y);
+                    float2 b0 = unpack_bf16_pair(b[t].x), b1 = unpack_bf16_pair(b[t].y);
+                    rounded = make_uint2(pack_bf16_pair(h0.x + b0.x * gain, h0.y + b0.y * gain),
+                                         pack_bf16_pair(h1.x + b1.x * gain, h1.y + b1.y * gain));
+                }
+                float2 v0 = unpack_bf16_pair(rounded.x), v1 = unpack_bf16_pair(rounded.y);
+                values[t][0] = v0.x; values[t][1] = v0.y;
+                values[t][2] = v1.x; values[t][3] = v1.y;
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) sum = fmaf(values[t][j], values[t][j], sum);
+                int d = (t * 128 + tid) * 4;
+                *reinterpret_cast<uint2*>(next + (row * HC + part) * H + d) = rounded;
+            }
+            __shared__ float nsums[4];
+            float inv = rsqrtf(block_sum(sum, nsums) / H + 1.e-6f);
+            #pragma unroll
+            for (int t = 0; t < NormTiles; ++t) {
+                float2 w0 = unpack_bf16_pair(nw[t].x), w1 = unpack_bf16_pair(nw[t].y);
+                uint2 result = make_uint2(
+                    pack_bf16_pair(values[t][0] * inv * (1.f + w0.x), values[t][1] * inv * (1.f + w0.y)),
+                    pack_bf16_pair(values[t][2] * inv * (1.f + w1.x), values[t][3] * inv * (1.f + w1.y)));
+                int d = (t * 128 + tid) * 4;
+                *reinterpret_cast<uint2*>(norm_out + (row * HC + part) * H + d) = result;
+            }
+        }
+    }
     grid.sync();
-    if (blockIdx.x < H / 8) hc_up_mix_packed_four<2>(low, up, norm, out);
+
+    // Stage 1: down projection over four rows using preloaded 256-bit weights and 256-bit input loads.
+    float even[4] = {}, odd[4] = {};
+    #pragma unroll
+    for (int t = 0; t < 5; ++t) {
+        const int k = (t * 128 + tid) * 16;
+        uint32_t w8[8] = {
+            uint32_t(dw[t].a), uint32_t(dw[t].a >> 32),
+            uint32_t(dw[t].b), uint32_t(dw[t].b >> 32),
+            uint32_t(dw[t].c), uint32_t(dw[t].c >> 32),
+            uint32_t(dw[t].d), uint32_t(dw[t].d >> 32),
+        };
+        float2 wf[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) wf[j] = unpack_bf16_pair(w8[j]);
+
+        #pragma unroll
+        for (int row = 0; row < 4; ++row) {
+            u64x4 xv;
+            asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                : "=l"(xv.a), "=l"(xv.b), "=l"(xv.c), "=l"(xv.d)
+                : "l"(norm_out + row * 10240 + k));
+            uint32_t x8[8] = {
+                uint32_t(xv.a), uint32_t(xv.a >> 32),
+                uint32_t(xv.b), uint32_t(xv.b >> 32),
+                uint32_t(xv.c), uint32_t(xv.c >> 32),
+                uint32_t(xv.d), uint32_t(xv.d >> 32),
+            };
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float2 af = unpack_bf16_pair(x8[j]);
+                even[row] = fmaf(af.x, wf[j].x, even[row]);
+                odd[row] = fmaf(af.y, wf[j].y, odd[row]);
+            }
+        }
+    }
+    __shared__ float dsums[4][4];
+    #pragma unroll
+    for (int row = 0; row < 4; ++row) {
+        float s = warp_sum(even[row] + odd[row]);
+        if ((tid & 31) == 0) dsums[row][tid >> 5] = s;
+    }
+    __syncthreads();
+    if (tid < 4) {
+        int row = tid;
+        float val = (dsums[row][0] + dsums[row][1]) + (dsums[row][2] + dsums[row][3]);
+        if (bid < 320) low[row * 320 + bid] = __float2bfloat16_rn(silu(val * .25f));
+        else injection[row * 4 + bid - 320] = __float2bfloat16_rn(val);
+    }
+
+    grid.sync();
+    // Stage 2: up projection and stream mixture on CTAs 0..319.
+    if (bid < H / 8) hc_up_mix_packed_four<2>(low, up_w, norm_out, mixed);
 }
 
 }  // namespace qsa
