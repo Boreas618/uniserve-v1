@@ -180,9 +180,11 @@ __device__ __forceinline__ uint32_t e2m1_ref(float x) {
 }
 #ifndef GDN_FAST_Q   // default: quantize exactly as the reference does (true division, ties toward zero)
 __device__ __forceinline__ float q_inv(float denom) { return denom; }
+__device__ __forceinline__ uint32_t q_code1(float lo, float d) { return e2m1_ref(lo / d); }
 __device__ __forceinline__ uint32_t q_code2(float lo, float hi, float d) { return e2m1_ref(lo / d) | (e2m1_ref(hi / d) << 4); }
 #else
 __device__ __forceinline__ float q_inv(float denom) { return rcp_approx(denom); }
+__device__ __forceinline__ uint32_t q_code1(float lo, float inv) { return e2m1x2(lo * inv, 0.f) & 0xFu; }
 __device__ __forceinline__ uint32_t q_code2(float lo, float hi, float inv) { return e2m1x2(lo * inv, hi * inv); }
 #endif
 // saturating round-to-nearest-even float -> E4M3 (x >= 0)
