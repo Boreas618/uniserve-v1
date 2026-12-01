@@ -271,6 +271,7 @@ __global__ __launch_bounds__(128,2) void first_split_kernel(
     const int* counts, const int* active, const float* gs,
     const int* route_rows, const int* route_slots, int rows,
     float* partial, uint8_t* activation, uint8_t* activation_sf) {
+    cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
     projection_body<1280,false,true,true>(x,xs,nullptr,nullptr,counts,active,partial,
         128,320,gs,nullptr,nullptr,tiled,route_rows,rows,route_slots);
@@ -629,7 +630,7 @@ cudaError_t qsa_first_split_partials(const uint8_t* a, const uint8_t* sfa, const
     cudaError_t status = cudaFuncSetAttribute(smalln::first_split_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
     if (status != cudaSuccess) return status;
-    smalln::first_split_kernel<<<dim3(6, groups), 128, shared, stream>>>(a, sfa, full13, counts,
-        active, first_scales, route_rows, route_slots, rows, partial, nullptr, nullptr);
-    return cudaGetLastError();
+    return launch_dependent(smalln::first_split_kernel, dim3(6, groups), dim3(128), shared, stream,
+        a, sfa, full13, counts, active, first_scales, route_rows, route_slots, rows, partial,
+        nullptr, nullptr);
 }

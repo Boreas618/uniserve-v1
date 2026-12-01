@@ -800,6 +800,7 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
 /// The merge of 33 splits (a step of at most four tokens): 32 channels a block.
 __global__ void attention_merge_tiled_kernel(const float* partial, const float* lse,
     const bf16* projected, bf16* out) {
+    cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
     constexpr int Splits = 33;
     int row = blockIdx.x / 6, head = blockIdx.x % 6;

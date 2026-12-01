@@ -51,10 +51,16 @@ __device__ __forceinline__ void route_quantize(const bf16* x, const float* first
 }
 
 __global__ void route_quantize_kernel(const bf16* x, const float* first_scales, uint8_t* packed,
-    fp8* sf) {
+    fp8* sf, int* counts) {
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
     route_quantize(x, first_scales, packed, sf, blockIdx.x, blockIdx.y);
+    // Zero `counts[0..EXPERTS]` inside the quantize pass so `route_cutoff_kernel` follows directly
+    // via PDL without a separate `cudaMemsetAsync` barrier. Grid y-dim is `H / 256 == 10 >= 3`.
+    if (blockIdx.x == 0) {
+        if (blockIdx.y < 2) counts[blockIdx.y * 256 + threadIdx.x] = 0;
+        else if (blockIdx.y == 2 && threadIdx.x == 0) counts[EXPERTS] = 0;
+    }
 }
 
 }  // namespace qsa
