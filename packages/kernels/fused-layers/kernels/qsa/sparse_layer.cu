@@ -310,7 +310,7 @@ int attend(Call* call, cudaStream_t stream) {
     // scores and selects its own `rows / 4` rows, then multicasts the 512 int32 group indices per
     // row through the layer's symmetric Lamport buffer to reconstruct bit-identical `chosen`.
     const uint64_t l_stride = lamport_stride(call);
-    const bool sharded = (rows >= 16 && (rows % 16) == 0 && columns <= HISTOGRAM_COLUMNS_WIDE
+    const bool sharded = (rows >= 64 && (rows % 16) == 0 && columns <= HISTOGRAM_COLUMNS_WIDE
         && call->ranks == 4 && call->rank >= 0 && call->rank < 4
         && call->multicast != nullptr && call->unicast != nullptr && call->local != nullptr
         && l_stride >= uint64_t(rows) * BLOCK_TOPK * sizeof(int)

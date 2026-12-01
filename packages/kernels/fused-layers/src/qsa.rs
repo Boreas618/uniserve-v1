@@ -856,7 +856,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
     let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
     let region = buffer.unicast.len();
-    let shard_attend = rows >= 16 && rows.is_multiple_of(16) && columns <= HISTOGRAM_COLUMNS_WIDE;
+    let shard_attend = rows >= 64 && rows.is_multiple_of(16) && columns <= HISTOGRAM_COLUMNS_WIDE;
     let attend_launch = Launch::new(Stage::Attend)
         .step(rows, tokens, at.multiprocessors)
         .read(Field::Projected, &projected)
