@@ -1027,10 +1027,8 @@ impl Kernel<GatedDelta> for BuiltinGatedDelta {
                     let pairs = rows * value_heads;
                     let use_smem =
                         dtype == DType::Bf16 && state_dtype == DType::Bf16 && pairs > 2 * sms;
-                    let use_khead = !use_smem
-                        && state_dtype == DType::F32
-                        && group == 2
-                        && pairs > 2 * sms;
+                    let use_khead =
+                        !use_smem && state_dtype == DType::F32 && group == 2 && pairs > 2 * sms;
                     let cluster_v = if use_smem || use_khead {
                         1usize
                     } else if pairs * 4 <= 2 * sms && 4 * group <= MAX_CLUSTER {
