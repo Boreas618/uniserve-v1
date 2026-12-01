@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Fused `out_proj` + algebraic `route_lin` + `shared_gu` linear projection with direct 3-ring
-// zero-barrier Lamport NVSwitch publish & RMSNorm epilogue for Qwen3.6-35B-A3B TP4 (`tokens <= 16`).
+// zero-barrier Lamport NVSwitch publish & RMSNorm epilogue for Qwen3.6-35B-A3B TP4 (`tokens <= 64`).
 //
 // Algebraic identity (post-attention / post-GDN TP4 residual + centred RMSNorm + MoE input):
 //   Unfused Wave 2H (3 launches/layer):
@@ -29,10 +29,10 @@
 //          `residual`, writes normalized `out_norm [T, 2048]` and `combined [T, 520]`, clears
 //          `(seq + 2) % 3` in unicast L2, and releases `griddepcontrol.launch_dependents`.
 //
-// Symmetric buffer layout (`qwen36/route_lin_ar_norm`, `Fill::Bits32(0x8000_8000)` = `-0.0bf16`):
-//   - 3 ring slots x 4 rank lanes x 8192 uint4 (128 KiB/lane) = 1.5 MiB (2 MiB multicast alloc).
+// Symmetric buffer layout (`qwen36/route_lin_ar_norm_t64`, `Fill::Bits32(0x8000_8000)` = `-0.0bf16`):
+//   - 3 ring slots x 4 rank lanes x 24576 uint4 (384 KiB/lane) = 4.5 MiB (6 MiB multicast alloc).
 //   - Per token inside a rank lane: 322 uint4 = 256 (`out_proj` BF16) + 33 (`router+sg` BF16)
-//     + 32 (`own_shared_gu` BF16) + 1 even-clear pad. Max 16 tokens -> 5152 <= 8192 uint4/lane.
+//     + 32 (`own_shared_gu` BF16) + 1 even-clear pad. Max 64 tokens -> 20608 <= 24576 uint4/lane.
 //   - Local state (`256 B`, zeroed):
 //     `lstate[0]` = `seq`, `lstate[1]` = `arrive`, `lstate[2..4]` = `slot_clear_tokens[3]`.
 
@@ -55,9 +55,12 @@ constexpr int32_t kRouterU4 = 33;     // 264 BF16 / 8 (256 router + 1 sg + 7 zer
 constexpr int32_t kSharedGuU4 = 32;   // 256 BF16 / 8 (128 shared_gate + 128 shared_up)
 constexpr int32_t kActiveRlinU4 = kRouterU4 + kSharedGuU4;  // 65
 constexpr int32_t kTokU4 = 322;       // 256 + 65 + 1 pad (even for 256-bit v4.u64 clear)
-constexpr int64_t kLaneU4 = 8192;     // 128 KiB/rank lane (>= 16 * 322 = 5152)
-constexpr int64_t kSlotU4 = kNRanks * kLaneU4;  // 32768 uint4 = 512 KiB/slot
+constexpr int64_t kLaneU4 = 24576;    // 384 KiB/rank lane (>= 64 * 322 = 20608)
+constexpr int64_t kSlotU4 = kNRanks * kLaneU4;  // 98304 uint4 = 1.5 MiB/slot
 constexpr uint64_t kArrivalStride = 64ULL;
+constexpr int32_t kRouterN16Ctas = 17;  // ceil(33 / 2): CTAs 0..15 have 2 u4, CTA 16 has u4=32
+constexpr int32_t kSharedN16Ctas = 64;  // 4 ranks x 16 CTAs/rank (2 u4 each, same dst_rank)
+constexpr int32_t kRlinN16Ctas = kRouterN16Ctas + kSharedN16Ctas;  // 81
 
 struct alignas(32) u64x4 {
   uint64_t a, b, c, d;
@@ -459,8 +462,445 @@ extern "C" __global__ void __launch_bounds__(256, 4) evoserve_oproj_rlin_publish
 #endif
 }
 
+namespace {
+
+// Publishes one packed BF16 `uint4` for an N=16 CTA (`bx in 0..208`, `ns in 0..1`).
+__device__ __forceinline__ void publish_n16_u4(
+    uint8_t* __restrict__ mc_buf,
+    uint8_t* __restrict__ peers_buf,
+    int64_t region_bytes,
+    int64_t tok_base_u4,
+    int32_t bx,
+    int32_t ns,
+    int32_t my_rank,
+    uint4 packed) {
+  if (bx < kRouterN16Ctas) {
+    // `router & sg` (`bx = 0..16`, `u4 = bx*2 + ns`): multicast to all 4 ranks.
+    const int32_t u4 = (bx << 1) + ns;
+    uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + kOutU4 + u4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};"
+                 :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
+                 : "memory");
+#else
+    *dst = packed;
+#endif
+  } else if (bx < kRlinN16Ctas) {
+    // `shared_gu` (`bx = 17..80`, 16 CTAs per destination rank -> peer-unicast to `peers[q]`).
+    const int32_t s_blk = bx - kRouterN16Ctas;
+    const int32_t dst_rank = s_blk >> 4;
+    const int32_t local_u4 = ((s_blk & 15) << 1) + ns;
+    uint4* dst =
+        reinterpret_cast<uint4*>(peers_buf + static_cast<int64_t>(dst_rank) * region_bytes) +
+        tok_base_u4 + (kOutU4 + kRouterU4) + local_u4;
+    if (dst_rank == my_rank) {
+      asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                   :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
+                   : "memory");
+    } else {
+      asm volatile("st.relaxed.sys.global.v4.u32 [%0], {%1, %2, %3, %4};"
+                   :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
+                   : "memory");
+    }
+  } else {
+    // `out_proj` (`bx = 81..208`, `u4 = (bx - 81)*2 + ns`): multicast to all 4 ranks.
+    const int32_t u4 = ((bx - kRlinN16Ctas) << 1) + ns;
+    uint4* dst = reinterpret_cast<uint4*>(mc_buf) + tok_base_u4 + u4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1, %2, %3, %4};"
+                 :: "l"(dst), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w)
+                 : "memory");
+#else
+    *dst = packed;
+#endif
+  }
+}
+
+}  // namespace
+
+// N=16 (`209` CTAs, 2x activation reuse, 8-way split-K -> 0-bit exact with `publish_bf16`!)
+// fused `out_proj` + `route_lin + shared_gu` direct Lamport publish for `17 <= tokens <= 32`.
+// Grid: `(209, 1, 1)`, Block: `(256, 1, 1)` (8 warps, 0 B spills).
+extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish_32_bf16(
+    const __nv_bfloat16* z_r,
+    const __nv_bfloat16* h0_r,
+    const __nv_bfloat16* __restrict__ w_out,
+    const __nv_bfloat16* __restrict__ w_rlin,
+    uint8_t* __restrict__ mc_buf,
+    uint8_t* __restrict__ peers_buf,
+    uint64_t* lstate,
+    int64_t region_bytes,
+    int32_t tokens,
+    int32_t my_rank) {
+  constexpr int32_t kWarps = 8;
+  __shared__ float red[kWarps][32][8];
+
+  const int32_t bx = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t g = lane >> 2;
+  const int32_t q = lane & 3;
+
+  const bool is_rlin = (bx < kRlinN16Ctas);
+  const bool has_n1 = (bx != (kRouterN16Ctas - 1));
+  int32_t u4_base;
+  if (bx < kRouterN16Ctas) {
+    u4_base = bx << 1;
+  } else if (bx < kRlinN16Ctas) {
+    u4_base = kRouterU4 + ((bx - kRouterN16Ctas) << 1);
+  } else {
+    u4_base = (bx - kRlinN16Ctas) << 1;
+  }
+  const int32_t row_n0 = u4_base * 8 + g;
+  const int32_t row_n1 = (has_n1 ? (u4_base + 1) : u4_base) * 8 + g;
+  const int64_t w_stride = is_rlin ? kRlinK : kCoreK;
+  const __nv_bfloat16* w_base = is_rlin ? w_rlin : w_out;
+  const __nv_bfloat16* w_row0 = w_base + static_cast<int64_t>(row_n0) * w_stride;
+  const __nv_bfloat16* w_row1 = w_base + static_cast<int64_t>(row_n1) * w_stride;
+
+  const u64x4 w0_n0 = ld256_const(w_row0 + ((warp << 6) + (q << 4)));
+  const u64x4 w0_n1 = ld256_const(w_row1 + ((warp << 6) + (q << 4)));
+  pin_before_wait(
+      static_cast<uint32_t>(w0_n0.a ^ w0_n1.a),
+      reinterpret_cast<uint64_t>(w_base));
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+  z_r = launder_ptr(z_r);
+  h0_r = launder_ptr(h0_r);
+  lstate = launder_mut_ptr(lstate);
+
+  float d[2][2][4];
+#pragma unroll
+  for (int ns = 0; ns < 2; ++ns) {
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+      d[ns][mt][0] = 0.0f;
+      d[ns][mt][1] = 0.0f;
+      d[ns][mt][2] = 0.0f;
+      d[ns][mt][3] = 0.0f;
+    }
+  }
+
+  auto mma_step = [&](const __nv_bfloat16* x_base,
+                      int64_t x_stride,
+                      int32_t x_col_off,
+                      int32_t k_off,
+                      const u64x4& wn0,
+                      const u64x4& wn1) {
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+      const int32_t bt = mt * 16;
+      const int32_t r0 = (bt + g < tokens) ? (bt + g) : (tokens - 1);
+      const int32_t r1 = (bt + g + 8 < tokens) ? (bt + g + 8) : (tokens - 1);
+      const __nv_bfloat16* p0 = x_base + static_cast<int64_t>(r0) * x_stride + x_col_off + k_off;
+      const __nv_bfloat16* p1 = x_base + static_cast<int64_t>(r1) * x_stride + x_col_off + k_off;
+      const uint4 a0 = *reinterpret_cast<const uint4*>(p0);
+      const uint4 a1 = *reinterpret_cast<const uint4*>(p0 + 8);
+      uint4 b0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 b1 = make_uint4(0u, 0u, 0u, 0u);
+      if (bt + 8 < tokens) {
+        b0 = *reinterpret_cast<const uint4*>(p1);
+        b1 = *reinterpret_cast<const uint4*>(p1 + 8);
+      }
+      mma_m16n8k16_bf16(
+          d[0][mt][0], d[0][mt][1], d[0][mt][2], d[0][mt][3], a0.x, b0.x, a0.y, b0.y,
+          static_cast<uint32_t>(wn0.a), static_cast<uint32_t>(wn0.a >> 32));
+      mma_m16n8k16_bf16(
+          d[1][mt][0], d[1][mt][1], d[1][mt][2], d[1][mt][3], a0.x, b0.x, a0.y, b0.y,
+          static_cast<uint32_t>(wn1.a), static_cast<uint32_t>(wn1.a >> 32));
+      mma_m16n8k16_bf16(
+          d[0][mt][0], d[0][mt][1], d[0][mt][2], d[0][mt][3], a0.z, b0.z, a0.w, b0.w,
+          static_cast<uint32_t>(wn0.b), static_cast<uint32_t>(wn0.b >> 32));
+      mma_m16n8k16_bf16(
+          d[1][mt][0], d[1][mt][1], d[1][mt][2], d[1][mt][3], a0.z, b0.z, a0.w, b0.w,
+          static_cast<uint32_t>(wn1.b), static_cast<uint32_t>(wn1.b >> 32));
+      mma_m16n8k16_bf16(
+          d[0][mt][0], d[0][mt][1], d[0][mt][2], d[0][mt][3], a1.x, b1.x, a1.y, b1.y,
+          static_cast<uint32_t>(wn0.c), static_cast<uint32_t>(wn0.c >> 32));
+      mma_m16n8k16_bf16(
+          d[1][mt][0], d[1][mt][1], d[1][mt][2], d[1][mt][3], a1.x, b1.x, a1.y, b1.y,
+          static_cast<uint32_t>(wn1.c), static_cast<uint32_t>(wn1.c >> 32));
+      mma_m16n8k16_bf16(
+          d[0][mt][0], d[0][mt][1], d[0][mt][2], d[0][mt][3], a1.z, b1.z, a1.w, b1.w,
+          static_cast<uint32_t>(wn0.d), static_cast<uint32_t>(wn0.d >> 32));
+      mma_m16n8k16_bf16(
+          d[1][mt][0], d[1][mt][1], d[1][mt][2], d[1][mt][3], a1.z, b1.z, a1.w, b1.w,
+          static_cast<uint32_t>(wn1.d), static_cast<uint32_t>(wn1.d >> 32));
+    }
+  };
+
+  const u64x4 w1_n0 = ld256_const(w_row0 + (((warp + kWarps) << 6) + (q << 4)));
+  const u64x4 w1_n1 = ld256_const(w_row1 + (((warp + kWarps) << 6) + (q << 4)));
+  mma_step(z_r, kCoreK, 0, (warp << 6) + (q << 4), w0_n0, w0_n1);
+  if (is_rlin) {
+    const u64x4 w2_n0 = ld256_na(w_row0 + (((warp + 2 * kWarps) << 6) + (q << 4)));
+    const u64x4 w2_n1 = ld256_na(w_row1 + (((warp + 2 * kWarps) << 6) + (q << 4)));
+    mma_step(z_r, kCoreK, 0, ((warp + kWarps) << 6) + (q << 4), w1_n0, w1_n1);
+    mma_step(h0_r, kHidden, my_rank * kSliceK, (warp << 6) + (q << 4), w2_n0, w2_n1);
+  } else {
+    mma_step(z_r, kCoreK, 0, ((warp + kWarps) << 6) + (q << 4), w1_n0, w1_n1);
+  }
+
+  uint64_t seq;
+  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate));
+  const int64_t slot_rank_u4 =
+      static_cast<int64_t>(seq % 3ULL) * kSlotU4 + static_cast<int64_t>(my_rank) * kLaneU4;
+
+#pragma unroll
+  for (int ns = 0; ns < 2; ++ns) {
+    if (ns == 1 && !has_n1) {
+      break;
+    }
+    if (ns > 0) {
+      __syncthreads();
+    }
+    red[warp][g][2 * q] = d[ns][0][0];
+    red[warp][g][2 * q + 1] = d[ns][0][1];
+    red[warp][g + 8][2 * q] = d[ns][0][2];
+    red[warp][g + 8][2 * q + 1] = d[ns][0][3];
+    red[warp][16 + g][2 * q] = d[ns][1][0];
+    red[warp][16 + g][2 * q + 1] = d[ns][1][1];
+    red[warp][24 + g][2 * q] = d[ns][1][2];
+    red[warp][24 + g][2 * q + 1] = d[ns][1][3];
+    __syncthreads();
+
+    const int32_t tok = tid >> 3;
+    const int32_t col = tid & 7;
+    uint32_t b16 = 0u;
+    if (tok < tokens) {
+      float sum = red[0][tok][col];
+#pragma unroll
+      for (int ww = 1; ww < kWarps; ++ww) {
+        sum += red[ww][tok][col];
+      }
+      b16 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(sum)));
+    }
+    const int32_t base_lane = lane & ~7;
+    const uint32_t v0 = __shfl_sync(0xffffffffu, b16, base_lane + 0);
+    const uint32_t v1 = __shfl_sync(0xffffffffu, b16, base_lane + 1);
+    const uint32_t v2 = __shfl_sync(0xffffffffu, b16, base_lane + 2);
+    const uint32_t v3 = __shfl_sync(0xffffffffu, b16, base_lane + 3);
+    const uint32_t v4 = __shfl_sync(0xffffffffu, b16, base_lane + 4);
+    const uint32_t v5 = __shfl_sync(0xffffffffu, b16, base_lane + 5);
+    const uint32_t v6 = __shfl_sync(0xffffffffu, b16, base_lane + 6);
+    const uint32_t v7 = __shfl_sync(0xffffffffu, b16, base_lane + 7);
+    if (col == 0 && tok < tokens) {
+      const uint4 packed = scrub_neg_zero_u4(make_uint4(
+          v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
+      publish_n16_u4(
+          mc_buf, peers_buf, region_bytes, slot_rank_u4 + static_cast<int64_t>(tok) * kTokU4,
+          bx, ns, my_rank, packed);
+    }
+  }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
+// N=16 (`209` CTAs, 2 warp-groups x 32 tokens = 64 tokens, 4-way split-K) fused `out_proj` +
+// `route_lin + shared_gu` direct Lamport publish for `33 <= tokens <= 64`.
+// Grid: `(209, 1, 1)`, Block: `(256, 1, 1)` (8 warps, 0 B spills).
+extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish_64_bf16(
+    const __nv_bfloat16* z_r,
+    const __nv_bfloat16* h0_r,
+    const __nv_bfloat16* __restrict__ w_out,
+    const __nv_bfloat16* __restrict__ w_rlin,
+    uint8_t* __restrict__ mc_buf,
+    uint8_t* __restrict__ peers_buf,
+    uint64_t* lstate,
+    int64_t region_bytes,
+    int32_t tokens,
+    int32_t my_rank) {
+  constexpr int32_t kWarpsK = 4;
+  __shared__ float red[kWarpsK][64][8];
+
+  const int32_t bx = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int32_t warp = tid >> 5;
+  const int32_t wg = warp >> 2;
+  const int32_t wk = warp & 3;
+  const int32_t lane = tid & 31;
+  const int32_t g = lane >> 2;
+  const int32_t q = lane & 3;
+
+  const bool is_rlin = (bx < kRlinN16Ctas);
+  const bool has_n1 = (bx != (kRouterN16Ctas - 1));
+  int32_t u4_base;
+  if (bx < kRouterN16Ctas) {
+    u4_base = bx << 1;
+  } else if (bx < kRlinN16Ctas) {
+    u4_base = kRouterU4 + ((bx - kRouterN16Ctas) << 1);
+  } else {
+    u4_base = (bx - kRlinN16Ctas) << 1;
+  }
+  const int32_t row_n0 = u4_base * 8 + g;
+  const int32_t row_n1 = (has_n1 ? (u4_base + 1) : u4_base) * 8 + g;
+  const int64_t w_stride = is_rlin ? kRlinK : kCoreK;
+  const __nv_bfloat16* w_base = is_rlin ? w_rlin : w_out;
+  const __nv_bfloat16* w_row0 = w_base + static_cast<int64_t>(row_n0) * w_stride;
+  const __nv_bfloat16* w_row1 = w_base + static_cast<int64_t>(row_n1) * w_stride;
+
+  const u64x4 w0_n0 = ld256_const(w_row0 + ((wk << 6) + (q << 4)));
+  const u64x4 w0_n1 = ld256_const(w_row1 + ((wk << 6) + (q << 4)));
+  pin_before_wait(
+      static_cast<uint32_t>(w0_n0.a ^ w0_n1.a),
+      reinterpret_cast<uint64_t>(w_base));
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;\n" ::: "memory");
+#endif
+  z_r = launder_ptr(z_r);
+  h0_r = launder_ptr(h0_r);
+  lstate = launder_mut_ptr(lstate);
+
+  float d[2][2][4];
+#pragma unroll
+  for (int ns = 0; ns < 2; ++ns) {
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+      d[ns][mt][0] = 0.0f;
+      d[ns][mt][1] = 0.0f;
+      d[ns][mt][2] = 0.0f;
+      d[ns][mt][3] = 0.0f;
+    }
+  }
+
+  const int32_t tok_base = wg * 32;
+  auto mma_step = [&](const __nv_bfloat16* x_base,
+                      int64_t x_stride,
+                      int32_t x_col_off,
+                      int32_t k_off,
+                      const u64x4& wn0,
+                      const u64x4& wn1) {
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt) {
+      const int32_t bt = tok_base + mt * 16;
+      const int32_t r0 = (bt + g < tokens) ? (bt + g) : (tokens - 1);
+      const int32_t r1 = (bt + g + 8 < tokens) ? (bt + g + 8) : (tokens - 1);
+      const __nv_bfloat16* p0 = x_base + static_cast<int64_t>(r0) * x_stride + x_col_off + k_off;
+      const __nv_bfloat16* p1 = x_base + static_cast<int64_t>(r1) * x_stride + x_col_off + k_off;
+      const uint4 a0 = *reinterpret_cast<const uint4*>(p0);
+      const uint4 a1 = *reinterpret_cast<const uint4*>(p0 + 8);
+      uint4 b0 = make_uint4(0u, 0u, 0u, 0u);
+      uint4 b1 = make_uint4(0u, 0u, 0u, 0u);
+      if (bt + 8 < tokens) {
+        b0 = *reinterpret_cast<const uint4*>(p1);
+        b1 = *reinterpret_cast<const uint4*>(p1 + 8);
+      }
+      mma_m16n8k16_bf16(
+          d[0][mt][0], d[0][mt][1], d[0][mt][2], d[0][mt][3], a0.x, b0.x, a0.y, b0.y,
+          static_cast<uint32_t>(wn0.a), static_cast<uint32_t>(wn0.a >> 32));
+      mma_m16n8k16_bf16(
+          d[1][mt][0], d[1][mt][1], d[1][mt][2], d[1][mt][3], a0.x, b0.x, a0.y, b0.y,
+          static_cast<uint32_t>(wn1.a), static_cast<uint32_t>(wn1.a >> 32));
+      mma_m16n8k16_bf16(
+          d[0][mt][0], d[0][mt][1], d[0][mt][2], d[0][mt][3], a0.z, b0.z, a0.w, b0.w,
+          static_cast<uint32_t>(wn0.b), static_cast<uint32_t>(wn0.b >> 32));
+      mma_m16n8k16_bf16(
+          d[1][mt][0], d[1][mt][1], d[1][mt][2], d[1][mt][3], a0.z, b0.z, a0.w, b0.w,
+          static_cast<uint32_t>(wn1.b), static_cast<uint32_t>(wn1.b >> 32));
+      mma_m16n8k16_bf16(
+          d[0][mt][0], d[0][mt][1], d[0][mt][2], d[0][mt][3], a1.x, b1.x, a1.y, b1.y,
+          static_cast<uint32_t>(wn0.c), static_cast<uint32_t>(wn0.c >> 32));
+      mma_m16n8k16_bf16(
+          d[1][mt][0], d[1][mt][1], d[1][mt][2], d[1][mt][3], a1.x, b1.x, a1.y, b1.y,
+          static_cast<uint32_t>(wn1.c), static_cast<uint32_t>(wn1.c >> 32));
+      mma_m16n8k16_bf16(
+          d[0][mt][0], d[0][mt][1], d[0][mt][2], d[0][mt][3], a1.z, b1.z, a1.w, b1.w,
+          static_cast<uint32_t>(wn0.d), static_cast<uint32_t>(wn0.d >> 32));
+      mma_m16n8k16_bf16(
+          d[1][mt][0], d[1][mt][1], d[1][mt][2], d[1][mt][3], a1.z, b1.z, a1.w, b1.w,
+          static_cast<uint32_t>(wn1.d), static_cast<uint32_t>(wn1.d >> 32));
+    }
+  };
+
+  u64x4 wc0 = w0_n0;
+  u64x4 wc1 = w0_n1;
+  for (int ch = 0; ch < 4; ++ch) {
+    u64x4 nx0, nx1;
+    if (ch + 1 < 4) {
+      const int32_t nk = ((wk + (ch + 1) * kWarpsK) << 6) + (q << 4);
+      nx0 = ld256_const(w_row0 + nk);
+      nx1 = ld256_const(w_row1 + nk);
+    } else if (is_rlin) {
+      const int32_t nk = ((wk + 4 * kWarpsK) << 6) + (q << 4);
+      nx0 = ld256_na(w_row0 + nk);
+      nx1 = ld256_na(w_row1 + nk);
+    }
+    mma_step(z_r, kCoreK, 0, ((wk + ch * kWarpsK) << 6) + (q << 4), wc0, wc1);
+    wc0 = nx0;
+    wc1 = nx1;
+  }
+  if (is_rlin) {
+    const int32_t nk5 = ((wk + 5 * kWarpsK) << 6) + (q << 4);
+    const u64x4 nx0 = ld256_na(w_row0 + nk5);
+    const u64x4 nx1 = ld256_na(w_row1 + nk5);
+    mma_step(h0_r, kHidden, my_rank * kSliceK, (wk << 6) + (q << 4), wc0, wc1);
+    mma_step(h0_r, kHidden, my_rank * kSliceK, ((wk + kWarpsK) << 6) + (q << 4), nx0, nx1);
+  }
+
+  uint64_t seq;
+  asm volatile("ld.acquire.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate));
+  const int64_t slot_rank_u4 =
+      static_cast<int64_t>(seq % 3ULL) * kSlotU4 + static_cast<int64_t>(my_rank) * kLaneU4;
+
+#pragma unroll
+  for (int ns = 0; ns < 2; ++ns) {
+    if (ns == 1 && !has_n1) {
+      break;
+    }
+    if (ns > 0) {
+      __syncthreads();
+    }
+    red[wk][tok_base + g][2 * q] = d[ns][0][0];
+    red[wk][tok_base + g][2 * q + 1] = d[ns][0][1];
+    red[wk][tok_base + g + 8][2 * q] = d[ns][0][2];
+    red[wk][tok_base + g + 8][2 * q + 1] = d[ns][0][3];
+    red[wk][tok_base + 16 + g][2 * q] = d[ns][1][0];
+    red[wk][tok_base + 16 + g][2 * q + 1] = d[ns][1][1];
+    red[wk][tok_base + 24 + g][2 * q] = d[ns][1][2];
+    red[wk][tok_base + 24 + g][2 * q + 1] = d[ns][1][3];
+    __syncthreads();
+
+#pragma unroll
+    for (int pass = 0; pass < 2; ++pass) {
+      const int32_t tok = pass * 32 + (tid >> 3);
+      const int32_t col = tid & 7;
+      uint32_t b16 = 0u;
+      if (tok < tokens) {
+        const float sum = red[0][tok][col] + red[1][tok][col] + red[2][tok][col] + red[3][tok][col];
+        b16 = static_cast<uint32_t>(__bfloat16_as_ushort(__float2bfloat16_rn(sum)));
+      }
+      const int32_t base_lane = lane & ~7;
+      const uint32_t v0 = __shfl_sync(0xffffffffu, b16, base_lane + 0);
+      const uint32_t v1 = __shfl_sync(0xffffffffu, b16, base_lane + 1);
+      const uint32_t v2 = __shfl_sync(0xffffffffu, b16, base_lane + 2);
+      const uint32_t v3 = __shfl_sync(0xffffffffu, b16, base_lane + 3);
+      const uint32_t v4 = __shfl_sync(0xffffffffu, b16, base_lane + 4);
+      const uint32_t v5 = __shfl_sync(0xffffffffu, b16, base_lane + 5);
+      const uint32_t v6 = __shfl_sync(0xffffffffu, b16, base_lane + 6);
+      const uint32_t v7 = __shfl_sync(0xffffffffu, b16, base_lane + 7);
+      if (col == 0 && tok < tokens) {
+        const uint4 packed = scrub_neg_zero_u4(make_uint4(
+            v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
+        publish_n16_u4(
+            mc_buf, peers_buf, region_bytes, slot_rank_u4 + static_cast<int64_t>(tok) * kTokU4,
+            bx, ns, my_rank, packed);
+      }
+    }
+  }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
+#endif
+}
+
 // Single-phase zero-barrier 3-ring Lamport AllReduce + AddRmsNorm + `route_lin` + `shared_gu`.
-// Grid: `(T, 1, 1)` (`1 <= T <= 16`), Block: `(384, 1, 1)` (12 warps: 8 warps `out_proj` + 4 warps `rlin`).
+// Grid: `(T, 1, 1)` (`1 <= T <= 64`), Block: `(384, 1, 1)` (12 warps: 8 warps `out_proj` + 4 warps `rlin`).
 // Produces updated `residual [T, 2048]`, normalized `out_norm [T, 2048]`, and `combined [T, 520]`
 // (`[router (256) | sg_pad (8) | own_shared_gate (128) | own_shared_up (128)]`) with ONE barrier!
 extern "C" __global__ void __launch_bounds__(384) evoserve_lamport_ar_norm_rlin_bf16(

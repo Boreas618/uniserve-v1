@@ -2,6 +2,19 @@
 
 from evoserve_compile import cuda
 
+_PUBLISH_SIG = {
+    "z_r": "*bf16",
+    "h0_r": "*bf16",
+    "w_out": "*bf16",
+    "w_rlin": "*bf16",
+    "mc_buf": "*u8",
+    "peers_buf": "*u8",
+    "lstate": "*u8",
+    "region_bytes": "i64",
+    "tokens": "i32",
+    "my_rank": "i32",
+}
+
 KERNELS = {
     "evoserve_fold_route_lin_bf16": (
         8,
@@ -18,18 +31,19 @@ KERNELS = {
     "evoserve_oproj_rlin_publish_bf16": (
         8,
         True,
-        {
-            "z_r": "*bf16",
-            "h0_r": "*bf16",
-            "w_out": "*bf16",
-            "w_rlin": "*bf16",
-            "mc_buf": "*u8",
-            "peers_buf": "*u8",
-            "lstate": "*u8",
-            "region_bytes": "i64",
-            "tokens": "i32",
-            "my_rank": "i32",
-        },
+        _PUBLISH_SIG,
+        ("w_out", "w_rlin"),
+    ),
+    "evoserve_oproj_rlin_publish_32_bf16": (
+        8,
+        True,
+        _PUBLISH_SIG,
+        ("w_out", "w_rlin"),
+    ),
+    "evoserve_oproj_rlin_publish_64_bf16": (
+        8,
+        True,
+        _PUBLISH_SIG,
         ("w_out", "w_rlin"),
     ),
     "evoserve_lamport_ar_norm_rlin_bf16": (

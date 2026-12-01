@@ -42,13 +42,13 @@ const GATE_STRIDE: usize = 8;
 const SHARED_INTERMEDIATE: usize = 512;
 const LOCAL_SHARED: usize = 128;
 
-/// Maximum token count served by the fused `m16n8k16` path (exact single-pass Tensor Core tile).
-pub(crate) const MAX_TOKENS: usize = 16;
+/// Maximum token count served by the fused Tensor-Core `route_lin` path (covers BS=1..16 MTP3).
+pub(crate) const MAX_TOKENS: usize = 64;
 
 /// Dedicated symmetric Lamport buffer name (strictly isolated from `all_reduce_add_rms_norm`).
-const SYMMETRIC_NAME: &str = "qwen36/route_lin_ar_norm";
-/// 3 ring slots x 4 rank lanes x 128 KiB/lane = 1.5 MiB (rounds to 2 MiB multicast granularity).
-const SYMMETRIC_BYTES: usize = 3 * 512 * 1024;
+const SYMMETRIC_NAME: &str = "qwen36/route_lin_ar_norm_t64";
+/// 3 ring slots x 4 rank lanes x 384 KiB/lane = 4.5 MiB (rounds to 6 MiB multicast granularity).
+const SYMMETRIC_BYTES: usize = 3 * 1536 * 1024;
 /// `lstate[0]` = seq, `lstate[1]` = arrive, `lstate[2..4]` = `slot_clear_tokens[3]`.
 const SYMMETRIC_LOCAL_BYTES: usize = 256;
 /// Pre-filled `-0.0bf16` sentinel (`0x8000` in every 16-bit halfword) -> zero init barrier needed.
@@ -189,14 +189,28 @@ impl RouteLin {
         let tokens = z_r.len();
         let region_bytes = sym.unicast.len() as i64;
 
-        let publish = compute::module(
-            ROUTE_LIN_SOURCE,
-            &[("KERNEL", Value::Text("evoserve_oproj_rlin_publish_bf16"))],
-        )?;
+        let (publish_kernel, publish_grid) = if tokens <= 16 {
+            (
+                "evoserve_oproj_rlin_publish_bf16",
+                Grid::linear(256 + 33 + 128),
+            )
+        } else if tokens <= 32 {
+            (
+                "evoserve_oproj_rlin_publish_32_bf16",
+                Grid::linear(17 + 64 + 128),
+            )
+        } else {
+            (
+                "evoserve_oproj_rlin_publish_64_bf16",
+                Grid::linear(17 + 64 + 128),
+            )
+        };
+        let publish =
+            compute::module(ROUTE_LIN_SOURCE, &[("KERNEL", Value::Text(publish_kernel))])?;
         collective::launch(
             Axis::Tensor,
             &publish,
-            Grid::linear(256 + 33 + 128),
+            publish_grid,
             &mut [
                 Arg::Read(z_r),
                 Arg::Read(residual),
