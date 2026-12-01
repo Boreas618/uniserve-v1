@@ -269,7 +269,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 && columns.is_multiple_of(128)
             {
                 let n_tiles = columns / 128;
-                let max_c4_clusters = (sms / 4).min(36);
+                let max_c4_clusters = (sms / 4).min(28);
                 let c4_bm = if depth > 2048 {
                     let bm = if rows <= 64 {
                         32usize
@@ -279,7 +279,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                         128usize
                     };
                     (n_tiles * rows.div_ceil(bm) <= max_c4_clusters).then_some(bm)
-                } else {
+                } else if rows <= 128 {
                     let bm = if rows <= 32 {
                         32usize
                     } else if rows <= 64 {
@@ -287,7 +287,9 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                     } else {
                         128usize
                     };
-                    (n_tiles * rows.div_ceil(bm) <= max_c4_clusters).then_some(bm)
+                    (rows <= bm && n_tiles <= max_c4_clusters).then_some(bm)
+                } else {
+                    None
                 };
                 if let Some(bm) = c4_bm {
                     let out_pitch = a.out.width();
@@ -656,56 +658,6 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
         }
 
         let sms = device_sms()?;
-
-        // Single-kernel grouped `cluster=(1,1,4)` DSMEM split-K=4 MXFP8 `tcgen05` + inline BF16
-        // round + per-32 MXFP8 quant (`op=11`) for `wo_a` (`groups=2, N=1024, K=4096`) across
-        // BS=8..64 (`17 <= rows <= 256`): eliminates 43 `linear_sum_quant_sm100` launches and
-        // `722 MiB/step` of FP32 partial HBM traffic in a single `<= 128`-CTA wave (`0`-ULP exact
-        // at BS=64 `splits=4`).
-        if (17..=256).contains(&rows)
-            && columns >= 128
-            && columns.is_multiple_of(128)
-            && depth >= 512
-            && depth.is_multiple_of(512)
-            && a_pitch.is_multiple_of(128)
-            && out_pitch.is_multiple_of(32)
-        {
-            let bm = if rows <= 64 {
-                32usize
-            } else if rows <= 128 {
-                64usize
-            } else {
-                128usize
-            };
-            let n_tiles_total = a.groups * (columns / 128);
-            let max_c4_clusters = (sms / 4).min(36);
-            if n_tiles_total * rows.div_ceil(bm) <= max_c4_clusters {
-                let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
-                let mut args = vec![
-                    Arg::Read(a.codes),
-                    Arg::Read(a.a_scale),
-                    Arg::Read(a.weight),
-                    Arg::Read(a.scale),
-                    Arg::Write(a.out_codes),
-                    Arg::Write(a.out_scales),
-                    Arg::from(0i64),
-                    Arg::from(rows),
-                    Arg::from(columns),
-                    Arg::from(depth),
-                    Arg::from(a_pitch),
-                    Arg::from(s_pitch),
-                    Arg::from(out_pitch),
-                    Arg::from(a.groups),
-                    Arg::from(4i64),
-                    Arg::from(depth / 4),
-                    Arg::from(bm),
-                    Arg::from(if swizzle_scales { 1i64 } else { 0i64 }),
-                    Arg::from(11i64),
-                ];
-                return compute::launch(&module, Grid::linear(1), &mut args);
-            }
-        }
-
         let bm = if rows <= 8 {
             8usize
         } else if rows <= 16 {
