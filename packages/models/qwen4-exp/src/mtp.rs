@@ -300,8 +300,7 @@ impl<'c> MtpStep<DraftContexts<'c>> for Drafting<'_> {
     }
 
     fn greedy(&self, hidden: &Tensor) -> Result<Tensor> {
-        let mixer = &self.mtp.hyper_connection_mixer;
-        let (mixed, _) = mixer.mix(&mixer.norm(hidden)?)?;
+        let mixed = self.mtp.hyper_connection_mixer.norm_mix(hidden)?;
 
         self.target.head().greedy_argmax_rows(&mixed)
     }
