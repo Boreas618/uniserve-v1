@@ -76,6 +76,101 @@ __global__ __launch_bounds__(1024, 1) void histogram_select_kernel(const float* 
     finish_selection(out, s, threadIdx.x, blockDim.x);
 }
 
+/// TP4 row-sharded exact top-512 histogram selection fused with 4-rank Lamport multicast gather:
+/// each rank selects its `chunk = rows / 4` rows (`grid = dim3(chunk), block = dim3(1024)`),
+/// multicasts the 512 int32 group indices (`2 KiB/row`, never equal to `LAMPORT_EMPTY = INT_MIN`)
+/// over NVSwitch while expanding its own `chosen` rows and clearing the prior Lamport ring slot,
+/// then receives all 3 peers' rows in parallel and expands them bit-identically into `chosen`.
+template<int Vectors>
+__global__ __launch_bounds__(1024, 1) void histogram_select_sharded_kernel(const float* scores,
+    const int* position, const uint8_t* live, int tokens, int* chosen, int64_t width,
+    uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride,
+    int rank, int rows, int chunk) {
+    namespace hist = vllm::topk_histogram_4096;
+    __shared__ __align__(128) unsigned char scratch[sizeof(hist::Histogram4096Smem<512, 12>)];
+    static_assert(sizeof(scratch) >= 3 * BLOCK_TOPK * sizeof(int),
+        "peer group-index staging fits inside spent histogram scratch");
+    __shared__ __align__(16) int selected[BLOCK_TOPK];
+
+    const int tid = int(threadIdx.x);
+    const int b = int(blockIdx.x);
+    const int my_row = rank * chunk + b;
+
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+
+    Lamport col;
+    col.initialize(multicast, unicast, state, stride, rank);
+
+    Selected s = selected_of(position, live, tokens, my_row);
+    if (!s.live) {
+        if (tid < BLOCK_TOPK) selected[tid] = -1;
+    } else if (s.visible > BLOCK_TOPK) {
+        hist::histogram_4096_topk<512, 12, Vectors, true, hist::OverflowRecovery::kFp32Rescan>(
+            scores + int64_t(my_row) * width, selected, s.visible, scratch);
+    } else {
+        if (tid < s.kept) selected[tid] = tid;
+        else if (tid < BLOCK_TOPK) selected[tid] = -1;
+    }
+    __syncthreads();
+
+    // Multicast this rank's 512 group indices (`128` uint4s = 2 KiB) first so NVSwitch flight
+    // overlaps own-row expansion and previous Lamport buffer clearing.
+    auto* sending = reinterpret_cast<uint4*>(col.send());
+    auto* receiving = reinterpret_cast<const uint4*>(col.receive());
+    if (tid < 128) {
+        const uint4 v = reinterpret_cast<const uint4*>(selected)[tid];
+        asm volatile("st.relaxed.sys.global.v4.b32 [%0], {%1,%2,%3,%4};"
+            :: "l"(sending + int64_t(my_row) * 128 + tid),
+               "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+    }
+
+    int* out = chosen + int64_t(my_row) * SELECTION;
+    if (!s.live) {
+        for (int i = tid; i < SELECTION; i += 1024) out[i] = (i == SELECTION - 1) ? 0 : -1;
+    } else {
+        for (int i = tid; i < s.kept * COMPRESS; i += 1024) out[i] = selected[i / 4] * 4 + i % 4;
+        finish_selection(out, s, tid, 1024);
+    }
+
+    col.clear_dirty(unsigned(b) * 1024u + unsigned(tid), unsigned(chunk) * 1024u);
+    __syncthreads();
+    if (tid == 0) col.arrive_and_rotate(unsigned(chunk), uint32_t(rows) * BLOCK_TOPK * sizeof(int));
+
+    // Receive all 3 peer ranks' group-index rows concurrently (384 threads = 3 x 128 uint4s)
+    // directly into the spent histogram scratch buffer.
+    const int peers[3] = {(rank + 1) & 3, (rank + 2) & 3, (rank + 3) & 3};
+    int* peer_sel = reinterpret_cast<int*>(scratch);
+    if (tid < 384) {
+        const int pi = tid >> 7;
+        const int u = tid & 127;
+        const int p_row = peers[pi] * chunk + b;
+        const uint4* ptr = receiving + int64_t(p_row) * 128 + u;
+        uint4 rv;
+        do {
+            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(rv.x), "=r"(rv.y), "=r"(rv.z), "=r"(rv.w) : "l"(ptr));
+        } while (rv.x == LAMPORT_EMPTY || rv.y == LAMPORT_EMPTY ||
+                 rv.z == LAMPORT_EMPTY || rv.w == LAMPORT_EMPTY);
+        reinterpret_cast<uint4*>(peer_sel + pi * BLOCK_TOPK)[u] = rv;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int pi = 0; pi < 3; ++pi) {
+        const int p_row = peers[pi] * chunk + b;
+        Selected ps = selected_of(position, live, tokens, p_row);
+        int* pout = chosen + int64_t(p_row) * SELECTION;
+        if (!ps.live) {
+            for (int i = tid; i < SELECTION; i += 1024) pout[i] = (i == SELECTION - 1) ? 0 : -1;
+        } else {
+            const int* psel = peer_sel + pi * BLOCK_TOPK;
+            for (int i = tid; i < ps.kept * COMPRESS; i += 1024) pout[i] = psel[i / 4] * 4 + i % 4;
+            finish_selection(pout, ps, tid, 1024);
+        }
+    }
+}
+
 // Hierarchical exact top-512. A global top-512 item belongs to the top-512 of its partition, so
 // each reduction keeps every candidate. `indices` null reads a score's own column as its group;
 // a column at or past its row's bound (`bounds`, the token's visible groups, or `width`) is −inf.

@@ -351,6 +351,8 @@ struct Scores {
     int tokens;
     float* scores;
     int64_t columns;
+    int row_start;
+    int row_end;
 };
 
 /// Rows of the shared tiles, in BF16 elements: 128 channels and 8 of padding, so the rows of a
@@ -378,8 +380,9 @@ __global__ __launch_bounds__(128, 4) void index_scores_gpb16_kernel(const Scores
     bf16* queries = reinterpret_cast<bf16*>(index_gpb16_smem);
     bf16* keys_base = reinterpret_cast<bf16*>(index_gpb16_smem + 4480);
 
-    int t = blockIdx.x;
-    if (t >= s.tokens) return;
+    const int base_t = s.row_start > 3 ? s.row_start - 3 : 0;
+    const int t = base_t + int(blockIdx.x);
+    if (t >= s.row_end || t >= s.tokens) return;
     // A programmatic dependent: step columns (`live`, `leading`, `trailing`, `position`, `entry`)
     // and index queries/keys are read only after the dependency wait.
     cudaGridDependencySynchronize();
@@ -388,6 +391,7 @@ __global__ __launch_bounds__(128, 4) void index_scores_gpb16_kernel(const Scores
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5, lane = tid & 31;
     const int n = min(s.trailing[t] + 1, min(4, s.tokens - t));
+    if (t + n <= s.row_start) return;
     const int64_t first = s.position[t];
     const int64_t visible_last = (first + n) / COMPRESS;
     const int64_t base0 = int64_t(blockIdx.y) * 64;
@@ -535,8 +539,9 @@ __global__ __launch_bounds__(128, 4) void index_scores_gpb16_kernel(const Scores
 __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
     __shared__ __align__(128) bf16 queries[16 * SCORE_STRIDE];
     __shared__ __align__(128) bf16 keys[2][64 * SCORE_STRIDE];
-    int t = blockIdx.x;
-    if (t >= s.tokens) return;
+    const int base_t = s.row_start > 3 ? s.row_start - 3 : 0;
+    const int t = base_t + int(blockIdx.x);
+    if (t >= s.row_end || t >= s.tokens) return;
     // A programmatic dependent: the step's columns (`live`, `leading`, `trailing`, `position`,
     // `entry`), like the index queries and keys, are read after the dependency wait.
     cudaGridDependencySynchronize();
@@ -544,6 +549,7 @@ __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
     if (!s.live[t] || s.leading[t] != 0) return;
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int n = min(s.trailing[t] + 1, min(4, s.tokens - t));
+    if (t + n <= s.row_start) return;
     int64_t first = s.position[t];
     int64_t visible_last = (first + n) / COMPRESS;   // the groups the request's last token sees
     const int64_t base0 = int64_t(blockIdx.y) * 64;

@@ -110,7 +110,12 @@ cudaError_t ensure_smem(Kernel kernel, int bytes) {
     cudaError_t status = cudaFuncGetAttributes(&attr, kernel);
     if (status != cudaSuccess) return status;
     if (attr.maxDynamicSharedSizeBytes < bytes) {
-        return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+        if (status != cudaSuccess) return status;
+    }
+    if (bytes > 48 * 1024) {
+        return cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+            cudaSharedmemCarveoutMaxShared);
     }
     return cudaSuccess;
 }
@@ -301,8 +306,23 @@ int attend(Call* call, cudaStream_t stream) {
     const int* position = as<int>(call->position);
     const uint8_t* live = as<uint8_t>(call->live);
 
+    // TP4 row-sharded 128K indexing + selection for `rows >= 16` (`rows % 16 == 0`): each rank
+    // scores and selects its own `rows / 4` rows, then multicasts the 512 int32 group indices per
+    // row through the layer's symmetric Lamport buffer to reconstruct bit-identical `chosen`.
+    const uint64_t l_stride = lamport_stride(call);
+    const bool sharded = (rows >= 16 && (rows % 16) == 0 && columns <= HISTOGRAM_COLUMNS_WIDE
+        && call->ranks == 4 && call->rank >= 0 && call->rank < 4
+        && call->multicast != nullptr && call->unicast != nullptr && call->local != nullptr
+        && l_stride >= uint64_t(rows) * BLOCK_TOPK * sizeof(int)
+        && call->multiprocessors >= (rows / 4));
+    const int chunk = sharded ? (rows / 4) : rows;
+    const int row_start = sharded ? (int(call->rank) * chunk) : 0;
+    const int row_end = sharded ? (row_start + chunk) : rows;
+    const int base_t = row_start > 3 ? row_start - 3 : 0;
+    const int grid_rows = row_end - base_t;
+
     // The index scores of every request: one block a request and 64 groups a tile, the tiles of
-    // a request spread over at most 16384 / rows blocks.
+    // a request spread over at most 16384 / active_rows blocks.
     Scores s{};
     s.index_query = as<bf16>(call->index_query);
     s.index_keys = as<bf16>(call->index_keys);
@@ -318,28 +338,38 @@ int attend(Call* call, cudaStream_t stream) {
     s.tokens = tokens;
     s.scores = as<float>(call->scores);
     s.columns = columns;
+    s.row_start = row_start;
+    s.row_end = row_end;
     int64_t tiles = (columns + 63) / 64;
-    // Scale tile spread to ~4 active CTAs/SM for decode/verify (`rows / 4` active requests) while
+    // Scale tile spread to ~4 active CTAs/SM for decode/verify (`chunk / 4` active requests) while
     // capping small-row spread at `2 * SMs` so every active CTA streams multiple tiles through
     // the 3-stage `cp.async` pipeline with minimal wave tail.
-    int64_t spread = (int64_t(call->multiprocessors) * 16) / rows;
+    int64_t spread = (int64_t(call->multiprocessors) * 16) / chunk;
     int64_t max_spread = int64_t(call->multiprocessors) * 2;
     if (spread > max_spread) spread = max_spread;
     if (spread < 4) spread = 4;
     int across = int(tiles < spread ? tiles : spread);
     if (s.groups_per_block == 16) {
         CHECKED(ensure_smem(index_scores_gpb16_kernel, INDEX_GPB16_SMEM));
-        CHECKED(launch(index_scores_gpb16_kernel, dim3(rows, across > 0 ? across : 1), dim3(128),
-            INDEX_GPB16_SMEM, stream, false, true, s));
+        CHECKED(launch(index_scores_gpb16_kernel, dim3(grid_rows, across > 0 ? across : 1),
+            dim3(128), INDEX_GPB16_SMEM, stream, false, true, s));
     } else {
-        CHECKED(launch(index_scores_kernel, dim3(rows, across > 0 ? across : 1), dim3(128), 0,
+        CHECKED(launch(index_scores_kernel, dim3(grid_rows, across > 0 ? across : 1), dim3(128), 0,
             stream, false, true, s));
     }
 
     // The selection.
     int* chosen = as<int>(call->chosen);
     const float* scores = as<float>(call->scores);
-    if (columns <= HISTOGRAM_COLUMNS) {
+    if (sharded) {
+        auto kernel = columns <= 4096 ? histogram_select_sharded_kernel<1>
+            : (columns <= HISTOGRAM_COLUMNS ? histogram_select_sharded_kernel<5>
+                                            : histogram_select_sharded_kernel<9>);
+        CHECKED(launch(kernel, dim3(chunk), dim3(1024), 0, stream, true, true, scores, position,
+            live, tokens, chosen, columns, as<uint8_t>(call->multicast),
+            as<uint8_t>(call->unicast), as<uint32_t>(call->local), l_stride, int(call->rank),
+            rows, chunk));
+    } else if (columns <= HISTOGRAM_COLUMNS) {
         auto kernel = columns <= 4096 ? histogram_select_kernel<1> : histogram_select_kernel<5>;
         CHECKED(launch(kernel, dim3(rows), dim3(1024), 0, stream, false, true, scores, position,
             live, tokens, chosen, columns));

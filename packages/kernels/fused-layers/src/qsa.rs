@@ -855,7 +855,9 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let mut partial = Tensor::temporary(&[rows, HEADS, splits, HEAD], DType::F32);
     let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
     let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
-    Launch::new(Stage::Attend)
+    let region = buffer.unicast.len();
+    let shard_attend = rows >= 16 && rows.is_multiple_of(16) && columns <= HISTOGRAM_COLUMNS_WIDE;
+    let attend_launch = Launch::new(Stage::Attend)
         .step(rows, tokens, at.multiprocessors)
         .read(Field::Projected, &projected)
         .read(Field::Position, a.position)
@@ -894,8 +896,19 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         )
         .write(Field::Partial, &mut partial)
         .write(Field::Lse, &mut lse)
-        .write(Field::Attended, &mut attended)
-        .run(&module)?;
+        .write(Field::Attended, &mut attended);
+    if shard_attend {
+        attend_launch
+            .write(Field::Unicast, &mut buffer.unicast)
+            .write(Field::Multicast, &mut buffer.multicast)
+            .write(Field::Local, &mut buffer.local)
+            .integer(Field::RegionBytes, region)
+            .integer(Field::Rank, buffer.rank as usize)
+            .integer(Field::Ranks, buffer.ranks as usize)
+            .run_along(axis, &module)?;
+    } else {
+        attend_launch.run(&module)?;
+    }
     drop((
         scores,
         top_scores,
@@ -917,7 +930,6 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
 
     // The output projection, all-reduced.
     let mut output = Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16);
-    let region = buffer.unicast.len();
     match rows {
         FOUR => Launch::new(Stage::Output)
             .step(rows, tokens, at.multiprocessors)
