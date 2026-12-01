@@ -471,20 +471,29 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
             (
                 "up_gate",
                 a.up_gate,
-                vec![EXPERTS, 2 * COLUMNS, HIDDEN / 2],
+                vec![EXPERTS, (2 * COLUMNS).next_multiple_of(128), HIDDEN / 2],
                 u8,
             ),
             (
                 "up_gate_scales",
                 a.up_gate_scales,
-                vec![EXPERTS, 2 * COLUMNS, HIDDEN / 16],
+                vec![
+                    EXPERTS,
+                    (2 * COLUMNS).next_multiple_of(128),
+                    (HIDDEN / 16).next_multiple_of(4),
+                ],
                 fp8,
             ),
-            ("down", a.down, vec![EXPERTS, HIDDEN, COLUMNS / 2], u8),
+            (
+                "down",
+                a.down,
+                vec![EXPERTS, HIDDEN, (COLUMNS / 2).next_multiple_of(32)],
+                u8,
+            ),
             (
                 "down_scales",
                 a.down_scales,
-                vec![EXPERTS, HIDDEN, COLUMNS / 16],
+                vec![EXPERTS, HIDDEN, (COLUMNS / 16).next_multiple_of(4)],
                 fp8,
             ),
             ("up_gate_scale", a.up_gate_scale, vec![2, EXPERTS], f32),

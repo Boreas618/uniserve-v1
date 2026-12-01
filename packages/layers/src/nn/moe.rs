@@ -12,7 +12,7 @@ use evoserve::kernel::call;
 use evoserve::mesh::{Axis, DeviceMesh};
 use evoserve::tensor::{DType, Tensor};
 
-use super::experts::{Held, Routes, Stacks};
+use super::experts::{Held, Nvfp4Stacks, Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
 use crate::ops::{
     SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul,
@@ -114,6 +114,8 @@ pub struct Moe {
     stacks: Stacks,
     /// `[experts]` U32 on the device: each expert's slot ([`Held::slots`]).
     slots: Tensor,
+    /// Whether this rank holds every expert in checkpoint id order (`0..experts`).
+    identity_slots: bool,
     routing: Routing,
     first: usize,
     /// The axis this rank's sum of its experts' products runs over: the tensor axis when its
@@ -133,6 +135,13 @@ impl Moe {
         mesh: &DeviceMesh,
     ) -> Result<Self> {
         let slots = Tensor::host(&held.slots, &[held.slots.len()])?.to_device(stacks.tensor())?;
+        let identity_slots = held.first == 0
+            && held.experts.len() == routing.experts
+            && held
+                .experts
+                .iter()
+                .enumerate()
+                .all(|(slot, &expert)| slot == expert);
         let exchanges = mesh.exchanges_experts();
 
         Ok(Self {
@@ -144,6 +153,7 @@ impl Moe {
             exchanges,
             stacks,
             slots,
+            identity_slots,
             routing,
         })
     }
@@ -266,6 +276,11 @@ impl Moe {
     pub fn experts(&self) -> usize {
         self.routing.experts
     }
+
+    /// The NVFP4 stacks when this rank holds every routed expert in checkpoint order (`0..experts`).
+    pub fn nvfp4_stacks(&self) -> Option<Nvfp4Stacks<'_>> {
+        self.identity_slots.then(|| self.stacks.nvfp4()).flatten()
+    }
 }
 
 /// Routed experts with a sigmoid-gated shared expert beside them:
@@ -347,6 +362,11 @@ impl SparseMoe {
                 down,
             },
         }
+    }
+
+    /// The NVFP4 stacks when this rank holds every routed expert in checkpoint order (`0..experts`).
+    pub fn nvfp4_stacks(&self) -> Option<Nvfp4Stacks<'_>> {
+        self.experts.nvfp4_stacks()
     }
 
     /// The block's output over `x`: this rank's addend of the routed experts' and the gated
