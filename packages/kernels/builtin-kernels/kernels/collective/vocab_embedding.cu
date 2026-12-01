@@ -38,6 +38,134 @@ constexpr int64_t kLocalBytes = 512;
 constexpr int kThreads = 512;
 constexpr int kMaxCtas = 128;
 
+// Shared 3-ring zero-barrier Lamport buffer (`builtin-kernels/collective_lamport`,
+// `Fill::Bits16(0x8000)`): three 10 MiB slots (payload `[0, 10 MiB - 1024)` + per-rank 16-byte
+// acks `[10 MiB - 1024, 10 MiB)`) and 256 B local state, shared seamlessly with
+// `all_gather_rms_norm` under identical `grid = ctas() <= 128` arrival strides.
+constexpr int64_t kLamportSlotBytes = 10LL * kMiB;
+constexpr int64_t kLamportAckBytes = 1024LL;
+constexpr int64_t kLamportPayloadBytes = kLamportSlotBytes - kLamportAckBytes;
+constexpr int64_t kLamportRegionBytes = 3LL * kLamportSlotBytes;
+constexpr int64_t kLamportLocalBytes = 256LL;
+constexpr int64_t kLamportMaxRanks = kLamportAckBytes / 16LL;
+
+__device__ __forceinline__ void pin_before_wait(uint32_t dep, uint64_t never) {
+#if __CUDA_ARCH__ >= 900
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      ::"r"(dep), "l"(never)
+      : "memory");
+#else
+  (void)dep;
+  (void)never;
+#endif
+}
+
+template <typename T>
+__device__ __forceinline__ uint64_t launder_addr(const T* p) {
+  uint64_t addr = reinterpret_cast<uint64_t>(p);
+  asm volatile("" : "+l"(addr));
+  return addr;
+}
+
+__device__ __forceinline__ uint64_t ld_global_u64(uint64_t addr) {
+  uint64_t v;
+  asm volatile("ld.global.u64 %0, [%1];" : "=l"(v) : "l"(addr) : "memory");
+  return v;
+}
+
+template <typename IndexT>
+__device__ __forceinline__ int64_t ld_global_index(const IndexT* ptr) {
+  const uint64_t addr = launder_addr(ptr);
+  if constexpr (sizeof(IndexT) == 8) {
+    int64_t v;
+    asm("ld.global.s64 %0, [%1];" : "=l"(v) : "l"(addr));
+    return v;
+  } else if constexpr (static_cast<IndexT>(-1) < static_cast<IndexT>(0)) {
+    int32_t v;
+    asm("ld.global.s32 %0, [%1];" : "=r"(v) : "l"(addr));
+    return static_cast<int64_t>(v);
+  } else {
+    uint32_t v;
+    asm("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(addr));
+    return static_cast<int64_t>(v);
+  }
+}
+
+__device__ __forceinline__ uint4 ld_global_u4(const uint4* ptr) {
+  const uint64_t addr = launder_addr(ptr);
+  uint4 v;
+  asm("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(addr));
+  return v;
+}
+
+__device__ __forceinline__ float4 ld_global_f4(const float4* ptr) {
+  const uint64_t addr = launder_addr(ptr);
+  float4 v;
+  asm("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+      : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+      : "l"(addr));
+  return v;
+}
+
+__device__ __forceinline__ uint2 ld_global_u2(const uint2* ptr) {
+  const uint64_t addr = launder_addr(ptr);
+  uint2 v;
+  asm("ld.global.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(addr));
+  return v;
+}
+
+__device__ __forceinline__ uint4 ld_volatile_u4(const uint4* ptr) {
+  uint4 v;
+  asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(ptr)
+               : "memory");
+  return v;
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_u4(uint4* ptr, uint4 v) {
+  asm volatile("st.relaxed.gpu.global.v4.u32 [%0], {%1, %2, %3, %4};"
+               ::"l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+               : "memory");
+}
+
+template <bool kOutBf16>
+__device__ __forceinline__ uint32_t scrub_sentinel_u32(uint32_t v) {
+  if constexpr (kOutBf16) {
+    const uint32_t lo = ((v & 0xFFFFu) == 0x8000u) ? 0u : (v & 0xFFFFu);
+    const uint32_t hi = ((v & 0xFFFF0000u) == 0x80000000u) ? 0u : (v & 0xFFFF0000u);
+    return lo | hi;
+  } else {
+    return (v == 0x80008000u) ? 0u : v;
+  }
+}
+
+template <bool kOutBf16>
+__device__ __forceinline__ uint4 scrub_sentinel_u4(uint4 v) {
+  v.x = scrub_sentinel_u32<kOutBf16>(v.x);
+  v.y = scrub_sentinel_u32<kOutBf16>(v.y);
+  v.z = scrub_sentinel_u32<kOutBf16>(v.z);
+  v.w = scrub_sentinel_u32<kOutBf16>(v.w);
+  return v;
+}
+
+template <bool kOutBf16>
+__device__ __forceinline__ bool has_sentinel_u4(uint4 v) {
+  if constexpr (kOutBf16) {
+    auto has_nz = [](uint32_t x) -> bool {
+      return ((x & 0xFFFFu) == 0x8000u) || ((x & 0xFFFF0000u) == 0x80000000u);
+    };
+    return has_nz(v.x) || has_nz(v.y) || has_nz(v.z) || has_nz(v.w);
+  } else {
+    return (v.x == 0x80008000u) || (v.y == 0x80008000u) ||
+           (v.z == 0x80008000u) || (v.w == 0x80008000u);
+  }
+}
+
 __device__ __forceinline__ void gpu_mc_barrier_cta0(
     uint64_t* local_arrive,
     uint64_t* gpu_done,
@@ -320,6 +448,196 @@ __global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_kernel(
 #endif
 }
 
+// Zero-barrier 3-ring Lamport sparse-owner NVSwitch vocabulary-parallel embedding:
+// eliminates both global NVSwitch barriers by scrubbing the `0x8000` (BF16) / `0x80008000` (F32)
+// sentinel on `multimem.st` publish, emitting a 16-byte per-rank arrival ack in CTA 0 so even
+// ranks that own zero tokens in a step synchronize ring slot reuse safely, and polling local
+// unicast memory directly into `out`.
+template <typename IndexT, bool kTableBf16, bool kOutBf16>
+__global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_lamport_kernel(
+    const IndexT* ids,
+    const void* table_ptr,
+    void* out_ptr,
+    void* uc_base,
+    void* mc_base,
+    uint64_t* lamport_state,
+    int64_t rank,
+    int64_t nranks,
+    int64_t tokens,
+    int64_t hidden,
+    int64_t first,
+    int64_t table_rows,
+    int64_t vocab,
+    int32_t tiles_per_row) {
+  const int32_t bid = static_cast<int32_t>(blockIdx.x);
+  const int32_t tid = static_cast<int32_t>(threadIdx.x);
+  const int64_t row_u4 = kOutBf16 ? (hidden >> 3) : (hidden >> 2);
+  const int64_t total_u4 = tokens * row_u4;
+
+  // Pin one read-only static table word above `griddepcontrol.wait` for PDL overlap.
+  const uint32_t table_probe =
+      (table_rows > 0) ? __ldg(reinterpret_cast<const uint32_t*>(table_ptr)) : 0u;
+  pin_before_wait(table_probe, reinterpret_cast<uint64_t>(table_ptr));
+
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+
+  const uint64_t seq = ld_global_u64(launder_addr(lamport_state + 0));
+  const int32_t slot = static_cast<int32_t>(seq % 3ULL);
+  const int32_t clear_slot = static_cast<int32_t>((seq + 2ULL) % 3ULL);
+  const int64_t prev_n_u4 =
+      static_cast<int64_t>(ld_global_u64(launder_addr(lamport_state + 2 + clear_slot)));
+
+  char* mc_slot_bytes = static_cast<char*>(mc_base) + static_cast<int64_t>(slot) * kLamportSlotBytes;
+  char* uc_slot_bytes = static_cast<char*>(uc_base) + static_cast<int64_t>(slot) * kLamportSlotBytes;
+  char* uc_clear_bytes =
+      static_cast<char*>(uc_base) + static_cast<int64_t>(clear_slot) * kLamportSlotBytes;
+
+  // Publish this rank's 16-byte arrival ack immediately in CTA 0 so peers know this rank has
+  // exited call `seq - 1` (and cleared `seq - 2`) even when this rank owns zero tokens in `seq`.
+  if (bid == 0 && tid == 0) {
+    uint32_t* mc_ack =
+        reinterpret_cast<uint32_t*>(mc_slot_bytes + kLamportPayloadBytes) + rank * 4;
+    mc_store_u4(mc_ack, make_uint4(1u, 1u, 1u, 1u));
+  }
+
+  // Step 1: Only the owning rank broadcasts each token's scrubbed row into `mc_slot`; rank 0
+  // broadcasts zeros for OOB IDs.
+  uint32_t* mc_u32 = reinterpret_cast<uint32_t*>(mc_slot_bytes);
+  const int64_t total_tiles = tokens * static_cast<int64_t>(tiles_per_row);
+  const int64_t tile_u4 = (row_u4 + tiles_per_row - 1) / tiles_per_row;
+
+  for (int64_t work = bid; work < total_tiles; work += gridDim.x) {
+    const int64_t tok = work / tiles_per_row;
+    const int64_t sub = work - tok * tiles_per_row;
+    const int64_t raw_id = ld_global_index(ids + tok);
+    const int64_t local = raw_id - first;
+    const bool owned = (local >= 0) && (local < table_rows);
+    const bool oob_zero = (!owned) && (rank == 0) && (raw_id < 0 || raw_id >= vocab);
+    if (!owned && !oob_zero) {
+      continue;
+    }
+
+    const int64_t u_start = sub * tile_u4;
+    const int64_t u_end = (u_start + tile_u4 < row_u4) ? (u_start + tile_u4) : row_u4;
+    const int64_t dst_row_u4 = tok * row_u4;
+
+    if (oob_zero) {
+      const uint4 zero = make_uint4(0u, 0u, 0u, 0u);
+      for (int64_t u = u_start + tid; u < u_end; u += kThreads) {
+        mc_store_u4(mc_u32 + (dst_row_u4 + u) * 4, zero);
+      }
+    } else if constexpr (kTableBf16 == kOutBf16) {
+      const uint4* src_row = reinterpret_cast<const uint4*>(table_ptr) + local * row_u4;
+      for (int64_t u = u_start + tid; u < u_end; u += kThreads) {
+        mc_store_u4(
+            mc_u32 + (dst_row_u4 + u) * 4, scrub_sentinel_u4<kOutBf16>(ld_global_u4(src_row + u)));
+      }
+    } else if constexpr (!kTableBf16 && kOutBf16) {
+      const float4* src_row = reinterpret_cast<const float4*>(table_ptr) + local * (hidden >> 2);
+      for (int64_t u = u_start + tid; u < u_end; u += kThreads) {
+        const float4 f0 = ld_global_f4(src_row + (u << 1));
+        const float4 f1 = ld_global_f4(src_row + (u << 1) + 1);
+        uint4 packed;
+        __nv_bfloat162* p2 = reinterpret_cast<__nv_bfloat162*>(&packed);
+        p2[0] = __floats2bfloat162_rn(f0.x, f0.y);
+        p2[1] = __floats2bfloat162_rn(f0.z, f0.w);
+        p2[2] = __floats2bfloat162_rn(f1.x, f1.y);
+        p2[3] = __floats2bfloat162_rn(f1.z, f1.w);
+        mc_store_u4(mc_u32 + (dst_row_u4 + u) * 4, scrub_sentinel_u4<true>(packed));
+      }
+    } else {
+      const uint2* src_row = reinterpret_cast<const uint2*>(table_ptr) + local * (hidden >> 2);
+      for (int64_t u = u_start + tid; u < u_end; u += kThreads) {
+        const uint2 bv = ld_global_u2(src_row + u);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        const uint4 out_v = make_uint4(
+            __float_as_uint(f0.x), __float_as_uint(f0.y),
+            __float_as_uint(f1.x), __float_as_uint(f1.y));
+        mc_store_u4(mc_u32 + (dst_row_u4 + u) * 4, scrub_sentinel_u4<false>(out_v));
+      }
+    }
+  }
+
+  // Step 2: Reset `clear_slot` payload + ack entries to `0x80008000` during NVSwitch transit
+  // (256-bit GPU-scope L2 stores on sm_100a). Safe before polling `slot`: this rank already
+  // observed every payload word and every rank's `uc_ack` in `clear_slot` before exiting `seq - 1`.
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * kThreads;
+  if (prev_n_u4 > 0) {
+    uint4* clear_u4 = reinterpret_cast<uint4*>(uc_clear_bytes);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+    const uint64_t s64 = 0x8000800080008000ULL;
+    const int64_t prev_n_u8 = prev_n_u4 >> 1;
+    for (int64_t v = static_cast<int64_t>(bid) * kThreads + tid; v < prev_n_u8; v += stride) {
+      asm volatile("st.relaxed.gpu.global.v4.u64 [%0], {%1,%1,%1,%1};"
+                   ::"l"(clear_u4 + (v << 1)), "l"(s64)
+                   : "memory");
+    }
+    if ((prev_n_u4 & 1LL) != 0LL && bid == 0 && tid == 0) {
+      st_relaxed_gpu_u4(
+          clear_u4 + (prev_n_u4 - 1), make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u));
+    }
+#else
+    const uint4 sentinel = make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u);
+    for (int64_t v = static_cast<int64_t>(bid) * kThreads + tid; v < prev_n_u4; v += stride) {
+      st_relaxed_gpu_u4(clear_u4 + v, sentinel);
+    }
+#endif
+  }
+  if (bid == 0 && tid < nranks) {
+    uint4* clear_ack = reinterpret_cast<uint4*>(uc_clear_bytes + kLamportPayloadBytes);
+    st_relaxed_gpu_u4(
+        clear_ack + tid, make_uint4(0x80008000u, 0x80008000u, 0x80008000u, 0x80008000u));
+  }
+
+  // Step 3: Zero-barrier poll from local `uc_slot` straight into `out_ptr`.
+  const uint4* uc_u4 = reinterpret_cast<const uint4*>(uc_slot_bytes);
+  uint4* out_u4 = reinterpret_cast<uint4*>(out_ptr);
+  for (int64_t v = static_cast<int64_t>(bid) * kThreads + tid; v < total_u4; v += stride) {
+    uint4 val;
+    do {
+      val = ld_volatile_u4(uc_u4 + v);
+    } while (has_sentinel_u4<kOutBf16>(val));
+    out_u4[v] = val;
+  }
+
+  // Wait for every rank's arrival ack in CTA 0 so `seq + 1` cannot reset `uc_clear_ack` before
+  // all ranks' `mc_ack` writes for `slot` have landed.
+  if (bid == 0 && tid < nranks) {
+    const uint4* uc_ack = reinterpret_cast<const uint4*>(uc_slot_bytes + kLamportPayloadBytes);
+    uint4 ack;
+    do {
+      ack = ld_volatile_u4(uc_ack + tid);
+    } while (has_sentinel_u4<false>(ack));
+  }
+
+  // Step 4: Local GPU-only arrival advances `seq` once every CTA has read the old `seq` and
+  // finished clearing `clear_slot`.
+  __syncthreads();
+  if (tid == 0) {
+    uint64_t prev;
+    asm volatile("atom.acq_rel.gpu.global.add.u64 %0, [%1], 1;"
+                 : "=l"(prev)
+                 : "l"(lamport_state + 1)
+                 : "memory");
+    if (prev + 1ULL == (seq + 1ULL) * static_cast<uint64_t>(gridDim.x)) {
+      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                   ::"l"(lamport_state + 2 + slot), "l"(static_cast<uint64_t>(total_u4))
+                   : "memory");
+      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
+                   ::"l"(lamport_state + 0), "l"(seq + 1ULL)
+                   : "memory");
+    }
+  }
+
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+}
+
 namespace {
 
 int32_t refuse(evoserve_vocab_embedding_call* call, const char* message) {
@@ -398,6 +716,39 @@ cudaError_t dispatch_dtypes(
       rank, nranks, tokens, hidden, first, table_rows, vocab, tiles_per_row);
 }
 
+template <typename IndexT>
+cudaError_t dispatch_dtypes_lamport(
+    bool table_bf16,
+    bool out_bf16,
+    int grid,
+    cudaStream_t stream,
+    const IndexT* ids,
+    const void* table_ptr,
+    void* out_ptr,
+    void* uc_base,
+    void* mc_base,
+    uint64_t* lamport_state,
+    int64_t rank,
+    int64_t nranks,
+    int64_t tokens,
+    int64_t hidden,
+    int64_t first,
+    int64_t table_rows,
+    int64_t vocab,
+    int32_t tiles_per_row) {
+  auto kernel =
+      (!table_bf16 && !out_bf16)
+          ? evoserve_vocab_embedding_lamport_kernel<IndexT, false, false>
+          : ((!table_bf16 && out_bf16)
+                 ? evoserve_vocab_embedding_lamport_kernel<IndexT, false, true>
+                 : ((table_bf16 && out_bf16)
+                        ? evoserve_vocab_embedding_lamport_kernel<IndexT, true, true>
+                        : evoserve_vocab_embedding_lamport_kernel<IndexT, true, false>));
+  return launch_pdl(
+      kernel, grid, stream, ids, table_ptr, out_ptr, uc_base, mc_base, lamport_state, rank, nranks,
+      tokens, hidden, first, table_rows, vocab, tiles_per_row);
+}
+
 int32_t launch(evoserve_vocab_embedding_call* call, cudaStream_t stream) {
   if (call->tokens <= 0) {
     return 0;
@@ -451,10 +802,61 @@ int32_t launch(evoserve_vocab_embedding_call* call, cudaStream_t stream) {
   auto* state = reinterpret_cast<uint64_t*>(local + kLocalTwoShotOffset);
 
   const int64_t out_row_bytes = call->hidden * out_elem_bytes;
-  const int64_t chunk_rows =
-      kTwoShotBytes / out_row_bytes > 0 ? kTwoShotBytes / out_row_bytes : 1;
   const int64_t row_u4 = out_row_bytes >> 4;
   const int32_t max_tiles = static_cast<int32_t>((row_u4 / kThreads) > 0 ? (row_u4 / kThreads) : 1);
+
+  const bool use_lamport =
+      call->lamport_unicast != nullptr &&
+      call->lamport_multicast != nullptr &&
+      call->lamport_local != nullptr &&
+      call->lamport_region_bytes >= kLamportRegionBytes &&
+      call->lamport_local_bytes >= kLamportLocalBytes &&
+      call->ranks <= kLamportMaxRanks;
+  if (use_lamport) {
+    const int64_t chunk_rows =
+        kLamportPayloadBytes / out_row_bytes > 0 ? kLamportPayloadBytes / out_row_bytes : 1;
+    auto* lamport_state = static_cast<uint64_t*>(call->lamport_local);
+    for (int64_t first_tok = 0; first_tok < call->tokens; first_tok += chunk_rows) {
+      const int64_t chunk =
+          call->tokens - first_tok < chunk_rows ? (call->tokens - first_tok) : chunk_rows;
+      int32_t tiles_per_row = 1;
+      if (chunk < grid && max_tiles > 1) {
+        const int32_t want = static_cast<int32_t>((grid + chunk - 1) / chunk);
+        tiles_per_row = want < max_tiles ? want : max_tiles;
+      }
+      const char* ids_slice = static_cast<const char*>(call->ids) + first_tok * id_bytes;
+      void* out_slice =
+          static_cast<void*>(static_cast<char*>(call->out) + first_tok * out_row_bytes);
+
+      cudaError_t status = cudaSuccess;
+      if (call->ids_dtype == EVOSERVE_DTYPE_U32) {
+        status = dispatch_dtypes_lamport<uint32_t>(
+            table_bf16, out_bf16, grid, stream, reinterpret_cast<const uint32_t*>(ids_slice),
+            call->table, out_slice, call->lamport_unicast, call->lamport_multicast, lamport_state,
+            call->rank, call->ranks, chunk, call->hidden, call->first, call->table_rows,
+            call->vocab, tiles_per_row);
+      } else if (call->ids_dtype == EVOSERVE_DTYPE_I32) {
+        status = dispatch_dtypes_lamport<int32_t>(
+            table_bf16, out_bf16, grid, stream, reinterpret_cast<const int32_t*>(ids_slice),
+            call->table, out_slice, call->lamport_unicast, call->lamport_multicast, lamport_state,
+            call->rank, call->ranks, chunk, call->hidden, call->first, call->table_rows,
+            call->vocab, tiles_per_row);
+      } else {
+        status = dispatch_dtypes_lamport<int64_t>(
+            table_bf16, out_bf16, grid, stream, reinterpret_cast<const int64_t*>(ids_slice),
+            call->table, out_slice, call->lamport_unicast, call->lamport_multicast, lamport_state,
+            call->rank, call->ranks, chunk, call->hidden, call->first, call->table_rows,
+            call->vocab, tiles_per_row);
+      }
+      if (status != cudaSuccess) {
+        return refuse(call, cudaGetErrorString(status));
+      }
+    }
+    return 0;
+  }
+
+  const int64_t chunk_rows =
+      kTwoShotBytes / out_row_bytes > 0 ? kTwoShotBytes / out_row_bytes : 1;
 
   for (int64_t first_tok = 0; first_tok < call->tokens; first_tok += chunk_rows) {
     const int64_t chunk =

@@ -33,6 +33,11 @@ def compile(request):
             "block": "i64",
             "eps": "fp32",
             "centred": "i64",
+            "lamport_unicast": "*u8",
+            "lamport_multicast": "*u8",
+            "lamport_local": "*u8",
+            "lamport_region_bytes": "i64",
+            "lamport_local_bytes": "i64",
         },
         "error_bytes": 512,
     }

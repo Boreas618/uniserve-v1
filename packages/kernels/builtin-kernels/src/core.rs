@@ -111,6 +111,15 @@ const ALL_REDUCE_ARGMAX_BUFFER: Buffer = Buffer {
     local_bytes: 512,
 };
 
+/// Shared 3-ring zero-barrier Lamport buffer (`Fill::Bits16(0x8000)`, three 10 MiB slots + 256 B
+/// local sequence/arrival state) used by both `vocab_embedding` and `all_gather_rms_norm` to
+/// eliminate all global NVSwitch barriers across BS=1..64.
+const COLLECTIVE_LAMPORT_BUFFER: Buffer = Buffer {
+    name: "builtin-kernels/collective_lamport",
+    bytes: 30 * MIB,
+    local_bytes: 256,
+};
+
 const EMBEDDING_SOURCE: Source = Source::Triton {
     files: &[evoserve::kernel_file!(
         "embedding.py",
@@ -1158,8 +1167,31 @@ impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
         };
         match buffer.filter(|_| fits) {
             Some(mut buffer) => {
+                let mut lamport = COLLECTIVE_LAMPORT_BUFFER
+                    .reserve_with(axis, collective::Fill::Bits16(0x8000))
+                    .ok()
+                    .flatten();
                 let program = compute::module(VOCAB_EMBEDDING_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let (lp_uc, lp_mc, lp_local, lp_region, lp_local_bytes) = match lamport.as_mut() {
+                    Some(lp) => {
+                        let (r, l) = (lp.unicast.len(), lp.local.len());
+                        (
+                            Arg::Write(&mut lp.unicast),
+                            Arg::Write(&mut lp.multicast),
+                            Arg::Write(&mut lp.local),
+                            Arg::from(r),
+                            Arg::from(l),
+                        )
+                    }
+                    None => (
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                    ),
+                };
                 let ids_dtype = crate::triton::native_dtype_code(a.ids.dtype());
                 let table_dtype = crate::triton::native_dtype_code(a.table.dtype());
                 let out_dtype = crate::triton::native_dtype_code(a.out.dtype());
@@ -1186,6 +1218,11 @@ impl Kernel<VocabEmbedding> for BuiltinVocabEmbedding {
                         Arg::from(ids_dtype),
                         Arg::from(table_dtype),
                         Arg::from(out_dtype),
+                        lp_uc,
+                        lp_mc,
+                        lp_local,
+                        lp_region,
+                        lp_local_bytes,
                     ],
                 )
             }
@@ -1428,8 +1465,31 @@ impl Kernel<AllGatherRmsNorm> for BuiltinAllGatherRmsNorm {
         };
         match buffer.filter(|b| fits && b.ranks == ranks as u64) {
             Some(mut buffer) => {
+                let mut lamport = COLLECTIVE_LAMPORT_BUFFER
+                    .reserve_with(axis, collective::Fill::Bits16(0x8000))
+                    .ok()
+                    .flatten();
                 let program = compute::module(ALL_GATHER_RMS_NORM_SOURCE, &[])?;
                 let (region, local) = (buffer.unicast.len(), buffer.local.len());
+                let (lp_uc, lp_mc, lp_local, lp_region, lp_local_bytes) = match lamport.as_mut() {
+                    Some(lp) => {
+                        let (r, l) = (lp.unicast.len(), lp.local.len());
+                        (
+                            Arg::Write(&mut lp.unicast),
+                            Arg::Write(&mut lp.multicast),
+                            Arg::Write(&mut lp.local),
+                            Arg::from(r),
+                            Arg::from(l),
+                        )
+                    }
+                    None => (
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                        Arg::from(0),
+                    ),
+                };
                 collective::launch(
                     axis,
                     &program,
@@ -1449,6 +1509,11 @@ impl Kernel<AllGatherRmsNorm> for BuiltinAllGatherRmsNorm {
                         Arg::from(block),
                         Arg::from(a.eps),
                         Arg::from(usize::from(a.centred)),
+                        lp_uc,
+                        lp_mc,
+                        lp_local,
+                        lp_region,
+                        lp_local_bytes,
                     ],
                 )
             }

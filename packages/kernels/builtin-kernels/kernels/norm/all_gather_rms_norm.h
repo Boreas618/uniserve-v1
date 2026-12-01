@@ -33,6 +33,13 @@ struct evoserve_all_gather_rms_norm_call {
   int64_t block;
   float eps;
   int64_t centred;
+  /// Optional shared 3-ring zero-barrier Lamport buffer (`Fill::Bits16(0x8000)`,
+  /// `30 MiB` region = 3 x 10 MiB slots, `256 B` local state); null/zero when unavailable.
+  void* lamport_unicast;
+  void* lamport_multicast;
+  void* lamport_local;
+  int64_t lamport_region_bytes;
+  int64_t lamport_local_bytes;
   /// NUL-terminated refusal message on a nonzero return.
   char error[EVOSERVE_MESSAGE];
 };
@@ -53,8 +60,14 @@ static_assert(
     offsetof(evoserve_all_gather_rms_norm_call, centred) == 104,
     "the package's packing of evoserve_all_gather_rms_norm_call");
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, error) == 112,
+    offsetof(evoserve_all_gather_rms_norm_call, lamport_unicast) == 112,
     "the package's packing of evoserve_all_gather_rms_norm_call");
 static_assert(
-    sizeof(evoserve_all_gather_rms_norm_call) == 624,
+    offsetof(evoserve_all_gather_rms_norm_call, lamport_local_bytes) == 144,
+    "the package's packing of evoserve_all_gather_rms_norm_call");
+static_assert(
+    offsetof(evoserve_all_gather_rms_norm_call, error) == 152,
+    "the package's packing of evoserve_all_gather_rms_norm_call");
+static_assert(
+    sizeof(evoserve_all_gather_rms_norm_call) == 664,
     "the package's packing of evoserve_all_gather_rms_norm_call");
