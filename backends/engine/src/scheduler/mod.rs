@@ -25,7 +25,6 @@
 //! message, the next statistics second, or the buffer pool's ring of the queue pair's doorbell.
 
 mod allocator;
-mod bounds;
 pub(crate) mod cost;
 mod entry;
 mod group;
@@ -39,9 +38,9 @@ mod serving;
 mod spans;
 mod stats;
 pub(crate) use stats::STATS_PERIOD;
-#[cfg(test)]
-pub(crate) mod tests;
 mod types;
+#[cfg(test)]
+pub(crate) use types::tests;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
@@ -60,7 +59,7 @@ use storage::{Interest, QueuePair, Signals};
 
 use crate::batch::{Batch, BatchId, BatchOutput, Capacity, Generations, Numerics};
 
-use entry::{Entry, Launched};
+use entry::{Blocks, Entry, Launched};
 pub(crate) use group::WorkerGroup;
 use group::{declarations, resolved};
 pub use package::Fault;
@@ -71,7 +70,7 @@ pub use package::{Preparation, Prepared};
 #[cfg(test)]
 pub(crate) use package::{Records, objects};
 use queue::{ClassShape, Pair};
-use serving::{Blocks, Moving, Pinning, Publishing};
+use serving::{Bound, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
 pub use types::{
     Bounded, Ceilings, Clock, Error, Executor, GraphLimits, ModelCheckpoint, Output, ceilings,
@@ -483,7 +482,7 @@ pub struct Scheduler {
     /// `Resized` is owed to: the pool answers an arena's resizes in that order.
     resizing: Vec<(u32, Owed)>,
     /// The bounds the scheduler waits for its regions to reach (`Message::Bound`), one per arena.
-    bounds: Vec<bounds::Bound>,
+    bounds: Vec<Bound>,
 
     /// The schedule every step calls (`package`).
     schedule: Schedule,
