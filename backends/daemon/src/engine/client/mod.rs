@@ -1,0 +1,1638 @@
+//! The daemon's client of the request interface: one engine process, the
+//! requests submitted to it and their events.
+//!
+//! An [`EngineClient`] holds the connection to an engine process that has
+//! reported itself ready. Its reader thread files every frame the engine
+//! sends: a request's acceptance and events go to the request's
+//! [`EventStream`], an artifact's descriptor is mapped into its event, each
+//! scheduler's statistics go to the client's statistics sink, and the
+//! engine's state changes to the client's state.
+//!
+//! The link ending proves nothing of the engine: an engine whose link closed, failed or broke
+//! the request interface may still run, computing its requests. Its client then stops the
+//! engine's process through the daemon's supervision, and the requests still in flight migrate
+//! only once the stop reported the process gone, or once the engine itself reported that it
+//! stopped before its link closed.
+
+use std::collections::HashMap;
+use std::os::fd::BorrowedFd;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use proto::report::SchedulerStats;
+use proto::request::wire::{self, from_engine, to_engine};
+use proto::request::{ArtifactMedia as _, Event, RejectionKind, Request, RequestId};
+use proto::{MappedMedia, MediaReceiver};
+use service::{Connection, lock};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use super::{ENGINE_GROUP, ProcessSocket};
+use crate::observation::{Cursor, Store};
+
+
+pub use super::protocol::*;
+
+/// The seeds of the state the requests migrating out of epoch `epoch` continue with,
+/// although the epoch that serves next computes other numerics: an epoch
+/// change's `in_flight = keep`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StateSeeds {
+    pub epoch: u64,
+    /// The prefix seeds of the pages a request continues with
+    /// (`CachePolicy::state_seeds`), when the epochs' pages differ.
+    pub prefix_seeds: Option<Vec<[u8; 32]>>,
+}
+
+impl StateSeeds {
+    /// What the requests leaving `previous`'s engine keep when `next`'s
+    /// engine serves them on: the state they reached, keyed by what
+    /// `previous` computes wherever `next` computes otherwise. `None` when the
+    /// two compute the same pages, whose state `next` reads as its own.
+    pub fn between(previous: &EngineClient, next: &EngineClient) -> Option<Self> {
+        let kept = previous.prefix_seeds();
+        let prefix_seeds = (kept != next.prefix_seeds()).then_some(kept);
+        prefix_seeds.map(|seeds| Self {
+            epoch: previous.epoch(),
+            prefix_seeds: Some(seeds),
+        })
+    }
+}
+
+/// A request in flight, as the reader files its frames.
+struct Pending {
+    events: mpsc::UnboundedSender<Event>,
+    /// Sent the request's admission once the engine accepts it, or `None`
+    /// when the request ends first.
+    accepted: Option<oneshot::Sender<Option<Admission>>>,
+    /// The scheduler that serves it, once the engine accepted it.
+    scheduler: Option<u32>,
+}
+
+/// How an engine admitted a request: the scheduler that serves it, and the
+/// engine's own identity of it (`wire::Accepted::engine_request`).
+type Admission = (u32, RequestId);
+
+/// The requests in flight on the engine's request link, and whether the link takes more.
+#[derive(Default)]
+struct Requests {
+    /// Each request in flight, by the identity this connection gave it.
+    pending: HashMap<RequestId, Pending>,
+    /// Why the link takes no request any more, once its reader ended. The reader's end sets it
+    /// under the lock every registration takes ([`EngineClient::register`]), so a request either
+    /// registers before the end, which then answers it, or is refused: none lands in the table
+    /// after the end took the requests it answers.
+    closed: Option<String>,
+}
+
+/// The connection's state shared between the client, its streams and its
+/// reader.
+struct Shared {
+    writer: Mutex<Connection>,
+    requests: Mutex<Requests>,
+    /// Notified whenever the last request in flight ends ([`EngineClient::drained`]).
+    drained: tokio::sync::Notify,
+    state: watch::Sender<EngineState>,
+    next_id: AtomicU64,
+    /// The engine commands awaiting their response, by identity.
+    responses: Mutex<HashMap<u64, Responder>>,
+    /// The epoch the engine executes, which its statistics are recorded
+    /// under.
+    epoch: u64,
+    /// What the engine serves, as it last stated it: at its start, and again whenever a state it
+    /// announces describes it (a generation's switch or rollback that changes its numerics, its
+    /// page seeds with them, or its graphs' bounds).
+    info: Mutex<EngineInfo>,
+    /// Set once the client let go of the link without shutting the engine down
+    /// ([`EngineClient::detach`]): the link's close is then the client's, not the engine's.
+    detached: std::sync::atomic::AtomicBool,
+    /// Whether the engine's end is proven, once its link ended ([`end_link`]): `Ok` once the
+    /// engine reported that it stopped or the daemon's supervision reaped its process, `Err` with
+    /// why the end is not proven. `None` while the link is read.
+    ended: watch::Sender<Option<Ended>>,
+}
+
+/// Where an engine command's response goes: each worker's result, or why the
+/// command failed.
+type Responder = oneshot::Sender<Result<Response, String>>;
+
+/// What the engine responded to a command with: the reports of an `Operated` response, `None` for
+/// a command that reports nothing.
+pub(super) type Response = Option<wire::operated::Reports>;
+
+impl Shared {
+    /// Sends one frame to the engine, waiting until the socket took all of it,
+    /// and says whether it was taken; a closed connection is ordinarily the
+    /// reader's to report, so a caller that has nowhere else to learn of it
+    /// reads the result instead.
+    fn write(&self, kind: to_engine::Kind) -> std::io::Result<()> {
+        self.write_with(kind, &[])
+    }
+
+    /// Writes one frame with `media`, waiting until the socket took all of it. An engine on this
+    /// host maps each medium's memory file, whose descriptors ride the frame itself in order; an
+    /// engine on another host takes each medium as bounded parts ahead of the frame, each part
+    /// written whole before the next is encoded, so a medium is never held twice. The writer's
+    /// lock is held throughout, so no other frame comes between the parts and their frame.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when the connection refused the frame whole and goes on carrying the next
+    /// one (a frame longer than a message of the interface takes, `Connection::send`); any other
+    /// error is the connection's failure, which its reader reports to every request in flight.
+    fn write_with(&self, kind: to_engine::Kind, media: &[Arc<MappedMedia>]) -> std::io::Result<()> {
+        let frame = wire::ToEngine { kind: Some(kind) };
+        let mut writer = lock(&self.writer);
+        let sent = if writer.peer_addr().is_none() {
+            let descriptors: Vec<BorrowedFd<'_>> = media
+                .iter()
+                .filter_map(|medium| medium.descriptor())
+                .collect();
+            writer.send_with(&frame, &descriptors)
+        } else {
+            media
+                .iter()
+                .try_for_each(|medium| {
+                    let bytes = medium.bytes();
+                    bytes.chunks(proto::media::PART_BYTES).try_for_each(|data| {
+                        writer.deliver(&wire::ToEngine {
+                            kind: Some(to_engine::Kind::ConditionPart(wire::MediaPart {
+                                size: bytes.len() as u64,
+                                data: data.to_vec(),
+                            })),
+                        })
+                    })
+                })
+                .and_then(|()| writer.send(&frame))
+        };
+        sent.and_then(|()| writer.flush())
+    }
+
+    /// Sends one frame to the engine; a closed connection is the reader's to
+    /// report.
+    fn send(&self, kind: to_engine::Kind) {
+        if let Err(error) = self.write(kind) {
+            tracing::debug!(%error, "the engine's connection refused a frame");
+        }
+    }
+
+    /// Submits `request` with the containers of its conditions (a media request's
+    /// `MediaRequest::containers`, in condition order), waiting until the socket took all of it,
+    /// and says whether it was taken ([`Self::write_with`]). `scheduler` is the engine's
+    /// scheduler the request names, the one the leader's routing program chose.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::write_with`].
+    fn submit(&self, request: &Request, scheduler: Option<u32>) -> std::io::Result<()> {
+        let media: &[Arc<MappedMedia>] = match request {
+            Request::Media(media) => &media.containers,
+            Request::Generation(_) => &[],
+        };
+        let submit = to_engine::Kind::Submit(wire::Submit {
+            requests: vec![wire::Request {
+                scheduler,
+                ..request.to_wire()
+            }],
+        });
+        self.write_with(submit, media)
+    }
+
+    /// Sends `command`, built with the identity its response matches, and awaits the response.
+    ///
+    /// # Errors
+    ///
+    /// Fails at once when the connection refuses the command's frame: a command longer than a
+    /// message of the interface takes is refused whole while the connection goes on (the
+    /// connection's `InvalidInput`), so the engine never receives it and nothing would ever
+    /// respond to it. Fails when the engine ends before it responds.
+    pub(super) async fn ask(
+        &self,
+        command: impl FnOnce(u64) -> wire::engine_command::Kind,
+    ) -> Result<Response, String> {
+        self.ask_with(command, &[]).await
+    }
+
+    /// [`Self::ask`], with `media` beside the command's frame ([`Self::write_with`]).
+    async fn ask_with(
+        &self,
+        command: impl FnOnce(u64) -> wire::engine_command::Kind,
+        media: &[Arc<MappedMedia>],
+    ) -> Result<Response, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let (responder, response) = oneshot::channel();
+        // Registered before the frame is written, so a response that arrives at once finds it.
+        lock(&self.responses).insert(id, responder);
+        let sent = self.write_with(
+            to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(command(id)),
+            }),
+            media,
+        );
+        if let Err(error) = sent {
+            lock(&self.responses).remove(&id);
+            return Err(format!(
+                "the engine's connection refused the command: {error}"
+            ));
+        }
+        // The reader marks the engine closed before it drops the responses it holds, so a responder
+        // registered after that finds the mark here and no reader ever drops it.
+        if matches!(
+            *self.state.borrow(),
+            EngineState::Stopped | EngineState::Failed(_)
+        ) {
+            lock(&self.responses).remove(&id);
+            return Err("the engine ended before it responded".to_owned());
+        }
+        response
+            .await
+            .unwrap_or_else(|_| Err("the engine ended before it responded".to_owned()))
+    }
+
+    /// Sends a command for one request.
+    fn command(&self, request: RequestId, kind: wire::command::Kind) {
+        self.send(to_engine::Kind::Command(wire::Command {
+            request: request.0,
+            kind: Some(kind),
+        }));
+    }
+}
+
+/// The client of one engine process that serves requests.
+pub struct EngineClient {
+    shared: Arc<Shared>,
+    reader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The daemon connection the engine's process lives under, which reports
+    /// its exit; `None` for an engine whose process another connection
+    /// supervises (an update's target), or once passed to a daemon's next image
+    /// ([`Self::take_control`]).
+    control: Mutex<Option<Connection>>,
+    /// The launch number the engine's process is supervised under.
+    engine: u64,
+    /// The host the engine runs on, when this daemon's engine
+    /// control started it.
+    host: Option<String>,
+    /// The engines on the other hosts, when the worker group has ranks on
+    /// other hosts: one client per peer, which this client holds so that they
+    /// end with it.
+    peers: Vec<EngineClient>,
+    /// The version of the engine interface the engine's request link agreed on, which the
+    /// engine speaks on every link; `None` for a client made without a hello.
+    interface: Option<u32>,
+    /// The build the engine runs, as its hello stated it, when this daemon adopted it: an engine
+    /// a daemon of another image started runs that image's build.
+    build: Option<String>,
+}
+
+impl EngineClient {
+    /// A client of the engine of epoch `epoch` that runs as `process`, read through `reader` and
+    /// written through `writer`, two ends of one connection, over which the engine reported
+    /// itself in `state` (ready or standing by) with `info`; frames `reader` already holds are
+    /// filed first. `stats` receives the schedulers' statistics. The client keeps the control
+    /// connection the process lives under, if it has one; the process ends with it.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the reader thread cannot start.
+    pub fn new(
+        reader: Connection,
+        writer: Connection,
+        epoch: u64,
+        info: EngineInfo,
+        state: EngineState,
+        stats: StatsSink,
+        process: EngineProcess,
+    ) -> anyhow::Result<Self> {
+        let EngineProcess {
+            engine,
+            processes,
+            control,
+        } = process;
+        let (state, _) = watch::channel(state);
+        let shared = Arc::new(Shared {
+            writer: Mutex::new(writer),
+            requests: Mutex::default(),
+            drained: tokio::sync::Notify::new(),
+            state,
+            next_id: AtomicU64::new(1),
+            responses: Mutex::default(),
+            epoch,
+            info: Mutex::new(info),
+            detached: std::sync::atomic::AtomicBool::new(false),
+            ended: watch::channel(None).0,
+        });
+        let thread = {
+            let shared = Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("engine-reader".into())
+                .spawn(move || read_frames(reader, &shared, &stats, &processes, engine))?
+        };
+        Ok(Self {
+            shared,
+            reader: Mutex::new(Some(thread)),
+            control: Mutex::new(control),
+            engine,
+            host: None,
+            peers: Vec::new(),
+            interface: None,
+            build: None,
+        })
+    }
+
+    /// The client of an engine that runs on `host`.
+    #[must_use]
+    pub(super) fn on_host(mut self, host: &str) -> Self {
+        self.host = Some(host.to_owned());
+        self
+    }
+
+    /// The client of an engine whose request link agreed on version `version` of the engine
+    /// interface.
+    #[must_use]
+    pub(super) fn speaking(mut self, version: u32) -> Self {
+        self.interface = Some(version);
+        self
+    }
+
+    /// The version of the engine interface the engine speaks, when its hello was responded to here.
+    pub fn interface(&self) -> Option<u32> {
+        self.interface
+    }
+
+    /// The client of an engine whose hello stated that it runs build `build`.
+    #[must_use]
+    pub(super) fn built(mut self, build: &str) -> Self {
+        self.build = Some(build.to_owned());
+        self
+    }
+
+    /// The build the engine runs, when this daemon adopted it.
+    pub fn build(&self) -> Option<&str> {
+        self.build.as_deref()
+    }
+
+    /// The versions of the engine interface this engine and its peers speak: what a hot
+    /// exec's next image must speak to go on with them.
+    pub fn interfaces(&self) -> impl Iterator<Item = u32> + '_ {
+        std::iter::once(self)
+            .chain(&self.peers)
+            .filter_map(|client| client.interface)
+    }
+
+    /// The scheduler node's client of a deployment whose other engines `peers` are: they end
+    /// with it, and a promotion promotes them with it.
+    #[must_use]
+    pub(super) fn with_peers(mut self, peers: Vec<EngineClient>) -> Self {
+        self.peers = peers;
+        self
+    }
+
+    /// Every engine process as the updater commands it, the scheduler node's
+    /// first: its host and its number. Empty for an engine whose host this client was not told.
+    pub fn processes(&self) -> Vec<EpochProcess> {
+        std::iter::once(self)
+            .chain(&self.peers)
+            .filter_map(|client| {
+                Some(EpochProcess {
+                    host: client.host.clone()?,
+                    engine: client.engine,
+                })
+            })
+            .collect()
+    }
+
+    /// The launch number the engine's process is supervised under.
+    pub fn engine(&self) -> Option<u64> {
+        Some(self.engine)
+    }
+
+    /// The epoch the engine executes.
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch
+    }
+
+    /// Summarizes what this engine serves for callers outside `daemon::engine`.
+    pub fn capabilities(&self) -> EngineCapabilities {
+        let info = lock(&self.shared.info);
+        EngineCapabilities {
+            limits: info.limits.clone(),
+            schedulers: info.schedulers,
+            max_segment_units: info.segments.iter().map(|group| group.units).max(),
+        }
+    }
+
+    /// The page seeds of the page chains the engine computes, as it last stated them
+    /// ([`EngineInfo::prefix_seeds`]).
+    pub fn prefix_seeds(&self) -> Vec<[u8; 32]> {
+        lock(&self.shared.info).prefix_seeds.clone()
+    }
+
+    /// The engine's state as of now.
+    pub fn state(&self) -> EngineState {
+        self.shared.state.borrow().clone()
+    }
+
+    /// Whether the engine is currently in [`EngineState::Serving`].
+    pub fn is_serving(&self) -> bool {
+        self.state() == EngineState::Serving
+    }
+
+    /// Whether the engine process is still connected and able to service protocol/control
+    /// operations (including while parked/asleep or draining).
+    pub fn is_alive(&self) -> bool {
+        !matches!(self.state(), EngineState::Stopped | EngineState::Failed(_))
+    }
+
+    /// The engine's state, observed as it changes.
+    pub fn states(&self) -> watch::Receiver<EngineState> {
+        self.shared.state.subscribe()
+    }
+
+    /// Whether the engine's end is proven, observed as it changes: `None` while its link is read,
+    /// then what the link's end established ([`Ended`]). A state of `Failed` or `Stopped` says
+    /// only that the engine serves no more; this says whether it still computes.
+    pub fn ends(&self) -> watch::Receiver<Option<Ended>> {
+        self.shared.ended.subscribe()
+    }
+
+    /// Ends the engine and returns once its end is established: shuts its request link down, so
+    /// its reader ends the link as for any other end ([`end_link`]), which stops the engine's
+    /// process through the daemon's supervision unless the engine reported that it stopped. An
+    /// engine whose link ended already is not stopped again; its established end returns.
+    ///
+    /// # Errors
+    ///
+    /// Fails, with why, when the engine's end is not proven: its process was not stopped, or this
+    /// client let go of the link ([`Self::detach`]) and another connection supervises the engine.
+    pub async fn terminate(&self) -> Ended {
+        let mut ends = self.ends();
+        if ends.borrow_and_update().is_none() {
+            lock(&self.shared.writer).shutdown();
+        }
+        loop {
+            if let Some(ended) = ends.borrow_and_update().clone() {
+                return ended;
+            }
+            if ends.changed().await.is_err() {
+                return Err("the engine's client closed before its end was established".to_owned());
+            }
+        }
+    }
+
+    /// Submits `request` under an identity of the client's choosing, which
+    /// this connection's requests alone are numbered in, to the engine's
+    /// scheduler `scheduler` (the one the leader's routing program chose; the
+    /// engine's least loaded when `None` or when it has no such scheduler),
+    /// and returns its events and the scheduler serving it; the scheduler is
+    /// `None` when the request ended at submission, whose terminal event the
+    /// stream holds: the engine ended it, or the connection refused its frame
+    /// (a request longer than a message of the interface takes), which ends it
+    /// at once as `Rejected` (`Invalid`) with the refusal.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the engine serves no requests.
+    pub async fn submit(
+        &self,
+        mut request: Request,
+        scheduler: Option<u32>,
+    ) -> Result<(EventStream, Option<u32>), SubmitError> {
+        let id = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
+        request.set_request_id(id);
+        let (events, receiver) = mpsc::unbounded_channel();
+        let (accepted, acceptance) = oneshot::channel();
+        self.register(
+            id,
+            Pending {
+                events,
+                accepted: Some(accepted),
+                scheduler: None,
+            },
+        )?;
+        // The stream exists before the acceptance arrives, so that dropping
+        // the submission while it waits cancels the request.
+        let mut stream = EventStream {
+            id,
+            engine: None,
+            events: receiver,
+            shared: Arc::clone(&self.shared),
+            consumed: 0,
+            reported: 0,
+            open: true,
+        };
+        match self.shared.submit(&request, scheduler) {
+            Ok(()) => {}
+            // The connection refused the frame whole and goes on: the engine never receives the
+            // request, so nothing would ever accept or end it. It ends here, at its submission,
+            // with the refusal, which also answers its acceptance with none.
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => file(
+                &self.shared,
+                id,
+                Event::Rejected {
+                    kind: RejectionKind::Invalid,
+                    message: format!("the engine's connection refused the request: {error}"),
+                },
+            ),
+            // A failed connection is its reader's to report: it ends every request in flight,
+            // this one included, as the link's end decides (`end_link`).
+            Err(error) => {
+                tracing::debug!(%error, "the engine's connection failed during a submission");
+            }
+        }
+        // A closed connection drops the acceptance with the request, whose
+        // stream then holds the connection's error event.
+        let admission = match acceptance.await {
+            Ok(admission) => admission,
+            Err(_) => {
+                // Nothing took the sender out of `Pending`, so no event of this
+                // request ever arrived and no scheduler was named: the engine
+                // forgot the request before admitting it. Named here because a
+                // response otherwise cannot tell this from a request that was
+                // admitted and then abandoned - both end the event stream.
+                tracing::warn!(
+                    request = id.0,
+                    "an engine dropped a request before accepting it"
+                );
+                None
+            }
+        };
+        stream.engine = admission.map(|(_, engine)| engine);
+        Ok((stream, admission.map(|(scheduler, _)| scheduler)))
+    }
+
+    /// Takes the event stream of the request the engine knows as `engine`
+    /// over from the connection that consumed it, going on after the
+    /// `consumed` events that response took: the daemon's next image
+    /// attaches to a request the engine kept running, which is neither
+    /// cancelled nor submitted again. This connection gives the request an
+    /// identity of its own, which the stream's events and commands carry.
+    ///
+    /// `acknowledgement` is where the previous consumer's stop-string
+    /// acknowledgements stood, for a request whose tokens await the decoder
+    /// ([`EventStream::acknowledgement`]): the stream counts its text tokens on
+    /// from what that consumer received, and states what it acknowledged on
+    /// this connection right after the takeover. The previous consumer's own
+    /// last acknowledgement travels on its connection, which the engine reads
+    /// in no order with this one, and one that arrives after the takeover
+    /// names an identity the stream no longer carries; the engine keeps the
+    /// highest count it is told, so stating it again is harmless.
+    ///
+    /// The local receiver is registered before the command is sent, so the
+    /// engine's replay of the events after `consumed` reaches the returned
+    /// stream even if it arrives first. The engine sends no acceptance for a
+    /// takeover: the request is already admitted.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the engine serves no requests.
+    pub fn take_over(&self, engine: RequestId, consumed: u64) -> Result<EventStream, SubmitError> {
+        let request = RequestId(self.shared.next_id.fetch_add(1, Ordering::Relaxed));
+        let (events, receiver) = mpsc::unbounded_channel();
+        self.register(
+            request,
+            Pending {
+                events,
+                accepted: None,
+                scheduler: None,
+            },
+        )?;
+        let stream = EventStream {
+            id: request,
+            engine: Some(engine),
+            events: receiver,
+            shared: Arc::clone(&self.shared),
+            consumed,
+            reported: consumed,
+            open: true,
+        };
+        self.shared.command(
+            request,
+            wire::command::Kind::Takeover(wire::Takeover {
+                events: consumed,
+                engine_request: engine.0,
+            }),
+        );
+        Ok(stream)
+    }
+
+    /// Files request `id` among the requests in flight, so the reader routes its frames to it,
+    /// unless the engine takes no request: its link ended, or it stated that it failed or
+    /// stopped.
+    ///
+    /// The check and the insertion hold the lock the reader's end takes to close the table and
+    /// take its requests, so the reader answers every request this files, and none it refuses.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the engine takes no request, with the reason.
+    fn register(&self, id: RequestId, pending: Pending) -> Result<(), SubmitError> {
+        let mut requests = lock(&self.shared.requests);
+        if let Some(reason) = &requests.closed {
+            return Err(SubmitError::Unavailable(reason.clone()));
+        }
+        match self.state() {
+            EngineState::Failed(reason) => return Err(SubmitError::Unavailable(reason)),
+            EngineState::Stopped => {
+                return Err(SubmitError::Unavailable("its process ended".to_owned()));
+            }
+            EngineState::Starting
+            | EngineState::Parked
+            | EngineState::Serving
+            | EngineState::Draining => {}
+        }
+        requests.pending.insert(id, pending);
+        Ok(())
+    }
+
+    /// Waits until this parked engine, and every peer of its world, serves:
+    /// its promotion travels on its process link, and it announces here that
+    /// it took effect.
+    ///
+    /// # Errors
+    ///
+    /// Fails when an engine reports that it failed, as when its cache cannot
+    /// hold the requests passed to it, or its connection closes first.
+    pub async fn await_serving(&self) -> Result<(), SubmitError> {
+        for peer in &self.peers {
+            Box::pin(peer.await_serving()).await?;
+        }
+        let mut states = self.states();
+        loop {
+            match states.borrow_and_update().clone() {
+                EngineState::Serving => return Ok(()),
+                EngineState::Failed(reason) => return Err(SubmitError::Unavailable(reason)),
+                EngineState::Stopped | EngineState::Draining => {
+                    return Err(SubmitError::Unavailable(
+                        "the engine ended before it served".to_owned(),
+                    ));
+                }
+                EngineState::Starting | EngineState::Parked => {}
+            }
+            if states.changed().await.is_err() {
+                return Err(SubmitError::Unavailable(
+                    "the engine's client closed".to_owned(),
+                ));
+            }
+        }
+    }
+
+    /// Waits for the engine's process to exit, as the daemon that started it reports on the
+    /// control connection the process lives under, and returns its exit status; `None` for an
+    /// engine whose process this client did not start. The daemon reports every exit of a
+    /// process it supervises, so the wait ends with the report or with the connection's end.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the control connection ends before the exit's report.
+    pub fn await_exit(&self) -> anyhow::Result<Option<String>> {
+        use proto::process::{Downstream, Event as ProcessEvent, downstream, event};
+
+        let mut control = lock(&self.control);
+        let Some(control) = control.as_mut() else {
+            return Ok(None);
+        };
+        loop {
+            let message: Downstream = control.recv_next()?;
+            if let Some(downstream::Kind::Event(ProcessEvent {
+                kind: Some(event::Kind::Exit(exit)),
+            })) = message.kind
+            {
+                return Ok(Some(exit.status));
+            }
+        }
+    }
+
+    /// The requests in flight on each of the engine's schedulers, by its index: those the engine
+    /// accepted and that have not ended.
+    pub fn in_flight_by_scheduler(&self) -> Vec<u32> {
+        let mut counts = vec![0_u32; lock(&self.shared.info).schedulers as usize];
+        for pending in lock(&self.shared.requests).pending.values() {
+            if let Some(count) = pending
+                .scheduler
+                .and_then(|scheduler| counts.get_mut(scheduler as usize))
+            {
+                *count = count.saturating_add(1);
+            }
+        }
+        counts
+    }
+
+    /// The requests submitted to the engine that have not ended.
+    pub fn in_flight(&self) -> usize {
+        lock(&self.shared.requests).pending.len()
+    }
+
+    /// Resolves once no request submitted to the engine is in flight: at once when none is, else
+    /// when the last one ends, by its terminal event or the engine's loss.
+    pub async fn drained(&self) {
+        loop {
+            // Registered before the count is read, so an end between the two is not missed.
+            let ended = self.shared.drained.notified();
+            tokio::pin!(ended);
+            ended.as_mut().enable();
+            if self.in_flight() == 0 {
+                return;
+            }
+            ended.await;
+        }
+    }
+
+    /// Sends `command`, built with the identity its response matches, and awaits the response
+    /// ([`Shared::ask`]).
+    pub(super) async fn ask(
+        &self,
+        command: impl FnOnce(u64) -> wire::engine_command::Kind,
+    ) -> Result<Response, String> {
+        self.shared.ask(command).await
+    }
+
+    /// Hands `handle` (its `id` the command's own) to the engine's handler and returns what the
+    /// handler made of the bytes, answering each `Fetch` the handler reports on the way with the
+    /// next rows of its cursor over `store` ([`fetch_session`]).
+    ///
+    /// The handler of an admin request may fetch, and a handler that fetched waits in the engine
+    /// until its fetch is answered: such an exchange runs to its end on a task of its own,
+    /// whether or not the caller still waits for it, so the handler always resumes and the
+    /// engine's handler thread is never left waiting.
+    pub(super) async fn handle_bytes(
+        &self,
+        handle: wire::HandleBytes,
+        store: Option<Store>,
+        media: Option<Arc<crate::media::Connector>>,
+    ) -> Result<EngineReply, String> {
+        // Every handler may fetch: the exchange runs to the handler's response on a task of its
+        // own, so a caller that stops waiting never leaves the handler waiting for a fetch.
+        let exchange = fetch_session(Arc::clone(&self.shared), handle, store, media);
+        let response = tokio::spawn(exchange)
+            .await
+            .map_err(|error| format!("the request's exchange with its handler ended: {error}"))??;
+        match response {
+            Some(wire::operated::Reports::HandledBytes(handled)) => Ok(EngineReply::HandledBytes {
+                need_more: handled.need_more,
+                need_bytes: usize::try_from(handled.need_bytes).unwrap_or(usize::MAX),
+                consumed: usize::try_from(handled.consumed).unwrap_or(0),
+                response: handled.response,
+                close_after: handled.close_after,
+                compute: handled.compute,
+                subscription: handled.subscription,
+                job: handled.job.map(Box::new),
+            }),
+            other => Err(unexpected("handle_bytes", other)),
+        }
+    }
+
+    /// Commands the engine to revoke every cached prefix page; requests in
+    /// flight keep their pages.
+    pub fn flush_cache(&self) {
+        self.shared
+            .send(to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(wire::engine_command::Kind::FlushCache(wire::FlushCache {})),
+            }));
+    }
+
+    /// Commands the engine to dial the request socket `requests` again, which it then serves as
+    /// well: the socket an exec of the daemon keeps listening for its next image.
+    ///
+    /// The next image has no front on this engine until the dial arrives, so whether the engine
+    /// was told is the difference between an exec whose engines go on and one whose engines are
+    /// never adopted. Everywhere else a refused frame is the reader's to report, and at an exec
+    /// the reader may already be gone — so the write states its own result, at the level an
+    /// exec's failure deserves.
+    pub fn attach(&self, requests: &str) {
+        self.attach_to(requests, None);
+    }
+
+    /// Asks this engine (and any peer engines of its multi-host world) to attach to `requests`,
+    /// and when `process` is `Some`, also re-attach its process link to the new leader's process
+    /// socket before attaching its request front.
+    pub fn attach_to(&self, requests: &str, process: Option<&str>) {
+        let command = to_engine::Kind::Engine(wire::EngineCommand {
+            kind: Some(wire::engine_command::Kind::Attach(wire::Attach {
+                requests: requests.to_owned(),
+                process: process.unwrap_or_default().to_owned(),
+            })),
+        });
+        match self.shared.write(command) {
+            Ok(()) => tracing::info!(
+                engine = self.engine,
+                daemon = requests,
+                process = process.unwrap_or(""),
+                "asked the engine to dial the attaching daemon"
+            ),
+            Err(error) => tracing::warn!(
+                engine = self.engine,
+                daemon = requests,
+                %error,
+                "the engine was not asked to dial the attaching daemon: the request \
+                 connection refused the command, so the successor waits for a front that will \
+                 not come"
+            ),
+        }
+        for peer in &self.peers {
+            peer.attach_to(requests, process);
+        }
+    }
+
+    /// The daemon connection the engine's process lives under, for the daemon's next image to
+    /// keep across an exec; this client reports no exit afterwards.
+    pub fn take_control(&self) -> Option<Connection> {
+        lock(&self.control).take()
+    }
+
+    /// Drops control ownership of this engine and all its multi-host peers without terminating
+    /// them, then closes their request links (used after a planned leader handover).
+    pub fn detach_world(&self) {
+        let _ = lock(&self.control).take();
+        for peer in &self.peers {
+            peer.detach_world();
+        }
+        self.detach();
+    }
+
+    /// Gives back the connection [`Self::take_control`] took for an exec that did not replace
+    /// the daemon: the engine's process lives under it again.
+    pub fn restore_control(&self, control: Connection) {
+        *lock(&self.control) = Some(control);
+    }
+
+    /// Closes the connection without shutting the engine down, as a client of an engine whose
+    /// process another connection supervises does when it is dropped. Waits until the reader
+    /// ended.
+    pub fn detach(&self) {
+        self.shared.detached.store(true, Ordering::Release);
+        lock(&self.shared.writer).shutdown();
+        let reader = lock(&self.reader).take();
+        if let Some(reader) = reader
+            && reader.join().is_err()
+        {
+            tracing::warn!("the engine's reader panicked");
+        }
+    }
+
+    /// Commands the engine to shut down, finishing every request in flight
+    /// as aborted, and waits until its connection closes.
+    pub fn shutdown(&self) {
+        if self.shared.detached.load(Ordering::Acquire) {
+            return;
+        }
+        self.shared
+            .send(to_engine::Kind::Engine(wire::EngineCommand {
+                kind: Some(wire::engine_command::Kind::Shutdown(wire::Shutdown {})),
+            }));
+        let reader = lock(&self.reader).take();
+        if let Some(reader) = reader
+            && reader.join().is_err()
+        {
+            tracing::warn!("the engine's reader panicked");
+        }
+    }
+}
+
+impl Drop for EngineClient {
+    fn drop(&mut self) {
+        // A front of a handoff or a borrowed front owns only its requests. Closing
+        // it must not terminate the engine another daemon controls.
+        if lock(&self.control).is_some() {
+            self.shutdown();
+        } else {
+            self.detach();
+        }
+    }
+}
+
+/// Why a response to `command` that carries `reports` of another kind is refused: the engine
+/// responded another command under its identity.
+/// Hands `handle` to the engine's handler and answers each ask the handler reports on the way,
+/// until the handler responds otherwise, and returns that response:
+///
+/// - a `Fetch` with the next rows of its cursor over `store` (declared at its first fetch), a
+///   batch of at most `proto::FETCH_MAX_BYTES`. A fetch of a table the request's listener does
+///   not admit ([`readable`]), and each fetch without a store, is answered with why it reads
+///   nothing. A batch is read on a blocking thread: a cursor takes the store's lock for each
+///   series it reads, and writes as many rows as the batch holds.
+/// - a `FetchMedia` with the media its URLs name, which `media` resolves under the deployment's
+///   `media_config` ([`crate::media`]) and which ride the `MediaFetched` frame, or with the
+///   refusal of the first URL it could not resolve.
+///
+/// # Errors
+///
+/// As [`Shared::ask`], and when a blocking read could not run.
+async fn fetch_session(
+    shared: Arc<Shared>,
+    handle: wire::HandleBytes,
+    store: Option<Store>,
+    media: Option<Arc<crate::media::Connector>>,
+) -> Result<Response, String> {
+    use wire::operated::Reports;
+
+    // The command whose response the handler's next ask is: the `HandleBytes`, then each answer.
+    let mut correlation_id = 0;
+    let admin = handle.is_admin;
+    let mut response = shared
+        .ask(|id| {
+            correlation_id = id;
+            wire::engine_command::Kind::HandleBytes(wire::HandleBytes { id, ..handle })
+        })
+        .await?;
+    // The handler's cursors, by the numbers it gave them; they end with the exchange.
+    let mut cursors: HashMap<u32, Cursor> = HashMap::new();
+    loop {
+        let answered = correlation_id;
+        response = match response {
+            Some(Reports::Fetch(fetch)) => {
+                let (rows, error) = rows(&store, &mut cursors, &fetch, admin).await?;
+                shared
+                    .ask(|id| {
+                        correlation_id = id;
+                        wire::engine_command::Kind::FetchResponse(wire::FetchResponse {
+                            id,
+                            correlation_id: answered,
+                            rows,
+                            error,
+                        })
+                    })
+                    .await?
+            }
+            Some(Reports::FetchMedia(fetch)) => {
+                let resolved = match &media {
+                    Some(media) => media.resolve(&fetch.urls, fetch.inline_bytes).await,
+                    None => Err(crate::media::Refusal {
+                        position: 0,
+                        message: "this daemon resolves no media by URL".to_owned(),
+                    }),
+                };
+                let (fetched, error, refused) = match resolved {
+                    Ok(fetched) => (fetched, String::new(), 0),
+                    Err(refusal) => (
+                        Vec::new(),
+                        refusal.message,
+                        u32::try_from(refusal.position).unwrap_or(u32::MAX),
+                    ),
+                };
+                shared
+                    .ask_with(
+                        |id| {
+                            correlation_id = id;
+                            wire::engine_command::Kind::MediaFetched(wire::MediaFetched {
+                                id,
+                                correlation_id: answered,
+                                error,
+                                refused,
+                            })
+                        },
+                        &fetched,
+                    )
+                    .await?
+            }
+            other => return Ok(other),
+        };
+    }
+}
+
+/// The next rows of the cursor `fetch` reads, declared over `store` at its first fetch, and why
+/// none could be read when none could.
+///
+/// # Errors
+///
+/// When the blocking read could not run.
+async fn rows(
+    store: &Option<Store>,
+    cursors: &mut HashMap<u32, Cursor>,
+    fetch: &wire::Fetch,
+    admin: bool,
+) -> Result<(Vec<u8>, String), String> {
+    let declared = match (store, cursors.remove(&fetch.cursor)) {
+        (_, Some(cursor)) => Ok(cursor),
+        _ if !readable(&fetch.table, admin) => Err(format!(
+            "a request on this listener reads no table `{}`",
+            fetch.table
+        )),
+        (Some(store), None) => store.cursor(&fetch.table, &fetch.names).await,
+        (None, None) => Err("this request reads no observation store".to_owned()),
+    };
+    Ok(match declared {
+        Ok(mut cursor) => {
+            // Keep each `FetchResponse` bounded to 1 MiB so bulk `/admin/query` transfers do not
+            // monopolize the shared front socket or block live `Submit` / `FormatEvents` frames.
+            const FETCH_STREAM_BYTES: usize = 1 << 20;
+            let (cursor, rows) = tokio::task::spawn_blocking(move || {
+                let rows = cursor.fetch(
+                    FETCH_STREAM_BYTES.min(proto::FETCH_MAX_BYTES),
+                    proto::FETCH_MAX_ROWS,
+                );
+                (cursor, rows)
+            })
+            .await
+            .map_err(|error| format!("a read of the observation store failed: {error}"))?;
+            cursors.insert(fetch.cursor, cursor);
+            (rows, String::new())
+        }
+        Err(error) => (Vec::new(), error),
+    })
+}
+
+/// Whether a request's handler reads `table` of the observation store: the series the deployment
+/// exports at `/metrics` (`metrics`) on every listener, and every table on the admin socket
+/// (`admin`), which only the deployment's operator reaches.
+fn readable(table: &str, admin: bool) -> bool {
+    admin || table == "metrics"
+}
+
+pub(super) fn unexpected(command: &str, reports: Response) -> String {
+    format!("the engine responded {command} with {reports:?}")
+}
+
+/// Files the engine's frames until its request link ends, then ends what the link carried
+/// ([`end_link`]): `processes` stops the engine's process `engine` when the link ended without
+/// the engine's report that it stopped.
+///
+/// The read blocks: it ends with the link, when the engine closes it, when it breaks the request
+/// interface, or when the client shuts its socket down ([`EngineClient::detach`]).
+fn read_frames(
+    mut reader: Connection,
+    shared: &Shared,
+    stats: &StatsSink,
+    processes: &ProcessSocket,
+    engine: u64,
+) {
+    let mut artifact_transfer: Option<MediaReceiver> = None;
+    // The leading parts of each response that arrives in parts, by the command it answers.
+    let mut response_parts: HashMap<u64, Vec<u8>> = HashMap::new();
+    let ended = loop {
+        let (message, descriptors) = match reader.recv_next_with::<wire::FromEngine>() {
+            Ok(received) => received,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break "the engine's request link closed".to_owned();
+            }
+            Err(error) => break format!("the engine's request link failed: {error}"),
+        };
+        if let Err(refused) = handle_frame(
+            message.kind,
+            descriptors,
+            &mut artifact_transfer,
+            &mut response_parts,
+            shared,
+            stats,
+        ) {
+            break format!("the engine broke the request interface: {refused}");
+        }
+    };
+    // The link is read no more, whatever ended it: shut both of its directions, so an engine
+    // that still runs reads its front closed and its writes fail rather than wait on a link
+    // nobody reads, and a write of this client's that waits on a full socket returns.
+    reader.shutdown();
+    end_link(shared, &ended, processes, engine);
+    stats(Stats::Ended);
+}
+
+/// Processes one frame from the engine.
+///
+/// # Errors
+///
+/// Fails, with what the frame broke, when the frame breaks the request interface: the link then
+/// ends, and the engine with it.
+fn handle_frame(
+    kind: Option<from_engine::Kind>,
+    descriptors: Vec<std::os::fd::OwnedFd>,
+    artifact_transfer: &mut Option<MediaReceiver>,
+    response_parts: &mut HashMap<u64, Vec<u8>>,
+    shared: &Shared,
+    stats: &StatsSink,
+) -> Result<(), String> {
+    match kind {
+        Some(from_engine::Kind::ResponsePart(part)) => {
+            response_parts
+                .entry(part.id)
+                .or_default()
+                .extend_from_slice(&part.data);
+            Ok(())
+        }
+        Some(from_engine::Kind::ArtifactPart(part)) => {
+            append_artifact_part(artifact_transfer, &part)
+        }
+        Some(from_engine::Kind::Event(event)) => {
+            file_event_frame(shared, event, descriptors, artifact_transfer)
+        }
+        Some(from_engine::Kind::Accepted(accepted)) => {
+            file_accepted(shared, accepted);
+            Ok(())
+        }
+        Some(from_engine::Kind::Metrics(metrics)) => {
+            stats(Stats::Memory(metrics.memory));
+            stats(Stats::Weights(metrics.weights));
+            if metrics.schedule_refusals > 0 {
+                stats(Stats::RoutingRefusals(metrics.schedule_refusals));
+            }
+            Ok(())
+        }
+        Some(from_engine::Kind::Stats(report)) => {
+            forward_scheduler_stats(shared, stats, report);
+            Ok(())
+        }
+        Some(from_engine::Kind::State(state)) => apply_announced_state(shared, state),
+        Some(from_engine::Kind::Operated(mut operated)) => {
+            // A response that arrived in parts is its parts, then the rest the `Operated` holds.
+            if let Some(mut response) = response_parts.remove(&operated.id)
+                && let Some(wire::operated::Reports::HandledBytes(handled)) = &mut operated.reports
+            {
+                response.append(&mut handled.response);
+                handled.response = response;
+            }
+            deliver_operated(shared, operated);
+            Ok(())
+        }
+        None => Ok(()),
+    }
+}
+
+/// Appends one chunk of a remote artifact transfer.
+///
+/// # Errors
+///
+/// Fails when the chunk cannot be received.
+fn append_artifact_part(
+    artifact_transfer: &mut Option<MediaReceiver>,
+    part: &wire::MediaPart,
+) -> Result<(), String> {
+    let received = (|| -> std::io::Result<()> {
+        let transfer = match artifact_transfer.as_mut() {
+            Some(transfer) => transfer,
+            None => artifact_transfer.insert(MediaReceiver::new(part.size)?),
+        };
+        transfer.append(part.size, &part.data)
+    })();
+    received.map_err(|error| format!("receiving an artifact failed: {error}"))
+}
+
+/// Resolves any local or remote artifact media attached to `event` and files it.
+///
+/// # Errors
+///
+/// Fails when the parts of a remote artifact do not make it, or are not followed by its event.
+fn file_event_frame(
+    shared: &Shared,
+    event: wire::Event,
+    mut descriptors: Vec<std::os::fd::OwnedFd>,
+    artifact_transfer: &mut Option<MediaReceiver>,
+) -> Result<(), String> {
+    let media = match (&event.kind, artifact_transfer.take()) {
+        (Some(wire::event::Kind::Artifact(artifact)), Some(transfer)) => {
+            match transfer.finish(artifact.bytes) {
+                Ok(media) => Some(Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
+                Err(error) => return Err(format!("receiving an artifact failed: {error}")),
+            }
+        }
+        (Some(wire::event::Kind::Artifact(artifact)), None) => descriptors
+            .pop()
+            .and_then(|descriptor| {
+                MappedMedia::map(descriptor, artifact.bytes)
+                    .inspect_err(|error| {
+                        tracing::error!(%error, "an artifact does not map");
+                    })
+                    .ok()
+            })
+            .map(|media| Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
+        (_, Some(_)) => return Err("artifact parts were not followed by their event".to_owned()),
+        (_, None) => None,
+    };
+    match Event::from_wire(event, media) {
+        Ok((id, event)) => file(shared, id, event),
+        Err(error) => tracing::error!(%error, "the engine sent an unreadable event"),
+    }
+    Ok(())
+}
+
+/// Records the engine's acceptance of a submitted request.
+fn file_accepted(shared: &Shared, accepted: wire::Accepted) {
+    let mut requests = lock(&shared.requests);
+    if let Some(pending) = requests.pending.get_mut(&RequestId(accepted.request)) {
+        pending.scheduler = Some(accepted.scheduler);
+        if let Some(responder) = pending.accepted.take() {
+            let engine = RequestId(accepted.engine_request);
+            let _ = responder.send(Some((accepted.scheduler, engine)));
+        }
+    }
+}
+
+/// Forwards a scheduler's interval statistics snapshot to `stats`.
+fn forward_scheduler_stats(shared: &Shared, stats: &StatsSink, report: wire::Stats) {
+    match report.snapshot {
+        Some(snapshot) => stats(Stats::Scheduler {
+            epoch: shared.epoch,
+            scheduler: report.scheduler,
+            stats: Box::new(SchedulerStats::from(snapshot)),
+        }),
+        None => tracing::warn!(
+            scheduler = report.scheduler,
+            "the engine sent statistics without a snapshot"
+        ),
+    }
+}
+
+/// Applies an engine lifecycle announcement, and what it serves when the announcement describes
+/// it: the engine states its page seeds again whenever a generation's switch or rollback changes
+/// the numerics its pages are keyed by, so the recorded seeds follow the generation it serves.
+/// The engine states no cache segments after its start, so the ones it started with are kept.
+///
+/// # Errors
+///
+/// Fails on a state value the request interface does not define, and on a description that
+/// leaves out what the interface requires.
+fn apply_announced_state(shared: &Shared, state: wire::State) -> Result<(), String> {
+    if let Some(info) = state.info.clone() {
+        let mut stated = EngineInfo::try_from(info)
+            .map_err(|error| format!("the engine stated what it serves wrongly: {error}"))?;
+        let mut recorded = lock(&shared.info);
+        if stated.segments.is_empty() {
+            stated.segments = std::mem::take(&mut recorded.segments);
+        }
+        *recorded = stated;
+    }
+    let announced = match wire::EngineState::try_from(state.state) {
+        Ok(wire::EngineState::Starting) => EngineState::Starting,
+        Ok(wire::EngineState::Parked) => EngineState::Parked,
+        Ok(wire::EngineState::Serving) => EngineState::Serving,
+        Ok(wire::EngineState::Draining) => EngineState::Draining,
+        Ok(wire::EngineState::Stopped) => EngineState::Stopped,
+        Ok(wire::EngineState::Failed) => {
+            tracing::error!(error = %state.error, "the engine failed");
+            EngineState::Failed(state.error)
+        }
+        Ok(wire::EngineState::Unspecified) | Err(_) => {
+            return Err(format!(
+                "the engine announced the state {}, which the request interface does not define",
+                state.state
+            ));
+        }
+    };
+    shared.state.send_if_modified(|current| {
+        let changes = *current != announced;
+        if changes {
+            *current = announced;
+        }
+        changes
+    });
+    Ok(())
+}
+
+/// Completes the waiter for a command-response operation.
+fn deliver_operated(shared: &Shared, operated: wire::Operated) {
+    // When the reader takes a program's reply, which the updater's `program` phase then ends
+    // with: the engine logs when it left (`replied`).
+    if matches!(
+        operated.reports,
+        Some(wire::operated::Reports::ProgramApplied(_))
+    ) {
+        service::logging::phase("delivered", std::time::Instant::now());
+    }
+    if let Some(responder) = lock(&shared.responses).remove(&operated.id) {
+        let _ = responder.send(if operated.error.is_empty() {
+            Ok(operated.reports)
+        } else {
+            Err(operated.error)
+        });
+    }
+}
+
+/// Ends what the engine's request link carried once the link ended for the reason `ended`.
+///
+/// A link's end says only that the link went: an engine whose link closed, failed or broke the
+/// request interface may still run and compute its requests. Two facts prove that it computes
+/// nothing more: its own report that it stopped, stated before its link closed, and the end of
+/// its process, which the daemon's supervision reports as it responds to the stop this asks for
+/// through `processes` ([`ProcessSocket::stop`]). Only on one of them do the requests still in
+/// flight migrate, as lost (`MigrationCause::Loss`); a stop that fails leaves the end unproven,
+/// and each request ends with an error instead, answered once and computed nowhere else. A
+/// client that let go of the link itself ([`EngineClient::detach`]) leaves the engine running
+/// under the connection that supervises it, and its requests end with an error too.
+///
+/// The engine's state reads its end before the stop, so the hold sends the engine nothing more
+/// and whoever watches it begins to replace it meanwhile; the requests stay in flight until
+/// they are answered, so [`EngineClient::drained`] waits for their answer.
+fn end_link(shared: &Shared, ended: &str, processes: &ProcessSocket, engine: u64) {
+    let reported = *shared.state.borrow() == EngineState::Stopped;
+    let detached = shared.detached.load(Ordering::Acquire);
+    if !reported {
+        let state = if detached {
+            EngineState::Stopped
+        } else {
+            EngineState::Failed(ended.to_owned())
+        };
+        shared.state.send_if_modified(|current| {
+            // An engine that stated its failure keeps the reason it stated.
+            if matches!(current, EngineState::Failed(_)) {
+                return false;
+            }
+            *current = state;
+            true
+        });
+    }
+
+    // The table closes under the lock every registration takes: a request registered before
+    // this is answered below, and a later one is refused. A submission still awaiting its
+    // acceptance has it answered at once, with none.
+    {
+        let mut requests = lock(&shared.requests);
+        requests.closed = Some(ended.to_owned());
+        for pending in requests.pending.values_mut() {
+            if let Some(responder) = pending.accepted.take() {
+                let _ = responder.send(None);
+            }
+        }
+    }
+    // The state reads the end already, so a command registering its responder after this
+    // finds it there ([`EngineClient::ask`]).
+    lock(&shared.responses).clear();
+
+    let gone = if reported {
+        Ok(())
+    } else if detached {
+        Err(
+            "this daemon let go of the engine's link, and the engine runs on under the connection \
+             that supervises it"
+                .to_owned(),
+        )
+    } else {
+        stop_process(processes, engine, ended)
+    };
+
+    let pending: Vec<Pending> = lock(&shared.requests)
+        .pending
+        .drain()
+        .map(|(_, pending)| pending)
+        .collect();
+    shared.drained.notify_waiters();
+    for request in pending {
+        let event = match &gone {
+            Ok(()) => Event::Migratable {
+                cause: proto::request::MigrationCause::Loss,
+                denoised_steps: 0,
+                stored_layout: Vec::new(),
+                lend: None,
+            },
+            Err(unproven) => Event::Error {
+                message: format!(
+                    "the request's engine faulted and its end is not proven, so the request does \
+                     not migrate: {unproven}"
+                ),
+            },
+        };
+        let _ = request.events.send(event);
+    }
+    shared.ended.send_replace(Some(gone));
+}
+
+/// Stops engine process `engine`, whose request link ended for the reason `ended` without the
+/// engine's report that it stopped, through the daemon's supervision at `processes`, and returns
+/// once the supervision reported it gone.
+///
+/// # Errors
+///
+/// Fails, with why, when the stop does not report the process gone.
+fn stop_process(processes: &ProcessSocket, engine: u64, ended: &str) -> Result<(), String> {
+    tracing::warn!(
+        engine,
+        reason = ended,
+        "the engine's request link ended without its report that it stopped; stopping its process"
+    );
+    match processes.stop(ENGINE_GROUP, engine) {
+        Ok(()) => {
+            tracing::info!(
+                engine,
+                "the daemon stopped the engine's process; its requests migrate"
+            );
+            Ok(())
+        }
+        Err(error) => {
+            let error = format!("{error:#}");
+            tracing::error!(
+                engine,
+                %error,
+                "the engine's process was not stopped; its requests end without migrating"
+            );
+            Err(format!(
+                "its request link ended ({ended}) and its process was not stopped: {error}"
+            ))
+        }
+    }
+}
+
+/// Hands one event to its request's stream; a terminal event ends the
+/// request.
+fn file(shared: &Shared, id: RequestId, event: Event) {
+    let terminal = event.is_terminal();
+    let mut requests = lock(&shared.requests);
+    let Some(pending) = requests.pending.get_mut(&id) else {
+        return;
+    };
+    // The engine accepts a request before any of its scheduler's events; an
+    // event before the acceptance ended the request at submission.
+    if let Some(responder) = pending.accepted.take() {
+        let _ = responder.send(None);
+    }
+    let _ = pending.events.send(event);
+    if terminal {
+        requests.pending.remove(&id);
+        if requests.pending.is_empty() {
+            shared.drained.notify_waiters();
+        }
+    }
+}
+
+/// The events of one request this daemon takes ahead of its `Consumed` reports, which it states
+/// to every engine in its welcome (`wire::Welcome::event_window`): a request's events queue in its
+/// stream unboundedly, so the window bounds what a slow consumer leaves queued while giving
+/// speculative decoding enough credit headroom to never stall the scheduler on bursts.
+pub(crate) const EVENT_WINDOW: u32 = 256;
+
+/// The events a consumer takes between two `Consumed` reports while its request streams: half the
+/// window, so the engine always holds at least half a window of credit for a consumer that keeps
+/// up and never waits on a report. The end of a stream reports what was taken since the last
+/// report ([`EventStream::report_consumed`]). The window and this cadence are the request
+/// interface's flow control as this daemon runs it.
+const REPORT_EVERY: u64 = EVENT_WINDOW as u64 / 2;
+
+/// One request's events, as the engine sends them.
+///
+/// The stream reports to the engine how many events its consumer took, which
+/// lets the engine send more ([`EVENT_WINDOW`]). Dropping the stream before
+/// its terminal event cancels the request.
+pub struct EventStream {
+    /// The identity this connection gave the request, which its events and
+    /// commands carry here.
+    id: RequestId,
+    /// The engine's own identity of the request, which a takeover names and
+    /// its private cache pages are kept under; `None` for a request the
+    /// engine did not admit.
+    engine: Option<RequestId>,
+    events: mpsc::UnboundedReceiver<Event>,
+    /// The engine's connection.
+    shared: Arc<Shared>,
+    /// Events received, and the count last reported to the engine.
+    consumed: u64,
+    reported: u64,
+    /// Whether the request may still be cancelled: neither ended nor
+    /// cancelled.
+    open: bool,
+}
+
+impl EventStream {
+    /// Provenance of private cache pages when this request resumes elsewhere:
+    /// the epoch and the engine's identity of the request; `None` for a
+    /// request the engine did not admit, which computed no page.
+    pub fn cache_resume(&self) -> Option<proto::request::CacheResume> {
+        self.engine.map(|engine| proto::request::CacheResume {
+            epoch: self.epoch(),
+            request_id: engine.0,
+            num_computed_tokens: 0,
+        })
+    }
+
+    /// The epoch of the engine that feeds the stream.
+    pub fn epoch(&self) -> u64 {
+        self.shared.epoch
+    }
+
+    /// The identity this connection gave the request.
+    pub fn id(&self) -> RequestId {
+        self.id
+    }
+
+    /// The engine's own identity of the request, which the next image takes its
+    /// stream over by; `None` for a request the engine did not admit.
+    pub fn engine_id(&self) -> Option<RequestId> {
+        self.engine
+    }
+
+    /// The events its consumer took in all, as the engine counts them.
+    pub fn consumed(&self) -> u64 {
+        self.consumed
+    }
+
+    /// Gives the request's event stream up without cancelling the request:
+    /// the engine's next consumer takes it over from the position this one
+    /// reached.
+    pub fn hand_over(&mut self) {
+        self.open = false;
+    }
+
+    /// Receives the next event; `None` once the request ended.
+    pub async fn recv(&mut self) -> Option<Event> {
+        let event = self.events.recv().await;
+        match &event {
+            Some(event) => self.observe(event),
+            None => self.finish(),
+        }
+        event
+    }
+
+    /// Receives the next event if one is already buffered in the stream channel without blocking.
+    pub fn try_recv(&mut self) -> Option<Event> {
+        match self.events.try_recv() {
+            Ok(event) => {
+                self.observe(&event);
+                Some(event)
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                self.finish();
+                None
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+        }
+    }
+
+    /// Polls the next event, registering `cx`'s waker; the same stream
+    /// [`Self::recv`] offers.
+    ///
+    /// A response driven from a poll loop reads its request's events one at a
+    /// time this way: it must not hold a future across a pause.
+    pub fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Event>> {
+        let event = std::task::ready!(self.events.poll_recv(cx));
+        match &event {
+            Some(event) => self.observe(event),
+            None => self.finish(),
+        }
+        std::task::Poll::Ready(event)
+    }
+
+    /// Counts a received event, reports consumption to the engine, and
+    /// finishes the stream on a terminal event.
+    ///
+    /// The terminal event is one the consumer took, and the engine counts it
+    /// in the position a takeover replays from. Positions are reported
+    /// whether or not the request is still open: the engine owns the
+    /// request's retirement, and a position for a request it retired is a
+    /// command it ignores.
+    fn observe(&mut self, event: &Event) {
+        self.consumed += 1;
+        if event.is_terminal() {
+            self.finish();
+            return;
+        }
+        if self.consumed - self.reported >= REPORT_EVERY {
+            self.report_consumed();
+        }
+    }
+
+    /// Reports the position the consumer has reached, when it moved since the
+    /// last report.
+    ///
+    /// The window's turnover is the ordinary reason to report; the end of the
+    /// stream is the other one. A short request never turns the window over, and
+    /// an engine that keeps a request until its consumer has taken every event —
+    /// the forwarder whose join holds an epoch's shutdown, and a takeover's
+    /// replay — would wait for a report that only a long request ever sends.
+    fn report_consumed(&mut self) {
+        if self.consumed > self.reported {
+            self.shared.command(
+                self.id,
+                wire::command::Kind::Consumed(wire::Consumed {
+                    events: self.consumed,
+                }),
+            );
+            self.reported = self.consumed;
+        }
+    }
+
+    /// Cancels the request.
+    pub fn cancel(&mut self) {
+        self.cancel_at_consumed_prefix(StreamCancelCause::DroppedStream);
+    }
+
+    /// Closes generation after the tokens received: `DroppedStream` cancels
+    /// the request, `StopStringMatched` finishes it with `Stop`. Only the
+    /// first cancellation of an open request sends a command.
+    pub fn cancel_at_consumed_prefix(&mut self, cause: StreamCancelCause) {
+        if !std::mem::replace(&mut self.open, false) {
+            return;
+        }
+        let command = match cause {
+            StreamCancelCause::DroppedStream => wire::command::Kind::Cancel(wire::Cancel {}),
+            StreamCancelCause::StopStringMatched => wire::command::Kind::Stop(wire::StopRequest {}),
+        };
+        self.shared.command(self.id, command);
+    }
+
+    /// Ends the stream's request on its side.
+    fn finish(&mut self) {
+        self.open = false;
+        self.report_consumed();
+    }
+}
+
+impl Drop for EventStream {
+    /// Reports the position the consumer reached and cancels a request that has
+    /// not ended.
+    ///
+    /// The report goes out on the way out even though the request is about to be
+    /// cancelled: the engine's forwarder holds a request until its consumer has
+    /// taken what it sent, and a dropped stream is exactly the case where the
+    /// last position would otherwise never be stated.
+    fn drop(&mut self) {
+        self.report_consumed();
+        self.cancel();
+    }
+}
+
+
+#[cfg(test)]
+mod tests;
