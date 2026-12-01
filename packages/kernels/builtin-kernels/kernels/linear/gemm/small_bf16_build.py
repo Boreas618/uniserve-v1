@@ -16,23 +16,24 @@ SIGNATURE = {
 }
 
 KERNELS = {
-    "evoserve_gemv_bf16_m1_r1",
-    "evoserve_gemv_bf16_m1_r2",
-    "evoserve_gemv_bf16_m1_r4",
-    "evoserve_gemv_bf16_m4_r1",
-    "evoserve_gemv_bf16_m4_r2",
-    "evoserve_gemv_bf16_m4_r4",
-    "evoserve_gemv_bf16_m8_r1",
-    "evoserve_gemv_bf16_m8_r2",
-    "evoserve_gemv_bf16_m8_r4",
-    "evoserve_gemm_bf16_m16n8",
-    "evoserve_gemm_bf16_m16n16",
+    "evoserve_gemv_bf16_m1_r1": 4,
+    "evoserve_gemv_bf16_m1_r2": 4,
+    "evoserve_gemv_bf16_m1_r4": 4,
+    "evoserve_gemv_bf16_m4_r1": 4,
+    "evoserve_gemv_bf16_m4_r2": 4,
+    "evoserve_gemv_bf16_m4_r4": 4,
+    "evoserve_gemv_bf16_m8_r1": 4,
+    "evoserve_gemv_bf16_m8_r2": 4,
+    "evoserve_gemv_bf16_m8_r4": 4,
+    "evoserve_gemm_bf16_m8_kw8": 8,
+    "evoserve_gemm_bf16_m8_kw16": 16,
 }
 
 
 def compile(request):
     name = str(request.field("KERNEL"))
-    if name not in KERNELS:
+    warps = KERNELS.get(name)
+    if warps is None:
         raise ValueError(f"unknown small BF16 GEMM kernel: {name}")
     unit = cuda.Unit(
         source=request.package / "small_bf16.cu",
@@ -43,7 +44,7 @@ def compile(request):
         unit,
         cuda.Kernel(
             name=name,
-            warps=4,
+            warps=warps,
             signature=SIGNATURE,
             shared=0,
             pdl=True,
