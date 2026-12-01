@@ -313,7 +313,7 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
 #pragma unroll
     for (int j = 0; j < 8; j++) f[j] = __uint_as_float(u[j]);
     const int nv = min(8, ntok - c);
-    if (parts == 1) {
+    if ((int)gridDim.x <= ncell) {
       float* dst = p.acc + (size_t)(tok0 + c) * p.acc_stride + tile * 128 + r;
       if (p.tokscale) {
         const float4 s0 = *reinterpret_cast<const float4*>(p.tokscale + tok0 + c), s1 = *reinterpret_cast<const float4*>(p.tokscale + tok0 + c + 4);
@@ -500,6 +500,9 @@ struct LowP {
 };
 constexpr int LOW_THREADS = 256;
 
+// 32-lane coalesced warp reduction: one warp handles one (token, 128-row tile) item, so all 32 lanes
+// load consecutive float4s (512 B = 4 full cache lines per part) in fixed order, then emit both
+// lowop (rows 0..319) and inj (rows 320..323, lane 16 of tile 2) in one pass.
 __global__ void __launch_bounds__(LOW_THREADS, 1) k_lowop(const __grid_constant__ LowP p) {
 #if GDN_TARGET
   trace_start(p.tr);
@@ -507,85 +510,65 @@ __global__ void __launch_bounds__(LOW_THREADS, 1) k_lowop(const __grid_constant_
   pdl_wait(p.sy);
   trace_wait(p.tr);
   zero_slice(p.z);   // a write: after the wait
-  const int lane8 = threadIdx.x & 7;
-  const int grp = threadIdx.x >> 3;
-  const int ngrp = LOW_THREADS >> 3;
-  // Every 8-lane group shares `grp` and enters/exits each loop iteration uniformly.
-  const unsigned mask8 = 0xffu << (threadIdx.x & 24);
+
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+  const int nwarps_cta = LOW_THREADS >> 5;
   const int row_stride = p.split_tg * 128;
   const size_t cta_stride = (size_t)p.split_nw * row_stride;
+  const int nitem = p.T * 3;
+  const int wid_global = (int)blockIdx.x * nwarps_cta + warp;
+  const int stride_warps = (int)gridDim.x * nwarps_cta;
 
-  const int nitem = (HC_RANK / 8) * p.T;
-  const int i0 = (int)((long long)blockIdx.x * nitem / gridDim.x);
-  const int i1 = (int)((long long)(blockIdx.x + 1) * nitem / gridDim.x);
-  for (int i = i0 + grp; i < i1; i += ngrp) {
-    const int kb = i / p.T, t = i - kb * p.T;
-    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
-    float4 b = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (p.split_nsm > 0) {
-      const int r0 = kb * 8;
-      const int w = t / p.split_nw, tok = t - w * p.split_nw;
-      const int g = r0 / row_stride, rr = r0 - g * row_stride;
-      int cta0, parts;
-      splitk_cell(p.split_nsm, p.split_ngroup, p.split_nwin, g, w, cta0, parts);
-      const float* pb = p.part_buf + (size_t)cta0 * cta_stride + (size_t)tok * row_stride + rr;
-      for (int k = lane8; k < parts; k += 8) {
-        const float4 va = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride);
-        const float4 vb = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride + 4);
-        a.x += va.x; a.y += va.y; a.z += va.z; a.w += va.w;
-        b.x += vb.x; b.y += vb.y; b.z += vb.z; b.w += vb.w;
-      }
-#pragma unroll
-      for (int d = 4; d > 0; d >>= 1) {
-        a.x += __shfl_xor_sync(mask8, a.x, d, 8);
-        a.y += __shfl_xor_sync(mask8, a.y, d, 8);
-        a.z += __shfl_xor_sync(mask8, a.z, d, 8);
-        a.w += __shfl_xor_sync(mask8, a.w, d, 8);
-        b.x += __shfl_xor_sync(mask8, b.x, d, 8);
-        b.y += __shfl_xor_sync(mask8, b.y, d, 8);
-        b.z += __shfl_xor_sync(mask8, b.z, d, 8);
-        b.w += __shfl_xor_sync(mask8, b.w, d, 8);
-      }
-    } else if (lane8 == 0) {
-      const float* src = p.acc + (size_t)t * p.acc_stride + kb * 8;
-      a = *reinterpret_cast<const float4*>(src);
-      b = *reinterpret_cast<const float4*>(src + 4);
-    }
-    if (lane8 == 0) {
-      float f[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
-#pragma unroll
-      for (int j = 0; j < 8; j++) { const float x = f[j] * 0.25f; f[j] = x * sigmoid_fast(x); }
-      const int w = t / p.M, n = t - w * p.M;
-      *reinterpret_cast<uint4*>(p.lowop + (((size_t)w * (HC_RANK / 8) + kb) * p.M + n) * 16) = PACK8(f);
-    }
-  }
-
-  // Spread the T * 4 injection logits across all CTAs so every CTA finishes balanced.
-  const int t0 = (int)((long long)blockIdx.x * p.T / gridDim.x);
-  const int t1 = (int)((long long)(blockIdx.x + 1) * p.T / gridDim.x);
-  for (int t = t0 + grp; t < t1; t += ngrp) {
+  for (int item = wid_global; item < nitem; item += stride_warps) {
+    const int t = item / 3, tile = item - t * 3;
+    const int r0 = tile * 128 + lane * 4;
     float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (p.split_nsm > 0) {
-      const int w = t / p.split_nw, tok = t - w * p.split_nw;
-      const int g = HC_RANK / row_stride, rr = HC_RANK - g * row_stride;
-      int cta0, parts;
-      splitk_cell(p.split_nsm, p.split_ngroup, p.split_nwin, g, w, cta0, parts);
-      const float* pb = p.part_buf + (size_t)cta0 * cta_stride + (size_t)tok * row_stride + rr;
-      for (int k = lane8; k < parts; k += 8) {
-        const float4 v = *reinterpret_cast<const float4*>(pb + (size_t)k * cta_stride);
-        s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
-      }
+    if (r0 < DOWN_ROWS) {
+      if (p.split_nsm > 0) {
+        const int w = t / p.split_nw, tok = t - w * p.split_nw;
+        const int g = r0 / row_stride, rr = r0 - g * row_stride;
+        int cta0, parts;
+        splitk_cell(p.split_nsm, p.split_ngroup, p.split_nwin, g, w, cta0, parts);
+        const float* pb = p.part_buf + (size_t)cta0 * cta_stride + (size_t)tok * row_stride + rr;
+        // Exact 8-way accumulation order matching the prior 8-lane sub-warp XOR tree for 0-ULP bit-exact parity.
+        float4 a[8];
 #pragma unroll
-      for (int d = 4; d > 0; d >>= 1) {
-        s.x += __shfl_xor_sync(mask8, s.x, d, 8);
-        s.y += __shfl_xor_sync(mask8, s.y, d, 8);
-        s.z += __shfl_xor_sync(mask8, s.z, d, 8);
-        s.w += __shfl_xor_sync(mask8, s.w, d, 8);
+        for (int j = 0; j < 8; j++) a[j] = make_float4(0.f, 0.f, 0.f, 0.f);
+        int k = 0;
+        for (; k + 7 < parts; k += 8) {
+#pragma unroll
+          for (int j = 0; j < 8; j++) {
+            const float4 v = *reinterpret_cast<const float4*>(pb + (size_t)(k + j) * cta_stride);
+            a[j].x += v.x; a[j].y += v.y; a[j].z += v.z; a[j].w += v.w;
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < 8; j++) {
+          if (k + j < parts) {
+            const float4 v = *reinterpret_cast<const float4*>(pb + (size_t)(k + j) * cta_stride);
+            a[j].x += v.x; a[j].y += v.y; a[j].z += v.z; a[j].w += v.w;
+          }
+        }
+        auto add4 = [](float4 u, float4 v) { return make_float4(u.x + v.x, u.y + v.y, u.z + v.z, u.w + v.w); };
+        const float4 p0 = add4(a[0], a[4]), p1 = add4(a[1], a[5]), p2 = add4(a[2], a[6]), p3 = add4(a[3], a[7]);
+        const float4 q0 = add4(p0, p2), q1 = add4(p1, p3);
+        s = add4(q0, q1);
+      } else {
+        s = *reinterpret_cast<const float4*>(p.acc + (size_t)t * p.acc_stride + r0);
       }
-    } else if (lane8 == 0) {
-      s = *reinterpret_cast<const float4*>(p.acc + (size_t)t * p.acc_stride + HC_RANK);
     }
-    if (lane8 == 0) {
+    // Pair adjacent lanes (lane 2k and 2k+1) into 16-byte uint4 stores for lowop rows 0..319.
+    float f[4] = {s.x * 0.25f, s.y * 0.25f, s.z * 0.25f, s.w * 0.25f};
+#pragma unroll
+    for (int j = 0; j < 4; j++) f[j] = f[j] * sigmoid_fast(f[j]);
+    const uint32_t pk0 = pack_bf2(f[0], f[1]), pk1 = pack_bf2(f[2], f[3]);
+    const uint32_t hi0 = __shfl_xor_sync(0xffffffffu, pk0, 1);
+    const uint32_t hi1 = __shfl_xor_sync(0xffffffffu, pk1, 1);
+    if (r0 < HC_RANK && (lane & 1) == 0) {
+      const int kb = r0 >> 3;
+      const int w = t / p.M, n = t - w * p.M;
+      *reinterpret_cast<uint4*>(p.lowop + (((size_t)w * (HC_RANK / 8) + kb) * p.M + n) * 16) = make_uint4(pk0, pk1, hi0, hi1);
+    } else if (r0 == HC_RANK) {
       uint16_t* dst = p.inj + (size_t)t * p.inj_stride;
       dst[0] = f2bf(s.x);
       dst[1] = f2bf(s.y);
@@ -727,15 +710,28 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up(const __grid_constant__ Up
       __syncthreads();
     }
     if (threadIdx.x == 32) {
-      // this tile's x: 4 streams x 4 K columns, the token tile's tokens
-      const int wx = tok0 / p.NWx, nx0 = tok0 - wx * p.NWx, nwt = min(M, p.NWx);
-      mbar_expect_tx(xbar, 4 * nkb * nwt * 16);
-      for (int s = 0; s < 4; s++) {
-        if (nwt == p.NWx) {
-          bulk_g2s(xs + (s * nkb * nwt) * 16, p.xop + (((size_t)wx * 1280 + s * 320 + nkb * tile) * p.NWx) * 16, nkb * nwt * 16, xbar);
-        } else {
-          for (int kb = 0; kb < nkb; kb++)
-            bulk_g2s(xs + ((s * nkb + kb) * nwt) * 16, p.xop + (((size_t)wx * 1280 + s * 320 + nkb * tile + kb) * p.NWx + nx0) * 16, nwt * 16, xbar);
+      // this tile's x: 4 streams x nkb K columns, covering the token tile's tokens across 1 or more NWx windows
+      const int wx = tok0 / p.NWx, nx0 = tok0 - wx * p.NWx;
+      if (p.NWx < M) {
+        const int nw_tile = (ntok + p.NWx - 1) / p.NWx;
+        mbar_expect_tx(xbar, 4 * nw_tile * nkb * p.NWx * 16);
+        for (int s = 0; s < 4; s++) {
+          for (int dw = 0; dw < nw_tile; dw++) {
+            bulk_g2s(xs + ((s * nw_tile + dw) * nkb * p.NWx) * 16,
+                     p.xop + (((size_t)(wx + dw) * 1280 + s * 320 + nkb * tile) * p.NWx) * 16,
+                     nkb * p.NWx * 16, xbar);
+          }
+        }
+      } else {
+        const int nwt = M;
+        mbar_expect_tx(xbar, 4 * nkb * nwt * 16);
+        for (int s = 0; s < 4; s++) {
+          if (nwt == p.NWx) {
+            bulk_g2s(xs + (s * nkb * nwt) * 16, p.xop + (((size_t)wx * 1280 + s * 320 + nkb * tile) * p.NWx) * 16, nkb * nwt * 16, xbar);
+          } else {
+            for (int kb = 0; kb < nkb; kb++)
+              bulk_g2s(xs + ((s * nkb + kb) * nwt) * 16, p.xop + (((size_t)wx * 1280 + s * 320 + nkb * tile + kb) * p.NWx + nx0) * 16, nwt * 16, xbar);
+          }
         }
       }
     }
@@ -774,7 +770,10 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up(const __grid_constant__ Up
     const int rpq = M / 4;
     const int n = lane < rpq ? q * rpq + lane : M;
     if (q * rpq < ntok) {   // whole warps only: the TMEM loads are warp-wide instructions
-      const int nwt = min(M, p.NWx);
+      const int nw_tile = p.NWx < M ? (ntok + p.NWx - 1) / p.NWx : 1;
+      const int nc = min(n, ntok - 1);
+      const int dw = p.NWx < M ? (nc / p.NWx) : 0;
+      const int rn = p.NWx < M ? (nc - dw * p.NWx) : min(n, M - 1);
 #pragma unroll 1
       for (int kbi = half; kbi < nkb; kbi += 2) {
         uint32_t g[4][8];
@@ -784,7 +783,10 @@ __global__ void __launch_bounds__(UP_THREADS, 1) k_up(const __grid_constant__ Up
         float acc8[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int s = 0; s < 4; s++) {
-          const uint4 xv = *reinterpret_cast<const uint4*>(xs + ((size_t)(s * nkb + kbi) * nwt + min(n, nwt - 1)) * 16);
+          const size_t xidx = p.NWx < M
+              ? (((size_t)(s * nw_tile + dw) * nkb + kbi) * p.NWx + rn)
+              : (((size_t)(s * nkb + kbi) * M + rn));
+          const uint4 xv = *reinterpret_cast<const uint4*>(xs + xidx * 16);
           float x[8];
           UNPACK8(xv, x);
 #pragma unroll
@@ -926,7 +928,11 @@ __device__ __forceinline__ void mma_tf32(float (&d)[4], float a0, float a1, floa
         "r"(__float_as_uint(b0)), "r"(__float_as_uint(b1)));
 }
 
-__global__ void __launch_bounds__(GD_THREADS, 1) k_gdn(const __grid_constant__ GdnP p) {
+// Templated on WriteMatrices so the span > 1 verification path releases the 64 state registers
+// (R0/R1) immediately after the TF32 MMA loop, halving register usage and allowing 2 CTAs/SM
+// (2 x 95 KB <= 228 KB SMEM on SM100) for 2x HBM/TMA concurrency.
+template <bool WriteMatrices>
+__global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const __grid_constant__ GdnP p) {
 #if GDN_TARGET
   extern __shared__ __align__(128) uint8_t gsm[];
   __shared__ uint64_t bar[2];   // [0] state, conv window, taps; [1] what comes from the in-projection
@@ -942,10 +948,8 @@ __global__ void __launch_bounds__(GD_THREADS, 1) k_gdn(const __grid_constant__ G
   const int nunit = p.B * VH;
   // channel segment s (0 q, 1 k, 2 v) of unit u starts at channel
   auto seg0 = [&](int u, int s) { const int hv = u % VH; return s == 0 ? (hv / 3) * HD : s == 1 ? KH * HD + (hv / 3) * HD : 2 * KH * HD + hv * HD; };
-  // warp 0, a copy per lane. Part A (14 copies): the source state in two halves, the conv window's 3 rows x 3 segments,
-  // the taps' 3 segments.
-  // A request that starts from a zero state has its state and window zeroed by the warp instead; the stores are
-  // ordered before lane 0's arrival on the barrier by the warp's synchronization.
+  // warp 0, a copy per lane. Part A (13 copies): the 64 KB source state in one bulk copy, the conv window's
+  // 3 rows x 3 segments, the taps' 3 segments.
   auto issue_a = [&](int u) {
     const int b = u / VH, hv = u - b * VH;
     const Source src = request_source(p.st, b);
@@ -957,14 +961,13 @@ __global__ void __launch_bounds__(GD_THREADS, 1) k_gdn(const __grid_constant__ G
     __syncwarp();
     if (lane == 0) mbar_expect_tx(&bar[0], (src.matrices ? GD_STATE + 9 * 256 : 0) + 3 * 2048);
     __syncwarp();
-    if (lane < 2) {
-      if (src.matrices) bulk_g2s(sst + lane * (GD_STATE / 2), src.matrices + (size_t)hv * GD_STATE + lane * (GD_STATE / 2), GD_STATE / 2, &bar[0]);
-    } else if (lane < 11) {
-      // window row j (0 the oldest) of the segment's channels
-      const int j = (lane - 2) / 3, s3 = (lane - 2) % 3;
+    if (lane == 0) {
+      if (src.matrices) bulk_g2s(sst, src.matrices + (size_t)hv * GD_STATE, GD_STATE, &bar[0]);
+    } else if (lane >= 1 && lane < 10) {
+      const int j = (lane - 1) / 3, s3 = (lane - 1) % 3;
       if (src.window) bulk_g2s(sin + GD_CS + (j * 384 + s3 * 128) * 2, src.window + ((size_t)j * CONV_DIM + seg0(u, s3)) * 2, 256, &bar[0]);
-    } else if (lane < 14) {
-      const int s3 = lane - 11;
+    } else if (lane >= 10 && lane < 13) {
+      const int s3 = lane - 10;
       bulk_g2s(sin + GD_W + s3 * 2048, p.conv1d + (size_t)seg0(u, s3) * 4, 2048, &bar[0]);
     }
   };
@@ -988,14 +991,11 @@ __global__ void __launch_bounds__(GD_THREADS, 1) k_gdn(const __grid_constant__ G
   const int u0 = blockIdx.x;
   if (tid == 0) { mbar_init(&bar[0], 1); mbar_init(&bar[1], 1); fence_mbar_init(); }
   __syncthreads();
-  // Before the wait only parameters: the first unit's taps on their way into L2 (part A copies them once the wait has
-  // made the request's pages, lengths and states readable) and the gated norm's weight of this thread's two elements.
+  // Before the wait only parameters: the first unit's taps on their way into L2 and the gated norm's weight.
   if (warp == 0 && u0 < nunit && lane < 3) bulk_prefetch_l2(p.conv1d + (size_t)seg0(u0, lane) * 4, 2048);
   const float gw = p.gnorm[tid & 127];
   pdl_wait(p.sy);
   trace_wait(p.tr);
-  // Every read of the step and every write follow the wait: the first unit's copies (the request's pages and
-  // lengths, its states, the in-projection sums), then the clearing.
   if (warp == 0 && u0 < nunit) { issue_a(u0); issue_b(u0); }
   if (tid == 0 && blockIdx.x == 0) *p.snap_next = 0;
   zero_slice(p.z);
@@ -1070,22 +1070,17 @@ __global__ void __launch_bounds__(GD_THREADS, 1) k_gdn(const __grid_constant__ G
     float o4[4];
     {
       const float4 kd = *reinterpret_cast<const float4*>(tl + rl * 8), qd = *reinterpret_cast<const float4*>(tl + rl * 8 + 4);
-      float G[4][8];
-#pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const float4 x0 = *reinterpret_cast<const float4*>(tl + 128 + j * 8), x1 = *reinterpret_cast<const float4*>(tl + 128 + j * 8 + 4);
-        G[j][0] = x0.x; G[j][1] = x0.y; G[j][2] = x0.z; G[j][3] = x0.w; G[j][4] = x1.x; G[j][5] = x1.y; G[j][6] = x1.z; G[j][7] = x1.w;
-      }
+      const float* Gm = tl + 128;   // read 4x8 Gram entries directly from SMEM (saves 32 registers)
       float sk[4], sq[4];
 #pragma unroll
       for (int t = 0; t < 4; t++) {
-        sk[t] = rsqrtf(G[t][t] + 1e-6f);
-        sq[t] = rsqrtf(tl[128 + (4 + t) * 9] + 1e-6f) * 0.088388347648318447f;   // 128^-0.5
+        sk[t] = rsqrtf(Gm[t * 9] + 1e-6f);
+        sq[t] = rsqrtf(Gm[(4 + t) * 9] + 1e-6f) * 0.088388347648318447f;   // 128^-0.5
       }
       const float a_[4] = {kd.x * sk[0], kd.y * sk[1], kd.z * sk[2], kd.w * sk[3]};
       const float b_[4] = {qd.x * sq[0], qd.y * sq[1], qd.z * sq[2], qd.w * sq[3]};
       // the normalized keys for k_snap: warp w writes token w % 4, columns 64 (w / 4) + 2 lane, + 1: whole lines
-      {
+      if constexpr (!WriteMatrices) {
         const int t = warp & 3, col = 64 * (warp >> 2) + 2 * lane;
         const float2 kr = *reinterpret_cast<const float2*>(vec + t * HD + col);
         *reinterpret_cast<float2*>(p.snk + ((size_t)u * 4 + t) * HD + col) = make_float2(kr.x * sk[t], kr.y * sk[t]);
@@ -1104,7 +1099,7 @@ __global__ void __launch_bounds__(GD_THREADS, 1) k_gdn(const __grid_constant__ G
           float r = 1.f;
 #pragma unroll
           for (int i = j + 1; i <= t; i++) r *= gd[i];
-          s_ -= r * (G[j][t] * sk[j] * sk[t]) * d[j];
+          s_ -= r * (Gm[j * 8 + t] * sk[j] * sk[t]) * d[j];
         }
         d[t] = be[t] * s_;
         float o = Gt * b_[t];
@@ -1113,34 +1108,35 @@ __global__ void __launch_bounds__(GD_THREADS, 1) k_gdn(const __grid_constant__ G
           float r = 1.f;
 #pragma unroll
           for (int i = j + 1; i <= t; i++) r *= gd[i];
-          o += r * (G[j][4 + t] * sk[j] * sq[t]) * d[j];
+          o += r * (Gm[j * 8 + 4 + t] * sk[j] * sq[t]) * d[j];
         }
         o4[t] = bfr(o);
         if (c4 < 2) os[t * HD + myrow] = o4[t];
       }
-      // the rows' updates for k_snap: 16 lanes, 16 rows, two whole lines
-      if (c4 < 2) *reinterpret_cast<float4*>(p.ddl + ((size_t)u * HD + myrow) * 4) = make_float4(d[0], d[1], d[2], d[3]);
-      if (p.write_matrices && p.st.matrix_pages[b] >= 0) {   // a padding request keeps nothing
-        // S1 = decay(0) S0 + delta(0) k(0)^T on the warp's rows g and g + 8, columns 16 m + 4 c4 .. + 3 as the lane
-        // holds them; lanes 4 g and 4 g + 1 hold the two rows' deltas.
-        const Dests ds = request_dests(p.st, p.st.matrix_pages, p.st.matrix_checkpoint_pages, p.st.matrix_token_pages, b, 1);
-        const float d_g = __shfl_sync(0xffffffffu, d[0], 4 * g), d_g8 = __shfl_sync(0xffffffffu, d[0], 4 * g + 1);
-        uint8_t* const mbase = reinterpret_cast<uint8_t*>(const_cast<void*>(p.st.matrices));
-        const int64_t pages[3] = {ds.tok[0], ds.check_t == 0 ? ds.check : -1, ds.live};
+      if constexpr (!WriteMatrices) {
+        // the rows' updates for k_snap: 16 lanes, 16 rows, two whole lines
+        if (c4 < 2) *reinterpret_cast<float4*>(p.ddl + ((size_t)u * HD + myrow) * 4) = make_float4(d[0], d[1], d[2], d[3]);
+      } else {
+        if (p.st.matrix_pages[b] >= 0) {   // a padding request keeps nothing
+          const Dests ds = request_dests(p.st, p.st.matrix_pages, p.st.matrix_checkpoint_pages, p.st.matrix_token_pages, b, 1);
+          const float d_g = __shfl_sync(0xffffffffu, d[0], 4 * g), d_g8 = __shfl_sync(0xffffffffu, d[0], 4 * g + 1);
+          uint8_t* const mbase = reinterpret_cast<uint8_t*>(const_cast<void*>(p.st.matrices));
+          const int64_t pages[3] = {ds.tok[0], ds.check_t == 0 ? ds.check : -1, ds.live};
 #pragma unroll
-        for (int m = 0; m < 8; m++) {
-          const float4 kn = *reinterpret_cast<const float4*>(vec + 16 * m + 4 * c4);
-          const float4 r0 = make_float4(gd[0] * R0[m].x + d_g * kn.x * sk[0], gd[0] * R0[m].y + d_g * kn.y * sk[0],
-                                        gd[0] * R0[m].z + d_g * kn.z * sk[0], gd[0] * R0[m].w + d_g * kn.w * sk[0]);
-          const float4 r1 = make_float4(gd[0] * R1[m].x + d_g8 * kn.x * sk[0], gd[0] * R1[m].y + d_g8 * kn.y * sk[0],
-                                        gd[0] * R1[m].z + d_g8 * kn.z * sk[0], gd[0] * R1[m].w + d_g8 * kn.w * sk[0]);
-          const size_t col = ((size_t)hv * HD * HD + (size_t)(16 * warp + g) * HD + 16 * m + 4 * c4) * 4;
+          for (int m = 0; m < 8; m++) {
+            const float4 kn = *reinterpret_cast<const float4*>(vec + 16 * m + 4 * c4);
+            const float4 r0 = make_float4(gd[0] * R0[m].x + d_g * kn.x * sk[0], gd[0] * R0[m].y + d_g * kn.y * sk[0],
+                                          gd[0] * R0[m].z + d_g * kn.z * sk[0], gd[0] * R0[m].w + d_g * kn.w * sk[0]);
+            const float4 r1 = make_float4(gd[0] * R1[m].x + d_g8 * kn.x * sk[0], gd[0] * R1[m].y + d_g8 * kn.y * sk[0],
+                                          gd[0] * R1[m].z + d_g8 * kn.z * sk[0], gd[0] * R1[m].w + d_g8 * kn.w * sk[0]);
+            const size_t col = ((size_t)hv * HD * HD + (size_t)(16 * warp + g) * HD + 16 * m + 4 * c4) * 4;
 #pragma unroll
-          for (int i = 0; i < 3; i++) {
-            if (pages[i] < 0) continue;
-            float* dst = reinterpret_cast<float*>(mbase + pages[i] + col);
-            asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(dst), "f"(r0.x), "f"(r0.y), "f"(r0.z), "f"(r0.w) : "memory");
-            asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(dst + 8 * HD), "f"(r1.x), "f"(r1.y), "f"(r1.z), "f"(r1.w) : "memory");
+            for (int i = 0; i < 3; i++) {
+              if (pages[i] < 0) continue;
+              float* dst = reinterpret_cast<float*>(mbase + pages[i] + col);
+              asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(dst), "f"(r0.x), "f"(r0.y), "f"(r0.z), "f"(r0.w) : "memory");
+              asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(dst + 8 * HD), "f"(r1.x), "f"(r1.y), "f"(r1.z), "f"(r1.w) : "memory");
+            }
           }
         }
       }
@@ -1193,23 +1189,35 @@ struct SnapP {
   int matrices;                  // write the matrices too (else k_gdn wrote them)
   Trace tr;
 };
-constexpr int SNAP_MAXW = 8, SNAP_CLAIM = 4;   // chunks a warp claims at a time
+constexpr int SNAP_MAXW = 8, SNAP_CLAIM = 2;   // chunks a warp claims at a time (finer tail balance)
 #ifndef SNAP_RB
-#define SNAP_RB 2   // rows loaded together
+#define SNAP_RB 4   // rows loaded together (2 KB contiguous burst per warp)
 #endif
 __device__ __forceinline__ void st_cs_f4(float* p, const float4& v) {
   asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};" :: "l"(p), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w) : "memory");
 }
 
+// Per-warp uniform chunk metadata kept in shared memory.
+struct SnapWarpMeta {
+  const float* src;
+  float* dtok[SPAN_MAX];
+  float* dcheck;
+  float* dlive;
+  float dec[SPAN_MAX];
+  int check_t;
+  int fast4;
+  int skip;
+};
 
 __global__ void __launch_bounds__(SNAP_MAXW * 32, 1) k_snap(const __grid_constant__ SnapP p) {
 #if GDN_TARGET
+  __shared__ SnapWarpMeta wmeta[SNAP_MAXW];
   trace_start(p.tr);
   // In the chain the next stage stages its weights beside this kernel; what this kernel reads is complete once its
   // predecessor is (a no-op when it is launched without programmatic dependence).
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   asm volatile("griddepcontrol.wait;" ::: "memory");
-  const int lane = threadIdx.x & 31, span = p.span;
+  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, span = p.span;
   trace_wait(p.tr);
   // the windows: an item is 4 channels of a request
   {
@@ -1249,16 +1257,12 @@ __global__ void __launch_bounds__(SNAP_MAXW * 32, 1) k_snap(const __grid_constan
       if (d.live >= 0) put(d.live, span - 1);
     }
   }
-  // The matrices. The chunks are claimed from a shared counter, a few at a time per warp: this kernel has no
-  // tensor memory to keep its CTAs one to an SM, the scheduler may put several on one SM and none on another, and
-  // with fixed shares the SMs that got several would finish long after the rest.
+  // The matrices. Chunks of 16 rows are claimed dynamically per warp from a shared counter.
   uint8_t* const mbase = reinterpret_cast<uint8_t*>(const_cast<void*>(p.st.matrices));
   const int nchunk = p.matrices ? p.B * VH * (HD / 16) : 0;
+  SnapWarpMeta& wm = wmeta[warp];
   int cu = -1;
-  bool skip = false;
-  float4 kk[SPAN_MAX]; float dec[SPAN_MAX];
-  const float* src = nullptr;
-  float* dtok[SPAN_MAX]; float* dcheck = nullptr; float* dlive = nullptr; int check_t = -1;
+  float4 kk[SPAN_MAX];
   // the source rows of chunk c, or null for a zero state or a padding request
   auto chunk_src = [&](int c) -> const char* {
     const int u = c / (HD / 16), r = (c - u * (HD / 16)) * 16, b = u / VH, hv = u - b * VH;
@@ -1274,62 +1278,105 @@ __global__ void __launch_bounds__(SNAP_MAXW * 32, 1) k_snap(const __grid_constan
     if (cl >= (uint32_t)nchunk) break;
     const int c1 = min((int)cl + SNAP_CLAIM, nchunk);
 #pragma unroll 1
-  for (int c = (int)cl; c < c1; c++) {
-    const int u = c / (HD / 16), r0 = (c - u * (HD / 16)) * 16;
-    if (u != cu) {
-      cu = u;
-      const int b = u / VH, hv = u - b * VH;
-      skip = p.st.matrix_pages[b] < 0;   // a padding request keeps nothing
-      if (!skip) {
-        const Source s = request_source(p.st, b);
-        const Dests d = request_dests(p.st, p.st.matrix_pages, p.st.matrix_checkpoint_pages, p.st.matrix_token_pages, b, span);
-        const float4 d4 = *reinterpret_cast<const float4*>(p.dscal + (size_t)u * 8);
+    for (int c = (int)cl; c < c1; c++) {
+      const int u = c / (HD / 16), r0 = (c - u * (HD / 16)) * 16;
+      if (u != cu) {
+        cu = u;
+        const int b = u / VH, hv = u - b * VH;
+        if (lane == 0) {
+          const bool skip = p.st.matrix_pages[b] < 0;
+          wm.skip = skip ? 1 : 0;
+          if (!skip) {
+            const Source s = request_source(p.st, b);
+            const Dests d = request_dests(p.st, p.st.matrix_pages, p.st.matrix_checkpoint_pages, p.st.matrix_token_pages, b, span);
+            const float4 d4 = *reinterpret_cast<const float4*>(p.dscal + (size_t)u * 8);
+            wm.dec[0] = d4.x; wm.dec[1] = d4.y; wm.dec[2] = d4.z; wm.dec[3] = d4.w;
+            const size_t head_off = (size_t)hv * HD * HD * 4;
+            wm.src = s.matrices ? reinterpret_cast<const float*>(s.matrices + head_off) : nullptr;
 #pragma unroll
-        for (int t = 0; t < SPAN_MAX; t++) kk[t] = *reinterpret_cast<const float4*>(p.snk + ((size_t)u * SPAN_MAX + t) * HD + 4 * lane);
-        dec[0] = d4.x; dec[1] = d4.y; dec[2] = d4.z; dec[3] = d4.w;
-        const size_t off = ((size_t)hv * HD * HD + 4 * lane) * 4;
-        src = s.matrices ? reinterpret_cast<const float*>(s.matrices + off) : nullptr;
-#pragma unroll
-        for (int t = 0; t < SPAN_MAX; t++) dtok[t] = d.tok[t] >= 0 ? reinterpret_cast<float*>(mbase + d.tok[t] + off) : nullptr;
-        check_t = d.check_t;
-        dcheck = d.check >= 0 ? reinterpret_cast<float*>(mbase + d.check + off) : nullptr;
-        dlive = d.live >= 0 ? reinterpret_cast<float*>(mbase + d.live + off) : nullptr;
-      }
-    }
-    if (skip) continue;
-    // this warp's next chunk: its 16 source rows (64 lines) on their way into L2 while this one is worked on
-    if (c + 1 < c1) {
-      const char* s2 = chunk_src(c + 1);
-      if (s2) {
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(s2 + lane * 256) : "memory");
-        asm volatile("prefetch.global.L2 [%0];" :: "l"(s2 + lane * 256 + 128) : "memory");
-      }
-    }
-    // A few rows at a time: this kernel shares its SM with whatever the chain runs there (up to three kernels around
-    // the experts), and what an SM can hold is bounded by registers: 64 threads at well under 100 registers each.
-    const float4 d = *reinterpret_cast<const float4*>(p.ddl + ((size_t)u * HD + r0 + (lane & 15)) * 4);
-#pragma unroll 1
-    for (int j0 = 0; j0 < 16; j0 += SNAP_RB) {
-      float4 st[SNAP_RB];
-#pragma unroll
-      for (int j = 0; j < SNAP_RB; j++) st[j] = src ? *reinterpret_cast<const float4*>(src + (size_t)(r0 + j0 + j) * HD) : make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-      for (int j = 0; j < SNAP_RB; j++) {
-        const size_t row = (size_t)(r0 + j0 + j) * HD;
-        const float dt[4] = {__shfl_sync(0xffffffffu, d.x, j0 + j), __shfl_sync(0xffffffffu, d.y, j0 + j), __shfl_sync(0xffffffffu, d.z, j0 + j), __shfl_sync(0xffffffffu, d.w, j0 + j)};
-#pragma unroll
-        for (int t = 0; t < SPAN_MAX; t++) {
-          if (t < span) {
-            st[j].x = fmaf(dt[t], kk[t].x, dec[t] * st[j].x); st[j].y = fmaf(dt[t], kk[t].y, dec[t] * st[j].y);
-            st[j].z = fmaf(dt[t], kk[t].z, dec[t] * st[j].z); st[j].w = fmaf(dt[t], kk[t].w, dec[t] * st[j].w);
-            if (dtok[t]) st_cs_f4(dtok[t] + row, st[j]);
-            if (t == check_t) st_cs_f4(dcheck + row, st[j]);
+            for (int t = 0; t < SPAN_MAX; t++) wm.dtok[t] = d.tok[t] >= 0 ? reinterpret_cast<float*>(mbase + d.tok[t] + head_off) : nullptr;
+            wm.check_t = d.check_t;
+            wm.dcheck = d.check >= 0 ? reinterpret_cast<float*>(mbase + d.check + head_off) : nullptr;
+            wm.dlive = d.live >= 0 ? reinterpret_cast<float*>(mbase + d.live + head_off) : nullptr;
+            wm.fast4 = (span == 4 && wm.dtok[0] && wm.dtok[1] && wm.dtok[2] && wm.dtok[3] && !wm.dcheck && !wm.dlive) ? 1 : 0;
           }
         }
-        if (dlive) st_cs_f4(dlive + row, st[j]);
+        __syncwarp();
+        if (!wm.skip) {
+#pragma unroll
+          for (int t = 0; t < SPAN_MAX; t++) kk[t] = *reinterpret_cast<const float4*>(p.snk + ((size_t)u * SPAN_MAX + t) * HD + 4 * lane);
+        }
+      }
+      if (wm.skip) continue;
+      if (c + 1 < c1) {
+        const char* s2 = chunk_src(c + 1);
+        if (s2) {
+          asm volatile("prefetch.global.L2 [%0];" :: "l"(s2 + lane * 256) : "memory");
+          asm volatile("prefetch.global.L2 [%0];" :: "l"(s2 + lane * 256 + 128) : "memory");
+        }
+      }
+      const float4 d = *reinterpret_cast<const float4*>(p.ddl + ((size_t)u * HD + r0 + (lane & 15)) * 4);
+      const float* const src_l = wm.src ? wm.src + 4 * lane : nullptr;
+      if (wm.fast4) {
+        // Common verification path (span=4, live_last, no checkpoint): load 4 source rows up front, then
+        // stream 4 consecutive rows (2 KB contiguous burst) to each position's page in order t=0..3.
+#pragma unroll 1
+        for (int j0 = 0; j0 < 16; j0 += SNAP_RB) {
+          float4 st[SNAP_RB];
+#pragma unroll
+          for (int j = 0; j < SNAP_RB; j++)
+            st[j] = src_l ? *reinterpret_cast<const float4*>(src_l + (size_t)(r0 + j0 + j) * HD) : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+          for (int t = 0; t < 4; t++) {
+            const float dec_t = wm.dec[t];
+            float* const dst_t = wm.dtok[t] + 4 * lane;
+            const float dt_src = t == 0 ? d.x : t == 1 ? d.y : t == 2 ? d.z : d.w;
+#pragma unroll
+            for (int j = 0; j < SNAP_RB; j++) {
+              const float dt = __shfl_sync(0xffffffffu, dt_src, j0 + j);
+              st[j].x = fmaf(dt, kk[t].x, dec_t * st[j].x);
+              st[j].y = fmaf(dt, kk[t].y, dec_t * st[j].y);
+              st[j].z = fmaf(dt, kk[t].z, dec_t * st[j].z);
+              st[j].w = fmaf(dt, kk[t].w, dec_t * st[j].w);
+              st_cs_f4(dst_t + (size_t)(r0 + j0 + j) * HD, st[j]);
+            }
+          }
+        }
+      } else {
+#pragma unroll 1
+        for (int j0 = 0; j0 < 16; j0 += SNAP_RB) {
+          float4 st[SNAP_RB];
+#pragma unroll
+          for (int j = 0; j < SNAP_RB; j++)
+            st[j] = src_l ? *reinterpret_cast<const float4*>(src_l + (size_t)(r0 + j0 + j) * HD) : make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+          for (int t = 0; t < SPAN_MAX; t++) {
+            if (t < span) {
+              const float dec_t = wm.dec[t];
+              float* const dtok_t = wm.dtok[t] ? wm.dtok[t] + 4 * lane : nullptr;
+              float* const dchk_t = (t == wm.check_t && wm.dcheck) ? wm.dcheck + 4 * lane : nullptr;
+              const float dt_src = t == 0 ? d.x : t == 1 ? d.y : t == 2 ? d.z : d.w;
+#pragma unroll
+              for (int j = 0; j < SNAP_RB; j++) {
+                const float dt = __shfl_sync(0xffffffffu, dt_src, j0 + j);
+                const size_t row = (size_t)(r0 + j0 + j) * HD;
+                st[j].x = fmaf(dt, kk[t].x, dec_t * st[j].x);
+                st[j].y = fmaf(dt, kk[t].y, dec_t * st[j].y);
+                st[j].z = fmaf(dt, kk[t].z, dec_t * st[j].z);
+                st[j].w = fmaf(dt, kk[t].w, dec_t * st[j].w);
+                if (dtok_t) st_cs_f4(dtok_t + row, st[j]);
+                if (dchk_t) st_cs_f4(dchk_t + row, st[j]);
+              }
+            }
+          }
+          if (wm.dlive) {
+            float* const dlive_l = wm.dlive + 4 * lane;
+#pragma unroll
+            for (int j = 0; j < SNAP_RB; j++) st_cs_f4(dlive_l + (size_t)(r0 + j0 + j) * HD, st[j]);
+          }
+        }
       }
     }
-  }
   }
   trace_end(p.tr);
 #endif
@@ -1377,7 +1424,13 @@ __device__ __forceinline__ uint4 ld_volatile_v4(const void* p) {
   return v;
 }
 
-__global__ void __launch_bounds__(AR_THREADS, 1) k_allreduce(const __grid_constant__ ArP p) {
+__device__ __forceinline__ uint32_t sum4_bf16x2(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+  const float lo = ((bf_lo(w0) + bf_lo(w1)) + bf_lo(w2)) + bf_lo(w3);
+  const float hi = ((bf_hi(w0) + bf_hi(w1)) + bf_hi(w2)) + bf_hi(w3);
+  return pack_bf2(lo, hi);
+}
+
+__device__ __forceinline__ void allreduce_body(const ArP& p) {
 #if GDN_TARGET
   trace_start(p.tr);
   pdl_launch(p.sy);
@@ -1462,11 +1515,11 @@ __global__ void __launch_bounds__(AR_THREADS, 1) k_allreduce(const __grid_consta
         while (has_sentinel(w[g])) w[g] = ld_volatile_v4(slot);
         *reinterpret_cast<uint4*>(slot) = arm;
       }
-      float f0[8], f1[8], f2[8], f3[8], o[8];
-      UNPACK8(w[0], f0); UNPACK8(w[1], f1); UNPACK8(w[2], f2); UNPACK8(w[3], f3);
-#pragma unroll
-      for (int j = 0; j < 8; j++) o[j] = ((f0[j] + f1[j]) + f2[j]) + f3[j];
-      res = PACK8(o);
+      res = make_uint4(
+          sum4_bf16x2(w[0].x, w[1].x, w[2].x, w[3].x),
+          sum4_bf16x2(w[0].y, w[1].y, w[2].y, w[3].y),
+          sum4_bf16x2(w[0].z, w[1].z, w[2].z, w[3].z),
+          sum4_bf16x2(w[0].w, w[1].w, w[2].w, w[3].w));
     }
     *reinterpret_cast<uint4*>(p.out + (size_t)i * 8) = res;
   }
@@ -1474,6 +1527,9 @@ __global__ void __launch_bounds__(AR_THREADS, 1) k_allreduce(const __grid_consta
   trace_end(p.tr);
 #endif
 }
+
+__global__ void __launch_bounds__(320, 1) k_allreduce(const __grid_constant__ ArP p) { allreduce_body(p); }
+__global__ void __maxnreg__(64) k_allreduce_wide(const __grid_constant__ ArP p) { allreduce_body(p); }
 
 // =============================================================================================
 // Routing: top 10 of 512 router logits, softmax, the per-expert token lists, the MoE input quantized
@@ -1725,6 +1781,7 @@ struct ExpertP {
   const float2* alpha1;      // [512] GEMM1 output scales of an expert's gate and up rows
   const float* alpha2;       // [512] GEMM2 output scale
   const uint32_t* cnt;
+  uint32_t* next_job;        // dynamic work-stealing counter (zeroed by router() at kL.cnt + NE * 4)
   const int32_t* list_tok;
   const float* list_w;
   const int32_t* list_slot;
@@ -1736,13 +1793,12 @@ struct ExpertP {
   int T;
   int pairs;                 // a group per (token, choice, part) triple (T <= 16) instead of per expert chunk
   int split_parts;           // 1: each (expert, chunk) splits into 3 parts (T <= 64 -> 30 slots/tok); 0: whole experts (10 slots/tok)
-  int fixed;                 // CTAs own fixed runs of whole experts instead of an even share of the routed ones
-  int touch;                 // fixed: bytes of its first expert a CTA brings into L2 before the wait
+  int touch;                 // prefetch one expert's w13 into L2 before pdl_wait when T >= 128
   const float* scales;       // the experts' activation scales: [1] their intermediate's
   Sync sy;
   Trace tr;
 };
-constexpr int X_NS = 4, X_SLOT = 32768, X_GMAX = 12;
+constexpr int X_NS = 4, X_SLOT = 32768, X_Q = 4;
 constexpr int X_COMPUTE = 256, X_ISSUER = 256, X_PRODUCER = 320, X_THREADS = 352;
 constexpr int X_OPC = 40 * 512, X_OPS = 40 * 256 + 256;        // a group's token operand: codes [40][2][16 rows][16 B], scales [40][16 rows][16 B]
 constexpr int X_STG = EXP_N * XQ_ROW;                            // the group's tokens' quantized rows as copied
@@ -1750,9 +1806,10 @@ constexpr int X_B2 = 1024;                                       // a part's GEM
 constexpr int X_DYN = X_NS * X_SLOT + X_OPC + X_OPS + X_STG + 3 * X_B2 + 2048;
 struct XGroup { int e, c, n, pa, pb; float2 alpha1; int tok[EXP_N]; int slot[EXP_N]; float sc[EXP_N]; };
 struct XSmem {
-  uint64_t full[X_NS], empty[X_NS], d1bar[3], b2bar[3], d2bar, d2free, opbar, stgbar, jobs;
-  uint32_t tmem; int ngroup;
-  XGroup grp[X_GMAX];
+  uint64_t full[X_NS], empty[X_NS], d1bar[3], b2bar[3], d2bar, d2free, opbar, stgbar, job_ready[X_Q];
+  uint32_t tmem;
+  int total_jobs;
+  XGroup grp[X_Q];
   int pre[NE], nch[NE], gsum[16];
 };
 __device__ __forceinline__ void compute_sync() { asm volatile("bar.sync 1, 256;" ::: "memory"); }
@@ -1777,94 +1834,38 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
   if (tid == 0) {
     for (int i = 0; i < X_NS; i++) { mbar_init(&sm.full[i], 1); mbar_init(&sm.empty[i], 2); }
     for (int i = 0; i < 3; i++) { mbar_init(&sm.d1bar[i], 2); mbar_init(&sm.b2bar[i], 1); }
-    mbar_init(&sm.d2bar, 2); mbar_init(&sm.d2free, 1); mbar_init(&sm.opbar, 1); mbar_init(&sm.stgbar, 1); mbar_init(&sm.jobs, 1);
+    for (int i = 0; i < X_Q; i++) mbar_init(&sm.job_ready[i], 1);
+    mbar_init(&sm.d2bar, 2); mbar_init(&sm.d2free, 1); mbar_init(&sm.opbar, 1); mbar_init(&sm.stgbar, 1);
     fence_mbar_init();
   }
   if (warp == 8) tmem_alloc_keep(&sm.tmem, 512);
   for (int i = tid; i < 2048 / 4; i += X_THREADS) reinterpret_cast<uint32_t*>(zero)[i] = 0;
   fence_proxy_async_smem();
-  // Fixed runs: with 128 tokens or more nearly every expert is routed to, so a CTA takes the same run of whole
-  // experts whatever the routing.
-  const int fe0 = (int)((long long)blockIdx.x * NE / gridDim.x);
-  const int fe1 = (int)((long long)(blockIdx.x + 1) * NE / gridDim.x) - 1;
-  if (p.fixed && p.touch && fe0 <= fe1 && tid < X_COMPUTE) {
-    const uint8_t* r0 = p.w13 + (size_t)fe0 * W13_E;
-    const uint8_t* r1 = p.w2 + (size_t)fe0 * W2_E;
-    const uint32_t n0 = min((uint32_t)p.touch, (uint32_t)W13_E);
-    const uint32_t n1 = min((uint32_t)p.touch - n0, (uint32_t)W2_E);
-    uint32_t sink = 0;
-    for (uint32_t o = tid * 128; o < n0; o += X_COMPUTE * 128) sink += *reinterpret_cast<const volatile uint32_t*>(r0 + o);
-    for (uint32_t o = tid * 128; o < n1; o += X_COMPUTE * 128) sink += *reinterpret_cast<const volatile uint32_t*>(r1 + o);
-    if (sink == 0x9E3779B9u) __nanosleep(1);
+  // Before the wait only immutable packed weights: at T >= 128 almost every expert in 0..gridDim.x-1 is
+  // claimed in the first wave, so prefetching w13 into L2 hides ~68 MB of DRAM latency behind k_route.
+  if (p.touch && tid == X_PRODUCER && blockIdx.x < NE) {
+    bulk_prefetch_l2(p.w13 + (size_t)blockIdx.x * W13_E, W13_E);
   }
-  pdl_wait(p.sy);   // routing is complete
+  pdl_wait(p.sy);   // routing is complete; __syncthreads() inside pdl_wait also publishes sm.tmem
   trace_wait(p.tr);
   probe(p.tr, 0);
+  fence_after();
+  const uint32_t tm = sm.tmem;
+  const uint32_t SF = tm + 64, SFB2 = tm + 160, D2 = tm + 192;
 
-  // the quantized rows of group `gi`'s tokens, from thread 0
-  auto issue_rows = [&](int gi) {
-    const XGroup& g = sm.grp[gi];
+  // the quantized rows of group in ring slot `slot`, from thread 0
+  auto issue_rows = [&](int slot) {
+    const XGroup& g = sm.grp[slot];
     mbar_expect_tx(&sm.stgbar, g.n * XQ_ROW);
     for (int i = 0; i < g.n; i++) bulk_g2s(stg + i * XQ_ROW, p.xq + (size_t)g.tok[i] * XQ_ROW, XQ_ROW, &sm.stgbar);
   };
 
-  // ---- this CTA's groups
   if (tid < X_COMPUTE) {
+    int total = 0;
     if (p.pairs) {
-      if (tid == 0) {
-        int ng = 0;
-        const int total_pairs = 3 * p.T * TOPK;
-        for (int c = blockIdx.x; c < total_pairs && ng < X_GMAX; c += gridDim.x) {
-          const int pair = c / 3, j = c - 3 * pair;
-          const int e = p.sel[pair];
-          const float2 a1 = p.sela[pair];
-          const float sc = p.selw[pair];   // three loads issued together
-          XGroup& g = sm.grp[ng++];
-          g.e = e; g.c = 0; g.n = 1; g.pa = j; g.pb = j; g.alpha1 = a1;
-          g.tok[0] = pair / TOPK; g.slot[0] = c; g.sc[0] = sc;
-        }
-        sm.ngroup = ng;
-      }
+      total = 3 * p.T * TOPK;
     } else {
-      bool fixed = false;
-      if (p.fixed) {
-        // the run's whole experts, chunk by chunk; an expert routed to by more than 32 tokens (never, with random routing)
-        // sends every CTA to the even split below, which bounds a CTA's groups whatever the routing
-        uint32_t m = max(p.cnt[tid], p.cnt[tid + 256]);
-#pragma unroll
-        for (int o = 16; o; o >>= 1) m = max(m, __shfl_xor_sync(0xffffffffu, m, o));
-        if (lane == 0) sm.gsum[warp] = (int)m;
-        if (fe0 <= fe1 && tid <= fe1 - fe0) sm.nch[tid] = (int)p.cnt[fe0 + tid];
-        compute_sync();
-        int mx = 0;
-#pragma unroll
-        for (int k = 0; k < 8; k++) mx = max(mx, sm.gsum[k]);
-        fixed = mx <= 2 * EXP_N;
-        if (fixed) {
-          if (tid < X_GMAX) {
-            int tot = 0, ge = -1, gc = 0, gcnt = 0;
-#pragma unroll
-            for (int k = 0; k < 6; k++) {
-              const int cn = (fe0 <= fe1 && k <= fe1 - fe0) ? sm.nch[k] : 0;
-              const int nc = (cn + EXP_N - 1) / EXP_N;
-              if (ge < 0 && tid < tot + nc) { ge = fe0 + k; gc = tid - tot; gcnt = cn; }
-              tot += nc;
-            }
-            if (ge >= 0) {
-              XGroup& g = sm.grp[tid];
-              g.e = ge; g.c = gc;
-              g.n = min(EXP_N, gcnt - EXP_N * gc);
-              g.pa = 0; g.pb = 2;
-              g.alpha1 = p.alpha1[ge];
-            }
-            if (tid == 0) sm.ngroup = tot;
-          }
-          compute_sync();
-        }
-      }
-      if (!fixed) {
-      // chunk prefix sums over the experts; when split_parts=1 (T <= 64), split each (expert, chunk) into 3 parts
-      // for load balance across SMs (writing 30 slots/token); when split_parts=0 (T > 64), keep whole experts (10 slots/token)
+      // Chunk prefix sums over all 512 experts (once per CTA after pdl_wait).
       int ex[2];
 #pragma unroll
       for (int g = 0; g < 2; g++) {
@@ -1889,63 +1890,190 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         sm.pre[tid + 256 * g] = base + ex[g];
       }
       compute_sync();
-      const int total = p.split_parts ? (3 * total_ch) : total_ch;
-      const int m0 = (int)((long long)blockIdx.x * total / gridDim.x);
-      const int m1 = (int)((long long)(blockIdx.x + 1) * total / gridDim.x);
-      const int ng = min(X_GMAX, m1 - m0);
-      if (tid < ng) {
-        const int m = m0 + tid;
-        const int ch_id = p.split_parts ? (m / 3) : m;
-        const int part_j = p.split_parts ? (m - 3 * ch_id) : 0;
-        int lo = 0, hi = NE - 1;   // smallest e with pre[e] + nch[e] > ch_id
-        while (lo < hi) { const int mid = (lo + hi) >> 1; if (sm.pre[mid] + sm.nch[mid] > ch_id) hi = mid; else lo = mid + 1; }
-        XGroup& g = sm.grp[tid];
-        g.e = lo; g.c = ch_id - sm.pre[lo];
-        g.n = min(EXP_N, (int)p.cnt[lo] - EXP_N * g.c);
-        g.pa = part_j; g.pb = p.split_parts ? part_j : 2;
-        g.alpha1 = p.alpha1[lo];
+      total = p.split_parts ? (3 * total_ch) : total_ch;
+    }
+
+    // Warp 0 claims the next dynamic job (deterministic per-slot output makes work-stealing bit-exact)
+    // into ring slot `gi & (X_Q - 1)` and signals X_PRODUCER and X_ISSUER via sm.job_ready[slot].
+    auto claim_fill = [&](int gi) -> bool {
+      const int slot = gi & (X_Q - 1);
+      int m = 0;
+      if (lane == 0) {
+        if (p.pairs || gi == 0) m = (int)blockIdx.x + gi * (int)gridDim.x;
+        else m = (int)gridDim.x + (int)atomicAdd(p.next_job, 1u);
       }
-      if (tid == 0) sm.ngroup = ng;
-      compute_sync();
+      m = __shfl_sync(0xffffffffu, m, 0);
+      if (m >= total) {
+        if (lane == 0) { sm.grp[slot].e = -1; mbar_arrive(&sm.job_ready[slot]); }
+        return false;
       }
-      {
-        const int gi = tid >> 4, sl = tid & 15;
-        if (gi < sm.ngroup) {
-          XGroup& g = sm.grp[gi];
-          const bool v = sl < g.n;
-          const size_t at = (size_t)g.e * T_MAX + g.c * EXP_N + sl;
-          g.tok[sl] = v ? p.list_tok[at] : 0;
-          g.slot[sl] = v ? (p.split_parts ? (p.list_slot[at] * 3 + g.pa) : p.list_slot[at]) : 0;
-          g.sc[sl] = v ? p.list_w[at] * p.alpha2[g.e] : 0.f;
+      XGroup& g = sm.grp[slot];
+      if (p.pairs) {
+        if (lane == 0) {
+          const int pair = m / 3, j = m - 3 * pair;
+          g.e = p.sel[pair];
+          g.c = 0; g.n = 1; g.pa = j; g.pb = j;
+          g.alpha1 = p.sela[pair];
+          g.tok[0] = pair / TOPK;
+          g.slot[0] = m;
+          g.sc[0] = p.selw[pair];
+        }
+      } else {
+        int ge = 0, gc = 0, gn = 0, gpa = 0;
+        if (lane == 0) {
+          const int ch_id = p.split_parts ? (m / 3) : m;
+          const int part_j = p.split_parts ? (m - 3 * ch_id) : 0;
+          int lo = 0, hi = NE - 1;
+          while (lo < hi) { const int mid = (lo + hi) >> 1; if (sm.pre[mid] + sm.nch[mid] > ch_id) hi = mid; else lo = mid + 1; }
+          ge = lo;
+          gc = ch_id - sm.pre[lo];
+          gn = min(EXP_N, (int)p.cnt[lo] - EXP_N * gc);
+          gpa = part_j;
+          g.e = ge; g.c = gc; g.n = gn;
+          g.pa = part_j; g.pb = p.split_parts ? part_j : 2;
+          g.alpha1 = p.alpha1[ge];
+        }
+        ge = __shfl_sync(0xffffffffu, ge, 0);
+        gc = __shfl_sync(0xffffffffu, gc, 0);
+        gn = __shfl_sync(0xffffffffu, gn, 0);
+        gpa = __shfl_sync(0xffffffffu, gpa, 0);
+        if (lane < EXP_N) {
+          const bool v = lane < gn;
+          const size_t at = (size_t)ge * T_MAX + gc * EXP_N + lane;
+          g.tok[lane] = v ? p.list_tok[at] : 0;
+          g.slot[lane] = v ? (p.split_parts ? (p.list_slot[at] * 3 + gpa) : p.list_slot[at]) : 0;
+          g.sc[lane] = v ? p.list_w[at] * p.alpha2[ge] : 0.f;
         }
       }
+      __syncwarp();
+      if (lane == 0) mbar_arrive(&sm.job_ready[slot]);
+      return true;
+    };
+
+    if (warp == 0) {
+      if (claim_fill(0) && lane == 0) issue_rows(0);
     }
     compute_sync();
-    if (tid == 0) { if (sm.ngroup) issue_rows(0); mbar_arrive(&sm.jobs); }
-  }
-  mbar_wait(&sm.jobs, 0);
-  const int ngroup = sm.ngroup;
-  probe(p.tr, 1);
-  __syncthreads();
-  fence_after();
-  const uint32_t tm = sm.tmem;
-  // tensor memory: GEMM1 accumulators [part parity][issuer], 16 columns each; per issuer the scales of up to six
-  // K-steps or tiles (weights 4 columns, tokens 4 columns: scale operands sit on 4-column boundaries); the scales
-  // of each GEMM2 operand; GEMM2's 20 tiles
-  const uint32_t SF = tm + 64, SFB2 = tm + 160, D2 = tm + 192;
+    probe(p.tr, 1);
 
-  if (tid == X_PRODUCER) {
+    if (sm.grp[0].e >= 0) {
+      const int q = warp & 3, grp8 = warp >> 2;
+      const uint32_t lane_base = (uint32_t)q << 21;
+      uint32_t pc[3] = {0, 0, 0};
+      auto assemble = [&](int gi) {
+        const int n = sm.grp[gi & (X_Q - 1)].n;
+        mbar_wait(&sm.stgbar, gi & 1);
+        for (int i = tid; i < n * 120; i += X_COMPUTE) {
+          const int r = i / 120, v = i - r * 120;
+          if (v < 80) {
+            *reinterpret_cast<uint4*>(opc + (v >> 1) * 512 + (v & 1) * 256 + r * 16) = *reinterpret_cast<const uint4*>(stg + r * XQ_ROW + v * 16);
+          } else {
+            const int k = v - 80;
+            *reinterpret_cast<uint32_t*>(ops + k * 256 + r * 16) = *reinterpret_cast<const uint32_t*>(stg + r * XQ_ROW + HIDDEN / 2 + k * 4);
+          }
+        }
+        fence_proxy_async_smem();
+        compute_sync();
+        if (tid == 0) mbar_arrive(&sm.opbar);
+      };
+      assemble(0);
+      if (warp == 0) claim_fill(1);
+      compute_sync();
+#pragma unroll 1
+      for (int gi = 0; ; gi++) {
+        const int slot = gi & (X_Q - 1), nslot = (gi + 1) & (X_Q - 1);
+        const XGroup& gr = sm.grp[slot];
+        if (gr.e < 0) break;
+        const int n = gr.n;
+        const bool has_next = sm.grp[nslot].e >= 0;
+        const float alpha1 = lane < 16 ? gr.alpha1.x : gr.alpha1.y;
+        const float a2 = p.scales[1];
+        if (tid == 0 && has_next) issue_rows(nslot);   // the staging rows are free again
+#pragma unroll 1
+        for (int j = gr.pa; j <= gr.pb; j++) {
+          // ---- epilogue 1: lanes 0..15 of a quadrant hold gate rows, 16..31 the matching up rows
+          mbar_wait(&sm.d1bar[j], pc[j] & 1);
+          pc[j]++;
+          fence_after();
+          if (gi == 0 && j == gr.pa) probe(p.tr, 2);
+          uint8_t* bj = b2 + j * X_B2;
+          if (grp8 * 8 < n) {
+            uint32_t u[8], u2[8];
+            tmem_ld8u(tm + ((j & 1) * 2) * 16 + grp8 * 8 + lane_base, u);
+            tmem_ld8u(tm + ((j & 1) * 2 + 1) * 16 + grp8 * 8 + lane_base, u2);
+            tmem_wait_ld();
+            const bool gvalid = q < (j < 2 ? 4 : 2);
+            const int nv = min(8, n - grp8 * 8);
+            for (int i = 0; i < nv; i++) {
+              const float x = (__uint_as_float(u[i]) + __uint_as_float(u2[i])) * alpha1;
+              const float up = __shfl_xor_sync(0xffffffffu, x, 16);
+              const float h = siluf_(x) * up;
+              float a = fabsf(h);
+#pragma unroll
+              for (int o = 8; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+              const uint32_t sbv = gvalid ? e4m3_byte(fminf(a * (1.0f / (6.0f * a2)), 448.0f)) : 0u;
+              const float inv = q_inv(fmaxf(e4m3_float((uint8_t)sbv), 1e-20f) * a2);
+              uint32_t code = gvalid ? q_code1(h, inv) : 0u;
+              code |= __shfl_xor_sync(0xffffffffu, code, 1) << 4;
+              if (lane < 16 && (lane & 1) == 0) bj[((q >> 1) * EXP_N + grp8 * 8 + i) * 16 + (q & 1) * 8 + (lane >> 1)] = (uint8_t)code;
+              if (lane == 0) bj[512 + (grp8 * 8 + i) * 16 + q] = (uint8_t)sbv;
+            }
+          }
+          fence_proxy_async_smem();
+          compute_sync();
+          if (warp < 4) {   // the operand's block scales: lane = token, one column
+            tmem_st1u(SFB2 + 4 * j + lane_base, *reinterpret_cast<const uint32_t*>(bj + 512 + (lane & 15) * 16));
+            tmem_wait_st();
+          }
+          compute_sync();
+          if (gi == 0 && j == gr.pa) probe(p.tr, 3);
+          if (tid == 0) mbar_arrive(&sm.b2bar[j]);
+        }
+        // the next group's operand: this group's GEMM1s are complete; also claim gi+2 into free slot (gi+2)&3
+        if (has_next) {
+          assemble(gi + 1);
+          if (warp == 0) claim_fill(gi + 2);
+        }
+        // ---- epilogue 2: up to 8 tokens the two warps of a quadrant take alternate row tiles, else 8 tokens each
+        mbar_wait(&sm.d2bar, gi & 1);
+        fence_after();
+        if (gi < 4) probe(p.tr, 4 + 2 * gi);
+        {
+          const bool split = n <= 8;
+          const int r0 = split ? 0 : grp8 * 8;
+          const int nv = min(8, n - r0);
+          for (int tile = split ? grp8 : 0; tile < 20; tile += split ? 2 : 1) {
+            uint32_t u[8];
+            tmem_ld8u(D2 + tile * EXP_N + r0 + lane_base, u);
+            tmem_wait_ld();
+            const int rowi = tile * 128 + q * 32 + lane;
+            for (int i = 0; i < nv; i++)
+              p.routed[(size_t)gr.slot[r0 + i] * HIDDEN + rowi] = __uint_as_float(u[i]) * gr.sc[r0 + i];
+          }
+        }
+        if (gi < 4) probe(p.tr, 5 + 2 * gi);
+        compute_sync();
+        if (tid == 0) mbar_arrive(&sm.d2free);
+      }
+    }
+  } else if (tid == X_PRODUCER) {
     // ---- the weights of every stage, in order, each into the next ring slot as soon as it is free
+    // Evict-first keeps single-use streaming expert weights (up to 353 MB) from thrashing L2.
+    const uint64_t pol = policy_evict_first();
     uint32_t C = 0;
     auto put = [&](const uint8_t* src, uint32_t bytes) {
       const int slot = C % X_NS;
       if (C >= X_NS) mbar_wait(&sm.empty[slot], ((C / X_NS) - 1) & 1);
       mbar_expect_tx(&sm.full[slot], bytes);
-      bulk_g2s(ring + slot * X_SLOT, src, bytes, &sm.full[slot]);
+      bulk_g2s_hint(ring + slot * X_SLOT, src, bytes, &sm.full[slot], pol);
       C++;
     };
-    for (int gi = 0; gi < ngroup; gi++) {
-      const int e = sm.grp[gi].e, pa = sm.grp[gi].pa, pb = sm.grp[gi].pb;
+    for (int gi = 0; ; gi++) {
+      const int slot = gi & (X_Q - 1);
+      mbar_wait(&sm.job_ready[slot], (gi / X_Q) & 1);
+      const int e = sm.grp[slot].e;
+      if (e < 0) break;
+      const int pa = sm.grp[slot].pa, pb = sm.grp[slot].pb;
       for (int j = pa; j <= pb; j++)
         for (int cs = 0; cs < x_n1(j); cs++) {
           const int first = cs * x_kg(j), nk = min(x_kg(j), 40 - first);
@@ -1957,15 +2085,17 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
           put(p.w2 + (size_t)e * W2_E + W2_OFF(j) + (size_t)first * PB(j), nt * PB(j));
         }
     }
-  }
-  if (tid == X_ISSUER || tid == X_ISSUER + 32) {
+  } else if (tid == X_ISSUER || tid == X_ISSUER + 32) {
     // ---- tensor-core work: this issuer's half of every slot, in the producer's order
     const int me = (tid - X_ISSUER) >> 5;
     const uint32_t id1 = idesc_nvf4(128, EXP_N);
     const uint32_t sfa = SF + me * 48;
     uint32_t G = 0, pc[3] = {0, 0, 0};
-    for (int gi = 0; gi < ngroup; gi++) {
-      const int pa = sm.grp[gi].pa, pb = sm.grp[gi].pb;
+    for (int gi = 0; ; gi++) {
+      const int slot = gi & (X_Q - 1);
+      mbar_wait(&sm.job_ready[slot], (gi / X_Q) & 1);
+      if (sm.grp[slot].e < 0) break;
+      const int pa = sm.grp[slot].pa, pb = sm.grp[slot].pb;
       mbar_wait(&sm.opbar, gi & 1);   // the group's token operand is assembled
       fence_after();
       for (int j = pa; j <= pb; j++) {
@@ -1975,11 +2105,10 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         // part 2 reuses part 0's accumulators: epilogue 1 has read them
         if (j == 2 && pa == 0) { mbar_wait(&sm.b2bar[0], pc[0] & 1); fence_after(); }
         for (int ms = 0; ms < n1; ms++, G++) {
-          const int slot = G % X_NS;
-          mbar_wait(&sm.full[slot], (G / X_NS) & 1);
-          const uint32_t st = smem_u32(ring + slot * X_SLOT);
+          const int rslot = G % X_NS;
+          mbar_wait(&sm.full[rslot], (G / X_NS) & 1);
+          const uint32_t st = smem_u32(ring + rslot * X_SLOT);
           const int first = ms * kg, nk = min(kg, 40 - first);
-          // the K-steps of this issuer's parity; every operand advances by a constant
           const int kk0 = (first ^ me) & 1, k0 = first + kk0;
           uint32_t alo = dlo(st + kk0 * pbj, rg * 128), slo = (st + kk0 * pbj + 2 * rg * 128) >> 4;
           uint32_t blo = dlo(smem_u32(opc) + k0 * 512, EXP_N * 16), tlo = (smem_u32(ops) + k0 * 256) >> 4;
@@ -1990,7 +2119,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
             mma_nvf4_lo(d1, alo, blo, id1, sf, sf + 4, accum);
             alo += pbj >> 3; slo += pbj >> 3; blo += 64; tlo += 32; sf += 8; accum = 1;
           }
-          mma_commit(&sm.empty[slot]);
+          mma_commit(&sm.empty[rslot]);
         }
         mma_commit(&sm.d1bar[j]);
       }
@@ -2002,12 +2131,10 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         const int n2 = x_n2(j), tg = x_tg(j);
         const uint32_t pbj = PB(j);
         for (int ms = 0; ms < n2; ms++, G++) {
-          const int slot = G % X_NS;
-          mbar_wait(&sm.full[slot], (G / X_NS) & 1);
-          const uint32_t st = smem_u32(ring + slot * X_SLOT);
+          const int rslot = G % X_NS;
+          mbar_wait(&sm.full[rslot], (G / X_NS) & 1);
+          const uint32_t st = smem_u32(ring + rslot * X_SLOT);
           const int first = ms * tg, nt = min(tg, 20 - first);
-          // the row tiles of this issuer's parity. Part 2 has 32 channels: its second K column points at zeros, so
-          // its leading byte offset shrinks as the tile's address grows
           const int tt0 = (first ^ me) & 1;
           const uint32_t a00 = st + tt0 * pbj;
           uint32_t alo = dlo(a00, j < 2 ? 2048 : smem_u32(zero) - a00), slo = (a00 + (j < 2 ? 4096 : 2048)) >> 4;
@@ -2019,107 +2146,13 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
             mma_nvf4_lo(d2, alo, blo2, id1, sf, sfb2, accum);
             alo += ainc; slo += pbj >> 3; sf += 8; d2 += 2 * EXP_N;
           }
-          mma_commit(&sm.empty[slot]);
+          mma_commit(&sm.empty[rslot]);
         }
       }
       mma_commit(&sm.d2bar);
     }
   }
-  if (tid < X_COMPUTE && ngroup) {
-    const int q = warp & 3, grp8 = warp >> 2;
-    const uint32_t lane_base = (uint32_t)q << 21;
-    uint32_t pc[3] = {0, 0, 0};
-    // the tensor cores' token operand from the rows as copied: codes [K-step][2 K columns][row][16 B],
-    // scales [K-step][row][16 B]
-    auto assemble = [&](int gi) {
-      const int n = sm.grp[gi].n;
-      mbar_wait(&sm.stgbar, gi & 1);
-      for (int i = tid; i < n * 120; i += X_COMPUTE) {
-        const int r = i / 120, v = i - r * 120;
-        if (v < 80) {
-          *reinterpret_cast<uint4*>(opc + (v >> 1) * 512 + (v & 1) * 256 + r * 16) = *reinterpret_cast<const uint4*>(stg + r * XQ_ROW + v * 16);
-        } else {
-          const int k = v - 80;
-          *reinterpret_cast<uint32_t*>(ops + k * 256 + r * 16) = *reinterpret_cast<const uint32_t*>(stg + r * XQ_ROW + HIDDEN / 2 + k * 4);
-        }
-      }
-      fence_proxy_async_smem();
-      compute_sync();
-      if (tid == 0) mbar_arrive(&sm.opbar);
-    };
-    assemble(0);
-#pragma unroll 1
-    for (int gi = 0; gi < ngroup; gi++) {
-      const XGroup& gr = sm.grp[gi];
-      const int n = gr.n;
-      // lanes 0..15 of a quadrant hold gate rows, 16..31 up rows, each scaled by its projection's output scale
-      const float alpha1 = lane < 16 ? gr.alpha1.x : gr.alpha1.y;
-      const float a2 = p.scales[1];
-      if (tid == 0 && gi + 1 < ngroup) issue_rows(gi + 1);   // the staging rows are free again
-#pragma unroll 1
-      for (int j = gr.pa; j <= gr.pb; j++) {
-        // ---- epilogue 1: lanes 0..15 of a quadrant hold gate rows, 16..31 the matching up rows
-        mbar_wait(&sm.d1bar[j], pc[j] & 1);
-        pc[j]++;
-        fence_after();
-        if (gi == 0 && j == gr.pa) probe(p.tr, 2);
-        uint8_t* bj = b2 + j * X_B2;
-        if (grp8 * 8 < n) {
-          uint32_t u[8], u2[8];
-          tmem_ld8u(tm + ((j & 1) * 2) * 16 + grp8 * 8 + lane_base, u);
-          tmem_ld8u(tm + ((j & 1) * 2 + 1) * 16 + grp8 * 8 + lane_base, u2);
-          tmem_wait_ld();
-          const bool gvalid = q < (j < 2 ? 4 : 2);
-          const int nv = min(8, n - grp8 * 8);
-          for (int i = 0; i < nv; i++) {
-            const float x = (__uint_as_float(u[i]) + __uint_as_float(u2[i])) * alpha1;
-            const float up = __shfl_xor_sync(0xffffffffu, x, 16);
-            const float h = siluf_(x) * up;
-            float a = fabsf(h);
-#pragma unroll
-            for (int o = 8; o; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-            const uint32_t sbv = gvalid ? e4m3_byte(fminf(a * (1.0f / (6.0f * a2)), 448.0f)) : 0u;
-            const float inv = q_inv(fmaxf(e4m3_float((uint8_t)sbv), 1e-20f) * a2);
-            uint32_t code = gvalid ? (q_code2(h, 0.f, inv) & 0xFu) : 0u;
-            code |= __shfl_xor_sync(0xffffffffu, code, 1) << 4;
-            if (lane < 16 && (lane & 1) == 0) bj[((q >> 1) * EXP_N + grp8 * 8 + i) * 16 + (q & 1) * 8 + (lane >> 1)] = (uint8_t)code;
-            if (lane == 0) bj[512 + (grp8 * 8 + i) * 16 + q] = (uint8_t)sbv;
-          }
-        }
-        fence_proxy_async_smem();
-        compute_sync();
-        if (warp < 4) {   // the operand's block scales: lane = token, one column
-          tmem_st1u(SFB2 + 4 * j + lane_base, *reinterpret_cast<const uint32_t*>(bj + 512 + (lane & 15) * 16));
-          tmem_wait_st();
-        }
-        compute_sync();
-        if (gi == 0 && j == gr.pa) probe(p.tr, 3);
-        if (tid == 0) mbar_arrive(&sm.b2bar[j]);
-      }
-      // the next group's operand: this group's GEMM1s are complete
-      if (gi + 1 < ngroup) assemble(gi + 1);
-      // ---- epilogue 2: up to 8 tokens the two warps of a quadrant take alternate row tiles, else 8 tokens each
-      mbar_wait(&sm.d2bar, gi & 1);
-      fence_after();
-      if (gi < 4) probe(p.tr, 4 + 2 * gi);
-      {
-        const bool split = n <= 8;
-        const int r0 = split ? 0 : grp8 * 8;
-        const int nv = min(8, n - r0);
-        for (int tile = split ? grp8 : 0; tile < 20; tile += split ? 2 : 1) {
-          uint32_t u[8];
-          tmem_ld8u(D2 + tile * EXP_N + r0 + lane_base, u);
-          tmem_wait_ld();
-          const int rowi = tile * 128 + q * 32 + lane;
-          for (int i = 0; i < nv; i++)
-            p.routed[(size_t)gr.slot[r0 + i] * HIDDEN + rowi] = __uint_as_float(u[i]) * gr.sc[r0 + i];
-        }
-      }
-      if (gi < 4) probe(p.tr, 5 + 2 * gi);
-      compute_sync();
-      if (tid == 0) mbar_arrive(&sm.d2free);
-    }
-  }
+  __syncthreads();
   probe(p.tr, 14);
   stage_done(p.sy);
   if (warp == 8) tmem_dealloc(tm, 512);
@@ -2175,8 +2208,10 @@ cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int sme
 cudaError_t set_attributes() {
   const std::pair<const void*, int> kernels[] = {{(const void*)k_combine, 0}, {(const void*)k_gemm, CHAIN_SMEM_MAX},
                                                  {(const void*)k_gemm_reduce_v4, 0}, {(const void*)k_gemm_reduce_coop, 0},
-                                                 {(const void*)k_lowop, 0}, {(const void*)k_up, UP_SMEM_MAX}, {(const void*)k_gdn, GD_SMEM},
-                                                 {(const void*)k_snap, 0}, {(const void*)k_allreduce, 0}, {(const void*)k_route, 0}, {(const void*)k_expert, X_DYN}};
+                                                 {(const void*)k_lowop, 0}, {(const void*)k_up, UP_SMEM_MAX},
+                                                 {(const void*)k_gdn<false>, GD_SMEM}, {(const void*)k_gdn<true>, GD_SMEM},
+                                                 {(const void*)k_snap, 0}, {(const void*)k_allreduce, 0}, {(const void*)k_allreduce_wide, 0},
+                                                 {(const void*)k_route, 0}, {(const void*)k_expert, X_DYN}};
   for (const auto& [kernel, bytes] : kernels) {
     cudaFuncAttributes now{};
     if (cudaError_t e = cudaFuncGetAttributes(&now, kernel)) return e;
@@ -2221,7 +2256,7 @@ struct Runner {
   int gemm(const uint8_t* A, const uint8_t* Bop, float* acc_dst, int acc_stride, int rows, int TG, int KS, int NW, int nwin, int id, const float* tokscale = nullptr, int smem_cap = 0, bool split_k = true, bool run_reduce = true) {
     GemmP p{};
     p.tokscale = tokscale;
-    if (id == S_ROUTER) { p.zero = scr + kL.cnt; p.zero_bytes = NE * 4; }   // routing counts into these
+    if (id == S_ROUTER) { p.zero = scr + kL.cnt; p.zero_bytes = NE * 4 + 16; }   // routing counts + k_expert dynamic counter
     const int ntile = (rows + 127) / 128;
     p.A = A; p.B = Bop;
     p.acc = acc_dst;
@@ -2288,8 +2323,8 @@ struct Runner {
     return go(k_combine, p, nsm, COMBINE_THREADS, 0, s);
   }
   int down(int which) {
-    // At T >= 64 use 128-row tiles (TG=1) so the split-K partial buffer stays bounded by PART_BYTES.
-    // When `!fuse_low` (T > 8), `k_lowop` reduces split-K partials directly in fixed order (`run_reduce=false`).
+    // At T >= 64 use 128-row tiles (TG=1) so the split-K partial buffer stays bounded by PART_BYTES
+    // while keeping full NWd = min(N, 128) tensor-core width.
     const uint8_t* xop = scr + (which ? kL.x2op : kL.x1op);
     const int id = which ? S_DOWN2 : S_DOWN1, a = which ? A_DOWN2 : A_DOWN1;
     if (T >= 64) return gemm(w<uint8_t>(kW.down_t[which]), xop, acc(a), ACC_STRIDE, DOWN_ROWS, 1, HC * HIDDEN / 16, NWd, N / NWd, id, nullptr, 0, true, fuse_low);
@@ -2314,7 +2349,9 @@ struct Runner {
     p.split_ngroup = ngroup;
     p.split_tg = tg;
     p.tr = Trace{nullptr, which ? S_LOW2 : S_LOW1};
-    return go(k_lowop, p, nsm, LOW_THREADS, 0, s);
+    const int nwarps = T * 3;
+    const int lgrid = max(1, min(nsm, (nwarps + (LOW_THREADS / 32) - 1) / (LOW_THREADS / 32)));
+    return go(k_lowop, p, lgrid, LOW_THREADS, 0, s);
   }
   int up(int which) {
     UpP p{};
@@ -2330,7 +2367,8 @@ struct Runner {
     p.T = T; p.N = N; p.M = Mu; p.NWx = NWd;
     p.NWb = NW2;
     p.tr = Trace{nullptr, which ? S_UP2 : S_UP1};
-    const int xbytes = 4 * p.nkb * min(Mu, NWd) * 16, step = p.nkb * 1024 + Mu * 32;
+    const int xtok = NWd < Mu ? ((min(T, Mu) + NWd - 1) / NWd) * NWd : min(Mu, NWd);
+    const int xbytes = 4 * p.nkb * xtok * 16, step = p.nkb * 1024 + Mu * 32;
     // as many K-steps per slot as fit, the whole tile in one slot if possible
     int sps = UP_KS, nslot = 1;
     while (128 + nslot * sps * step + xbytes > UP_SMEM_MAX && sps > 1) {
@@ -2372,7 +2410,11 @@ struct Runner {
     p.B = B; p.span = span;
     p.write_matrices = span == 1;
     p.tr = Trace{nullptr, S_DELTA};
-    return go(k_gdn, p, nsm, GD_THREADS, GD_SMEM, s);
+    if (span == 1) return go(k_gdn<true>, p, nsm, GD_THREADS, GD_SMEM, s);
+    // Verification (span > 1): k_gdn<false> fits 2 CTAs/SM in both SMEM (190 KB <= 228 KB) and regs (<= 96/thr).
+    const int nunit = B * VH;
+    const int ggrid = max(1, min(2 * nsm, nunit));
+    return go(k_gdn<false>, p, ggrid, GD_THREADS, GD_SMEM, s);
   }
   // The windows and the states after each position. It reads only what k_gdn wrote in `snap_scr`
   // and the step's states, and no later stage reads what it writes, so it may run beside `tail`
@@ -2389,16 +2431,17 @@ struct Runner {
     q.B = B; q.span = span;
     q.matrices = span > 1;
     q.tr = Trace{nullptr, S_SNAP};
-    // In the whole chain it runs between the routed block's combine and its down projection, which stages its weights
-    // beside it: every warp it can use. Beside the routed block (part 2), two warps per CTA: what an SM holds is
-    // bounded by threads x registers over all its CTAs (about 64K), and the chain keeps up to three kernels on an SM
-    // (router + routing + experts: 58K); a third warp already keeps the expert kernel off the SM until it is done.
+    // With per-warp metadata in SMEM and <= 56 regs/thr, 4 warps/CTA (7.2K regs/SM) completes all matrix
+    // snapshots well before k_allreduce(1) without starving tail's prologue or register-heavy k_up/k_route.
     const bool alone = call->part == 0;
-    return go(k_snap, q, nsm, 32 * (alone ? SNAP_MAXW : 2), 0, s, alone);
+    const int warps = alone ? SNAP_MAXW : (B >= 16 ? 4 : 2);
+    return go(k_snap, q, nsm, 32 * warps, 0, s, alone);
   }
   int outproj() {
-    // k_allreduce(0) reduces outproj's split-K partials directly (run_reduce=false) when nsm > ncell.
-    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, acc(A_OUT), ACC_STRIDE, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 0, true, false);
+    // When 2 * ncell > nsm (e.g. T=256, NW2=64 -> 80 cells), run 1 CTA/cell directly into A_OUT
+    // (avoiding split-K partials); otherwise k_allreduce(0) reduces split-K partials directly.
+    const bool split_k = (HIDDEN / 128) * (N / NW2) * 2 <= nsm;
+    return gemm(w<uint8_t>(kW.outproj), scr + kL.oop, acc(A_OUT), ACC_STRIDE, HIDDEN, 1, Z_DIM / 16, NW2, N / NW2, S_OUTPROJ, nullptr, 0, split_k, false);
   }
   int router() {
     // k_route reduces router's split-K partials directly (run_reduce=false) when nsm > ncell.
@@ -2436,8 +2479,8 @@ struct Runner {
     p.tr = Trace{nullptr, S_ROUTE};
     return go(k_route, p, nsm, R_THREADS, 0, s);
   }
-  bool use_pairs() const { return T <= 16 && (3 * T * TOPK + nsm - 1) / nsm <= X_GMAX; }
-  bool use_split_parts() const { return use_pairs(); }
+  bool use_pairs() const { return T <= 16; }
+  bool use_split_parts() const { return T <= 64; }
   int shared() {
     // K = 160 (10 K-steps): launch 1 CTA per cell (split_k=false) so shared() writes A_EXP directly
     // without touching kL.part and can run directly after expert() as before.
@@ -2452,6 +2495,7 @@ struct Runner {
     p.alpha2 = w<float>(kW.alpha2);
     p.scales = w<float>(kW.scales);
     p.cnt = reinterpret_cast<const uint32_t*>(scr + kL.cnt);
+    p.next_job = reinterpret_cast<uint32_t*>(scr + kL.cnt) + NE;
     p.list_tok = reinterpret_cast<const int32_t*>(scr + kL.list_tok);
     p.list_w = reinterpret_cast<const float*>(scr + kL.list_w);
     p.list_slot = reinterpret_cast<const int32_t*>(scr + kL.list_slot);
@@ -2460,15 +2504,7 @@ struct Runner {
     p.sela = reinterpret_cast<const float2*>(scr + kL.sela);
     p.pairs = use_pairs();
     p.split_parts = use_split_parts();
-    // fixed runs when nearly every expert is routed to; a run then spans at most 6 experts (<= 12 chunks)
-    p.fixed = !p.split_parts && T >= 128 && (NE + nsm - 1) / nsm <= 6;
-    p.touch = 0;
-    {
-      // whole-expert chunks: every expert once plus a chunk per 16 further picks
-      const int chunks = min(NE, T * TOPK) + T * TOPK / EXP_N;
-      if (!p.pairs && ((p.split_parts ? 3 * chunks : chunks) + nsm - 1) / nsm > X_GMAX)
-        return fail("too few multiprocessors for the expert stage");
-    }
+    p.touch = (!p.pairs && T >= 128) ? 1 : 0;
     p.xq = scr + kL.xq;
     p.routed = reinterpret_cast<float*>(scr + kL.part);
     p.T = T;
@@ -2478,7 +2514,7 @@ struct Runner {
   int allreduce(int which) {
     ArP p{};
     p.acc = acc(which ? A_EXP : A_OUT);
-    const bool out_split = !which && nsm > (HIDDEN / 128) * (N / NW2);
+    const bool out_split = !which && (HIDDEN / 128) * (N / NW2) * 2 <= nsm;
     p.routed = (which || out_split) ? reinterpret_cast<const float*>(scr + kL.part) : nullptr;
     p.routed_k = which ? (use_split_parts() ? 3 * TOPK : TOPK) : 0;
     p.split_nsm = out_split ? nsm : 0;
@@ -2492,7 +2528,8 @@ struct Runner {
     p.tr = Trace{nullptr, which ? S_AR2 : S_AR1};
     // an item per thread in one pass where the CTA's share allows: the transfer is bound by the links, the passes are not free
     const int per = (T * (HIDDEN / 8) + nsm - 1) / nsm;
-    return go(k_allreduce, p, nsm, per > 320 ? AR_THREADS : 320, 0, s);
+    if (per > 320) return go(k_allreduce_wide, p, nsm, AR_THREADS, 0, s);
+    return go(k_allreduce, p, nsm, 320, 0, s);
   }
 
   // The stages up to the routed block's combine: the token mixer, its all-reduce and the second combine. The state
@@ -2537,9 +2574,8 @@ int32_t run(evoserve_gdn_layer_call* call, cudaStream_t stream) {
   r.T = (int)call->tokens; r.span = (int)call->span; r.B = (int)call->requests;
   r.N = max(16, (r.T + 15) / 16 * 16);
   r.nsm = (int)call->multiprocessors;
-  r.NWd = min(r.N, 128);   // window of the down projections and of the x operands
-  // Window of the out projection's and the router's token operands: a CTA adds its partial sums for every token of
-  // its window, so 256 tokens go in two windows (half the atomics a CTA; these weights are small enough to read twice).
+  r.NWd = min(r.N, 128);   // full N=128 window for optimal tcgen05 width in down()
+  // Window of inproj, outproj, and router token operands (keep 128 at T=256 for full N=128 MMA utilization).
   r.NW2 = min(r.N, 128);
   r.Mu = r.N <= 64 ? 64 : 128;   // token tile of the up projections (the tensor cores' M)
   // The shared expert's down projection has K = 160 only: token windows small enough that its 20 row tiles times
