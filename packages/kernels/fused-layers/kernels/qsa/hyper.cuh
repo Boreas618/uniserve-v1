@@ -85,25 +85,6 @@ __global__ void combine_norm_vector_kernel(const bf16* hidden, const bf16* block
     }
 }
 
-/// The gate's activation and the injection logits from the down projection's FP32 product
-/// (`[rows, stride]`, the first 324 columns), vectorized 2 elements per thread (`160` threads).
-__global__ __launch_bounds__(160) void hc_low_kernel(
-    const float* down, bf16* low, bf16* injection, int stride) {
-    cudaGridDependencySynchronize();
-    cudaTriggerProgrammaticLaunchCompletion();
-    const int row = int(blockIdx.x);
-    const int tid = int(threadIdx.x);
-    const float2 v = *reinterpret_cast<const float2*>(down + int64_t(row) * stride + tid * 2);
-    reinterpret_cast<uint32_t*>(low + int64_t(row) * HR)[tid] =
-        pack_bf16_pair(silu(v.x * .25f), silu(v.y * .25f));
-    if (tid < 2) {
-        const float2 iv =
-            *reinterpret_cast<const float2*>(down + int64_t(row) * stride + HR + tid * 2);
-        reinterpret_cast<uint32_t*>(injection + int64_t(row) * HC)[tid] =
-            pack_bf16_pair(iv.x, iv.y);
-    }
-}
-
 /// Dynamic shared memory for `hc_up_mix_wsmem_kernel`: 40 KB of preloaded `up_tiles` for 16
 /// channels (4 warps × 20 K-tiles × 32 lanes × 16 B) plus a 32-token × 320-BF16 staging tile
 /// (16B-aligned padded stride `HR/2 + 4 = 164` u32s, reused for coalesced `norm`/`out` staging).
@@ -347,107 +328,142 @@ __device__ __forceinline__ void hc_up_mix_packed_four(const bf16* low, const uin
     }
 }
 
-/// Split-K PDL down projection (`[rows, 10240] @ [324, 10240]^T -> partial [rows, K_SPLITS, 336]`)
-/// for medium batch sizes (`4 < rows <= 64`): each CTA preloads 32 KB of immutable `weight` into
-/// shared memory before `cudaGridDependencySynchronize()`, hiding HBM weight fetch behind
-/// `combine_norm_vector_kernel` and eliminating the non-PDL cuBLASLt GEMM.
-template<int K_SPLITS, int RowsPerZ>
-__global__ __launch_bounds__(256, 2) void hc_down_splitk_kernel(
-    const bf16* x, const bf16* weight, float* partial, int rows) {
-    constexpr int HC_K = HC * H;                 // 10240
-    constexpr int K_PER_CTA = HC_K / K_SPLITS;   // 1024
-    constexpr int K_PER_WARP = K_PER_CTA / 8;    // 128 BF16 = 8 k-tiles of 16
-    constexpr int W_STRIDE_U32 = 68;             // 64 + 4 pad (16B aligned, bank-conflict free)
-    constexpr int GROUPS = RowsPerZ / 8;
+/// Split-K Blackwell `tcgen05` 2D-TMA PDL down projection (`[rows, 10240] @ [324, 10240]^T ->
+/// partial [rows, KSplits, 336]` F32) for all multi-row steps (`4 < rows <= 256`).
+///
+/// Preloads all `Stages` immutable weight tiles via 2D TMA before `cudaGridDependencySynchronize()`
+/// so HBM weight fetch overlaps `combine_norm_vector_kernel`, eliminates all non-PDL cuBLASLt
+/// barriers across `hc_down`, and defers `cudaTriggerProgrammaticLaunchCompletion()` until TMEM
+/// accumulation completes so `hc_low_reduce_kernel` does not steal SM residency.
+template<int BN, int Stages, int KSplits>
+__global__ __launch_bounds__(128) void hc_down_tcgen05_splitk_kernel(
+    const __grid_constant__ CUtensorMap w_map,
+    const __grid_constant__ CUtensorMap x_map,
+    float* partial, int rows) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+    using namespace cute;
+    constexpr int BM = 64;
+    constexpr int K_TOTAL = HC * H;                 // 10240
+    constexpr int K_TILES = (K_TOTAL / KSplits) / 64;
+    constexpr int A_BYTES = BM * 64 * 2;
+    constexpr int B_BYTES = BN * 64 * 2;
+    constexpr int TMEM_COLS = BN < 32 ? 32 : BN;
 
-    __shared__ __align__(128) uint32_t w_smem[8][16][W_STRIDE_U32];
-
-    const int m_tile = int(blockIdx.x);   // 0..20
-    const int k_split = int(blockIdx.y);  // 0..K_SPLITS-1
-    const int row0 = int(blockIdx.z) * RowsPerZ;
-    if (row0 >= rows) return;
+    using S = o_proj_fused::Shared<BM, BN, Stages>;
+    extern __shared__ __align__(1024) uint8_t smem_raw[];
+    auto& sm = *reinterpret_cast<S*>(smem_raw);
+    using Mma = typename S::Mma;
+    using LA = typename S::LA;
+    using LB = typename S::LB;
 
     const int tid = int(threadIdx.x);
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int n0 = m_tile * 16;
-    const int k_warp = k_split * K_PER_CTA + warp * K_PER_WARP;
+    const int m0 = int(blockIdx.x) * BM;
+    const int ks = int(blockIdx.y);
+    const int n0 = int(blockIdx.z) * BN;
+    const int k0 = ks * (K_TOTAL / KSplits);
 
-    // Preload all 32 KB of immutable `weight` before waiting on `combine_norm_vector_kernel`.
-    #pragma unroll
-    for (int r = 0; r < 16; r += 2) {
-        const int rr = r + (lane >> 4);
-        const int u = lane & 15;
-        const int nn = n0 + rr;
-        const bool v = nn < HC_DOWN_ROWS;
-        const bf16* src = weight + int64_t(v ? nn : 0) * HC_K + k_warp + u * 8;
-        const uint32_t dst_addr = uint32_t(__cvta_generic_to_shared(&w_smem[warp][rr][u * 4]));
-        const int bytes = v ? 16 : 0;
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-            :: "r"(dst_addr), "l"(src), "r"(bytes) : "memory");
+    TMEM::Allocator1Sm allocator;
+    if (tid < 32) {
+        allocator.allocate(TMEM_COLS, &sm.tmem);
+        allocator.release_allocation_lock();
     }
-    asm volatile("cp.async.commit_group;" ::: "memory");
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < Stages; ++s) {
+            initialize_barrier(sm.a_ready[s], 1);
+            initialize_barrier(sm.b_ready[s], 1);
+            initialize_barrier(sm.empty[s], 1);
+        }
+        initialize_barrier(sm.mma_done, 1);
+    }
+    __syncthreads();
+
+    // Preload immutable `hc_down` weight tiles before waiting on `combine_norm_vector_kernel`.
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < Stages; ++s) {
+            set_barrier_transaction_bytes(sm.a_ready[s], A_BYTES);
+            o_proj_fused::tma_load_2d(sm.a[s].begin(), &w_map, sm.a_ready[s], k0 + s * 64, m0);
+        }
+    }
 
     cudaGridDependencySynchronize();
-    cudaTriggerProgrammaticLaunchCompletion();
-    asm volatile("cp.async.wait_group 0;" ::: "memory");
-    __syncthreads();
 
-    const int m = lane >> 2;
-    const int k_col = lane & 3;
-    float c[GROUPS][4];
-    #pragma unroll
-    for (int g = 0; g < GROUPS; ++g)
+    if (tid == 0) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) c[g][j] = 0.f;
-
-    const uint32_t* x_u32 = reinterpret_cast<const uint32_t*>(x);
-    #pragma unroll
-    for (int kt = 0; kt < 8; ++kt) {
-        const int ko = kt * 8 + k_col;
-        const uint32_t a0 = w_smem[warp][m][ko];
-        const uint32_t a1 = w_smem[warp][m + 8][ko];
-        const uint32_t a2 = w_smem[warp][m][ko + 4];
-        const uint32_t a3 = w_smem[warp][m + 8][ko + 4];
-        const int gk = (k_warp >> 1) + ko;
-        #pragma unroll
-        for (int g = 0; g < GROUPS; ++g) {
-            const int r_in = row0 + g * 8 + m;
-            const uint32_t* xp = x_u32 + int64_t(r_in < rows ? r_in : 0) * (HC_K / 2) + gk;
-            const uint32_t b0 = (r_in < rows) ? xp[0] : 0u;
-            const uint32_t b1 = (r_in < rows) ? xp[4] : 0u;
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                : "+f"(c[g][0]), "+f"(c[g][1]), "+f"(c[g][2]), "+f"(c[g][3])
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+        for (int s = 0; s < Stages; ++s) {
+            set_barrier_transaction_bytes(sm.b_ready[s], B_BYTES);
+            o_proj_fused::tma_load_2d(sm.b[s].begin(), &x_map, sm.b_ready[s], k0 + s * 64, n0);
         }
     }
 
-    __syncthreads();
-    float* red = reinterpret_cast<float*>(w_smem);
-    #pragma unroll
-    for (int g = 0; g < GROUPS; ++g) {
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) red[(warp * 4 + j) * 32 + lane] = c[g][j];
-        __syncthreads();
-        if (warp == 0) {
+    Mma mma;
+    auto cta = mma.get_slice(0);
+    auto partition = cta.partition_C(make_identity_tensor(Shape<Int<BM>, Int<BN>>{}));
+    auto acc = cta.make_fragment_C(partition);
+    acc.data() = sm.tmem;
+
+    if (tid < 32) {
+        mma.accumulate_ = UMMA::ScaleOut::Zero;
+        #pragma unroll 1
+        for (int kt = 0; kt < K_TILES; ++kt) {
+            const int slot = kt % Stages;
+            const int ph = (kt / Stages) & 1;
+            wait_barrier(sm.a_ready[slot], ph);
+            wait_barrier(sm.b_ready[slot], ph);
+            auto sa = make_tensor(make_smem_ptr(sm.a[slot].begin()), LA{});
+            auto sb = make_tensor(make_smem_ptr(sm.b[slot].begin()), LB{});
+            auto ra = cta.make_fragment_A(sa);
+            auto rb = cta.make_fragment_B(sb);
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float s0 = red[(0 * 4 + j) * 32 + lane] + red[(1 * 4 + j) * 32 + lane];
-                float s1 = red[(2 * 4 + j) * 32 + lane] + red[(3 * 4 + j) * 32 + lane];
-                float s2 = red[(4 * 4 + j) * 32 + lane] + red[(5 * 4 + j) * 32 + lane];
-                float s3 = red[(6 * 4 + j) * 32 + lane] + red[(7 * 4 + j) * 32 + lane];
-                float sum = (s0 + s1) + (s2 + s3);
-                const int r_out = row0 + g * 8 + (lane & 3) * 2 + (j & 1);
-                const int col = n0 + m + (j >> 1) * 8;
-                if (r_out < rows && col < HC_DOWN_ROWS) {
-                    partial[(int64_t(r_out) * K_SPLITS + k_split) * 336 + col] = sum;
-                }
+            for (int kk = 0; kk < 4; ++kk) {
+                gemm(mma, ra(_, _, kk), rb(_, _, kk), acc);
+                mma.accumulate_ = UMMA::ScaleOut::One;
+            }
+            cutlass::arch::umma_arrive(&sm.empty[slot]);
+        }
+        cutlass::arch::umma_arrive(&sm.mma_done);
+    } else if (tid == 32) {
+        #pragma unroll 1
+        for (int kt = Stages; kt < K_TILES; ++kt) {
+            const int slot = kt % Stages;
+            const int eph = ((kt - Stages) / Stages) & 1;
+            wait_barrier(sm.empty[slot], eph);
+            set_barrier_transaction_bytes(sm.a_ready[slot], A_BYTES);
+            o_proj_fused::tma_load_2d(sm.a[slot].begin(), &w_map, sm.a_ready[slot], k0 + kt * 64, m0);
+            set_barrier_transaction_bytes(sm.b_ready[slot], B_BYTES);
+            o_proj_fused::tma_load_2d(sm.b[slot].begin(), &x_map, sm.b_ready[slot], k0 + kt * 64, n0);
+        }
+    }
+
+    wait_barrier(sm.mma_done, 0);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+
+    auto write_vals = [&](auto t2r) {
+        auto sl = t2r.get_slice(tid);
+        auto coords = sl.partition_D(partition);
+        auto vals = make_tensor<float>(shape(coords));
+        copy(t2r, sl.partition_S(acc), vals);
+        cutlass::arch::fence_view_async_tmem_load();
+        #pragma unroll
+        for (int i = 0; i < size(vals); ++i) {
+            const int m = m0 + get<0>(coords(i));
+            const int n = n0 + get<1>(coords(i));
+            if (n < rows && m < HC_DOWN_ROWS) {
+                partial[(int64_t(n) * KSplits + ks) * 336 + m] = vals(i);
             }
         }
-        __syncthreads();
-    }
+    };
+    if constexpr (BN == 32) write_vals(make_tmem_copy(SM100_TMEM_LOAD_16dp256b4x{}, acc));
+    else write_vals(make_tmem_copy(SM100_TMEM_LOAD_16dp256b8x{}, acc));
+
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    __syncthreads();
+    if (tid < 32) allocator.free(sm.tmem, TMEM_COLS);
+#endif
 }
 
 /// Reduces the `K_SPLITS` partials from `hc_down_splitk_kernel` into `low` (`silu(x * 0.25)`) and
