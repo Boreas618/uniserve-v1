@@ -2506,26 +2506,24 @@ struct alignas(16) G4Meta {
   // in the unified byte-aligned arena (`align = 4096 B` for DeepSeek-V4.1's 2,494,464 B blocks),
   // `pg = byte_offset / 4096`, so `held_slot = pg * 64 + off` exceeds 28 bits (`2^28`) at 16 GiB
   // (`held_slot << 4` silently wraps modulo 16 GiB). Logical `grp` fits 268M+ tokens in 28 bits;
-  // `dsv41_attend_g4_k64_cuda` resolves `pg = req_table[src / DSV41_PAGE]` in 64-bit address math.
-  // `s_held_p` stores `pg` directly (not `pg * 64 + off`) to avoid `int32_t` overflow at 128 GiB.
-  int32_t s_held_p[3][64];   //   768 B (off 1024)
-  uint64_t s_gmask[3][4];    //    96 B (off 1792)
-  uint64_t s_mbars[14];      //   112 B (off 1888): kfull[0..2], kemp[0..2], qk, pv, q, l, dsmem, semp, pfull
-  uint8_t s_vmask_p[3][64];  //   192 B (off 2000)
-  float s_sink[16];          //    64 B (off 2192)
-  int32_t s_dmeta[16];       //    64 B (off 2256)
-  uint32_t s_miss[16];       //    64 B (off 2320)
-  int32_t s_miss_off[16];    //    64 B (off 2384)
-  int32_t s_win_pg[4];       //    16 B (off 2448)
-  int32_t s_pos[4];          //    16 B (off 2464)
-  int32_t s_wstart[4];       //    16 B (off 2480)
-  int32_t s_nent[4];         //    16 B (off 2496)
-  int32_t s_req0;            //     4 B (off 2512)
-  int32_t s_gcnt;            //     4 B (off 2516)
-  int32_t s_ucnt;            //     4 B (off 2520)
-  uint32_t s_tmem;           //     4 B (off 2524)
+  // each Producer half-warp resolves its 4 rows via L1-cached `req_table` and broadcasts
+  // `(vm, pg, off)` with `__shfl_sync` (zero barriers, 64-bit `pg * page_stride` address math).
+  uint64_t s_gmask[3][4];    //    96 B (off 1024)
+  uint64_t s_mbars[14];      //   112 B (off 1120): kfull[0..2], kemp[0..2], qk, pv, q, l, dsmem, semp, pfull
+  float s_sink[16];          //    64 B (off 1232)
+  int32_t s_dmeta[16];       //    64 B (off 1296)
+  uint32_t s_miss[16];       //    64 B (off 1360)
+  int32_t s_miss_off[16];    //    64 B (off 1424)
+  int32_t s_win_pg[4];       //    16 B (off 1488)
+  int32_t s_pos[4];          //    16 B (off 1504)
+  int32_t s_wstart[4];       //    16 B (off 1520)
+  int32_t s_nent[4];         //    16 B (off 1536)
+  int32_t s_req0;            //     4 B (off 1552)
+  int32_t s_gcnt;            //     4 B (off 1556)
+  int32_t s_ucnt;            //     4 B (off 1560)
+  uint32_t s_tmem;           //     4 B (off 1564)
 };
-static_assert(sizeof(G4Meta) == 2528, "G4Meta size mismatch");
+static_assert(sizeof(G4Meta) == 1568, "G4Meta size mismatch");
 static_assert(229376 + sizeof(G4Meta) <= 231936, "g4_k64 SMEM exceeds 231,936 B budget");
 
 __device__ __forceinline__ void g4_tcgen05_fence_before() {
@@ -2805,8 +2803,6 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
   G4Meta* meta = reinterpret_cast<G4Meta*>(smem_raw + 229376);                     //  2,512 B
   [[maybe_unused]] auto& s_cos = meta->s_cos;
   [[maybe_unused]] auto& s_sin = meta->s_sin;
-  auto& s_held_p = meta->s_held_p;
-  auto& s_vmask_p = meta->s_vmask_p;
   auto& s_gmask = meta->s_gmask;
   uint64_t* s_mbars = meta->s_mbars;
   uint32_t* s_tmem = &meta->s_tmem;
@@ -3385,6 +3381,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
           g4_bar_sync_p256();
         }
         const int ptid = tid - 128;
+        const int pw = ptid >> 5;
         const int hw = ptid >> 4;
         const int hl = ptid & 15;
         const int k_tile = hl >> 1;
@@ -3404,49 +3401,57 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
           const bool is_win = (block < win_blocks);
           if (is_win) {
 #endif
-            if (ptid < kBN) {
-              uint8_t vm = 0;
-              int32_t h = 0;
-              int32_t src = u_wstart + block * kBN + ptid;
+            // Each half-warp (`hl < 4`) resolves its 4 window rows once via L1-cached `req_table`
+            // and broadcasts `(vm, pg, off)` with `__shfl_sync` (zero CTA barrier, zero SMEM).
+            uint8_t row_vm = 0u;
+            int32_t row_pg = 0;
+            int32_t row_off = 0;
+            if (hl < 4) {
+              const int32_t src = u_wstart + block * kBN + r_base + hl;
               if (src <= u_wend) {
 #pragma unroll
                 for (int g = 0; g < 4; ++g) {
                   if (g < gcnt && src >= s_wstart[g] && src <= s_pos[g]) {
-                    vm |= static_cast<uint8_t>(1u << g);
+                    row_vm |= static_cast<uint8_t>(1u << g);
                   }
                 }
-                if (vm) {
-                  int32_t pgi = src / DSV41_PAGE;
-                  int32_t rel = pgi - win_base_pg;
-                  int32_t pg = (static_cast<uint32_t>(rel) < 4u) ? s_win_pg[rel]
-                                                                 : ld_g_i32(req_table + pgi);
+                if (row_vm != 0u) {
+                  const int32_t pgi = src / DSV41_PAGE;
+                  const int32_t rel = pgi - win_base_pg;
+                  const int32_t pg =
+                      (static_cast<uint32_t>(rel) < 4u)
+                          ? s_win_pg[rel]
+                          : ((static_cast<uint32_t>(pgi) < static_cast<uint32_t>(pitch))
+                                 ? ld_g_i32(req_table + pgi)
+                                 : -1);
                   // A row in no page (`NO_PAGE`) is no key of any token of the group.
                   if (pg < 0) {
-                    vm = 0;
+                    row_vm = 0u;
                   } else {
-                    h = pg;
+                    row_pg = pg;
+                    row_off = src % DSV41_PAGE;
                   }
                 }
               }
-              s_vmask_p[buf][ptid] = vm;
-              s_held_p[buf][ptid] = h;
             }
-            g4_bar_sync_p256();
 
             uint4 pa[4], pb[4];
             uint8_t sc[4];
             bool vv[4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-              int r = r_base + ((rot + k) & 3);
-              vv[k] = (s_vmask_p[buf][r] != 0);
+              const int src_lane = (lane & 16) + ((rot + k) & 3);
+              const uint32_t vm_k =
+                  __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_vm), src_lane);
+              const int32_t pg_k = __shfl_sync(0xFFFFFFFFu, row_pg, src_lane);
+              const int32_t off_k = __shfl_sync(0xFFFFFFFFu, row_off, src_lane);
+              vv[k] = (vm_k != 0u);
               pa[k] = make_uint4(0u, 0u, 0u, 0u);
               pb[k] = make_uint4(0u, 0u, 0u, 0u);
               sc[k] = 0;
               if (vv[k]) {
-                const int32_t src_off = (u_wstart + block * kBN + r) % DSV41_PAGE;
-                const int64_t prow = static_cast<int64_t>(s_held_p[buf][r]) * page_stride +
-                                     static_cast<int64_t>(src_off) * width;
+                const int64_t prow = static_cast<int64_t>(pg_k) * page_stride +
+                                     static_cast<int64_t>(off_k) * width;
                 const uint8_t* b =
                     reinterpret_cast<const uint8_t*>(win_plane_ptr + prow + window_off);
                 pa[k] = ld_g_kv_u4(reinterpret_cast<const uint4*>(b + hl * 32));
@@ -3467,13 +3472,13 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               __syncwarp();
               emp_ph_mask ^= (1u << buf);
             }
-            if (ptid < 64) {
-              uint8_t vm = s_vmask_p[buf][ptid];
-              int hi32 = ptid >> 5;
 #pragma unroll
-              for (int g = 0; g < 4; ++g) {
-                uint32_t m = __ballot_sync(0xFFFFFFFFu, (vm & (1u << g)) != 0);
-                if (lane == 0) reinterpret_cast<uint32_t*>(&s_gmask[buf][g])[hi32] = m;
+            for (int g = 0; g < 4; ++g) {
+              const uint32_t b =
+                  __ballot_sync(0xFFFFFFFFu, (hl < 4) && ((row_vm & (1u << g)) != 0u));
+              if (lane == 0) {
+                reinterpret_cast<uint8_t*>(&s_gmask[buf][g])[pw] =
+                    static_cast<uint8_t>((b & 0xFu) | ((b >> 12) & 0xF0u));
               }
             }
             uint8_t* dst_tile = smem_raw + (static_cast<uint32_t>(buf) << 16) + k_tile * 8192;
@@ -3515,44 +3520,47 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               ldone_waited = true;
             }
             const int32_t uo_base = (block - win_blocks) * kBN;
-            // Resolve 64 logical `(grp << 4) | vmask` entries once across `ptid < kBN` via L1-cached
-            // `req_table` into Producer-private `s_held_p[buf]` (`pg`) and `s_vmask_p[buf]` (`vm`).
-            if (ptid < kBN) {
-              int32_t uo = uo_base + ptid;
-              uint32_t up = (uo < u_sparse) ? s_upack[uo] : 0u;
-              uint8_t vm = static_cast<uint8_t>(up & 15u);
-              int32_t pg = 0;
-              if (vm != 0u) {
-                int32_t grp = static_cast<int32_t>(up >> 4);
-                int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
-                int32_t pgi = src / DSV41_PAGE;
-                pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(pitch))
-                         ? ld_g_i32(req_table + pgi)
-                         : -1;
+            // Each half-warp (`hl < 4`) resolves its 4 sparse rows once via L1-cached `req_table`
+            // and broadcasts `(vm, pg, off)` with `__shfl_sync` (zero CTA barrier, zero SMEM).
+            uint8_t row_vm = 0u;
+            int32_t row_pg = 0;
+            int32_t row_off = 0;
+            if (hl < 4) {
+              const int32_t uo = uo_base + r_base + hl;
+              const uint32_t up = (uo < u_sparse) ? s_upack[uo] : 0u;
+              row_vm = static_cast<uint8_t>(up & 15u);
+              if (row_vm != 0u) {
+                const int32_t grp = static_cast<int32_t>(up >> 4);
+                const int32_t src = grp * DSV41_RATIO + (DSV41_RATIO - 1);
+                const int32_t pgi = src / DSV41_PAGE;
+                const int32_t pg = (static_cast<uint32_t>(pgi) < static_cast<uint32_t>(pitch))
+                                       ? ld_g_i32(req_table + pgi)
+                                       : -1;
                 if (pg < 0) {
-                  vm = 0u;
-                  pg = 0;
+                  row_vm = 0u;
+                } else {
+                  row_pg = pg;
+                  row_off = src % DSV41_PAGE;
                 }
               }
-              s_vmask_p[buf][ptid] = vm;
-              s_held_p[buf][ptid] = pg;
             }
-            g4_bar_sync_p256();
 
             uint4 pk[4];
             uint16_t sc[4];
             bool vv[4];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
-              int r = r_base + ((rot + k) & 3);
+              const int src_lane = (lane & 16) + ((rot + k) & 3);
+              const uint32_t vm_k =
+                  __shfl_sync(0xFFFFFFFFu, static_cast<uint32_t>(row_vm), src_lane);
+              const int32_t pg_k = __shfl_sync(0xFFFFFFFFu, row_pg, src_lane);
+              const int32_t off_k = __shfl_sync(0xFFFFFFFFu, row_off, src_lane);
               pk[k] = make_uint4(0u, 0u, 0u, 0u);
               sc[k] = 0;
-              vv[k] = (s_vmask_p[buf][r] != 0u);
+              vv[k] = (vm_k != 0u);
               if (vv[k]) {
-                int32_t grp = static_cast<int32_t>(s_upack[uo_base + r] >> 4);
-                int32_t src_off = (grp * DSV41_RATIO + (DSV41_RATIO - 1)) % DSV41_PAGE;
-                const int64_t prow = static_cast<int64_t>(s_held_p[buf][r]) * page_stride +
-                                     static_cast<int64_t>(src_off) * width;
+                const int64_t prow = static_cast<int64_t>(pg_k) * page_stride +
+                                     static_cast<int64_t>(off_k) * width;
                 const uint8_t* b =
                     reinterpret_cast<const uint8_t*>(src_plane_ptr + prow + entry_off);
                 pk[k] = ld_g_kv_u4(reinterpret_cast<const uint4*>(b + hl * 16));
@@ -3572,13 +3580,13 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
               __syncwarp();
               emp_ph_mask ^= (1u << buf);
             }
-            if (ptid < 64) {
-              uint8_t vm = s_vmask_p[buf][ptid];
-              int hi32 = ptid >> 5;
 #pragma unroll
-              for (int g = 0; g < 4; ++g) {
-                uint32_t m = __ballot_sync(0xFFFFFFFFu, (vm & (1u << g)) != 0);
-                if (lane == 0) reinterpret_cast<uint32_t*>(&s_gmask[buf][g])[hi32] = m;
+            for (int g = 0; g < 4; ++g) {
+              const uint32_t b =
+                  __ballot_sync(0xFFFFFFFFu, (hl < 4) && ((row_vm & (1u << g)) != 0u));
+              if (lane == 0) {
+                reinterpret_cast<uint8_t*>(&s_gmask[buf][g])[pw] =
+                    static_cast<uint8_t>((b & 0xFu) | ((b >> 12) & 0xF0u));
               }
             }
             uint8_t* dst_tile = smem_raw + (static_cast<uint32_t>(buf) << 16) + k_tile * 8192;
