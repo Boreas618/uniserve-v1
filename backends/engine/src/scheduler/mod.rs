@@ -73,7 +73,6 @@ pub(crate) use package::{Records, objects};
 use queue::{ClassShape, Pair};
 use serving::{Blocks, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
-use types::Relay;
 pub use types::{
     Bounded, Ceilings, Clock, Error, Executor, GraphLimits, ModelCheckpoint, Output, ceilings,
 };
@@ -857,7 +856,7 @@ impl Scheduler {
     /// ring of its doorbell (forwarded by a [`Relay`]), or the next statistics second.
     pub(crate) fn run(mut self, inbox: Receiver<Message>) {
         service::span::label(service::span::Label::Scheduler(self.index));
-        let relay = match Relay::start(self.pair.queue()) {
+        let relay = match self.pair.start_relay() {
             Ok(relay) => relay,
             Err(error) => {
                 self.fail(Error::Storage(format!(
@@ -882,7 +881,7 @@ impl Scheduler {
                     recv(relay.rings) -> _ => Ok(None),
                     default(deadline.saturating_duration_since(Instant::now())) => Ok(None),
                 };
-                self.pair.queue().disarm();
+                self.pair.disarm();
                 match received {
                     Ok(message) => message,
                     Err(_) => return self.abandon(),
@@ -907,7 +906,7 @@ impl Scheduler {
             });
             ready = formed
                 || idle_moves
-                || (!self.stopped && !self.pair.queue().arm(self.interest(), self.seen));
+                || (!self.stopped && !self.pair.arm(self.interest(), self.seen));
         }
     }
 
@@ -1106,7 +1105,7 @@ impl Scheduler {
         let tuning = self.tuning.load_full();
         self.budget = Budget::of(&tuning, &self.ceilings, &self.config);
         self.retune(&tuning);
-        self.seen = self.pair.queue().signals();
+        self.seen = self.pair.signals();
         self.expire_bounds();
 
         // The bounds of the copies under way are read on the scheduler's clock.
