@@ -90,11 +90,36 @@ const SELECTION: usize = 2052;
 
 /// The selection widths the module's histogram and radix selectors serve (`sparse_layer.cu`).
 const HISTOGRAM_COLUMNS: usize = 20480;
-const HISTOGRAM_COLUMNS_WIDE: usize = 36_864;
+const RADIX_WIDE_COLUMNS: usize = 65_536;
 const RADIX_COLUMNS: usize = 262_144;
 
 /// The selection width above which the radix selector ranks its boundary bin exactly.
 const TIE_COLUMNS: usize = 100_000;
+
+/// Cluster block count for the radix selector (`radix::plan_parts_for` in `select.cuh`).
+fn radix_parts(columns: usize, chunk: usize) -> usize {
+    if columns <= 16_384 {
+        4
+    } else if columns <= 32_768 {
+        if chunk <= 8 {
+            8
+        } else if chunk <= 32 {
+            4
+        } else {
+            2
+        }
+    } else if columns <= 65_536 {
+        if chunk <= 8 {
+            16
+        } else if chunk <= 16 {
+            8
+        } else {
+            4
+        }
+    } else {
+        16
+    }
+}
 
 /// The module's stages (`evoserve_sparse_layer_stage`, `sparse_layer.h`).
 #[derive(Clone, Copy)]
@@ -826,9 +851,13 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let keys = context::pages(a.kv_present, a.layer, KEYS)?;
     let values = context::pages(a.kv_present, a.layer, VALUES)?;
     let mut scores = Tensor::temporary(&[rows, columns], DType::F32);
-    let partition = (rows > FOUR && columns > HISTOGRAM_COLUMNS_WIDE)
-        || (rows <= FOUR && columns > RADIX_COLUMNS);
-    let radix = rows <= FOUR && columns > HISTOGRAM_COLUMNS && columns <= RADIX_COLUMNS;
+    let shard_attend = rows >= 32 && rows.is_multiple_of(16) && columns <= RADIX_WIDE_COLUMNS;
+    let select_chunk = if shard_attend { rows / 4 } else { rows };
+    let radix = (columns > HISTOGRAM_COLUMNS
+        && columns <= RADIX_WIDE_COLUMNS
+        && (shard_attend || rows <= 64))
+        || (rows <= FOUR && columns > HISTOGRAM_COLUMNS && columns <= RADIX_COLUMNS);
+    let partition = columns > HISTOGRAM_COLUMNS && !radix;
     let top_width = columns.div_ceil(4096) * 512;
     let (mut top_scores, mut top_indices) = match partition {
         true => (
@@ -837,16 +866,17 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         ),
         false => (Tensor::unbound(), Tensor::unbound()),
     };
-    // The radix selector's exchange: 16 blocks of a token's row, 4096 bins and two counters each,
-    // and over more than 100 000 groups the tie pass's words: a row's member count, a word of
-    // padding and 2048 members of two words, then an arrival count a row.
+    // The radix selector's exchange: `parts` blocks of a token's row, 4096 bins and two counters
+    // each, and over more than 100 000 groups the tie pass's words: a row's member count, a word
+    // of padding and 2048 members of two words, then an arrival count a row.
     let mut select_scratch = match radix {
         true => {
+            let parts = radix_parts(columns, select_chunk);
             let ties = match columns > TIE_COLUMNS {
-                true => rows * (2 + 2 * 2048 + 1),
+                true => select_chunk * (2 + 2 * 2048 + 1),
                 false => 0,
             };
-            Tensor::temporary(&[rows * 16 * (4096 + 2) + ties], DType::U32)
+            Tensor::temporary(&[select_chunk * parts * (4096 + 2) + ties], DType::U32)
         }
         false => Tensor::unbound(),
     };
@@ -856,7 +886,6 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
     let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
     let region = buffer.unicast.len();
-    let shard_attend = rows >= 64 && rows.is_multiple_of(16) && columns <= HISTOGRAM_COLUMNS_WIDE;
     let attend_launch = Launch::new(Stage::Attend)
         .step(rows, tokens, at.multiprocessors)
         .read(Field::Projected, &projected)
