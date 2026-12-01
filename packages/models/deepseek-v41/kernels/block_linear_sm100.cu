@@ -2947,6 +2947,387 @@ mxfp8_warp_splitk_sm100(
 #endif
 }
 
+// 2-CTA Cluster (`cluster=(1,1,2)`) split-K=2 DSMEM grouped WarpSplitK + MXFP8 quant kernel for
+// `wo_a` (`op=5`, `groups=2, width=1024, depth=4096`, `rows <= 16`): doubles SM utilization from
+// `64 -> 128` CTAs (`<= 148` SMs single wave), halves K per CTA (`2048 = 4 * 512`, `REUSE_STAGES=false`,
+// zero `bar_empty` waits), and merges `TOKEN_TILE x 32` FP32 outputs via DSMEM with zero GMEM partials.
+template <int TOKEN_TILE>
+__global__ void __cluster_dims__(1, 1, 2) __launch_bounds__(256)
+mxfp8_warp_splitk_c2_quant_sm100(
+    const uint8_t* __restrict__ a_ptr,
+    const uint8_t* __restrict__ a_sc_ptr,
+    const uint8_t* __restrict__ w_ptr,
+    const uint8_t* __restrict__ w_sc_ptr,
+    uint8_t* __restrict__ out_codes_ptr,
+    uint8_t* __restrict__ out_scales_ptr,
+    int64_t rows,
+    int64_t width,
+    int64_t depth,
+    int64_t a_pitch,
+    int64_t s_pitch,
+    int64_t out_pitch) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  constexpr int OUTPUT_TILE = 32;
+  constexpr int K_TILE = 512;
+  constexpr int STAGES = 4;
+  constexpr int A_LOADER_WARPS = 2;
+  constexpr int B_LOADER_WARPS = 2;
+  constexpr int A_LOADER_THREADS = A_LOADER_WARPS * 32;  // 64
+  constexpr int B_LOADER_THREADS = B_LOADER_WARPS * 32;  // 64
+  constexpr int COMPUTE_WARP_BASE = A_LOADER_WARPS + B_LOADER_WARPS;
+  constexpr int LOAD_THREADS = A_LOADER_THREADS + B_LOADER_THREADS;
+  constexpr int K_TILE16 = K_TILE / 2;
+  constexpr int K_PHASES = K_TILE / 128;  // 4
+  constexpr int SF_GROUPS = K_PHASES;     // 4
+  constexpr int M_ITERS = OUTPUT_TILE / 16;
+  constexpr int N_ITERS = TOKEN_TILE / 8;
+  constexpr int VALUES_PER_LANE = (OUTPUT_TILE * TOKEN_TILE) / 32;
+  constexpr int PARTIAL_STRIDE = VALUES_PER_LANE * 34;
+  constexpr int A_STAGE_BYTES = OUTPUT_TILE * K_TILE;
+  constexpr int B_STAGE_BYTES = TOKEN_TILE * K_TILE;
+  constexpr int B_SF_WORDS = TOKEN_TILE * SF_GROUPS;
+  constexpr int A_COPY_ITERS = (OUTPUT_TILE * K_TILE16) / (8 * A_LOADER_THREADS);
+  constexpr int B_COPY_ITERS = (TOKEN_TILE * K_TILE16) / (8 * B_LOADER_THREADS);
+
+  constexpr size_t sA_bytes = static_cast<size_t>(STAGES) * A_STAGE_BYTES;
+  constexpr size_t sB_off = (sA_bytes + 1023u) & ~1023u;
+  constexpr size_t sB_bytes = static_cast<size_t>(STAGES) * B_STAGE_BYTES;
+  constexpr size_t sSFA_off = (sB_off + sB_bytes + 15u) & ~15u;
+  constexpr size_t sSFA_bytes = static_cast<size_t>(STAGES) * SF_GROUPS * 4u;
+  constexpr size_t sSFB_off = (sSFA_off + sSFA_bytes + 15u) & ~15u;
+  constexpr size_t sSFB_bytes = static_cast<size_t>(STAGES) * B_SF_WORDS * 4u;
+  constexpr size_t part_off = (sSFB_off + sSFB_bytes + 15u) & ~15u;
+  constexpr size_t part_bytes = 4u * PARTIAL_STRIDE * 4u;
+  constexpr size_t mbar_off = (part_off + part_bytes + 15u) & ~15u;
+
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+  uint8_t* sA = smem_raw;
+  uint8_t* sB = smem_raw + sB_off;
+  uint32_t* sSFA = reinterpret_cast<uint32_t*>(smem_raw + sSFA_off);
+  uint32_t* sSFB = reinterpret_cast<uint32_t*>(smem_raw + sSFB_off);
+  float* partials = reinterpret_cast<float*>(smem_raw + part_off);
+  uint64_t* bar_full = reinterpret_cast<uint64_t*>(smem_raw + mbar_off);
+  __shared__ __align__(16) float s_peer[TOKEN_TILE][32];
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int warp_idx = tid >> 5;
+  const int lane = tid & 31;
+  const int cluster_k = static_cast<int>(blockIdx.z);  // 0 or 1
+
+  const int tiles_per_g = static_cast<int>(width / OUTPUT_TILE);
+  const int g = static_cast<int>(blockIdx.x) / tiles_per_g;
+  const int n_tile_in_g = static_cast<int>(blockIdx.x) - g * tiles_per_g;
+  const int n_global_base = g * static_cast<int>(width) + n_tile_in_g * OUTPUT_TILE;
+  const int token_base = static_cast<int>(blockIdx.y) * TOKEN_TILE;
+  const int ks_w = static_cast<int>(depth >> 5);
+  const int k_base = cluster_k * (STAGES * K_TILE);
+  const int k_sc_base = k_base >> 5;
+  const int a_k_base = g * static_cast<int>(depth) + k_base;
+  const int a_sc_k_base = g * ks_w + k_sc_base;
+  const int w_sc_row = n_global_base >> 5;
+
+  const uint32_t sA_base_u32 = smem_u32(sA);
+  const uint32_t sB_base_u32 = smem_u32(sB);
+  const uint32_t sSFA_base_u32 = smem_u32(sSFA);
+  const uint32_t sSFB_base_u32 = smem_u32(sSFB);
+  const uint32_t bar_full_u32 = smem_u32(bar_full);
+
+  if (warp_idx < A_LOADER_WARPS) {
+#pragma unroll
+    for (int ci = 0; ci < A_COPY_ITERS; ++ci) {
+      const int lin16 = tid * 8 + ci * (A_LOADER_THREADS * 8);
+      const int row = lin16 / K_TILE16;
+      const int col16 = lin16 - row * K_TILE16;
+      const int dst16 = row * K_TILE16 + (col16 ^ ((row & 7) * 8));
+      const uint8_t* src =
+          w_ptr + static_cast<int64_t>(n_global_base + row) * depth + k_base + col16 * 2;
+      cp_async_cg16(sA_base_u32 + static_cast<uint32_t>(dst16 * 2), src);
+    }
+    if (tid < SF_GROUPS) {
+      const uint8_t* src_sf = w_sc_ptr + static_cast<int64_t>(w_sc_row) * ks_w + k_sc_base +
+                              static_cast<int64_t>(tid) * 4;
+      cp_async_ca4(sSFA_base_u32 + static_cast<uint32_t>(tid * 4), src_sf);
+    }
+  } else if (warp_idx == COMPUTE_WARP_BASE) {
+    if (lane < STAGES) {
+      mbar_init(bar_full_u32 + static_cast<uint32_t>(lane * 8), LOAD_THREADS);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;");
+  }
+  __syncthreads();
+
+  float sum_tok[TOKEN_TILE];
+  if (warp_idx < A_LOADER_WARPS) {
+    cp_async_mbar_arrive(bar_full_u32);
+    const uint64_t evict_first = l2_evict_first_policy();
+#pragma unroll 1
+    for (int kt = 1; kt < STAGES; ++kt) {
+      const uint32_t stage_sA_u32 = sA_base_u32 + static_cast<uint32_t>(kt * A_STAGE_BYTES);
+      const int k_byte = k_base + kt * K_TILE;
+#pragma unroll
+      for (int ci = 0; ci < A_COPY_ITERS; ++ci) {
+        const int lin16 = tid * 8 + ci * (A_LOADER_THREADS * 8);
+        const int row = lin16 / K_TILE16;
+        const int col16 = lin16 - row * K_TILE16;
+        const int dst16 = row * K_TILE16 + (col16 ^ ((row & 7) * 8));
+        const uint8_t* src =
+            w_ptr + static_cast<int64_t>(n_global_base + row) * depth + k_byte + col16 * 2;
+        cp_async_cg16_hint(stage_sA_u32 + static_cast<uint32_t>(dst16 * 2), src, evict_first);
+      }
+      if (tid < SF_GROUPS) {
+        const uint8_t* src_sf = w_sc_ptr + static_cast<int64_t>(w_sc_row) * ks_w + k_sc_base +
+                                static_cast<int64_t>(kt) * (K_TILE >> 5) +
+                                static_cast<int64_t>(tid) * 4;
+        cp_async_ca4(sSFA_base_u32 + static_cast<uint32_t>((kt * SF_GROUPS + tid) * 4), src_sf);
+      }
+      cp_async_mbar_arrive(bar_full_u32 + static_cast<uint32_t>(kt * 8));
+    }
+  } else if (warp_idx < COMPUTE_WARP_BASE) {
+    // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+    asm volatile("griddepcontrol.wait;" : : : "memory");
+    const int local_tid = tid - A_LOADER_THREADS;
+#pragma unroll 1
+    for (int kt = 0; kt < STAGES; ++kt) {
+      const uint32_t stage_sB_u32 = sB_base_u32 + static_cast<uint32_t>(kt * B_STAGE_BYTES);
+      const int k_byte = a_k_base + kt * K_TILE;
+#pragma unroll
+      for (int ci = 0; ci < B_COPY_ITERS; ++ci) {
+        const int lin16 = local_tid * 8 + ci * (B_LOADER_THREADS * 8);
+        const int row = lin16 / K_TILE16;
+        const int col16 = lin16 - row * K_TILE16;
+        const int dst16 = row * K_TILE16 + (col16 ^ ((row & 7) * 8));
+        const int global_r = token_base + row;
+        const int safe_r =
+            (global_r < static_cast<int>(rows)) ? global_r : static_cast<int>(rows - 1);
+        const int src_bytes = (global_r < static_cast<int>(rows)) ? 16 : 0;
+        const uint8_t* src =
+            a_ptr + static_cast<int64_t>(safe_r) * a_pitch + k_byte + col16 * 2;
+        cp_async_cg16_zfill(stage_sB_u32 + static_cast<uint32_t>(dst16 * 2), src, src_bytes);
+      }
+      const int k_sf_off = a_sc_k_base + kt * (K_TILE >> 5);
+#pragma unroll
+      for (int idx = local_tid; idx < B_SF_WORDS; idx += B_LOADER_THREADS) {
+        const int row = idx / SF_GROUPS;
+        const int w_idx = idx - row * SF_GROUPS;
+        const int global_r = token_base + row;
+        const int safe_r =
+            (global_r < static_cast<int>(rows)) ? global_r : static_cast<int>(rows - 1);
+        const int src_bytes = (global_r < static_cast<int>(rows)) ? 4 : 0;
+        const uint8_t* src_sf =
+            a_sc_ptr + static_cast<int64_t>(safe_r) * s_pitch + k_sf_off + w_idx * 4;
+        cp_async_ca4_zfill(
+            sSFB_base_u32 + static_cast<uint32_t>((kt * B_SF_WORDS + idx) * 4), src_sf, src_bytes);
+      }
+      cp_async_mbar_arrive(bar_full_u32 + static_cast<uint32_t>(kt * 8));
+    }
+    asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+  } else {
+    const int compute_warp = warp_idx - COMPUTE_WARP_BASE;
+    const int kb_base = compute_warp * K_PHASES;
+    const int sf_word = kb_base >> 2;
+    const int k_col16_base = compute_warp * (K_TILE16 / 4);
+
+    uint32_t a_off_bytes[M_ITERS][K_PHASES];
+#pragma unroll
+    for (int m_it = 0; m_it < M_ITERS; ++m_it) {
+#pragma unroll
+      for (int ph = 0; ph < K_PHASES; ++ph) {
+        const int a_lin = (lane & 15) + (lane >> 4) * 128 + ph * 256;
+        const int a_row = (a_lin & 15) + m_it * 16;
+        const int a_col16 = (a_lin >> 4) + k_col16_base;
+        const int a_off16 = a_row * K_TILE16 + (a_col16 ^ ((a_row & 7) * 8));
+        a_off_bytes[m_it][ph] = static_cast<uint32_t>(a_off16 * 2);
+      }
+    }
+
+    constexpr int B_PAIRS = K_PHASES / 2;
+    uint32_t b_off_bytes[N_ITERS][B_PAIRS];
+#pragma unroll
+    for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+#pragma unroll
+      for (int pair = 0; pair < B_PAIRS; ++pair) {
+        const int b_atom = (lane & 7) + (lane >> 3) * (TOKEN_TILE * 8);
+        const int b_lin = b_atom + pair * (2 * TOKEN_TILE * 16) + n_it * 8;
+        const int b_row = b_lin % TOKEN_TILE;
+        const int b_col16 = (b_lin / TOKEN_TILE) + k_col16_base;
+        const int b_off16 = b_row * K_TILE16 + (b_col16 ^ ((b_row & 7) * 8));
+        b_off_bytes[n_it][pair] = static_cast<uint32_t>(b_off16 * 2);
+      }
+    }
+
+    int x_row_idx[N_ITERS][2];
+#pragma unroll
+    for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+      x_row_idx[n_it][0] = n_it * 8 + 2 * (lane & 3) + 0;
+      x_row_idx[n_it][1] = n_it * 8 + 2 * (lane & 3) + 1;
+    }
+
+    float acc[M_ITERS][N_ITERS][4];
+#pragma unroll
+    for (int m_it = 0; m_it < M_ITERS; ++m_it) {
+#pragma unroll
+      for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+        acc[m_it][n_it][0] = 0.0f;
+        acc[m_it][n_it][1] = 0.0f;
+        acc[m_it][n_it][2] = 0.0f;
+        acc[m_it][n_it][3] = 0.0f;
+      }
+    }
+
+#pragma unroll
+    for (int stage = 0; stage < STAGES; ++stage) {
+      mbar_wait(bar_full_u32 + static_cast<uint32_t>(stage * 8), 0u);
+      const uint32_t stage_sA_u32 = sA_base_u32 + static_cast<uint32_t>(stage * A_STAGE_BYTES);
+      const uint32_t stage_sB_u32 = sB_base_u32 + static_cast<uint32_t>(stage * B_STAGE_BYTES);
+      uint32_t a_regs[M_ITERS][K_PHASES][4];
+      uint32_t b_regs[N_ITERS][B_PAIRS][4];
+#pragma unroll
+      for (int m_it = 0; m_it < M_ITERS; ++m_it) {
+#pragma unroll
+        for (int ph = 0; ph < K_PHASES; ++ph) {
+          ldmatrix_x4(a_regs[m_it][ph][0], a_regs[m_it][ph][1], a_regs[m_it][ph][2],
+                      a_regs[m_it][ph][3], stage_sA_u32 + a_off_bytes[m_it][ph]);
+        }
+      }
+#pragma unroll
+      for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+#pragma unroll
+        for (int pair = 0; pair < B_PAIRS; ++pair) {
+          ldmatrix_x4(b_regs[n_it][pair][0], b_regs[n_it][pair][1], b_regs[n_it][pair][2],
+                      b_regs[n_it][pair][3], stage_sB_u32 + b_off_bytes[n_it][pair]);
+        }
+      }
+
+      const uint32_t w_word = sSFA[stage * SF_GROUPS + sf_word];
+      uint32_t x_words[N_ITERS][2];
+#pragma unroll
+      for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+        x_words[n_it][0] = sSFB[stage * B_SF_WORDS + x_row_idx[n_it][0] * SF_GROUPS + sf_word];
+        x_words[n_it][1] = sSFB[stage * B_SF_WORDS + x_row_idx[n_it][1] * SF_GROUPS + sf_word];
+      }
+
+      auto run_phase = [&](auto ph_ic) {
+        constexpr int PH = decltype(ph_ic)::value;
+        const float ws = e8m0_byte_to_f32<PH>(w_word);
+        float xs[N_ITERS][2];
+#pragma unroll
+        for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+          xs[n_it][0] = e8m0_byte_to_f32<PH>(x_words[n_it][0]);
+          xs[n_it][1] = e8m0_byte_to_f32<PH>(x_words[n_it][1]);
+        }
+        uint32_t a_lo[M_ITERS][4], a_hi[M_ITERS][4];
+#pragma unroll
+        for (int m_it = 0; m_it < M_ITERS; ++m_it) {
+#pragma unroll
+          for (int r = 0; r < 4; ++r) {
+            unpack_e4m3x4_to_f16x2(a_regs[m_it][PH][r], a_lo[m_it][r], a_hi[m_it][r]);
+          }
+        }
+        uint32_t b_lo[N_ITERS][2], b_hi[N_ITERS][2];
+#pragma unroll
+        for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+          constexpr int PAIR = PH / 2;
+          constexpr int HALF = (PH & 1) * 2;
+          unpack_e4m3x4_to_f16x2(b_regs[n_it][PAIR][HALF + 0], b_lo[n_it][0], b_hi[n_it][0]);
+          unpack_e4m3x4_to_f16x2(b_regs[n_it][PAIR][HALF + 1], b_lo[n_it][1], b_hi[n_it][1]);
+        }
+#pragma unroll
+        for (int m_it = 0; m_it < M_ITERS; ++m_it) {
+#pragma unroll
+          for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+            float d0, d1, d2, d3;
+            mma_m16n8k16_dual_f16(
+                d0, d1, d2, d3,
+                a_lo[m_it][0], a_lo[m_it][1], a_hi[m_it][0], a_hi[m_it][1],
+                b_lo[n_it][0], b_hi[n_it][0],
+                a_lo[m_it][2], a_lo[m_it][3], a_hi[m_it][2], a_hi[m_it][3],
+                b_lo[n_it][1], b_hi[n_it][1]);
+            acc[m_it][n_it][0] = scaled_fma_rn(d0, ws, xs[n_it][0], acc[m_it][n_it][0]);
+            acc[m_it][n_it][1] = scaled_fma_rn(d1, ws, xs[n_it][1], acc[m_it][n_it][1]);
+            acc[m_it][n_it][2] = scaled_fma_rn(d2, ws, xs[n_it][0], acc[m_it][n_it][2]);
+            acc[m_it][n_it][3] = scaled_fma_rn(d3, ws, xs[n_it][1], acc[m_it][n_it][3]);
+          }
+        }
+      };
+
+      run_phase(std::integral_constant<int, 0>{});
+      run_phase(std::integral_constant<int, 1>{});
+      run_phase(std::integral_constant<int, 2>{});
+      run_phase(std::integral_constant<int, 3>{});
+    }
+
+    float* my_part = partials + compute_warp * PARTIAL_STRIDE;
+    const int feat_base = lane >> 2;
+    const int tok_pair = 2 * (lane & 3);
+#pragma unroll
+    for (int m_it = 0; m_it < M_ITERS; ++m_it) {
+#pragma unroll
+      for (int n_it = 0; n_it < N_ITERS; ++n_it) {
+        const int f0 = feat_base + m_it * 16;
+        const int f1 = f0 + 8;
+        const int t0 = n_it * 8 + tok_pair;
+        const int t1 = t0 + 1;
+        my_part[wsk_partial_off<TOKEN_TILE>(f0, t0)] = acc[m_it][n_it][0];
+        my_part[wsk_partial_off<TOKEN_TILE>(f0, t1)] = acc[m_it][n_it][1];
+        my_part[wsk_partial_off<TOKEN_TILE>(f1, t0)] = acc[m_it][n_it][2];
+        my_part[wsk_partial_off<TOKEN_TILE>(f1, t1)] = acc[m_it][n_it][3];
+      }
+    }
+    asm volatile("barrier.cta.sync 1, 128;" ::: "memory");
+
+    if (compute_warp == 0) {
+#pragma unroll
+      for (int token = 0; token < TOKEN_TILE; ++token) {
+        const int global_r = token_base + token;
+        if (global_r < static_cast<int>(rows)) {
+          const int off = wsk_partial_off<TOKEN_TILE>(lane, token);
+          const float s = (partials[0 * PARTIAL_STRIDE + off] + partials[1 * PARTIAL_STRIDE + off]) +
+                          (partials[2 * PARTIAL_STRIDE + off] + partials[3 * PARTIAL_STRIDE + off]);
+          sum_tok[token] = s;
+          if (cluster_k == 1) {
+            const uint32_t local_addr =
+                static_cast<uint32_t>(__cvta_generic_to_shared(&s_peer[token][lane]));
+            uint32_t rem_addr;
+            asm volatile("mapa.shared::cluster.u32 %0, %1, 0;" : "=r"(rem_addr) : "r"(local_addr));
+            asm volatile("st.shared::cluster.f32 [%0], %1;" : : "r"(rem_addr), "f"(s) : "memory");
+          }
+        }
+      }
+    }
+  }
+
+  asm volatile("barrier.cluster.arrive.aligned;" ::: "memory");
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+
+  if (cluster_k == 0 && warp_idx == COMPUTE_WARP_BASE) {
+#pragma unroll
+    for (int token = 0; token < TOKEN_TILE; ++token) {
+      const int global_r = token_base + token;
+      if (global_r < static_cast<int>(rows)) {
+        const float sum = sum_tok[token] + s_peer[token][lane];
+        store_quant_row<false>(
+            sum, out_codes_ptr, out_scales_ptr, rows, global_r, out_pitch,
+            n_global_base + lane, lane);
+      }
+    }
+  }
+#else
+  (void)a_ptr;
+  (void)a_sc_ptr;
+  (void)w_ptr;
+  (void)w_sc_ptr;
+  (void)out_codes_ptr;
+  (void)out_scales_ptr;
+  (void)rows;
+  (void)width;
+  (void)depth;
+  (void)a_pitch;
+  (void)s_pitch;
+  (void)out_pitch;
+  __trap();
+#endif
+}
+
 // ---------------------------------------------------------------------------
 // 4. Host tensor map encoding, cached dynamic SMEM, and PDL launcher
 // ---------------------------------------------------------------------------
@@ -3249,6 +3630,26 @@ cudaError_t launch_wsk_variant(
       call->rows, call->width, call->depth, call->a_pitch, call->s_pitch, call->out_pitch,
       PUBLISH_MC ? call->bm : static_cast<int64_t>(0),
       PUBLISH_MC ? call->splits : static_cast<int64_t>(1));
+}
+
+template <int TOKEN_TILE>
+cudaError_t launch_wsk_c2_quant_variant(
+    DeviceState& state,
+    int kid,
+    const evoserve_block_linear_call* call,
+    cudaStream_t stream) {
+  constexpr size_t kSmem = wsk_smem_bytes<32, TOKEN_TILE, 512, 4>();
+  auto kernel = mxfp8_warp_splitk_c2_quant_sm100<TOKEN_TILE>;
+  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+  if (attr_err != cudaSuccess) return attr_err;
+  const unsigned gx = static_cast<unsigned>(call->groups * (call->width / 32));
+  const unsigned gy = static_cast<unsigned>((call->rows + TOKEN_TILE - 1) / TOKEN_TILE);
+  return launch_pdl_cluster_z<2>(
+      kernel, dim3(gx, gy, 2u), 256, kSmem, stream,
+      static_cast<const uint8_t*>(call->a_ptr), static_cast<const uint8_t*>(call->a_sc_ptr),
+      static_cast<const uint8_t*>(call->w_ptr), static_cast<const uint8_t*>(call->w_sc_ptr),
+      static_cast<uint8_t*>(call->out_ptr), static_cast<uint8_t*>(call->out_scales_ptr),
+      call->rows, call->width, call->depth, call->a_pitch, call->s_pitch, call->out_pitch);
 }
 
 template <int TOKEN_TILE>
@@ -3597,9 +3998,15 @@ extern "C" int32_t evoserve_launch(evoserve_block_linear_call* call, void* raw_s
         } else {
           err = launch_wsk_variant<32, 16, 512, 1, 2, false, true, true>(state, 51, call, stream);
         }
+      } else if (call->depth == 4096) {
+        // Grouped `wo_a` (`groups=2, width=1024, depth=4096`): 2-CTA Cluster split-K=2 DSMEM
+        // (`128` CTAs <= `148` SMs single wave, `4` stages = `2048` K/CTA, `0` `bar_empty` waits).
+        if (call->rows <= 8) {
+          err = launch_wsk_c2_quant_variant<8>(state, 66, call, stream);
+        } else {
+          err = launch_wsk_c2_quant_variant<16>(state, 67, call, stream);
+        }
       } else {
-        // Grouped `wo_a` (`groups=2, width=1024, depth=4096`): 4-stage K_TILE=512 (8 tiles,
-        // 64 CTAs, 0 partials, 0 `linear_sum_quant_sm100`).
         if (call->rows <= 8) {
           err = launch_wsk_variant<32, 8, 512, 4, 2, true, true, true>(state, 52, call, stream);
         } else {

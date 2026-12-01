@@ -654,12 +654,14 @@ fn launch_attend_inv_quant(
         // 64 requests of 4 tokens); no general rule is derived. The grouped kernel's parts follow
         // one: the most cluster CTAs per group (4, then 2) whose grid still fits one wave of SMs.
         let use_g4 =
-            heads == 16 && ((topk == 512 && tokens >= 128) || (topk == 0 && tokens >= 256));
+            heads == 16 && ((topk == 512 && tokens >= 64) || (topk == 0 && tokens >= 256));
         let prededup = if use_g4 && topk == 512 { dedup } else { None };
         let use_h32 = !rope_q && !use_g4 && heads == 32 && tokens >= 9;
         let parts = if use_g4 {
             let ng = tokens.div_ceil(4);
-            if topk == 512 && ng * 4 <= sms {
+            if topk == 512 && ng * 8 <= sms {
+                8
+            } else if topk == 512 && ng * 4 <= sms {
                 4
             } else if ng * 2 <= sms {
                 2
@@ -676,10 +678,8 @@ fn launch_attend_inv_quant(
             } else {
                 1
             }
-        } else if tokens <= 4 {
-            8
         } else if tokens <= 32 {
-            5
+            8
         } else if tokens <= 64 {
             4
         } else if tokens <= 128 {
@@ -697,11 +697,14 @@ fn launch_attend_inv_quant(
         };
         // Fuse split-K reduction + inverse RoPE + MXFP8 quantization directly in Blackwell
         // thread-block cluster DSMEM (`num_ctas = parts`) for `heads == 16` when `parts` is
-        // `2/4/8` (`g4_k64` at BS=16/32/64 and `h16_8w` at BS=1/8/16), eliminating both the FP32
-        // partial HBM round-trip and the second reducer launch.
+        // `2/4/8` (`g4_k64` at BS=16/32/64 via TMA bulk DSMEM, `h16_8w` for `parts in {2,4}` or
+        // BS=1 `tokens <= 4` `parts == 8`; BS=8 `tokens in 5..=32` uses unfused `parts == 8` =
+        // `256` CTAs = 2 blocks/CTA without `STAS.128` cluster barrier contention).
         let cluster_reduce = heads == 16
             && ((use_g4 && matches!(parts, 2 | 4 | 8))
-                || (!use_g4 && !use_h32 && matches!(parts, 2 | 4 | 8)));
+                || (!use_g4
+                    && !use_h32
+                    && (parts == 2 || parts == 4 || (parts == 8 && tokens <= 4))));
         let grid_blocks = if use_g4 {
             let cap = if cluster_reduce {
                 (sms / parts) * parts

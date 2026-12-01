@@ -2040,9 +2040,9 @@ __device__ __forceinline__ void router_gate_route_align_m16n64_impl(
   ROUTER_PDL_RELEASE();
 }
 
-// Cooperative XOR-swizzled Split-K BF16->FP32 `mma.sync.m16n8k16` gate GEMM for `17 <= M <= 256`
-// (`K % 64 == 0`). Eliminates redundant HBM weight loads by matching `kBM` to `M` (`32` or `64`)
-// and splitting `K` across `blockIdx.z` to fill one SM wave (`~96-120` CTAs).
+// Cooperative XOR-swizzled Split-K BF16->FP32 `mma.sync.m16n8k16` gate GEMM for `1 <= M <= 256`
+// (`K % 64 == 0`). Eliminates redundant HBM weight loads by matching `kBM` to `M` (`16`, `32`, or
+// `64`) and splitting `K` across `blockIdx.z` to fill one SM wave (`~96-120` CTAs).
 template <int kBM, int kBN>
 __device__ __forceinline__ void router_gate_mma_sk_impl(
     const __nv_bfloat16* __restrict__ input,
@@ -2054,12 +2054,14 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
-  static_assert((kBM == 32 && kBN == 32) || (kBM == 64 && (kBN == 32 || kBN == 64)),
-                "supported tiles: 32x32, 64x32, 64x64");
+  static_assert((kBM == 16 && kBN == 32) || (kBM == 32 && kBN == 32) ||
+                    (kBM == 64 && (kBN == 32 || kBN == 64)),
+                "supported tiles: 16x32, 32x32, 64x32, 64x64");
   constexpr int kBK = 64;
   constexpr int kStages = 3;
-  constexpr int kThreads = (kBM == 32) ? 128 : 256;
-  constexpr int kMmaN = (kBN / 2) / 8;  // 2 for BN=32, 4 for BN=64
+  constexpr int kThreads = (kBM <= 32) ? 128 : 256;
+  constexpr int kWarpN = (kBM == 16) ? (kBN / 4) : (kBN / 2);
+  constexpr int kMmaN = kWarpN / 8;  // 1 for 16x32, 2 for 32x32/64x32, 4 for 64x64
 
   __shared__ __align__(16) __nv_bfloat16 s_x[kStages][kBM][kBK];
   __shared__ __align__(16) __nv_bfloat16 s_w[kStages][kBN][kBK];
@@ -2067,8 +2069,8 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
   const int32_t tid = threadIdx.x;
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
-  const int32_t wm = warp >> 1;  // 0..1 (BM=32) or 0..3 (BM=64)
-  const int32_t wn = warp & 1;   // 0..1
+  const int32_t wm = (kBM == 16) ? 0 : (warp >> 1);  // 0 (BM=16), 0..1 (BM=32), 0..3 (BM=64)
+  const int32_t wn = (kBM == 16) ? warp : (warp & 1);  // 0..3 (BM=16), 0..1 (BM>=32)
   const int32_t n_base = static_cast<int32_t>(blockIdx.x) * kBN;
   const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
   const int32_t sp = static_cast<int32_t>(blockIdx.z);
@@ -2187,7 +2189,7 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
 
 #pragma unroll
         for (int ni = 0; ni < kMmaN; ++ni) {
-          const int32_t b_row = wn * (kBN / 2) + ni * 8 + (lane & 7);
+          const int32_t b_row = wn * kWarpN + ni * 8 + (lane & 7);
           const int32_t b_sc = (c_base + b_c_off) ^ (b_row & 7);
           uint32_t b0, b1;
           ldmatrix_x2(b0, b1, &s_w[cur][b_row][b_sc * 8]);
@@ -2205,7 +2207,7 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
 
 #pragma unroll
   for (int ni = 0; ni < kMmaN; ++ni) {
-    const int32_t c = n_base + wn * (kBN / 2) + ni * 8 + tid4 * 2;
+    const int32_t c = n_base + wn * kWarpN + ni * 8 + tid4 * 2;
     if (r0 < m) {
       st_relaxed_gpu_f2(partials + sp_base + static_cast<int64_t>(r0) * n_pad + c,
                         d[ni][0], d[ni][1]);
@@ -3887,6 +3889,19 @@ DEFINE_GATE_ROUTE_ALIGN_M16N64(router_gate_route_align_m16n64_t3_e384, 3, 3)
 DEFINE_GATE_ROUTE_ALIGN_M16N64(router_gate_route_align_m16n64_t3_e512, 3, 4)
 #undef DEFINE_GATE_ROUTE_ALIGN_M16N64
 
+extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m16n32_sk_f32(
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ weight,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ counters,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t n_pad,
+    int32_t slabs_per_split) {
+  router_gate_mma_sk_impl<16, 32>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
+}
+
 extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m32n32_sk_f32(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
@@ -5130,7 +5145,14 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
     int32_t target_ctas = 120;
     int32_t max_splits_cap = 16;
 
-    if (m <= 32) {
+    if (m <= 16) {
+      gate_fn = router_gate_mma_m16n32_sk_f32;
+      bm = 16;
+      bn = 32;
+      threads = 128;
+      target_ctas = 120;
+      max_splits_cap = 16;
+    } else if (m <= 32) {
       gate_fn = router_gate_mma_m32n32_sk_f32;
       bm = 32;
       bn = 32;
