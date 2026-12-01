@@ -1566,7 +1566,7 @@ __global__ void __launch_bounds__(SNAP_MAXW * 32, 1) k_snap(const __grid_constan
 // =============================================================================================
 struct ArP {
   const float* acc;        // acc[token * acc_stride + d] (attention output if !split_nsm, or shared expert output)
-  const float* routed;     // routed_k > 0: FP16 [T][routed_k][HIDDEN]; split_nsm > 0: FP32 outproj split-K partials
+  const float* routed;     // routed_k > 0: FP32 [T][routed_k][HIDDEN]; split_nsm > 0: FP32 outproj split-K partials
   int routed_k;            // 0 for attention; 30 (split parts) or 10 (whole experts) for MoE
   int split_nsm, split_nw, split_nwin;   // > 0: reduce outproj split-K partials directly in k_allreduce(0)
   uint8_t* mc;             // multicast base of this all-reduce's area: [4 ranks][T_MAX][2560] bf16
@@ -1654,28 +1654,25 @@ __device__ __forceinline__ void allreduce_body(const ArP& p) {
       const float* src = p.acc + (size_t)t * p.acc_stride + v * 8;
       a = *reinterpret_cast<const float4*>(src); b = *reinterpret_cast<const float4*>(src + 4);
       if (p.routed_k > 0) {
-        const __half* routed_base = reinterpret_cast<const __half*>(p.routed);
-        const __half* rb = routed_base + (size_t)t * p.routed_k * HIDDEN + v * 8;
+        const float* rb = p.routed + (size_t)t * p.routed_k * HIDDEN + v * 8;
         float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f), a1 = make_float4(0.f, 0.f, 0.f, 0.f);
         float4 b0 = make_float4(0.f, 0.f, 0.f, 0.f), b1 = make_float4(0.f, 0.f, 0.f, 0.f);
-        auto add_h8 = [](float4& fa, float4& fb, const uint4& q) {
-          const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(&q.x));
-          const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(&q.y));
-          const float2 f2 = __half22float2(*reinterpret_cast<const __half2*>(&q.z));
-          const float2 f3 = __half22float2(*reinterpret_cast<const __half2*>(&q.w));
-          fa.x += f0.x; fa.y += f0.y; fa.z += f1.x; fa.w += f1.y;
-          fb.x += f2.x; fb.y += f2.y; fb.z += f3.x; fb.w += f3.y;
-        };
         int k = 0;
         for (; k + 1 < p.routed_k; k += 2) {
-          const uint4 q0 = *reinterpret_cast<const uint4*>(rb + (size_t)k * HIDDEN);
-          const uint4 q1 = *reinterpret_cast<const uint4*>(rb + (size_t)(k + 1) * HIDDEN);
-          add_h8(a0, b0, q0);
-          add_h8(a1, b1, q1);
+          const float4 r0 = *reinterpret_cast<const float4*>(rb + (size_t)k * HIDDEN);
+          const float4 r1 = *reinterpret_cast<const float4*>(rb + (size_t)k * HIDDEN + 4);
+          const float4 r2 = *reinterpret_cast<const float4*>(rb + (size_t)(k + 1) * HIDDEN);
+          const float4 r3 = *reinterpret_cast<const float4*>(rb + (size_t)(k + 1) * HIDDEN + 4);
+          a0.x += r0.x; a0.y += r0.y; a0.z += r0.z; a0.w += r0.w;
+          b0.x += r1.x; b0.y += r1.y; b0.z += r1.z; b0.w += r1.w;
+          a1.x += r2.x; a1.y += r2.y; a1.z += r2.z; a1.w += r2.w;
+          b1.x += r3.x; b1.y += r3.y; b1.z += r3.z; b1.w += r3.w;
         }
         if (k < p.routed_k) {
-          const uint4 q0 = *reinterpret_cast<const uint4*>(rb + (size_t)k * HIDDEN);
-          add_h8(a0, b0, q0);
+          const float4 r0 = *reinterpret_cast<const float4*>(rb + (size_t)k * HIDDEN);
+          const float4 r1 = *reinterpret_cast<const float4*>(rb + (size_t)k * HIDDEN + 4);
+          a0.x += r0.x; a0.y += r0.y; a0.z += r0.z; a0.w += r0.w;
+          b0.x += r1.x; b0.y += r1.y; b0.z += r1.z; b0.w += r1.w;
         }
         a.x += (a0.x + a1.x); a.y += (a0.y + a1.y); a.z += (a0.z + a1.z); a.w += (a0.w + a1.w);
         b.x += (b0.x + b1.x); b.y += (b0.y + b1.y); b.z += (b0.z + b1.z); b.w += (b0.w + b1.w);
@@ -2090,7 +2087,7 @@ struct ExpertP {
   const float* selw;         // [T][10] their routing weights times the experts' output scales
   const float2* sela;        // [T][10] the experts' GEMM1 output scales
   const uint8_t* xq;         // [T][XQ_ROW]
-  __half* routed;            // out: deterministic FP16 routed slots [T * (split_parts ? 30 : 10)][HIDDEN]
+  float* routed;             // out: deterministic FP32 routed slots [T * (split_parts ? 30 : 10)][HIDDEN]
   int T;
   int pairs;                 // a group per (token, choice, part) triple (T <= 16) instead of per expert chunk
   int split_parts;           // 1: each (expert, chunk) splits into 3 parts (T <= 64); 0: whole experts
@@ -2412,7 +2409,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
             tmem_wait_ld();
             const int rowi = tile * 128 + q * 32 + lane;
             for (int i = 0; i < nv; i++)
-              p.routed[(size_t)gr.slot[r0 + i] * HIDDEN + rowi] = __float2half_rn(__uint_as_float(u[i]) * gr.sc[r0 + i]);
+              p.routed[(size_t)gr.slot[r0 + i] * HIDDEN + rowi] = __uint_as_float(u[i]) * gr.sc[r0 + i];
           }
         }
         if (gi < 4) probe(p.tr, 5 + 2 * gi);
@@ -2928,7 +2925,7 @@ struct Runner {
     p.split_parts = use_split_parts();
     p.touch = (!p.pairs && T >= 128) ? 1 : 0;
     p.xq = scr + kL.xq;
-    p.routed = reinterpret_cast<__half*>(scr + kL.part);
+    p.routed = reinterpret_cast<float*>(scr + kL.part);
     p.T = T;
     p.tr = Trace{nullptr, S_EXPERT};
     return go(k_expert, p, nsm, X_THREADS, X_DYN, s);
