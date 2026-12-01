@@ -1799,6 +1799,14 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
             };
             let module = compute::module(FUSED_ATTENTION, &[("KERNEL", Value::Text(kernel_name))])?;
             let gate_stride = a.gate.strides()[0];
+            let (span_mul, span_shift) = if stage_span < 2 {
+                (0u32, 0u32)
+            } else {
+                let d64 = stage_span as u64;
+                let l = u64::BITS - (d64 - 1).leading_zeros();
+                let mul = ((1u128 << (31 + l)) + u128::from(d64) - 1) / u128::from(d64);
+                (mul as u32, l - 1)
+            };
             compute::launch(
                 &module,
                 grid,
@@ -1810,6 +1818,8 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
                     Arg::from(gate_stride),
                     Arg::from(word(NAME, "width", width)?),
                     Arg::from(word(NAME, "span", stage_span)?),
+                    Arg::from(span_mul),
+                    Arg::from(span_shift),
                 ],
             )?;
             if let Some(tmp) = allocated {
