@@ -34,7 +34,8 @@ use super::prepare::{
     Checkpoints, deployment, epoch_hosts, epoch_launches, installed_media, prepare_engine,
     replica_configs, stats_sink,
 };
-use super::replica::{ControlThrottle, Ended, EpochTarget, Replica, Replicas, apply_program, take};
+use super::replica::{ControlThrottle, Ended, EpochTarget, Replica, apply_program, take};
+use super::replicas::Replicas;
 use crate::config::{Config, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, Program};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp};
