@@ -178,15 +178,13 @@ __device__ __forceinline__ uint32_t e2m1_ref(float x) {
   const uint32_t m = (a > 0.25f) + (a > 0.75f) + (a > 1.25f) + (a > 1.75f) + (a > 2.5f) + (a > 3.5f) + (a > 5.0f);
   return m | ((x < 0.f) ? 8u : 0u);
 }
-#ifndef GDN_FAST_Q   // default: quantize exactly as the reference does (true division, ties toward zero)
-__device__ __forceinline__ float q_inv(float denom) { return denom; }
-__device__ __forceinline__ uint32_t q_code1(float lo, float d) { return e2m1_ref(lo / d); }
-__device__ __forceinline__ uint32_t q_code2(float lo, float hi, float d) { return e2m1_ref(lo / d) | (e2m1_ref(hi / d) << 4); }
-#else
-__device__ __forceinline__ float q_inv(float denom) { return rcp_approx(denom); }
-__device__ __forceinline__ uint32_t q_code1(float lo, float inv) { return e2m1x2(lo * inv, 0.f) & 0xFu; }
-__device__ __forceinline__ uint32_t q_code2(float lo, float hi, float inv) { return e2m1x2(lo * inv, hi * inv); }
-#endif
+// Default: exact reference E2M1 rounding via IEEE reciprocal (fast multiply, 0-ULP match on BF16 ties
+// in k_route), plus hardware SM100 e2m1x2 with rcp_approx for continuous FP32 intermediates in k_expert.
+__device__ __forceinline__ float q_inv(float denom) { return __frcp_rn(denom); }
+__device__ __forceinline__ uint32_t q_code1(float lo, float inv) { return e2m1_ref(lo * inv); }
+__device__ __forceinline__ uint32_t q_code2(float lo, float hi, float inv) { return e2m1_ref(lo * inv) | (e2m1_ref(hi * inv) << 4); }
+__device__ __forceinline__ float q_inv_fast(float denom) { return rcp_approx(denom); }
+__device__ __forceinline__ uint32_t q_code2_fast(float lo, float hi, float inv) { return e2m1x2(lo * inv, hi * inv); }
 // saturating round-to-nearest-even float -> E4M3 (x >= 0)
 __device__ __forceinline__ uint8_t e4m3_byte(float x) {
   uint16_t r;
