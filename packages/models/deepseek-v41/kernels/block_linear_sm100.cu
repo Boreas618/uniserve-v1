@@ -128,6 +128,14 @@ __device__ __forceinline__ float4 ld_global_f4(const void* ptr) {
   return v;
 }
 
+__device__ __forceinline__ uint4 ld_nc_u4(const void* ptr) {
+  uint4 v;
+  asm("ld.global.nc.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(ptr));
+  return v;
+}
+
 __device__ __forceinline__ uint8_t dsv41_e8m0_pow2_ceil(float x) {
   const uint32_t bits = __float_as_uint(x);
   return static_cast<uint8_t>(((bits >> 23) & 0xFFu) + (((bits & 0x7FFFFFu) != 0u) ? 1u : 0u));
@@ -2176,6 +2184,26 @@ __global__ void __cluster_dims__(1, 1, 8) __launch_bounds__(224, 1)
       out_pitch, 1);
 }
 
+template <int BM>
+__global__ void __cluster_dims__(1, 1, 8) __launch_bounds__(224, 1)
+    block_linear_c8_dsmem_quant_kernel(
+        const __grid_constant__ CUtensorMap w_tmap,
+        const __grid_constant__ CUtensorMap a_tmap,
+        const uint8_t* a_sc_ptr,
+        const uint8_t* __restrict__ w_sc_ptr,
+        uint8_t* __restrict__ out_codes_ptr,
+        uint8_t* __restrict__ out_scales_ptr,
+        int64_t rows,
+        int64_t width,
+        int64_t depth,
+        int64_t s_pitch,
+        int64_t out_pitch,
+        int64_t groups) {
+  block_linear_cluster_dsmem_body<8, BM, true, false>(
+      w_tmap, a_tmap, a_sc_ptr, w_sc_ptr, nullptr, out_codes_ptr, out_scales_ptr, rows, width,
+      depth, s_pitch, out_pitch, groups);
+}
+
 // ---------------------------------------------------------------------------
 // 2. Vectorized PDL split-K reductions (4-way batched coherent loads, 0 64b div)
 // ---------------------------------------------------------------------------
@@ -2453,7 +2481,8 @@ template <
     bool REUSE_STAGES,
     bool QUANT_OUT,
     bool GROUPED,
-    bool PUBLISH_MC = false>
+    bool PUBLISH_MC = false,
+    bool FUSE_QNORM = false>
 __global__ void __launch_bounds__((6 + B_LOADER_WARPS) * 32)
 mxfp8_warp_splitk_sm100(
     const uint8_t* __restrict__ a_ptr,
@@ -2548,7 +2577,12 @@ mxfp8_warp_splitk_sm100(
   // - A-loader warps (0..1) immediately stream static weight tile 0 (NO `griddepcontrol.wait`
   //   since weights are immutable; plain `cp.async.cg` with NO `.L2::cache_hint` before the
   //   barrier per ptxas 13.0 workaround).
-  // - First compute warp initializes `bar_full` and `bar_empty`.
+  // - When `FUSE_QNORM`: all 5 non-A-loader warps (2..6, 160 threads) each preload 1 `uint4`
+  //   (8 BF16) of immutable `q_norm[0..1279]` into registers (4 regs/thread -> keeps 2 CTAs/SM).
+  // - First compute warp initializes `bar_full` (count = `A_LOADER_THREADS` when `FUSE_QNORM`,
+  //   since `sB`/`sSFB` are synchronized by `bar.sync 2, 160` before compute begins).
+  __shared__ float s_qsq[TOKEN_TILE][5];
+  uint4 qn_pre = make_uint4(0u, 0u, 0u, 0u);
   if (warp_idx < A_LOADER_WARPS) {
 #pragma unroll
     for (int ci = 0; ci < A_COPY_ITERS; ++ci) {
@@ -2565,14 +2599,38 @@ mxfp8_warp_splitk_sm100(
           w_sc_ptr + static_cast<int64_t>(w_sc_row) * ks_w + static_cast<int64_t>(tid) * 4;
       cp_async_ca4(sSFA_base_u32 + static_cast<uint32_t>(tid * 4), src_sf);
     }
-  } else if (warp_idx == COMPUTE_WARP_BASE) {
-    if (lane < STAGES) {
-      mbar_init(bar_full_u32 + static_cast<uint32_t>(lane * 8), LOAD_THREADS);
-      if constexpr (REUSE_STAGES) {
-        mbar_init(bar_empty_u32 + static_cast<uint32_t>(lane * 8), 4u);
+  } else {
+    if constexpr (FUSE_QNORM) {
+      const int q_tid = tid - A_LOADER_THREADS;  // 0..159 across warps 2..6
+      const int q_warp = warp_idx - A_LOADER_WARPS;
+      const int col16 = lane * 4;
+      const int sf_byte_in_row = lane >> 2;
+      const __nv_bfloat16* q_norm_ptr = reinterpret_cast<const __nv_bfloat16*>(a_sc_ptr);
+      qn_pre = ld_nc_u4(q_norm_ptr + q_tid * 8);
+      // Zero OOB `sB`/`sSFB` rows strictly before `griddepcontrol.wait` (uses only `rows` arg).
+      uint8_t* const sSFB_u8 = reinterpret_cast<uint8_t*>(sSFB);
+      for (int r = static_cast<int>(rows) - token_base; r < TOKEN_TILE; ++r) {
+        if (r >= 0) {
+          const int dst16 = r * K_TILE16 + (col16 ^ ((r & 7) * 8));
+          *reinterpret_cast<uint2*>(sB + q_warp * B_STAGE_BYTES + dst16 * 2) = make_uint2(0u, 0u);
+          if ((lane & 3) == 0) {
+            sSFB_u8[(q_warp * B_SF_WORDS + r * SF_GROUPS) * 4 + sf_byte_in_row] = 0u;
+          }
+        }
       }
     }
-    asm volatile("fence.mbarrier_init.release.cluster;");
+    if (warp_idx == COMPUTE_WARP_BASE) {
+      if (lane < STAGES) {
+        constexpr uint32_t kFullArrive =
+            FUSE_QNORM ? static_cast<uint32_t>(A_LOADER_THREADS)
+                       : static_cast<uint32_t>(LOAD_THREADS);
+        mbar_init(bar_full_u32 + static_cast<uint32_t>(lane * 8), kFullArrive);
+        if constexpr (REUSE_STAGES) {
+          mbar_init(bar_empty_u32 + static_cast<uint32_t>(lane * 8), 4u);
+        }
+      }
+      asm volatile("fence.mbarrier_init.release.cluster;");
+    }
   }
   __syncthreads();
 
@@ -2613,7 +2671,106 @@ mxfp8_warp_splitk_sm100(
     return;
   }
 
-  if (warp_idx < COMPUTE_WARP_BASE) {
+  if constexpr (FUSE_QNORM) {
+    // 5-warp (`warps 2..6`, 160 threads) bit-exact `split_q_kv_norm_commit_sm100` q-LoRA RMSNorm
+    // + per-32 MXFP8 quant into `sB[0..4]`/`sSFB[0..4]` while A-loader warps stream `wq_b`
+    // weights in parallel. Batches up to 4 active rows into 1 L2 round-trip and 2 total barriers.
+    static_assert(K_TILE == 256 && STAGES == 5 && !REUSE_STAGES && B_LOADER_WARPS == 1,
+                  "FUSE_QNORM requires K_TILE=256, STAGES=5, REUSE_STAGES=false, 1 B-loader warp");
+    asm volatile("griddepcontrol.wait;" : : : "memory");
+    const __nv_bfloat16* q_kv_ptr =
+        launder_after_wait(reinterpret_cast<const __nv_bfloat16*>(a_ptr));
+    const float eps = __uint_as_float(static_cast<uint32_t>(rank));
+    const int q_warp = warp_idx - A_LOADER_WARPS;  // 0..4 == stage `kt`
+    const int q_tid = q_warp * 32 + lane;
+    uint8_t* const sSFB_u8 = reinterpret_cast<uint8_t*>(sSFB);
+    const int col16 = lane * 4;
+    const int sf_byte_in_row = lane >> 2;
+    const __nv_bfloat162* bg = reinterpret_cast<const __nv_bfloat162*>(&qn_pre);
+    const int active_rows = min(TOKEN_TILE, max(0, static_cast<int>(rows) - token_base));
+
+    auto quant_row_batch = [&](int r_start, int r_end) {
+      uint4 rx_buf[4];
+      const int cnt = r_end - r_start;
+#pragma unroll
+      for (int bi = 0; bi < 4; ++bi) {
+        if (bi < cnt) {
+          const int global_r = token_base + r_start + bi;
+          rx_buf[bi] =
+              ld_global_u4(q_kv_ptr + static_cast<int64_t>(global_r) * a_pitch + q_tid * 8);
+        }
+      }
+#pragma unroll
+      for (int bi = 0; bi < 4; ++bi) {
+        if (bi < cnt) {
+          const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&rx_buf[bi]);
+          float sq = 0.0f;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float2 f = __bfloat1622float2(bx[j]);
+            sq = fmaf(f.x, f.x, fmaf(f.y, f.y, sq));
+          }
+#pragma unroll
+          for (int d = 16; d >= 1; d >>= 1) {
+            sq += __shfl_xor_sync(0xFFFFFFFFu, sq, d);
+          }
+          if (lane == 0) {
+            s_qsq[r_start + bi][q_warp] = sq;
+          }
+        }
+      }
+      asm volatile("bar.sync 2, 160;" ::: "memory");
+#pragma unroll
+      for (int bi = 0; bi < 4; ++bi) {
+        if (bi < cnt) {
+          const int r = r_start + bi;
+          const float tot =
+              s_qsq[r][0] + s_qsq[r][1] + s_qsq[r][2] + s_qsq[r][3] + s_qsq[r][4];
+          const float rms = rsqrtf(tot * (1.0f / 1280.0f) + eps);
+          const __nv_bfloat162* bx = reinterpret_cast<const __nv_bfloat162*>(&rx_buf[bi]);
+          float y[8];
+          float amax = 1e-4f;
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            const float2 fx = __bfloat1622float2(bx[j]);
+            const float2 fg = __bfloat1622float2(bg[j]);
+            const float y0 = __bfloat162float(__float2bfloat16(fx.x * rms * fg.x));
+            const float y1 = __bfloat162float(__float2bfloat16(fx.y * rms * fg.y));
+            y[2 * j] = y0;
+            y[2 * j + 1] = y1;
+            amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
+          }
+          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1, 4));
+          amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2, 4));
+          const uint8_t ec = dsv41_e8m0_pow2_ceil(amax * (1.0f / 448.0f));
+          const float inv = __uint_as_float(static_cast<uint32_t>(254u - ec) << 23);
+          uint16_t pk[4];
+#pragma unroll
+          for (int j = 0; j < 4; ++j) {
+            pk[j] = dsv41_pack_e4m3x2(y[2 * j] * inv, y[2 * j + 1] * inv);
+          }
+          const int dst16 = r * K_TILE16 + (col16 ^ ((r & 7) * 8));
+          *reinterpret_cast<uint2*>(sB + q_warp * B_STAGE_BYTES + dst16 * 2) =
+              *reinterpret_cast<const uint2*>(pk);
+          if ((lane & 3) == 0) {
+            sSFB_u8[(q_warp * B_SF_WORDS + r * SF_GROUPS) * 4 + sf_byte_in_row] = ec;
+          }
+        }
+      }
+    };
+
+    if (active_rows > 0) {
+      quant_row_batch(0, min(active_rows, 4));
+    }
+    if (active_rows > 4) {
+      quant_row_batch(4, active_rows);
+    }
+    asm volatile("bar.sync 2, 160;" ::: "memory");
+    if (warp_idx < COMPUTE_WARP_BASE) {
+      asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+      return;
+    }
+  } else if (warp_idx < COMPUTE_WARP_BASE) {
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     asm volatile("griddepcontrol.wait;" : : : "memory");
     a_ptr = launder_after_wait(a_ptr);
@@ -3104,7 +3261,7 @@ cudaError_t launch_c4_dsmem_variant(
     cudaStream_t stream) {
   constexpr size_t kSmem = bl_c4_dsmem_smem_bytes<BM>();
   auto kernel = block_linear_c4_dsmem_kernel<BM, SWIZZLED_A_SC>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/BM >= 64);
+  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess) return attr_err;
   return launch_pdl_cluster_z<4>(
       kernel, dim3(n_tiles, tiles_m, 4u), 224, kSmem, stream, w_tmap, a_tmap,
@@ -3132,6 +3289,27 @@ cudaError_t launch_c8_dsmem_bf16_variant(
       static_cast<const uint8_t*>(call->a_sc_ptr), static_cast<const uint8_t*>(call->w_sc_ptr),
       static_cast<__nv_bfloat16*>(call->out_ptr), call->rows, call->width, call->depth,
       call->s_pitch, call->out_pitch);
+}
+
+template <int BM>
+cudaError_t launch_c8_dsmem_quant_variant(
+    DeviceState& state,
+    int kid,
+    const evoserve_block_linear_call* call,
+    const CUtensorMap& w_tmap,
+    const CUtensorMap& a_tmap,
+    unsigned n_tiles_total,
+    unsigned tiles_m,
+    cudaStream_t stream) {
+  constexpr size_t kSmem = bl_c4_dsmem_smem_bytes<BM>();
+  auto kernel = block_linear_c8_dsmem_quant_kernel<BM>;
+  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
+  if (attr_err != cudaSuccess) return attr_err;
+  return launch_pdl_cluster_z<8>(
+      kernel, dim3(n_tiles_total, tiles_m, 8u), 224, kSmem, stream, w_tmap, a_tmap,
+      static_cast<const uint8_t*>(call->a_sc_ptr), static_cast<const uint8_t*>(call->w_sc_ptr),
+      static_cast<uint8_t*>(call->out_ptr), static_cast<uint8_t*>(call->out_scales_ptr),
+      call->rows, call->width, call->depth, call->s_pitch, call->out_pitch, call->groups);
 }
 
 bool encode_tmap_u8_2d(
@@ -3260,7 +3438,8 @@ template <
     bool REUSE_STAGES,
     bool QUANT_OUT,
     bool GROUPED,
-    bool PUBLISH_MC = false>
+    bool PUBLISH_MC = false,
+    bool FUSE_QNORM = false>
 cudaError_t launch_wsk_variant(
     DeviceState& state,
     int kid,
@@ -3270,8 +3449,9 @@ cudaError_t launch_wsk_variant(
   constexpr int kThreads = (6 + B_LOADER_WARPS) * 32;
   auto kernel = mxfp8_warp_splitk_sm100<
       OUTPUT_TILE, TOKEN_TILE, K_TILE, STAGES, B_LOADER_WARPS, REUSE_STAGES, QUANT_OUT, GROUPED,
-      PUBLISH_MC>;
-  const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
+      PUBLISH_MC, FUSE_QNORM>;
+  const cudaError_t attr_err =
+      ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/kSmem > 40u * 1024u);
   if (attr_err != cudaSuccess) return attr_err;
   const unsigned gx = static_cast<unsigned>(call->groups * (call->width / OUTPUT_TILE));
   const unsigned gy = static_cast<unsigned>((call->rows + TOKEN_TILE - 1) / TOKEN_TILE);
@@ -3285,7 +3465,7 @@ cudaError_t launch_wsk_variant(
       PUBLISH_MC ? call->out_scales_ptr : static_cast<void*>(nullptr),
       PUBLISH_MC ? call->part_ptr : static_cast<void*>(nullptr),
       call->rows, call->width, call->depth, call->a_pitch, call->s_pitch, call->out_pitch,
-      PUBLISH_MC ? call->bm : static_cast<int64_t>(0),
+      PUBLISH_MC ? call->bm : (FUSE_QNORM ? call->chunk_k : static_cast<int64_t>(0)),
       PUBLISH_MC ? call->splits : static_cast<int64_t>(1));
 }
 
@@ -3425,6 +3605,74 @@ extern "C" int32_t evoserve_launch(evoserve_block_linear_call* call, void* raw_s
                 : launch_c4_dsmem_variant<128, false>(
                       state, 58, call, w_tmap, a_tmap, n_tiles, tiles_m, stream);
     }
+    return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
+  }
+
+  if (call->op == 12) {
+    // Small-BS (`rows <= 16`, BS=1..4) grouped `cluster=(1,1,8)` DSMEM split-K=8 MXFP8 `tcgen05`
+    // + inline BF16-round per-32 MXFP8 quant (`wo_a` `groups=2, N=1024, K=4096`): 128 CTAs in 1
+    // wave, 4 K-slabs/CTA, 0 reuse, 0 partials.
+    if (call->groups < 1 || (call->bm != 8 && call->bm != 16) || (call->width & 127) != 0 ||
+        call->depth < 1024 || (call->depth & 1023) != 0 || (call->a_pitch & 127) != 0 ||
+        (call->out_pitch & 31) != 0) {
+      return fail(call, "block_linear_sm100: op=12 invalid shape or alignment");
+    }
+    if (call->a_ptr == nullptr || call->a_sc_ptr == nullptr || call->w_ptr == nullptr ||
+        call->w_sc_ptr == nullptr || call->out_ptr == nullptr || call->out_scales_ptr == nullptr) {
+      return fail(call, "block_linear_sm100: null operand pointer for op=12");
+    }
+    if ((reinterpret_cast<uintptr_t>(call->a_ptr) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(call->w_ptr) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(call->out_ptr) & 3u) != 0) {
+      return fail(call, "block_linear_sm100: unaligned operand pointer for op=12");
+    }
+    CUtensorMap w_tmap{};
+    if (!encode_tmap_u8_2d(
+            &w_tmap, call->w_ptr, static_cast<uint64_t>(call->depth),
+            static_cast<uint64_t>(call->groups * call->width), static_cast<uint64_t>(call->depth),
+            128u, 128u)) {
+      return fail(call, "block_linear_sm100: cuTensorMapEncodeTiled failed for op=12 weight");
+    }
+    CUtensorMap a_tmap{};
+    if (!encode_tmap_u8_2d(
+            &a_tmap, call->a_ptr, static_cast<uint64_t>(call->a_pitch),
+            static_cast<uint64_t>(call->rows), static_cast<uint64_t>(call->a_pitch), 128u,
+            static_cast<uint32_t>(call->bm))) {
+      return fail(call, "block_linear_sm100: cuTensorMapEncodeTiled failed for op=12 activation");
+    }
+    const unsigned n_tiles_total = static_cast<unsigned>(call->groups * (call->width >> 7));
+    const unsigned tiles_m = static_cast<unsigned>((call->rows + call->bm - 1) / call->bm);
+    const cudaError_t err = (call->bm == 8)
+                                ? launch_c8_dsmem_quant_variant<8>(
+                                      state, 67, call, w_tmap, a_tmap, n_tiles_total, tiles_m,
+                                      stream)
+                                : launch_c8_dsmem_quant_variant<16>(
+                                      state, 68, call, w_tmap, a_tmap, n_tiles_total, tiles_m,
+                                      stream);
+    return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
+  }
+
+  if (call->op == 14) {
+    // Low-latency `wq_b` (`rows <= 8`, `depth == 1280`, `width % 32 == 0`) with bit-exact q-LoRA
+    // RMSNorm + per-32 MXFP8 quant fused into B-loader warp (`attn_q_norm_gemm`).
+    // `a_ptr = q_kv BF16 [rows, a_pitch]`, `a_sc_ptr = q_norm BF16 [1280]`, `chunk_k = eps bits`.
+    if (call->rows > 8 || call->groups != 1 || call->depth != 1280 || (call->width & 31) != 0 ||
+        (call->a_pitch & 7) != 0) {
+      return fail(call, "block_linear_sm100: op=14 requires rows<=8, groups==1, depth==1280");
+    }
+    if (call->a_ptr == nullptr || call->a_sc_ptr == nullptr || call->w_ptr == nullptr ||
+        call->w_sc_ptr == nullptr || call->out_ptr == nullptr) {
+      return fail(call, "block_linear_sm100: null operand pointer for op=14");
+    }
+    if ((reinterpret_cast<uintptr_t>(call->a_ptr) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(call->a_sc_ptr) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(call->w_ptr) & 15u) != 0 ||
+        (reinterpret_cast<uintptr_t>(call->w_sc_ptr) & 3u) != 0) {
+      return fail(call, "block_linear_sm100: unaligned operand pointer for op=14");
+    }
+    const cudaError_t err =
+        launch_wsk_variant<32, 8, 256, 5, 1, false, false, false, false, true>(
+            state, 66, call, stream);
     return (err == cudaSuccess) ? 0 : fail(call, cudaGetErrorString(err));
   }
 
