@@ -931,6 +931,18 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
             .integer(Field::Rank, buffer.rank as usize)
             .integer(Field::Ranks, buffer.ranks as usize)
             .run_along(axis, &module)?,
+        5..=128 => Launch::new(Stage::Output)
+            .step(rows, tokens, at.multiprocessors)
+            .read(Field::Attended, &attended)
+            .read(Field::ReduceInput, a.o_proj)
+            .write(Field::ReduceOutput, &mut output)
+            .write(Field::Unicast, &mut buffer.unicast)
+            .write(Field::Multicast, &mut buffer.multicast)
+            .write(Field::Local, &mut buffer.local)
+            .integer(Field::RegionBytes, region)
+            .integer(Field::Rank, buffer.rank as usize)
+            .integer(Field::Ranks, buffer.ranks as usize)
+            .run_along(axis, &module)?,
         _ => {
             let projected_out = product(&attended, a.o_proj, DType::Bf16)?;
             Launch::new(Stage::Reduce)

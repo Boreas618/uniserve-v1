@@ -10,6 +10,13 @@
 
 #pragma once
 
+#include <cuda.h>
+#include <cutlass/cutlass.h>
+#include <cutlass/arch/barrier.h>
+#include <cutlass/detail/sm100_tmem_helper.hpp>
+#include <cute/tensor.hpp>
+#include <cute/arch/tmem_allocator_sm100.hpp>
+
 namespace qsa {
 
 __global__ void pack_dense_four_kernel(const unsigned* weight, uint4* packed,
@@ -192,5 +199,300 @@ __global__ __launch_bounds__(256, 2) void projection_four_kernel(const bf16* x, 
     }
 }
 }  // namespace projection
+
+/// Fused Blackwell `tcgen05` 2D-TMA PDL output projection (`[rows, 1536] @ [2560, 1536]^T`) and
+/// 4-rank Lamport all-reduce for medium steps (`4 < rows <= 128`).
+///
+/// Each 128-thread CTA owns a `64 x BN` output tile (`grid = dim3(40, ceil(rows / BN)) <= 80` CTAs,
+/// 1 CTA/SM cooperative), preloads immutable `o_proj` weight TMA stages before
+/// `cudaGridDependencySynchronize()`, computes the exact BF16 product via `SM100_MMA_F16BF16_SS`,
+/// and immediately broadcasts + reduces via Lamport NVSwitch multicast without materializing the
+/// intermediate `[rows, 2560]` matrix or breaking PDL with a cuBLASLt launch.
+namespace o_proj_fused {
+
+inline CUresult encode_bf16_2d(CUtensorMap* map, const void* ptr, int rows, int cols,
+    int box_rows, int box_cols) {
+    uint64_t extent[2] = {uint64_t(cols), uint64_t(rows)};
+    uint64_t strides[1] = {uint64_t(cols) * 2};
+    uint32_t box[2] = {uint32_t(box_cols), uint32_t(box_rows)};
+    uint32_t elem[2] = {1, 1};
+    return cuTensorMapEncodeTiled(map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2,
+        const_cast<void*>(ptr), extent, strides, box, elem,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
+        CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
+}
+
+__device__ __forceinline__ void tma_load_2d(void* dst, const CUtensorMap* map, uint64_t& bar,
+    int col, int row) {
+    uint32_t sa = uint32_t(__cvta_generic_to_shared(dst));
+    uint32_t ba = uint32_t(__cvta_generic_to_shared(&bar));
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes "
+        "[%0], [%1, {%2, %3}], [%4];"
+        :: "r"(sa), "l"(map), "r"(col), "r"(row), "r"(ba) : "memory");
+}
+
+template<int BN, int Stages>
+struct Shared {
+    using B16 = cutlass::bfloat16_t;
+    using Mma = decltype(cute::make_tiled_mma(cute::SM100_MMA_F16BF16_SS<
+        B16, B16, float, 64, BN, cute::UMMA::Major::K, cute::UMMA::Major::K>{}));
+    using LA = decltype(cute::UMMA::tile_to_mma_shape(cute::UMMA::Layout_K_SW128_Atom<B16>{},
+        cute::partition_shape_A(Mma{}, cute::Shape<cute::Int<64>, cute::_64>{})));
+    using LB = decltype(cute::UMMA::tile_to_mma_shape(cute::UMMA::Layout_K_SW128_Atom<B16>{},
+        cute::partition_shape_B(Mma{}, cute::Shape<cute::Int<BN>, cute::_64>{})));
+    alignas(1024) cute::ArrayEngine<B16, cute::cosize_v<LA>> a[Stages];
+    alignas(1024) cute::ArrayEngine<B16, cute::cosize_v<LB>> b[Stages];
+    alignas(16) uint64_t a_ready[Stages];
+    alignas(16) uint64_t b_ready[Stages];
+    alignas(16) uint64_t mma_done;
+    alignas(16) uint64_t empty[Stages];
+    alignas(16) uint32_t tmem;
+};
+
+template<int BN, int Stages>
+__global__ __launch_bounds__(128, 1) void o_proj_lamport_tcgen05_kernel(
+    const __grid_constant__ CUtensorMap w_map,
+    const __grid_constant__ CUtensorMap x_map,
+    uint4* output, uint8_t* multicast, uint8_t* unicast, uint32_t* state,
+    uint64_t stride, int rank, int rows) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+    using namespace cute;
+    constexpr int BM = 64;
+    constexpr int K_DIM = 1536;
+    constexpr int k_tiles = K_DIM / 64;
+    constexpr int A_BYTES = BM * 64 * 2;
+    constexpr int B_BYTES = BN * 64 * 2;
+    constexpr int TMEM_COLS = BN < 32 ? 32 : BN;
+
+    extern __shared__ __align__(1024) uint8_t smem_raw[];
+    using S = Shared<BN, Stages>;
+    auto& sm = *reinterpret_cast<S*>(smem_raw);
+    using Mma = typename S::Mma;
+    using LA = typename S::LA;
+    using LB = typename S::LB;
+
+    const int tid = int(threadIdx.x);
+    const int m0 = int(blockIdx.x) * BM;
+    const int n0 = int(blockIdx.y) * BN;
+
+    TMEM::Allocator1Sm allocator;
+    if (tid < 32) {
+        allocator.allocate(TMEM_COLS, &sm.tmem);
+        allocator.release_allocation_lock();
+    }
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < Stages; ++s) {
+            initialize_barrier(sm.a_ready[s], 1);
+            initialize_barrier(sm.b_ready[s], 1);
+            initialize_barrier(sm.empty[s], 1);
+        }
+        initialize_barrier(sm.mma_done, 1);
+    }
+    __syncthreads();
+
+    // Preload immutable `o_proj` weight tiles before waiting on `attention_merge_pairs_kernel`.
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < Stages; ++s) {
+            set_barrier_transaction_bytes(sm.a_ready[s], A_BYTES);
+            tma_load_2d(sm.a[s].begin(), &w_map, sm.a_ready[s], s * 64, m0);
+        }
+    }
+
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
+
+    // Read Lamport ring state after the dependency wait so it overlaps the GEMM pipeline.
+    Lamport collective;
+    collective.initialize(multicast, unicast, state, stride, rank);
+
+    if (tid == 0) {
+        #pragma unroll
+        for (int s = 0; s < Stages; ++s) {
+            set_barrier_transaction_bytes(sm.b_ready[s], B_BYTES);
+            tma_load_2d(sm.b[s].begin(), &x_map, sm.b_ready[s], s * 64, n0);
+        }
+    }
+
+    Mma mma;
+    auto cta = mma.get_slice(0);
+    auto partition = cta.partition_C(make_identity_tensor(Shape<Int<BM>, Int<BN>>{}));
+    auto acc = cta.make_fragment_C(partition);
+    acc.data() = sm.tmem;
+
+    if (tid < 32) {
+        mma.accumulate_ = UMMA::ScaleOut::Zero;
+        #pragma unroll 1
+        for (int kt = 0; kt < k_tiles; ++kt) {
+            const int slot = kt % Stages;
+            const int ph = (kt / Stages) & 1;
+            wait_barrier(sm.a_ready[slot], ph);
+            wait_barrier(sm.b_ready[slot], ph);
+            auto sa = make_tensor(make_smem_ptr(sm.a[slot].begin()), LA{});
+            auto sb = make_tensor(make_smem_ptr(sm.b[slot].begin()), LB{});
+            auto ra = cta.make_fragment_A(sa);
+            auto rb = cta.make_fragment_B(sb);
+            #pragma unroll
+            for (int kk = 0; kk < 4; ++kk) {
+                gemm(mma, ra(_, _, kk), rb(_, _, kk), acc);
+                mma.accumulate_ = UMMA::ScaleOut::One;
+            }
+            cutlass::arch::umma_arrive(&sm.empty[slot]);
+        }
+        cutlass::arch::umma_arrive(&sm.mma_done);
+    } else if (tid == 32) {
+        #pragma unroll 1
+        for (int kt = Stages; kt < k_tiles; ++kt) {
+            const int slot = kt % Stages;
+            const int eph = ((kt - Stages) / Stages) & 1;
+            wait_barrier(sm.empty[slot], eph);
+            set_barrier_transaction_bytes(sm.a_ready[slot], A_BYTES);
+            tma_load_2d(sm.a[slot].begin(), &w_map, sm.a_ready[slot], kt * 64, m0);
+            set_barrier_transaction_bytes(sm.b_ready[slot], B_BYTES);
+            tma_load_2d(sm.b[slot].begin(), &x_map, sm.b_ready[slot], kt * 64, n0);
+        }
+    }
+
+    wait_barrier(sm.mma_done, 0);
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+
+    // Reuse `sm.a` (`Stages * 8 KB = 24 KB`) as `[BN][64]` BF16 staging (`<= 8 KB` for `BN <= 64`).
+    bf16* ep = reinterpret_cast<bf16*>(sm.a[0].begin());
+    if constexpr (BN == 16) {
+        auto t2r = make_tmem_copy(SM100_TMEM_LOAD_16dp256b2x{}, acc);
+        auto sl = t2r.get_slice(tid);
+        auto coords = sl.partition_D(partition);
+        auto vals = make_tensor<float>(shape(coords));
+        copy(t2r, sl.partition_S(acc), vals);
+        cutlass::arch::fence_view_async_tmem_load();
+        #pragma unroll
+        for (int i = 0; i < size(vals); ++i)
+            ep[get<1>(coords(i)) * BM + get<0>(coords(i))] = __float2bfloat16_rn(vals(i));
+    } else if constexpr (BN == 32) {
+        auto t2r = make_tmem_copy(SM100_TMEM_LOAD_16dp256b4x{}, acc);
+        auto sl = t2r.get_slice(tid);
+        auto coords = sl.partition_D(partition);
+        auto vals = make_tensor<float>(shape(coords));
+        copy(t2r, sl.partition_S(acc), vals);
+        cutlass::arch::fence_view_async_tmem_load();
+        #pragma unroll
+        for (int i = 0; i < size(vals); ++i)
+            ep[get<1>(coords(i)) * BM + get<0>(coords(i))] = __float2bfloat16_rn(vals(i));
+    } else {
+        auto t2r = make_tmem_copy(SM100_TMEM_LOAD_16dp256b8x{}, acc);
+        auto sl = t2r.get_slice(tid);
+        auto coords = sl.partition_D(partition);
+        auto vals = make_tensor<float>(shape(coords));
+        copy(t2r, sl.partition_S(acc), vals);
+        cutlass::arch::fence_view_async_tmem_load();
+        #pragma unroll
+        for (int i = 0; i < size(vals); ++i)
+            ep[get<1>(coords(i)) * BM + get<0>(coords(i))] = __float2bfloat16_rn(vals(i));
+    }
+    asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
+    __syncthreads();
+    if (tid < 32) allocator.free(sm.tmem, TMEM_COLS);
+
+    constexpr int ITERS = BN / 16;
+    uint4 payloads[ITERS];
+    const int p_local = tid & 7;
+    const int r_base = tid >> 3;
+    const int ch_pack = (m0 >> 3) + p_local;
+    auto* sending = reinterpret_cast<uint4*>(collective.send());
+    auto* receiving = reinterpret_cast<const uint4*>(collective.receive());
+
+    // Broadcast this CTA's `[BN, 64]` output tile via NVSwitch multicast first.
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int r = r_base + it * 16;
+        const int gr = n0 + r;
+        if (gr < rows) {
+            uint4 v = reinterpret_cast<const uint4*>(ep + r * BM + p_local * 8)[0];
+            v.x = lamport_clean_word(v.x);
+            v.y = lamport_clean_word(v.y);
+            v.z = lamport_clean_word(v.z);
+            v.w = lamport_clean_word(v.w);
+            payloads[it] = v;
+            const unsigned off =
+                unsigned(gr) * (H / 8) * 4 + unsigned(rank) * (H / 8) + unsigned(ch_pack);
+            asm volatile("st.relaxed.sys.global.v4.b32 [%0], {%1,%2,%3,%4};"
+                :: "l"(sending + off), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+        }
+    }
+
+    // Clear previous buffer and rotate Lamport ring state during the NVSwitch flight window.
+    const unsigned cta_id = blockIdx.y * gridDim.x + blockIdx.x;
+    const unsigned total_ctas = gridDim.x * gridDim.y;
+    collective.clear_dirty(cta_id * 128u + unsigned(tid), total_ctas * 128u);
+    __syncthreads();
+    if (tid == 0) collective.arrive_and_rotate(total_ctas, unsigned(rows) * (H / 8) * 16u * 4u);
+
+    auto empty_u4 = [](uint4 v) __attribute__((always_inline)) -> bool {
+        return v.x == LAMPORT_EMPTY || v.y == LAMPORT_EMPTY ||
+               v.z == LAMPORT_EMPTY || v.w == LAMPORT_EMPTY;
+    };
+    const int p0 = (rank + 1) & 3;
+    const int p1 = (rank + 2) & 3;
+    const int p2 = (rank + 3) & 3;
+    #pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int gr = n0 + r_base + it * 16;
+        if (gr < rows) {
+            const unsigned row_base = unsigned(gr) * (H / 8) * 4 + unsigned(ch_pack);
+            const uint4* ptr0 = receiving + row_base + unsigned(p0) * (H / 8);
+            const uint4* ptr1 = receiving + row_base + unsigned(p1) * (H / 8);
+            const uint4* ptr2 = receiving + row_base + unsigned(p2) * (H / 8);
+            uint4 r0, r1, r2;
+            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(r0.x), "=r"(r0.y), "=r"(r0.z), "=r"(r0.w) : "l"(ptr0));
+            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(r1.x), "=r"(r1.y), "=r"(r1.z), "=r"(r1.w) : "l"(ptr1));
+            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(r2.x), "=r"(r2.y), "=r"(r2.z), "=r"(r2.w) : "l"(ptr2));
+            uint32_t pending =
+                (empty_u4(r0) ? 1u : 0u) | (empty_u4(r1) ? 2u : 0u) | (empty_u4(r2) ? 4u : 0u);
+            while (pending != 0u) {
+                if (pending & 1u) {
+                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(r0.x), "=r"(r0.y), "=r"(r0.z), "=r"(r0.w) : "l"(ptr0));
+                }
+                if (pending & 2u) {
+                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(r1.x), "=r"(r1.y), "=r"(r1.z), "=r"(r1.w) : "l"(ptr1));
+                }
+                if (pending & 4u) {
+                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+                        : "=r"(r2.x), "=r"(r2.y), "=r"(r2.z), "=r"(r2.w) : "l"(ptr2));
+                }
+                if ((pending & 1u) && !empty_u4(r0)) pending &= ~1u;
+                if ((pending & 2u) && !empty_u4(r1)) pending &= ~2u;
+                if ((pending & 4u) && !empty_u4(r2)) pending &= ~4u;
+            }
+            const uint4 v0 = (rank == 0) ? payloads[it] : (p0 == 0 ? r0 : (p1 == 0 ? r1 : r2));
+            const uint4 v1 = (rank == 1) ? payloads[it] : (p0 == 1 ? r0 : (p1 == 1 ? r1 : r2));
+            const uint4 v2 = (rank == 2) ? payloads[it] : (p0 == 2 ? r0 : (p1 == 2 ? r1 : r2));
+            const uint4 v3 = (rank == 3) ? payloads[it] : (p0 == 3 ? r0 : (p1 == 3 ? r1 : r2));
+            const uint4 ordered[4] = {v0, v1, v2, v3};
+            float sum[8] = {};
+            #pragma unroll
+            for (int peer = 0; peer < 4; ++peer) {
+                const float2 f0 = unpack_bf16_pair(ordered[peer].x);
+                const float2 f1 = unpack_bf16_pair(ordered[peer].y);
+                const float2 f2 = unpack_bf16_pair(ordered[peer].z);
+                const float2 f3 = unpack_bf16_pair(ordered[peer].w);
+                sum[0] += f0.x; sum[1] += f0.y; sum[2] += f1.x; sum[3] += f1.y;
+                sum[4] += f2.x; sum[5] += f2.y; sum[6] += f3.x; sum[7] += f3.y;
+            }
+            output[unsigned(gr) * (H / 8) + unsigned(ch_pack)] = make_uint4(
+                pack_bf16_pair(sum[0], sum[1]), pack_bf16_pair(sum[2], sum[3]),
+                pack_bf16_pair(sum[4], sum[5]), pack_bf16_pair(sum[6], sum[7]));
+        }
+    }
+#endif
+}
+
+}  // namespace o_proj_fused
 
 }  // namespace qsa
