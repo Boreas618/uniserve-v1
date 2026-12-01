@@ -38,6 +38,13 @@ def compile(request):
             "hidden": "i64",
             "eps": "fp32",
             "centred": "i64",
+            "skip_publish": "i64",
+            "bt_unicast": "*u8",
+            "bt_multicast": "*u8",
+            "bt_peers": "*u8",
+            "bt_local": "*u8",
+            "bt_region_bytes": "i64",
+            "bt_local_bytes": "i64",
         },
         "error_bytes": 512,
     }
