@@ -1215,10 +1215,17 @@ fn tiles_combine_shared(
     )?;
     drop(permuted_to_token);
 
-    // Keep `topk_sort -> gate_up (FC1) -> down (FC2)` as an unbroken Blackwell PDL chain so
-    // `down` (`mGridWaitForPrimaryA = 0, B = 1`) preloads its TMA weight tiles during `gate_up`'s
-    // epilogue; the side-stream shared expert finishes concurrently across all three stages and is
-    // joined right before `combine` reads `shared_out`.
+    // For under-saturated batches (`tokens <= 128`), the shared expert finishes during `topk_sort`
+    // + `gate_up` (FC1), so joining here incurs zero wait and leaves `down` (FC2) as the direct
+    // PDL predecessor of `combine`. For saturated batches (`tokens > 128`, e.g. BS=64), joining
+    // after `down` avoids stalling FC2 while `shared_expert_write_f32_64` finishes concurrently.
+    let started = if tokens <= 128 {
+        started.map(compute::Started::wait).transpose()?;
+        None
+    } else {
+        started
+    };
+
     let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
     let down = compute::module(DOWN, &constants(width))?;
     compute::launch(
