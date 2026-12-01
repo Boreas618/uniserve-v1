@@ -49,31 +49,7 @@ use storage::key::{Digest, encoder_output};
 use crate::batch::{Capacity, Numerics, VisionRows};
 
 use super::Scheduler;
-use super::entry::Entry;
-
-/// One image's block in a request's record.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ImageBlock {
-    /// The record position of the block's first row.
-    pub(super) offset: usize,
-    /// The block's rows: one record position each.
-    pub(super) rows: usize,
-    /// The logical position every row of the block rotates from.
-    pub(super) start: u32,
-    /// The logical positions the image takes: the text after it continues this much later.
-    pub(super) positions: u32,
-    /// The client's digest of the image (`ImageInput::digest`).
-    pub(super) digest: [u8; 32],
-    /// The image's encoded file.
-    pub(super) image: Arc<[u8]>,
-}
-
-impl ImageBlock {
-    /// The record position after the block's last row.
-    pub(super) fn end(&self) -> usize {
-        self.offset + self.rows
-    }
-}
+use super::entry::{Entry, ImageBlock};
 
 /// A request's record laid out around its images: the record's prompt and the image blocks in
 /// it, in record order.

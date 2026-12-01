@@ -875,7 +875,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm
             const int32_t page_off = kv_pos - pg * page_i32;
             if (pg >= 0 && pg < max_pg_i32) {
               const uint32_t unit = dsv41_ld_u32(table_base + pg);
-              if (unit != 0u) {
+              if (unit != kNoSlot) {
                 slot_val = static_cast<uint32_t>(
                     static_cast<int64_t>(unit) * page_size + static_cast<int64_t>(page_off));
               }
@@ -911,7 +911,7 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_prepare_entries_sm
           const int32_t page_off = kv_pos - pg * page_i32;
           if (pg >= 0 && pg < max_pg_i32) {
             const uint32_t unit = dsv41_ld_u32(table_base + pg);
-            if (unit != 0u) {
+            if (unit != kNoSlot) {
               slot_val = static_cast<uint32_t>(
                   static_cast<int64_t>(unit) * page_size + static_cast<int64_t>(page_off));
             }

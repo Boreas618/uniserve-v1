@@ -102,7 +102,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="OneGeneration",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/engine/src/process/generation/mod.rs",
+                rel_path="backends/engine/src/process/generation/switch.rs",
                 snippet="""    for group in groups.drain(..before) {
         ended(vec![route.ready(generation, Some(group.clone()))], &what)?;
         ended(vec![route.switch_buckets(generation, group)], &what)?;
@@ -127,7 +127,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="NoNewAfterRollback|OneGeneration",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/engine/src/process/generation/mod.rs",
+                rel_path="backends/engine/src/process/generation/switch.rs",
                 snippet="""    at_boundary(schedulers, || {
         let devices = ended(
             on_ranks(route, |route| route.rollback(generation)),
@@ -428,7 +428,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
                 })""",
             ),
             VerbatimGuard(
-                rel_path="backends/daemon/src/leader/updates.rs",
+                rel_path="backends/daemon/src/leader/updates/follow.rs",
                 snippet="""        if current.flush != target.flush {
             self.flush_cache(&running);
         }""",
@@ -494,7 +494,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="CurrentCommitted",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/daemon/src/node/serve.rs",
+                rel_path="backends/daemon/src/node/serve/converge.rs",
                 snippet="""                Some(Phase::Committed) => {
                     return Ok(leader.update_status().is_some_and(|update| {
                         update.update == id && update.change == proto::admin::ChangeForm::Program
@@ -523,7 +523,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="ServesCurrent",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="backends/daemon/src/node/serve.rs",
+                rel_path="backends/daemon/src/node/serve/mod.rs",
                 snippet="""        let current = self.revisions.current()?;
         let stored = current
             .map(|number| self.revisions.load(number))

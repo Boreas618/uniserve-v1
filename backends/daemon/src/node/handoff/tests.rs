@@ -1,0 +1,460 @@
+use super::*;
+
+/// A daemon's hot restart hands its job records to the next image: a completed job keeps
+/// its record and its video, which crosses by its shared memory's descriptor, and a running
+/// job, stopped at an event boundary, is taken over where it stopped on the engine that
+/// computes it, without being cancelled there, and completes in the next image.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_survives_the_daemons_exec() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use proto::request::wire::{self as wire, JobStatus};
+    use proto::request::{Event, FinishReason};
+
+    use crate::leader::jobs::{resume, unix_now};
+    use crate::test_support::{
+        Arrival, SERVED_MODEL, leader_over, scripted_client, video_jobs,
+    };
+
+    let finished = || Event::Finished {
+        reason: FinishReason::Completed,
+        stop_reason: None,
+        prompt_tokens: 4,
+        completion_tokens: 0,
+    };
+    let progress = |completed_steps| Event::MediaProgress {
+        phase: "denoising".to_owned(),
+        completed_steps,
+    };
+    let kept_video = vec![3_u8; 5000];
+    let made_video = vec![9_u8; 7000];
+
+    // The engine as this image reaches it: the first job completes, the second runs on.
+    let submitted = AtomicUsize::new(0);
+    let first_video = kept_video.clone();
+    let (client, before) = scripted_client(1, move |arrival| match arrival {
+        Arrival::Submitted(_) if submitted.fetch_add(1, Ordering::Relaxed) == 0 => {
+            vec![video_jobs::artifact(first_video.clone()), finished()]
+        }
+        Arrival::Submitted(_) => vec![progress(3)],
+        Arrival::TakenOver(_) => Vec::new(),
+    });
+    let leader = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
+    let limits = leader.server_config().video_jobs;
+    let create = || wire::JobCreate {
+        task: Some(wire::ComputeTask {
+            request: video_jobs::request().encode_wire(),
+            ..Default::default()
+        }),
+        record: Some(wire::JobRecord {
+            total_steps: video_jobs::TOTAL_STEPS,
+            ..Default::default()
+        }),
+    };
+    let until = |id: String, holds: fn(&wire::JobRecord) -> bool, jobs| async move {
+        let jobs: Arc<crate::leader::jobs::Jobs> = jobs;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let record = jobs.retrieve(&id, unix_now()).unwrap();
+            if holds(&record) {
+                return record;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "{record:?}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let now = unix_now();
+    let kept = crate::node::responses::create_job(&leader, create(), &[], &limits, now)
+        .await
+        .unwrap();
+    let completed = until(
+        kept.id.clone(),
+        |record| record.status == JobStatus::Completed as i32,
+        Arc::clone(leader.jobs()),
+    )
+    .await;
+    let running = crate::node::responses::create_job(&leader, create(), &[], &limits, now)
+        .await
+        .unwrap();
+    until(
+        running.id.clone(),
+        |record| record.completed_steps == 3,
+        Arc::clone(leader.jobs()),
+    )
+    .await;
+
+    // The exec's pause, and the records as the handoff carries them.
+    let mut descriptors = Descriptors::default();
+    let handed = hand_jobs(leader.jobs().pause().await, &mut descriptors).unwrap();
+    let encoded = service::msgpack::encode(&handed).unwrap();
+    drop(leader);
+    let handed: Vec<JobHandoff> = service::msgpack::decode(&encoded).unwrap();
+    let mut taken = descriptors.0;
+
+    // The next image reaches the same engine, which continues the running request.
+    let rest = made_video.clone();
+    let (client, after) = scripted_client(1, move |arrival| match arrival {
+        Arrival::TakenOver(_) => vec![
+            progress(video_jobs::TOTAL_STEPS),
+            video_jobs::artifact(rest.clone()),
+            finished(),
+        ],
+        Arrival::Submitted(_) => Vec::new(),
+    });
+    let next = Arc::new(leader_over(SERVED_MODEL.to_owned(), vec![Arc::new(client)]));
+    let jobs = taken_jobs(handed, &mut taken).unwrap();
+    next.jobs().restore(jobs, &limits, unix_now());
+    resume(&next);
+
+    let (record, media) = next.jobs().content(&kept.id, unix_now()).unwrap();
+    assert_eq!(record, completed);
+    assert_eq!(media.bytes.bytes(), &kept_video[..]);
+
+    let done = until(
+        running.id.clone(),
+        |record| record.status == JobStatus::Completed as i32,
+        Arc::clone(next.jobs()),
+    )
+    .await;
+    assert_eq!(done.created_at, running.created_at);
+    assert_eq!(done.completed_steps, video_jobs::TOTAL_STEPS);
+    let (_, media) = next.jobs().content(&running.id, unix_now()).unwrap();
+    assert_eq!(media.bytes.bytes(), &made_video[..]);
+
+    let took_over = after
+        .commands
+        .try_iter()
+        .any(|command| matches!(command.kind, Some(wire::command::Kind::Takeover(_))));
+    assert!(
+        took_over,
+        "the next image takes the running request's stream over"
+    );
+    let cancelled = before
+        .commands
+        .try_iter()
+        .any(|command| matches!(command.kind, Some(wire::command::Kind::Cancel(_))));
+    assert!(
+        !cancelled,
+        "the handed request is not cancelled on its engine"
+    );
+}
+
+#[test]
+fn an_update_report_crosses_the_handoff() {
+    use proto::admin::{ChangeForm, Phase, UpdateReport};
+
+    let report = UpdateReport {
+        change: ChangeForm::Epoch,
+        update: 3,
+        phase: Phase::Trial,
+        epoch: 2,
+        rollback: false,
+        switch_ms: Some(1_234),
+        trial_s: Some(4.5),
+        deadline_s: None,
+        failure: None,
+        uncompared: Vec::new(),
+        claim_failed: None,
+        generation: None,
+        unserved: vec!["launch generation 4: the engine did not start again".to_owned()],
+        storage_kept: vec!["epoch 1: the stop was not proven".to_owned()],
+        publish_failed: vec!["host-1: no claim of the deployment".to_owned()],
+        epoch_form: None,
+        trial: None,
+        transfers: None,
+    };
+    let encoded = service::msgpack::encode(&report).expect("the report encodes");
+    let decoded: UpdateReport = service::msgpack::decode(&encoded).expect("the report decodes");
+    assert_eq!(decoded, report);
+}
+
+#[test]
+fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() {
+    let options = Config::default();
+    let earlier = "1.0.0+0123456789abcdef";
+    let served = crate::config::engine_config(&options).expect("the configuration resolves");
+    let (record, process) = adopted_epoch(
+        7,
+        (12, Some(14), Some(earlier)),
+        Some(4321),
+        (&options, &served),
+    )
+    .expect("the configuration resolves");
+    assert_eq!(record.config.executable, earlier);
+    assert_eq!(process.build, earlier);
+    assert_eq!(record.status, proto::admin::EpochState::Serving);
+    assert_eq!(record.generation, None);
+    assert_eq!(process.generation, 12);
+    assert_eq!(process.pid, Some(4321));
+    assert_eq!(process.interface, Some(14));
+}
+
+/// The next image runs in this image's environment but for the sysroot the exec states: a
+/// named directory replaces `EVOSERVE_SYSROOT`, an unset one removes it so the image serves
+/// its own sysroot, and none keeps it; the exec's time stamp is the exec's own.
+#[test]
+fn the_next_image_runs_with_the_sysroot_the_exec_states() {
+    let variables = || {
+        [
+            ("PATH", "/bin"),
+            (compile::sysroot::VARIABLE, "/srv/serving"),
+            (EXEC_MONO_NS_ENV, "1"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name.into(), value.into()))
+    };
+    let values = |pairs: &[std::ffi::OsString], name: &str| -> Vec<String> {
+        let prefix = format!("{name}=");
+        pairs
+            .iter()
+            .filter_map(|pair| pair.to_str()?.strip_prefix(&prefix).map(str::to_owned))
+            .collect()
+    };
+
+    let moved = environment(
+        variables(),
+        Some(&Named::Path(PathBuf::from("/srv/submitted"))),
+    );
+    assert_eq!(
+        values(&moved, compile::sysroot::VARIABLE),
+        ["/srv/submitted"]
+    );
+    assert_eq!(values(&moved, "PATH"), ["/bin"]);
+    assert!(values(&moved, EXEC_MONO_NS_ENV).is_empty());
+
+    let own = environment(variables(), Some(&Named::Unset));
+    assert!(values(&own, compile::sysroot::VARIABLE).is_empty());
+
+    let kept = environment(variables(), None);
+    assert_eq!(values(&kept, compile::sysroot::VARIABLE), ["/srv/serving"]);
+}
+
+#[test]
+fn a_kept_descriptor_crosses_the_exec_at_its_number() {
+    use std::os::fd::AsFd as _;
+
+    let file = OwnedFd::from(tempfile::tempfile().expect("a file"));
+    let number = file.as_raw_fd();
+    inherit(&file).expect("the descriptor is kept");
+    let flags = rustix::io::fcntl_getfd(&file).expect("getfd");
+    assert!(!flags.contains(rustix::io::FdFlags::CLOEXEC));
+    assert_eq!(file.as_fd().as_raw_fd(), number);
+}
+
+#[test]
+fn cloexec_guard_restores_cloexec_on_failed_exec() {
+    let first = OwnedFd::from(tempfile::tempfile().expect("first file"));
+    let second = OwnedFd::from(tempfile::tempfile().expect("second file"));
+    {
+        let mut guard = CloexecGuard::new();
+        guard.inherit(&first).expect("clear first");
+        guard.inherit(&second).expect("clear second");
+        assert!(
+            !rustix::io::fcntl_getfd(&first)
+                .expect("getfd")
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+        assert!(
+            !rustix::io::fcntl_getfd(&second)
+                .expect("getfd")
+                .contains(rustix::io::FdFlags::CLOEXEC)
+        );
+    }
+    assert!(
+        rustix::io::fcntl_getfd(&first)
+            .expect("getfd")
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
+    assert!(
+        rustix::io::fcntl_getfd(&second)
+            .expect("getfd")
+            .contains(rustix::io::FdFlags::CLOEXEC)
+    );
+}
+
+#[tokio::test]
+async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() {
+    use tokio::io::AsyncWriteExt as _;
+    use tokio::net::UnixStream;
+    use tokio_util::either::Either;
+
+    let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+    let shutdown = CancellationToken::new();
+    // No consumer is set, so the payload stays unread for the handover.
+    let manager = ConnectionManager::new(128 * 1024);
+    manager
+        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .unwrap();
+
+    let payload = vec![b'A'; 16 * 1024];
+    client_sock.write_all(&payload).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+
+    // An exec stops the listeners' intake and the handler calls before its handover.
+    let stopped = manager.stop_accepting().await;
+    let driving = manager.stop_driving_accepts().await;
+    let (connections_handoff, fds, held) = manager.hand_over().await.unwrap();
+    shutdown.cancel();
+    // The exec replaces this image: nothing it held is given back.
+    let _replaced = std::mem::ManuallyDrop::new((held, driving, stopped));
+
+    let encoded = service::msgpack::encode(&connections_handoff)
+        .expect("ConnectionsHandoff encodes cleanly");
+    assert!(
+        encoded.len() < payload.len(),
+        "encoded ConnectionsHandoff ({} B) must not duplicate {} B of rx_memfd payload",
+        encoded.len(),
+        payload.len()
+    );
+    let decoded: ConnectionsHandoff = service::msgpack::decode(&encoded).unwrap();
+    let next_shutdown = CancellationToken::new();
+    let resumed = ConnectionManager::resume(decoded, fds, next_shutdown.clone()).unwrap();
+    assert_eq!(resumed.open_count(), 1);
+    next_shutdown.cancel();
+}
+
+/// Growing a single-node deployment into a multi-node deployment renames the adopted
+/// single-node launch's host, engine_host, and worker-group rank hosts to the leader's
+/// `hosts[0]` entry so subsequent updates find the serving engine's ranks.
+#[test]
+fn a_single_node_launch_renames_its_host_when_growing_to_several_nodes() {
+    let config = Config {
+        engine_host: Some("rank-0".to_owned()),
+        ..Config::default()
+    };
+    let engine_config = crate::config::engine_config(&config).unwrap();
+    let mut served = proto::config::EngineArgs::new(engine_config.clone());
+    served.host = "rank-0".to_owned();
+
+    let hosts = vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()];
+
+    rename_single_node_launch(&mut served, &hosts, "10.0.0.1");
+    assert_eq!(served.host, "10.0.0.1");
+    assert_eq!(served.engine_config.parallel.engine_host, "10.0.0.1");
+    let placed = crate::engine::control::world_hosts(&served.engine_config).unwrap();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].host, "10.0.0.1");
+
+    // `epoch_launches` stores `EngineArgs::new(...)` with `host == ""`; only `engine_host`
+    // and the worker-group ranks carry the old local hostname.
+    let mut unplaced = proto::config::EngineArgs::new(engine_config);
+    assert!(unplaced.host.is_empty());
+    rename_single_node_launch(&mut unplaced, &hosts, "10.0.0.1");
+    assert_eq!(unplaced.engine_config.parallel.engine_host, "10.0.0.1");
+    let placed = crate::engine::control::world_hosts(&unplaced.engine_config).unwrap();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].host, "10.0.0.1");
+
+    // A launch already placed on a joined member host must not be rewritten to the leader.
+    let member_cfg = Config {
+        engine_host: Some("10.0.0.2".to_owned()),
+        ..Config::default()
+    };
+    let mut on_member =
+        proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
+    rename_single_node_launch(&mut on_member, &hosts, "10.0.0.1");
+    assert_eq!(on_member.engine_config.parallel.engine_host, "10.0.0.2");
+    let placed = crate::engine::control::world_hosts(&on_member.engine_config).unwrap();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].host, "10.0.0.2");
+}
+
+#[test]
+fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
+    let member_cfg = Config {
+        hosts: vec!["10.0.0.1".to_owned(), "10.0.0.2".to_owned()],
+        engine_host: Some("10.0.0.2".to_owned()),
+        ..Config::default()
+    };
+    let served =
+        proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
+
+    // Serialized member host is preserved.
+    assert_eq!(
+        resolved_adopted_processes(&[("10.0.0.2".to_owned(), 7)], 7, &served, "10.0.0.1"),
+        vec![("10.0.0.2".to_owned(), 7)]
+    );
+    // Older handoff without `processes` derives the member host from `served.engine_config`.
+    assert_eq!(
+        resolved_adopted_processes(&[], 7, &served, "10.0.0.1"),
+        vec![("10.0.0.2".to_owned(), 7)]
+    );
+    // A prior exec that mistagged a member-hosted replica as the leader self-heals.
+    assert_eq!(
+        resolved_adopted_processes(&[("10.0.0.1".to_owned(), 7)], 7, &served, "10.0.0.1"),
+        vec![("10.0.0.2".to_owned(), 7)]
+    );
+}
+
+/// Planned cross-host handover carries the monotonic `highest_epoch` watermark while
+/// accepting pre-fix payloads that omitted the field (defaulting to `0`).
+#[test]
+fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
+    let config = Config {
+        model: Some("org/model".to_owned()),
+        hosts: vec!["10.0.0.2".to_owned()],
+        ..Config::default()
+    };
+    let payload = HandoverPayload {
+        format: FORMATS.newest(),
+        deployment: "model".to_owned(),
+        revision: 9,
+        elapsed_s: 1.5,
+        config: crate::config::printed(&config).unwrap(),
+        stated: Vec::new(),
+        api_key: None,
+        revisions: crate::package::revision::ExportedRevisions {
+            current: None,
+            revisions: Vec::new(),
+        },
+        replicas: Vec::new(),
+        adapters: std::collections::BTreeMap::new(),
+        admissions_paused: false,
+        jobs: Vec::new(),
+        peer_secret: None,
+        spoken: Vec::new(),
+        highest_epoch: 7,
+    };
+    let encoded = encode_handover(&payload).unwrap();
+    let (decoded, _) = decode_and_validate_handover(&encoded, "model", "10.0.0.2").unwrap();
+    assert_eq!(decoded.highest_epoch, 7);
+
+    // Encode a payload without `highest_epoch` to simulate a pre-fix leader image.
+    #[derive(Serialize)]
+    struct PreFixHandoverPayload {
+        format: u32,
+        deployment: String,
+        revision: u64,
+        elapsed_s: f64,
+        config: String,
+        stated: Vec<String>,
+        api_key: Option<String>,
+        revisions: crate::package::revision::ExportedRevisions,
+        replicas: Vec<HandoverReplica>,
+        adapters: std::collections::BTreeMap<String, Adapter>,
+        admissions_paused: bool,
+        jobs: Vec<HandoverJob>,
+        peer_secret: Option<[u8; 32]>,
+        spoken: Vec<u32>,
+    }
+    let pre_fix = service::msgpack::encode(&PreFixHandoverPayload {
+        format: payload.format,
+        deployment: payload.deployment,
+        revision: payload.revision,
+        elapsed_s: payload.elapsed_s,
+        config: payload.config,
+        stated: payload.stated,
+        api_key: payload.api_key,
+        revisions: payload.revisions,
+        replicas: payload.replicas,
+        adapters: payload.adapters,
+        admissions_paused: payload.admissions_paused,
+        jobs: payload.jobs,
+        peer_secret: payload.peer_secret,
+        spoken: payload.spoken,
+    })
+    .unwrap();
+    let (decoded_old, _) = decode_and_validate_handover(&pre_fix, "model", "10.0.0.2").unwrap();
+    assert_eq!(decoded_old.highest_epoch, 0);
+}

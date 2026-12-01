@@ -11,6 +11,7 @@ pub(crate) mod jobs;
 pub mod migration;
 pub(crate) mod prepare;
 pub(crate) mod replica;
+pub(crate) mod replicas;
 pub(crate) mod series;
 pub mod standby;
 /// Makes `served` name `name`, logging the name it replaces.
@@ -47,7 +48,7 @@ use tracing::{info, warn};
 
 use self::migration::RequestEvents;
 use self::prepare::{Checkpoints, epoch_hosts, epoch_launches, installed_media, prepare_engine};
-use self::replica::Replicas;
+use self::replicas::Replicas;
 use crate::config::{Config, ModelKind, Stated};
 use crate::engine::client::{EngineClient, EngineOp, EngineReply, SubmitError};
 use crate::engine::control::{EngineControl, LaunchNumbers, NodeOp, NodeReply};
@@ -59,7 +60,8 @@ use crate::updates::{Transition, Updater};
 
 pub(crate) use self::prepare::{replica_id, stats_sink};
 pub use self::replica::AdapterSelection;
-pub(crate) use self::replica::{Adapter, EngineHandoff, Quiescence, Replica, StatusChanges};
+pub(crate) use self::replica::{Adapter, EngineHandoff, Replica};
+pub(crate) use self::replicas::{Quiescence, StatusChanges};
 pub(crate) use crate::updates::UpdateError;
 
 /// A task an engine serves.
