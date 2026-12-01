@@ -1414,7 +1414,7 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
   static_assert(
       BM == 32 || BM == 64 || BM == 128,
       "shared_up_c4_dsmem_kernel supports BM in {32, 64, 128}");
-  static constexpr int STAGES = (BM == 128) ? 2 : 3;
+  static constexpr int STAGES = 3;
   static constexpr int ACC_COLS = BM;
   static constexpr int TMEM_COLS = (BM == 128) ? 256 : 128;
   static constexpr uint32_t N_BITS = static_cast<uint32_t>(BM / 8) << 17;
@@ -1928,7 +1928,7 @@ static_assert(
 
 template <int BM>
 constexpr size_t shared_up_c4_dsmem_smem_bytes() {
-  constexpr int STAGES = (BM == 128) ? 2 : 3;
+  constexpr int STAGES = 3;
   const size_t raw = static_cast<size_t>(STAGES) *
                          (16384u + static_cast<size_t>(BM) * 128u + 1024u) +
                      static_cast<size_t>(2 * STAGES + 2) * 8u + 16u;
@@ -1936,10 +1936,10 @@ constexpr size_t shared_up_c4_dsmem_smem_bytes() {
 }
 
 static_assert(
-    shared_up_c4_dsmem_smem_bytes<32>() <= 101376u &&
-        shared_up_c4_dsmem_smem_bytes<64>() <= 101376u &&
-        shared_up_c4_dsmem_smem_bytes<128>() <= 101376u,
-    "shared_up_c4_dsmem_kernel dynamic SMEM must stay <= 101,376 B (default 100 KiB SMEM / 156 KiB L1D carveout)");
+    shared_up_c4_dsmem_smem_bytes<32>() <= 106496u &&
+        shared_up_c4_dsmem_smem_bytes<64>() <= 106496u &&
+        shared_up_c4_dsmem_smem_bytes<128>() <= 106496u,
+    "shared_up_c4_dsmem_kernel dynamic SMEM must stay <= 104 KiB (228 KiB MaxShared carveout)");
 
 template <int BM, bool SWIZZLE>
 cudaError_t launch_shared_up_c4_dsmem(
