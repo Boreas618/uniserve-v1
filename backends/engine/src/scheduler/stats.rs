@@ -50,6 +50,15 @@ pub(super) fn empty() -> SchedulerStats {
 }
 
 impl Scheduler {
+    /// Updates the interval's peak batches in flight after a group admits a batch to its
+    /// executor (`Scheduler::submit_queued`).
+    pub(super) fn record_batches_in_flight(&mut self) {
+        self.stats.peak_batches_in_flight = self
+            .stats
+            .peak_batches_in_flight
+            .max(self.batches_in_flight());
+    }
+
     /// Counts a batch passed to its executor: one more batch submitted, and its calls launched in
     /// its function's domain, where each holds a credit until its output is applied. `formed` is the
     /// start of the step that formed the batch: each call is charged the scheduler's time from
@@ -58,10 +67,7 @@ impl Scheduler {
         let calls = batch.requests.len() as u64;
         let waited = micros(formed.elapsed());
         add(&mut self.stats.step_counter, 1);
-        self.stats.peak_batches_in_flight = self
-            .stats
-            .peak_batches_in_flight
-            .max(self.batches_in_flight());
+        self.record_batches_in_flight();
 
         let domain = &mut self.stats.domain_stats[domain_of(&batch.shape)];
         add(&mut domain.launched_calls, calls);
@@ -265,6 +271,37 @@ impl Scheduler {
             .sum()
     }
 
+    /// The pages held by published blocks in `arenas` that no running request holds, summed over
+    /// the groups: what a shortage gives up before any request gives way, and so room for a
+    /// request admitted now (`proto::report::Pages::reclaimable`). A page is a part of its arena,
+    /// as the report's used pages count it; a block takes the parts its class's page shapes fill.
+    fn reclaimable_pages(&self, arenas: &[u32]) -> u64 {
+        let contexts = self.serving.contexts();
+        let mut pages: u64 = 0;
+        for (index, group) in self.groups.iter().enumerate() {
+            for (ctx, &class) in self.contexts.iter().enumerate() {
+                let unheld = contexts.unheld_named_count(index, ctx) as u64;
+                if unheld == 0 {
+                    continue;
+                }
+                let Some(&region) = group.regions(class).first() else {
+                    continue;
+                };
+                let arena = self.arena(region);
+                if !arenas.contains(&arena) {
+                    continue;
+                }
+                let Some(shape) = self.layout_classes.get(usize::from(class)) else {
+                    continue;
+                };
+                let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
+                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+                pages = pages.saturating_add(unheld.saturating_mul(bytes.div_ceil(part)));
+            }
+        }
+        pages
+    }
+
     /// When the next report is due: the loop need not wake for statistics before it.
     pub(super) fn stats_due(&self) -> Instant {
         self.published + self.config.report_period
@@ -324,7 +361,7 @@ impl Scheduler {
             .samples
             .extend(std::mem::take(&mut self.committed).samples());
         report.samples.extend(self.ledger.samples());
-        report.samples.extend(self.schedule.boundary().samples());
+        report.samples.extend(self.schedule.boundary_samples());
         report.samples.extend(super::cost::ROUTES.samples());
 
         // The worker counters are absent when none changed in the interval.

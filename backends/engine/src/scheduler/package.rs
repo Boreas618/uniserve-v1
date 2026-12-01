@@ -264,10 +264,10 @@ impl Schedule {
         self.records.clone()
     }
 
-    /// The account of the decisions asked since the scheduler's last report, which the report
-    /// takes ([`Boundary::samples`]).
-    pub(super) fn boundary(&self) -> &Boundary {
-        &self.boundary
+    /// The counter samples of the decisions asked since the scheduler's last report, leaving the
+    /// account empty ([`Boundary::samples`]).
+    pub(super) fn boundary_samples(&self) -> Vec<proto::report::Sample> {
+        self.boundary.samples()
     }
 
     /// What a schedule of this scheduler is instantiated over ([`Preparation`]), which another

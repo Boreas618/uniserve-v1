@@ -130,6 +130,17 @@ TargetsTracked ==
                       \/ replies[i].outcome.launch = l
                       \/ replies[i].effect.k = "spawn" /\ replies[i].effect.launch = l
 
+\* What the daemon side of C2's rollbacks (`RollbackInvariant.tla`, `DoneFactR`) takes of a
+\* relaunch's end: the engine started again is at a launch no serving engine or target of the
+\* update is at. The leader numbers every start from the deployment's one counter, so a relaunch
+\* starts only a launch no engine was started at (`EndsOf`), and the daemon learns that launch
+\* from this end alone.
+RelaunchedFresh ==
+    \A i \in DOMAIN replies :
+        replies[i].effect.k = "relaunch" /\ replies[i].outcome.k = "started" =>
+            /\ \A k \in DOMAIN d.u.nodes : d.u.nodes[k].launch # replies[i].outcome.launch
+            /\ \A k \in DOMAIN d.u.targets : d.u.targets[k].launch # replies[i].outcome.launch
+
 \* C6: a serving engine takes a newer update's prepare: an update that ended without its rollback
 \* reaching the engine (an undelivered switch or rollback) leaves nothing that refuses the next,
 \* and the generation number the daemon gives is above every one the engine prepared.

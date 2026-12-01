@@ -1,0 +1,392 @@
+//! Wire-level request/control protocol types shared between [`super::client::EngineClient`]
+//! and callers across the daemon.
+
+use std::sync::Arc;
+
+use proto::report::SchedulerStats;
+use proto::request::{GenerationLimits, wire};
+use service::Connection;
+
+use super::ProcessSocket;
+use crate::observation::Store;
+
+/// One engine process on a node, by the engine number its process link is
+/// registered under, which a command names and a report carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochProcess {
+    /// The node the engine runs on.
+    pub host: String,
+    /// The engine number its process connection is registered under, which a
+    /// command names and a report carries.
+    pub engine: u64,
+}
+
+/// What a ready engine serves, as callers outside `daemon::engine` inspect it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineCapabilities {
+    /// The limits every request is checked against.
+    pub limits: GenerationLimits,
+    /// The engine's schedulers, one per DP rank.
+    pub schedulers: u32,
+    /// The largest KV cache segment unit count across worker groups, if reported.
+    pub max_segment_units: Option<u32>,
+}
+
+/// A command-response operation sent to an engine over its request connection
+/// ([`EngineClient::operate`]).
+#[derive(Debug, Clone)]
+pub enum EngineOp {
+    /// Prepares routed-expert redistribution copies on every rank.
+    PrepareExperts(std::collections::HashMap<String, wire::ExpertOrder>),
+    /// Runs the prepared expert redistribution copies beside batches.
+    StartExperts,
+    /// Abandons the prepared or copying expert redistribution.
+    AbortExperts,
+    /// Commits completed expert copies and records the order.
+    CommitExperts(std::collections::HashMap<String, wire::ExpertOrder>),
+    /// Loads the LoRA adapter at `path` into `slot` on every rank.
+    LoadAdapter { slot: u32, path: String },
+    /// Releases `slot`'s LoRA adapter on every rank.
+    UnloadAdapter { slot: u32 },
+    /// Replaces the step values every scheduler reads from its next step on.
+    Tune(proto::config::Tuning),
+    /// Measures what a generation update would take beside the serving graphs.
+    MeasureRoom {
+        recapture: bool,
+        graphs: Option<proto::config::GraphOptions>,
+    },
+    /// Reads every process's ring spans ending at or after `since` (ns).
+    ReadSpans { since: u64 },
+    /// Asks the engine's controllers what a target engine lost once an epoch update's switch
+    /// began makes of the update (`Controller::target_lost`); an engine of a version before
+    /// `TARGET_LOST` is not asked and answers `Rollback`.
+    ReadTargetLost,
+    /// Gives back or restores the KV cache device storage.
+    ResizeCache(wire::CacheChange),
+    /// Gives back the tail of the KV cache until the quota of each named GPU holds its bytes.
+    ReserveStorage(std::collections::BTreeMap<storage::manifest::Gpu, u64>),
+    /// Lowers every rank's GPU share to `deployment` and per-group shares.
+    LowerFractions {
+        deployment: f64,
+        groups: std::collections::BTreeMap<String, f64>,
+    },
+    /// Forwards raw connection bytes to the engine's wasm protocol `Handler`. `store` is the
+    /// observation store whose tables the handler fetches through cursors (`wire::Fetch`): the
+    /// ones the request's listener admits ([`readable`]); `None` for a daemon that holds no
+    /// store, whose handler's fetches fail. `stats_json` carries the exported series with a
+    /// `/metrics` request on a connection whose agreed version is before `proto::METRICS`.
+    HandleBytes {
+        connection: u64,
+        input: Vec<u8>,
+        models: Vec<String>,
+        capabilities: Vec<u8>,
+        stats_json: Vec<u8>,
+        slots: Vec<wire::ReplicaSlot>,
+        is_admin: bool,
+        api_key: Option<String>,
+        max_request_body: u64,
+        max_request_head: u64,
+        /// The trace id the daemon gave the request the bytes may complete
+        /// (`wire::HandleBytes::trace`).
+        trace: u64,
+        store: Option<Store>,
+        /// What resolves the media a video request's handler names by URL (`wire::FetchMedia`)
+        /// under the deployment's `media_config`; `None` for a daemon that resolves none, whose
+        /// handler's asks are refused.
+        media: Option<Arc<crate::media::Connector>>,
+    },
+    /// Formats one or more timestamped scheduler events for a compute request through the engine's
+    /// `ChatEngine`, `Handler::respond` probes, and wasm protocol `Handler`.
+    FormatEvents {
+        session: Vec<u8>,
+        events: Vec<wire::TimedEvent>,
+    },
+    /// Responds to one batch of a subscription's events (`events_json`, the batch's JSON rows of
+    /// the `events` table) through the wasm protocol `Handler` that accepted the subscription,
+    /// whose state `session` carries.
+    Notify {
+        session: Vec<u8>,
+        events_json: Vec<u8>,
+    },
+    /// Responds to an operation on the job records (`HandledBytes::job`) through the wasm
+    /// protocol `Handler` that accepted it, whose state `session` carries: with the records it
+    /// concerns and the media whose bytes the daemon writes after the response, or with why the
+    /// daemon refused it. Sent to an engine of version `proto::JOBS` or later.
+    FormatJob {
+        session: Vec<u8>,
+        jobs: Vec<wire::JobRecord>,
+        media: Option<wire::JobMedia>,
+        failure: Option<wire::JobFailure>,
+    },
+    /// Evaluates registered wasm `Controller` packages with current options, optional active
+    /// update trial context and lifecycle events: with a trial or events
+    /// every controller (an update's judgment, an event every controller observes), otherwise
+    /// the controllers whose period has elapsed at `now_ns` (nanoseconds since the UNIX epoch).
+    /// An engine of a version before `CONTROLLER_EVENTS` is lent no events.
+    TuneControllers {
+        options: Vec<u8>,
+        trial: Option<Vec<u8>>,
+        now_ns: u64,
+        events: Vec<wire::ControllerEvent>,
+    },
+    /// Hands the engine the buckets of the deployment's time series (`wire::Series`, its `id`
+    /// the command's own), which its packages read; sent to an engine of version `SERIES` or
+    /// later.
+    Series(Vec<wire::SeriesMetric>),
+    /// Routes `request` (prost-encoded `wire::Request` bytes) over the serving `slots` by the
+    /// deployment's `Schedule::pick`, as `HandleBytes` routes a request it lowers; `waiter` is
+    /// the leader's number for the request while it asks again (`wire::Route::waiter`).
+    Route {
+        request: Vec<u8>,
+        slots: Vec<wire::ReplicaSlot>,
+        waiter: u64,
+    },
+}
+
+/// A generation's packages as a program replaces them ([`EngineClient::take_program`]): the
+/// built-in packages and the deployment's package.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Program {
+    pub builtins: proto::config::Package,
+    pub package: Option<proto::config::Package>,
+    /// The modules a replica built of the packages, the built-in packages' and the deployment's,
+    /// which the receiving engine installs instead of building them; `None` for an engine that
+    /// builds or holds them itself.
+    pub built: Option<Built>,
+}
+
+/// The modules a replica's engine built of a program's packages, the built-in packages' and the
+/// deployment's (none for a deployment the built-in packages serve alone).
+pub type Built = (wire::BuiltModule, Option<wire::BuiltModule>);
+
+impl Program {
+    /// The packages `config` serves with, to be built by the engine that receives them.
+    pub fn of(config: &proto::config::EngineConfig) -> Self {
+        Self {
+            builtins: config.builtins.clone(),
+            package: config.package.clone(),
+            built: None,
+        }
+    }
+
+    /// This program with the modules `built` a replica's engine made of it.
+    pub fn built(self, built: Built) -> Self {
+        Self {
+            built: Some(built),
+            ..self
+        }
+    }
+
+    /// Whether `config` serves with this program's packages.
+    pub fn serves(&self, config: &proto::config::EngineConfig) -> bool {
+        self.builtins == config.builtins && self.package == config.package
+    }
+}
+
+/// The payload returned by [`EngineClient::operate`].
+#[derive(Debug)]
+pub enum EngineReply {
+    Empty,
+    ExpertAllocations(Vec<wire::ExpertAllocation>),
+    AdapterReports(Vec<wire::AdapterReport>),
+    Rooms(Vec<wire::DeviceRoom>),
+    Spans {
+        epoch: u64,
+        spans: Vec<service::span::Span>,
+    },
+    WeightReports(Vec<wire::WeightReport>),
+    HandledBytes {
+        need_more: bool,
+        /// When `need_more`: the unread bytes the frame needs at least, 0 when unknown
+        /// (`HandledBytes::need_bytes`).
+        need_bytes: usize,
+        consumed: usize,
+        response: Vec<u8>,
+        close_after: bool,
+        compute: Option<wire::ComputeTask>,
+        subscription: Option<wire::Subscription>,
+        /// Boxed: a job request is several times the size of every other reply.
+        job: Option<Box<wire::JobRequest>>,
+    },
+    FormattedEvents {
+        session: Vec<u8>,
+        response: Vec<u8>,
+        finished: bool,
+        failed: bool,
+        samples: Vec<proto::report::Sample>,
+    },
+    ProgramApplied {
+        swapped: bool,
+        built: Built,
+    },
+    /// What the engine's controllers state of a target lost once an epoch update's switch began
+    /// ([`EngineOp::ReadTargetLost`]).
+    TargetLostStated(wire::TargetLost),
+    /// What the controllers a [`EngineOp::TuneControllers`] asked answered: each one's key and
+    /// the postcard-encoded `evoserve::options::Options` it returned (`None` changes nothing), in
+    /// key order, and when the next controller is due on the clock of the call's `now_ns`.
+    ControllerDecision {
+        answers: Vec<(String, Option<Vec<u8>>)>,
+        next_ns: Option<u64>,
+    },
+    /// The slots, by their index in the [`EngineOp::Route`] that asked, the request's prompt and
+    /// its tokens are computed on; `None` when the schedule placed it nowhere.
+    Routed {
+        prefill: Option<u32>,
+        decode: Option<u32>,
+    },
+}
+
+/// What a ready engine reported it serves.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineInfo {
+    /// The limits every request is checked against.
+    pub limits: GenerationLimits,
+    /// The engine's schedulers, one per DP rank.
+    pub schedulers: u32,
+    /// Each worker group's KV cache segments as the engine started with
+    /// them.
+    pub segments: Vec<wire::CacheSegments>,
+    /// The batch the workers were started for, within which the schedulers
+    /// take scheduling limits in place.
+    pub capacity: wire::BatchCapacity,
+    /// The page seeds of the page chains the engine's workers compute
+    /// (`storage::key::page_seed`): equal between epochs whose models,
+    /// numerics and page layouts agree.
+    pub prefix_seeds: Vec<[u8; 32]>,
+    /// How often each scheduler reports its statistics: the period whose
+    /// interval each report covers, which the readers of the reports (the
+    /// metrics, an epoch's observer and trial) take as the reports' cadence.
+    pub stats_period: std::time::Duration,
+}
+
+/// Why an engine's report of what it serves is refused: it leaves out a part
+/// the request interface requires, or states one in another form.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum InfoError {
+    /// It states no generation limits.
+    #[error("the engine stated no generation limits")]
+    Limits,
+    /// It states no batch capacity.
+    #[error("the engine stated no batch capacity")]
+    Capacity,
+    /// A page seed is not a 32-byte key.
+    #[error("the engine stated a page seed of {0} bytes, not 32")]
+    Seed(usize),
+}
+
+impl TryFrom<wire::EngineInfo> for EngineInfo {
+    type Error = InfoError;
+
+    fn try_from(info: wire::EngineInfo) -> Result<Self, InfoError> {
+        let prefix_seeds = info
+            .prefix_seeds
+            .iter()
+            .map(|seed| {
+                <[u8; 32]>::try_from(seed.as_slice()).map_err(|_| InfoError::Seed(seed.len()))
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            limits: info
+                .limits
+                .map(GenerationLimits::from)
+                .ok_or(InfoError::Limits)?,
+            schedulers: info.schedulers,
+            segments: info.segments,
+            capacity: info.capacity.ok_or(InfoError::Capacity)?,
+            prefix_seeds,
+            stats_period: std::time::Duration::from_millis(u64::from(info.stats_period_ms)),
+        })
+    }
+}
+
+/// Where an engine is in its life, as its client knows it: the lifecycle
+/// the engine announces on its request link, and `Failed` once the link ended
+/// without the engine's report that it stopped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EngineState {
+    /// It loads its ranks, resolves its modules and captures its graphs.
+    Starting,
+    /// It executes and admits nothing, with its storage mapped and its
+    /// graphs captured: an update's target or a standby before its
+    /// promotion, or an engine that drained.
+    Parked,
+    /// It admits and executes requests.
+    Serving,
+    /// It admits nothing more; its requests end as migratable at their step
+    /// boundaries.
+    Draining,
+    /// It reported that it shut down, every request it held having ended before the report, or
+    /// its client let go of its link ([`EngineClient::detach`]).
+    Stopped,
+    /// It serves nothing more: its start failed, its ranks are lost, or its request link ended
+    /// without its report that it stopped, a fault of the engine whose process the client then
+    /// stops.
+    Failed(String),
+}
+
+/// The process of the engine a client serves, as this daemon's supervision knows it.
+pub struct EngineProcess {
+    /// The launch number the process is supervised under in the engine group, which its hello
+    /// states, a command names and its exit report carries.
+    pub(crate) engine: u64,
+    /// The daemon's process socket, which stops the process when its request link ends without
+    /// its report that it stopped.
+    pub(crate) processes: ProcessSocket,
+    /// The daemon connection the process lives under, when this daemon's engine control started
+    /// it or the previous image passed it on: the process ends with it.
+    pub(crate) control: Option<Connection>,
+}
+
+/// Why a request could not be submitted to an engine.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SubmitError {
+    /// The engine serves no requests.
+    #[error("the engine is unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// What an engine reports of itself at its report period
+/// (`EngineInfo::report_period`), which the client hands its [`StatsSink`].
+pub enum Stats {
+    /// One scheduler's statistics of the last interval, in the epoch the
+    /// engine serves.
+    Scheduler {
+        /// The epoch the engine serves.
+        epoch: u64,
+        /// The scheduler's index in the engine.
+        scheduler: u32,
+        /// The interval's snapshot.
+        stats: Box<SchedulerStats>,
+    },
+    /// The main process's allocators: each device's budget and the bytes each
+    /// of its pools has mapped now.
+    Memory(Vec<wire::DeviceMemory>),
+    /// Where each of the main process's ranks took its weights from since it started.
+    Weights(Vec<wire::WeightLoad>),
+    /// The routing answers of the deployment's schedule the main process
+    /// refused since its previous report.
+    RoutingRefusals(u64),
+    /// The engine's request link ended, and every request it carried was answered: the engine
+    /// reports nothing more, and what it reported no longer stands. The last report a sink
+    /// receives.
+    Ended,
+}
+
+/// Receives what the engine reports of itself.
+pub type StatsSink = Box<dyn Fn(Stats) + Send + Sync>;
+
+/// Why the consumer of a request's events closes them before the end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamCancelCause {
+    /// The consumer dropped or explicitly closed the event stream.
+    #[default]
+    DroppedStream,
+    /// Incremental decoding matched a configured stop string.
+    StopStringMatched,
+}
+
+
+/// Whether an engine whose link ended is proven to compute nothing more: `Ok` by its own report
+/// that it stopped or by its process's reaping, `Err` with why neither proves it.
+pub type Ended = Result<(), String>;

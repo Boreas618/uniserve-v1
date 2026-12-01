@@ -1,0 +1,1552 @@
+//! The driver of the serving machine: the scheduler as the backend of
+//! [`evoserve_core::serving::Serving`].
+//!
+//! The machine decides; the driver performs. Every output of the machine becomes its effect here,
+//! and every completion of an effect goes back to the machine as an input (core-audit §2,
+//! principles 4 and 5):
+//!
+//! | Output | Effect | Input fed back |
+//! | --- | --- | --- |
+//! | `Admit` | execution-cache entry ([`Entry`]), `Attach` of a fresh owner | — |
+//! | `Next` | the model's `next` over the request's view | `Next::answer` |
+//! | `Grow` | the owner's reaches as an item of the step's `Request::Grow` on its group, stamped with the batch that writes them | the item's `Place` → `placed`, `Shortage` → `short` |
+//! | `Launch` | one token batch per function of the group's rows ([`Scheduler::token_batch`]) | every part's output → `finished` |
+//! | `Publish` | `Request::Commit` per block (a tail's with its token count) | the identities of the blocks committed → `learned` |
+//! | `Map` | `Request::Pin` per run of consecutive blocks of an admission's cached prefix; `Request::Clone` of each tail an admission continues from; a restore of the live state | — |
+//! | `Release` | `Request::Release` per run of consecutive blocks | — |
+//! | `Reclaim` | granted: `Request::Evict` of the block's key | — |
+//! | `Emit` | the client's events, the tokens being `Requests`' committed ones | — |
+//! | `Migrate` | `Request::Lend` of the old owner, `Attach` of a new one on the new group, its `Import` of every position, `Commit` of the copied shared blocks | their identities → `migrated` |
+//! | `Lend` | `Request::Lend` of the owner for the deployment's lease | `Done` → `taken`, a refusal → `refused` |
+//! | `Import` | `Request::Import` of the lent positions from the lender's owner | `Imported` → `imported`, a failure → `failed` |
+//! | `Forget` | `Request::Detach` (none for a lent owner); the entry leaves | — |
+//! | `Fault` | the schedule's fault ([`Scheduler::schedule_failed`]) | — |
+//!
+//! The pool's questions to the queue pair's allocator (`Completion::Ask`) are answered by the
+//! allocator host ([`super::allocator`]).
+//!
+//! Arrivals wait in the scheduler's queue of immutable inputs until a group has a slot: a request
+//! reaches the machine (`Input::Arrived`) only while its group holds fewer requests than its
+//! slots ([`Scheduler::admit`]), so the context slot the machine gives it is a device slot the
+//! group has. While more requests wait than slots are free, which of them take the slots is the
+//! schedule's: the step's decision lends them to `pick` as waiting requests and admits those its
+//! answer names, in its order ([`Scheduler::enter_named`]).
+//!
+//! A media request is served through the same machine, its calls its positions
+//! ([`super::media`]): its arrival, its home, the model's answer about it, its batches and what a
+//! landed call tells its client are the media path's; every other effect is a token request's.
+//!
+//! The driver gives the machine `MoveGroup` for a request the schedule's answer places on another
+//! group than its own (that work is formed in no step: the request moves first), `Lend` for a
+//! request submitted to transfer once its first token is committed, and an arrival's `import` for
+//! one submitted with a lend. It gives none of the host tier's inputs (`Store`, `Demote`,
+//! `Prefetch`). A request's input images are inputs of its arrival, whose blocks each step that
+//! reaches them encodes before its forward ([`super::images`]).
+
+
+mod admit;
+mod blocks;
+mod bounds;
+mod events;
+mod relief;
+mod tier;
+
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+use evoserve_core::Machine as _;
+use evoserve_core::serving::{
+    Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Load, Output, RowOutcome,
+};
+use proto::request::{Event, FinishReason, RequestId};
+use storage::Key;
+use storage::runtime::{self, Completion, GroupId, OwnerId};
+
+use crate::batch::{Batch, BatchId};
+use crate::package::Waiting;
+
+pub(super) use blocks::{Moving, Pinning, Publishing};
+pub(super) use bounds::Bound;
+
+use super::Scheduler;
+use super::entry::Launched;
+use super::package::Fault;
+use super::probes::BlockEvent;
+use super::types::{Error, GrowItem};
+
+/// The serving schedule's fault for a value the serving machine refused, stated as the
+/// router states the same value of a request it routes.
+fn illegal(fault: &evoserve_core::fault::Fault) -> Fault {
+    match fault {
+        evoserve_core::fault::Fault::BeyondPending {
+            request,
+            tokens,
+            pending,
+        } => Fault::Illegal(format!(
+            "{tokens} tokens of request {request}, which has {pending} pending"
+        )),
+        other => Fault::Illegal(format!("{other:?}")),
+    }
+}
+
+/// How the host-tier store of one key ended ([`Scheduler::stored`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::scheduler::serving) enum StoreEnd {
+    /// The host holds the copy this store made.
+    Held,
+    /// The pool copied nothing: the host holds the block already, another store fills it, or
+    /// no device copy was left to store. The key is not offered again.
+    Skipped,
+    /// Refused, short of host room, or its copy failed: the key may be offered again.
+    Failed,
+}
+
+/// A `Load` under way: the owner the host tier's blocks are loaded into and, per block, its
+/// class, position, key and whether its load ended well (`None`: not answered yet).
+pub(super) struct Loading {
+    pub(in crate::scheduler::serving) load: Load,
+    pub(in crate::scheduler::serving) owner: OwnerId,
+    pub(in crate::scheduler::serving) blocks: Vec<(u8, u32, Key, Option<bool>)>,
+    /// The blocks, by index into `blocks`, whose load the pool found no room for: each is asked
+    /// again once room returns ([`Scheduler::load_room`]).
+    pub(in crate::scheduler::serving) short: Vec<usize>,
+    /// Whether the load gives way to its group's shortage ([`Scheduler::yield_load`]): its
+    /// short blocks are not asked again, and once the blocks in flight are answered every page
+    /// it loaded is given back and it waits to start again ([`Scheduler::withdraw_load`]).
+    pub(in crate::scheduler::serving) yielding: bool,
+    /// The blocks, by index into `blocks`, the pool answered `Loaded` without a copy: the
+    /// group's device holds the key already, and the owner's pages do not. The machine learns
+    /// them as loaded, and the admission's map pins them as any shared block it finds.
+    pub(in crate::scheduler::serving) unfilled: Vec<usize>,
+}
+
+/// The machine's outputs as effects.
+impl Scheduler {
+    /// Performs every output the machine queued, feeding back what answers at once (the model's
+    /// `next`); the step's `Grow`s leave together, stamped per group; the tokens committed are
+    /// sent at the end.
+    pub(super) fn perform(&mut self) {
+        let mut grows = Vec::new();
+        while let Some(output) = self.serving.next() {
+            match output {
+                Output::Admit(admit) => {
+                    let id = RequestId(admit.request());
+                    self.admitted(id);
+                }
+                Output::Next(next) => self.ask(next),
+                Output::Grow(grow) => grows.push(grow),
+                Output::Launch(launch) => self.launch(launch),
+                Output::Publish(publish) => self.publish(publish),
+                Output::Map(map) => self.map(&map),
+                Output::Release(release) => self.release(&release),
+                Output::Reclaim(reclaim) => self.reclaimed(&reclaim),
+                Output::Emit(emit) => {
+                    let id = RequestId(emit.request());
+                    match emit.into_event() {
+                        Emitted::Tokens(tokens) => {
+                            self.count_committed(id, tokens.len());
+                            if let Some(entry) = self.cache.get_mut(&id) {
+                                entry.generated.extend_from_slice(&tokens);
+                                entry.unsent.extend(tokens);
+                            }
+                        }
+                        Emitted::End(end) => self.end(id, end),
+                    }
+                }
+                Output::Forget(forget) => self.forget(&forget),
+                Output::Migrate(migrate) => self.migrate(migrate),
+                Output::Load(load) => self.load(load),
+                Output::List(list) => {
+                    self.pair.submit(runtime::Request::List);
+                    self.listing.push_back(list);
+                }
+                Output::Lend(lend) => self.lend(lend),
+                Output::Import(import) => self.import(import),
+                Output::Store(store) => self.store(store),
+                Output::Prefetch(_) => self.unasked("prefetch host-tier blocks", 0),
+                Output::Fault(fault) => self.schedule_failed(illegal(&fault)),
+            }
+        }
+        self.grow(grows);
+        self.offer_blocks();
+        if std::mem::take(&mut self.block_events) {
+            self.close_block_event(&BlockEvent::Flush);
+        }
+        let unsent: Vec<RequestId> = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| !entry.unsent.is_empty())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in unsent {
+            self.send_tokens(id);
+        }
+        self.respond_to_drain();
+    }
+
+    /// `Admit`: the request's admission is recorded; its owner was attached as it arrived
+    /// ([`Scheduler::admit`]).
+    fn admitted(&mut self, id: RequestId) {
+        let now = Instant::now();
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        entry.admitted = Some(now);
+        super::spans::admission_ends(entry);
+        self.count_admitted(id, now);
+    }
+
+    /// `Next`: the model's answer over the request's view, the function interned in the function
+    /// table; held while the consumer's window lacks room for the events of the steps in flight
+    /// and the next one ([`Entry::has_room`]).
+    fn ask(&mut self, next: evoserve_core::serving::Next) {
+        let id = RequestId(next.request());
+        let view = next.view();
+        let forward = self.forward(id, view);
+
+        let Some(entry) = self.cache.get_mut(&id) else {
+            self.take(next.answer(forward));
+            return;
+        };
+        if !entry.scheduled {
+            entry.scheduled = true;
+            let event = Event::Scheduled {
+                queued_at: super::types::unix_secs(entry.arrival),
+                scheduled_at: super::types::unix_secs(entry.admitted.unwrap_or(entry.arrival)),
+                cached_tokens: entry.cached as usize,
+            };
+            self.send_event(id, event);
+            self.count_recomputed(id);
+        }
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        entry.function = forward.map(|(function, _)| function);
+        if self.hands_off(id, view) {
+            return;
+        }
+        if self.holds(id, view, forward) {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.held = Some((next, forward));
+            }
+            return;
+        }
+        self.take(next.answer(forward));
+
+        // A model that states no next step of a request with nothing in flight ends it: nothing
+        // would ask it again.
+        if forward.is_none() && view.in_flight == 0 {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.cancelled = Some(FinishReason::Stop);
+            }
+            self.take(Input::Cancelled { request: id.0 });
+        }
+    }
+
+    /// Whether the answer `forward` about request `id`, asked over `view`, waits:
+    ///
+    /// - while the consumer's window lacks room for the events of the steps in flight and the
+    ///   next one ([`Entry::has_room`]);
+    /// - past the record's prompt, while a step is in flight and the next step's row could not be
+    ///   stated before it ends: the request bans a word of several tokens, whose ban depends on
+    ///   the token the step in flight samples (vLLM's `apply_bad_words`), or the tokens the
+    ///   steps in flight commit at least already reach the request's budget, so a step formed
+    ///   now would sample past it.
+    ///
+    /// A held answer is given once credit returns ([`Scheduler::consumed`]) or the request's
+    /// launched step ends ([`Scheduler::finish_launch`]).
+    fn holds(
+        &self,
+        id: RequestId,
+        view: evoserve_core::serving::RequestView,
+        forward: Option<(u32, u32)>,
+    ) -> bool {
+        let Some(entry) = self.cache.get(&id) else {
+            return false;
+        };
+        // A request whose positions are being copied to another group forms no step until the
+        // copy ends; one a shortage named to give way forms none until it is preempted.
+        if entry.moving || entry.pins > 0 || self.yielding.contains(&id) {
+            return true;
+        }
+        if let Some(holds) = self.media_holds(id, view) {
+            return holds;
+        }
+        let issued = view.computed.saturating_add(view.in_flight);
+        // A request that transfers forms no step past the chunk that ends its prompt: it lends
+        // once the steps in flight end ([`Scheduler::hands_off`]).
+        if entry.input.transfer && !entry.keeps && !entry.warm_up && issued >= view.prompt {
+            return true;
+        }
+        let tokens = |positions: usize| {
+            if issued < view.prompt {
+                1
+            } else {
+                u32::try_from(positions).unwrap_or(u32::MAX)
+            }
+        };
+        let ahead = tokens(view.in_flight);
+        let step = forward.map_or(0, |(_, positions)| tokens(positions as usize));
+        if !entry.has_room(ahead.saturating_add(step)) {
+            return true;
+        }
+        if forward.is_none() || view.in_flight == 0 || issued < view.prompt {
+            return false;
+        }
+        let several = entry
+            .input
+            .sampling
+            .bad_words_ids
+            .iter()
+            .any(|word| word.len() > 1);
+        // Each step in flight commits at least one token: a prompt chunk that ends the prompt
+        // one, a decode one, a verification of `1 + drafts` positions one or more.
+        let width = 1 + self.config.draft_tokens;
+        let committing = if view.computed >= view.prompt {
+            view.in_flight.div_ceil(width)
+        } else {
+            1 + (issued - view.prompt).div_ceil(width)
+        };
+        let budget = entry
+            .input
+            .max_und_tokens
+            .saturating_sub(entry.input.generated_token_ids.len());
+        several || view.generated.saturating_add(committing) >= budget
+    }
+
+    /// What the model says request `id` computes next over `view`: the function by its number and
+    /// at most how many positions. A scheduler that asks no model (or whose model faulted)
+    /// computes the rest of the prompt with its group's ingest function, then one position at a
+    /// time with its progress function.
+    fn forward(
+        &mut self,
+        id: RequestId,
+        view: evoserve_core::serving::RequestView,
+    ) -> Option<(u32, u32)> {
+        if let Some(answer) = self.media_forward(id, view) {
+            return answer;
+        }
+        let issued = view.computed.saturating_add(view.in_flight);
+        let drafts = u32::try_from(self.config.draft_tokens).unwrap_or(u32::MAX);
+        let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+        let waiting = Waiting {
+            prompt: count(view.prompt),
+            generated: count(view.generated),
+            computed: count(view.computed),
+            in_flight: count(view.in_flight),
+            uncomputed: if issued < view.prompt {
+                count(view.prompt - issued)
+            } else {
+                1 + drafts
+            },
+            media: None,
+        };
+        let asked = match self.schedule.next(waiting) {
+            Some(Ok(forward)) => Some(forward),
+            Some(Err(fault)) => {
+                self.schedule_failed(fault);
+                None
+            }
+            None => None,
+        };
+        let home = self.homes.get(&id).copied().unwrap_or(0);
+        // A request that resumed (a handoff's import, or a continuation whose admission found
+        // its blocks) with every position but its last sampled token computed, and that has made
+        // no call here, feeds that token to a decode as the engine that sampled it would have:
+        // the same numerical path, not a one-token ingest of the prompt kernels, whose other
+        // rounding changes every later token's logits. A speculating group still ingests it:
+        // the call that ends a prompt proposes the drafts its first verification reads.
+        let resumed = drafts == 0
+            && view.in_flight == 0
+            && view.computed.saturating_add(1) == view.prompt
+            && self
+                .cache
+                .get(&id)
+                .is_some_and(|entry| !entry.input.generated_token_ids.is_empty() && !entry.seen);
+        let capacity = &self.groups.get(home)?.capacity;
+        // The group's batch function of a step of the request now: its ingest function while
+        // prompt positions are left, then its verification when the deployment drafts, else
+        // its progress function.
+        let step = || {
+            if resumed {
+                capacity.progress_function()
+            } else if issued < view.prompt {
+                capacity.ingest_function()
+            } else if drafts > 0 {
+                capacity
+                    .verify_function()
+                    .or_else(|| capacity.progress_function())
+            } else {
+                capacity.progress_function()
+            }
+        };
+        let named = match asked {
+            // A model names the function of its step (`forward` for a causal model's every
+            // step); the group runs it as the batch function of that step, unless the name is
+            // one of the group's own batch functions.
+            Some(Some(forward)) => {
+                let named = forward.function();
+                let function = if resumed {
+                    step()?
+                } else if capacity.is_ingest(named) || capacity.is_progress(named) {
+                    named
+                } else {
+                    step()?
+                };
+                let positions = if resumed { 1 } else { forward.positions() };
+                Some((function.to_owned(), positions))
+            }
+            Some(None) => return None,
+            None if issued < view.prompt => Some((step()?.to_owned(), count(view.prompt - issued))),
+            None => {
+                let verifies = drafts > 0 && capacity.verify_function().is_some();
+                Some((step()?.to_owned(), if verifies { 1 + drafts } else { 1 }))
+            }
+        };
+        named
+            .map(|named| self.fit_images(id, view, named))
+            .map(|(function, positions)| (self.function_number(&function), positions))
+    }
+
+    /// Takes back every answer of the model that has not launched, at a boundary that changed
+    /// the functions the groups serve or the positions a step of each carries (a generation's
+    /// graphs, [`Scheduler::set_graphs`]): an answer given before names a function or a width
+    /// the groups' graphs may no longer hold. The machine withdraws its open answer and asks
+    /// every request again (`Input::Invalidate`); a held answer is formed again over the groups'
+    /// graphs now, and the questions are answered over them. The placements a pause held back
+    /// for the withdrawn answer are given to the machine after it: it saw those reservations
+    /// unplaced, so it keeps their cells until the pool's answer, then releases them and asks
+    /// their requests again.
+    pub(super) fn invalidate_answers(&mut self) {
+        let placed = std::mem::take(&mut self.deferred_places);
+
+        let held: Vec<RequestId> = self
+            .cache
+            .iter()
+            .filter(|(_, entry)| entry.held.is_some())
+            .map(|(id, _)| *id)
+            .collect();
+        for id in held {
+            let Some((next, _)) = self.cache.get_mut(&id).and_then(|entry| entry.held.take())
+            else {
+                continue;
+            };
+            let view = self.serving.view(id.0).unwrap_or(next.view());
+            let forward = self.forward(id, view);
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.function = forward.map(|(function, _)| function);
+                entry.held = Some((next, forward));
+            }
+        }
+
+        self.take(Input::Invalidate);
+        for grow in placed {
+            self.take(grow.placed());
+        }
+        self.perform();
+    }
+
+    /// Answers the question held about request `id` once it no longer waits
+    /// ([`Scheduler::holds`]), over the request's facts as the machine states them now.
+    pub(super) fn release_held(&mut self, id: RequestId) {
+        let Some(entry) = self.cache.get_mut(&id) else {
+            return;
+        };
+        let Some((next, forward)) = entry.held.take() else {
+            return;
+        };
+        let view = self.serving.view(id.0).unwrap_or(next.view());
+        if self.hands_off(id, view) {
+            self.perform();
+            return;
+        }
+        if self.holds(id, view, forward) {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.held = Some((next, forward));
+            }
+            return;
+        }
+        self.take(next.answer(forward));
+        self.perform();
+    }
+
+    /// Whether request `id` transfers (P/D's prefill side): it was submitted to transfer, its
+    /// prompt is computed and a token sampled after it, and the pool did not refuse its lend.
+    fn transfers(&self, id: RequestId, view: evoserve_core::serving::RequestView) -> bool {
+        self.cache.get(&id).is_some_and(|entry| {
+            entry.input.transfer
+                && !entry.keeps
+                && !entry.warm_up
+                && view.generated > 0
+                && view.computed >= view.prompt
+        })
+    }
+
+    /// Lends request `id`'s committed positions to the replica that continues it once it
+    /// transfers with nothing in flight ([`Input::Lend`]): its open question is answered by
+    /// nothing. Returns whether it did.
+    fn hands_off(&mut self, id: RequestId, view: evoserve_core::serving::RequestView) -> bool {
+        if view.in_flight > 0 || !self.transfers(id, view) {
+            return false;
+        }
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.held = None;
+        }
+        self.take(Input::Lend { request: id.0 });
+        true
+    }
+
+    /// The step's `Grow`s, stamped per group with the sequence of the last batch of the step on
+    /// the group, which writes the pages (the group's batches submitted, and one per function its
+    /// requests' rows of the step run). The items of one group leave together
+    /// (`Pair::submit_grows`): the pool asks its allocator one question for the step's pages,
+    /// so the step waits for one round trip rather than one per row in turn. The pool checks a
+    /// request's items before it changes anything and refuses the request whole when one of them
+    /// fails (an owner moving, a position a copy writes, more bytes than an arena holds); such a
+    /// request is asked again item by item, so one row's refusal does not short the step's other
+    /// rows ([`Scheduler::grow_alone`]).
+    fn grow(&mut self, grows: Vec<Grow>) {
+        let mut functions: HashMap<usize, Vec<u32>> = HashMap::new();
+        for grow in &grows {
+            let id = RequestId(grow.request());
+            let function = self.cache.get(&id).and_then(|entry| entry.function);
+            let parts = functions.entry(grow.group() as usize).or_default();
+            if let Some(function) = function
+                && !parts.contains(&function)
+            {
+                parts.push(function);
+            }
+        }
+
+        // The items per group, in the machine's order, with the stamp of the group's step.
+        let mut steps: Vec<(GroupId, u64, Vec<GrowItem>)> = Vec::new();
+        for grow in grows {
+            let id = RequestId(grow.request());
+            let index = grow.group() as usize;
+            let Some((owner, group)) = self.cache.get(&id).and_then(|entry| entry.owner) else {
+                self.take(grow.short());
+                continue;
+            };
+            let parts = functions.get(&index).map_or(1, Vec::len).max(1);
+            let stamp = self.groups[index].submitted + parts as u64;
+            let (base, top) = grow.positions();
+            let checkpoint = self.checkpoint(id, base, top);
+            let mut reaches: Vec<(u8, u32)> = grow
+                .reserve()
+                .iter()
+                .filter_map(|&(context, through)| {
+                    let class = *self.contexts.get(context)?;
+                    Some((class, u32::try_from(through).unwrap_or(u32::MAX)))
+                })
+                .collect();
+            // Every overwritten context holds its live page from the request's first step, and
+            // the checkpoint the step writes.
+            for &class in &self.overwritten {
+                if !reaches.iter().any(|(reached, _)| *reached == class) {
+                    reaches.push((class, checkpoint));
+                }
+            }
+            match steps
+                .iter_mut()
+                .find(|(of, at, _)| *of == group && *at == stamp)
+            {
+                Some((.., items)) => items.push((owner, reaches)),
+                None => steps.push((group, stamp, vec![(owner, reaches)])),
+            }
+            self.growing.insert(owner, grow);
+            self.grow_asked.insert(owner, service::span::now());
+        }
+        for (group, stamp, items) in steps {
+            self.pair.submit_grows(group, stamp, items);
+        }
+    }
+
+    /// The pool answered the reservation of `owner`: its request's `grow` stage ends.
+    fn grown(&mut self, owner: OwnerId) {
+        let Some(asked) = self.grow_asked.remove(&owner) else {
+            return;
+        };
+        let trace = self
+            .growing
+            .get(&owner)
+            .and_then(|grow| self.cache.get(&RequestId(grow.request())))
+            .map_or(0, |entry| entry.input.trace);
+        super::spans::grown(trace, asked);
+    }
+
+    /// Asks again, each alone, the items of a `Grow` of several items the pool refused whole,
+    /// those whose step still waits for them: the pool refused the request for one item's sake,
+    /// and each item is placed, short or refused on its own.
+    fn grow_alone(&mut self, group: GroupId, stamp: u64, items: &[GrowItem]) {
+        for item in items {
+            if self.growing.contains_key(&item.0) {
+                self.pair.submit(runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items: vec![item.clone()],
+                });
+            }
+        }
+    }
+
+    /// `Launch`: the group's rows as one token batch per function, each submitted to the
+    /// executor. A row whose request cannot be stated fails, and the rest of its part runs.
+    fn launch(&mut self, launch: Launch) {
+        let index = launch.group() as usize;
+        let Some(group) = self.groups.get(index).map(|group| group.id()) else {
+            let rows = launch.rows().len();
+            self.take(launch.finished((0..rows).map(|_| RowOutcome::Failed).collect()));
+            return;
+        };
+        let rows: Vec<LaunchRow> = launch.rows().clone();
+        let mut outcomes: Vec<Option<RowOutcome>> = rows.iter().map(|_| None).collect();
+
+        // The parts, in the order their functions first appear.
+        let mut parts: Vec<(u32, Vec<usize>)> = Vec::new();
+        for (position, row) in rows.iter().enumerate() {
+            match parts
+                .iter_mut()
+                .find(|(function, _)| *function == row.function)
+            {
+                Some((_, positions)) => positions.push(position),
+                None => parts.push((row.function, vec![position])),
+            }
+        }
+
+        let key = launch.step() << 16 | (index as u64 & 0xffff);
+        let mut submitted = 0;
+        let now = Instant::now();
+        for (function, mut positions) in parts {
+            let name = self
+                .functions
+                .get(function as usize)
+                .cloned()
+                .unwrap_or_default();
+            let forming = service::span::now();
+            let batch = loop {
+                if positions.is_empty() {
+                    break None;
+                }
+                let part: Vec<LaunchRow> = positions.iter().map(|&p| rows[p].clone()).collect();
+                let id = BatchId(self.next_batch);
+                match self.batch_of(id, group, &name, &part) {
+                    Ok(batch) => break Some(batch),
+                    Err(bad) => {
+                        let position = positions.remove(bad.min(positions.len() - 1));
+                        tracing::error!(
+                            request = rows[position].request,
+                            function = %name,
+                            "a launched row states no batch row: it fails"
+                        );
+                        outcomes[position] = Some(RowOutcome::Failed);
+                    }
+                }
+            };
+            let Some(batch) = batch else {
+                continue;
+            };
+            super::spans::placed(batch.id.0, self.answer_asked_ns, forming);
+            super::spans::formed(&batch, forming, &self.cache);
+            self.next_batch += 1;
+            self.batches.insert(batch.id, (key, positions));
+            // The batch takes the group's next sequence now, whether it is submitted at once or
+            // waits for a place in the group's queue: the batches reach the executor in this
+            // order, so the stamp of a `Grow` the step's batches write counts it.
+            self.groups[index].submitted += 1;
+            self.count_submitted(&batch, now);
+            self.queued_at.insert(batch.id.0, service::span::now());
+            self.groups[index].queued.push_back(batch);
+            submitted += 1;
+        }
+
+        // The launch is kept before its batches leave the queue: a batch's rows are stated again
+        // from its launched rows as it leaves (`Scheduler::restate`).
+        let launched = Launched::new(launch, outcomes, submitted);
+        if submitted == 0 {
+            self.finish_launch(launched, None);
+        } else {
+            self.launched.insert(key, launched);
+        }
+        self.submit_queued(index);
+    }
+
+    /// Gives group `group`'s workers a batch of no rows to carry out the moves the last step
+    /// passed them, when this step formed none for the group (`worker::empty`): a worker
+    /// carries a move out with the next batch it runs, and a group whose requests all wait for
+    /// the `Grow` that waits for the move forms none, which would leave the move, the `Grow` and
+    /// the requests waiting for ever. A group that formed a batch needs none, so the carrier
+    /// takes no place in its queue from a batch with rows. The batch takes the group's next
+    /// sequence, as every batch does, runs no forward, and its output changes nothing but the
+    /// group's batches in flight ([`Scheduler::update`]).
+    pub(super) fn carry(&mut self, group: runtime::GroupId) {
+        let Some(index) = self.group_index(group) else {
+            return;
+        };
+        let Some(function) = self.groups[index].capacity.functions.keys().next().cloned() else {
+            return;
+        };
+        let function: std::borrow::Cow<'static, str> = function.into();
+        let batch = Batch {
+            id: BatchId(self.next_batch),
+            group,
+            function: function.clone(),
+            // Stamped as every batch is (`Scheduler::seal`): the worker runs it under the
+            // generation it serves, and starts what the copy budget admits.
+            kernels: self.generations.kernels(),
+            schedule: self.generations.schedule(),
+            revision: self.budget.revision,
+            copy_budget: self.budget.copy_budget,
+            shape: crate::batch::Shape {
+                function,
+                mode: crate::batch::StepMode::default(),
+                rows: 0,
+                tokens: 0,
+                extent: crate::batch::Extent::None,
+            },
+            requests: Vec::new(),
+            columns: crate::batch::Columns::default(),
+            media: Vec::new(),
+            new_slots: Vec::new(),
+        };
+        self.next_batch += 1;
+        self.groups[index].submitted += 1;
+        self.queued_at.insert(batch.id.0, service::span::now());
+        // If the front queued batch is waiting on a pin or clone copy, place the empty carrier
+        // ahead of it so the copy it waits on is not deadlocked behind it.
+        let front_waits = self.groups[index].queued.front().is_some_and(|queued| {
+            queued
+                .requests
+                .iter()
+                .any(|id| self.cache.get(id).is_some_and(|entry| entry.unanswered > 0))
+        });
+        if front_waits {
+            self.groups[index].queued.push_front(batch);
+        } else {
+            self.groups[index].queued.push_back(batch);
+        }
+        self.submit_queued(index);
+    }
+
+    /// Submits group `index`'s queued batches, in order, while fewer than its queue depth are on
+    /// the device: a step of several functions launches one batch per function, and a group
+    /// holds at most `queue_depth` batches at once.
+    pub(super) fn submit_queued(&mut self, index: usize) {
+        loop {
+            let Some(group) = self.groups.get_mut(index) else {
+                return;
+            };
+            let depth = u32::try_from(group.config.queue_depth.max(1)).unwrap_or(u32::MAX);
+            if group.in_flight >= depth {
+                return;
+            }
+            // A batch reads its rows' earlier positions through the executor's tables. A row
+            // whose request waits for a pin's or a clone's answer would read a position the
+            // answer has not entered yet. The group's batches wait in order until the answer is
+            // read ([`Scheduler::responded`]).
+            let waits = group.queued.front().is_some_and(|batch| {
+                batch
+                    .requests
+                    .iter()
+                    .any(|id| self.cache.get(id).is_some_and(|entry| entry.unanswered > 0))
+            });
+            if waits {
+                return;
+            }
+            let Some(group) = self.groups.get_mut(index) else {
+                return;
+            };
+            let Some(mut batch) = group.queued.pop_front() else {
+                return;
+            };
+            group.in_flight += 1;
+            self.record_batches_in_flight();
+            self.pending_carriers.remove(&batch.group);
+            if let Some(formed) = self.queued_at.remove(&batch.id.0) {
+                super::spans::submitted(batch.id.0, formed);
+            }
+
+            // The releases stated so far reach the workers' tables before the batch, and a row
+            // that continues from the device is stated where the machine expects it now: a
+            // landing while the batch waited may have taken its request's later steps back and
+            // released the blocks past them (`Scheduler::restate`).
+            self.pair.flush(self.executor.as_ref());
+            if let Some((key, positions)) = self.batches.get(&batch.id)
+                && let Some(launched) = self.launched.get(key)
+            {
+                let step = launched.step();
+                let rows = launched.rows_at(positions);
+                self.restate(&mut batch, step, &rows);
+            }
+            self.executor.submit(batch);
+        }
+    }
+
+    /// The end of a launched step: every row's outcome, a row with none failed.
+    pub(in crate::scheduler::serving) fn finish_launch(&mut self, launched: Launched, batch: Option<u64>) {
+        let (launch, outcomes) = launched.into_finish();
+        let requests: Vec<RequestId> = launch
+            .rows()
+            .iter()
+            .map(|row| RequestId(row.request))
+            .collect();
+        // The prompt chunks that computed and sampled nothing: each through the end of the
+        // positions it staged.
+        let chunks: Vec<(RequestId, usize)> = launch
+            .rows()
+            .iter()
+            .zip(&outcomes)
+            .filter_map(|(row, outcome)| match (row.staged, outcome) {
+                (Some((_, to)), RowOutcome::Done { tokens, .. }) if tokens.is_empty() => {
+                    Some((RequestId(row.request), to))
+                }
+                _ => None,
+            })
+            .collect();
+        let taking = service::span::now();
+        self.take(launch.finished(outcomes));
+        let performing = service::span::now();
+        self.perform();
+        if let Some(batch) = batch {
+            super::spans::finished(batch, taking, performing);
+        }
+        // A chunk that samples nothing states the position its request's contexts reached, which
+        // the daemon keeps in the request's record (`Event::Commit`); a chunk that samples states
+        // its position by its token. Only what the machine committed is stated: a request that
+        // ended with the landing is told nothing more.
+        for (id, to) in chunks {
+            let reached = self
+                .serving
+                .view(id.0)
+                .is_some_and(|view| view.computed >= to);
+            if reached && let Ok(num_computed_tokens) = u32::try_from(to) {
+                self.send_event(
+                    id,
+                    Event::Commit {
+                        num_computed_tokens,
+                    },
+                );
+            }
+        }
+        // Scores of tokens the machine did not commit (past a stop) are not sent; an answer held
+        // until a step of the request ended is given now.
+        for id in requests {
+            if let Some(entry) = self.cache.get_mut(&id) {
+                entry.scores.clear();
+            }
+            self.release_held(id);
+        }
+    }
+
+    /// Submits any granted reclaim keys queued by [`Scheduler::reclaimed`] in ring-sized `Evict`
+    /// batches.
+    pub(super) fn flush_evicts(&mut self) {
+        if self.pending_evicts.is_empty() {
+            return;
+        }
+        let keys = std::mem::take(&mut self.pending_evicts);
+        self.pair.submit_evicts(keys);
+    }
+
+    /// Asks the pool again to evict the blocks it kept ([`Scheduler::kept`]); a key still
+    /// retained is kept again and waits for the next completed batch or freed places.
+    pub(super) fn evict_kept(&mut self) {
+        if self.kept.is_empty() && self.aside.is_empty() {
+            return;
+        }
+        let mut keys = std::mem::take(&mut self.kept);
+        keys.append(&mut self.aside);
+        self.pair.submit_evicts(keys);
+    }
+
+    /// Ends the load at `position` of [`Scheduler::loading`], every block of which the pool
+    /// answered: the machine learns the identities of the blocks loaded, in the load's order up
+    /// to the first not loaded (`Load::loaded`), and admits the request, whose map finds those
+    /// positions filled. A block loaded past that one is a page of the owner the machine never
+    /// learns: the owner releases it and the pool evicts its copy, so that no page holds room
+    /// that nothing names. Then the loads waiting behind may start.
+    pub(in crate::scheduler::serving) fn finish_load(&mut self, position: usize) {
+        if self.loading[position].yielding {
+            self.withdraw_load(position);
+            return;
+        }
+        let loading = self.loading.remove(position);
+        let id = RequestId(loading.load.request());
+        let mut ids = Vec::new();
+        let mut filled = Vec::new();
+        let mut stray = Vec::new();
+        // Past the first block not loaded, the machine learns none.
+        let mut past = false;
+        for (index, (class, at, key, ok)) in loading.blocks.iter().enumerate() {
+            let held = !loading.unfilled.contains(&index);
+            match (*ok == Some(true), past) {
+                (true, false) => {
+                    ids.push(self.blocks.identity(*key, *class));
+                    if held {
+                        filled.push((*class, *at));
+                    }
+                }
+                (true, true) if held => stray.push((*class, *at, *key)),
+                (true, true) => {}
+                (false, _) => past = true,
+            }
+        }
+        let mut evicts = Vec::with_capacity(stray.len());
+        for (class, at, key) in &stray {
+            self.pair.submit(runtime::Request::Release {
+                owner: loading.owner,
+                class: *class,
+                at: *at,
+                count: 1,
+                after: Vec::new(),
+            });
+            evicts.push(*key);
+        }
+        self.pair.submit_evicts(evicts);
+        // The prompt's tokens the loads cover, each once: a block of every appended context
+        // covers the same positions, so the context that loaded the most blocks counts them.
+        // A request's host hit is counted once, as its hit is: a request preempted and
+        // resumed, which loads again what the device gave up meanwhile, finds no new one.
+        let mut per_class: HashMap<u8, usize> = HashMap::new();
+        for (class, _) in &filled {
+            *per_class.entry(*class).or_default() += 1;
+        }
+        let deepest = per_class.values().copied().max().unwrap_or(0);
+        let tokens = u32::try_from(deepest * self.block_size).unwrap_or(u32::MAX);
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.loaded.extend(filled);
+            if entry.hosted == 0 {
+                entry.hosted = tokens;
+                self.stats.prefix_cache_stats.host_hits = self
+                    .stats
+                    .prefix_cache_stats
+                    .host_hits
+                    .saturating_add(u64::from(tokens));
+            }
+        }
+        self.take(loading.load.loaded(ids));
+        self.perform();
+        // The loads waiting behind this one may start now that it holds no room unfilled.
+        self.start_loads();
+    }
+
+    /// Ends the load at `position` of [`Scheduler::loading`] that gave way
+    /// ([`Scheduler::yield_load`]), every block of which the pool answered, without its
+    /// request learning anything: the owner releases every block loaded and the pool evicts
+    /// its copy, so the room returns to the group's shortage, and the load waits again at the
+    /// head of the loads not started; it starts again once its group has room for its request
+    /// ([`Scheduler::start_loads`]). Its request still waits, holding no position, and is
+    /// admitted once with the whole of what the host holds for it.
+    pub(in crate::scheduler::serving) fn withdraw_load(&mut self, position: usize) {
+        let loading = self.loading.remove(position);
+        let mut evicts = Vec::new();
+        for (index, (class, at, key, ok)) in loading.blocks.iter().enumerate() {
+            if *ok != Some(true) || loading.unfilled.contains(&index) {
+                continue;
+            }
+            self.pair.submit(runtime::Request::Release {
+                owner: loading.owner,
+                class: *class,
+                at: *at,
+                count: 1,
+                after: Vec::new(),
+            });
+            evicts.push(*key);
+        }
+        self.pair.submit_evicts(evicts);
+        self.loads_waiting.push_front(loading.load);
+    }
+
+    /// `Forget`: the request's owner is detached and its entry leaves. Its home group holds the
+    /// owner's slot row until the pool answers the `Detach` ([`Scheduler::detached`]); a lent
+    /// owner's row is the lend's, which the pool gives back when the lend ends.
+    fn forget(&mut self, forget: &Forget) {
+        let id = RequestId(forget.request());
+        let home = self.homes.remove(&id);
+        let Some(entry) = self.cache.remove(&id) else {
+            self.unhold(home);
+            return;
+        };
+        // A load under way into the owner, or waiting to start, ends with it: the machine
+        // forgot the request.
+        self.loading
+            .retain(|loading| RequestId(loading.load.request()) != id);
+        self.loads_waiting
+            .retain(|load| RequestId(load.request()) != id);
+        // An owner a lend took is the lend's: the pool releases it once its importer returns
+        // it or its lease passes.
+        match entry.owner {
+            Some((owner, _)) if entry.lent.is_none() => {
+                self.growing.remove(&owner);
+                self.grow_asked.remove(&owner);
+                self.credited.remove(&owner);
+                self.pair.submit(runtime::Request::Detach {
+                    owner,
+                    after: Vec::new(),
+                });
+                match home {
+                    Some(home) => {
+                        self.detaching.insert(owner, home);
+                    }
+                    None => self.unhold(home),
+                }
+            }
+            _ => self.unhold(home),
+        }
+        if entry.warm_up {
+            self.arrive_behind_warm_up(id);
+        }
+    }
+
+    /// The warm-up request `id` left: a request of the daemon that took its id arrives now.
+    pub(in crate::scheduler::serving) fn arrive_behind_warm_up(&mut self, id: RequestId) {
+        let (behind, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.behind_warm_up)
+            .into_iter()
+            .partition(|(input, ..)| input.request_id() == id);
+        self.behind_warm_up = others;
+        for (input, window, conditions) in behind {
+            self.arrive(input, window, false, conditions);
+        }
+    }
+}
+
+impl Scheduler {
+    /// Group `home` (by index) holds one owner fewer: the request left it.
+    pub(in crate::scheduler::serving) fn unhold(&mut self, home: Option<usize>) {
+        if let Some(group) = home.and_then(|home| self.groups.get_mut(home)) {
+            group.held = group.held.saturating_sub(1);
+        }
+    }
+
+    /// The pool answered the `Detach` of `owner`, or the import of a move that `owner` lent to:
+    /// its slot row is free, and its home group takes another owner.
+    fn detached(&mut self, owner: OwnerId) {
+        let home = self.detaching.remove(&owner);
+        self.unhold(home);
+    }
+}
+
+impl Scheduler {
+    /// The host tier's write policy (SD §4.4 "The write policy"): every block a commit
+    /// published of a class with a host tier is offered to the machine to store there, once; a
+    /// sliding window's block only when the window still reads it at an aligned boundary of
+    /// the request's prompt (the deepest a reissue of the prompt can reuse, and the prompt's
+    /// last), so that a later prompt that reuses that boundary finds its window on the host.
+    pub(in crate::scheduler::serving) fn offer(&mut self, request: RequestId, blocks: Vec<(usize, usize, Key, usize)>) {
+        if self.hosted.is_empty() {
+            return;
+        }
+        let block = self.block_size.max(1);
+        let prompt = self.cache.get(&request).map(|entry| entry.prompt.len());
+        let boundaries: Vec<usize> = prompt
+            .map(|len| vec![len.saturating_sub(1) / block * block, len / block * block])
+            .unwrap_or_default();
+        for (context, index, key, id) in blocks {
+            let Some(&class) = self.contexts.get(context) else {
+                continue;
+            };
+            if !self.hosted.contains(&class) || self.offered.contains(&key) {
+                continue;
+            }
+            let window = self.windows.get(context).copied().unwrap_or(0);
+            let end = (index + 1) * block;
+            let kept = window == 0
+                || boundaries
+                    .iter()
+                    .any(|&boundary| end <= boundary && end + window > boundary);
+            if !kept {
+                continue;
+            }
+            self.offered.insert(key);
+            self.take(Input::Store { block: id });
+        }
+        self.perform();
+    }
+
+    /// Applies a completion the queue pair read, after the executor took what it maps.
+    pub(super) fn responded(&mut self, request: Option<runtime::Request>, completion: Completion) {
+        let Some(request) = request else {
+            return self.unsolicited(completion);
+        };
+        match &request {
+            runtime::Request::Detach { owner, .. } => self.detached(*owner),
+            // A move's import, answered, has given the old owner's slot row back. An import of
+            // another session's lend (a handoff) names a lender that is none of this scheduler's
+            // owners.
+            runtime::Request::Import { owner, lender, .. } if self.moving.contains_key(owner) => {
+                self.detached(lender.owner);
+            }
+            _ => {}
+        }
+        // A pin's answer, whatever it is, ends the wait of its request's queued batches: the
+        // executor's tables now hold what the pin gave (a refusal ends the request instead).
+        let pinned = match &request {
+            runtime::Request::Pin { owner, .. } => self.request_of(*owner),
+            _ => None,
+        };
+        if let Some(entry) = pinned.and_then(|id| self.cache.get_mut(&id)) {
+            entry.unanswered = entry.unanswered.saturating_sub(1);
+        }
+        match (&request, completion) {
+            (runtime::Request::Grow { .. }, Completion::Place { owner, blocks, .. }) => {
+                // The checkpoints the placement gave (an overwritten class's positions past its
+                // live page), which the request holds until a commit snapshots them.
+                if let Some(entry) = self
+                    .request_of(owner)
+                    .and_then(|id| self.cache.get_mut(&id))
+                {
+                    entry.checkpoints.extend(
+                        blocks
+                            .iter()
+                            .filter(|(class, at, _)| *at > 0 && self.overwritten.contains(class))
+                            .map(|(class, at, _)| (*class, *at)),
+                    );
+                }
+                self.credited.remove(&owner);
+                self.grown(owner);
+                if let Some(grow) = self.growing.remove(&owner) {
+                    // The placement launches the answer once every reservation is placed: a
+                    // paused scheduler forms no batch, so it gives the machine the placement at
+                    // `Resume`.
+                    if self.paused {
+                        self.deferred_places.push(grow);
+                        return;
+                    }
+                    self.take(grow.placed());
+                    self.perform();
+                }
+            }
+            (runtime::Request::Grow { items, .. }, Completion::Shortage { owner }) => {
+                let owner = owner.or_else(|| items.first().map(|(owner, _)| *owner));
+                if let Some(owner) = owner {
+                    self.grown(owner);
+                }
+                if let Some(owner) = owner
+                    && let Some(grow) = self.growing.remove(&owner)
+                {
+                    let credited = self.credited.remove(&owner).unwrap_or_default();
+                    let (_, top) = grow.positions();
+                    let index = grow.group() as usize;
+                    let id = RequestId(grow.request());
+                    self.take(grow.short());
+                    self.perform();
+                    self.relieve(id, index, top, credited, "shortage");
+                }
+            }
+            (
+                runtime::Request::Grow {
+                    group,
+                    stamp,
+                    items,
+                },
+                Completion::Refused { .. },
+            ) if items.len() > 1 => {
+                self.grow_alone(*group, *stamp, items);
+            }
+            (runtime::Request::Grow { items, .. }, Completion::Refused { cause }) => {
+                let mut short = Vec::new();
+                for (owner, _) in items {
+                    self.grown(*owner);
+                    if let Some(grow) = self.growing.remove(owner) {
+                        let credited = self.credited.remove(owner).unwrap_or_default();
+                        let id = RequestId(grow.request());
+                        let (_, top) = grow.positions();
+                        let index = grow.group() as usize;
+                        self.take(grow.short());
+                        // The pool refuses pages past what an arena holds now: a context within
+                        // the growth the arena has outstanding waits for the room, as a shortage
+                        // does; with none outstanding, it ends.
+                        let writes = self.cache.get(&id).is_none_or(|entry| entry.writes);
+                        if cause == runtime::Cause::Size && self.fits(index, top, writes) {
+                            short.push((id, index, top, credited));
+                            continue;
+                        }
+                        self.refuse(
+                            id,
+                            format!("the buffer pool refused the request's pages: {cause:?}"),
+                        );
+                    }
+                }
+                self.perform();
+                for (id, index, top, credited) in short {
+                    self.relieve(id, index, top, credited, "refused for size");
+                }
+            }
+            // A pin that holds fewer blocks than it named leaves the request's prefix without
+            // the values the machine maps there: the request cannot run on it.
+            (
+                runtime::Request::Pin {
+                    owner,
+                    class,
+                    at,
+                    keys,
+                },
+                Completion::Pinned { blocks, .. },
+            ) if blocks.len() < keys.len() => {
+                // An admission's map short of blocks another session evicted is a miss: the
+                // request is admitted again without them once every run of the map is
+                // answered. Any other short pin ends it.
+                let mapping = self.map_answered(*owner, *class, *at);
+                let short = mapping && self.map_short(*owner, *class, *at, keys, blocks.len());
+                if short {
+                    self.map_settled(*owner);
+                } else if let Some(id) = self.request_of(*owner) {
+                    self.refuse(
+                        id,
+                        format!(
+                            "the buffer pool holds {} of the {} cached blocks the request's \
+                             prefix maps",
+                            blocks.len(),
+                            keys.len()
+                        ),
+                    );
+                    self.perform();
+                }
+            }
+            (
+                runtime::Request::Pin {
+                    owner, class, at, ..
+                },
+                Completion::Pinned { .. },
+            ) => {
+                // The run is whole: the request goes on once its map's every run is answered.
+                if self.map_answered(*owner, *class, *at) {
+                    self.map_settled(*owner);
+                }
+            }
+            (
+                runtime::Request::Pin {
+                    owner, class, at, ..
+                },
+                Completion::Refused { cause },
+            ) => {
+                self.map_answered(*owner, *class, *at);
+                if let Some(id) = self.request_of(*owner) {
+                    self.refuse(
+                        id,
+                        format!("the buffer pool refused the request's cached prefix: {cause:?}"),
+                    );
+                    self.perform();
+                }
+            }
+            (runtime::Request::Commit { .. }, completion) => {
+                self.committed(&request, &completion);
+            }
+            (runtime::Request::List, completion) => {
+                if self.listed(completion) {
+                    self.admit();
+                    self.perform();
+                }
+            }
+            // The lend took effect: the request ends here, naming the lend, and its owner is the
+            // lend's from now on.
+            (runtime::Request::Lend { owner, .. }, Completion::Done)
+                if !self.lending.contains_key(owner) =>
+            {
+                self.move_lent(*owner);
+            }
+            (runtime::Request::Lend { owner, .. }, Completion::Done) => {
+                if let Some(lend) = self.lending.remove(owner) {
+                    let id = RequestId(lend.request());
+                    // The lend holds the committed positions `[0, through)`, which the
+                    // continuation's prompt (the record whose tokens were all sent) extends.
+                    let tokens = u32::try_from(lend.through()).unwrap_or(u32::MAX);
+                    // A drain's lend migrates the request for the drain's cause, so the daemon
+                    // routes its continuation as a drain's; a P/D lend hands it off.
+                    let cause = if lend.drains() {
+                        self.draining
+                            .as_ref()
+                            .map_or(proto::request::MigrationCause::Drain, |drain| drain.cause)
+                    } else {
+                        proto::request::MigrationCause::Handoff
+                    };
+                    if let Some(entry) = self.cache.get_mut(&id) {
+                        let lent = proto::request::Lend {
+                            endpoint: self.config.storage.clone(),
+                            session: self.session,
+                            owner: owner.0,
+                            tokens,
+                            stored: 0,
+                        };
+                        entry.lent = Some((lent, cause));
+                    }
+                    tracing::info!(
+                        request = id.0,
+                        owner = owner.0,
+                        tokens,
+                        drain = lend.drains(),
+                        "a handoff's lend stands"
+                    );
+                    // A drain's reply waits until the pool tells that this lend ended.
+                    if lend.drains()
+                        && let Some(drain) = self.draining.as_mut()
+                    {
+                        drain.lent.insert(*owner);
+                    }
+                    self.pair.lent(*owner);
+                    self.take(lend.taken());
+                    self.perform();
+                }
+            }
+            (runtime::Request::Lend { owner, .. }, Completion::Refused { cause })
+                if self.lending.contains_key(owner) =>
+            {
+                if let Some(lend) = self.lending.remove(owner) {
+                    let id = RequestId(lend.request());
+                    tracing::warn!(
+                        request = id.0,
+                        ?cause,
+                        "the buffer pool refused a lend: the request runs on here"
+                    );
+                    if let Some(entry) = self.cache.get_mut(&id) {
+                        entry.keeps = true;
+                    }
+                    self.take(lend.refused());
+                    self.perform();
+                }
+            }
+            // The import placed and filled the lent positions: the prefill replica's step lands
+            // as the request's. Its token past them is the record's own (the continuation
+            // carries the token the prefill sampled), unless the lend reaches the record's end.
+            // A move's import landed: the copied shared blocks are committed under their keys.
+            (runtime::Request::Import { owner, .. }, Completion::Imported { .. })
+                if self.moving.contains_key(owner) =>
+            {
+                self.move_imported(*owner);
+            }
+            (runtime::Request::Import { owner, tables, .. }, Completion::Imported { .. }) => {
+                let timing = self.import_rooms.remove(owner);
+                if let Some(import) = self.importing.remove(owner) {
+                    let id = RequestId(import.request());
+                    let (_, top) = import.positions();
+                    let record = self.cache.get(&id).map_or(0, |entry| entry.prompt.len());
+                    let blocks = tables.iter().map(|(_, _, count)| u64::from(*count)).sum();
+                    let input = if top < record {
+                        // The wait for room, from the import's beginning to its submission, and
+                        // the copy, from the submission to the pool's answer, whose stages the
+                        // Storage Server's logs of the import break down.
+                        let (waited_ms, elapsed_ms) = timing
+                            .map(|(_, _, _, began, submitted)| {
+                                let submitted = submitted.unwrap_or(began);
+                                (
+                                    submitted.saturating_duration_since(began).as_millis() as u64,
+                                    submitted.elapsed().as_millis() as u64,
+                                )
+                            })
+                            .unwrap_or_default();
+                        tracing::info!(
+                            request = id.0,
+                            blocks,
+                            waited_ms,
+                            elapsed_ms,
+                            "a handoff's import landed"
+                        );
+                        self.count_import(Some(blocks));
+                        // The import wrote the state after the lent positions into each
+                        // overwritten context's live page (and, when they cross a block's end,
+                        // brought the checkpoint its step's commit holds in place of the one the
+                        // admission mapped): the request continues from its live page and
+                        // restores no checkpoint. A failed import keeps the restore, since the
+                        // request then computes the positions from the mapped prefix's
+                        // checkpoint.
+                        if let Some(entry) = self.cache.get_mut(&id) {
+                            entry.restore = None;
+                        }
+                        import.imported(Vec::new())
+                    } else {
+                        self.count_import(None);
+                        import.failed()
+                    };
+                    self.take(input);
+                    self.perform();
+                }
+            }
+            (
+                runtime::Request::Lend { owner, .. } | runtime::Request::Import { owner, .. },
+                Completion::Failed | Completion::Refused { .. },
+            ) if !self.lending.contains_key(owner) && !self.importing.contains_key(owner) => {
+                // A move whose lend or import failed leaves the request without its positions on
+                // the new group: it ends.
+                if !self.move_failed(*owner) {
+                    tracing::warn!(?request, "the buffer pool refused a request");
+                }
+            }
+            // The pool found no room for the import's pages and gave it up whole: it waits for
+            // the room again rather than fail, since what holds it off is room, not the copy.
+            (runtime::Request::Import { owner, .. }, Completion::Shortage { .. })
+                if self.importing.contains_key(owner) =>
+            {
+                self.import_short(*owner);
+            }
+            (
+                runtime::Request::Import { owner, .. },
+                Completion::Failed | Completion::Refused { .. },
+            ) => {
+                self.import_rooms.remove(owner);
+                if let Some(import) = self.importing.remove(owner) {
+                    tracing::warn!(
+                        request = import.request(),
+                        "the import of a lend failed: the request computes its prompt here"
+                    );
+                    self.count_import(None);
+                    self.take(import.failed());
+                    self.perform();
+                }
+            }
+            (runtime::Request::Evict { keys: asked }, Completion::Evicted { keys }) => {
+                // The machine forgot every key it granted. A key the pool kept is still retained
+                // by a release that waits for the batches it was stamped behind: it is evicted
+                // again once they complete, so that its pages return to the grows.
+                let evicted: HashSet<storage::Key> = keys.iter().copied().collect();
+                let kept: Vec<storage::Key> = asked
+                    .iter()
+                    .filter(|key| !evicted.contains(key))
+                    .copied()
+                    .collect();
+                self.count_evicted(keys.len());
+                for key in &keys {
+                    self.asked_idle.remove(key);
+                }
+                if !kept.is_empty() {
+                    let idle = self.groups.iter().all(|group| group.in_flight == 0);
+                    if idle {
+                        // Nothing is in flight: every stamp a release waits for has completed,
+                        // and the pool reads the groups' completed words before the requests of
+                        // its next turn, so a key asked again now finds its releases done. Each
+                        // key is asked so once per batch completed or places freed; one kept
+                        // again after it is set aside for the next of those ([`Scheduler::aside`]).
+                        let (again, waiting): (Vec<storage::Key>, Vec<storage::Key>) = kept
+                            .into_iter()
+                            .partition(|key| !self.asked_idle.contains(key));
+                        if !waiting.is_empty() {
+                            tracing::warn!(
+                                kept = ?waiting,
+                                "the buffer pool kept blocks the machine gave up with nothing in \
+                                 flight; they wait for a completed batch or freed places"
+                            );
+                            self.aside.extend(waiting);
+                        }
+                        if !again.is_empty() {
+                            self.asked_idle.extend(again.iter().copied());
+                            self.pair.submit_evicts(again);
+                        }
+                    } else {
+                        self.kept.extend(kept);
+                    }
+                }
+                // A drain waits for the kept blocks before its shrink to nothing.
+                self.retry_drain_shrink();
+                self.respond_to_drain();
+            }
+            (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
+                self.allocator.resized(*arena, bytes);
+                self.resized(*arena, bytes);
+            }
+            (_, Completion::Refused { cause }) => {
+                tracing::warn!(?request, ?cause, "the buffer pool refused a request");
+            }
+            _ => {}
+        }
+        if pinned.is_some() {
+            for index in 0..self.groups.len() {
+                self.submit_queued(index);
+            }
+        }
+    }
+
+    /// A completion the pool wrote of its own: the allocator's question, a move, places freed,
+    /// the end of a lend.
+    fn unsolicited(&mut self, completion: Completion) {
+        let answers = match completion {
+            Completion::Ask {
+                question,
+                migrate,
+                demands,
+                held,
+            } => {
+                let read = service::span::now();
+                // Built-in `slab` never moves pages on an empty periodic `migrate(&[])`, so avoid
+                // snapshotting all request records and indexing owners on every step completion.
+                let answers = if migrate && demands.is_empty() && self.allocator.uses_builtin() {
+                    self.allocator
+                        .answer((question, true), &demands, held, |_| None)
+                } else {
+                    let inputs = self.inputs();
+                    self.schedule.serve(inputs);
+                    if demands.is_empty() {
+                        self.allocator
+                            .answer((question, migrate), &demands, held, |_| None)
+                    } else {
+                        let owners = &self.owners_index();
+                        self.allocator
+                            .answer((question, migrate), &demands, held, |owner| {
+                                owners.get(&owner).copied()
+                            })
+                    }
+                };
+                super::spans::answered(question, &demands, read);
+                answers
+            }
+            Completion::Freed { pages } => {
+                let answers = self.allocator.freed(&pages);
+                // A shrinking drain gives back, and each bound shrinks its region toward it,
+                // what the freed places leave unheld.
+                self.give_back();
+                self.approach_bounds(true);
+                // Freed places may be the last holder of a kept block letting go or the last
+                // retiring page a shrinking drain waits on before its final shrink to zero.
+                self.asked_idle.clear();
+                self.evict_kept();
+                self.retry_drain_shrink();
+                self.respond_to_drain();
+                answers
+            }
+            Completion::Move { page, to, .. } => {
+                self.allocator.moving(&page, &to);
+                Ok(Vec::new())
+            }
+            // A drain's lend ended: the loop's next `respond_to_drain` sees it. The end of any
+            // other lend (P/D, a group move's) changes nothing here.
+            Completion::Returned { owner } => {
+                if let Some(drain) = self.draining.as_mut() {
+                    drain.lent.remove(&owner);
+                }
+                Ok(Vec::new())
+            }
+            _ => Ok(Vec::new()),
+        };
+        match answers {
+            Ok(answers) => {
+                for answer in answers {
+                    self.pair.submit(answer);
+                }
+            }
+            Err(fault) => self.fail(Error::Schedule(fault)),
+        }
+    }
+
+    /// Every owner's request.
+    fn owners_index(&self) -> HashMap<OwnerId, RequestId> {
+        self.cache
+            .iter()
+            .filter_map(|(id, entry)| entry.owner.map(|(owner, _)| (owner, *id)))
+            .collect()
+    }
+
+    /// The request `owner` acts for.
+    pub(in crate::scheduler::serving) fn request_of(&self, owner: OwnerId) -> Option<RequestId> {
+        self.cache
+            .iter()
+            .find(|(_, entry)| entry.owner.is_some_and(|(known, _)| known == owner))
+            .map(|(id, _)| *id)
+    }
+
+    /// Ends request `id`, a prerequisite of whose step the pool refused, with an error: the
+    /// machine ends it as cancelled, and the terminal reports the refusal.
+    pub(in crate::scheduler::serving) fn refuse(&mut self, id: RequestId, message: String) {
+        tracing::warn!(request = id.0, %message, "a request's prerequisite was refused: it ends");
+        if let Some(entry) = self.cache.get_mut(&id) {
+            entry.terminal.get_or_insert(Event::Error { message });
+        }
+        self.take(Input::Cancelled { request: id.0 });
+    }
+}
