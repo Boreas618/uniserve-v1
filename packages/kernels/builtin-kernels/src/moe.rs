@@ -79,13 +79,18 @@ fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize
         true => &TILE_TOKENS[..],
         false => &TILE_TOKENS[..3],
     };
-    // For BF16 routed GEMMs at `routes >= held` (e.g. BS=8/16 on Qwen3.6 where `even >= 1`),
-    // 16-row `tcgen05` tiles (with `s4` min-SMEM FC2 PDL co-residency) outperform 8-row tiles
-    // across both uniform and Zipfian routing by avoiding double-reading hot experts' BF16
-    // weights when an expert receives >8 routes.
+    // For BF16 routed GEMMs at `routes >= held`, raise the token-tile floor to reduce redundant
+    // BF16 weight reads on hot experts under Zipfian routing skew:
+    // - `even < 4` (BS=8/16 on Qwen3.6): 16-row `tcgen05` tiles (with `s4` min-SMEM FC2 PDL).
+    // - `even >= 4` (BS=32/64 on Qwen3.6): 32-row `tcgen05` tiles (cuts working tiles ~35-42%
+    //   under Zipfian skew, saving ~140-168 us/step at BS=32 and BS=64 on GB200).
     let mut tile = token_tile(routes, held, tiles);
-    if routes >= held && routes >= 128 && tile < 16 {
-        tile = 16;
+    if routes >= held && routes >= 128 {
+        let even = routes / held.max(1);
+        let floor = if even >= 4 { 32 } else { 16 };
+        if tile < floor {
+            tile = floor;
+        }
     }
     let cluster = cluster(tile, (width, hidden));
 
