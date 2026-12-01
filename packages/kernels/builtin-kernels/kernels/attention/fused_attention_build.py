@@ -1,7 +1,8 @@
-"""Build module for fused BF16 attention pre- and post-processing kernels.
+"""Build module for fused BF16/FP8 attention pre- and post-processing kernels.
 
-Source: `fused_attention.cu`. One kernel per module: `KERNEL` selects either
-`evoserve_rope_kv_stage_bf16` or `evoserve_gated_scatter_bf16`.
+Source: `fused_attention.cu`. One kernel per module: `KERNEL` selects the
+entrypoint, and optional `ROPE_MODE` / `CENTRED` fields specialize the
+128-dim kernels at compile time.
 """
 
 from evoserve_compile import cuda
@@ -49,6 +50,8 @@ GATED_SCATTER_SIGNATURE = {
     "gate_row_stride": "i64",
     "width": "i32",
     "span": "i32",
+    "span_mul": "u32",
+    "span_shift": "u32",
 }
 
 ROPE_KV_128_SIGNATURE = {
@@ -75,10 +78,15 @@ ROPE_KV_128_SIGNATURE = {
     "cache_pos_stride": "i64",
     "cache_head_stride": "i64",
     "num_pages": "i64",
+    "tokens": "i32",
     "q_heads": "i32",
     "pairs": "i32",
     "page": "i32",
+    "page_mul": "u32",
+    "page_shift": "u32",
     "span": "i32",
+    "span_mul": "u32",
+    "span_shift": "u32",
     "rope_mode": "i32",
     "centred": "i32",
     "eps": "fp32",
@@ -92,6 +100,8 @@ UNSTAGE_SIGNATURE = {
     "dst_row_stride": "i64",
     "width": "i32",
     "span": "i32",
+    "span_mul": "u32",
+    "span_shift": "u32",
 }
 
 UNSTAGE_INPLACE_SIGNATURE = {
@@ -102,6 +112,15 @@ UNSTAGE_INPLACE_SIGNATURE = {
     "span": "i32",
 }
 
+_ROPE_128_BASES = (
+    "f32w_fp8kv_fp8q",
+    "f32w_fp8kv",
+    "f32w_bf16kv",
+    "bf16w_fp8kv_fp8q",
+    "bf16w_fp8kv",
+    "bf16w_bf16kv",
+)
+
 #: Each kernel's warps, signature and constant pointer parameters.
 KERNELS = {
     "evoserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE, ROPE_KV_CONSTANT),
@@ -111,66 +130,30 @@ KERNELS = {
         ROPE_KV_SIGNATURE,
         ROPE_KV_CONSTANT,
     ),
-    "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q": (
-        1,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4": (
-        4,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_f32w_fp8kv": (
-        1,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_f32w_fp8kv_w4": (
-        4,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_f32w_bf16kv": (
-        1,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_f32w_bf16kv_w4": (
-        4,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q": (
-        1,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4": (
-        4,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_bf16w_fp8kv": (
-        1,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4": (
-        4,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_bf16w_bf16kv": (
-        1,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
-    "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4": (
-        4,
-        ROPE_KV_128_SIGNATURE,
-        ROPE_KV_CONSTANT,
-    ),
+    **{
+        f"evoserve_rope_kv_stage_128_{base}": (
+            1,
+            ROPE_KV_128_SIGNATURE,
+            ROPE_KV_CONSTANT,
+        )
+        for base in _ROPE_128_BASES
+    },
+    **{
+        f"evoserve_rope_kv_stage_128_{base}_w4": (
+            4,
+            ROPE_KV_128_SIGNATURE,
+            ROPE_KV_CONSTANT,
+        )
+        for base in _ROPE_128_BASES
+    },
+    **{
+        f"evoserve_rope_kv_stage_128_{base}_v16_w4": (
+            4,
+            ROPE_KV_128_SIGNATURE,
+            ROPE_KV_CONSTANT,
+        )
+        for base in _ROPE_128_BASES
+    },
     "evoserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE, ()),
     "evoserve_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE, ()),
     "evoserve_unstage_bf16": (1, UNSTAGE_SIGNATURE, ()),
@@ -182,9 +165,15 @@ KERNELS = {
 def compile(request):
     name = str(request.field("KERNEL"))
     warps, signature, constant = KERNELS[name]
+    definitions = {}
+    if "ROPE_MODE" in request.fields:
+        definitions["EVOSERVE_ROPE_MODE"] = int(request.fields["ROPE_MODE"])
+    if "CENTRED" in request.fields:
+        definitions["EVOSERVE_CENTRED"] = int(request.fields["CENTRED"])
     unit = cuda.Unit(
         source=request.package / "fused_attention.cu",
         standard="c++20",
+        definitions=definitions,
     )
     cuda.cubin(
         request,
