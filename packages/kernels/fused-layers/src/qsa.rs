@@ -841,7 +841,9 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let keys = context::pages(a.kv_present, a.layer, KEYS)?;
     let values = context::pages(a.kv_present, a.layer, VALUES)?;
     let mut scores = Tensor::temporary(&[rows, columns], DType::F32);
-    let shard_attend = rows >= 32 && rows.is_multiple_of(16) && columns <= RADIX_WIDE_COLUMNS;
+    let shard_attend = ((rows >= 32 && rows.is_multiple_of(16))
+        || (rows >= 8 && rows.is_multiple_of(4) && columns > HISTOGRAM_COLUMNS))
+        && columns <= RADIX_WIDE_COLUMNS;
     let select_chunk = if shard_attend { rows / 4 } else { rows };
     let radix = (columns > HISTOGRAM_COLUMNS
         && columns <= RADIX_WIDE_COLUMNS
