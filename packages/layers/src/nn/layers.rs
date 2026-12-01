@@ -1437,6 +1437,22 @@ impl Mlp {
 
         self.down.forward(&hidden)
     }
+
+    pub(crate) fn gate_up_forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.gate_up.forward(x)
+    }
+
+    pub(crate) fn local_intermediate(&self) -> usize {
+        self.local_intermediate
+    }
+
+    pub(crate) fn down_dense_weight(&self) -> Option<&Tensor> {
+        self.down.dense_weight()
+    }
+
+    pub(crate) fn over(&self) -> Option<Axis> {
+        self.down.over()
+    }
 }
 
 /// A feed-forward network without a gate: `down(act(up(x)))`, its intermediate features split

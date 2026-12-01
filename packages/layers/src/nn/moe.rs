@@ -484,9 +484,58 @@ impl SparseMoe {
                 shared_expert,
                 shared_gate,
             } => {
-                let routed = self.experts.forward(x, &router.forward(x)?)?;
+                let scores = router.forward(x)?;
                 let gate = shared_gate.forward(x)?;
 
+                // Fuse routing, routed BF16 experts, SwiGLU shared-expert activation/down, and
+                // sigmoid-gated combine through `SparseExperts` when weights are dense BF16 on
+                // the same reduction axis (no weight-layout change required).
+                let local_intermediate = shared_expert.local_intermediate();
+                if !self.experts.exchanges
+                    && matches!(self.experts.scoring, Scoring::Softmax)
+                    && self.experts.activation == activation::SILU
+                    && !self.experts.norm.0.is_bound()
+                    && let Stacks::Dense {
+                        up_gate,
+                        down: routed_down,
+                    } = &self.experts.stacks
+                    && let Some(shared_down) = shared_expert.down_dense_weight()
+                    && self.experts.over == shared_expert.over()
+                    && x.dtype() == DType::Bf16
+                    && scores.dtype() == DType::Bf16
+                    && gate.dtype() == DType::Bf16
+                    && up_gate.dtype() == DType::Bf16
+                    && shared_down.dtype() == DType::Bf16
+                    && local_intermediate.is_multiple_of(16)
+                    && shared_down.len().is_multiple_of(8)
+                {
+                    let both = shared_expert.gate_up_forward(x)?;
+                    let sg = both.narrow(1, 0, local_intermediate)?;
+                    let su = both.narrow(1, local_intermediate, local_intermediate)?;
+                    let mut out = x.like();
+                    call::<SparseExperts>(SparseExpertsArgs {
+                        hidden: x,
+                        scores: &scores,
+                        slots: &self.experts.slots,
+                        up_gate,
+                        down: routed_down,
+                        shared_gate: &sg,
+                        shared_up: &su,
+                        router_gate: &gate,
+                        shared_down,
+                        live: &compute::live_rows()?,
+                        top: self.experts.routing.top,
+                        renormalize: self.experts.routing.renormalize,
+                        experts: self.experts.routing.experts,
+                        first: self.experts.first,
+                        activation: activation::SILU,
+                        block: &self.experts.routing.block,
+                        out: &mut out,
+                    })?;
+                    return Ok(Partial::new(out, self.experts.over));
+                }
+
+                let routed = self.experts.forward(x, &scores)?;
                 gated_sum(routed, shared_expert.forward(x)?, &gate)
             }
         }
