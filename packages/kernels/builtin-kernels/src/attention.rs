@@ -43,8 +43,8 @@ use evoserve::{Error, Result, kernel_file, register};
 use layers::ops::{
     ActAndMulArgs, DEFAULT_SPAN, GatedScatter, GatedScatterArgs, INDEX_KEYS, IndexScores,
     IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KEYS, KvWrite, KvWriteArgs,
-    PagedAttention, PagedAttentionArgs, QkNormRopeArgs, RopeKvStage, RopeKvStageArgs,
-    StagedAttention, StagedAttentionArgs, VALUES, activation,
+    PagedAttention, PagedAttentionArgs, QkNormRopeArgs, RopeKvStage, RopeKvStageArgs, RopeKvWrite,
+    RopeKvWriteArgs, StagedAttention, StagedAttentionArgs, VALUES, activation,
 };
 
 use crate::triton::{
@@ -672,16 +672,15 @@ fn write_direct(
 /// row past the step's own) and the lent ones otherwise. Whatever slots and coordinates a model
 /// computes, its tokens thus write only blocks the rows' tables lend the step writable: no block
 /// of a request outside the step, no shared block, nothing past the arena.
-fn owned(
+/// Validates the caller-supplied `given` slots and the layer's page tables / coordinates required
+/// to verify slot ownership, returning `(rows, table_width)`.
+fn validate_owned_tables(
     operator: &str,
     given: &Tensor,
     keys: &Pages,
     (lengths, offsets, queries): (&Tensor, &Tensor, &Tensor),
     tokens: usize,
-) -> Result<Tensor> {
-    if !given.is_bound() {
-        return keys.slots.narrow(0, 0, keys.slots.len());
-    }
+) -> Result<(usize, usize)> {
     column(operator, "slots", given, tokens)?;
     let [rows, width] = keys.tables.shape()[..] else {
         return Err(Error::new(format!(
@@ -701,6 +700,20 @@ fn owned(
     column(operator, "lengths", lengths, rows)?;
     column(operator, "offsets", offsets, rows + 1)?;
     column(operator, "queries", queries, rows)?;
+    Ok((rows, width))
+}
+
+fn owned(
+    operator: &str,
+    given: &Tensor,
+    keys: &Pages,
+    (lengths, offsets, queries): (&Tensor, &Tensor, &Tensor),
+    tokens: usize,
+) -> Result<Tensor> {
+    if !given.is_bound() {
+        return keys.slots.narrow(0, 0, keys.slots.len());
+    }
+    let (rows, width) = validate_owned_tables(operator, given, keys, (lengths, offsets, queries), tokens)?;
 
     let mut slots = Tensor::temporary(&[tokens], DType::U32);
     if tokens == 0 || rows == 0 {
@@ -722,6 +735,7 @@ fn owned(
             ("page", I64_ARG),
             ("steps", I32_ARG),
             ("BLOCK", Value::from(OWN_SLOTS_BLOCK)),
+            ("PDL", Value::Bool(true)),
             ("num_warps", Value::Integer(4)),
         ],
     )?;
@@ -1756,7 +1770,7 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             stated(a.offsets, &values.offsets),
             stated(a.queries, &values.queries),
         );
-        let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
+        let check_slots = a.slots.is_bound();
 
         let effective_span = if a.span == DEFAULT_SPAN {
             keys.span
@@ -1871,6 +1885,12 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             && out_contig;
 
         if fast_128 {
+            let owned_dims = if check_slots {
+                Some(validate_owned_tables(NAME, a.slots, &keys, placed, tokens)?)
+            } else {
+                column(NAME, "slots", &keys.slots, tokens)?;
+                None
+            };
             let mut allocated = if has_query && !out_opt.as_deref().is_some_and(Tensor::is_bound) {
                 Some(Tensor::temporary(&[tokens, q_heads, 128], staged_q_dtype))
             } else {
@@ -1903,25 +1923,57 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             } else {
                 0
             };
-            let kernel_name = match (weight_f32, unit_fp8, query_fp8, tier) {
-                (true, true, true, 2) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_v16_w4",
-                (true, true, true, 1) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
-                (true, true, true, _) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q",
-                (true, true, false, 2) => "evoserve_rope_kv_stage_128_f32w_fp8kv_v16_w4",
-                (true, true, false, 1) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
-                (true, true, false, _) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
-                (true, false, _, 2) => "evoserve_rope_kv_stage_128_f32w_bf16kv_v16_w4",
-                (true, false, _, 1) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
-                (true, false, _, _) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
-                (false, true, true, 2) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_v16_w4",
-                (false, true, true, 1) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
-                (false, true, true, _) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q",
-                (false, true, false, 2) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_v16_w4",
-                (false, true, false, 1) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
-                (false, true, false, _) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
-                (false, false, _, 2) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_v16_w4",
-                (false, false, _, 1) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
-                (false, false, _, _) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
+            let kernel_name = match (check_slots, weight_f32, unit_fp8, query_fp8, tier) {
+                (false, true, true, true, 2) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_v16_w4",
+                (false, true, true, true, 1) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q_w4",
+                (false, true, true, true, _) => "evoserve_rope_kv_stage_128_f32w_fp8kv_fp8q",
+                (false, true, true, false, 2) => "evoserve_rope_kv_stage_128_f32w_fp8kv_v16_w4",
+                (false, true, true, false, 1) => "evoserve_rope_kv_stage_128_f32w_fp8kv_w4",
+                (false, true, true, false, _) => "evoserve_rope_kv_stage_128_f32w_fp8kv",
+                (false, true, false, _, 2) => "evoserve_rope_kv_stage_128_f32w_bf16kv_v16_w4",
+                (false, true, false, _, 1) => "evoserve_rope_kv_stage_128_f32w_bf16kv_w4",
+                (false, true, false, _, _) => "evoserve_rope_kv_stage_128_f32w_bf16kv",
+                (false, false, true, true, 2) => {
+                    "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_v16_w4"
+                }
+                (false, false, true, true, 1) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q_w4",
+                (false, false, true, true, _) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_fp8q",
+                (false, false, true, false, 2) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_v16_w4",
+                (false, false, true, false, 1) => "evoserve_rope_kv_stage_128_bf16w_fp8kv_w4",
+                (false, false, true, false, _) => "evoserve_rope_kv_stage_128_bf16w_fp8kv",
+                (false, false, false, _, 2) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_v16_w4",
+                (false, false, false, _, 1) => "evoserve_rope_kv_stage_128_bf16w_bf16kv_w4",
+                (false, false, false, _, _) => "evoserve_rope_kv_stage_128_bf16w_bf16kv",
+                (true, true, true, true, 2) => {
+                    "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_v16_w4"
+                }
+                (true, true, true, true, 1) => {
+                    "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_fp8q_w4"
+                }
+                (true, true, true, true, _) => "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_fp8q",
+                (true, true, true, false, 2) => "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_v16_w4",
+                (true, true, true, false, 1) => "evoserve_rope_kv_stage_128_owned_f32w_fp8kv_w4",
+                (true, true, true, false, _) => "evoserve_rope_kv_stage_128_owned_f32w_fp8kv",
+                (true, true, false, _, 2) => "evoserve_rope_kv_stage_128_owned_f32w_bf16kv_v16_w4",
+                (true, true, false, _, 1) => "evoserve_rope_kv_stage_128_owned_f32w_bf16kv_w4",
+                (true, true, false, _, _) => "evoserve_rope_kv_stage_128_owned_f32w_bf16kv",
+                (true, false, true, true, 2) => {
+                    "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_v16_w4"
+                }
+                (true, false, true, true, 1) => {
+                    "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q_w4"
+                }
+                (true, false, true, true, _) => "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_fp8q",
+                (true, false, true, false, 2) => {
+                    "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_v16_w4"
+                }
+                (true, false, true, false, 1) => "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv_w4",
+                (true, false, true, false, _) => "evoserve_rope_kv_stage_128_owned_bf16w_fp8kv",
+                (true, false, false, _, 2) => {
+                    "evoserve_rope_kv_stage_128_owned_bf16w_bf16kv_v16_w4"
+                }
+                (true, false, false, _, 1) => "evoserve_rope_kv_stage_128_owned_bf16w_bf16kv_w4",
+                (true, false, false, _, _) => "evoserve_rope_kv_stage_128_owned_bf16w_bf16kv",
             };
             let grid = match tier {
                 2 => Grid::new([tokens.div_ceil(8), q_heads + kv_heads, 1]),
@@ -1940,6 +1992,9 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 blocks: ref mut key_blocks,
                 written: ref mut key_written,
                 scales: ref mut key_scales,
+                tables: ref key_tables,
+                writable: ref key_writable,
+                slots: ref key_slots,
                 ..
             } = keys;
             let Pages {
@@ -1947,13 +2002,12 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
                 written: ref mut value_written,
                 scales: ref mut value_scales,
                 queries: ref value_queries,
+                offsets: ref value_offsets,
+                lengths: ref value_lengths,
                 ..
             } = values;
-            let queries_col = if a.queries.is_bound() {
-                a.queries
-            } else {
-                value_queries
-            };
+            let queries_col = stated(a.queries, value_queries);
+            let slots_col = if check_slots { a.slots } else { key_slots };
             let (query_arg, query_weight_arg, staged_q_arg) = if has_query {
                 let staged_q = match allocated.as_mut() {
                     Some(tmp) => tmp,
@@ -1981,48 +2035,56 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             };
             let (page_mul, page_shift) = fast_div_u31(page);
             let (span_mul, span_shift) = fast_div_u31(stage_span);
-            column(NAME, "slots", &slots, tokens)?;
-            compute::launch(
-                &module,
-                grid,
-                &mut [
-                    query_arg,
-                    Arg::Read(a.key),
-                    Arg::Read(a.value),
-                    query_weight_arg,
-                    Arg::Read(a.key_weight),
-                    cos_arg,
-                    sin_arg,
-                    Arg::Read(queries_col),
-                    Arg::Read(&slots),
-                    staged_q_arg,
-                    Arg::Write(key_blocks),
-                    Arg::Write(value_blocks),
-                    Arg::Write(key_written),
-                    Arg::Write(value_written),
-                    key_scale_arg,
-                    value_scale_arg,
-                    Arg::from(q_stride),
-                    Arg::from(k_stride),
-                    Arg::from(v_stride),
-                    Arg::from(cache_strides[0]),
-                    Arg::from(cache_strides[1]),
-                    Arg::from(cache_strides[2]),
-                    Arg::from(num_pages),
-                    Arg::from(word(NAME, "tokens", tokens)?),
-                    Arg::from(word(NAME, "q_heads", q_heads)?),
-                    Arg::from(word(NAME, "pairs", pairs)?),
-                    Arg::from(word(NAME, "page", page)?),
-                    Arg::from(page_mul),
-                    Arg::from(page_shift),
-                    Arg::from(word(NAME, "span", stage_span)?),
-                    Arg::from(span_mul),
-                    Arg::from(span_shift),
-                    Arg::from(rope_mode),
-                    Arg::from(usize::from(a.centred)),
-                    Arg::from(a.eps),
-                ],
-            )?;
+            let mut launch_args = vec![
+                query_arg,
+                Arg::Read(a.key),
+                Arg::Read(a.value),
+                query_weight_arg,
+                Arg::Read(a.key_weight),
+                cos_arg,
+                sin_arg,
+                Arg::Read(queries_col),
+                Arg::Read(slots_col),
+                staged_q_arg,
+                Arg::Write(key_blocks),
+                Arg::Write(value_blocks),
+                Arg::Write(key_written),
+                Arg::Write(value_written),
+                key_scale_arg,
+                value_scale_arg,
+                Arg::from(q_stride),
+                Arg::from(k_stride),
+                Arg::from(v_stride),
+                Arg::from(cache_strides[0]),
+                Arg::from(cache_strides[1]),
+                Arg::from(cache_strides[2]),
+                Arg::from(num_pages),
+                Arg::from(word(NAME, "tokens", tokens)?),
+                Arg::from(word(NAME, "q_heads", q_heads)?),
+                Arg::from(word(NAME, "pairs", pairs)?),
+                Arg::from(word(NAME, "page", page)?),
+                Arg::from(page_mul),
+                Arg::from(page_shift),
+                Arg::from(word(NAME, "span", stage_span)?),
+                Arg::from(span_mul),
+                Arg::from(span_shift),
+                Arg::from(rope_mode),
+                Arg::from(usize::from(a.centred)),
+                Arg::from(a.eps),
+            ];
+            if let Some((table_rows, table_width)) = owned_dims {
+                let offsets_col = stated(a.offsets, value_offsets);
+                let lengths_col = stated(a.lengths, value_lengths);
+                launch_args.extend([
+                    Arg::Read(key_tables),
+                    Arg::Read(key_writable),
+                    Arg::Read(offsets_col),
+                    Arg::Read(lengths_col),
+                    Arg::from(word(NAME, "table_rows", table_rows)?),
+                    Arg::from(table_width),
+                ]);
+            }
+            compute::launch(&module, grid, &mut launch_args)?;
             if let Some(tmp) = allocated
                 && let Some(out) = out_opt
             {
@@ -2030,6 +2092,8 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             }
             return Ok(());
         }
+
+        let slots = owned(NAME, a.slots, &keys, placed, tokens)?;
 
         let fast_bf16 = has_query
             && has_rope
@@ -2223,6 +2287,300 @@ impl Kernel<RopeKvStage> for BuiltinRopeKvStage {
             } else {
                 *out_slot = q_tmp;
             }
+        }
+        Ok(())
+    }
+}
+
+/// Fuses multi-layer key RMSNorm + optional RoPE + paged KV cache write from one stacked
+/// `[tokens, layers * 2 * kv_heads, head_dim]` projection into one PDL launch per 8-layer chunk,
+/// with an exact per-layer [`BuiltinRopeKvStage`] fallback.
+struct BuiltinRopeKvWrite {
+    tactic: AttentionTactic,
+}
+
+impl Kernel<RopeKvWrite> for BuiltinRopeKvWrite {
+    fn launch(&self, a: RopeKvWriteArgs<'_>) -> Result<()> {
+        const NAME: &str = "rope_kv_write";
+        const MAX_CHUNK: usize = 8;
+
+        let (tokens, total_heads, head_dim) = heads_of(NAME, "kv", a.kv)?;
+        if a.layers == 0 || tokens == 0 {
+            return Ok(());
+        }
+        if a.kv_heads == 0 || total_heads != a.layers * 2 * a.kv_heads {
+            return Err(Error::new(format!(
+                "{NAME}: kv has {total_heads} heads for {} layers of 2 * {} kv_heads",
+                a.layers, a.kv_heads
+            )));
+        }
+        if a.key_weights.shape() != [a.layers, head_dim]
+            || a.key_weights.strides() != [head_dim, 1]
+        {
+            return Err(Error::new(format!(
+                "{NAME}: key_weights is {:?} strides {:?}, contiguous [{}, {head_dim}] expected",
+                a.key_weights.shape(),
+                a.key_weights.strides(),
+                a.layers
+            )));
+        }
+        let has_rope = match (a.cos.is_bound(), a.sin.is_bound()) {
+            (true, true) => true,
+            (false, false) => false,
+            _ => {
+                return Err(Error::new(format!(
+                    "{NAME}: the cosine and sine factors are bound together or not at all"
+                )));
+            }
+        };
+        let pairs = if has_rope { a.cos.width() } else { 0 };
+        let rope_ok_128 = !has_rope
+            || (a.cos.dtype() == DType::F32
+                && a.sin.dtype() == DType::F32
+                && a.cos.shape() == [tokens, pairs]
+                && a.sin.shape() == [tokens, pairs]
+                && a.cos.strides() == [pairs, 1]
+                && a.sin.strides() == [pairs, 1]
+                && pairs > 0
+                && 2 * pairs <= 128
+                && (a.interleaved || pairs.is_multiple_of(4)));
+        let kv_stride = a.kv.strides()[0];
+        let (capability, _) = compute::properties()?.capability;
+        let common_fast_128 = head_dim == 128
+            && a.kv.dtype() == DType::Bf16
+            && matches!(a.key_weights.dtype(), DType::F32 | DType::Bf16)
+            && rope_ok_128
+            && kv_stride.is_multiple_of(4);
+
+        let fallback_layer = |present: &mut Tensor, offset: usize| -> Result<()> {
+            let layer = a.first_layer + offset;
+            let k = a.kv.narrow(1, 2 * offset * a.kv_heads, a.kv_heads)?;
+            let v = a.kv.narrow(1, (2 * offset + 1) * a.kv_heads, a.kv_heads)?;
+            let kw = a.key_weights.narrow(0, offset, 1)?.reshape(&[head_dim])?;
+            let unbound = Tensor::unbound();
+            BuiltinRopeKvStage {
+                tactic: self.tactic,
+            }
+            .launch(RopeKvStageArgs {
+                query: &unbound,
+                key: &k,
+                value: &v,
+                query_weight: &unbound,
+                key_weight: &kw,
+                cos: a.cos,
+                sin: a.sin,
+                eps: a.eps,
+                centred: a.centred,
+                interleaved: a.interleaved,
+                past: a.past,
+                present,
+                layer,
+                lengths: &unbound,
+                offsets: &unbound,
+                queries: &unbound,
+                slots: &unbound,
+                span: DEFAULT_SPAN,
+                out: None,
+            })
+        };
+
+        if !common_fast_128 {
+            for offset in 0..a.layers {
+                fallback_layer(a.present, offset)?;
+            }
+            return Ok(());
+        }
+
+        let weight_f32 = a.key_weights.dtype() == DType::F32;
+        let rope_mode: usize = if !has_rope {
+            0
+        } else if a.interleaved {
+            2
+        } else {
+            1
+        };
+
+        let mut chunk_start = 0;
+        while chunk_start < a.layers {
+            let chunk_len = (a.layers - chunk_start).min(MAX_CHUNK);
+            let mut key_pages = Vec::with_capacity(chunk_len);
+            let mut val_pages = Vec::with_capacity(chunk_len);
+            for i in 0..chunk_len {
+                let layer = a.first_layer + chunk_start + i;
+                key_pages.push(context::pages(a.present, layer, KEYS)?);
+                val_pages.push(context::pages(a.present, layer, VALUES)?);
+            }
+
+            let (page, cache_kv_heads, cache_dim) = plane_of(NAME, "keys", &key_pages[0])?;
+            let cache_dtype = key_pages[0].blocks.dtype();
+            let cache_strides = key_pages[0].blocks.strides();
+            let num_pages = key_pages[0].blocks.shape()[0].min(val_pages[0].blocks.shape()[0]);
+            let unit_fp8 = trtllm_unit_fp8(
+                self.tactic,
+                capability,
+                DType::Bf16,
+                cache_dtype,
+                128,
+                page,
+            );
+
+            let mut chunk_fast = (cache_kv_heads, cache_dim) == (a.kv_heads, 128)
+                && (cache_dtype == DType::Bf16 || unit_fp8)
+                && cache_strides[0].is_multiple_of(4)
+                && cache_strides[1].is_multiple_of(4)
+                && cache_strides[2].is_multiple_of(4)
+                && num_pages.saturating_mul(page) <= i32::MAX as usize;
+
+            for (kp, vp) in key_pages.iter().zip(val_pages.iter()) {
+                flags(NAME, "keys", kp)?;
+                flags(NAME, "values", vp)?;
+                scale_of(NAME, "keys", kp)?;
+                scale_of(NAME, "values", vp)?;
+                column(NAME, "slots", &kp.slots, tokens)?;
+                let k_plane = plane_of(NAME, "keys", kp)?;
+                let v_plane = plane_of(NAME, "values", vp)?;
+                if k_plane != (page, a.kv_heads, 128)
+                    || v_plane != (page, a.kv_heads, 128)
+                    || kp.blocks.dtype() != cache_dtype
+                    || vp.blocks.dtype() != cache_dtype
+                    || kp.blocks.strides() != cache_strides
+                    || vp.blocks.strides() != cache_strides
+                    || kp.blocks.shape()[0].min(vp.blocks.shape()[0]) != num_pages
+                {
+                    chunk_fast = false;
+                }
+            }
+
+            if !chunk_fast {
+                drop((key_pages, val_pages));
+                for i in 0..chunk_len {
+                    fallback_layer(a.present, chunk_start + i)?;
+                }
+                chunk_start += chunk_len;
+                continue;
+            }
+
+            let chunk_kv = a
+                .kv
+                .narrow(1, chunk_start * 2 * a.kv_heads, chunk_len * 2 * a.kv_heads)?;
+            let chunk_weights = a.key_weights.narrow(0, chunk_start, chunk_len)?;
+            let v16_ok = tokens >= 256
+                && kv_stride.is_multiple_of(8)
+                && cache_strides[0].is_multiple_of(8)
+                && cache_strides[1].is_multiple_of(8)
+                && cache_strides[2].is_multiple_of(8)
+                && (!has_rope
+                    || (a.interleaved && pairs.is_multiple_of(4))
+                    || (!a.interleaved && pairs.is_multiple_of(8)));
+            let tier: u8 = if v16_ok {
+                2
+            } else if tokens >= 64 {
+                1
+            } else {
+                0
+            };
+            let kernel_name = match (weight_f32, unit_fp8, tier) {
+                (true, true, 2) => "evoserve_rope_kv_write_multi_128_f32w_fp8kv_v16_w4",
+                (true, true, 1) => "evoserve_rope_kv_write_multi_128_f32w_fp8kv_w4",
+                (true, true, _) => "evoserve_rope_kv_write_multi_128_f32w_fp8kv",
+                (true, false, 2) => "evoserve_rope_kv_write_multi_128_f32w_bf16kv_v16_w4",
+                (true, false, 1) => "evoserve_rope_kv_write_multi_128_f32w_bf16kv_w4",
+                (true, false, _) => "evoserve_rope_kv_write_multi_128_f32w_bf16kv",
+                (false, true, 2) => "evoserve_rope_kv_write_multi_128_bf16w_fp8kv_v16_w4",
+                (false, true, 1) => "evoserve_rope_kv_write_multi_128_bf16w_fp8kv_w4",
+                (false, true, _) => "evoserve_rope_kv_write_multi_128_bf16w_fp8kv",
+                (false, false, 2) => "evoserve_rope_kv_write_multi_128_bf16w_bf16kv_v16_w4",
+                (false, false, 1) => "evoserve_rope_kv_write_multi_128_bf16w_bf16kv_w4",
+                (false, false, _) => "evoserve_rope_kv_write_multi_128_bf16w_bf16kv",
+            };
+            let grid = match tier {
+                2 => Grid::new([tokens.div_ceil(8), chunk_len * a.kv_heads, 1]),
+                1 => Grid::new([tokens.div_ceil(4), chunk_len * a.kv_heads, 1]),
+                _ => Grid::new([tokens, chunk_len * a.kv_heads, 1]),
+            };
+            let module = compute::module(
+                FUSED_ATTENTION,
+                &[
+                    ("KERNEL", Value::Text(kernel_name)),
+                    ("ROPE_MODE", Value::Integer(rope_mode as i64)),
+                    ("CENTRED", Value::Integer(i64::from(a.centred))),
+                ],
+            )?;
+            let (cos_arg, sin_arg) = if has_rope {
+                (Arg::Read(a.cos), Arg::Read(a.sin))
+            } else {
+                (Arg::from(0), Arg::from(0))
+            };
+            let (kvh_mul, kvh_shift) = fast_div_u31(a.kv_heads);
+            let (page_mul, page_shift) = fast_div_u31(page);
+
+            let mut launch_args: Vec<Arg<'_>> = Vec::with_capacity(4 + MAX_CHUNK * 7 + 16);
+            launch_args.extend([
+                Arg::Read(&chunk_kv),
+                Arg::Read(&chunk_weights),
+                cos_arg,
+                sin_arg,
+            ]);
+            for (kp, vp) in key_pages.iter_mut().zip(val_pages.iter_mut()) {
+                let Pages {
+                    blocks: ref mut key_blocks,
+                    written: ref mut key_written,
+                    scales: ref mut key_scales,
+                    slots: ref key_slots,
+                    ..
+                } = *kp;
+                let Pages {
+                    blocks: ref mut value_blocks,
+                    written: ref mut value_written,
+                    scales: ref mut value_scales,
+                    ..
+                } = *vp;
+                let (ks_arg, vs_arg) = if unit_fp8 {
+                    (Arg::Write(key_scales), Arg::Write(value_scales))
+                } else {
+                    (Arg::from(0), Arg::from(0))
+                };
+                launch_args.extend([
+                    Arg::Write(key_blocks),
+                    Arg::Write(value_blocks),
+                    Arg::Write(key_written),
+                    Arg::Write(value_written),
+                    ks_arg,
+                    vs_arg,
+                    Arg::Read(key_slots),
+                ]);
+            }
+            for _ in chunk_len..MAX_CHUNK {
+                launch_args.extend([
+                    Arg::from(0),
+                    Arg::from(0),
+                    Arg::from(0),
+                    Arg::from(0),
+                    Arg::from(0),
+                    Arg::from(0),
+                    Arg::from(0),
+                ]);
+            }
+            launch_args.extend([
+                Arg::from(kv_stride),
+                Arg::from(cache_strides[0]),
+                Arg::from(cache_strides[1]),
+                Arg::from(cache_strides[2]),
+                Arg::from(num_pages),
+                Arg::from(word(NAME, "tokens", tokens)?),
+                Arg::from(word(NAME, "kv_heads", a.kv_heads)?),
+                Arg::from(kvh_mul),
+                Arg::from(kvh_shift),
+                Arg::from(word(NAME, "pairs", pairs)?),
+                Arg::from(word(NAME, "page", page)?),
+                Arg::from(page_mul),
+                Arg::from(page_shift),
+                Arg::from(rope_mode),
+                Arg::from(usize::from(a.centred)),
+                Arg::from(a.eps),
+            ]);
+            compute::launch(&module, grid, &mut launch_args)?;
+            chunk_start += chunk_len;
         }
         Ok(())
     }
@@ -2592,6 +2950,7 @@ pub fn register_paged_attention(tactic: AttentionTactic) {
     register::kernel::<PagedAttention>("", BuiltinPagedAttention { tactic });
     register::kernel::<StagedAttention>("", BuiltinStagedAttention { tactic });
     register::kernel::<RopeKvStage>("", BuiltinRopeKvStage { tactic });
+    register::kernel::<RopeKvWrite>("", BuiltinRopeKvWrite { tactic });
 }
 
 #[cfg(test)]

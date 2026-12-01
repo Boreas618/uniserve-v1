@@ -1278,6 +1278,31 @@ impl Attention {
         self.output.over()
     }
 
+    /// Local key/value head count on this rank.
+    pub fn kv_heads(&self) -> usize {
+        self.heads.kv_heads
+    }
+
+    /// Per-head feature dimension.
+    pub fn head_dim(&self) -> usize {
+        self.heads.head_dim
+    }
+
+    /// Key RMSNorm epsilon.
+    pub fn key_norm_eps(&self) -> f32 {
+        self.key_norm.eps()
+    }
+
+    /// Whether the key RMSNorm uses zero-centred (`1 + weight`) gains.
+    pub fn key_norm_is_centred(&self) -> bool {
+        self.key_norm.is_centred()
+    }
+
+    /// Whether this layer applies adjacent-pair (`Rotation::Pairs`) rotation.
+    pub fn rotation_is_pairs(&self) -> bool {
+        self.rotation == Rotation::Pairs
+    }
+
     pub fn forward(
         &self,
         x: &Tensor,
