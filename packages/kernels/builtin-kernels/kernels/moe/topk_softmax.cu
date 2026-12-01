@@ -87,6 +87,21 @@ __device__ __forceinline__ float ordered_u16_to_f32(uint16_t ord) {
   return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
 }
 
+
+/// Maps IEEE-754 FP32 bits to an order-preserving unsigned 32-bit key (`0u` reserved for NaN /
+/// taken slots; `-0.0` canonicalized to `+0.0`; finite and `±inf` strictly ordered in `>= 1u`).
+__device__ __forceinline__ uint32_t f32_to_ordered_u32(float x) {
+  uint32_t raw = __float_as_uint(x);
+  if ((raw & 0x7fffffffu) > 0x7f800000u) return 0u;  // NaN
+  if (raw == 0x80000000u) raw = 0x00000000u;         // -0.0 -> +0.0
+  return (raw & 0x80000000u) ? ~raw : (raw ^ 0x80000000u);
+}
+
+__device__ __forceinline__ float ordered_u32_to_f32(uint32_t ord) {
+  const uint32_t raw = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
+  return __uint_as_float(raw);
+}
+
 }  // namespace
 
 // The arguments are the operator's packed launch parameters: the scores, their
@@ -135,7 +150,90 @@ extern "C" __global__ void evoserve_topk_softmax(const void* scores, int score_k
             : ((EVOSERVE_EXPERTS == 512 && kIterations == 16) ? 2 : 0);
     const bool vec_bf16 = (kVecChunks > 0) && (score_kind == kBFloat16) && ((row_stride & 7) == 0) &&
                           ((reinterpret_cast<uintptr_t>(scores) & 15) == 0);
-    if (vec_bf16) {
+    const bool vec_f32 = (kVecChunks > 0) && (score_kind == kFloat) && ((row_stride & 3) == 0) &&
+                         ((reinterpret_cast<uintptr_t>(scores) & 15) == 0);
+    if (vec_f32) {
+      if constexpr (kVecChunks > 0) {
+        // Coalesced `float4` loads (`32 x 16B = 512B` per chunk) + two hardware `redux.sync`
+        // instructions per pick (`max` on order-preserving FP32 key, `min` on expert index for
+        // exact ascending-expert tie-breaking), bit-identical to the scalar path with zero spills.
+        constexpr int kF4Chunks = kVecChunks * 2;
+        constexpr int kF4Count = kF4Chunks * 4;
+        const float4* row_f4 =
+            reinterpret_cast<const float4*>(static_cast<const float*>(scores) + row_off);
+        uint32_t ord[kF4Count];
+#pragma unroll
+        for (int chunk = 0; chunk < kF4Chunks; ++chunk) {
+          const float4 raw = row_f4[chunk * kWarp + lane];
+          ord[chunk * 4 + 0] = f32_to_ordered_u32(raw.x);
+          ord[chunk * 4 + 1] = f32_to_ordered_u32(raw.y);
+          ord[chunk * 4 + 2] = f32_to_ordered_u32(raw.z);
+          ord[chunk * 4 + 3] = f32_to_ordered_u32(raw.w);
+        }
+#pragma unroll
+        for (int j = 0; j < kTop; ++j) {
+          if (j >= top) {
+            continue;
+          }
+          uint32_t local_best = 0u;
+          uint32_t local_exp = 0xffffffffu;
+          int local_slot = -1;
+#pragma unroll
+          for (int chunk = 0; chunk < kF4Chunks; ++chunk) {
+            const uint32_t base_e = static_cast<uint32_t>(chunk * 128 + lane * 4);
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+              const uint32_t k = ord[chunk * 4 + sub];
+              if (k > local_best) {
+                local_best = k;
+                local_exp = base_e + static_cast<uint32_t>(sub);
+                local_slot = chunk * 4 + sub;
+              }
+            }
+          }
+          uint32_t winner = local_best;
+#if __CUDA_ARCH__ >= 800
+          asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(winner) : "r"(local_best));
+#else
+#pragma unroll
+          for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, winner, offset);
+            winner = other > winner ? other : winner;
+          }
+#endif
+          float pick_val = -INFINITY;
+          int pick_expert = INT_MAX;
+          if (winner != 0u) {
+            const uint32_t cand_exp = (local_best == winner) ? local_exp : 0xffffffffu;
+            uint32_t win_exp = cand_exp;
+#if __CUDA_ARCH__ >= 800
+            asm volatile("redux.sync.min.u32 %0, %1, 0xffffffff;" : "=r"(win_exp) : "r"(cand_exp));
+#else
+#pragma unroll
+            for (int offset = kWarp / 2; offset > 0; offset /= 2) {
+              const uint32_t other = __shfl_xor_sync(0xffffffffu, win_exp, offset);
+              win_exp = other < win_exp ? other : win_exp;
+            }
+#endif
+            pick_val = ordered_u32_to_f32(winner);
+            pick_expert = static_cast<int>(win_exp);
+            if (local_best == winner && local_exp == win_exp && local_slot >= 0) {
+#pragma unroll
+              for (int s = 0; s < kF4Count; ++s) {
+                if (s == local_slot) ord[s] = 0u;
+              }
+            }
+          }
+          if (j == 0) {
+            top_max = pick_val;
+          }
+          if (lane == j) {
+            my_raw = pick_val;
+            my_expert = pick_expert;
+          }
+        }
+      }
+    } else if (vec_bf16) {
       if constexpr (kVecChunks > 0) {
         // Pack `(ordered_bf16 << 16) | (0xffff - expert)` into one `uint32_t` so ties break by
         // ascending expert id and each warp argmax executes in one `redux.sync.max.u32`
