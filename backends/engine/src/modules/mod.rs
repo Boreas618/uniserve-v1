@@ -673,22 +673,6 @@ pub(crate) fn sources(
     .map_err(refused)
 }
 
-/// The kernels the base's calls of operators resolve in, of the deployment's `module` over the
-/// built-in packages' `builtins`: what a computation with them enters (`ops::packages::enter`),
-/// as every model the engine loads does with its own generation's modules.
-///
-/// # Errors
-///
-/// A module that does not instantiate.
-pub fn packages(
-    builtins: &Module,
-    module: Option<&Module>,
-) -> nn::Result<std::sync::Arc<dyn ops::Packages>> {
-    Ok(std::sync::Arc::new(crate::package::dispatch::Kernels::new(
-        builtins, module,
-    )?))
-}
-
 /// The paths `package`'s module registers kernels at (the interface `Kernel`), its `main`
 /// having run in an instance over no checkpoint; none for no package. An update to another
 /// package changes the functions at every path its module registers.
@@ -805,10 +789,6 @@ pub(crate) fn computes_alike(
     serving: (&proto::config::Package, Option<&proto::config::Package>),
     target: (&proto::config::Package, Option<&proto::config::Package>),
 ) -> nn::Result<bool> {
-    // Check device probe attachments first before spending any time building a device slice.
-    if crate::probes::device(serving.0, serving.1) != crate::probes::device(target.0, target.1) {
-        return Ok(false);
-    }
     let alike = |serving: Option<&proto::config::Package>,
                  target: Option<&proto::config::Package>|
      -> nn::Result<bool> {

@@ -35,13 +35,67 @@ mod server;
 mod timer;
 pub mod transfer;
 
+use std::collections::BTreeMap;
 use std::io;
+use std::sync::{Arc, RwLock};
+
+use ::storage::protocol::PeerSecret;
 
 pub use child::{Children, Program};
 pub use error::Error;
 pub use server::{Control, Handoff, Rendering, Server, Storage, list};
 
 pub(crate) type ClientId = u64;
+
+/// The peer secret of each deployment the server serves, as its claim's holder stated it,
+/// shared by the server and every helper of its that connects to another host.
+#[derive(Clone, Default)]
+pub(crate) struct Secrets(Arc<RwLock<BTreeMap<String, PeerSecret>>>);
+
+impl Secrets {
+    /// The secrets a predecessor passed on.
+    pub(crate) fn of(secrets: Vec<(String, PeerSecret)>) -> Self {
+        Self(Arc::new(RwLock::new(secrets.into_iter().collect())))
+    }
+
+    /// The peer secret of `deployment`, once its claim's holder stated one.
+    pub(crate) fn get(&self, deployment: &str) -> Option<PeerSecret> {
+        read_secrets(&self.0).get(deployment).copied()
+    }
+
+    /// Every deployment's secret, as an exec of the process passes them on.
+    pub(crate) fn all(&self) -> Vec<(String, PeerSecret)> {
+        read_secrets(&self.0)
+            .iter()
+            .map(|(deployment, secret)| (deployment.clone(), *secret))
+            .collect()
+    }
+
+    /// States `secret` as `deployment`'s; returns whether it changed.
+    pub(crate) fn set(&self, deployment: &str, secret: PeerSecret) -> bool {
+        #[expect(
+            clippy::expect_used,
+            reason = "a poisoned lock is unreachable under `panic = \"abort\"`"
+        )]
+        let mut secrets = self
+            .0
+            .write()
+            .expect("a thread panicked while it held the peer secrets");
+        secrets.insert(deployment.to_owned(), secret) != Some(secret)
+    }
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "a poisoned lock is unreachable under `panic = \"abort\"`"
+)]
+fn read_secrets(
+    secrets: &RwLock<BTreeMap<String, PeerSecret>>,
+) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, PeerSecret>> {
+    secrets
+        .read()
+        .expect("a thread panicked while it held the peer secrets")
+}
 
 /// This host's name, as the kernel states it (`uname(2)`'s node name), which a calibration's
 /// loopback pair of Transfer Engines names the host by: only this host reaches them. A node of a

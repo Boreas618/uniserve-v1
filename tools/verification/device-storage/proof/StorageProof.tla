@@ -15,11 +15,11 @@ LEMMA DesignOff ==
   /\ ~EarlyEnd /\ ~ShrinkingLimit /\ ~UnadmittedReplace /\ ~StaleAccess
   /\ ~ForeignRead /\ ~KeptChildReservation /\ ~UnheldEpoch /\ ~BlindPromote
   /\ ~NoAdmission /\ ~UnfencedWriter /\ ~PriorityBlind /\ ~TrialVisible /\ ~BusyHandover
-  /\ ~StatedAdmission /\ ~ForeignMerge /\ ~UnclaimedSession /\ ~EarlyPublish
+  /\ ~StatedAdmission /\ ~ForeignMerge /\ ~UnclaimedSession /\ ~EarlyPublish /\ ~DiscardedReuse
   BY Assumptions DEF Design, H, EarlyEnd, ShrinkingLimit, UnadmittedReplace, StaleAccess,
                      ForeignRead, KeptChildReservation, UnheldEpoch, BlindPromote,
                      NoAdmission, UnfencedWriter, PriorityBlind, TrialVisible, BusyHandover,
-                     StatedAdmission, ForeignMerge, UnclaimedSession, EarlyPublish
+                     StatedAdmission, ForeignMerge, UnclaimedSession, EarlyPublish, DiscardedReuse
 
 LEMMA HeldIffHolds == \A p \in Procs : Held(p) <=> Holds(p)
   BY DesignOff DEF Held, Holds
@@ -792,6 +792,11 @@ LEMMA SessKept ==
   PROVE  SessType'
   BY DEF SessType
 
+LEMMA DepKept ==
+  ASSUME DepInv, UNCHANGED dep
+  PROVE  DepInv'
+  BY DEF DepInv
+
 -----------------------------------------------------------------------------
 (* The quotas across a step that changes the storages alone: each quota's   *)
 (* usage changes by the bytes of the storages it adds and removes.          *)
@@ -942,8 +947,10 @@ THEOREM InitInv == Init => IndInv
     BY DEF QuotaBound, Fits, HasLimit, Stated
   <1>7. DeriveInv
     BY DEF DeriveInv, NoTask, NoStorage
+  <1>8. DepInv
+    BY DEF DepInv
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF IndInv, CoreInv
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7, <1>8 DEF IndInv, CoreInv
 
 -----------------------------------------------------------------------------
 (* Safety from IndInv: TypeOK and the invariants of S1 to S4, S8 and S9    *)
@@ -986,6 +993,8 @@ THEOREM InvSafe == IndInv => TypeOK /\ Safety
   (* allocating.                                                            *)
   <1>6. DeriveHidden
     BY DEF IndInv, CoreInv, TensorInv, DeriveInv, DeriveHidden, Exists
+  <1>7. PublishedReadable
+    BY DEF IndInv, DepInv, PublishedReadable, Private
   <1> QED
-    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6 DEF Safety
+    BY <1>1, <1>2, <1>3, <1>4, <1>5, <1>6, <1>7 DEF Safety
 =============================================================================

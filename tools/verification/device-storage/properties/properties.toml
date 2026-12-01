@@ -37,8 +37,8 @@ deployment's current claim, every tensor to a process of the deployment that pub
 one an epoch keeps private to that epoch alone; a retainer a relocation carries goes with the copy \
 that takes its place; a session opens only for a connected head of the deployment stating its \
 current claim, of an epoch the claim holds; one live process writes an exclusive tensor."""
-formulas = ["Scoped", "SessionScoped", "OneWriter"]
-violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter", "UnclaimedSession"]
+formulas = ["Scoped", "SessionScoped", "OneWriter", "PublishedReadable"]
+violated_by = ["StaleAccess", "UnheldEpoch", "BlindPromote", "ForeignRead", "TrialVisible", "UnfencedWriter", "UnclaimedSession", "DiscardedReuse"]
 guarantee_to = []
 status = "proved"
 assumes = ["Design", "WellFormed"]

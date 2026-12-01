@@ -42,14 +42,7 @@ use super::transport::{LocalRegion, PerTransport, RemoteRegistration};
 /// A mapping made once, or why it could not be made.
 type Once<T> = OnceLock<Result<T, String>>;
 
-/// The key of the next NIXL registration of the process (`nixl::Region::key`):
-/// keys are never reused while the process, and with it its agent, lives.
-static NIXL_KEYS: AtomicU64 = AtomicU64::new(1);
-
-/// A key for a new NIXL registration.
-pub(super) fn nixl_key() -> u64 {
-    NIXL_KEYS.fetch_add(1, Ordering::Relaxed)
-}
+pub(super) use super::transport::nixl_key;
 
 /// The id of the next allocation given, by which sessions keep what they
 /// made for it.

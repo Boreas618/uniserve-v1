@@ -346,6 +346,12 @@ pub fn dtype_of(code: u32) -> Option<DType> {
     })
 }
 
+/// Operator names reserved for the base's own device-side progress and context accounting.
+pub const OP_PREPARE_INPUTS: &str = "prepare_inputs";
+pub const OP_COMMIT: &str = "commit";
+pub const OP_COMPACT_ENTRIES: &str = "compact_entries";
+pub const OP_COPY_PAGES: &str = "copy_pages";
+
 /// The exports of a package's module, and the functions the rest of this crate uses to move
 /// buffers across the boundary. They exist in a module only.
 #[cfg(target_arch = "wasm32")]

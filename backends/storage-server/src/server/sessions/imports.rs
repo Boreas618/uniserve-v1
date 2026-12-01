@@ -36,7 +36,7 @@ use super::polling::{Notice, Notifier};
 use super::{Dispatch, PoolTask, Running, Session, Sessions};
 use crate::ClientId;
 use crate::buffer_pool::{ImportWork, NamedPage, NamedRun};
-use crate::server::peers::Secrets;
+use crate::Secrets;
 use crate::server::{Handling, invalid, resource};
 
 /// The spans of an import, by the host whose Transfer Server runs them (`None` for this one).

@@ -48,47 +48,10 @@
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::boundary::{Arena, Medium, Page};
 use crate::base;
 use crate::interface;
 use crate::request::Request;
-
-/// The kind of memory an arena is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum Medium {
-    /// A GPU's memory.
-    Device,
-    /// A host's memory.
-    Host,
-}
-
-/// One arena of the host, as the allocator sees it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Arena {
-    /// The arena's number, which a [`Page`] and a [`Demand`] name it by.
-    pub index: u32,
-    pub medium: Medium,
-    /// The arena's bytes: no page is placed past them. Pages the base holds may lie past them
-    /// while it waits for those pages to leave before it takes a lower quota (a bound); the
-    /// allocator places no new page there, nor in a vacant slot of its own past them.
-    pub bytes: u64,
-}
-
-/// A page's place: its arena and its bytes there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct Page {
-    pub arena: u32,
-    /// The byte the page starts at.
-    pub offset: u64,
-    /// The page's bytes.
-    pub bytes: u64,
-}
-
-impl Page {
-    /// The byte after the page's last.
-    pub fn end(&self) -> u64 {
-        self.offset + self.bytes
-    }
-}
 
 /// Where a page's bytes are: a place in an arena, or a tier by its registered name, where the
 /// page's key names them.

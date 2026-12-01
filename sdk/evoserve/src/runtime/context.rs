@@ -784,7 +784,7 @@ pub struct CopyPagesArgs<'a> {
 }
 
 impl crate::kernel::Op for CopyPages {
-    const NAME: &'static str = "copy_pages";
+    const NAME: &'static str = crate::abi::OP_COPY_PAGES;
     type Args<'a> = CopyPagesArgs<'a>;
 
     fn arguments<'a>(arguments: &'a mut CopyPagesArgs<'_>) -> Vec<crate::kernel::Arg<'a>> {

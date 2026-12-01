@@ -14,7 +14,7 @@
 
 use crate::Result;
 use crate::abi::{Argument, Part};
-use crate::checkpoint::Layout;
+use crate::boundary::{Acceptance, Arena, Event, Layout, Media, Page, Properties, Trial};
 use crate::interface;
 use crate::mesh::{DeviceMesh, Split};
 
@@ -39,7 +39,7 @@ pub trait CheckpointObject: Send {
     fn drafts(&self) -> u32;
     /// How the deployment's verifications accept drafts (`speculative_config`): the rule, how
     /// the drafter drafts, and the synthetic rule's rates.
-    fn acceptance(&self) -> crate::progress::Acceptance;
+    fn acceptance(&self) -> Acceptance;
 }
 
 /// A tensor handle in the instance's handle table.
@@ -118,7 +118,7 @@ pub trait DeviceObject: Send {
     fn wait(&mut self, axis: u32, work: u32) -> Result<()>;
     /// The properties of the rank's GPU (`compute::Properties`), the same under the meta device
     /// as under the GPU itself.
-    fn properties(&self) -> Result<crate::compute::Properties>;
+    fn properties(&self) -> Result<Properties>;
     /// The step's `[1]` u32 count of the leading token rows that hold a token, lent read-only;
     /// handle 0 where every row holds one.
     fn live_rows(&mut self) -> Result<u32>;
@@ -205,7 +205,7 @@ pub trait RequestStoreObject: Send {
     fn extra(&self, request: u64, name: &str) -> Option<String>;
     /// The record of the media request `request` (`Request::media`); `None` for a token
     /// request, and from a store that holds no media request (the default).
-    fn media(&self, request: u64) -> Option<crate::request::Media> {
+    fn media(&self, request: u64) -> Option<Media> {
         let _ = request;
         None
     }
@@ -215,12 +215,12 @@ pub trait RequestStoreObject: Send {
 /// (`allocator::arenas`, `allocator::held`).
 #[interface(name = "AllocatorHost")]
 pub trait AllocatorHostObject: Send {
-    fn arenas(&self) -> Vec<crate::allocator::Arena>;
+    fn arenas(&self) -> Vec<Arena>;
     /// The pages the base holds in arena `arena` that start at byte `from` or later, by offset:
     /// the first [`crate::allocator::FETCH_MAX_PAGES`] of them, none once none is left. Each
     /// batch is input the calling instance processes, so a host that serves it from a call re-arms
     /// the call's budget for the pages it delivers there the first time (`registry::rearm_budget`).
-    fn held(&self, arena: u32, from: u64) -> Vec<crate::allocator::Page>;
+    fn held(&self, arena: u32, from: u64) -> Vec<Page>;
 }
 
 /// Time-series lookup and metric recording for schedules, controllers, and probes.
@@ -244,8 +244,8 @@ pub trait SeriesObject: Send {
 /// `controller::events()`).
 #[interface(name = "ControllerHost")]
 pub trait ControllerHostObject: Send {
-    fn trial(&self) -> Option<crate::controller::Trial>;
-    fn events(&self) -> Vec<crate::controller::Event>;
+    fn trial(&self) -> Option<Trial>;
+    fn events(&self) -> Vec<Event>;
 }
 
 /// The span currently closing during `Probe::on_close`.

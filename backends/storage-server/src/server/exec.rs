@@ -78,6 +78,36 @@ impl Handoff {
             .map_err(|error| format!("the storage server's state does not read: {error}"))?;
         speaks(&image.protocol, &image.runtime, image.format)
     }
+
+    /// The highest epoch number recorded in `state` for `deployment` across its claimed,
+    /// published, discarded, and tensor-publisher epochs, or `None` when `state` cannot be
+    /// decoded or names no epoch for `deployment`. Reads `state` alone, changing nothing.
+    pub fn highest_epoch(state: &[u8], deployment: &str) -> Option<u64> {
+        let image: Image = ::storage::protocol::decode(state).ok()?;
+        let dep_id = image.handoff.names.find_deployment(deployment)?;
+        let dep_max = image
+            .handoff
+            .ledger
+            .deployments
+            .iter()
+            .find(|(id, _)| *id == dep_id)
+            .into_iter()
+            .flat_map(|(_, dep)| {
+                dep.epochs
+                    .iter()
+                    .chain(dep.published.iter())
+                    .chain(dep.discarded.iter())
+                    .copied()
+            });
+        let tensor_max = image
+            .handoff
+            .ledger
+            .tensors
+            .iter()
+            .filter(|(_, tensor)| tensor.publisher.0 == dep_id)
+            .map(|(_, tensor)| tensor.publisher.1);
+        dep_max.chain(tensor_max).max()
+    }
 }
 
 /// Version-only prefix of [`Image`] decoded by [`Handoff::speaks`] without materializing `State`.
@@ -412,7 +442,7 @@ impl Server {
     }
 
     fn rebuild(
-        handoff: State,
+        mut handoff: State,
         descriptors: Vec<OwnedFd>,
         node: String,
         program: Option<Program>,
@@ -489,6 +519,26 @@ impl Server {
                     descriptor: next()?,
                 },
             );
+        }
+        // Pre-fix images could retain an active/published epoch in `discarded` when a daemon exec
+        // reused a previously rolled-back epoch number, making that epoch permanently private.
+        // Strip any active epoch from `discarded` so live deployments heal across exec without
+        // restart; post-fix images uphold `epochs ∩ discarded = ∅` by invariant (no-op here).
+        for (dep_id, dep) in &mut handoff.ledger.deployments {
+            let overlap: Vec<u64> = dep
+                .discarded
+                .iter()
+                .copied()
+                .filter(|epoch| dep.epochs.contains(epoch))
+                .collect();
+            if !overlap.is_empty() {
+                dep.discarded.retain(|epoch| !dep.epochs.contains(epoch));
+                tracing::warn!(
+                    deployment = handoff.names.deployment(*dep_id),
+                    healed_epochs = ?overlap,
+                    "cleared active epoch(s) from discarded set in pre-fix ledger handoff"
+                );
+            }
         }
         // The image is checked against the ledger's invariant before the ledger is rebuilt
         // from it: a state that does not hold it is not gone on with.
@@ -1212,5 +1262,169 @@ mod tests {
 
         control.stop();
         assert!(thread.join().unwrap().is_none());
+    }
+
+    /// A pre-fix Storage Server image whose committed serving epoch was also left in `discarded`
+    /// heals across `Server::thaw`, reports its highest epoch (including discarded trial epochs),
+    /// still refuses reclaiming genuinely discarded epochs, and lets a fresh successor epoch read
+    /// both shared weights and exclusive KV-cache tensors published by the healed epoch.
+    #[test]
+    fn a_pre_fix_handoff_with_published_epoch_in_discarded_heals_on_thaw() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("storage.sock");
+        let (listener, starting) = service::host::bind::<::storage::Settings>(&path)
+            .unwrap()
+            .owned(&path)
+            .unwrap();
+        let lock = starting
+            .finish(&readiness(&path, None, &::storage::Settings::default()))
+            .unwrap();
+        let server = server_on(listener);
+        let control = Arc::new(Control::new().unwrap());
+        let thread = running(server, Arc::clone(&control));
+
+        let scope = Scope {
+            deployment: "model".into(),
+            group: "text".into(),
+            rank: 0,
+        };
+        let mut head = Client::connect(
+            &path,
+            Role::Head {
+                deployment: "model".into(),
+                epoch: 0,
+                generation: 0,
+                claim: None,
+            },
+        )
+        .unwrap();
+        let claim = head
+            .claim(Claimant::Head, 3, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let mut w3 = Client::connect(
+            &path,
+            Role::Worker {
+                scope: scope.clone(),
+                generation: 1,
+                claim,
+                epoch: 3,
+            },
+        )
+        .unwrap();
+        publish(&mut w3, Key([3; 32]), "weight_e3");
+        // Also put an exclusive KV-cache segment owned by epoch 3.
+        let (kv_storage, _, kv_fd) = w3
+            .allocate(Location::Host { numa_node: None }, 4, None)
+            .unwrap();
+        std::fs::File::from(kv_fd).write_all(b"kv33").unwrap();
+        w3.put(
+            vec![kv_storage],
+            vec![TensorRecord {
+                key: Key([33; 32]),
+                name: "3/0".into(),
+                storage: 0,
+                offset: 0,
+                bytes: 4,
+                dtype: "uint8".into(),
+                shape: vec![4],
+                strides: vec![1],
+                access: Sharing::Private,
+            }],
+        )
+        .unwrap();
+        head.publish(vec![3]).unwrap();
+
+        // Roll back trial epoch 4 so `discarded = [4]`.
+        head.claim(Claimant::Head, 4, vec![scope.clone()], Vec::new())
+            .unwrap();
+        head.claim(Claimant::Head, 3, vec![scope.clone()], vec![4])
+            .unwrap();
+
+        // Freeze and inject the pre-fix bug: committed epoch 3 is ALSO in `discarded`.
+        control.ask_exec(None);
+        let (server, settings) = thread.join().unwrap().unwrap();
+        let mut handoff = server.freeze(settings, lock.hand_over()).unwrap();
+        let mut image: Image = ::storage::protocol::decode(&handoff.state).unwrap();
+        assert_eq!(image.handoff.ledger.deployments.len(), 1);
+        image.handoff.ledger.deployments[0].1.discarded.push(3);
+        handoff.state = ::storage::protocol::encode(&image).unwrap();
+
+        // `Handoff::highest_epoch` sees discarded epoch 4 even before thawing.
+        assert_eq!(Handoff::highest_epoch(&handoff.state, "model"), Some(4));
+
+        // Thawing heals committed epoch 3 out of `discarded` while keeping 4 discarded.
+        let (server, _lock) = Server::thaw(handoff, "node".to_owned(), None).unwrap();
+        let control = Arc::new(Control::new().unwrap());
+        let thread = running(server, Arc::clone(&control));
+
+        // Reclaiming genuinely discarded epoch 4 under the same claim is refused.
+        let reused = head.claim(Claimant::Head, 4, vec![scope.clone()], Vec::new());
+        assert!(
+            matches!(
+                reused,
+                Err(::storage::Error::Server {
+                    kind: ::storage::protocol::ErrorKind::Invalid,
+                    ..
+                })
+            ),
+            "expected Invalid refusal when reclaiming discarded epoch 4, got {reused:?}"
+        );
+
+        // Fresh epoch 5 claims cleanly and sees BOTH epoch 3's shared weight and exclusive KV cache.
+        head.claim(Claimant::Head, 5, vec![scope.clone()], Vec::new())
+            .unwrap();
+        let mut w5 = Client::connect(
+            &path,
+            Role::Worker {
+                scope,
+                generation: 2,
+                claim,
+                epoch: 5,
+            },
+        )
+        .unwrap();
+        let (got_ro, _) = w5.get(vec![Key([3; 32])], Mode::Read, Vec::new()).unwrap();
+        assert!(
+            got_ro.missing.is_empty(),
+            "epoch 5 must see healed epoch 3 shared weight: {got_ro:?}"
+        );
+        let (got_kv, _) = w5
+            .get(vec![Key([33; 32])], Mode::Standby, Vec::new())
+            .unwrap();
+        assert!(
+            got_kv.missing.is_empty(),
+            "epoch 5 must map healed epoch 3 exclusive KV cache in standby: {got_kv:?}"
+        );
+
+        control.stop();
+        assert!(thread.join().unwrap().is_none());
+    }
+
+    /// A pre-derive Storage Server image whose `StorageImage` entries omit the `derivation` field
+    /// deserializes cleanly with `derivation: None` so live deployments started on older releases
+    /// can `exec` directly onto this image without restarting.
+    #[test]
+    fn a_pre_derive_storage_image_without_derivation_field_decodes() {
+        #[derive(Serialize)]
+        struct PreDeriveStorageImage {
+            location: u32,
+            size: u64,
+            owner: u32,
+            state: evoserve_core::device_storage::StorageState,
+            origin: Option<u32>,
+        }
+        let encoded = ::storage::protocol::encode(&PreDeriveStorageImage {
+            location: 1,
+            size: 4096,
+            owner: 0,
+            state: evoserve_core::device_storage::StorageState::Retained,
+            origin: None,
+        })
+        .unwrap();
+        let decoded: evoserve_core::device_storage::StorageImage =
+            ::storage::protocol::decode(&encoded).unwrap();
+        assert_eq!(decoded.location, 1);
+        assert_eq!(decoded.size, 4096);
+        assert_eq!(decoded.derivation, None);
     }
 }

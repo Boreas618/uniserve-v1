@@ -934,6 +934,9 @@ async fn commit_and_promote(
     let (updates, epoch_records, awake) =
         Updater::from_daemon(&daemon, deployment.to_owned(), recorder.clone())
             .context("the promoted leader's daemon commands no engine")?;
+    if payload.highest_epoch > 0 {
+        epoch_records.observe_epoch(payload.highest_epoch);
+    }
     spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
 
     let adopted = handoff::adopt_handover_replicas(
@@ -2890,6 +2893,7 @@ impl Node {
             jobs: handoff::serialize_handover_jobs(kept_jobs),
             peer_secret: target_info.peer_secret,
             spoken,
+            highest_epoch: leader.epochs().highest_epoch(),
         };
         let payload_bytes = match handoff::encode_handover(&payload) {
             Ok(bytes) => bytes,

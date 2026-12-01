@@ -40,7 +40,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -113,14 +113,10 @@ pub fn take() {
     let (Some(descriptor), Some(section @ (0 | 1))) = (descriptor, section) else {
         return;
     };
-    // SAFETY: fcntl takes integers only; a descriptor this process does not hold fails the call.
-    if unsafe { libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+    let Ok(owned) = crate::take_inherited_fd(descriptor) else {
         return;
-    }
-    // SAFETY: the supervisor passed this descriptor for the shared memory file, and nothing else
-    // in the process owns it.
-    let file = unsafe { File::from_raw_fd(descriptor) };
-    let _ = FILE.set((file, section * SECTION as u64));
+    };
+    let _ = FILE.set((File::from(owned), section * SECTION as u64));
 }
 
 /// States the NCCL files this process maps that are still linked as the ones its supervisor

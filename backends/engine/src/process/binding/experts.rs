@@ -567,16 +567,4 @@ impl WeightBinding {
     }
 }
 
-/// What a rank responds of an expert commit.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct WeightsUpdated {
-    /// The rank's worker group and rank; `None` from a worker of no
-    /// storage scope.
-    #[serde(default)]
-    pub(crate) group: Option<String>,
-    #[serde(default)]
-    pub(crate) rank: Option<u32>,
-    /// The weights the commit mapped at the addresses of the ones they replace.
-    #[serde(default)]
-    pub(crate) moved: usize,
-}
+pub(crate) use crate::memory::room::WeightsUpdated;

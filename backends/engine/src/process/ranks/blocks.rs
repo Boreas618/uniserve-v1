@@ -444,11 +444,7 @@ fn names(declared: &[Block]) -> String {
 /// along it with the rank's place in it, `None` for an axis the block does not divide or a
 /// fiber of one rank. The runner binds it before every forward of the function (eager, profile
 /// or capture), so the model's collectives along an axis resolve to that axis's group.
-#[derive(Clone)]
-pub(crate) struct Partitioning {
-    pub(crate) axes: Vec<Axis>,
-    pub(crate) members: Vec<ops::Member>,
-}
+pub(crate) use crate::Partitioning;
 
 /// The partitioning of every function a rank computes, by function: for each block `placed`
 /// holds the rank in (its place in it), the block's declared functions, each partitioned along

@@ -39,6 +39,8 @@ pub(crate) struct Moves {
     next: u64,
     /// Each move under way by its tag.
     active: BTreeMap<u64, Moving>,
+    /// Target device allocations awaiting the Transfer Server, by the target's storage number.
+    allocating: BTreeMap<u64, (u64, usize, Move)>,
     /// The copies the Transfer Server runs, by their move's tag and their index in it: the
     /// output each answers, and the size its target's creator observed.
     copying: BTreeMap<(u64, usize), (Move, u64)>,
@@ -65,7 +67,12 @@ struct Moving {
 impl Moves {
     /// Whether no move is under way.
     pub(super) fn is_empty(&self) -> bool {
-        self.active.is_empty()
+        self.active.is_empty() && self.allocating.is_empty()
+    }
+
+    /// Whether a weight move awaits the Transfer Server's allocation of `storage`.
+    pub(super) fn has_allocating(&self, storage: u64) -> bool {
+        self.allocating.contains_key(&storage)
     }
 }
 
@@ -214,25 +221,30 @@ impl Server {
                     },
                     Vec::new(),
                 ));
-                self.allocating.insert(
-                    copy.target(),
-                    super::tensors::Pending::Copy { tag, index, copy },
-                );
+                self.moves
+                    .allocating
+                    .insert(copy.target(), (tag, index, copy));
             }
         }
     }
 
-    /// The Transfer Server created the device storage of copy `index` of move `tag`
+    /// The Transfer Server created the device storage of a pending weight-move target `storage`
     /// (`descriptor`, `bytes` long as it made it, exporting `fabric`), or `failure` says why it
     /// did not. The target is retained before anything of the copy may free it, so its release
     /// releases the creating handle of its fabric handle too.
     pub(super) fn target_allocated(
         &mut self,
-        (tag, index, copy): (u64, usize, Move),
+        storage: u64,
         (bytes, fabric): (u64, Option<FabricHandle>),
         failure: Option<&str>,
         descriptor: Option<OwnedFd>,
     ) {
+        let Some((tag, index, copy)) = self.moves.allocating.remove(&storage) else {
+            if fabric.is_some() {
+                self.storage_released(storage);
+            }
+            return;
+        };
         let gpu = self.names.gpu(copy.location());
         match (failure, descriptor, gpu) {
             (None, Some(descriptor), Some(gpu)) => {
@@ -252,6 +264,14 @@ impl Server {
                 let reason = failure.unwrap_or("the device storage came without its descriptor");
                 self.end_copy(tag, copy, None, Some(format!("device storage: {reason}")));
             }
+        }
+    }
+
+    /// The Transfer Server ended: every pending weight-move target allocation fails.
+    pub(super) fn fail_move_allocations(&mut self) {
+        let requests: Vec<u64> = self.moves.allocating.keys().copied().collect();
+        for request in requests {
+            self.target_allocated(request, (0, None), Some("the Transfer Server ended"), None);
         }
     }
 

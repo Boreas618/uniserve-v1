@@ -26,7 +26,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::os::fd::{AsFd as _, BorrowedFd};
-use std::sync::{Arc, RwLock};
 
 use ::storage::protocol::{
     ErrorKind, Event, Hello, Key, Location, PeerSecret, Proof, Refusal, Response, RetainedWeights,
@@ -37,56 +36,7 @@ use evoserve_core::device_storage::TensorAccess;
 use super::ledger::{Meta, sharing_of};
 use super::{Handling, Server, invalid, resource};
 use crate::ClientId;
-
-/// The peer secret of each deployment the server serves, as its claim's holder stated it,
-/// shared by the server and every helper of its that connects to another host.
-#[derive(Clone, Default)]
-pub(crate) struct Secrets(Arc<RwLock<BTreeMap<String, PeerSecret>>>);
-
-impl Secrets {
-    /// The secrets a predecessor passed on.
-    pub(crate) fn of(secrets: Vec<(String, PeerSecret)>) -> Self {
-        Self(Arc::new(RwLock::new(secrets.into_iter().collect())))
-    }
-
-    /// The peer secret of `deployment`, once its claim's holder stated one.
-    pub(crate) fn get(&self, deployment: &str) -> Option<PeerSecret> {
-        read(&self.0).get(deployment).copied()
-    }
-
-    /// Every deployment's secret, as an exec of the process passes them on.
-    pub(crate) fn all(&self) -> Vec<(String, PeerSecret)> {
-        read(&self.0)
-            .iter()
-            .map(|(deployment, secret)| (deployment.clone(), *secret))
-            .collect()
-    }
-
-    /// States `secret` as `deployment`'s; returns whether it changed.
-    fn set(&self, deployment: &str, secret: PeerSecret) -> bool {
-        #[expect(
-            clippy::expect_used,
-            reason = "a poisoned lock is unreachable under `panic = \"abort\"`"
-        )]
-        let mut secrets = self
-            .0
-            .write()
-            .expect("a thread panicked while it held the peer secrets");
-        secrets.insert(deployment.to_owned(), secret) != Some(secret)
-    }
-}
-
-#[expect(
-    clippy::expect_used,
-    reason = "a poisoned lock is unreachable under `panic = \"abort\"`"
-)]
-fn read(
-    secrets: &RwLock<BTreeMap<String, PeerSecret>>,
-) -> std::sync::RwLockReadGuard<'_, BTreeMap<String, PeerSecret>> {
-    secrets
-        .read()
-        .expect("a thread panicked while it held the peer secrets")
-}
+pub(crate) use crate::Secrets;
 
 /// A connection from another host the server challenged: its hello, the version it agreed on,
 /// and the nonce its proof answers.

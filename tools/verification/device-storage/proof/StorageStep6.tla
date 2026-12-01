@@ -132,7 +132,7 @@ THEOREM StepDerive ==
     <2> QED
       BY <2>3, <2>4, <2>5 DEF DeriveInv
   <1> QED
-    BY <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv
+    BY <1>1, <1>4, <1>5, <1>6, <1>7, <1>8, <1>9 DEF IndInv, CoreInv, DepInv
 
 (* A derivation's start ends none: its task was free, so not copying.       *)
 LEMMA DeriveDst ==
@@ -332,7 +332,7 @@ THEOREM StepDeriveEnd ==
       <3> QED
         BY <1>0, <1>1, <1>2, <2>7, <3>1, <3>2, QuotaStorages
     <2> QED
-      BY <1>6, <1>7, <1>9, <2>7, <2>8, <2>9 DEF IndInv, CoreInv
+      BY <1>1, <1>6, <1>7, <1>9, <2>7, <2>8, <2>9 DEF IndInv, CoreInv, DepInv
   (* The derivation fails: its storage is freed and nothing is published.   *)
   <1>11. CASE ~ok
     <2>1. sto' = [sto EXCEPT ![s] = NoStorage] /\ UNCHANGED ten
@@ -360,7 +360,7 @@ THEOREM StepDeriveEnd ==
       <3> QED
         BY <1>0, <1>1, <1>2, <2>2, <2>3, <3>1, QuotaStorages
     <2> QED
-      BY <1>6, <1>7, <1>9, <2>3, <2>4, <2>5 DEF IndInv, CoreInv
+      BY <1>1, <1>6, <1>7, <1>9, <2>3, <2>4, <2>5 DEF IndInv, CoreInv, DepInv
   <1> QED
     BY <1>10, <1>11
 
