@@ -88,16 +88,21 @@ const MARKOV_CHAIN: Source = Source::Cuda {
     module: "markov_chain_build",
 };
 
-/// `speculative/markov_chain.cu`'s buffer: three 4 KiB Lamport ring slots (64 rows of 8 ranks'
-/// keys) and the initialization flag; the ring state and two per-depth key arrays of 64 rows.
+/// `speculative/markov_chain.cu`'s buffer (`Fill::Zero`): 2-parity epoch-tagged 64-bit keys
+/// `[parity 2][depth 8][row 64][rank 8]` (`64 KiB`), and rank-local per-depth sequence counters,
+/// CTA arrival counters, and combine maxima (`4608 B`).
 const MARKOV_CHAIN_BUFFER: Buffer = Buffer {
-    name: "builtin-kernels/markov_chain",
-    bytes: 3 * 4096 + 128,
-    local_bytes: 256 + 2 * 64 * 8,
+    name: "builtin-kernels/markov_chain_v2",
+    bytes: 2 * 8 * 64 * 8 * 8,
+    local_bytes: 256 + 8 * 64 * 8 + 256,
 };
 
-/// The ranks the fused chain reduces over (its Lamport lanes are built for 2, 4 or 8).
+/// The ranks the fused chain reduces over (its epoch-tagged lanes are built for 2, 4 or 8).
 const CHAIN_RANKS: [usize; 3] = [2, 4, 8];
+
+/// The maximum depths and vocabulary size supported by the 15-bit-epoch / 17-bit-index packed key.
+const CHAIN_MAX_DEPTHS: usize = 8;
+const CHAIN_MAX_VOCAB: usize = 1 << 17;
 
 /// The 128-column head tiles one CTA of the fused chain keeps resident: a shard of up to twice
 /// the multiprocessors' tiles runs in one co-resident wave.
@@ -785,6 +790,9 @@ impl Kernel<MarkovChain> for Chain {
         };
         let fits = rows <= FUSED_ROWS
             && rank == FUSED_RANK
+            && a.depths <= CHAIN_MAX_DEPTHS
+            && vocabulary <= CHAIN_MAX_VOCAB
+            && a.first + a.columns <= CHAIN_MAX_VOCAB
             && a.columns > 0
             && a.columns.div_ceil(128) <= CHAIN_TILES_PER_CTA * multiprocessors()?;
         if let Some(mut buffer) = buffer.filter(|_| fits) {
