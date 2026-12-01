@@ -480,27 +480,45 @@ __device__ __forceinline__ uint4 bt_poll_reduce_canonical(
     }
     return scrub_neg_zero_u4(pack_bf16x8(acc));
   } else {
-    uint32_t pending = (1u << (NRanks - 1)) - 1u;
-    while (pending != 0u) {
+    // Poll 8 ranks in 2 concurrent 4-rank waves (ranks 0..3 then 4..7): keeps live peer regs at
+    // 16 (0 B spills at 1024 thr/CTA), preserves 4-way concurrent NVLink/L2 MLP, halves
+    // ld.relaxed.sys traffic vs 2-pass polling, and sums strictly in canonical 0..7 FP32 order.
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
-      for (int i = 0; i < NRanks - 1; ++i) {
-        if (pending & (1u << i)) {
-          const int pr = (rank + 1 + i) & (NRanks - 1);
-          const uint4 v =
-              ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(pr) * lane_u4 + row_col_off);
-          if (!has_neg_zero_u4(v)) {
-            pending &= ~(1u << i);
+    for (int base = 0; base < NRanks; base += 4) {
+      uint4 grp[4];
+      uint32_t pending = 0u;
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const int r = base + j;
+        if (r == rank) {
+          grp[j] = x_self;
+        } else {
+          grp[j] = ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(r) * lane_u4 + row_col_off);
+          if (has_neg_zero_u4(grp[j])) {
+            pending |= (1u << j);
           }
         }
       }
-    }
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-#pragma unroll 1
-    for (int r = 0; r < NRanks; ++r) {
-      const uint4 v =
-          (r == rank) ? x_self
-                      : ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(r) * lane_u4 + row_col_off);
-      add_bf16x8_to_f32(v, acc);
+      while (pending != 0u) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if (pending & (1u << j)) {
+            const int r = base + j;
+            grp[j] = ld_relaxed_sys_u4(uc_slot + static_cast<int64_t>(r) * lane_u4 + row_col_off);
+          }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          if ((pending & (1u << j)) && !has_neg_zero_u4(grp[j])) {
+            pending &= ~(1u << j);
+          }
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        add_bf16x8_to_f32(grp[j], acc);
+      }
     }
     return scrub_neg_zero_u4(pack_bf16x8(acc));
   }
