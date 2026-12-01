@@ -1229,7 +1229,7 @@ pub struct NativePackExperts;
 impl Kernel<PackExperts> for NativePackExperts {
     fn launch(&self, a: PackExpertsArgs<'_>) -> Result<()> {
         const NAME: &str = "pack_experts";
-        let first_rows = 2 * EXPERT_COLUMNS;
+        let first_rows = (2 * EXPERT_COLUMNS).next_multiple_of(128);
         expect(
             NAME,
             "first products",
@@ -1241,28 +1241,28 @@ impl Kernel<PackExperts> for NativePackExperts {
             NAME,
             "first scales",
             a.first_scales,
-            &[EXPERTS, first_rows, SPARSE_HIDDEN / 16],
+            &[EXPERTS, first_rows, (SPARSE_HIDDEN / 16).next_multiple_of(4)],
             DType::Fp8,
         )?;
         expect(
             NAME,
             "second products",
             a.second,
-            &[EXPERTS, SPARSE_HIDDEN, EXPERT_COLUMNS / 2],
+            &[EXPERTS, SPARSE_HIDDEN, (EXPERT_COLUMNS / 2).next_multiple_of(32)],
             DType::U8,
         )?;
         expect(
             NAME,
             "second scales",
             a.second_scales,
-            &[EXPERTS, SPARSE_HIDDEN, EXPERT_COLUMNS / 16],
+            &[EXPERTS, SPARSE_HIDDEN, (EXPERT_COLUMNS / 16).next_multiple_of(4)],
             DType::Fp8,
         )?;
         expect(
             NAME,
             "first weight scales",
             a.first_global,
-            &[EXPERTS],
+            &[2, EXPERTS],
             DType::F32,
         )?;
         expect(

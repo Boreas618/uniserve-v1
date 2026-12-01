@@ -131,9 +131,10 @@ impl DecoderLayer {
                 mesh,
             )?)),
         };
-        let fused = match stacked {
-            true => None,
-            false => fused(config, weights.clone(), kind, mesh)?,
+        let mlp = sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?;
+        let fused = match (stacked, mlp.nvfp4_stacks()) {
+            (false, Some(routed)) => fused(config, weights.clone(), kind, routed, mesh)?,
+            _ => None,
         };
         let ple = match ple {
             Some(id) => Some((
@@ -160,7 +161,7 @@ impl DecoderLayer {
                 eps,
                 true,
             )?,
-            mlp: sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?,
+            mlp,
             fused,
             ordinal,
             streams: config.hc_count,
@@ -320,6 +321,7 @@ fn fused(
     config: &TextConfig,
     weights: Weights<'_>,
     kind: LayerType,
+    routed: layers::nn::Nvfp4Stacks<'_>,
     mesh: &DeviceMesh,
 ) -> Result<Option<Fused>> {
     let streams = StreamShape {
@@ -338,7 +340,7 @@ fn fused(
             let delta = config.gated_delta(weights.dtype());
             match GatedDeltaMoeLayer::serves(&delta, streams, experts, mesh)? {
                 true => Some(Fused::GatedDelta(Box::new(GatedDeltaMoeLayer::new(
-                    weights, &delta, streams, experts, mesh,
+                    weights, &delta, streams, experts, routed, mesh,
                 )?))),
                 false => None,
             }
@@ -357,7 +359,7 @@ fn fused(
             let eps = config.rms_norm_eps;
             match IndexedMoeLayer::serves(streams, attention, experts, eps, mesh)? {
                 true => Some(Fused::Indexed(Box::new(IndexedMoeLayer::new(
-                    weights, streams, attention, experts, mesh,
+                    weights, streams, attention, experts, routed, mesh,
                 )?))),
                 false => None,
             }

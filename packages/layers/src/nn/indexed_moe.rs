@@ -11,8 +11,8 @@ use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
 
 use super::columns::Columns;
+use super::experts::Nvfp4Stacks;
 use super::gated_delta_moe::{ExpertShape, StreamShape, fused_blocks, fused_device};
-use super::packed::{Stack, largest};
 use crate::ops::{
     NVFP4_BLOCK, PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
     PackStreamGatesArgs, SPARSE_DOWN_ROWS, SPARSE_GATE_ROWS, SparseLayer, SparseLayerArgs,
@@ -325,6 +325,7 @@ impl IndexedMoeLayer {
         streams: StreamShape,
         attention: IndexedShape,
         experts: ExpertShape,
+        routed: Nvfp4Stacks<'_>,
         mesh: &DeviceMesh,
     ) -> Result<Self> {
         let tensor = mesh.tensor;
@@ -362,7 +363,8 @@ impl IndexedMoeLayer {
             &[(1, std::slice::from_ref(&shared_columns))],
         )?;
 
-        // The routed experts' NVFP4 shares of the rank's columns.
+        // The routed experts' NVFP4 shares of the rank's columns, borrowed from the block's
+        // already-loaded `Nvfp4FusedMoe` stacks so the checkpoint is read once.
         let columns = tensor.range(experts.width);
         if !columns.start.is_multiple_of(NVFP4_BLOCK) || !columns.len().is_multiple_of(NVFP4_BLOCK)
         {
@@ -370,39 +372,24 @@ impl IndexedMoeLayer {
                 "the experts' columns {columns:?} of the rank are no whole NVFP4 blocks"
             )));
         }
-        let stack = Stack {
-            experts: mlp.at("experts"),
-            count: experts.experts,
-            columns: &columns,
-            hidden,
-        };
-        let first = stack.up_gate("weight", 2, DType::U8)?;
-        let first_block_scales = stack.up_gate("weight_scale", NVFP4_BLOCK, DType::Fp8)?;
-        let second = stack.down("weight", 2, DType::U8)?;
-        let second_block_scales = stack.down("weight_scale", NVFP4_BLOCK, DType::Fp8)?;
-        let first_global = stack.scales(&["gate_proj"], "weight_scale_2")?;
-        let second_global = stack.scales(&["down_proj"], "weight_scale_2")?;
-        let input_scale = largest(&stack.scales(&["gate_proj", "up_proj"], "input_scale")?)?;
-        let intermediate_scale = largest(&stack.scales(&["down_proj"], "input_scale")?)?;
         let (mut first_tiles, mut first_stream, mut second_tiles) =
             (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
         let (mut first_scales, mut second_scales) = (Tensor::unbound(), Tensor::unbound());
         call::<PackExperts>(PackExpertsArgs {
-            first: &first,
-            first_scales: &first_block_scales,
-            first_global: &first_global,
-            second: &second,
-            second_scales: &second_block_scales,
-            second_global: &second_global,
-            input_scale: &input_scale,
-            intermediate_scale: &intermediate_scale,
+            first: &routed.up_gate.values,
+            first_scales: &routed.up_gate.scales,
+            first_global: &routed.up_gate.scale,
+            second: &routed.down.values,
+            second_scales: &routed.down.scales,
+            second_global: &routed.down.scale,
+            input_scale: routed.hidden_scale,
+            intermediate_scale: routed.gated_scale,
             first_tiles: &mut first_tiles,
             first_stream: &mut first_stream,
             second_tiles: &mut second_tiles,
             first_out_scales: &mut first_scales,
             second_out_scales: &mut second_scales,
         })?;
-        drop((first, first_block_scales, second, second_block_scales));
 
         Ok(Self {
             block,
