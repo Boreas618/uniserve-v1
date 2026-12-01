@@ -516,18 +516,23 @@ int collective(Call* call, cudaStream_t stream) {
             unicast, state, stride, rank, packs));
         return 0;
     case EVOSERVE_SPARSE_COMBINE:
-        if (rows == 4)
+        if (rows == 4) {
             CHECKED(launch(expert_reduce_shared_four_kernel, dim3(H / 4), dim3(32), 0, stream, true,
                 true, as<bf16>(call->shared_mid), as<bf16>(call->shared_down),
                 as<float>(call->routed), as<float>(call->route_weights), as<float>(call->logits),
                 as<int>(call->slot_experts), as<float>(call->second_scales),
                 as<bf16>(call->combined), GATE_ROWS, multicast, unicast, state, stride, rank, rows));
-        else
-            CHECKED(launch(expert_reduce_packed_collective_kernel, dim3((packs + 127) / 128),
-                dim3(128), 0, stream, true, true, as<float>(call->routed),
-                as<float>(call->route_weights), as<float>(call->shared_product),
+        } else {
+            int desired_yt = rows <= 32 ? 1 : (rows <= 64 ? 2 : 4);
+            int max_yt = int((call->multiprocessors * 5) / (H / 16));
+            if (max_yt < 1) max_yt = 1;
+            int yt = desired_yt < max_yt ? desired_yt : max_yt;
+            CHECKED(launch(expert_reduce_shared_packed_collective_kernel, dim3(H / 16, yt),
+                dim3(128), 0, stream, true, true, as<bf16>(call->shared_mid),
+                as<bf16>(call->shared_down), as<float>(call->routed), as<float>(call->route_weights),
                 as<float>(call->logits), as<float>(call->route_scales), as<uint4>(call->combined),
-                packs, GATE_ROWS, multicast, unicast, state, stride, rank));
+                rows, GATE_ROWS, multicast, unicast, state, stride, rank));
+        }
         return 0;
     default:
         return refuse(call, "no collective stage %lld", static_cast<long long>(call->stage));

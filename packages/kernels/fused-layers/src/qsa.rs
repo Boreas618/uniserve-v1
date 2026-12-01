@@ -1066,10 +1066,9 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         drop((quantized, quantized_scales, expert_partials));
         drop((counts, active, route_rows, route_slots, slot_indices));
 
-        let shared = match rows {
-            FOUR => Tensor::unbound(),
-            _ => product(&shared_mid, a.shared_down, DType::F32)?,
-        };
+        // Fuse `shared_down` directly into `Stage::Combine` for all step sizes (`rows <= 256`),
+        // avoiding the separate non-PDL `shared_down` GEMM and `[rows, 2560]` F32 buffer.
+        let shared = Tensor::unbound();
         let mut combined = Tensor::temporary(&[rows, SPARSE_HIDDEN], DType::Bf16);
         Launch::new(Stage::Combine)
             .step(rows, tokens, at.multiprocessors)
