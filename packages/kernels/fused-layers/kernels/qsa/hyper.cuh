@@ -86,14 +86,22 @@ __global__ void combine_norm_vector_kernel(const bf16* hidden, const bf16* block
 }
 
 /// The gate's activation and the injection logits from the down projection's FP32 product
-/// (`[rows, stride]`, the first 324 columns).
-__global__ void hc_low_kernel(const float* down, bf16* low, bf16* injection, int stride) {
+/// (`[rows, stride]`, the first 324 columns), vectorized 2 elements per thread (`160` threads).
+__global__ __launch_bounds__(160) void hc_low_kernel(
+    const float* down, bf16* low, bf16* injection, int stride) {
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
-    int row = blockIdx.x;
-    for (int d = threadIdx.x; d < HR; d += blockDim.x)
-        low[row * HR + d] = __float2bfloat16_rn(silu(down[row * stride + d] * .25f));
-    if (threadIdx.x < 4) injection[row * 4 + threadIdx.x] = __float2bfloat16_rn(down[row * stride + HR + threadIdx.x]);
+    const int row = int(blockIdx.x);
+    const int tid = int(threadIdx.x);
+    const float2 v = *reinterpret_cast<const float2*>(down + int64_t(row) * stride + tid * 2);
+    reinterpret_cast<uint32_t*>(low + int64_t(row) * HR)[tid] =
+        pack_bf16_pair(silu(v.x * .25f), silu(v.y * .25f));
+    if (tid < 2) {
+        const float2 iv =
+            *reinterpret_cast<const float2*>(down + int64_t(row) * stride + HR + tid * 2);
+        reinterpret_cast<uint32_t*>(injection + int64_t(row) * HC)[tid] =
+            pack_bf16_pair(iv.x, iv.y);
+    }
 }
 
 /// The down projection of four rows: one block per output column (324), its weight row in
@@ -154,72 +162,163 @@ __device__ __forceinline__ void hc_down_four(const bf16* x, const bf16* weight,
     }
 }
 
+/// Dynamic shared memory for `hc_up_mix_wsmem_kernel`: 40 KB of preloaded `up_tiles` for 16
+/// channels (4 warps × 20 K-tiles × 32 lanes × 16 B) plus a 32-token × 320-BF16 staging tile
+/// (16B-aligned padded stride `HR/2 + 4 = 164` u32s, reused for coalesced `norm`/`out` staging).
+constexpr int HC_UP_WSMEM_BYTES = 40960 + 32 * (HR / 2 + 4) * int(sizeof(unsigned));
+
 /// Multi-token fused up projection and stream mixture (`rows > 4`, any `rows >= 1`).
 ///
-/// One 128-thread CTA per 4 output channels (`grid = H / 4 = 640`, fitting in one wave on B200)
-/// preloads its immutable `up_tiles` (`uint4 a[5]`) once before `cudaGridDependencySynchronize()`
-/// and reuses them across all `ceil(rows / 8)` 8-token `mma.m16n8k16` groups without ever
-/// materializing `[rows, 4 * H]` gates in HBM.
-__global__ __launch_bounds__(128, 6) void hc_up_mix_packed_multi_kernel(
-    const bf16* low, const uint4* weight, const bf16* norm, bf16* out, int rows) {
-    int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int m = lane / 4;
-    uint4 a[5];
+/// One 128-thread CTA per 16 output channels (`grid.x = H / 16 = 160`, `grid.y = y_splits <= 8`)
+/// preloads its 40 KB of immutable `up_tiles` into shared memory before
+/// `cudaGridDependencySynchronize()`, eliminating K-split warp synchronization and reducing each
+/// warp's full `K = 320` dot product in registers over 32-token tiles (`4 × m16n8k16`) with
+/// 16-byte coalesced `low`, `norm`, and `out` global transfers.
+__global__ __launch_bounds__(128) void hc_up_mix_wsmem_kernel(
+    const bf16* low, const uint4* up_weight, const bf16* norm, bf16* out, int rows) {
+    constexpr int BN_GROUPS = 4;
+    constexpr int BN = BN_GROUPS * 8;
+    constexpr int LOW_STRIDE = HR / 2 + 4;  // 164 u32s = 656 B (16B aligned + avoids bank conflicts)
+    extern __shared__ __align__(128) uint8_t hc_up_smem[];
+    uint4* w_smem = reinterpret_cast<uint4*>(hc_up_smem);
+    unsigned* low_smem = reinterpret_cast<unsigned*>(hc_up_smem + 40960);
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int m = lane >> 2;
+    const int ch_block = int(blockIdx.x);
+    const int cg = ch_block * 4 + warp;
+
+    // Preload all 20 K-tiles of this warp's 4-channel group before waiting on step-produced `low`.
     #pragma unroll
-    for (int tile = 0; tile < 5; ++tile) {
-        const uint4* ptr = weight + ((blockIdx.x * 4 + warp) * 5 + tile) * 32 + lane;
+    for (int kt = 0; kt < 20; ++kt) {
+        const uint4* ptr = up_weight + (cg * 20 + kt) * 32 + lane;
+        uint4 v;
         asm volatile("ld.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-            : "=r"(a[tile].x), "=r"(a[tile].y), "=r"(a[tile].z), "=r"(a[tile].w)
-            : "l"(ptr));
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+        w_smem[(warp * 20 + kt) * 32 + lane] = v;
     }
+
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
-    __shared__ float partial[4][4][32];
-    const unsigned* low_u32 = reinterpret_cast<const unsigned*>(low);
-    for (int n0 = 0; n0 < rows; n0 += 8) {
-        unsigned b0[5], b1[5];
-        const bool active_row = (n0 + m) < rows;
-        #pragma unroll
-        for (int tile = 0; tile < 5; ++tile) {
-            int k = (warp * 5 + tile) * 8 + lane % 4;
-            const unsigned* inputs = low_u32 + int64_t(n0 + m) * (HR / 2) + k;
-            b0[tile] = active_row ? inputs[0] : 0u;
-            b1[tile] = active_row ? inputs[4] : 0u;
+
+    const int num_y = int(gridDim.y);
+    const int total_chunks = (rows + BN - 1) / BN;
+    const int ch_base = ch_block * 16;
+    const int part = m & 3;
+    const uint4* low_u4 = reinterpret_cast<const uint4*>(low);
+
+    for (int chunk = int(blockIdx.y); chunk < total_chunks; chunk += num_y) {
+        const int n_base = chunk * BN;
+        const int active_rows = min(BN, rows - n_base);
+
+        // Coalesced 16-byte copy of `low[n_base..n_base+active_rows, 0..319]` (`40` uint4s/row).
+        for (int idx = tid; idx < active_rows * 40; idx += 128) {
+            int r = idx / 40;
+            int u = idx % 40;
+            reinterpret_cast<uint4*>(low_smem + r * LOW_STRIDE + u * 4)[0] =
+                low_u4[int64_t(n_base + r) * 40 + u];
         }
-        float c[4] = {};
-        #pragma unroll
-        for (int tile = 0; tile < 5; ++tile) {
-            asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                : "r"(a[tile].x), "r"(a[tile].y), "r"(a[tile].z), "r"(a[tile].w),
-                  "r"(b0[tile]), "r"(b1[tile]));
-        }
-        #pragma unroll
-        for (int j = 0; j < 4; ++j) partial[warp][j][lane] = c[j];
-        __syncthreads();
-        // All 4 warps reduce the 4 MMA outputs in parallel (`j = warp`).
-        {
-            int j = warp;
-            float sum = (partial[0][j][lane] + partial[1][j][lane])
-                      + (partial[2][j][lane] + partial[3][j][lane]);
-            int token = n0 + (lane % 4) * 2 + (j % 2);
-            int channel = blockIdx.x * 4 + (lane / 16) + (j / 2) * 2;
-            int part = m % 4;
-            float value = 0.f;
-            if (token < rows) {
-                value = sigmoid(float(__float2bfloat16_rn(sum)))
-                    * float(norm[(int64_t(token) * 4 + part) * H + channel]);
-            }
-            float h1 = __shfl_down_sync(0xffffffff, value, 4, 16);
-            float h2 = __shfl_down_sync(0xffffffff, value, 8, 16);
-            float h3 = __shfl_down_sync(0xffffffff, value, 12, 16);
-            if ((lane % 16) < 4 && token < rows) {
-                out[int64_t(token) * H + channel] =
-                    __float2bfloat16_rn((((value + h1) + h2) + h3) * .25f);
+        if (active_rows < BN) {
+            for (int idx = tid + active_rows * 40; idx < BN * 40; idx += 128) {
+                int r = idx / 40;
+                int u = idx % 40;
+                reinterpret_cast<uint4*>(low_smem + r * LOW_STRIDE + u * 4)[0] = make_uint4(0,0,0,0);
             }
         }
         __syncthreads();
+
+        // Preserve the exact 4-quarter K-reduction tree `((p0 + p1) + (p2 + p3))` of the
+        // 4-warp reference so `hc_up_mix_wsmem_kernel` is 0-ULP bit-exact across all rows.
+        float sum01[BN_GROUPS][4];
+        float sum23[BN_GROUPS][4];
+        #pragma unroll
+        for (int kw = 0; kw < 4; ++kw) {
+            float p[BN_GROUPS][4] = {};
+            #pragma unroll
+            for (int tile = 0; tile < 5; ++tile) {
+                int kt = kw * 5 + tile;
+                uint4 a = w_smem[(warp * 20 + kt) * 32 + lane];
+                int k = kt * 8 + (lane & 3);
+                #pragma unroll
+                for (int g = 0; g < BN_GROUPS; ++g) {
+                    const unsigned* rp = low_smem + (g * 8 + m) * LOW_STRIDE + k;
+                    unsigned b0 = rp[0];
+                    unsigned b1 = rp[4];
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                        : "+f"(p[g][0]), "+f"(p[g][1]), "+f"(p[g][2]), "+f"(p[g][3])
+                        : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+                }
+            }
+            if (kw == 0) {
+                #pragma unroll
+                for (int g = 0; g < BN_GROUPS; ++g)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) sum01[g][j] = p[g][j];
+            } else if (kw == 1) {
+                #pragma unroll
+                for (int g = 0; g < BN_GROUPS; ++g)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) sum01[g][j] += p[g][j];
+            } else if (kw == 2) {
+                #pragma unroll
+                for (int g = 0; g < BN_GROUPS; ++g)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) sum23[g][j] = p[g][j];
+            } else {
+                #pragma unroll
+                for (int g = 0; g < BN_GROUPS; ++g)
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) sum23[g][j] += p[g][j];
+            }
+        }
+        __syncthreads();
+
+        // Reuse `low_smem` for coalesced `norm` (`32*4*16` BF16 = 4 KB) and `out` (`32*16` BF16 = 1 KB).
+        bf16* norm_smem = reinterpret_cast<bf16*>(low_smem);
+        bf16* out_smem = norm_smem + BN * 4 * 16;
+        for (int idx = tid; idx < active_rows * 4 * 2; idx += 128) {
+            int rp = idx >> 1;
+            int half = idx & 1;
+            int r = rp >> 2;
+            int p = rp & 3;
+            reinterpret_cast<uint4*>(norm_smem)[idx] = *reinterpret_cast<const uint4*>(
+                norm + (int64_t(n_base + r) * 4 + p) * H + ch_base + half * 8);
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int g = 0; g < BN_GROUPS; ++g) {
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                int r = g * 8 + (lane & 3) * 2 + (j & 1);
+                int local_ch = warp * 4 + (lane >> 4) + (j >> 1) * 2;
+                float val = 0.f;
+                if (r < active_rows) {
+                    float sum = sum01[g][j] + sum23[g][j];
+                    val = sigmoid(float(__float2bfloat16_rn(sum)))
+                        * float(norm_smem[(r * 4 + part) * 16 + local_ch]);
+                }
+                float h1 = __shfl_down_sync(0xffffffffu, val, 4, 16);
+                float h2 = __shfl_down_sync(0xffffffffu, val, 8, 16);
+                float h3 = __shfl_down_sync(0xffffffffu, val, 12, 16);
+                if ((lane & 15) < 4 && r < active_rows) {
+                    out_smem[r * 16 + local_ch] =
+                        __float2bfloat16_rn((((val + h1) + h2) + h3) * 0.25f);
+                }
+            }
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < active_rows * 2; idx += 128) {
+            int r = idx >> 1;
+            int half = idx & 1;
+            *reinterpret_cast<uint4*>(out + int64_t(n_base + r) * H + ch_base + half * 8) =
+                reinterpret_cast<const uint4*>(out_smem)[idx];
+        }
+        if (chunk + num_y < total_chunks) __syncthreads();
     }
 }
 

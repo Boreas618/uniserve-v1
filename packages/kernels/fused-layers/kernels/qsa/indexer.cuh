@@ -364,6 +364,174 @@ __device__ __forceinline__ void copy_async16(void* destination, const void* sour
         :: "r"(address), "l"(source), "r"(bytes) : "memory");
 }
 
+/// Dynamic shared memory size for the 3-stage `groups_per_block == 16` index-scores fast path:
+/// 16 query rows (4,352 B rounded to 4,480 B) plus three 64-group key stages (3 × 17,408 B).
+constexpr int INDEX_GPB16_SMEM = 4480 + 3 * 64 * SCORE_STRIDE * int(sizeof(bf16));
+
+/// 3-stage `cp.async.cg` index-scores fast path for `groups_per_block == 16` (`page == 64`):
+/// holds all 8 K-slices of the 16 query rows in registers (eliminating per-tile query SMEM loads
+/// and local stack spills), hoists the 4 page-table loads per 64-group tile, overlaps 3 HBM key
+/// stages with MMA, streams scores via `st.global.cs.v2.f32`, and defers programmatic launch
+/// completion until tile streaming finishes so `histogram_select` does not steal SM residency.
+__global__ __launch_bounds__(128, 4) void index_scores_gpb16_kernel(const Scores s) {
+    extern __shared__ __align__(128) uint8_t index_gpb16_smem[];
+    bf16* queries = reinterpret_cast<bf16*>(index_gpb16_smem);
+    bf16* keys_base = reinterpret_cast<bf16*>(index_gpb16_smem + 4480);
+
+    int t = blockIdx.x;
+    if (t >= s.tokens) return;
+    // A programmatic dependent: step columns (`live`, `leading`, `trailing`, `position`, `entry`)
+    // and index queries/keys are read only after the dependency wait.
+    cudaGridDependencySynchronize();
+    if (!s.live[t] || s.leading[t] != 0) return;
+
+    const int tid = int(threadIdx.x);
+    const int warp = tid >> 5, lane = tid & 31;
+    const int n = min(s.trailing[t] + 1, min(4, s.tokens - t));
+    const int64_t first = s.position[t];
+    const int64_t visible_last = (first + n) / COMPRESS;
+    const int64_t base0 = int64_t(blockIdx.y) * 64;
+    if (base0 >= visible_last) return;
+    const uint32_t* table = s.index_tables + int64_t(s.entry[t]) * s.index_width;
+
+    // Issue query loads first (oldest `cp.async` group).
+    for (int i = tid; i < 16 * 16; i += 128) {
+        int row = i >> 4, chunk = i & 15;
+        bool valid = row < n * 4;
+        copy_async16(queries + row * SCORE_STRIDE + chunk * 8,
+            s.index_query + (int64_t(t) * 4 + (valid ? row : 0)) * ID + chunk * 8, valid);
+    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+
+    const int chunk = tid & 15;
+    const int r0 = tid >> 4;
+    const int64_t stride = int64_t(gridDim.y) * 64;
+    const int64_t num_tiles = (visible_last - base0 + stride - 1) / stride;
+
+    auto issue_keys = [&](int st, int64_t base) {
+        bf16* dst = keys_base + st * (64 * SCORE_STRIDE);
+        const int64_t b0 = base >> 4;
+        uint32_t blk[4];
+        #pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            blk[q] = (base + q * 16 < visible_last) ? table[b0 + q] : NO_BLOCK;
+        }
+        #pragma unroll
+        for (int it = 0; it < 8; ++it) {
+            const int row = r0 + it * 8;
+            const int64_t group = base + row;
+            const uint32_t block = group < visible_last ? blk[row >> 4] : NO_BLOCK;
+            const bool valid = block != NO_BLOCK;
+            const bf16* source = s.index_keys;
+            if (valid)
+                source += int64_t(block) * s.index_stride + (row & 15) * ID + chunk * 8;
+            copy_async16(dst + row * SCORE_STRIDE + chunk * 8, source, valid);
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+
+    // Prime up to 3 key stages while waiting only for the query group behind them.
+    const int prime = num_tiles < 3 ? int(num_tiles) : 3;
+    for (int st = 0; st < prime; ++st) {
+        issue_keys(st, base0 + int64_t(st) * stride);
+    }
+    if (prime == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
+    else if (prime == 2) asm volatile("cp.async.wait_group 2;" ::: "memory");
+    else asm volatile("cp.async.wait_group 3;" ::: "memory");
+    __syncthreads();
+
+    // Load all 8 K-slices of the 16 query rows into registers once per CTA.
+    unsigned qa[8][4];
+    #pragma unroll
+    for (int ks = 0; ks < 8; ++ks) {
+        int k = ks * 16;
+        uint32_t query_address = uint32_t(__cvta_generic_to_shared(
+            queries + (lane % 16) * SCORE_STRIDE + k + (lane / 16) * 8));
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+            : "=r"(qa[ks][0]), "=r"(qa[ks][1]), "=r"(qa[ks][2]), "=r"(qa[ks][3])
+            : "r"(query_address));
+    }
+
+    int in_flight = prime;
+    for (int64_t iter = 0; iter < num_tiles; ++iter) {
+        const int st = int(iter % 3);
+        const int64_t base = base0 + iter * stride;
+        const int wait_n = in_flight - 1;
+        if (wait_n == 0) asm volatile("cp.async.wait_group 0;" ::: "memory");
+        else if (wait_n == 1) asm volatile("cp.async.wait_group 1;" ::: "memory");
+        else asm volatile("cp.async.wait_group 2;" ::: "memory");
+        __syncthreads();
+        --in_flight;
+
+        const bf16* cur_keys = keys_base + st * (64 * SCORE_STRIDE);
+        float accum[2][4] = {};
+        #pragma unroll
+        for (int ks = 0; ks < 8; ++ks) {
+            int k = ks * 16;
+            #pragma unroll
+            for (int part = 0; part < 2; ++part) {
+                int key_row = warp * 16 + part * 8 + (lane & 7);
+                unsigned b0, b1;
+                uint32_t key_address = uint32_t(__cvta_generic_to_shared(
+                    cur_keys + key_row * SCORE_STRIDE + k + ((lane >> 3) & 1) * 8));
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                    : "=r"(b0), "=r"(b1) : "r"(key_address));
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                    : "+f"(accum[part][0]), "+f"(accum[part][1]),
+                      "+f"(accum[part][2]), "+f"(accum[part][3])
+                    : "r"(qa[ks][0]), "r"(qa[ks][1]), "r"(qa[ks][2]), "r"(qa[ks][3]),
+                      "r"(b0), "r"(b1));
+            }
+        }
+        // Release stage `st` for the next tile immediately after consuming `cur_keys`.
+        const int64_t next_iter = iter + 3;
+        if (next_iter < num_tiles) {
+            __syncthreads();
+            issue_keys(st, base0 + next_iter * stride);
+            ++in_flight;
+        }
+
+        // Reduce the 4 index heads of each token and stream scores to HBM (`st.global.cs`).
+        #pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            #pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                float pair[2];
+                #pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    float v = fmaxf(accum[part][half * 2 + j], 0.f);
+                    float h1 = __shfl_down_sync(0xffffffff, v, 4, 16);
+                    float h2 = __shfl_down_sync(0xffffffff, v, 8, 16);
+                    float h3 = __shfl_down_sync(0xffffffff, v, 12, 16);
+                    pair[j] = ((v + h1) + h2) + h3;
+                }
+                int u = (lane >> 4) + half * 2;
+                int64_t group = base + warp * 16 + part * 8 + (lane & 3) * 2;
+                if ((lane & 15) < 4 && u < n && group < visible_last) {
+                    int64_t visible = (first + u + 1) / COMPRESS;
+                    float* row = s.scores + int64_t(t + u) * s.columns;
+                    float s0 = group < visible ? pair[0] : -CUDART_INF_F;
+                    if (group + 1 < visible_last) {
+                        float s1 = group + 1 < visible ? pair[1] : -CUDART_INF_F;
+                        if ((reinterpret_cast<uintptr_t>(row + group) & 7u) == 0u) {
+                            asm volatile("st.global.cs.v2.f32 [%0], {%1,%2};"
+                                :: "l"(row + group), "f"(s0), "f"(s1) : "memory");
+                        } else {
+                            row[group] = s0;
+                            row[group + 1] = s1;
+                        }
+                    } else {
+                        row[group] = s0;
+                    }
+                }
+            }
+        }
+    }
+    cudaTriggerProgrammaticLaunchCompletion();
+}
+
 __global__ __launch_bounds__(128) void index_scores_kernel(const Scores s) {
     __shared__ __align__(128) bf16 queries[16 * SCORE_STRIDE];
     __shared__ __align__(128) bf16 keys[2][64 * SCORE_STRIDE];

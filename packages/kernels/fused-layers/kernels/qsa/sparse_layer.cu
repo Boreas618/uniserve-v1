@@ -104,6 +104,17 @@ cudaError_t launch(void (*kernel)(Params...), dim3 grid, dim3 block, size_t shar
             return refuse(call, "%s: %s", #expression, cudaGetErrorString(status_));           \
     } while (0)
 
+template<typename Kernel>
+cudaError_t ensure_smem(Kernel kernel, int bytes) {
+    cudaFuncAttributes attr{};
+    cudaError_t status = cudaFuncGetAttributes(&attr, kernel);
+    if (status != cudaSuccess) return status;
+    if (attr.maxDynamicSharedSizeBytes < bytes) {
+        return cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    }
+    return cudaSuccess;
+}
+
 template<typename T> T* as(void* pointer) { return static_cast<T*>(pointer); }
 
 /// The bytes of one of the three Lamport buffers of the symmetric buffer: a third of its region,
@@ -203,15 +214,20 @@ int hyper(Call* call, cudaStream_t stream) {
                 as<bf16>(call->hc_low), as<bf16>(call->hc_injection), as<bf16>(call->hc_mixed)));
         return 0;
     case EVOSERVE_SPARSE_HYPER_LOW:
-        CHECKED(launch(hc_low_kernel, dim3(rows), dim3(128), 0, stream, false, true,
+        CHECKED(launch(hc_low_kernel, dim3(rows), dim3(160), 0, stream, false, true,
             as<float>(call->hc_product), as<bf16>(call->hc_low), as<bf16>(call->hc_injection),
             HC_DOWN_ROWS));
         return 0;
-    case EVOSERVE_SPARSE_HYPER_MIX:
-        CHECKED(launch(hc_up_mix_packed_multi_kernel, dim3(H / 4), dim3(128), 0, stream, false,
-            true, as<bf16>(call->hc_low), as<uint4>(call->hc_up_tiles), as<bf16>(call->hc_normed),
-            as<bf16>(call->hc_mixed), rows));
+    case EVOSERVE_SPARSE_HYPER_MIX: {
+        int chunks = (rows + 31) / 32;
+        int y_splits = chunks < 8 ? chunks : 8;
+        CHECKED(ensure_smem(hc_up_mix_wsmem_kernel, HC_UP_WSMEM_BYTES));
+        CHECKED(launch(hc_up_mix_wsmem_kernel, dim3(H / 16, y_splits), dim3(128),
+            HC_UP_WSMEM_BYTES, stream, false, true, as<bf16>(call->hc_low),
+            as<uint4>(call->hc_up_tiles), as<bf16>(call->hc_normed), as<bf16>(call->hc_mixed),
+            rows));
         return 0;
+    }
     default:
         return refuse(call, "no hyper-connection stage %lld", static_cast<long long>(call->stage));
     }
@@ -289,14 +305,22 @@ int attend(Call* call, cudaStream_t stream) {
     s.scores = as<float>(call->scores);
     s.columns = columns;
     int64_t tiles = (columns + 63) / 64;
-    // Scale tile spread with GPU SM count (32 CTAs/SM budget across all rows) so every batch size
-    // fills the device without launching thousands of 1-tile CTAs that starve query reuse and
-    // double-buffering.
-    int64_t spread = (int64_t(call->multiprocessors) * 32) / rows;
-    if (spread < 1) spread = 1;
+    // Scale tile spread to ~4 active CTAs/SM for decode/verify (`rows / 4` active requests) while
+    // capping small-row spread at `2 * SMs` so every active CTA streams multiple tiles through
+    // the 3-stage `cp.async` pipeline with minimal wave tail.
+    int64_t spread = (int64_t(call->multiprocessors) * 16) / rows;
+    int64_t max_spread = int64_t(call->multiprocessors) * 2;
+    if (spread > max_spread) spread = max_spread;
+    if (spread < 4) spread = 4;
     int across = int(tiles < spread ? tiles : spread);
-    CHECKED(launch(index_scores_kernel, dim3(rows, across > 0 ? across : 1), dim3(128), 0, stream,
-        false, true, s));
+    if (s.groups_per_block == 16) {
+        CHECKED(ensure_smem(index_scores_gpb16_kernel, INDEX_GPB16_SMEM));
+        CHECKED(launch(index_scores_gpb16_kernel, dim3(rows, across > 0 ? across : 1), dim3(128),
+            INDEX_GPB16_SMEM, stream, false, true, s));
+    } else {
+        CHECKED(launch(index_scores_kernel, dim3(rows, across > 0 ? across : 1), dim3(128), 0,
+            stream, false, true, s));
+    }
 
     // The selection.
     int* chosen = as<int>(call->chosen);
@@ -375,13 +399,13 @@ int attend(Call* call, cudaStream_t stream) {
         if (a.splits == 8) {
             auto kernel = sparse_attention_tcgen05_kernel<3>;
             constexpr int shared = sizeof(tcgen05::Shared<3>);
-            CHECKED(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+            CHECKED(ensure_smem(kernel, shared));
             CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a,
                 key_map, value_map));
         } else {
             auto kernel = sparse_attention_tcgen05_kernel<5>;
             constexpr int shared = sizeof(tcgen05::Shared<5>);
-            CHECKED(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+            CHECKED(ensure_smem(kernel, shared));
             CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a,
                 key_map, value_map));
         }
@@ -391,8 +415,7 @@ int attend(Call* call, cudaStream_t stream) {
     } else {
         auto kernel = sparse_attention_kernel;
         constexpr int shared = sizeof(AttentionShared);
-        // The attribute is the kernel's, set on every launch: the module remembers nothing.
-        CHECKED(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shared));
+        CHECKED(ensure_smem(kernel, shared));
         CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a));
     }
     const bf16* projected = as<bf16>(call->projected);
