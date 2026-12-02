@@ -1454,7 +1454,7 @@ mod tests {
     ) -> (evoserve_core::connections::ConnId, UnixStream) {
         let (server, client) = UnixStream::pair().unwrap();
         let id = conns
-            .accept_stream(Either::Right(server), shutdown.clone())
+            .accept_stream_on(crate::connections::CLIENT_LISTENER, Either::Right(server), shutdown.clone())
             .unwrap();
         (id, client)
     }

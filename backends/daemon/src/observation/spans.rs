@@ -329,9 +329,8 @@ mod tests {
             let store = store.clone();
             async move {
                 let kinds: Vec<String> = kinds.iter().map(|s| (*s).to_owned()).collect();
-                let bytes = store
-                    .events_with_spans_snapshot_json(&kinds, 0, usize::MAX)
-                    .await;
+                let mut cursor = store.cursor("events", &kinds).await.unwrap();
+                let bytes = cursor.fetch(usize::MAX, usize::MAX);
                 let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
                 json.as_array().unwrap().clone()
             }

@@ -21,6 +21,14 @@ fn store(retention: Retention) -> (Store, Arc<Manual>) {
     (store, clock)
 }
 
+/// The rows of `table` admitted by `filter` (every row when empty) a cursor over the store reads
+/// now, at most `limit` of them, as a JSON array.
+fn rows(store: &Store, table: &str, filter: &[&str], limit: usize) -> serde_json::Value {
+    let filter: Vec<String> = filter.iter().map(|name| (*name).to_owned()).collect();
+    let mut cursor = futures::executor::block_on(store.cursor(table, &filter)).unwrap();
+    serde_json::from_slice(&cursor.fetch(usize::MAX, limit)).unwrap()
+}
+
 fn at(clock: &Manual, seconds: f64) {
     *clock.0.lock().unwrap() =
         SystemTime::UNIX_EPOCH + Duration::from_secs(86_400) + Duration::from_secs_f64(seconds);
@@ -67,8 +75,7 @@ fn snapshots_and_retention_expose_exact_stats_and_events() {
     }
 
     at(&clock, 4.0);
-    let snap: serde_json::Value =
-        serde_json::from_slice(&store.stats_snapshot_json(&[name.to_owned()])).unwrap();
+    let snap = rows(&store, "stats", &[name], usize::MAX);
     let total: f64 = snap
         .as_array()
         .unwrap()
@@ -85,12 +92,11 @@ fn snapshots_and_retention_expose_exact_stats_and_events() {
 
     // Aging past coarse retention folds into a single retired summary; forgetting drops it.
     at(&clock, 60.0);
-    let aged: serde_json::Value = serde_json::from_slice(&store.stats_snapshot_json(&[])).unwrap();
+    let aged = rows(&store, "stats", &[], usize::MAX);
     assert_eq!(aged.as_array().unwrap().len(), 1);
     assert_eq!(aged[0]["value"], 5.0);
     store.forget(1);
-    let forgotten: serde_json::Value =
-        serde_json::from_slice(&store.stats_snapshot_json(&[])).unwrap();
+    let forgotten = rows(&store, "stats", &[], usize::MAX);
     assert_eq!(forgotten.as_array().unwrap().len(), 0);
 
     // Events retain at most capacity (4) and drop past retention window (20s).
@@ -98,8 +104,7 @@ fn snapshots_and_retention_expose_exact_stats_and_events() {
         at(&clock, 100.0 + f64::from(second) * 5.0);
         store.append(Kind::Log, Labels::new(), fields(&[("n", second.into())]), 8);
     }
-    let retained: serde_json::Value =
-        serde_json::from_slice(&store.events_snapshot_json(&["log".to_owned()], 0, 16)).unwrap();
+    let retained = rows(&store, "events", &["log"], 16);
     let retained_rows = retained.as_array().unwrap();
     assert!(
         retained_rows
@@ -212,10 +217,9 @@ fn event_views_select_by_kind_and_writer() {
     assert_eq!(revisions.window(Duration::from_secs(2)).len(), 1);
     assert!(store.events().kind(Kind::Process).last().is_none());
 
-    // A snapshot of one kind counts its bound over that kind alone: the older events of another
-    // kind do not crowd out the newer ones it reads.
-    let snapshot: serde_json::Value =
-        serde_json::from_slice(&store.events_snapshot_json(&["log".to_owned()], 0, 1)).unwrap();
+    // A read of one kind counts its bound over that kind alone: the older events of another kind
+    // do not crowd out the newer ones it reads.
+    let snapshot = rows(&store, "events", &["log"], 1);
     assert_eq!(snapshot.as_array().unwrap().len(), 1);
     assert_eq!(snapshot[0]["kind"], "log");
 }

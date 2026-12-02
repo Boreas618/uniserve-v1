@@ -635,19 +635,6 @@ impl ConnectionManager {
             .map(|c| c.listener)
     }
 
-    /// Runs the accept loop on `listener` under [`CLIENT_LISTENER`] until `accepting` is cancelled.
-    #[cfg_attr(
-        not(test),
-        allow(dead_code, reason = "delegates to serve_on for CLIENT_LISTENER")
-    )]
-    pub(crate) async fn serve(
-        self: Arc<Self>,
-        listener: Listener,
-        accepting: CancellationToken,
-    ) -> io::Result<()> {
-        self.serve_on(CLIENT_LISTENER, listener, accepting).await
-    }
-
     /// Runs the accept loop on `listener`, registering accepted sockets under `listener_id`, until
     /// `accepting` is cancelled. The loop drives the machine's intake (C4): it takes a connection
     /// from the listener's backlog only under a take the machine granted (a [`Grant`]), and
@@ -719,26 +706,10 @@ impl ConnectionManager {
         self.intake.send_replace(intake);
     }
 
-    /// Registers one already-accepted TCP or Unix stream under [`CLIENT_LISTENER`] in
-    /// [`Connections`] and spawns its reader/writer tasks.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "delegates to accept_stream_on for CLIENT_LISTENER"
-        )
-    )]
-    pub(crate) fn accept_stream(
-        self: &Arc<Self>,
-        stream: Either<TcpStream, UnixStream>,
-        shutdown: CancellationToken,
-    ) -> io::Result<ConnId> {
-        self.accept_stream_on(CLIENT_LISTENER, stream, shutdown)
-    }
-
     /// Registers one already-connected TCP or Unix stream under `listener_id` in [`Connections`]
     /// and spawns its reader/writer tasks, under a take the machine grants it first; refused
     /// while an exec stops the intake.
+    #[cfg(test)]
     pub(crate) fn accept_stream_on(
         self: &Arc<Self>,
         listener_id: ListenerId,
@@ -1179,12 +1150,6 @@ impl ConnectionManager {
     #[cfg(test)]
     pub(crate) fn open_count(&self) -> usize {
         service::lock(&self.state).live.len()
-    }
-
-    /// Current engine generation tracked by [`Connections`].
-    #[cfg(test)]
-    pub(crate) fn engine_generation(&self) -> u64 {
-        service::lock(&self.state).machine.engine_gen()
     }
 
     /// Serves connection `id`'s socket, which the machine accepted or established: records it

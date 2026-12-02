@@ -352,14 +352,6 @@ impl Replicas {
         *service::lock(&self.split) = None;
     }
 
-    /// Whether any replica is currently serving.
-    pub(super) fn any_serving(&self) -> bool {
-        self.serving
-            .borrow()
-            .iter()
-            .any(|replica| replica.is_serving())
-    }
-
     /// Number of new requests currently held waiting for a ready replica.
     pub(super) fn held(&self) -> usize {
         self.held.load(Ordering::Relaxed)
