@@ -20,6 +20,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
@@ -304,8 +305,35 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
     // at 64 SMs so each CTA keeps a large KV tile (~2K tokens at 128K) and avoids GMEM partial
     // reduction overhead across all 148 SMs.
     const int64_t base_ctas = call->batch * call->kv_heads;
+    // FlashInfer's multi-wave KV split (cluster-SMEM `CgaSmemReduction`, zero GMEM partial
+    // reduction) serves unwindowed BF16-Q decode with `256 <= head_dim < 512` (e.g. 128K global
+    // layers of head_dim 256 with one KV head a rank). Native FP8-Q and head_dim 128 attention
+    // (e.g. 9-token verification) stay on the 1-wave policy, where the multi-wave split costs a
+    // GMEM reduction. The environment switch is process-wide: it is set before the first
+    // qualifying decode launches, and a process none of whose decodes qualify never sets it.
+    const bool multi_wave = !windowed && query_type != DATA_TYPE_E4M3 && call->head_dim >= 256 &&
+                            call->head_dim < 512;
+    if (multi_wave) {
+      static const bool multi_wave_env = []() {
+        ::setenv("FLASHINFER_TRTLLM_GEN_MULTI_WAVE_KV_SPLIT", "1", 0);
+        return true;
+      }();
+      (void)multi_wave_env;
+    }
     if (!windowed && base_ctas == 1 && call->head_dim < 512) {
       params.mMultiProcessorCount = std::min(sm_count, 64);
+    } else if (multi_wave && base_ctas > 0) {
+      // When 1 wave yields 3-4 splits covering < 90% of SMs (e.g. 32 x 4 = 128 / 148 SMs),
+      // halving the reported SM count triggers a 2-wave split (`4 * (sm/2) / base_ctas`, e.g.
+      // 32 x 9 = 288 CTAs = 97.3% SM util) that still fits inside the 16-CTA CGA cluster limit.
+      const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / base_ctas;
+      const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / base_ctas;
+      if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
+          base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
+          two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
+          call->max_kv_len >= two_wave_splits * 256) {
+        params.mMultiProcessorCount = sm_count / 2;
+      }
     }
     // Allow multi-wave KV splitting for unwindowed BF16-Q long-context attention; keep
     // sliding-window layers and native FP8-Q (`QkvE4m3OBfloat16`, Kv256 tiles) on FlashInfer's

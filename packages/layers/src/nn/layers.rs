@@ -16,12 +16,12 @@ use crate::ops::{
     AllGatherRmsNorm, AllGatherRmsNormArgs, AllReduce, AllReduceAddRmsNorm,
     AllReduceAddRmsNormArgs, AllReduceArgmax, AllReduceArgmaxArgs, AllReduceArgs, Distribution,
     DistributionArgs, Embedding as EmbeddingOp, EmbeddingArgs, IndexSelect, IndexSelectArgs,
-    InvFreq, InvFreqArgs, KEYS, LocalArgmax, LocalArgmaxArgs, ReduceArgmax, ReduceArgmaxArgs,
-    RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies, RopeFrequenciesArgs, RopeKvStage,
-    RopeKvStageArgs, Rotary as RotaryOp, RotaryArgs, RotaryFactors, RotaryFactorsArgs, Sample,
-    SampleArgs, SiluAndMul, SiluAndMulArgs, StagedAttention, StagedAttentionArgs, TensorExt,
-    VALUES, VocabEmbedding, VocabEmbeddingArgs, VocabUnpad, VocabUnpadArgs, activation, concat,
-    made,
+    InvFreq, InvFreqArgs, KEYS, LmHeadArgmax, LmHeadArgmaxArgs, LocalArgmax, LocalArgmaxArgs,
+    ReduceArgmax, ReduceArgmaxArgs, RmsNorm as RmsNormOp, RmsNormArgs, RopeFrequencies,
+    RopeFrequenciesArgs, RopeKvStage, RopeKvStageArgs, Rotary as RotaryOp, RotaryArgs,
+    RotaryFactors, RotaryFactorsArgs, Sample, SampleArgs, SiluAndMul, SiluAndMulArgs,
+    StagedAttention, StagedAttentionArgs, TensorExt, VALUES, VocabEmbedding, VocabEmbeddingArgs,
+    VocabUnpad, VocabUnpadArgs, activation, concat, made,
 };
 use crate::quantization::{Quantization, Scheme};
 
@@ -467,6 +467,15 @@ impl Linear {
         match self.parts.as_slice() {
             [Weight::Dense(weight)] => Ok(Some(Self::from_weight(weight.narrow(0, start, len)?))),
             _ => Ok(None),
+        }
+    }
+
+    /// The underlying dense `[out_features, in_features]` weight tensor when the map is a single
+    /// unquantized, unbiased matrix; `None` for biased, split, or quantized maps.
+    pub fn dense_weight(&self) -> Option<&Tensor> {
+        match self.parts.as_slice() {
+            [Weight::Dense(weight)] if self.bias.is_none() => Some(weight),
+            _ => None,
         }
     }
 
@@ -1928,16 +1937,47 @@ impl Head {
     /// same FP32 product without rounding through the activations' type.
     pub fn greedy_argmax_rows(&self, hidden: &Tensor) -> Result<Tensor> {
         let count = hidden.len();
-        let local_logits = match self.product {
-            Some(dtype) => self.projection.forward_as(hidden, dtype)?,
-            None => self.projection.forward(hidden)?,
-        };
-
         let shard_step = self.vocabulary.div_ceil(self.ranks);
         let rank_base = self.rank * shard_step;
         let valid_cols = shard_step.min(self.vocabulary.saturating_sub(rank_base));
 
         let mut tokens = Tensor::temporary(&[count], DType::U32);
+        // Physical gate for fused 256-bit PDL `lm_head` + argmax: bandwidth-bound decode/draft
+        // batches (`<= 8` rows) avoid materializing `[rows, shard]` logits in HBM and eliminate
+        // the non-PDL cuBLASLt GEMM -> `AllReduceArgmax` drain boundary. The fused kernel rounds
+        // each logit to BF16 before comparing, so it serves only a head whose logits are in the
+        // activations' type; an FP32-product head ([`Head::fp32`]) compares its FP32 logits below.
+        let k = hidden.width();
+        if count > 0
+            && self.product.is_none()
+            && count <= 8
+            && hidden.dtype() == DType::Bf16
+            && k >= 64
+            && k.is_multiple_of(64)
+            && valid_cols > 0
+            && let Some(weight) = self.projection.dense_weight()
+            && weight.dtype() == DType::Bf16
+            && weight.width() == k
+            && weight.len() >= valid_cols
+        {
+            call::<LmHeadArgmax>(LmHeadArgmaxArgs {
+                axis: Axis::Tensor as usize,
+                hidden,
+                weight,
+                out_tok: &mut tokens,
+                valid_cols,
+                rank_base,
+                ranks: self.ranks,
+                vocab: self.vocabulary,
+            })?;
+            return Ok(tokens);
+        }
+
+        let local_logits = match self.product {
+            Some(dtype) => self.projection.forward_as(hidden, dtype)?,
+            None => self.projection.forward(hidden)?,
+        };
+
         if self.ranks == 1 {
             let mut local_best = Tensor::temporary(&[count, 2], DType::I32);
             call::<LocalArgmax>(LocalArgmaxArgs {

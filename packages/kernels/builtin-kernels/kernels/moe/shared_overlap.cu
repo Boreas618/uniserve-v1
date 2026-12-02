@@ -73,8 +73,7 @@ __device__ __forceinline__ void ldmatrix_x4(
 // so the subsequent routed combine matches fused FP32 precision bit-for-bit. When
 // `kCoalescedEpilogue` is enabled (the 8-warp 64x64 tile), the FP32 epilogue reuses the mainloop
 // shared memory buffer to emit 128-bit coalesced `float4` stores instead of strided `float2`.
-template <int kBM, int kBN, int kWarpsM = 2, int kWarpsN = 2, bool kCoalescedEpilogue = false,
-          int kBK = 64>
+template <int kBM, int kBN, int kWarpsM = 2, int kWarpsN = 2, bool kCoalescedEpilogue = false>
 __device__ __forceinline__ void shared_expert_write_f32(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
@@ -87,15 +86,15 @@ __device__ __forceinline__ void shared_expert_write_f32(
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
+  constexpr int kBK = 64;
   constexpr int kSmemStride = kBK + 8;
   constexpr int kThreads = kWarpsM * kWarpsN * 32;
   constexpr int kWarpM = kBM / kWarpsM;
   constexpr int kWarpN = kBN / kWarpsN;
   constexpr int kMmaM = kWarpM / 16;
   constexpr int kMmaN = kWarpN / 8;
-  constexpr int kVecCols = kBK / 8;
-  constexpr int kVecA = (kBM * kVecCols) / kThreads;
-  constexpr int kVecB = (kBN * kVecCols) / kThreads;
+  constexpr int kVecA = (kBM * (kBK / 8)) / kThreads;
+  constexpr int kVecB = (kBN * (kBK / 8)) / kThreads;
   constexpr int kEpiStride = kBN + 4;
 
   union SmemUnion {
@@ -152,8 +151,8 @@ __device__ __forceinline__ void shared_expert_write_f32(
 #pragma unroll
     for (int u = 0; u < kVecB; ++u) {
       const int32_t idx = tid + u * kThreads;
-      const int32_t row = idx / kVecCols;
-      const int32_t col = (idx % kVecCols) << 3;
+      const int32_t row = idx >> 3;
+      const int32_t col = (idx & 7) << 3;
       const int32_t k_idx = k0 + col;
       const int32_t col_n = n_base + row;
       if (col_n < n && k_idx + 8 <= k) {
@@ -177,8 +176,8 @@ __device__ __forceinline__ void shared_expert_write_f32(
 #pragma unroll
     for (int u = 0; u < kVecA; ++u) {
       const int32_t idx = tid + u * kThreads;
-      const int32_t row = idx / kVecCols;
-      const int32_t col = (idx % kVecCols) << 3;
+      const int32_t row = idx >> 3;
+      const int32_t col = (idx & 7) << 3;
       const int32_t k_idx = k0 + col;
       const int32_t m = m_base + row;
       if (m < tokens && k_idx + 8 <= k) {
@@ -387,11 +386,8 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
-  // `kBK = 32` keeps static shared memory at 10,368 B (vs 18,560 B at `kBK = 64`), leaving
-  // room to co-reside alongside `gate_up` (`FC1`, 215,696 B) inside Blackwell's 233,472 B SMEM.
-  shared_expert_write_f32<32, 32, 2, 2, false, 32>(
-      gate, up, router_gate, weight, shared_out, tokens, k, n, gate_stride, up_stride,
-      router_gate_stride);
+  shared_expert_write_f32<32, 32>(gate, up, router_gate, weight, shared_out, tokens, k, n,
+                                  gate_stride, up_stride, router_gate_stride);
 }
 
 extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_write_f32_64(

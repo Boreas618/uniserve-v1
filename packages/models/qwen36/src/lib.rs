@@ -25,6 +25,7 @@ pub mod config;
 mod model;
 pub mod moe;
 pub mod mtp;
+mod route_lin;
 
 pub use config::{Config, LayerType, TextConfig};
 pub use model::{DecoderLayer, Qwen36, Qwen36State};

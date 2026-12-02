@@ -37,14 +37,17 @@ def compile(request):
     tile_v = int(request.field("TILE_V"))
     value_rows = 1 if bool(request.field("VALUE_ROWS")) else 0
     cluster_v = int(request.fields.get("CLUSTER_V", 1))
+    single_chunk = 1 if bool(request.fields.get("SINGLE_CHUNK", False)) else 0
     kernel_name = str(request.fields.get("KERNEL", "gdn_recurrent_kernel"))
     fused_conv = kernel_name in (
         "gdn_conv_recurrent_norm_kernel",
+        "gdn_conv_recurrent_norm_khead_kernel",
         "gdn_conv_recurrent_norm_smem_kernel",
     )
     fused_norm = fused_conv or kernel_name == "gdn_recurrent_norm_kernel"
     # A fused convolution's cluster holds every CTA of one key head: its
-    # value heads, each split over `cluster_v` CTAs.
+    # value heads, each split over `cluster_v` CTAs. The `khead` kernel runs
+    # every value head of a key head inside one CTA with zero cluster sync.
     cluster = 1
     if kernel_name == "gdn_conv_recurrent_norm_kernel":
         cluster = cluster_v * (value_heads // key_heads)
@@ -64,6 +67,7 @@ def compile(request):
             "EVOSERVE_TILE_V": tile_v,
             "EVOSERVE_VALUE_ROWS": value_rows,
             "EVOSERVE_CLUSTER_V": cluster_v,
+            "EVOSERVE_SINGLE_CHUNK": single_chunk,
         },
     )
     if fused_conv:
