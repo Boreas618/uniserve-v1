@@ -28,7 +28,7 @@
 //!    the bytes already assigned to every link (bytes over bandwidth), a
 //!    source on the same GPU being a link of its own.
 //! 4. Each block becomes byte copies through both sides' encodings
-//!    ([`Copy`], strided rows where a dimension repeats with a constant
+//!    ([`Copy`](struct@Copy), strided rows where a dimension repeats with a constant
 //!    pitch, merged where adjacent). A field whose encoding is not affine
 //!    moves in its canonical encoding: the source converts its group to a
 //!    staging space, the target converts its staging space back
@@ -229,7 +229,7 @@ impl Storage {
 
 impl Epoch {
     /// Whether the same ordered ranks retain the same numerical storage
-    /// in the same physical storage ([`Storage::same_as`]).
+    /// in the same physical storage (`Storage::same_as`).
     pub fn same_storage(&self, other: &Self) -> bool {
         self.ranks.len() == other.ranks.len()
             && self.ranks.iter().zip(&other.ranks).all(|(one, two)| {

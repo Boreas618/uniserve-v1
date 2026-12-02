@@ -1,6 +1,6 @@
 """The hybrid Qwen3.6 model served by a module and by the built-in package.
 
-Qwen3.6-35B-A3B serves as the model package ``packages/qwen36``: the
+Qwen3.6-35B-A3B serves as the model package ``packages/models/qwen36``: the
 deployment is a crate that depends on the interface crate and on the
 package, and whose ``main`` registers it, so the engines build its module
 and serve the package's model for the checkpoint's architecture. A request

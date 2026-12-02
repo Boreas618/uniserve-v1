@@ -2,15 +2,15 @@
 
 Qwen3-32B (``Qwen3ForCausalLM``) and Qwen3-30B-A3B (``Qwen3MoeForCausalLM``,
 every layer routed over 128 experts) serve as the model package
-``packages/qwen3``: the deployment is a crate that depends on the interface
-crate and on the package, and whose ``main`` registers it. A request keeps
-the package's one context, every layer's keys and values. Each checkpoint's
-greedy responds, and the most likely tokens the package ranks at every
-position of a scored prompt (``prompt_logprobs``, which a prefill that
-scores its prompt computes through the package's ``compute_logits``), are
-held to the built-in package's on the same GPU and buckets by vLLM's
-near-tie rule. Both deployments' responses are written to the case's
-directory (``responses.json``).
+``packages/models/qwen3``: the deployment is a crate that depends on the
+interface crate and on the package, and whose ``main`` registers it. A request
+keeps the package's one context, every layer's keys and values. Each
+checkpoint's greedy responds, and the most likely tokens the package ranks at
+every position of a scored prompt (``prompt_logprobs``, which a prefill that
+scores its prompt computes through the package's ``compute_logits``), are held
+to the built-in package's on the same GPU and buckets by vLLM's near-tie rule.
+Both deployments' responses are written to the case's directory
+(``responses.json``).
 
 Qwen3-30B-A3B is held to the built-in package the same way in each parallel
 shape the built-in package serves it in on two GPUs: a tensor split of two

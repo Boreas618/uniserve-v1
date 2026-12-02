@@ -682,7 +682,7 @@ pub struct ProfilingConfig {
     /// Whether the engine's NVTX ranges (the `evoserve.worker` domain and the scheduler's and
     /// control thread's ranges) are emitted, for a profiler that records them, such as Nsight
     /// Systems. They are host ranges no graph captures: every main process switches them with
-    /// its engine's next step values ([`Tuning`]).
+    /// its engine's next step values ([`Tuning`](crate::config::Tuning)).
     #[reload(step)]
     pub nvtx_ranges: bool,
     /// How far back a read of the `span` events reaches: the spans that ended longer ago are not
@@ -713,10 +713,10 @@ impl Default for ProfilingConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct KvEventsConfig {
-    /// The `tcp://<host>:<port>` endpoint the schedulers' publishers bind, `*` for every
-    /// interface: the deployment's scheduler `n` (the schedulers numbered across its replicas
-    /// in order, [`EngineArgs::replica`]) binds the port plus `n`, as SGLang's data-parallel
-    /// rank `n` does. Unset, no scheduler publishes.
+    /// The `tcp://<host>:<port>` endpoint the schedulers' publishers bind, `*` for every interface:
+    /// the deployment's scheduler `n` (the schedulers numbered across its replicas in order,
+    /// [`EngineArgs::replica`](crate::config::EngineArgs::replica)) binds the port plus `n`, as
+    /// SGLang's data-parallel rank `n` does. Unset, no scheduler publishes.
     #[reload(step)]
     pub endpoint: Option<String>,
     /// The endpoint each publisher's replay socket binds, offset as `endpoint` is: a subscriber

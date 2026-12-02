@@ -8,7 +8,8 @@
 //! This crate holds only mechanism, standard interfaces, and the boundary ABI
 //! ([The numerical library](../../docs/architecture.md#the-numerical-library)):
 //!
-//! - the one mechanism of the core, [`interface`], and operator/kernel dispatch, [`kernel`];
+//! - the one mechanism of the core, [`interface`](mod@interface), and operator/kernel dispatch,
+//!   [`kernel`];
 //! - the standard interfaces: [`tier::Tier`], [`model::Model`], [`handler::Handler`],
 //!   [`schedule::Schedule`], [`runner::Runner`], [`controller::Controller`], [`probe::Probe`],
 //!   [`kv::KvPolicy`], and [`progress::Accept`];

@@ -1,5 +1,4 @@
-//! Forwards on the meta device: their inputs, their recordings, and the checks a profile run
-//! makes of what it recorded.
+//! Forwards on the meta device: their inputs and their recordings.
 //!
 //! A forward over meta tensors under a meta context launches nothing: it checks every operand,
 //! records the operator and the kernel key each launch would run, and counts what its allocator
@@ -7,7 +6,6 @@
 //! on it without a device.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
 
 use nn::{DType, Shape, Split, Tensor};
 
@@ -131,117 +129,4 @@ fn compilation(entry: &str) -> String {
         .chain(words.skip(1))
         .collect::<Vec<_>>()
         .join(" ")
-}
-
-/// The operators of `launches`, in launch order.
-pub fn operators(launches: &[Launch]) -> Vec<Cow<'static, str>> {
-    launches
-        .iter()
-        .map(|(operator, _)| operator.clone())
-        .collect()
-}
-
-/// Asserts that `operators` holds every operator of `expected` and none of `absent`, naming
-/// `what` launched them.
-pub fn assert_operators(
-    what: &str,
-    operators: &BTreeSet<Cow<'static, str>>,
-    expected: &[&str],
-    absent: &[&str],
-) {
-    for operator in expected {
-        assert!(
-            operators.contains(*operator),
-            "{what} launches no {operator}: {operators:?}"
-        );
-    }
-    for operator in absent {
-        assert!(
-            !operators.contains(*operator),
-            "{what} launches {operator}: {operators:?}"
-        );
-    }
-}
-
-/// Asserts that `what` launched something and that every launch of `launches` names its
-/// operator and its kernel key, neither naming a model family or architecture class, in any case.
-/// A kernel is chosen by what a layer computes, never by which model it serves.
-pub fn assert_generic(what: &str, launches: &[Launch]) {
-    assert!(!launches.is_empty(), "{what} launched nothing");
-
-    let families: BTreeSet<String> = [
-        "qwen3",
-        "Qwen3ForCausalLM",
-        "Qwen3MoeForCausalLM",
-        "qwen3_5_moe",
-        "Qwen3_5MoeForConditionalGeneration",
-        "Qwen3_5MoeForCausalLM",
-        "qwen4_exp",
-        "Qwen4ExpForConditionalGeneration",
-        "Qwen4ExpForCausalLM",
-        "minimax_h3",
-        "MiniMaxH3ModularPipeline",
-    ]
-    .into_iter()
-    .map(str::to_lowercase)
-    .collect();
-
-    for (index, (operator, key)) in launches.iter().enumerate() {
-        assert!(
-            !operator.is_empty() && !key.is_empty(),
-            "{what}: launch {index} states operator {operator:?} and key {key:?}"
-        );
-
-        let named = format!("{operator} {key}").to_lowercase();
-        if let Some(family) = families
-            .iter()
-            .find(|family| named.contains(family.as_str()))
-        {
-            panic!("{what}: {operator} {key} names the model family {family}");
-        }
-    }
-}
-
-/// Checks `recording` of the run `run` as [`assert_generic`] does and prints what a deployment
-/// sizes the run by: its launches, its distinct kernel keys, its allocator and host peaks, its
-/// operators by kind (the generic primitives, `ops::GENERIC_OPERATORS`, and the fused operators
-/// of `nn`), and every key.
-pub fn report(run: &str, recording: &Recording) {
-    let Recording {
-        launches,
-        peak,
-        host_bytes,
-        ..
-    } = recording;
-    assert_generic(run, launches);
-
-    // Each operator's launches and its distinct keys.
-    let mut operators: BTreeMap<&str, (usize, BTreeSet<&str>)> = BTreeMap::new();
-    for (operator, key) in launches {
-        let entry = operators.entry(operator.as_ref()).or_default();
-        entry.0 += 1;
-        entry.1.insert(key);
-    }
-    let keys: usize = operators.values().map(|(_, keys)| keys.len()).sum();
-
-    println!(
-        "{run}: {} launches, {keys} kernel keys, allocator peak {peak} bytes ({:.1} MiB), \
-         {host_bytes} bytes of host values",
-        launches.len(),
-        *peak as f64 / (1 << 20) as f64
-    );
-    for (kind, generic) in [("generic primitives", true), ("fused operators", false)] {
-        let listed: Vec<String> = operators
-            .iter()
-            .filter(|(operator, _)| ops::GENERIC_OPERATORS.contains(operator) == generic)
-            .map(|(operator, (count, keys))| format!("{operator} {count}/{}", keys.len()))
-            .collect();
-
-        println!("  {kind} (launches/keys): {}", listed.join(", "));
-    }
-    for (operator, (_, keys)) in &operators {
-        for key in keys {
-            println!("    {operator}: {key}");
-        }
-    }
 }

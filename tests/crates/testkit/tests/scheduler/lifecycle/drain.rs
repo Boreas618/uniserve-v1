@@ -1,11 +1,11 @@
-//! Drain (SD §8.1): leaving the engine (SD §3.8). A drain admits nothing; the requests that wait
-//! leave at once as migratable, and those that run end by themselves or leave as migratable at
-//! the deadline; the daemon resubmits a migrated request with what it generated, and it continues
-//! its budget and its usage from the blocks it committed. With `shrink` (a drain to an epoch of
-//! another layout), the scheduler gives its device memory back as its requests end: it evicts the
-//! cached blocks no request holds, asks each context arena to keep only what its live requests
-//! hold and may still take (`Resize`), reports each `Resized` as `Output::Shrunk`, and responds
-//! to the drain once no request remains and every arena answered a shrink to nothing.
+//! Drain: leaving the engine. A drain admits nothing; the requests that wait leave at once as
+//! migratable, and those that run end by themselves or leave as migratable at the deadline; the
+//! daemon resubmits a migrated request with what it generated, and it continues its budget and its
+//! usage from the blocks it committed. With `shrink` (a drain to an epoch of another layout), the
+//! scheduler gives its device memory back as its requests end: it evicts the cached blocks no
+//! request holds, asks each context arena to keep only what its live requests hold and may still
+//! take (`Resize`), reports each `Resized` as `Output::Shrunk`, and responds to the drain once no
+//! request remains and every arena answered a shrink to nothing.
 //!
 //! A drain's reply is the engine's signal that the epoch is drained; after it the scheduler forms
 //! no batch until `Resume`. Every step of every case checks the scheduler's side of A1 to A4.
@@ -53,7 +53,7 @@ fn replied_within(
 /// A drain ends the waiting requests at once as migratable, and a request that arrives while it
 /// drains at the next pass, none of them admitted; the running request keeps stepping until the
 /// deadline and leaves then, once its call in flight returned. The drain is responded to once no
-/// request remains (SD §3.8 `drain`, `drain_due`).
+/// request remains.
 #[test]
 fn waiting_requests_leave_at_once_and_running_ones_at_the_deadline() {
     let mut harness = Deployment::tokens().slots(1).build();
@@ -260,8 +260,8 @@ fn continued(harness: &Harness, id: RequestId, prompt: u32, batches: &[Batch], p
 /// A request that leaves as migratable is resubmitted by the daemon with the tokens it generated:
 /// it is not charged them again, its usage counts the original prompt and every token of both
 /// lives, and it reuses the blocks it committed, those of its generated tokens included, so that
-/// its first call decodes only the last token of its context (SD §3.6, §4.4 "The hit", §7.2 "A
-/// resumed token request"). Its blocks end at a block boundary: it pins them all.
+/// its first call decodes only the last token of its context. Its blocks end at a block boundary:
+/// it pins them all.
 #[test]
 fn a_migrated_request_continues_its_budget_and_usage_from_its_committed_blocks() {
     // A prompt of seven tokens and one generated token written: two full blocks. The resubmitted
@@ -283,9 +283,9 @@ fn a_migrated_request_continues_its_budget_and_usage_from_its_committed_blocks()
     continued(&harness, id, 7, &batches, &[8]);
 }
 
-/// A migrated request whose blocks end inside a block commits that partial block under its tail
-/// key with the tokens it holds, and the resubmitted request clones it, so that its first call
-/// decodes only the last token of its context (SD §3.7 `free`, §4.3 "tails", §4.4 "The hit").
+/// A migrated request whose blocks end inside a block commits that partial block under its tail key
+/// with the tokens it holds, and the resubmitted request clones it, so that its first call decodes
+/// only the last token of its context.
 #[test]
 fn a_migrated_request_clones_its_committed_tail_and_continues_from_it() {
     // A prompt of five tokens: the request leaves with its prompt and the tokens it generated
@@ -374,7 +374,7 @@ fn a_drained_request_whose_chunk_failed_commits_nothing_of_it() {
 /// migratable for a handoff naming the lend of its prompt's positions, whose owner the pool keeps
 /// for the lend (it is never detached); its continuation, submitted with the lend and the token,
 /// imports the lent positions and decodes the token as its first call, then generates the rest of
-/// its budget (SD §3.6 "Handoff").
+/// its budget.
 #[test]
 fn a_transferring_request_lends_its_prompt_and_its_continuation_imports_it() {
     const PROMPT: u32 = 13;
@@ -424,7 +424,7 @@ fn a_transferring_request_lends_its_prompt_and_its_continuation_imports_it() {
 /// P/D of replicas whose host's Storage Server listens at a TCP endpoint, which every lend of
 /// theirs names: a continuation on the lender's host imports the lend from this host's pool. Its
 /// `Import` names no other host's server, the lend ends with the import as a lend of this pool
-/// does, and the continuation decodes its sampled token as its first call (SD §3.6 "Handoff").
+/// does, and the continuation decodes its sampled token as its first call.
 #[test]
 fn a_continuation_on_the_lender_s_host_imports_the_lend_from_this_host_s_pool() {
     const PROMPT: u32 = 13;
@@ -472,8 +472,7 @@ fn a_continuation_on_the_lender_s_host_imports_the_lend_from_this_host_s_pool() 
 /// P/D of a model that keeps a recurrent state: the continuation's import brings the state's
 /// checkpoint at the prompt's last block boundary beside the live state and the attention pages,
 /// and its commit, which publishes that checkpoint as the prompt's snapshot, is taken: the
-/// continuation decodes the sampled token as its first call and generates the rest of its budget
-/// (SD §3.6 "Handoff").
+/// continuation decodes the sampled token as its first call and generates the rest of its budget.
 #[test]
 fn a_recurrent_state_s_continuation_imports_the_checkpoint_its_commit_publishes() {
     // Two whole blocks and a partial one: the prompt's last block boundary is position 8, whose
@@ -513,12 +512,11 @@ fn a_recurrent_state_s_continuation_imports_the_checkpoint_its_commit_publishes(
 }
 
 /// P/D of a model that keeps a recurrent state, whose decode replica holds a cached prefix of the
-/// prompt: the continuation maps the prefix, imports the positions past it, and its imported
-/// step's commit takes the checkpoint at the prompt's last block boundary as the one it holds.
-/// The import brought the state after the lent positions into its live page, so its first call,
-/// a decode of the sampled token, restores no checkpoint: neither the mapped prefix's, which the
-/// imported step superseded, nor the one the import brought (SD §3.6 "Handoff", §3.4
-/// "Recurrent-state checkpoints").
+/// prompt: the continuation maps the prefix, imports the positions past it, and its imported step's
+/// commit takes the checkpoint at the prompt's last block boundary as the one it holds. The import
+/// brought the state after the lent positions into its live page, so its first call, a decode of
+/// the sampled token, restores no checkpoint: neither the mapped prefix's, which the imported step
+/// superseded, nor the one the import brought.
 #[test]
 fn a_recurrent_state_s_continuation_over_a_cached_prefix_decodes_from_the_imported_state() {
     // Five whole blocks and a partial one: the decode replica holds the prompt's first two
@@ -623,11 +621,10 @@ fn host_stores(harness: &Harness) -> Vec<Key> {
         .collect()
 }
 
-/// A drain waits for the host-tier stores still copying, and only for those (SD §4.4 "The write
-/// policy"): a store the pool answers without a copy has ended. A successor epoch that computes
-/// again a prompt its predecessor computed and stored on the host publishes the prompt's blocks
-/// and offers them to the host tier, which holds them already; once its request ended, its
-/// drain is responded to.
+/// A drain waits for the host-tier stores still copying, and only for those: a store the pool
+/// answers without a copy has ended. A successor epoch that computes again a prompt its predecessor
+/// computed and stored on the host publishes the prompt's blocks and offers them to the host tier,
+/// which holds them already; once its request ended, its drain is responded to.
 #[test]
 fn a_drain_is_responded_to_after_stores_the_host_already_held() {
     let mut first = Deployment::tokens().host(64).build();
@@ -738,11 +735,11 @@ fn responded_after(harness: &mut Harness, replied: &crossbeam_channel::Receiver<
     panic!("the drain was not responded to: {}", harness.summary());
 }
 
-/// A drain to an epoch of another layout gives the device memory back as requests end (SD §3.8
-/// "A drain to an epoch of another layout"): the cached blocks no request holds are evicted;
-/// every `Resized` of a context arena is reported as `Output::Shrunk` with the units the arena
-/// reached; once no request remains the arena gives back everything; and the drain is responded
-/// to only after an arena's `Resize` taken after the last `Detach` was answered.
+/// A drain to an epoch of another layout gives the device memory back as requests end: the cached
+/// blocks no request holds are evicted; every `Resized` of a context arena is reported as
+/// `Output::Shrunk` with the units the arena reached; once no request remains the arena gives back
+/// everything; and the drain is responded to only after an arena's `Resize` taken after the last
+/// `Detach` was answered.
 #[test]
 fn a_shrinking_drain_gives_the_device_memory_back_as_requests_end() {
     let mut harness = Deployment::tokens().build();
@@ -861,9 +858,9 @@ fn a_shrink_keeps_room_for_every_page_of_the_blocks_a_running_request_may_take()
 }
 
 /// A shrinking drain gives memory back while a request still runs, not only once the last one
-/// ended (SD §3.8): once the cached blocks are evicted, the arena is reported shrunk below what
-/// it took before the drain while the running request steps on, and the request, whose blocks
-/// grow past what it held when the drain began, still reaches its end.
+/// ended: once the cached blocks are evicted, the arena is reported shrunk below what it took
+/// before the drain while the running request steps on, and the request, whose blocks grow past
+/// what it held when the drain began, still reaches its end.
 #[test]
 fn a_shrinking_drain_gives_memory_back_while_a_request_runs_and_keeps_what_it_takes() {
     // Blocks of sixteen tokens: the running request fills none when the drain begins and three
@@ -1001,7 +998,10 @@ fn an_import_waiting_for_room_lands_once_the_arena_grew() {
     // The arena keeps little more than the lent blocks, and grows later.
     let kv = harness.region("kv-0");
     let reached = harness.resize("kv-0", 12);
-    assert!(reached < 2 * 10, "the arena keeps less than two records: {reached}");
+    assert!(
+        reached < 2 * 10,
+        "the arena keeps less than two records: {reached}"
+    );
     harness.apply(Message::Growing(kv, Some(256)));
 
     let mut continuation = request;
@@ -1046,12 +1046,11 @@ fn an_import_waiting_for_room_lands_once_the_arena_grew() {
     assert_eq!(harness.failure(), None);
 }
 
-/// A shrinking drain gives back the blocks the pool kept while a request that leaves held them:
-/// its give-back evicts the cached blocks the running request committed, which the pool keeps
-/// while the request's table holds them, and the request leaves at the deadline with a batch on
-/// the device, its release waiting for that batch. The kept blocks are evicted again once the
-/// release retired, and the drain is responded to only once the arena gave back everything
-/// (SD §3.8 "A drain to an epoch of another layout"; a sleep withdraws every segment after it).
+/// A shrinking drain gives back the blocks the pool kept while a request that leaves held them: its
+/// give-back evicts the cached blocks the running request committed, which the pool keeps while the
+/// request's table holds them, and the request leaves at the deadline with a batch on the device,
+/// its release waiting for that batch. The kept blocks are evicted again once the release retired,
+/// and the drain is responded to only once the arena gave back everything.
 #[test]
 fn a_shrinking_drain_gives_back_the_blocks_kept_while_a_leaving_request_held_them() {
     let mut harness = Deployment::tokens().build();
@@ -1200,9 +1199,7 @@ fn lent(harness: &mut Harness, deadline: Instant) -> (Lend, crossbeam_channel::R
 #[test]
 fn a_drain_s_reply_waits_until_the_importer_returns_its_lend() {
     // A lease longer than the case: only the importer's return ends the lend.
-    let mut harness = Deployment::tokens()
-        .lease(Duration::from_secs(600))
-        .build();
+    let mut harness = Deployment::tokens().lease(Duration::from_secs(600)).build();
     let (lend, replied) = lent(&mut harness, Instant::now());
     assert!(
         !replied_within(&mut harness, &replied, 20),

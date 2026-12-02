@@ -6,10 +6,6 @@
 
 pub use nn_testing::Release;
 
-/// The FastH3 export of four denoising steps with sparse video attention.
-pub const FAST_H3_4_STEP: Release =
-    Release::new("FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree");
-
 /// The FastH3 export of eight denoising steps.
 pub const FAST_H3_8_STEP: Release = Release::new("FastVideo/FastVideo-FastH3-8-Step-V2");
 

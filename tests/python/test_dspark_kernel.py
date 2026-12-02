@@ -37,6 +37,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.devices import check_cuda as checked
+from evoserve_testing.kernels import chi_square_z, u32
 
 torch = pytest.importorskip("torch")
 
@@ -83,28 +85,9 @@ def dspark() -> ModuleType:
     return load(SOURCES / "dspark.py")
 
 
-def u32(values: list[int]) -> torch.Tensor:
-    """A U32 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int64).to(torch.uint32).cuda()
-
-
 def ints(tensor: torch.Tensor) -> list[int]:
     """The values of an integer device tensor."""
     return [int(value) for value in tensor.to(torch.int64).flatten().cpu()]
-
-
-def chi_square_z(observed: torch.Tensor, expected: torch.Tensor) -> float:
-    """The chi-square statistic of ``observed`` against ``expected`` counts.
-
-    Over the cells that expect at least five, as a standard normal deviate by
-    the Wilson-Hilferty transformation (the acceptance kernel's tests').
-    """
-    cells = expected >= 5
-    statistic = float((((observed - expected) ** 2) / expected)[cells].sum())
-    freedom = int(cells.sum()) - 1
-    scaled = (statistic / freedom) ** (1 / 3)
-    mean, spread = 1 - 2 / (9 * freedom), math.sqrt(2 / (9 * freedom))
-    return (scaled - mean) / spread
 
 
 class Chain:
@@ -208,13 +191,6 @@ def compiled(
         check=True,
     )
     return out
-
-
-def checked(result: tuple) -> object:
-    """The values of a driver call, which must succeed."""
-    error, *values = result
-    assert int(error) == 0, error
-    return values[0] if len(values) == 1 else values
 
 
 class Cubin:

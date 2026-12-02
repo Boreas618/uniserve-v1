@@ -1381,39 +1381,4 @@ mod tests {
             "finished snapshot must be evicted"
         );
     }
-
-    /// The cost of one record on this host: a clock read and the three stores, measured over a
-    /// million records of one thread. Run with `--ignored --nocapture` to read it.
-    #[test]
-    #[ignore = "a measurement, not a check"]
-    fn the_cost_of_one_record() {
-        const RECORDS: u64 = 1_000_000;
-        // The ring is claimed before the measurement.
-        begin(Stage::Launch, 0);
-
-        let mut costs = Vec::new();
-        for _ in 0..7 {
-            let started = std::time::Instant::now();
-            for id in 0..RECORDS {
-                begin(Stage::Launch, id);
-            }
-            costs.push(started.elapsed().as_nanos() as f64 / RECORDS as f64);
-        }
-        costs.sort_by(f64::total_cmp);
-        let clock = {
-            let started = std::time::Instant::now();
-            let mut sum = 0u64;
-            for _ in 0..RECORDS {
-                sum = sum.wrapping_add(now());
-            }
-            std::hint::black_box(sum);
-            started.elapsed().as_nanos() as f64 / RECORDS as f64
-        };
-        println!(
-            "one record: median {:.1} ns (min {:.1}, max {:.1}); the clock read alone {clock:.1} ns",
-            costs[costs.len() / 2],
-            costs[0],
-            costs[costs.len() - 1]
-        );
-    }
 }

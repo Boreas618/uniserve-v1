@@ -23,9 +23,9 @@ pub enum Region {
     /// several locations names the copy at `at`; `None` names the key's
     /// only copy.
     Tensor { key: Key, at: Option<Location> },
-    /// Rank `rank`'s part of the host region `region` of the caller's
-    /// deployment's buffer pool ([`Request::HostPart`]); offsets count from
-    /// unit 0, at `unit × bytes` for the part's bytes of a unit.
+    /// Rank `rank`'s part of the host region `region` of the caller's deployment's buffer pool
+    /// ([`Request::HostPart`](crate::protocol::Request::HostPart)); offsets count from unit 0, at
+    /// `unit × bytes` for the part's bytes of a unit.
     Part { region: String, rank: u32 },
     /// A device allocation of another host that shares this host's NVLink
     /// fabric (multi-node NVLink): its 64-byte fabric handle, which the
@@ -44,20 +44,17 @@ pub enum Region {
         bytes: u64,
         offset: u64,
     },
-    /// Storage of another host that this host's Transfer Server READs or
-    /// WRITEs over `transport` (NIXL, or Mooncake Transfer Engine): `region`, a
-    /// retained tensor or a host region's part of the caller's deployment, as
-    /// a client of that host names it, at the Storage Server listening at
-    /// `endpoint` (that server's [`Request::Status`], `peer`). Offsets count as
-    /// they do in `region`. A span's source lies on another host, and this host
-    /// posts a READ, or its destination does, of a span whose source is this
-    /// host's, and this host posts a WRITE; never both. That host's server
-    /// checks each range the task copies against its region (a range it
-    /// writes against a read-only tensor too) once the task runs, and its
-    /// Transfer Server registers exactly those ranges with the transport, for
-    /// reads alone unless the task writes them, so a region of another
-    /// deployment, a span past its end or a write of a read-only tensor fails
-    /// the task instead of refusing it.
+    /// Storage of another host that this host's Transfer Server READs or WRITEs over `transport`
+    /// (NIXL, or Mooncake Transfer Engine): `region`, a retained tensor or a host region's part of
+    /// the caller's deployment, as a client of that host names it, at the Storage Server listening
+    /// at `endpoint` (that server's [`Request::Status`](crate::protocol::Request::Status), `peer`).
+    /// Offsets count as they do in `region`. A span's source lies on another host, and this host
+    /// posts a READ, or its destination does, of a span whose source is this host's, and this host
+    /// posts a WRITE; never both. That host's server checks each range the task copies against its
+    /// region (a range it writes against a read-only tensor too) once the task runs, and its
+    /// Transfer Server registers exactly those ranges with the transport, for reads alone unless
+    /// the task writes them, so a region of another deployment, a span past its end or a write of a
+    /// read-only tensor fails the task instead of refusing it.
     Remote {
         endpoint: String,
         region: Box<Region>,
@@ -260,7 +257,7 @@ pub enum Allocation {
     /// The region `region` of `deployment` at the Storage Server of another
     /// host listening at `endpoint`, as a [`Region::Remote`] names it: the
     /// Transfer Server has that server expose it over `transport`
-    /// ([`Request::Expose`]) and READs or WRITEs it.
+    /// ([`Request::Expose`](crate::protocol::Request::Expose)) and READs or WRITEs it.
     Remote {
         endpoint: String,
         deployment: String,
@@ -318,8 +315,8 @@ pub struct Registration {
 }
 
 /// A byte range of a region another host's Transfer Server copies, as its exposure names it
-/// ([`Request::Expose`]): `bytes` from byte `offset` of `region`, a retained tensor or a host
-/// region's part of this host, its offsets counted as a span's are.
+/// ([`Request::Expose`](crate::protocol::Request::Expose)): `bytes` from byte `offset` of `region`,
+/// a retained tensor or a host region's part of this host, its offsets counted as a span's are.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Extent {
     pub region: Region,
@@ -328,7 +325,8 @@ pub struct Extent {
 }
 
 /// A byte range the server has its Transfer Server register for one exposure
-/// ([`Event::Register`]): `bytes` from byte `offset` of `allocation`, an allocation given before.
+/// ([`Event::Register`](crate::protocol::Event::Register)): `bytes` from byte `offset` of
+/// `allocation`, an allocation given before.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Exposed {
     pub allocation: Allocation,
@@ -394,12 +392,13 @@ pub mod planes {
     }
 }
 
-/// How one rank lays out its part of a KV region ([`Request::Place`]): what a handoff between
-/// replicas of two layouts reshards a page by. Of a region of whole-unit pages, `classes` states
-/// each class's heads: layer `k` of a page, in a class's column order, lies in column
-/// `k % columns` of the page's unit `k / columns`. Of a device arena, whose pages lie inside
-/// units at offsets their allocator chose, `arena` states each class's pages by the ranges of
-/// the model's axes their bytes hold (from version 42).
+/// How one rank lays out its part of a KV region
+/// ([`Request::Place`](crate::protocol::Request::Place)): what a handoff between replicas of two
+/// layouts reshards a page by. Of a region of whole-unit pages, `classes` states each class's
+/// heads: layer `k` of a page, in a class's column order, lies in column `k % columns` of the
+/// page's unit `k / columns`. Of a device arena, whose pages lie inside units at offsets their
+/// allocator chose, `arena` states each class's pages by the ranges of the model's axes their bytes
+/// hold (from version 42).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnitLayout {
     /// Columns of one unit.
@@ -501,11 +500,11 @@ impl PageLayout {
     }
 }
 
-/// The blocks a lent owner holds ([`Request::Borrow`]) and where the ranks of its group hold
-/// their units: per class and position, the block's runs by the names of their regions, for a
-/// block whose pages cover whole units; per class and position, the block's pages by the names
-/// of their regions (`pages`, from version 41); per rank part, its place of the region those
-/// pages lie in.
+/// The blocks a lent owner holds ([`Request::Borrow`](crate::protocol::Request::Borrow)) and where
+/// the ranks of its group hold their units: per class and position, the block's runs by the names
+/// of their regions, for a block whose pages cover whole units; per class and position, the block's
+/// pages by the names of their regions (`pages`, from version 41); per rank part, its place of the
+/// region those pages lie in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lent {
     pub blocks: Vec<(u8, u32, Vec<NamedRun>)>,
@@ -552,8 +551,8 @@ impl From<Location> for LinkEnd {
     }
 }
 
-/// The tensors a [`Request::Get`] found, over `storages`, which they name by
-/// index, and the keys it did not find.
+/// The tensors a [`Request::Get`](crate::protocol::Request::Get) found, over `storages`, which they
+/// name by index, and the keys it did not find.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tensors {
     pub tensors: Vec<TensorRecord>,
@@ -561,9 +560,10 @@ pub struct Tensors {
     pub missing: Vec<Key>,
 }
 
-/// The quotas a [`Request::Quota`] or a [`Request::Usage`] names, what the
-/// host admits of new host storage, and, for a [`Request::Usage`], what the
-/// tasks of the asking deployment copied, by priority.
+/// The quotas a [`Request::Quota`](crate::protocol::Request::Quota) or a
+/// [`Request::Usage`](crate::protocol::Request::Usage) names, what the host admits of new host
+/// storage, and, for a [`Request::Usage`](crate::protocol::Request::Usage), what the tasks of the
+/// asking deployment copied, by priority.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub quotas: Vec<Quota>,
