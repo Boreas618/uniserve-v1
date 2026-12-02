@@ -548,7 +548,7 @@ Each entry is the median over the point's reports of the step time over its run'
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `device` | `"cuda"` | Device kind of every rank: `cuda` numbers each host's GPUs from zero (`cuda:<index>`), `cpu` places every rank of a host on its CPU, and `meta` builds the modules' shapes without storage |
-| `devices` | `[]` | Each rank's CUDA device index on its host, in rank order; empty numbers each host's ranks from zero. A change of the parallel configuration that does not state it takes the order that leaves the most weights on the GPUs already holding them, and reports it |
+| `devices` | `[]` | Each rank's CUDA device index on its host, in rank order; empty numbers each host's ranks from zero. An update that states none of `devices`, `device` or `worker_groups` and keeps `tensor_parallel_size`, `data_parallel_size`, `worker_hosts` and the engine's host keeps each worker group's devices when the group keeps its number of ranks; any other change of the parallel configuration numbers the ranks as stated, and no placement by the weights the GPUs already hold is solved |
 | `worker_hosts` | `[]` | Hosts after this one the ranks spread across, in equal blocks |
 | `queue_depth` | `2` | Batches in flight per rank; a deployment group states its own |
 
