@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rust-side hazards of the core scheduler and the executor (`core/src/scheduler.rs`).
+"""Rust-side hazards of the core scheduler and executor (`core/src/scheduler*`).
 
 Each hazard is one guard of the shipped source mutated in a temporary copy (the guard is first
 found verbatim in the shipped file; the workspace is never touched). The harness compiled against
@@ -49,6 +49,7 @@ import tool_paths as _tool_paths  # noqa: E402
 
 VERUS_BIN = _tool_paths.find_verus()
 SCHEDULER_RS = "core/src/scheduler.rs"
+EXECUTOR_RS = "core/src/scheduler/executor.rs"
 
 # Engine guards of the hazards whose code lives in the engine, checked verbatim so that a change
 # of them is seen here.
@@ -94,13 +95,17 @@ HARNESS_RS = core_rs.COMMON_RS + core_rs.RUNS_RS + (HERE / "harness.rs").read_te
 
 
 def guard(
-    name: str, prop: str, old: str, new: str
+    name: str,
+    prop: str,
+    old: str,
+    new: str,
+    path: str = SCHEDULER_RS,
 ) -> shared_hazards.HazardSpec:
-    """A hazard that replaces the guard `old` of `core/src/scheduler.rs` with `new`."""
+    """A hazard replacing the guard `old` of the source `path` with `new`."""
     return shared_hazards.HazardSpec(
         name=name,
         expected_prop=prop,
-        mutations=(shared_hazards.Mutation(SCHEDULER_RS, old, new),),
+        mutations=(shared_hazards.Mutation(path, old, new),),
     )
 
 
@@ -156,20 +161,30 @@ MODEL = shared_hazards.ModelSpec(
             "if !self.is_ready(request) {",
         ),
         # The executor (`KvExecutor.tla`'s hazards, and `KvScheduler`'s `Unstamped` at its stamp).
-        guard("LargestWord", "Completed", "if e < level {", "if e > level {"),
+        guard(
+            "LargestWord",
+            "Completed",
+            "if e < level {",
+            "if e > level {",
+            EXECUTOR_RS,
+        ),
         guard(
             "LaunchReport",
             "Completed",
             "let done_val = self.ranks[r_idx].done;",
             "let done_val = self.ranks[r_idx].launched;",
+            EXECUTOR_RS,
         ),
         guard(
             "EndedStamp",
             "Stamped",
             "let launched = rk.launched;",
             "let launched = rk.done;",
+            EXECUTOR_RS,
         ),
-        guard("Unstamped", "Stamps", "stamp: max_s,", "stamp: 0,"),
+        guard(
+            "Unstamped", "Stamps", "stamp: max_s,", "stamp: 0,", EXECUTOR_RS
+        ),
     ),
 )
 

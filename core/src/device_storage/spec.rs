@@ -140,33 +140,6 @@ pub(crate) proof fn lemma_set_sum_subset_le<K>(
     lemma_set_sum_subset(s1, s2, f2);
 }
 
-pub(crate) proof fn lemma_set_sum_filter_pos<K>(s: Set<K>, f: spec_fn(K) -> nat)
-    requires
-        s.finite(),
-    ensures
-        set_sum(s, f) == set_sum(s.filter(|x: K| f(x) > 0), f),
-    decreases s.len(),
-{
-    if s.is_empty() {
-        assert(s.filter(|x: K| f(x) > 0) =~= Set::<K>::empty());
-    } else {
-        let x = s.choose();
-        let rest = s.remove(x);
-        lemma_set_sum_filter_pos(rest, f);
-        let f_s = s.filter(|y: K| f(y) > 0);
-        let f_rest = rest.filter(|y: K| f(y) > 0);
-        vstd::set_lib::lemma_len_subset(f_rest, rest);
-        if f(x) > 0 {
-            assert(!f_rest.contains(x));
-            assert(f_s =~= f_rest.insert(x));
-            lemma_set_sum_insert(f_rest, x, f);
-        } else {
-            assert(f(x) == 0);
-            assert(f_s =~= f_rest);
-        }
-    }
-}
-
 pub(crate) proof fn lemma_seq_nodup_to_set_finite<K>(s: Seq<K>)
     ensures
         s.to_set().finite(),

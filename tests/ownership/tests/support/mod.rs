@@ -450,7 +450,6 @@ pub fn arrive(
             ignore_eos: true,
         },
         home: 0,
-        params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,

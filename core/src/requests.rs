@@ -790,11 +790,6 @@ impl RequestRecord {
         spec_in_flight_sum(self.steps@)
     }
 
-    /// Spec sum of `committed` across all in-flight steps.
-    pub open spec fn committed_in_flight_spec(&self) -> nat {
-        spec_committed_sum(self.steps@)
-    }
-
     /// Total tokens in this record (`prompt.len() + generated.len()`), saturating at `usize::MAX`.
     pub fn total_len(&self) -> (res: usize)
         ensures

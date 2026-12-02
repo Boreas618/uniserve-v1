@@ -349,7 +349,6 @@ impl Scheduler {
                 ignore_eos: input.sampling.ignore_eos,
             },
             home: u32::try_from(home).unwrap_or(u32::MAX),
-            params: Vec::new(),
             inputs,
             salt: salt(&self.key_root(home), input),
             // A request whose policy reads no cache, or one that scores its prompt (every
