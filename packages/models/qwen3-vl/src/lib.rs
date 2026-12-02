@@ -31,9 +31,9 @@
 pub mod processor;
 
 pub use processor::{
-    IMAGE_PAD as PROCESSOR_IMAGE_PAD, ImageBlock, ImageRules, Modalities, ProcessorConfig,
-    QwenProcessor, SAMPLE_FPS, VIDEO_PAD, VISION_END, VISION_START, VisionError, VisionGrid,
-    block_coordinates, position_span, render, sample_frames,
+    IMAGE_PAD, ImageBlock, ImageRules, Modalities, ProcessorConfig, QwenProcessor, SAMPLE_FPS,
+    VIDEO_PAD, VISION_END, VISION_START, VisionError, VisionGrid, block_coordinates, position_span,
+    render, sample_frames,
 };
 
 use evoserve::primitives::Unary;
@@ -54,10 +54,6 @@ const ROPE_THETA: f32 = 10_000.0;
 /// The function of a model that takes images which computes one image's rows into its context
 /// keyed by content.
 pub const ENCODE: &str = "encode";
-
-/// The token a Qwen chat template writes once where an image stands, which the image's rows
-/// replace.
-pub const IMAGE_PAD: &str = "<|image_pad|>";
 
 /// The markup a Qwen chat template writes for one image part: a vision block of one
 /// [`IMAGE_PAD`].

@@ -143,7 +143,7 @@ impl ProcessorConfig {
     /// # Errors
     ///
     /// As [`Self::parse`].
-    pub fn from_values(image: &Value, video: &Value) -> Result<Self, String> {
+    fn from_values(image: &Value, video: &Value) -> Result<Self, String> {
         let [image_file, video_file] = Self::FILES;
         let patching = |file: &str, config: &Value| -> Result<(u32, u32, u32), String> {
             Ok((
