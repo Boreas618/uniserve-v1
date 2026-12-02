@@ -551,10 +551,17 @@ class Deployments:
             )
 
 
-# A daemon's report of a supervised process that exited otherwise than with
-# status 0: its supervisor states the status only then
-# (`backends/daemon/src/supervision/supervisor/`), on one line of its log.
-FAILED_EXIT = re.compile(r"a process exited .*\bstatus=(?P<status>.*)$")
+# A daemon's report of a supervised process that ended, whatever its status
+# (`backends/daemon/src/supervision/supervisor/mod.rs`): one line of its log,
+# whose fields follow the message, the status (Rust's `ExitStatus` display,
+# which holds spaces) before the reason, which is the line's last field and
+# may be empty.
+PROCESS_ENDED = re.compile(
+    r"a process ended .*\bstatus=(?P<status>.+?) reason="
+)
+
+# The status of a process that exited normally.
+NORMAL_STATUS = "exit status: 0"
 
 # How the daemon states the status of a process a kill ended (Rust's
 # `ExitStatus` display).
@@ -569,10 +576,14 @@ def failed_exits(log: Path) -> list[str]:
     it supervised that did not exit with status 0, in the log's order.
     """  # noqa: D205
     text = log.read_text(encoding="utf-8", errors="replace")
+    ended = (
+        PROCESS_ENDED.search(COLOURS.sub("", line))
+        for line in text.splitlines()
+    )
     return [
         found["status"]
-        for line in text.splitlines()
-        if (found := FAILED_EXIT.search(COLOURS.sub("", line)))
+        for found in ended
+        if found is not None and found["status"] != NORMAL_STATUS
     ]
 
 
