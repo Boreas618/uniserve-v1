@@ -62,12 +62,6 @@ pub const DEFAULT_FIRST_TEXT_CAPACITY: u32 = 1024;
 /// own, and each capacity costs one captured encode per request count.
 pub const DEFAULT_TEXT_CAPACITY_STEP: u32 = 2048;
 
-/// The bytes of one page of a denoising rank's host latent region, where a preempted request's
-/// trajectory is saved, when `video_config.latent_page_bytes` is unset: a mebibyte, a whole
-/// number of float32 samples. A saved trajectory takes whole pages, so a page bounds what a save
-/// copies past the trajectory, and the region's pages are what its numbering counts.
-pub const DEFAULT_LATENT_PAGE_BYTES: u32 = 1 << 20;
-
 /// Video generation (`video_config`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -87,9 +81,6 @@ pub struct VideoConfig {
     /// Denoiser rows one request's conditions may take; the largest
     /// condition set the denoiser admits when unset.
     pub max_condition_rows: Option<u32>,
-    /// The bytes of one page of a denoising rank's host latent region, a whole number of
-    /// float32 samples; [`DEFAULT_LATENT_PAGE_BYTES`] when unset.
-    pub latent_page_bytes: Option<NonZeroU32>,
 }
 
 impl VideoConfig {
@@ -105,13 +96,6 @@ impl VideoConfig {
             .take_while(|capacity| *capacity < longest)
             .collect(),
         }
-    }
-
-    /// The bytes of one page of the host latent region: the stated ones, or
-    /// [`DEFAULT_LATENT_PAGE_BYTES`].
-    pub fn latent_page_bytes(&self) -> u32 {
-        self.latent_page_bytes
-            .map_or(DEFAULT_LATENT_PAGE_BYTES, NonZeroU32::get)
     }
 }
 
