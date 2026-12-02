@@ -3,6 +3,26 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // All rights reserved.
 //
+// Adapted from sgl-nvidia-mega deepseek_v41/sm103/moe/src/gemm1.cu@c77ff2e for
+// EvoServe's weights and routes; the pipeline, tiling, warp roles, epilogue
+// numerics and launch shape are upstream's. EvoServe's ABI:
+//   * A: EvoServe's w13 [E, 1152, 2560 B] (w1 rows 0..575, w3 rows 576..1151,
+//     natural row order) through a 5-D map {5120, E * 576, 2, 2, 4} with byte
+//     strides {5120, 576 * 2560, 2560, 16 * 2560} and box {128, 8, 2, 2, 4}:
+//     one load lands one 128-K chunk of the 128-row tile of output columns
+//     [64 m, 64 m + 64) in the TMEM lane order upstream's FlashInfer-shuffled
+//     rows have, lane 32 w + 16 p + 8 h + j holding column 16 w + 2 j + p of
+//     w1 (h = 0) or w3 (h = 1). Upstream's lanes hold w3 at h = 0, so the
+//     epilogue reads the two the other way round.
+//   * SFA: EvoServe's packed slabs [E, 9, 40, 512] (per 64 output columns the
+//     64 w1 rows then the 64 w3 rows, 128x4 UE8M0 atoms per 128-K chunk), read
+//     as upstream reads its own (9 row tiles per expert instead of 10); the SFA
+//     copy warp reorders each atom's rows to the A tile's order in shared
+//     memory before its tcgen05.cp.
+//   * clamp: one SwiGLU limit for every expert (a value, not an [E] table).
+//   * route: a padded row's record word is the slot (token * top_k + k), so
+//     the token loads read row slot / top_k.
+//
 // DeepSeek-V4.1 low-batch routed-expert GEMM1: h = MXFP8(clamped SwiGLU(x
 // W13^T)) per routed expert, 128 x 8 tiles, one 8-row token tile per expert.
 // Machine-generated CUDA for SM100-family GPUs (tcgen05 block-scaled MMA, TMEM,
@@ -460,8 +480,12 @@ extern "C" {
 __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
     const __grid_constant__ CUtensorMap A,
     const __grid_constant__ CUtensorMap SFA, uint8_t *__restrict__ X,
-    uint8_t *__restrict__ XS, int *route, float *clamp,
-    uint16_t *__restrict__ H, uint8_t *__restrict__ HS, int cta_words) {
+    uint8_t *__restrict__ XS, int *route, float clamp_limit,
+    uint16_t *__restrict__ H, uint8_t *__restrict__ HS, int cta_words,
+    int top_k) {
+  // nvcc's sm_100a build also emits compute_100 PTX, which has no tcgen05: the body is the
+  // architecture-specific target's alone.
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   const int tid = threadIdx.x;
   const int warp = make_warp_uniform(tid / 32);
   const int lane = tid % 32;
@@ -647,11 +671,10 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (n_tile >= (unsigned int)route[1]) {
           break;
         }
-        int expert = route[4 + n_tile];
         int valid_rows =
             (unsigned int)route[(unsigned int)(4 + cta_words) + n_tile] -
             n_tile * 8;
-        float limit = clamp[expert];
+        float limit = clamp_limit;
         float neg_limit = -limit;
         mbarrier_wait(mma_full_addr + (acc_stage) * 8, _phase_mma_full);
         asm volatile("tcgen05.fence::after_thread_sync;");
@@ -678,7 +701,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (elect_sync()) {
           mbarrier_arrive(mma_free_addr + (acc_stage) * 8);
         }
-        float u = _tmem_load_0[0];
+        float u = _tmem_load_0[2];
         float cu = u;
         if (u > limit) {
           cu = limit;
@@ -686,7 +709,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (u < neg_limit) {
           cu = neg_limit;
         }
-        float g = _tmem_load_0[2];
+        float g = _tmem_load_0[0];
         float cg = g;
         if (g > limit) {
           cg = limit;
@@ -694,7 +717,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (g < neg_max) {
           cg = neg_max;
         }
-        float u_0 = _tmem_load_0[1];
+        float u_0 = _tmem_load_0[3];
         float cu_1 = u_0;
         if (u_0 > limit) {
           cu_1 = limit;
@@ -702,7 +725,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (u_0 < neg_limit) {
           cu_1 = neg_limit;
         }
-        float g_2 = _tmem_load_0[3];
+        float g_2 = _tmem_load_0[1];
         float cg_3 = g_2;
         if (g_2 > limit) {
           cg_3 = limit;
@@ -772,7 +795,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
             : "=l"(*(unsigned long long *)&_mul_f32x2_3)
             : "l"(*(const unsigned long long *)&_packed_fma_f32x2_0),
               "l"(*(const unsigned long long *)&_mul_f32x2_2));
-        float u_4 = _tmem_load_1[0];
+        float u_4 = _tmem_load_1[2];
         float cu_5 = u_4;
         if (u_4 > limit) {
           cu_5 = limit;
@@ -780,7 +803,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (u_4 < neg_limit) {
           cu_5 = neg_limit;
         }
-        float g_6 = _tmem_load_1[2];
+        float g_6 = _tmem_load_1[0];
         float cg_7 = g_6;
         if (g_6 > limit) {
           cg_7 = limit;
@@ -788,7 +811,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (g_6 < neg_max) {
           cg_7 = neg_max;
         }
-        float u_8 = _tmem_load_1[1];
+        float u_8 = _tmem_load_1[3];
         float cu_9 = u_8;
         if (u_8 > limit) {
           cu_9 = limit;
@@ -796,7 +819,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (u_8 < neg_limit) {
           cu_9 = neg_limit;
         }
-        float g_10 = _tmem_load_1[3];
+        float g_10 = _tmem_load_1[1];
         float cg_11 = g_10;
         if (g_10 > limit) {
           cg_11 = limit;
@@ -1248,7 +1271,8 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         int routed = 0;
         if (row_1 < valid_rows_1) {
           routed = route[(unsigned int)(4 + 2 * cta_words) + n_tile_2 * 8 +
-                         (unsigned int)row_1];
+                         (unsigned int)row_1] /
+                   top_k;
         }
 #pragma unroll 1
         for (int iter_k = 0; iter_k < 10; iter_k++) {
@@ -1364,7 +1388,8 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         int routed_1 = 0;
         if (sf_row < valid_rows_2) {
           routed_1 = route[(unsigned int)(4 + 2 * cta_words) + n_tile_3 * 8 +
-                           (unsigned int)sf_row];
+                           (unsigned int)sf_row] /
+                     top_k;
         }
 #pragma unroll 1
         for (int iter_k_1 = 0; iter_k_1 < 10; iter_k_1++) {
@@ -1482,15 +1507,17 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         for (int iter_k_2 = 0; iter_k_2 < 10; iter_k_2++) {
           mbarrier_wait(k_done_addr + (stage_3) * 8, _phase_k_done_2);
           if (elect_sync()) {
-            for (int half = 0; half < 2; half++) {
-              asm volatile("cp.async.bulk.tensor.4d.shared::cta.global."
+            // One 128-K chunk per load: box {128, 8, 2, 2, 4} lands the 128 rows
+            // of output columns [64 m, 64 m + 64) in upstream's lane order.
+            for (int chunk = 0; chunk < 4; chunk++) {
+              asm volatile("cp.async.bulk.tensor.5d.shared::cta.global."
                            "mbarrier::complete_tx::bytes.L2::cache_hint"
-                           " [%0], [%1, {%2, %3, %4, %5}], [%6], %7;" ::"r"(
+                           " [%0], [%1, {%2, %3, %4, %5, %6}], [%7], %8;" ::"r"(
                                smem_a_addr + stage_3 * 65536 +
-                               (unsigned int)(half * 32768)),
-                           "l"((&A)), "r"(0), "r"(m_tile_4 * 128),
-                           "r"(iter_k_2 * 4 + half * 2), "r"(expert_1),
-                           "r"(a_full_addr + (stage_3) * 8),
+                               (unsigned int)(chunk * 16384)),
+                           "l"((&A)), "r"((iter_k_2 * 4 + chunk) * 128),
+                           "r"(expert_1 * 576 + (int)m_tile_4 * 32), "r"(0),
+                           "r"(0), "r"(0), "r"(a_full_addr + (stage_3) * 8),
                            "l"(0x12F0000000000000ULL)
                            : "memory");
             }
@@ -1578,7 +1605,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (n_tile_5 >= (unsigned int)route[1]) {
           break;
         }
-        int row_tile = (unsigned int)(route[4 + n_tile_5] * 10) + m_tile_5;
+        int row_tile = (unsigned int)(route[4 + n_tile_5] * 9) + m_tile_5;
 #pragma unroll 1
         for (int iter_k_3 = 0; iter_k_3 < 10; iter_k_3++) {
           mbarrier_wait(sfa_free_addr + (stage_4) * 8, _phase_sfa_free);
@@ -1679,6 +1706,38 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         for (int _iter_k_1 = 0; _iter_k_1 < 10; _iter_k_1++) {
           mbarrier_wait(sfa_full_addr + (stage_5) * 8, _phase_sfa_full);
           mbarrier_wait(k_done_addr + (stage_5) * 8, _phase_k_done_3);
+          // EvoServe's slab row s (s < 64: w1 column s, else w3 column s - 64)
+          // to the A tile's row 32 w + 16 p + 8 h + j (column 16 w + 2 j + p of
+          // w1 at h = 0, w3 at h = 1), in place: a row's 4 scale bytes of one
+          // atom are one word, at (row % 32) * 16 + (row / 32) * 4. Lane l
+          // gathers the 4 words of atom line l, then writes the line.
+          {
+            const int line_p = lane >> 4;
+            const int line_h = (lane >> 3) & 1;
+            const int line_j = lane & 7;
+#pragma unroll
+            for (int atom = 0; atom < 4; atom++) {
+              const unsigned int atom_addr =
+                  smem_sfa_addr + stage_5 * 2048 + (unsigned int)(atom * 512);
+              unsigned int line[4];
+#pragma unroll
+              for (int w = 0; w < 4; w++) {
+                const int s = line_h * 64 + 16 * w + 2 * line_j + line_p;
+                asm volatile("ld.shared.b32 %0, [%1];"
+                             : "=r"(line[w])
+                             : "r"(atom_addr + (unsigned int)((s % 32) * 16 +
+                                                              (s / 32) * 4)));
+              }
+              __syncwarp();
+              asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};" ::"r"(
+                               atom_addr + (unsigned int)(lane * 16)),
+                           "r"(line[0]), "r"(line[1]), "r"(line[2]),
+                           "r"(line[3])
+                           : "memory");
+            }
+            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+            __syncwarp();
+          }
           asm volatile("tcgen05.fence::after_thread_sync;");
           if (elect_sync()) {
             for (int group_1 = 0; group_1 < 4; group_1++) {
@@ -2213,5 +2272,6 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
                      tmem_addr_storage[0]),
                  "r"(128));
   }
+#endif  // __CUDA_ARCH_FEAT_SM100_ALL
 }
 }

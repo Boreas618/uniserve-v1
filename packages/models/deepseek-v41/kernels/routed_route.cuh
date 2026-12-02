@@ -3,6 +3,13 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // All rights reserved.
 //
+// Adapted from sgl-nvidia-mega deepseek_v41/sm103/moe/src/route.cuh@c77ff2e.
+// EvoServe's ABI: the top-k ids are read from EvoServe's routes ([rows,
+// ids_stride] I32, the ids in the first top_k words of a row), and a padded
+// row's record word holds the slot (row * top_k + k) instead of the row, so
+// GEMM2 can store each slot's product as that route's row; GEMM1 derives the
+// token as slot / top_k. The balanced-dealing mode is not part of this copy.
+//
 // Routing record of the DeepSeek-V4.1 low-batch routed-expert GEMMs
 // (routed_expert_gemm.py), built by the route kernels (route.cu,
 // route_wide.cu). The top-k expert ids of up to eight rows become the
@@ -22,7 +29,7 @@
 //       [2, 4)                    zero
 //       [4, 4 + C)                CTA -> local expert
 //       [4 + C, 4 + 2C)           CTA -> row limit min((c + 1) * 8, first +
-//       count) [4 + 2C, 4 + 2C + 8 M)    padded row -> token (GEMM1 only)
+//       count) [4 + 2C, 4 + 2C + 8 M)    padded row -> slot row * top_k + k
 //     where M = MaxCtas (the launch's CTA count in the token dimension) and C
 //     is M rounded up to a multiple of four.
 //
@@ -35,14 +42,6 @@
 //
 // `barrier` (may be null): bit 31 flips once per record; the GEMMs here do not
 // read it.
-//
-// Balanced dealing (slot moe_balanced; expert_offset < 0, group = -1 -
-// expert_offset): the rank holds all the router's experts, and the step's
-// distinct experts, in id order, are dealt to two expert-parallel groups in turn
-// (the k-th to group k % 2), so each group serves half of them, up to one,
-// whatever the routing (the rule of muLLM's balanced groups). The
-// rank keeps its group's experts: its CTAs are those experts in id order, the
-// record names them by global id, and the other group's slots get -1.
 
 namespace route {
 
@@ -92,6 +91,7 @@ __device__ __forceinline__ void Zero(int *__restrict__ record, int rows,
 // once); threads >= rows * top_k return early after that. Needs threads >= rows
 // * top_k. experts: a multiple of 32, at most kMaxExperts; rows <= 8.
 __device__ __forceinline__ void Build(Scratch &scratch, const int *ids,
+                                      int ids_stride,
                                       int *__restrict__ permuted,
                                       int *__restrict__ record,
                                       unsigned int *barrier, int rows,
@@ -104,12 +104,10 @@ __device__ __forceinline__ void Build(Scratch &scratch, const int *ids,
   const int token_offset = 4 + 2 * cta_words;
   if (thread == 0 && barrier != nullptr)
     atomicXor(barrier, 0x80000000U);
-  const bool deal = expert_offset < 0;
-  const int group = deal ? -1 - expert_offset : 0;
   const int row = thread / top_k;
   int expert = -1;
   if (thread < slots) {
-    expert = ids[thread] - (deal ? 0 : expert_offset);
+    expert = ids[row * ids_stride + thread % top_k] - expert_offset;
     if (expert < 0 || expert >= experts)
       expert = -1;
   }
@@ -132,13 +130,6 @@ __device__ __forceinline__ void Build(Scratch &scratch, const int *ids,
   if (expert >= 0)
     base_cta +=
         __popc(scratch.present[expert >> 5] & ((1U << (expert & 31)) - 1U));
-  if (deal) {
-    // base_cta is the expert's deal rank; the group keeps ranks group, group + 2, ...
-    if (expert >= 0 && (base_cta & 1) != group)
-      expert = -1;
-    base_cta = (base_cta + 1 - group) >> 1;
-    total_ctas = (total_ctas + 1 - group) >> 1;
-  }
   if (thread == 0) {
     record[0] = total_ctas * kTile;
     record[1] = total_ctas;
@@ -152,7 +143,7 @@ __device__ __forceinline__ void Build(Scratch &scratch, const int *ids,
   const int rank = __popc(chosen_by & ((1U << row) - 1U));
   const int base_row = base_cta * kTile;
   permuted[thread] = base_row + rank;
-  record[token_offset + base_row + rank] = row;
+  record[token_offset + base_row + rank] = thread;
   if (rank == 0) {
     record[4 + base_cta] = expert;
     record[limit_offset + base_cta] =

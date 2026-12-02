@@ -39,6 +39,24 @@ const MOE_SHARED_UP_SM100: Source = Source::Cuda {
     module: "moe_shared_up_sm100_build",
 };
 
+/// The low-batch routed-expert chain adapted from sgl-nvidia-mega (route kernel, GEMM1 and the
+/// pipelined GEMM2 at 96 registers) and its host launcher ([`RoutedExperts`]).
+const ROUTED_MOE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("routed_moe_build.py", "routed_moe_build.py"),
+        evoserve::kernel_file!("routed_moe_sm100.cu", "routed_moe_sm100.cu"),
+        evoserve::kernel_file!("routed_route.cuh", "routed_route.cuh"),
+        evoserve::kernel_file!("routed_route.cu", "routed_route.cu"),
+        evoserve::kernel_file!("routed_route_wide.cu", "routed_route_wide.cu"),
+        evoserve::kernel_file!("routed_gemm1.cu", "routed_gemm1.cu"),
+        evoserve::kernel_file!("routed_gemm2_pipe.cu", "routed_gemm2_pipe.cu"),
+    ],
+    module: "routed_moe_build",
+};
+
+/// The most tokens [`RoutedExperts`] serves: the 8-row-tile GEMMs' bound upstream serves them at.
+pub const ROUTED_MAX_TOKENS: usize = 48;
+
 /// Compiles and launches one cubin from [`MOE_SM100`] over `grid`.
 fn launch_moe_cuda(
     constants: &[Constant],
@@ -535,6 +553,103 @@ fn launch_sm100_expert_down(
     compute::launch(&module, Grid::linear(1), &mut args)
 }
 
+operator! {
+    /// The routed experts of up to [`ROUTED_MAX_TOKENS`] tokens in 8-row tiles, as
+    /// sgl-nvidia-mega's low-batch chain computes them: a route kernel groups `routes`' slots
+    /// (from expert `first` on) by expert into 8-row tiles; GEMM1 computes each tile's
+    /// `x · w13ᵀ` from the MXFP8 `(codes, scales)` `[tokens, depth]` and FP4 `up_gate` (with
+    /// `up_scale` as `moe::up_gate_scales` packs it) and quantizes the clamped SwiGLU (`limit`) to
+    /// MXFP8; GEMM2 computes `h · downᵀ` (`down_scale` in the checkpoint's row order) and stores
+    /// each route's `w · bf16(row)` (its weight from `routes`) as FP32 into `out` `[tokens · top,
+    /// width]` (route `token · top + k`), which [`RoutedSum`](crate::hyper::RoutedSum) adds onto
+    /// the shared expert's output in route order.
+    RoutedExperts, RoutedExpertsArgs = "routed_experts" {
+        codes: read,
+        scales: read,
+        routes: read,
+        up_gate: read,
+        up_scale: read,
+        down: read,
+        down_scale: read,
+        first: integer,
+        limit: float,
+        out: write,
+    }
+}
+
+/// Whether [`RoutedExperts`] serves `tokens` tokens of this expert layout: `sm_100a`, hidden
+/// 5120, a 576-wide intermediate slice, the packed up/gate scales, at most 384 held experts in
+/// whole warps of 32, and at most [`ROUTED_MAX_TOKENS`] tokens of at most 8 experts each.
+pub fn supports_routed_experts(
+    tokens: usize,
+    top: usize,
+    held: usize,
+    hidden: usize,
+    intermediate: usize,
+    packed_scales: bool,
+) -> bool {
+    is_sm100().unwrap_or(false)
+        && (1..=ROUTED_MAX_TOKENS).contains(&tokens)
+        && (1..=8).contains(&top)
+        && hidden == 5120
+        && intermediate == 576
+        && packed_scales
+        && held.is_multiple_of(32)
+        && (32..=384).contains(&held)
+}
+
+struct RoutedExpertsKernel;
+
+impl Kernel<RoutedExperts> for RoutedExpertsKernel {
+    fn launch(&self, a: RoutedExpertsArgs<'_>) -> Result<()> {
+        let tokens = a.codes.len();
+        let top = a.routes.width() / 2;
+        let held = a.up_gate.len();
+        let (hidden, intermediate) = (a.codes.width(), a.down.width() * 2);
+        if tokens == 0 {
+            return Ok(());
+        }
+        let packed = a.up_scale.shape().len() == 4;
+        if !supports_routed_experts(tokens, top, held, hidden, intermediate, packed) {
+            return Err(Error::new(format!(
+                "routed_experts: no 8-row-tile chain for {tokens} tokens of top {top} over                  {held} experts, hidden {hidden}, intermediate {intermediate}"
+            )));
+        }
+
+        // The chain's scratch, sized by the most 8-row tiles any routing of the slots makes.
+        let slots = tokens * top;
+        let filled = slots.min(held);
+        let ctas = filled + (slots - filled) / 8;
+        let words = ctas.next_multiple_of(4);
+        let mut record = Tensor::temporary(&[4 + 2 * words + 8 * ctas], DType::I32);
+        let mut permuted = Tensor::temporary(&[slots], DType::I32);
+        let mut h = Tensor::temporary(&[8 * ctas, 640], DType::Fp8);
+        let mut h_scales = Tensor::temporary(&[(8 * ctas).next_multiple_of(128) * 20], DType::U8);
+
+        let module = compute::module(ROUTED_MOE, &[("kernel", Value::Text("routed_experts"))])?;
+        let mut args = [
+            Arg::Read(a.codes),
+            Arg::Read(a.scales),
+            Arg::Read(a.routes),
+            Arg::Read(a.up_gate),
+            Arg::Read(a.up_scale),
+            Arg::Read(a.down),
+            Arg::Read(a.down_scale),
+            Arg::Write(&mut record),
+            Arg::Write(&mut permuted),
+            Arg::Write(&mut h),
+            Arg::Write(&mut h_scales),
+            Arg::Write(a.out),
+            Arg::from(tokens),
+            Arg::from(top),
+            Arg::from(held),
+            Arg::from(a.first),
+            Arg::from(i64::from(a.limit.to_bits())),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut args)
+    }
+}
+
 struct ExpertUpKernel;
 
 impl Kernel<ExpertUp> for ExpertUpKernel {
@@ -1012,6 +1127,7 @@ pub(super) fn register() {
     register::kernel::<ExpertUp>("", ExpertUpKernel);
     register::kernel::<ExpertDown>("", ExpertDownKernel);
     register::kernel::<ExpertDownAccum>("", ExpertDownAccumKernel);
+    register::kernel::<RoutedExperts>("", RoutedExpertsKernel);
     register::kernel::<CombineRoutes>("", CombineRoutesKernel);
     register::kernel::<SharedUpSwigluQuant>("", SharedUpSwigluQuantKernel);
     register::kernel::<SharedDownCombine>("", SharedDownCombineKernel);

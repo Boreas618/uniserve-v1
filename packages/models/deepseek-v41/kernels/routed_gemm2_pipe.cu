@@ -3,6 +3,27 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES.
 // All rights reserved.
 //
+// Adapted from sgl-nvidia-mega deepseek_v41/sm103/moe/src/gemm2_pipe.cu@c77ff2e,
+// built as upstream's register pool (slot gemm2_reg_pool: __maxnreg__(96) in
+// place of __launch_bounds__(512, 1)), for EvoServe's weights and routes; the
+// pipeline, tiling, warp roles, prelude and launch shape are upstream's.
+// EvoServe's ABI:
+//   * A: EvoServe's w2 [E, 5120, 288 B] (576-wide rows, natural row order). K
+//     [0, 512) loads through a 2-D map {512, E * 5120} (row stride 288 B), one
+//     128-K chunk per load; K [512, 640) through a 2-D map at byte 256 of each
+//     row, {128, E * 5120 - 1}, whose upper 64 values are the next row's first
+//     ones and meet the intermediate's zero padding (columns 576..639, GEMM1).
+//     The tensor's last row lies past that map, so the tile holding it loads
+//     the map's 127 rows and its loader writes the last row's 64 values itself.
+//   * SFA: EvoServe's raw w2 scales [E, 5120, 18] (UE8M0, row order). An idle
+//     warp of upstream's (the scale role) stages each K stage's 128x4 atoms
+//     from them in shared memory (padding blocks 18 and 19 with 127) and
+//     arrives on the stage's full barrier with the two loaders.
+//   * Y: each valid row's product, rounded to BF16 as upstream rounds it, times
+//     the route's weight (FlashInfer's finalize term), stored as FP32 into
+//     route row `slot` (the record's slot word) of EvoServe's [tokens * top_k,
+//     5120] rows; natural row order, so a lane's four rows are hidden0 + 8 i.
+//
 // DeepSeek-V4.1 low-batch routed-expert GEMM2, reference-pipeline build with the
 // prelude: the same rows = h W2^T (BF16) per routed expert, 128 x 8 tiles, 5-stage
 // weight ring streamed before the grid wait, as gemm2.cu, bit for bit. gemm2_pipe.cu
@@ -392,6 +413,17 @@ __device__ __forceinline__ uint64_t make_smem_desc(int addr) {
 }
 
 
+// A 2-D TMA load with upstream's weight-stream L2 cache hint.
+__device__ __forceinline__ void tma_2d_gmem2smem_weights(
+    int dst, const void *tmap_ptr, int x, int y, int mbar_addr) {
+    asm volatile(
+        "cp.async.bulk.tensor.2d.shared::cta.global"
+        ".mbarrier::complete_tx::bytes.L2::cache_hint"
+        " [%0], [%1, {%2, %3}], [%4], %5;"
+        :: "r"(dst), "l"(tmap_ptr), "r"(x), "r"(y),
+           "r"(mbar_addr), "l"(0x12F0000000000000ULL) : "memory");
+}
+
 __device__ __forceinline__ void tma_2d_gmem2smem(
     int dst, const void *tmap_ptr, int x, int y, int mbar_addr) {
     asm volatile(
@@ -462,9 +494,12 @@ __device__ __forceinline__ unsigned int __as_u32(int v) {
 
 extern "C" {
 
-__global__ __launch_bounds__(512, 1) void
-dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_constant__ CUtensorMap SFA, const __grid_constant__ CUtensorMap H, uint8_t* __restrict__ HS, int* route, unsigned int* __restrict__ Y, int cta_words)
+__global__ __maxnreg__(96) void
+dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_constant__ CUtensorMap A_tail, const uint8_t* __restrict__ A_weights, const uint8_t* __restrict__ SFA, const __grid_constant__ CUtensorMap H, uint8_t* __restrict__ HS, int* route, float* __restrict__ Y, const int* __restrict__ routes, int top_k, int experts, int cta_words)
 {
+  // nvcc's sm_100a build also emits compute_100 PTX, which has no tcgen05: the body is the
+  // architecture-specific target's alone.
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
     const int lane = tid % 32;
@@ -483,6 +518,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     #define throttle_full_addr (mbar_base + 160)
     #define throttle_empty_addr (mbar_base + 184)
     #define drain_full_addr (mbar_base + 208)
+    #define last_full_addr (mbar_base + 224)
 
     const int bid = blockIdx.x;
     const int num_bids = gridDim.x;
@@ -503,7 +539,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     unsigned int* drain_response = reinterpret_cast<unsigned int*>(smem_raw + 182832);
     const int drain_response_addr = smem + 182832;
     if (warp == 11) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A))) : "memory"); }
-    if (warp == 12) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&SFA))) : "memory"); }
+    if (warp == 12) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A_tail))) : "memory"); }
     if (warp == 8) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&H))) : "memory"); }
     int prelude_ctas = route[1];
     unsigned int prelude_token = blockIdx.y;
@@ -517,12 +553,12 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
         uint32_t leader = elect_sync();
         if (leader) {
             // --- pipeline 'k_pipe' ---
-            // ab_full: 5 barriers, init_count=2
-            mbarrier_init(smem + 0, 2);
-            mbarrier_init(smem + 8, 2);
-            mbarrier_init(smem + 16, 2);
-            mbarrier_init(smem + 24, 2);
-            mbarrier_init(smem + 32, 2);
+            // ab_full: 5 barriers, init_count=3 (A loader, intermediate loader, scale role)
+            mbarrier_init(smem + 0, 3);
+            mbarrier_init(smem + 8, 3);
+            mbarrier_init(smem + 16, 3);
+            mbarrier_init(smem + 24, 3);
+            mbarrier_init(smem + 32, 3);
             // k_done: 5 barriers, init_count=1
             mbarrier_init(smem + 40, 1);
             mbarrier_init(smem + 48, 1);
@@ -541,10 +577,10 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             mbarrier_init(smem + 112, 1);
             mbarrier_init(smem + 120, 1);
             mbarrier_init(smem + 128, 1);
-            // work_empty: 3 barriers, init_count=256
-            mbarrier_init(smem + 136, 256);
-            mbarrier_init(smem + 144, 256);
-            mbarrier_init(smem + 152, 256);
+            // work_empty: 3 barriers, init_count=288 (the scale role's warp too)
+            mbarrier_init(smem + 136, 288);
+            mbarrier_init(smem + 144, 288);
+            mbarrier_init(smem + 152, 288);
             // --- pipeline 'throttle_pipe' ---
             // throttle_full: 3 barriers, init_count=32
             mbarrier_init(smem + 160, 32);
@@ -557,6 +593,8 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             // --- pipeline 'drain_pipe' ---
             // drain_full: 1 barriers, init_count=1
             mbarrier_init(smem + 208, 1);
+            // last_full: the A loader's private barrier for the tile holding w2's last row
+            mbarrier_init(smem + 224, 1);
             asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
         }
     }
@@ -599,7 +637,9 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             unsigned int work_stage = 0;
             unsigned int m_tile = blockIdx.x;
             unsigned int n_tile = blockIdx.y;
-            int hidden0 = warp_0 * 32 + lane_1 / 4 * 4;
+            // natural w2 row order: this lane's TMEM rows are hidden0 + {0, 8} (load 0)
+            // and hidden0 + {16, 24} (load 1)
+            int hidden0 = warp_0 * 32 + lane_1 / 4;
             int token0 = lane_1 % 4 * 2;
             unsigned int _phase_mma_full = 0;
             unsigned int _phase_work_full = 0;
@@ -634,21 +674,31 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
                 if (elect_sync()) {
                     mbarrier_arrive(mma_free_addr + (acc_stage) * 8);
                 }
+                // FlashInfer's finalize term of a route, w * float(bf16(row)), into the
+                // route's FP32 row (the record's slot word)
                 int row = token0;
                 if (row < valid_rows) {
-                    int word = ((n_tile * 8 + (unsigned int)row) * 5120 + m_tile * 128 + (unsigned int)hidden0) / 2;
+                    int slot = route[(unsigned int)(4 + 2 * cta_words) + n_tile * 8 + (unsigned int)row];
+                    float weight = __int_as_float(routes[(slot / top_k) * (2 * top_k) + top_k + slot % top_k]);
+                    float* out = Y + (size_t)slot * 5120 + m_tile * 128 + (unsigned int)hidden0;
                     __nv_bfloat162 _bf16x2_0 = __float22bfloat162_rn(make_float2(_tmem_load_0[0], _tmem_load_0[2]));
-                    Y[word] = __as_u32(_bf16x2_0);
                     __nv_bfloat162 _bf16x2_1 = __float22bfloat162_rn(make_float2(_tmem_load_1[0], _tmem_load_1[2]));
-                    Y[word + 1] = __as_u32(_bf16x2_1);
+                    out[0] = __low2float(_bf16x2_0) * weight;
+                    out[8] = __high2float(_bf16x2_0) * weight;
+                    out[16] = __low2float(_bf16x2_1) * weight;
+                    out[24] = __high2float(_bf16x2_1) * weight;
                 }
                 int row_0 = token0 + 1;
                 if (row_0 < valid_rows) {
-                    int word_1 = ((n_tile * 8 + (unsigned int)row_0) * 5120 + m_tile * 128 + (unsigned int)hidden0) / 2;
+                    int slot_1 = route[(unsigned int)(4 + 2 * cta_words) + n_tile * 8 + (unsigned int)row_0];
+                    float weight_1 = __int_as_float(routes[(slot_1 / top_k) * (2 * top_k) + top_k + slot_1 % top_k]);
+                    float* out_1 = Y + (size_t)slot_1 * 5120 + m_tile * 128 + (unsigned int)hidden0;
                     __nv_bfloat162 _bf16x2_2 = __float22bfloat162_rn(make_float2(_tmem_load_0[1], _tmem_load_0[3]));
-                    Y[word_1] = __as_u32(_bf16x2_2);
                     __nv_bfloat162 _bf16x2_3 = __float22bfloat162_rn(make_float2(_tmem_load_1[1], _tmem_load_1[3]));
-                    Y[word_1 + 1] = __as_u32(_bf16x2_3);
+                    out_1[0] = __low2float(_bf16x2_2) * weight_1;
+                    out_1[8] = __high2float(_bf16x2_2) * weight_1;
+                    out_1[16] = __low2float(_bf16x2_3) * weight_1;
+                    out_1[24] = __high2float(_bf16x2_3) * weight_1;
                 }
                 acc_stage += 1;
                 if (acc_stage == 2) { acc_stage = 0; _phase_mma_full ^= 1; }
@@ -706,8 +756,114 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
         }
     }
     // ---- Role: idle ----
-    if (warp == 4 || warp == 5 || warp == 6 || warp == 7 || warp == 9 || warp == 10 || warp == 12 || warp == 13) {
+    if (warp == 4 || warp == 5 || warp == 6 || warp == 7 || warp == 9 || warp == 10 || warp == 13) {
         // idle — no tasks assigned
+    }
+    // ---- Role: scale (EvoServe's raw w2 scales to the 128x4 atoms of each K stage) ----
+    // Row r of a tile (r = lane + 32 q) has 18 scale bytes at SFA + (w_row + r) * 18; atom c
+    // (128-K chunk c) holds its bytes 4c..4c+3 as one word at line r % 32, word r / 32. A stage's
+    // atoms are written after its k_done (the MMA that last read them retired) and published to
+    // the async proxy before the warp's arrival on the stage's full barrier. Like the A loader
+    // it reads only weights and the record's expert words, so it runs ahead of the grid wait.
+    if (warp == 12) {
+        { // scale_main
+            unsigned int stage_s = 0;
+            unsigned int work_stage_s = 0;
+            unsigned int m_tile_s = blockIdx.x;
+            unsigned int n_tile_s = blockIdx.y;
+            unsigned int _phase_k_done_s = 1;
+            unsigned int _phase_work_full_s = 0;
+            #pragma unroll 1
+            for (unsigned int _unit_s = 0; _unit_s < 11520; _unit_s++) {
+                if (n_tile_s >= (unsigned int)prelude_ctas) {
+                    break;
+                }
+                int expert_s = prelude_expert;
+                if (n_tile_s != prelude_token) {
+                    expert_s = route[4 + n_tile_s];
+                }
+                const uint8_t* rows_s = SFA + ((size_t)expert_s * 5120 + m_tile_s * 128 + (unsigned int)lane) * 18;
+                #pragma unroll 1
+                for (int k_stage = 0; k_stage < 3; k_stage++) {
+                    // two chunks per stage, one (chunk 4: blocks 16, 17 and two 127 pads) in the last
+                    uint32_t atom0[4];
+                    uint32_t atom1[4];
+                    #pragma unroll
+                    for (int q = 0; q < 4; q++) {
+                        const uint16_t* row = reinterpret_cast<const uint16_t*>(rows_s + q * 32 * 18 + k_stage * 8);
+                        if (k_stage < 2) {
+                            atom0[q] = (uint32_t)__ldg(row) | ((uint32_t)__ldg(row + 1) << 16);
+                            atom1[q] = (uint32_t)__ldg(row + 2) | ((uint32_t)__ldg(row + 3) << 16);
+                        } else {
+                            atom0[q] = (uint32_t)__ldg(row) | 0x7F7F0000u;
+                            atom1[q] = 0u;
+                        }
+                    }
+                    mbarrier_wait(k_done_addr + (stage_s) * 8, _phase_k_done_s);
+                    asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};"
+                        :: "r"(smem_sfa_addr + stage_s * 1024 + (unsigned int)(lane * 16)),
+                           "r"(atom0[0]), "r"(atom0[1]), "r"(atom0[2]), "r"(atom0[3]) : "memory");
+                    if (k_stage < 2) {
+                        asm volatile("st.shared.v4.b32 [%0], {%1, %2, %3, %4};"
+                            :: "r"(smem_sfa_addr + stage_s * 1024 + 512 + (unsigned int)(lane * 16)),
+                               "r"(atom1[0]), "r"(atom1[1]), "r"(atom1[2]), "r"(atom1[3]) : "memory");
+                    }
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncwarp();
+                    if (elect_sync()) {
+                        mbarrier_arrive(ab_full_addr + (stage_s) * 8);
+                    }
+                    stage_s += 1;
+                    if (stage_s == 5) { stage_s = 0; _phase_k_done_s ^= 1; }
+                }
+                mbarrier_wait(work_full_addr + (work_stage_s) * 8, _phase_work_full_s);
+                uint32_t _clc_valid_s = 0;
+                asm volatile(
+                    "{\n\t"
+                    ".reg .pred p1;\n\t"
+                    ".reg .b128 clc_r;\n\t"
+                    "ld.shared.b128 clc_r, [%1];\n\t"
+                    "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p1, clc_r;\n\t"
+                    "selp.u32 %0, 1, 0, p1;\n\t"
+                    "}\n"
+                    : "=r"(_clc_valid_s)
+                    : "r"(work_response_addr + work_stage_s * 16 + 0 * 16)
+                    : "memory");
+                uint32_t _clc_ctaid_sx = 0;
+                asm volatile(
+                    "{\n\t"
+                    ".reg .pred p1;\n\t"
+                    ".reg .b128 clc_r;\n\t"
+                    "ld.shared.b128 clc_r, [%1];\n\t"
+                    "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p1, clc_r;\n\t"
+                    "@p1 clusterlaunchcontrol.query_cancel.get_first_ctaid::x.b32.b128 %0, clc_r;\n\t"
+                    "}\n"
+                    : "=r"(_clc_ctaid_sx)
+                    : "r"(work_response_addr + work_stage_s * 16 + 0 * 16)
+                    : "memory");
+                uint32_t _clc_ctaid_sy = 0;
+                asm volatile(
+                    "{\n\t"
+                    ".reg .pred p1;\n\t"
+                    ".reg .b128 clc_r;\n\t"
+                    "ld.shared.b128 clc_r, [%1];\n\t"
+                    "clusterlaunchcontrol.query_cancel.is_canceled.pred.b128 p1, clc_r;\n\t"
+                    "@p1 clusterlaunchcontrol.query_cancel.get_first_ctaid::y.b32.b128 %0, clc_r;\n\t"
+                    "}\n"
+                    : "=r"(_clc_ctaid_sy)
+                    : "r"(work_response_addr + work_stage_s * 16 + 0 * 16)
+                    : "memory");
+                asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                mbarrier_arrive(work_empty_addr + (work_stage_s) * 8);
+                work_stage_s += 1;
+                if (work_stage_s == 3) { work_stage_s = 0; _phase_work_full_s ^= 1; }
+                m_tile_s = _clc_ctaid_sx;
+                n_tile_s = _clc_ctaid_sy;
+                if (_clc_valid_s == 0) {
+                    break;
+                }
+            }
+        }
     }
     // ---- Role: load_b ----
     if (warp == 8) {
@@ -880,6 +1036,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             unsigned int _phase_throttle_empty = 1;
             unsigned int _phase_k_done_1 = 1;
             unsigned int _phase_work_full_2 = 0;
+            unsigned int _phase_last_full = 0;
             #pragma unroll 1
             for (unsigned int _unit_2 = 0; _unit_2 < 11520; _unit_2++) {
                 if (n_tile_2 >= (unsigned int)prelude_ctas) {
@@ -890,68 +1047,52 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
                     got_2 = route[4 + n_tile_2];
                 }
                 int expert = got_2;
+                int w_row = expert * 5120 + (int)m_tile_2 * 128;
                 mbarrier_wait(throttle_empty_addr + (throttle_stage) * 8, _phase_throttle_empty);
                 mbarrier_arrive(throttle_full_addr + (throttle_stage) * 8);
                 throttle_stage += 1;
                 if (throttle_stage == 3) { throttle_stage = 0; _phase_throttle_empty ^= 1; }
                 mbarrier_wait(k_done_addr + (stage_1) * 8, _phase_k_done_1);
                 if (elect_sync()) {
-                    asm volatile(
-                        "cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                        " [%0], [%1, {%2, %3, %4, %5}], [%6], %7;"
-                        :: "r"(smem_a_addr + stage_1 * 32768), "l"((&A)), "r"(0), "r"(m_tile_2 * 128), "r"(0), "r"(expert),
-                           "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    int row_tile = (unsigned int)(expert * 40) + m_tile_2;
-                    asm volatile(
-                        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                        " [%0], [%1, {%2, %3}], [%4], %5;"
-                        :: "r"(smem_sfa_addr + stage_1 * 1024), "l"((&SFA)), "r"(0), "r"(row_tile * 5 * 2),
-                           "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    asm volatile(
-                        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                        " [%0], [%1, {%2, %3}], [%4], %5;"
-                        :: "r"(smem_sfa_addr + stage_1 * 1024 + 512), "l"((&SFA)), "r"(0), "r"((row_tile * 5 + 1) * 2),
-                           "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    mbarrier_arrive_expect_tx(ab_full_addr + (stage_1) * 8, 17408);
+                    // K [0, 256): two 128-K chunks of w2's 128 rows
+                    tma_2d_gmem2smem_weights(smem_a_addr + stage_1 * 32768, (&A), 0, w_row, ab_full_addr + (stage_1) * 8);
+                    tma_2d_gmem2smem_weights(smem_a_addr + stage_1 * 32768 + 16384, (&A), 128, w_row, ab_full_addr + (stage_1) * 8);
+                    mbarrier_arrive_expect_tx(ab_full_addr + (stage_1) * 8, 16384);
                 }
                 stage_1 += 1;
                 if (stage_1 == 5) { stage_1 = 0; _phase_k_done_1 ^= 1; }
                 mbarrier_wait(k_done_addr + (stage_1) * 8, _phase_k_done_1);
                 if (elect_sync()) {
-                    asm volatile(
-                        "cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                        " [%0], [%1, {%2, %3, %4, %5}], [%6], %7;"
-                        :: "r"(smem_a_addr + stage_1 * 32768), "l"((&A)), "r"(0), "r"(m_tile_2 * 128), "r"(2), "r"(expert),
-                           "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    int row_tile_1 = (unsigned int)(expert * 40) + m_tile_2;
-                    asm volatile(
-                        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                        " [%0], [%1, {%2, %3}], [%4], %5;"
-                        :: "r"(smem_sfa_addr + stage_1 * 1024), "l"((&SFA)), "r"(0), "r"((row_tile_1 * 5 + 2) * 2),
-                           "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    asm volatile(
-                        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                        " [%0], [%1, {%2, %3}], [%4], %5;"
-                        :: "r"(smem_sfa_addr + stage_1 * 1024 + 512), "l"((&SFA)), "r"(0), "r"((row_tile_1 * 5 + 2 + 1) * 2),
-                           "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    mbarrier_arrive_expect_tx(ab_full_addr + (stage_1) * 8, 17408);
+                    // K [256, 512): two 128-K chunks of w2's 128 rows
+                    tma_2d_gmem2smem_weights(smem_a_addr + stage_1 * 32768, (&A), 256, w_row, ab_full_addr + (stage_1) * 8);
+                    tma_2d_gmem2smem_weights(smem_a_addr + stage_1 * 32768 + 16384, (&A), 384, w_row, ab_full_addr + (stage_1) * 8);
+                    mbarrier_arrive_expect_tx(ab_full_addr + (stage_1) * 8, 16384);
                 }
                 stage_1 += 1;
                 if (stage_1 == 5) { stage_1 = 0; _phase_k_done_1 ^= 1; }
                 mbarrier_wait(k_done_addr + (stage_1) * 8, _phase_k_done_1);
                 if (elect_sync()) {
-                    asm volatile(
-                        "cp.async.bulk.tensor.4d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                        " [%0], [%1, {%2, %3, %4, %5}], [%6], %7;"
-                        :: "r"(smem_a_addr + stage_1 * 32768), "l"((&A)), "r"(0), "r"(m_tile_2 * 128), "r"(4), "r"(expert),
-                           "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    int row_tile_2 = (unsigned int)(expert * 40) + m_tile_2;
-                    asm volatile(
-                        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes.L2::cache_hint"
-                        " [%0], [%1, {%2, %3}], [%4], %5;"
-                        :: "r"(smem_sfa_addr + stage_1 * 1024), "l"((&SFA)), "r"(0), "r"((row_tile_2 * 5 + 4) * 2),
-                           "r"(ab_full_addr + (stage_1) * 8), "l"(0x12F0000000000000ULL) : "memory");
-                    mbarrier_arrive_expect_tx(ab_full_addr + (stage_1) * 8, 16896);
+                    // K [512, 640): the tail map's one chunk (values 576..639 meet zero codes)
+                    if (w_row + 128 == experts * 5120) {
+                        // w2's last row lies past the tail map: load its 127 rows, then write
+                        // the last row's values 512..575 (32 bytes) as the 16U4 layout holds
+                        // them (each 16 values: 8 bytes then 8 padding bytes, 128B swizzle)
+                        mbarrier_arrive_expect_tx(last_full_addr, 8192);
+                        tma_2d_gmem2smem_weights(smem_a_addr + stage_1 * 32768, (&A_tail), 0, w_row, last_full_addr);
+                        mbarrier_wait(last_full_addr, _phase_last_full);
+                        _phase_last_full ^= 1;
+                        const uint8_t* last = reinterpret_cast<const uint8_t*>(A_weights) + ((size_t)w_row + 127) * 288 + 256;
+                        for (int c = 0; c < 4; c++) {
+                            uint32_t lo = __ldg(reinterpret_cast<const uint32_t*>(last + c * 8));
+                            uint32_t hi = __ldg(reinterpret_cast<const uint32_t*>(last + c * 8 + 4));
+                            *reinterpret_cast<uint4*>(smem_a + stage_1 * 32768 + 127 * 128 + ((c ^ 7) << 4)) = make_uint4(lo, hi, 0u, 0u);
+                        }
+                        asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                        mbarrier_arrive(ab_full_addr + (stage_1) * 8);
+                    } else {
+                        tma_2d_gmem2smem_weights(smem_a_addr + stage_1 * 32768, (&A_tail), 0, w_row, ab_full_addr + (stage_1) * 8);
+                        mbarrier_arrive_expect_tx(ab_full_addr + (stage_1) * 8, 8192);
+                    }
                 }
                 stage_1 += 1;
                 if (stage_1 == 5) { stage_1 = 0; _phase_k_done_1 ^= 1; }
@@ -1464,6 +1605,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     if (warp == 0) {
         asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;" :: "r"(tmem_addr_storage[0]), "r"(128));
     }
+#endif  // __CUDA_ARCH_FEAT_SM100_ALL
 }
 
 } // extern "C"
