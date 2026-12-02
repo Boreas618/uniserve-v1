@@ -1,6 +1,6 @@
-//! L6 (SD §10; the architecture documentation): the scheduler over a buffer pool whose completions
-//! are delayed, reordered and withheld. Every request ends, with every token it may generate; a
-//! request whose placement the pool withholds is left out of the steps while the others run.
+//! Late completions: the scheduler over a buffer pool whose completions are delayed, reordered and
+//! withheld. Every request ends, with every token it may generate; a request whose placement the
+//! pool withholds is left out of the steps while the others run.
 //!
 //! Each case runs a mixed load of token requests of several lengths under one pace of the buffer
 //! pool, on two groups that prefill in chunks beside the decodes, with or without speculation,

@@ -320,11 +320,11 @@ fn a_request_the_schedule_rejects_ends_rejected_before_any_pick() {
     assert_eq!(harness.failure(), None);
 }
 
-/// A schedule that names a running request's prompt behind the decodes of an earlier request
-/// in every step has both computed on a device that keeps each batch through the step after it,
-/// where the group's queue holds one more batch only: the prompt's chunks run between the
-/// decodes, and its request ends while the earlier one still decodes, rather than waiting for
-/// the earlier request's last token or the starvation bound (SD §3.4, §7.2 "Starvation bound").
+/// A schedule that names a running request's prompt behind the decodes of an earlier request in
+/// every step has both computed on a device that keeps each batch through the step after it, where
+/// the group's queue holds one more batch only: the prompt's chunks run between the decodes, and
+/// its request ends while the earlier one still decodes, rather than waiting for the earlier
+/// request's last token or the starvation bound.
 #[test]
 fn a_prompt_named_behind_pipelined_decodes_is_computed_between_them() {
     let mut harness = Deployment::tokens()
@@ -366,63 +366,4 @@ fn a_prompt_named_behind_pipelined_decodes_is_computed_between_them() {
     assert_eq!(harness.tokens(decoding).len(), 40);
     assert_eq!(harness.tokens(prompt).len(), 2);
     assert_eq!(harness.failure(), None);
-}
-
-/// Benchmarks the real engine scheduler thread (`engine::scheduler::Scheduler::step`) over
-/// `InProcessPool` + real `QueuePair` + built-in wasm `arrival` schedule.
-#[test]
-#[ignore]
-fn bench_engine_scheduler_step_latency() {
-    use std::time::Instant;
-
-    let mut report = std::collections::BTreeMap::new();
-    for &(label, batch, steps) in &[
-        ("engine_sched_b1", 1usize, 500usize),
-        ("engine_sched_b16", 16, 400),
-        ("engine_sched_b64", 64, 300),
-    ] {
-        let mut harness = Deployment::tokens()
-            .slots((batch as u32).max(4))
-            .batch((batch as u32).max(4), (batch as u32 * 8).max(64))
-            .kv_units((batch as u32 * 64).max(256))
-            .build();
-        for i in 1..=(batch as u64) {
-            harness.submit(token(i, 8, steps + 32));
-        }
-        // Warmup prefill + initial decode steps.
-        for _ in 0..20 {
-            harness.step();
-        }
-        let mut samples = Vec::with_capacity(steps);
-        for _ in 0..steps {
-            // Measure just the scheduler thread's own `step()` call (not pool/fake executor).
-            harness.pump_inputs();
-            let t0 = Instant::now();
-            harness.scheduler_step_only();
-            samples.push(t0.elapsed().as_nanos());
-        }
-        samples.sort_unstable();
-        let n = samples.len().max(1);
-        let mean = samples.iter().sum::<u128>() as f64 / n as f64;
-        report.insert(
-            label,
-            serde_json::json!({
-                "batch": batch,
-                "steps": steps,
-                "mean_ns": mean,
-                "p50_ns": samples[n / 2],
-                "p95_ns": samples[(n * 95) / 100],
-                "p99_ns": samples[(n * 99) / 100],
-                "max_ns": *samples.last().unwrap_or(&0),
-            }),
-        );
-    }
-    let json = serde_json::to_string_pretty(&report).unwrap();
-    println!("ENGINE_BENCH_JSON_START\n{json}\nENGINE_BENCH_JSON_END");
-    if let Ok(path) = std::env::var("ENGINE_BENCH_OUT") {
-        if let Some(parent) = std::path::Path::new(&path).parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::write(&path, json).unwrap();
-    }
 }

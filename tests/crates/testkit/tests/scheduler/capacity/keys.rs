@@ -1,11 +1,10 @@
-//! Keys (SD §8.1): the key of every block the scheduler publishes and what an admission and a
-//! request's outputs ask of the buffer pool by key (SD §4.1, §4.3, §4.4). A request commits each
-//! full block of its context once it is computed, at its position and under a key of its own; an
-//! admission pins, by those keys, the deepest cached prefix of its prompt within the reuse limit,
-//! and its prefill starts there; a resumed request's prompt holds the tokens it generated before,
-//! so its admission pins the blocks the request it continues committed. A request's cache policy
-//! decides what it reads and writes, and its isolation key roots a chain that only its own
-//! requests reach.
+//! Keys: the key of every block the scheduler publishes and what an admission and a request's
+//! outputs ask of the buffer pool by key. A request commits each full block of its context once it
+//! is computed, at its position and under a key of its own; an admission pins, by those keys, the
+//! deepest cached prefix of its prompt within the reuse limit, and its prefill starts there; a
+//! resumed request's prompt holds the tokens it generated before, so its admission pins the blocks
+//! the request it continues committed. A request's cache policy decides what it reads and writes,
+//! and its isolation key roots a chain that only its own requests reach.
 //!
 //! The keys are the serving machine's chain digests: equal for equal token prefixes and distinct
 //! otherwise. The cases assert that relation through the `Commit`s and `Pin`s the buffer pool
@@ -92,10 +91,9 @@ fn served(harness: &mut Harness, request: GenerationRequest) -> OwnerId {
     owner
 }
 
-/// A request commits each full block of its context once it is computed: block `k` at position
-/// `k` of class 0 with [`BLOCK`] tokens, each under a key of its own; a request of the same
-/// prompt commits the same keys, and one of another prompt none of them (SD §4.3; §4.4
-/// "Commit").
+/// A request commits each full block of its context once it is computed: block `k` at position `k`
+/// of class 0 with [`BLOCK`] tokens, each under a key of its own; a request of the same prompt
+/// commits the same keys, and one of another prompt none of them.
 #[test]
 fn a_request_commits_each_full_block_under_the_key_of_its_prefix() {
     let mut harness = Deployment::tokens().build();
@@ -124,9 +122,8 @@ fn a_request_commits_each_full_block_under_the_key_of_its_prefix() {
 }
 
 /// An admission pins the blocks of its hit from position 0, at most the reuse limit
-/// `(prompt_len - 1) / block * block`, so that its prefill computes at least its last prompt
-/// token; its prefill starts at the hit, which its scheduling event reports as its cached tokens
-/// (SD §4.3 "Reading"; §4.4 "The hit"; §7.4 "Reuse limit").
+/// `(prompt_len - 1) / block * block`, so that its prefill computes at least its last prompt token;
+/// its prefill starts at the hit, which its scheduling event reports as its cached tokens.
 #[test]
 fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there() {
     let mut harness = Deployment::tokens().build();
@@ -181,10 +178,10 @@ fn an_admission_pins_its_hit_within_the_reuse_limit_and_its_prefill_starts_there
     assert_eq!(cached(&harness, longer), 12);
 }
 
-/// A request that computes a block its group already holds under the same key keeps its own
-/// copy and runs on: its commit hands the block to the pool under that key, which keeps the
-/// group's block (`Duplicate`), and the request decodes to its budget over its own pages, pinning
-/// nothing for the block (SD §4.4 "Commit").
+/// A request that computes a block its group already holds under the same key keeps its own copy
+/// and runs on: its commit hands the block to the pool under that key, which keeps the group's
+/// block (`Duplicate`), and the request decodes to its budget over its own pages, pinning nothing
+/// for the block.
 #[test]
 fn a_request_whose_computed_block_the_group_holds_runs_on_over_its_own_copy() {
     let mut harness = Deployment::tokens().build();
@@ -227,9 +224,8 @@ fn a_request_whose_computed_block_the_group_holds_runs_on_over_its_own_copy() {
     assert_eq!(harness.tokens(same).len(), 6);
 }
 
-/// An isolation key roots a chain of its own: a request of the same prompt without it finds
-/// nothing and computes the prompt, and one with it pins the blocks the first committed (SD
-/// §4.3: `page_root(seed, isolation_key)`).
+/// An isolation key roots a chain of its own: a request of the same prompt without it finds nothing
+/// and computes the prompt, and one with it pins the blocks the first committed.
 #[test]
 fn an_isolation_key_roots_a_chain_only_its_own_requests_reach() {
     let mut harness = Deployment::tokens().build();
@@ -271,8 +267,7 @@ fn an_isolation_key_roots_a_chain_only_its_own_requests_reach() {
 
 /// A request whose cache policy reads nothing pins nothing at its admission and computes its
 /// prompt, though its blocks are cached (what it computes and its group holds under the same keys
-/// its commits map afterwards); one that writes nothing commits nothing over its life (SD §4.3
-/// "Reading", "Writing": `cache.read`, `cache.write`).
+/// its commits map afterwards); one that writes nothing commits nothing over its life.
 #[test]
 fn a_request_that_reads_nothing_pins_nothing_and_one_that_writes_nothing_commits_nothing() {
     let mut harness = Deployment::tokens().build();
@@ -295,10 +290,9 @@ fn a_request_that_reads_nothing_pins_nothing_and_one_that_writes_nothing_commits
 }
 
 /// A deployment that caches no prefixes (`kv_cache.prefix_caching = false`) neither writes nor
-/// reads them, whatever the requests' cache policies say: a request commits no block, and a
-/// request of the same prompt maps no cached prefix and computes its prompt from position 0.
-/// Switched on again, the requests admitted from then on commit their blocks (SD §4.3
-/// "Reading", "Writing").
+/// reads them, whatever the requests' cache policies say: a request commits no block, and a request
+/// of the same prompt maps no cached prefix and computes its prompt from position 0. Switched on
+/// again, the requests admitted from then on commit their blocks.
 #[test]
 fn a_deployment_that_caches_no_prefixes_commits_and_maps_no_block() {
     let mut harness = Deployment::tokens().build();
@@ -324,11 +318,9 @@ fn a_deployment_that_caches_no_prefixes_commits_and_maps_no_block() {
     assert_eq!(commits(&harness, cached_again).len(), 4);
 }
 
-/// A resumed request's prompt holds the tokens it generated before: its admission pins the
-/// blocks the request it continues committed over its prompt and those tokens, its prefill
-/// starts after them, and it generates the rest of its budget (SD §4.3: "the chain of a resumed
-/// request's prompt ... equals the chain over prompt and generated tokens of the request it
-/// continues").
+/// A resumed request's prompt holds the tokens it generated before: its admission pins the blocks
+/// the request it continues committed over its prompt and those tokens, its prefill starts after
+/// them, and it generates the rest of its budget.
 #[test]
 fn a_resumed_request_pins_the_blocks_over_its_generated_tokens_and_continues_its_budget() {
     let mut harness = Deployment::tokens().build();
@@ -364,10 +356,10 @@ fn a_resumed_request_pins_the_blocks_over_its_generated_tokens_and_continues_its
     assert_eq!(harness.tokens(resumed).len(), 14, "it continues its budget");
 }
 
-/// Requests of one prompt that arrive together each compute its blocks, and the commits of all
-/// but the first map the blocks the first published: a map whose blocks are still committing at
-/// the buffer pool waits for those commits, so every request finds the blocks it maps and runs
-/// to its end (SD §4.4 "Commit").
+/// Requests of one prompt that arrive together each compute its blocks, and the commits of all but
+/// the first map the blocks the first published: a map whose blocks are still committing at the
+/// buffer pool waits for those commits, so every request finds the blocks it maps and runs to its
+/// end.
 #[test]
 fn requests_of_one_prompt_arriving_together_map_the_blocks_the_first_commits() {
     let mut harness = Deployment::tokens().build();
@@ -391,11 +383,10 @@ fn requests_of_one_prompt_arriving_together_map_the_blocks_the_first_commits() {
 }
 
 /// A request that reads nothing computes a prompt whose blocks its group holds: each commit maps
-/// the group's block in place of the pages it computed, releasing those pages first (SD §4.3,
-/// §4.4 "Commit"). Its next batch, formed while its prefill ran, reads the prompt's positions
-/// through its slot's table, so it reaches the executor only once the table holds the mapped
-/// blocks (the fake reports a read of a block its slot holds no entry for), and the request
-/// decodes to its budget.
+/// the group's block in place of the pages it computed, releasing those pages first. Its next
+/// batch, formed while its prefill ran, reads the prompt's positions through its slot's table, so
+/// it reaches the executor only once the table holds the mapped blocks (the fake reports a read of
+/// a block its slot holds no entry for), and the request decodes to its budget.
 #[test]
 fn a_batch_formed_across_a_commit_s_map_reads_the_mapped_blocks() {
     let mut harness = Deployment::tokens().build();
@@ -464,9 +455,8 @@ fn read_requests(harness: &Harness, skip: usize) -> Vec<Request> {
 
 /// A request that leaves as migratable commits, in each full-attention and sliding-window class,
 /// its partial last block under its tail key with its token count, after the full blocks it
-/// committed as they filled: each class's full blocks under keys of their own, and its tail under
-/// a key that names no full block and no other class's tail (SD §4.3 "A tail"; §4.4 "Commit";
-/// §3.7 `free`).
+/// committed as they filled: each class's full blocks under keys of their own, and its tail under a
+/// key that names no full block and no other class's tail.
 #[test]
 fn a_migrating_request_commits_its_partial_last_block_of_each_class_under_its_tail_key() {
     let window = ContextPolicy::windowed(8);
@@ -499,10 +489,9 @@ fn a_migrating_request_commits_its_partial_last_block_of_each_class_under_its_ta
     }
 }
 
-/// A resumed request whose hit ends in the partial last block the request it continues
-/// committed as it left clones that block under its tail key, at the position after the blocks
-/// it pins, and continues from it (SD §4.4 "The hit": the hit extends to a partial last block
-/// every class holds under its tail key, which the request clones and writes; §8.1 "Keys").
+/// A resumed request whose hit ends in the partial last block the request it continues committed as
+/// it left clones that block under its tail key, at the position after the blocks it pins, and
+/// continues from it.
 #[test]
 fn a_resumed_request_clones_the_partial_last_block_its_predecessor_left() {
     let mut harness = Deployment::tokens().build();
@@ -577,11 +566,9 @@ fn resume(harness: &mut Harness, id: RequestId, generated: Vec<u32>) -> (Vec<Eve
     (events, requests)
 }
 
-/// A clone the pool refuses for its key (the tail the request it continues kept is gone) is a
-/// miss: the resumed request is admitted again without the tail, computes the tail's positions
-/// from the end of its full blocks on this engine, asks for the tail once, and runs on to its
-/// budget (SD §3.5 `Refused`, §4.4 "The hit"; a pin's blocks another session evicted are a miss
-/// alike).
+/// A clone the pool refuses for its key (the tail the request it continues kept is gone) is a miss:
+/// the resumed request is admitted again without the tail, computes the tail's positions from the
+/// end of its full blocks on this engine, asks for the tail once, and runs on to its budget.
 #[test]
 fn a_clone_refused_for_its_key_is_a_miss_the_request_computes() {
     let mut harness = Deployment::tokens().build();
@@ -614,10 +601,10 @@ fn a_clone_refused_for_its_key_is_a_miss_the_request_computes() {
     assert_eq!(harness.tokens(id).len(), 20, "it continues its budget");
 }
 
-/// A clone whose copy the group's workers have not finished by its bound (the prefetch timeouts
-/// of the block it moves) is given up through the group (`Finish { ok: false }`); its tail is a
-/// miss the request computes on this engine, and it runs on to its budget
-/// (`kv_cache_config.prefetch_timeout_base`; SD §4.4 "The bound of a copy").
+/// A clone whose copy the group's workers have not finished by its bound (the prefetch timeouts of
+/// the block it moves) is given up through the group (`Finish { ok: false }`); its tail is a miss
+/// the request computes on this engine, and it runs on to its budget
+/// (`kv_cache_config.prefetch_timeout_base`).
 #[test]
 fn a_clone_given_up_at_its_bound_is_a_miss_the_request_computes() {
     let mut harness = Deployment::tokens().build();

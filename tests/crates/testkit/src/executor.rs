@@ -22,8 +22,9 @@
 //! draw, and nothing when that row's logits are not wanted ([`output_of`]). A case varies where text ends, the one token every call samples, the
 //! whole output, which calls fail, which batches are held, and whether copies fail.
 //!
-//! What the fake records responds to the scheduler's side of A1 to A4 (the architecture documentation,
-//! §17; SD §10, L5). Every breach found is a [`FakeExecutor::violations`] entry:
+//! What the fake records responds to the scheduler's side of A1 to A4
+//! (`tools/verification/README.md`, Composition). Every breach found is a
+//! [`FakeExecutor::violations`] entry:
 //!
 //! - a completion passed to `map` is the buffer pool's response to the request passed with it
 //!   ([`crate::InProcessPool`] tells the fake each request it takes and each completion it
@@ -54,6 +55,12 @@ use service::lock;
 use storage::runtime::{self, Completion, GroupId, Location, OwnerId, Page, Request, Stamps};
 
 use crate::text::{EOS, EndOfText, SAMPLED, draw_token, scored};
+
+/// What the kernels behind a fake executor compute with, which a scheduler binds its keys to
+/// (`engine::batch::Numerics`): a fake computes no forward, so every fake's are these.
+pub fn numerics() -> engine::batch::Numerics {
+    engine::batch::Numerics(storage::key::Digest::new(b"testkit-numerics").key())
+}
 
 /// A case's own response to a batch, in place of the fake's rule. It runs under the fake's lock
 /// and must not call the fake.

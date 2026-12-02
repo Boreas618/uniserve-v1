@@ -6,7 +6,7 @@
 //! update's phase machine drives [`Engine`] instead: it keeps the lifecycle
 //! and the generation an engine keeps, acknowledges each command the way the
 //! interface states, and records what it was sent. A test states a failure by
-//! arming it ([`Engine::refuse_prepare`], [`Engine::fault_at_switch`]) or by
+//! arming it ([`Engine::refuse_prepare`]) or by
 //! sending the report itself ([`Engine::fault`], [`Engine::rolled_back`]),
 //! an engine slower than the others by withholding its acknowledgements
 //! ([`Engine::withhold`]), and a target whose start lacks room by arming its
@@ -39,8 +39,6 @@ pub struct Engine {
     received: Vec<command::Kind>,
     /// Why its next `Prepare` fails, when armed.
     prepare_refusal: Option<String>,
-    /// Why its next `Switch` rolls back by itself, when armed.
-    switch_fault: Option<String>,
     /// The acknowledgements of `Promote` and `Drain` it took effect for and
     /// has not sent yet, while it withholds them.
     withheld: Option<Vec<Report>>,
@@ -77,7 +75,6 @@ impl Engine {
             kept: None,
             received: Vec::new(),
             prepare_refusal: None,
-            switch_fault: None,
             withheld: None,
             shares_regions: None,
             wanting: None,
@@ -136,12 +133,6 @@ impl Engine {
     /// The engine's next `Prepare` fails with `reason`, and nothing changes.
     pub fn refuse_prepare(&mut self, reason: &str) {
         self.prepare_refusal = Some(reason.to_owned());
-    }
-
-    /// The engine's next `Switch` fails with `reason`: it goes back to the
-    /// kept generation by itself.
-    pub fn fault_at_switch(&mut self, reason: &str) {
-        self.switch_fault = Some(reason.to_owned());
     }
 
     /// The engine's acknowledgements of `Promote` and `Drain` wait until
@@ -226,9 +217,6 @@ impl Engine {
             }
             command::Kind::Switch(switch) => {
                 self.update = switch.update;
-                if let Some(reason) = self.switch_fault.take() {
-                    return vec![self.rolled_back(&reason)];
-                }
                 if self.prepared.take() != Some(switch.generation) {
                     return vec![report(report::Kind::Fault(process::Fault {
                         kind: process::FaultKind::Work.into(),

@@ -1,15 +1,13 @@
-//! Shortage (SD §8.1): what a request whose pages find no room does, and what it takes from the
-//! cache (SD §3.6; BP: `Grow` answered `Shortage`).
+//! Shortage: what a request whose pages find no room does, and what it takes from the cache.
 //!
-//! The buffer pool answers a `Grow` whose pages the queue pair's allocator finds no room for,
-//! even after migrating, with `Shortage`: nothing of it is held, its step is dropped and the
-//! request stays ready with the positions the model stated. The scheduler then lends the
-//! schedule's `preempt` the shared blocks it published, and evicts by key each one it names that
-//! no request of the group holds, so that the request's next `Grow` finds their room; no request
-//! ends for it. The reports count the blocks evicted (SD §7.5). When the blocks do not cover the
-//! shortage, the running requests the schedule names give way: each is preempted, giving back
-//! every page it holds, and resumed once its group has room for its record, which it computes
-//! again before it samples on.
+//! The buffer pool answers a `Grow` whose pages the queue pair's allocator finds no room for, even
+//! after migrating, with `Shortage`: nothing of it is held, its step is dropped and the request
+//! stays ready with the positions the model stated. The scheduler then lends the schedule's
+//! `preempt` the shared blocks it published, and evicts by key each one it names that no request of
+//! the group holds, so that the request's next `Grow` finds their room; no request ends for it. The
+//! reports count the blocks evicted. When the blocks do not cover the shortage, the running
+//! requests the schedule names give way: each is preempted, giving back every page it holds, and
+//! resumed once its group has room for its record, which it computes again before it samples on.
 
 use engine::batch::cache::ContextPolicy;
 use proto::request::FinishReason;
@@ -394,10 +392,10 @@ fn the_short_request_gives_way_itself_when_the_schedule_names_it() {
     assert_eq!(restarted, [ids[1]], "the latest arrival gave way");
 }
 
-/// A group's slot row is given back once the pool takes its owner's `Detach`, which waits for
-/// the stamps of the owner's last batches: a request that arrives as an earlier one of the same
-/// row ends is attached only once the pool has taken that `Detach`, so every attach is answered
-/// with a slot row and the later request runs to its end (BP §9).
+/// A group's slot row is given back once the pool takes its owner's `Detach`, which waits for the
+/// stamps of the owner's last batches: a request that arrives as an earlier one of the same row
+/// ends is attached only once the pool has taken that `Detach`, so every attach is answered with a
+/// slot row and the later request runs to its end.
 #[test]
 fn a_request_arriving_as_another_leaves_is_attached_once_its_row_is_free() {
     let mut harness = Deployment::tokens().slots(1).build();
@@ -585,10 +583,9 @@ fn fill_with_unheld_blocks(harness: &mut Harness, count: u64) {
     harness.settle(100);
 }
 
-/// A shortage's relief frees what the step lacks and the room one step of the group takes
-/// beside it (its tokens' blocks and a block per running request, SD §4.5): a request decoding
-/// through an arena that unheld cached blocks fill is short once, not at every block it
-/// crosses, and runs to its end.
+/// A shortage's relief frees what the step lacks and the room one step of the group takes beside it
+/// (its tokens' blocks and a block per running request): a request decoding through an arena that
+/// unheld cached blocks fill is short once, not at every block it crosses, and runs to its end.
 #[test]
 fn a_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
     // 32 blocks of four positions: four ended requests leave 28 published, four are free. The
