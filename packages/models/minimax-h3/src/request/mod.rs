@@ -19,7 +19,6 @@ pub mod processor;
 pub mod prompt;
 pub mod rules;
 pub mod video;
-pub mod wire;
 
 use std::num::NonZeroU32;
 
@@ -238,11 +237,6 @@ impl VideoTask {
         }
     }
 
-    /// The task named `name`, if any.
-    pub fn from_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|task| task.as_str() == name)
-    }
-
     /// The task a request of `first_frames` and `last_frames` keyframes and `references` references
     /// runs: `ref2va` with any reference, `fl2va` with keyframes alone, `t2va` with neither.
     pub const fn of(first_frames: u32, last_frames: u32, references: u32) -> Self {
@@ -380,8 +374,8 @@ impl ConditionPacking {
 ///
 /// The denoiser fixes its schedule, and with it every request's step count; the tasks, resolutions and
 /// reference limits bound what a request may ask for, and its condition packing what its
-/// conditions may take. The engine carries it as the encoding of the request interface's
-/// `VideoDenoiser` message ([`Self::encode`]), which it does not read. The output clock, the frame
+/// conditions may take. The processor states it from the checkpoint when it opens and narrows it
+/// to what a deployment serves when it binds. The output clock, the frame
 /// rule and the resolution rule are the family's ([`FPS`], [`FRAMES`], [`RESOLUTION_RULE`]), not the
 /// deployment's.
 #[derive(Debug, Clone, PartialEq)]
@@ -406,192 +400,12 @@ pub struct DenoiserInfo {
     pub condition_packing: ConditionPacking,
 }
 
-/// Why bytes are no description of a MiniMax-H3 denoiser.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum DescriptionError {
-    /// The bytes are no `VideoDenoiser` message.
-    #[error("the description does not decode: {0}")]
-    Undecodable(String),
-    /// The message leaves out a part every description states.
-    #[error("the description states no {0}")]
-    Missing(&'static str),
-    /// A task this family does not have.
-    #[error("the description names the unknown task {0:?}")]
-    Task(String),
-    /// A tile of no rows or tokens.
-    #[error("the description's condition packing has an empty tile")]
-    Tile,
-    /// The description breaks a rule of [`DenoiserInfo::validate`].
-    #[error("{0}")]
-    Invalid(&'static str),
-}
-
 impl DenoiserInfo {
     /// The network evaluations of the fixed schedule: one fewer than its sigma points, and the step
-    /// count of every request. A validated description has at least two points.
+    /// count of every request. The schedule always holds its clean endpoint (`Processor::open`
+    /// states one point more than the checkpoint's evaluations), so this never underflows.
     pub fn denoise_steps(&self) -> u32 {
         self.schedule_points - 1
-    }
-
-    /// The encoding the engine carries: the description's `VideoDenoiser` message.
-    pub fn encode(&self) -> Vec<u8> {
-        let packing = &self.condition_packing;
-        let resolution = |resolution: Resolution| wire::Resolution {
-            width: resolution.width,
-            height: resolution.height,
-        };
-        let references = &self.references;
-        prost::Message::encode_to_vec(&wire::VideoDenoiser {
-            tasks: self
-                .tasks
-                .iter()
-                .map(|task| task.as_str().to_owned())
-                .collect(),
-            schedule_points: self.schedule_points,
-            video_shift: self.video_shift,
-            audio_shift: self.audio_shift,
-            resolutions: self
-                .resolutions
-                .iter()
-                .map(|served| wire::ServedResolution {
-                    short_edge: served.short_edge,
-                    aspect_ratio: served.aspect_ratio.clone(),
-                    resolution: Some(resolution(served.resolution)),
-                })
-                .collect(),
-            references: Some(wire::ReferenceLimits {
-                images: references.images,
-                videos: references.videos,
-                audios: references.audios,
-                total: references.total,
-                image_short_edge: references.image_short_edge,
-            }),
-            condition_packing: Some(wire::ConditionPacking {
-                capacity: packing.capacity,
-                tile_rows: packing.tile_rows.get(),
-                video_tile: packing.video_tile.iter().map(|side| side.get()).collect(),
-            }),
-        })
-    }
-
-    /// Decodes [`Self::encode`]'s encoding and validates it ([`Self::validate`]).
-    ///
-    /// # Errors
-    ///
-    /// Fails when `bytes` are no `VideoDenoiser` message, leave out a part, name a task the
-    /// family does not have, state an empty tile or break a rule of [`Self::validate`].
-    pub fn decode(bytes: &[u8]) -> Result<Self, DescriptionError> {
-        let message: wire::VideoDenoiser = prost::Message::decode(bytes)
-            .map_err(|error| DescriptionError::Undecodable(error.to_string()))?;
-        let resolution = |resolution: Option<wire::Resolution>| {
-            resolution
-                .map(|resolution| Resolution {
-                    width: resolution.width,
-                    height: resolution.height,
-                })
-                .ok_or(DescriptionError::Missing("resolution raster"))
-        };
-        let references = message
-            .references
-            .ok_or(DescriptionError::Missing("reference limits"))?;
-        let packing = message
-            .condition_packing
-            .ok_or(DescriptionError::Missing("condition packing"))?;
-        let [time, height, width] = <[u32; 3]>::try_from(packing.video_tile)
-            .map_err(|_| DescriptionError::Missing("three video tile sides"))?;
-
-        let description = Self {
-            tasks: message
-                .tasks
-                .into_iter()
-                .map(|name| VideoTask::from_name(&name).ok_or(DescriptionError::Task(name)))
-                .collect::<Result<_, _>>()?,
-            schedule_points: message.schedule_points,
-            video_shift: message.video_shift,
-            audio_shift: message.audio_shift,
-            resolutions: message
-                .resolutions
-                .into_iter()
-                .map(|served| {
-                    Ok(ServedResolution {
-                        short_edge: served.short_edge,
-                        aspect_ratio: served.aspect_ratio,
-                        resolution: resolution(served.resolution)?,
-                    })
-                })
-                .collect::<Result<_, DescriptionError>>()?,
-            references: ReferenceLimits {
-                images: references.images,
-                videos: references.videos,
-                audios: references.audios,
-                total: references.total,
-                image_short_edge: references.image_short_edge,
-            },
-            condition_packing: ConditionPacking::tiled(
-                packing.capacity,
-                packing.tile_rows,
-                [time, height, width],
-            )
-            .ok_or(DescriptionError::Tile)?,
-        };
-        description.validate().map_err(DescriptionError::Invalid)?;
-        Ok(description)
-    }
-
-    /// Checks that tasks are named once each, the schedule has an endpoint and positive finite
-    /// shifts, the reference limits bound each kind within the total with an image edge where
-    /// images are taken, and at least one resolution is served, each a positive raster named by its own
-    /// `(short_edge, aspect_ratio)`.
-    ///
-    /// # Errors
-    ///
-    /// The first rule the report breaks.
-    pub fn validate(&self) -> Result<(), &'static str> {
-        let mut names = std::collections::HashSet::new();
-        if self.tasks.is_empty() || !self.tasks.iter().all(|task| names.insert(*task)) {
-            return Err("a video denoiser names each of its tasks once");
-        }
-        if self.schedule_points < 2
-            || ![self.video_shift, self.audio_shift]
-                .iter()
-                .all(|shift| shift.is_finite() && *shift > 0.0)
-        {
-            return Err("a video denoiser schedule needs points and positive shifts");
-        }
-
-        let references = &self.references;
-        if references
-            .images
-            .max(references.videos)
-            .max(references.audios)
-            > references.total
-            || (references.images > 0 && references.image_short_edge == 0)
-        {
-            return Err(
-                "a video denoiser declares reference limits beyond their total or images without an edge",
-            );
-        }
-
-        if self.resolutions.is_empty() {
-            return Err("a video denoiser prepared no resolution");
-        }
-        if !self.resolutions.iter().all(|served| {
-            served.short_edge > 0
-                && !served.aspect_ratio.is_empty()
-                && served.resolution.width > 0
-                && served.resolution.height > 0
-        }) {
-            return Err("a video denoiser declares an empty resolution");
-        }
-        let mut named = std::collections::HashSet::new();
-        if !self
-            .resolutions
-            .iter()
-            .all(|served| named.insert((served.short_edge, served.aspect_ratio.as_str())))
-        {
-            return Err("a video denoiser declares a resolution name twice");
-        }
-        Ok(())
     }
 }
 
@@ -666,26 +480,9 @@ mod tests {
         assert_eq!(track_rows(40), 80);
     }
 
-    /// A description that names a task twice is refused, and a packing tile is never empty.
+    /// A packing tile is never empty.
     #[test]
-    fn a_description_names_each_task_once_and_packs_in_tiles() {
-        let report = DenoiserInfo {
-            tasks: vec![VideoTask::TextToVideoAudio, VideoTask::TextToVideoAudio],
-            schedule_points: 9,
-            video_shift: 12.0,
-            audio_shift: 3.0,
-            resolutions: vec![ServedResolution {
-                short_edge: 768,
-                aspect_ratio: "16:9".to_owned(),
-                resolution: Resolution {
-                    width: 1344,
-                    height: 768,
-                },
-            }],
-            references: ReferenceLimits::default(),
-            condition_packing: ConditionPacking::dense(0),
-        };
-        assert!(report.validate().is_err());
+    fn a_packing_tile_is_never_empty() {
         assert_eq!(ConditionPacking::tiled(1024, 0, [4, 4, 8]), None);
         assert_eq!(ConditionPacking::tiled(1024, 128, [4, 0, 8]), None);
     }
