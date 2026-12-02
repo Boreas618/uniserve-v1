@@ -10,8 +10,9 @@
 (* released only after the commit (`ReleasedAfterCommit`).                *)
 (*                                                                         *)
 (* C3, blocks: every block a request reads holds what its key names        *)
-(* (`Faithful`, the data plane's D1), and a request under way holds its    *)
-(* page in its epoch's storage (`Holding`).                                *)
+(* (`Faithful`, the data plane's D1), and a request under way, or lent by *)
+(* a drain until its continuation imported it, holds its page in its       *)
+(* epoch's storage (`Holding`).                                            *)
 (*                                                                         *)
 (* E1 to E4, what the data plane's model assumes of convergence, as        *)
 (* properties of the steps: a role switch changes the role alone           *)
@@ -86,7 +87,7 @@ Faithful == ~misread
 
 Holding ==
     \A q \in Requests :
-        req[q].st = "running" =>
+        req[q].st \in {"running", "lent"} =>
             /\ req[q].epoch \in pages[req[q].host][req[q].page].owners
             /\ pages[req[q].host][req[q].page].holder = q
 
