@@ -1332,6 +1332,7 @@ dependencies = [
  "base64 0.22.1",
  "evoserve",
  "evoserve-testing",
+ "kv-events",
  "rmp-serde",
  "serde",
  "serde_bytes",
