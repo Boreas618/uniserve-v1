@@ -3,8 +3,6 @@
 //!
 //! - a cubin's launch metadata is read from Triton's JSON, field for field;
 //! - a launch grid is checked against the driver's limits before it reaches the driver;
-//! - a tolerance follows from the reduction length and the dtypes, and compares as
-//!   `|candidate − reference| ≤ atol + rtol·|reference|`;
 //! - the native call structures have the layouts the packages' headers mirror;
 //! - the element type numbering a package header carries does not move.
 //!
@@ -13,8 +11,7 @@
 //! without standing in for the CUDA boundary.
 
 use ops::kernel::{CubinMetadata, LaunchGrid};
-use ops::tolerance::{accumulate, unit_roundoff};
-use ops::{Error, Tolerance, abi};
+use ops::{Error, abi};
 use tensor::DType;
 
 /// A metadata record as Triton writes it, with the fields a launch reads and some it does not.
@@ -127,56 +124,7 @@ fn launch_grid_is_checked_before_the_driver_sees_it() {
 }
 
 #[test]
-fn tolerance_follows_the_reduction_length_and_dtypes() {
-    // γ₀ is zero, γₙ grows with the reduction length, and a wider element type rounds harder.
-    assert_eq!(ops::tolerance::gamma(0, DType::F32), 0.0);
-    assert!(ops::tolerance::gamma(4096, DType::F32) > ops::tolerance::gamma(1024, DType::F32));
-    assert!(ops::tolerance::gamma(1024, DType::BF16) > ops::tolerance::gamma(1024, DType::F32));
-    assert_eq!(ops::tolerance::gamma(4, DType::I32), 0.0);
-
-    // A scale reduction: 2γₙ plus one output rounding.
-    let norm = Tolerance::rounding(2048, DType::F32, DType::BF16);
-    let expected = 2.0 * ops::tolerance::gamma(2048, DType::F32) + unit_roundoff(DType::BF16);
-    assert!((f64::from(norm.rtol) - expected).abs() < 1e-9);
-    // Its absolute part is the output's subnormal unit: a BF16 result stored below 2^-126 is
-    // compared on that grid.
-    let subnormal = ops::tolerance::underflow(DType::BF16);
-    assert_eq!(f64::from(norm.atol), subnormal);
-    assert!(norm.allows(0.0, subnormal as f32));
-    assert!(!norm.allows(0.0, 8.0 * subnormal as f32));
-
-    // A sum of mixed-sign products is bounded by the same γₙ scaled by √n.
-    let dot = Tolerance::dot(2048, DType::F32, DType::BF16);
-    let expected_dot = 2.0 * ops::tolerance::gamma(2048, DType::F32) * (2048.0_f64).sqrt()
-        + unit_roundoff(DType::BF16);
-    assert!((f64::from(dot.rtol) - expected_dot).abs() < 1e-9);
-    assert!(dot.rtol > norm.rtol);
-
-    // An exact-length reduction is bounded by the output dtype alone.
-    let single = Tolerance::rounding(0, DType::F32, DType::BF16);
-    assert!((f64::from(single.rtol) - unit_roundoff(DType::BF16)).abs() < 1e-9);
-}
-
-#[test]
-fn tolerance_compares_against_the_reference_and_an_envelope_extends_it() {
-    let tolerance = Tolerance::new(1e-3, 1e-2);
-    assert!(tolerance.allows(1.0, 1.0));
-    assert!(tolerance.allows(1.0, 1.010));
-    assert!(!tolerance.allows(1.0, 1.02));
-    // The absolute term covers a reference at zero, which the relative term cannot.
-    assert!(tolerance.allows(0.0, 1e-3));
-    assert!(!tolerance.allows(0.0, 1e-2));
-
-    let exact = Tolerance::exact();
-    assert!(exact.allows(0.5, 0.5));
-    assert!(!exact.allows(0.5, 0.5 + f32::EPSILON));
-
-    let envelope = Tolerance::dot(1024, DType::F32, DType::BF16).with_atol(2.0);
-    assert_eq!(envelope.atol, 2.0);
-}
-
-#[test]
-fn element_types_keep_their_abi_numbering_and_round_off() {
+fn element_types_keep_their_abi_numbering() {
     // A package's header carries these numbers, so they cannot move.
     assert_eq!(abi::code(DType::U8).unwrap(), 0);
     assert_eq!(abi::code(DType::I32).unwrap(), 1);
@@ -192,16 +140,12 @@ fn element_types_keep_their_abi_numbering_and_round_off() {
     assert_eq!(abi::code(DType::U32).unwrap(), 9);
     assert_eq!(abi::code(DType::F64).unwrap(), 10);
     assert_eq!(abi::bytes(DType::I16), Some(2));
-    assert_eq!(unit_roundoff(DType::I16), 0.0, "an integer has no rounding");
     assert!(!DType::I16.is_float());
 
     assert_eq!(abi::bytes(DType::BF16), Some(2));
     assert_eq!(abi::bytes(DType::F4), None, "two values share one byte");
-    assert_eq!(unit_roundoff(DType::F32), 2.0_f64.powi(-24));
-    assert_eq!(unit_roundoff(DType::BF16), 2.0_f64.powi(-8));
     assert_eq!(abi::bytes(DType::F16), Some(2));
     assert_eq!(abi::bytes(DType::F8E4M3), Some(1));
-    assert_eq!(accumulate(DType::F32), DType::F32);
     assert_eq!(abi::name(DType::BF16), "bf16");
     assert_eq!(abi::name(DType::F4), "f4e2m1");
     assert!(!DType::I32.is_float());

@@ -1,6 +1,6 @@
-//! The device side of the tensor library: operators, the registry that resolves a call's kernel by
-//! its path, the generations of kernels a runner serves, and the CUDA and meta devices the tensor
-//! library computes on.
+//! The device side of the tensor library: operators, the dispatch of a call to the package kernel
+//! registered at its path, the generations of kernels a runner serves, and the CUDA and meta
+//! devices the tensor library computes on.
 
 // The device boundary makes device addresses, which the backends past it reach only through
 // leases (`clippy.toml`).
@@ -57,22 +57,16 @@ pub mod profiler {
     pub use crate::dispatch::{Range, enter, range};
 }
 
-pub mod tolerance {
-    pub use crate::base::{
-        Tolerance, VALUE_ENVELOPE, accumulate, gamma, tf32x3, underflow, unit_roundoff,
-    };
-}
-
 pub use element::{arange, cast, difference, elementwise, fill, reduce};
 pub use linear::gemm;
-pub use media::{conv, pcm, rgb};
+pub use media::conv;
 pub use sequence::{copy_strided, index, progress, rows, sampler, values};
 
 pub use backend::{
     GENERIC_OPERATORS, cuda, empty, external, external_strided, lent, meta, meta_at,
     meta_strided_at, meta_tensor, operand, retained, unread,
 };
-pub use base::{Allocator, Error, Profiler, Result, Tolerance};
+pub use base::{Allocator, Error, Profiler, Result};
 pub use comparison::{Compared, Comparison};
 pub use context::{
     Context, ContextGuard, Generation, Group, InputCopy, Member, StepBarrier, clone_templates,

@@ -83,16 +83,6 @@ pub fn decode(dtype: DType, bytes: &[u8]) -> Result<Vec<f32>> {
         .collect())
 }
 
-/// The bytes of one element of value one: the coefficient a fused operator reads where a
-/// scale of one is meant.
-///
-/// # Errors
-///
-/// As [`encode`].
-pub fn one(dtype: DType) -> Result<Vec<u8>> {
-    encode(dtype, &[1.0])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,10 +183,9 @@ mod tests {
             let bytes = encode(dtype, &values).unwrap();
             assert_eq!(bytes.len() as u64, 3 * abi::bytes(dtype).unwrap());
             assert_eq!(decode(dtype, &bytes).unwrap(), values, "{dtype:?}");
-            assert_eq!(one(dtype).unwrap(), encode(dtype, &[1.0]).unwrap());
         }
-        assert_eq!(one(DType::BF16).unwrap(), [0x80, 0x3f]);
-        assert_eq!(one(DType::F16).unwrap(), [0x00, 0x3c]);
+        assert_eq!(encode(DType::BF16, &[1.0]).unwrap(), [0x80, 0x3f]);
+        assert_eq!(encode(DType::F16, &[1.0]).unwrap(), [0x00, 0x3c]);
         assert!(encode(DType::I32, &values).is_err());
         assert!(decode(DType::U8, &[0]).is_err());
         assert!(decode(DType::BF16, &[0; 3]).is_err());
