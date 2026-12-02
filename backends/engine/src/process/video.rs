@@ -118,14 +118,11 @@ fn invalid(param: Option<&str>, message: impl Into<String>) -> Failure {
     }
 }
 
-/// Whether the deployment serves video: it states the sizes it prepares, as the leader states
-/// them for every video deployment and for no chat deployment.
+/// Whether the deployment serves video: its checkpoint is a diffusers modular pipeline, the
+/// format the leader launches as a video model (`ModelKind::of` in the daemon), whatever
+/// `video_config` states.
 pub(crate) fn serves(config: &proto::config::EngineConfig) -> bool {
-    config
-        .video
-        .sizes
-        .as_ref()
-        .is_some_and(|sizes| !sizes.is_empty())
+    config.model.root == Some(proto::checkpoint::RootFile::ModularIndex)
 }
 
 /// What the deployment serves media requests in, from its options: the sizes it prepared, its

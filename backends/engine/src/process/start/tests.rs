@@ -534,6 +534,7 @@ fn fast_h3_launch() -> EngineArgs {
         .snapshot()
         .to_string_lossy()
         .into_owned();
+    config.model.root = Some(proto::checkpoint::RootFile::ModularIndex);
     config.model.max_model_len = 1024;
     config.package = Some(testkit::layouts::package());
     config.video = proto::config::VideoConfig {

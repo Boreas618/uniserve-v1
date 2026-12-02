@@ -66,10 +66,19 @@ pub const MIN_SECONDS: f64 = 4.0;
 /// The longest output a request may ask for, in seconds: the most a deployment may serve.
 pub const MAX_SECONDS: f64 = 15.0;
 
-/// The sizes a deployment prepares when it names none, `WxH` in pixels: the landscape and portrait
-/// resolutions of the released checkpoint's resolution class (`RESOLUTION_RULE`, a 768-pixel short edge
-/// and `768 * 1344` pixels).
-pub const DEFAULT_SIZES: [&str; 2] = ["1344x768", "768x1344"];
+/// The sizes a deployment prepares when it names none (`video_config.sizes` unset), the first a
+/// request's that names none: the landscape and portrait resolutions of the released checkpoint's
+/// resolution class ([`RESOLUTION_RULE`], a 768-pixel short edge and `768 * 1344` pixels).
+pub const DEFAULT_SIZES: [Resolution; 2] = [
+    Resolution {
+        width: 1344,
+        height: 768,
+    },
+    Resolution {
+        width: 768,
+        height: 1344,
+    },
+];
 
 /// Samples per second of the generated audio track; every soundtrack is resampled to it.
 pub const AUDIO_SAMPLE_RATE: u32 = 32_000;
