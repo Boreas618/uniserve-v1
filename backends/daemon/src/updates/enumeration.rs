@@ -356,7 +356,6 @@ impl Deployment {
             Form::Generation => Some(Update::generation(
                 1,
                 target,
-                Arc::clone(&epochs),
                 recorded,
                 "engine".to_owned(),
                 nodes,
@@ -420,7 +419,6 @@ impl Deployment {
                 Some(Update::epoch(
                     1,
                     target,
-                    Arc::clone(&epochs),
                     recorded,
                     "engine".to_owned(),
                     nodes,

@@ -1002,7 +1002,6 @@ impl Leader {
             Update::generation(
                 number,
                 next.clone(),
-                Arc::clone(&self.epochs),
                 serving,
                 group,
                 nodes,
@@ -1352,7 +1351,6 @@ impl Leader {
         let update = Update::epoch(
             number,
             next.clone(),
-            Arc::clone(&self.epochs),
             serving,
             crate::engine::control::ENGINE_GROUP.to_owned(),
             nodes,
