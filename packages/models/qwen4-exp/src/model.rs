@@ -1,24 +1,20 @@
 //! The model: open, declare, next, forward.
 
-use std::ops::Range;
-
 use evoserve::compute::collective;
 use evoserve::context;
 use layers::nn::{
-    Embedding, ExpertShape, FUSED_SPAN, FUSED_STEP_TOKENS, GatedDeltaMoeLayer, GatedDeltaNet, Head,
-    IndexedMoeLayer, IndexedShape, Linear, Moe, Rotary, Routing, RowLinear, SparseMoe, StreamShape,
-    kv_split, sample, token_history,
+    Columns, Embedding, FUSED_SPAN, FUSED_STEP_TOKENS, Head, HyperConnection, HyperStreams,
+    kv_split, ngram_context, sample, token_history,
 };
 use layers::ops::MATRICES;
 use layers::prelude::*;
-use layers::quantization::Quantization;
+use layers::step::{VERIFY, greedy, next_step};
 
-use crate::attention::{Attention, Placement};
+use crate::attention::Placement;
 use crate::config::{Config, LayerType, TextConfig};
-use crate::hyper::{HyperConnection, HyperStreams};
+use crate::layer::{DecoderLayer, LayerContexts};
 use crate::mtp::{DraftContexts, Drafting, Mtp};
-use crate::ngram::PleLayer;
-use crate::step::{Columns, ngram_context};
+use crate::rope::Rope;
 
 /// What one request keeps on the device.
 pub struct Qwen4ExpState {
@@ -55,408 +51,6 @@ impl Contexts for Qwen4ExpState {
     }
 }
 
-/// The contexts one decoder layer reads and writes: the decoder stack's, or the drafter's draft
-/// cache and ring, which keep no recurrent state.
-pub struct LayerContexts<'a> {
-    pub kv: &'a mut Context,
-    pub ring: &'a mut Context,
-    /// The gated delta layers' and the PLE layers' contexts, which only the decoder stack keeps.
-    pub recurrent: Option<(&'a mut Context, &'a mut Context)>,
-}
-
-/// What a decoder layer mixes its tokens with. Both mixers hold hundreds of bytes of weights'
-/// handles and shapes, of very different sizes, so each is boxed and every layer's mixer is one
-/// pointer.
-enum Mixer {
-    Attention(Box<Attention>),
-    Linear(Box<GatedDeltaNet>),
-}
-
-/// A decoder layer's token mixer, routed block and both hyper-connection reads as one fused
-/// operator, where the device, the rank's place and the layer's shapes serve it
-/// ([`GatedDeltaMoeLayer::serves`], [`IndexedMoeLayer::serves`]). A step of one stride (a decode,
-/// a verification) takes it; every other step, a prompt among them, takes the layer's modules.
-enum Fused {
-    GatedDelta(Box<GatedDeltaMoeLayer>),
-    Indexed(Box<IndexedMoeLayer>),
-}
-
-/// One decoder layer over hyper-connected streams: its PLE layer when it holds one, a token
-/// mixer and the routed feed-forward block, each read through its own hyper-connection, and the
-/// same computation as one fused operator where it is served.
-pub struct DecoderLayer {
-    ple: Option<(PleLayer, usize)>,
-    attn_hyper_connection: HyperConnection,
-    mixer: Mixer,
-    mlp_hyper_connection: HyperConnection,
-    mlp: SparseMoe,
-    fused: Option<Fused>,
-    /// The layer's place among the layers of its mixer: its layer of the contexts it reads.
-    ordinal: usize,
-    /// The residual streams.
-    streams: usize,
-    /// M-RoPE coordinate axis count (used by fused indexed attention when rotary tables are skipped).
-    mrope_axes: usize,
-}
-
-impl DecoderLayer {
-    /// The layer at `weights` (`<stack>.layers.<index>`), mixing with `kind`, the `ordinal`-th
-    /// layer of that kind, with the PLE layer of dense id `ple` when it holds one, at the rank
-    /// `mesh` places. `block` names its routed block among the model's routed layers, or is
-    /// empty for a layer outside the decoder stack (the drafter's), which keeps an attention ring
-    /// of `capacity` rows and holds no fused operator.
-    pub fn new(
-        config: &TextConfig,
-        weights: Weights<'_>,
-        quantization: &Quantization,
-        mesh: &DeviceMesh,
-        (kind, ordinal, ple): (LayerType, usize, Option<usize>),
-        (block, capacity): (String, usize),
-    ) -> Result<Self> {
-        let stacked = block.is_empty();
-        let eps = config.rms_norm_eps;
-        let shape = (config.hidden_size, config.hc_count, config.hc_lowrank);
-
-        let mixer = match kind {
-            LayerType::FullAttention => Mixer::Attention(Box::new(Attention::new(
-                config,
-                weights.at("self_attn"),
-                quantization,
-                mesh,
-                capacity,
-            )?)),
-            LayerType::LinearAttention => Mixer::Linear(Box::new(GatedDeltaNet::new(
-                config.gated_delta(weights.dtype()),
-                weights.at("linear_attn"),
-                quantization,
-                config.hidden_size,
-                mesh,
-            )?)),
-        };
-        let mlp = sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?;
-        let fused = match (stacked, mlp.nvfp4_stacks()) {
-            (false, Some(routed)) => fused(config, weights.clone(), kind, routed, mesh)?,
-            _ => None,
-        };
-        let ple = match ple {
-            Some(id) => Some((
-                PleLayer::new(&config.ple_config(), weights.at("ple"), mesh.tensor)?,
-                id,
-            )),
-            None => None,
-        };
-
-        Ok(Self {
-            ple,
-            attn_hyper_connection: HyperConnection::new(
-                weights.at("attn_hyper_connection"),
-                quantization,
-                shape,
-                eps,
-                true,
-            )?,
-            mixer,
-            mlp_hyper_connection: HyperConnection::new(
-                weights.at("mlp_hyper_connection"),
-                quantization,
-                shape,
-                eps,
-                true,
-            )?,
-            mlp,
-            fused,
-            ordinal,
-            streams: config.hc_count,
-            mrope_axes: config.mrope_axes(),
-        })
-    }
-
-    /// Whether the layer holds a PLE layer.
-    pub fn has_ple(&self) -> bool {
-        self.ple.is_some()
-    }
-
-    /// Whether the layer holds its fused operator.
-    pub fn is_fused(&self) -> bool {
-        self.fused.is_some()
-    }
-
-    /// The layer's routed experts block.
-    pub(crate) fn mlp(&self) -> &SparseMoe {
-        &self.mlp
-    }
-
-    /// The layer over `streams`, `[tokens, C · H]`, the streams the block before read, with
-    /// that block's output and combine logits `pending` on them (`None` for a stack's first
-    /// layer): `(streams, output, logits)`, the streams its feed-forward block read, the block's
-    /// output, `[tokens, H]`, not yet folded into them, and the logits it is folded by.
-    ///
-    /// `rope` is the step's `(cos, sin)` factors of `coordinates` under `rotary`, `columns` its
-    /// per-token columns and `context` each token's n-gram context, which a layer with a PLE
-    /// layer reads. `fused` states that the step is one the fused operator serves, which a layer
-    /// that holds it then computes with. An attention layer writes and reads `contexts` at the
-    /// step's columns or those `placement` states (a drafter's chained pass).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the tensors a decoder layer reads and the contexts it writes"
-    )]
-    pub fn forward(
-        &self,
-        streams: Tensor,
-        pending: Option<(Tensor, Tensor)>,
-        rope: (&Tensor, &Tensor),
-        rotary: &Rotary,
-        coordinates: &Tensor,
-        columns: &Columns,
-        context: Option<&Tensor>,
-        contexts: LayerContexts<'_>,
-        (fused, placement): (bool, Placement<'_>),
-    ) -> Result<(Tensor, Tensor, Tensor)> {
-        let LayerContexts {
-            kv,
-            ring,
-            recurrent,
-        } = contexts;
-        let mut recurrent = recurrent;
-        // A PLE layer reads the streams themselves, so what is pending on them is folded first.
-        let (streams, pending) = match &self.ple {
-            None => (streams, pending),
-            Some((ple, id)) => {
-                let folded = match pending {
-                    Some((output, logits)) => {
-                        HyperConnection::combine(&streams, &output, &logits, self.streams)?
-                    }
-                    None => streams,
-                };
-                let context =
-                    context.ok_or_else(|| Error::new("a PLE layer reads an n-gram context"))?;
-                let (_, windows) = recurrent
-                    .as_mut()
-                    .ok_or_else(|| Error::new("a PLE layer of a stack that keeps no windows"))?;
-                let sum = ple.forward_add(&folded, context, windows, *id)?;
-                (sum, None)
-            }
-        };
-
-        match (&self.fused, fused) {
-            (Some(Fused::GatedDelta(layer)), true) => {
-                let (gdn, _) = recurrent
-                    .as_mut()
-                    .ok_or_else(|| Error::new("a gated delta layer of a stack of no state"))?;
-                return layer
-                    .forward(&streams, pending, gdn, self.ordinal)
-                    .map_err(|error| at("the fused gated delta layer", error));
-            }
-            (Some(Fused::Indexed(layer)), true) => {
-                let axes = match coordinates.is_bound() {
-                    true => coordinates.shape()[0],
-                    false => self.mrope_axes,
-                };
-                return layer
-                    .forward(
-                        &streams,
-                        pending,
-                        columns,
-                        (rotary.inv_freq(), axes),
-                        kv,
-                        ring,
-                        self.ordinal,
-                    )
-                    .map_err(|error| at("the fused indexed attention layer", error));
-            }
-            _ => {}
-        }
-
-        let (streams, input, logits) = self.attn_hyper_connection.forward(streams, pending)?;
-        let logits = logits.ok_or_else(|| Error::new("a block's read states combine logits"))?;
-
-        // The hyper connection mixes whole outputs: each sum is reduced before it.
-        let mixed = match &self.mixer {
-            Mixer::Linear(network) => {
-                let (gdn, _) = recurrent
-                    .as_mut()
-                    .ok_or_else(|| Error::new("a gated delta layer of a stack of no state"))?;
-                network
-                    .forward(&input, gdn, self.ordinal)
-                    .map_err(|error| at("the gated delta network", error))?
-            }
-            Mixer::Attention(attention) => attention
-                .forward(
-                    &input,
-                    rope,
-                    rotary,
-                    coordinates,
-                    columns,
-                    kv,
-                    ring,
-                    self.ordinal,
-                    placement,
-                )
-                .map_err(|error| at("the indexed attention", error))?,
-        }
-        .reduce()?;
-        drop(input);
-
-        let (streams, input, logits) = self
-            .mlp_hyper_connection
-            .forward(streams, Some((mixed, logits)))?;
-        let logits = logits.ok_or_else(|| Error::new("a block's read states combine logits"))?;
-
-        let output = self
-            .mlp
-            .forward(&input)
-            .map_err(|error| at("the routed block", error))?
-            .reduce()?;
-        Ok((streams, output, logits))
-    }
-}
-
-/// `error` of a decoder layer's `part`, named so a refusal points at the computation that made
-/// it.
-fn at(part: &str, error: Error) -> Error {
-    Error::new(format!("{part}: {error}"))
-}
-
-/// The fused operator of the layer at `weights` mixing with `kind`, where its kernels serve the
-/// layer on this device and rank; `None` otherwise.
-fn fused(
-    config: &TextConfig,
-    weights: Weights<'_>,
-    kind: LayerType,
-    routed: layers::nn::Nvfp4Stacks<'_>,
-    mesh: &DeviceMesh,
-) -> Result<Option<Fused>> {
-    let streams = StreamShape {
-        streams: config.hc_count,
-        hidden: config.hidden_size,
-        rank: config.hc_lowrank,
-    };
-    let experts = ExpertShape {
-        experts: config.num_experts,
-        top: config.num_experts_per_tok,
-        width: config.moe_intermediate_size,
-        shared: config.shared_expert_intermediate_size,
-    };
-    Ok(match kind {
-        LayerType::LinearAttention => {
-            let delta = config.gated_delta(weights.dtype());
-            match GatedDeltaMoeLayer::serves(&delta, streams, experts, mesh)? {
-                true => Some(Fused::GatedDelta(Box::new(GatedDeltaMoeLayer::new(
-                    weights, &delta, streams, experts, routed, mesh,
-                )?))),
-                false => None,
-            }
-        }
-        LayerType::FullAttention => {
-            let attention = IndexedShape {
-                heads: config.num_attention_heads,
-                kv_heads: config.num_key_value_heads,
-                head_dim: config.head_dim,
-                index_heads: config.indexer_n_heads,
-                index_dim: config.indexer_head_dim,
-                ratio: config.indexer_compress_ratio,
-                budget: config.indexer_budget,
-                capacity: config.ring_capacity(),
-            };
-            let eps = config.rms_norm_eps;
-            match IndexedMoeLayer::serves(streams, attention, experts, eps, mesh)? {
-                true => Some(Fused::Indexed(Box::new(IndexedMoeLayer::new(
-                    weights, streams, attention, experts, routed, mesh,
-                )?))),
-                false => None,
-            }
-        }
-    })
-}
-
-/// A layer's routed experts and its shared expert at `weights` (`<layer>.mlp`), at the rank
-/// `mesh` places: the experts one module an expert, the shared expert's gate and up projections
-/// apart.
-///
-/// The rank holds the expert axis's window of the block's slots ([`DeviceMesh::experts`]), each
-/// slot the expert the deployment's order places there, and its block of each expert's width
-/// ([`DeviceMesh::expert_tensor`]); the shared expert is split as a dense layer is, over the
-/// whole tensor group.
-fn sparse_moe(
-    config: &TextConfig,
-    weights: Weights<'_>,
-    quantization: &Quantization,
-    mesh: &DeviceMesh,
-    block: String,
-) -> Result<SparseMoe> {
-    let (experts, intermediate) = (config.num_experts, config.moe_intermediate_size);
-    let width = mesh.expert_tensor();
-    if !experts.is_multiple_of(mesh.experts.parts as usize)
-        || !intermediate.is_multiple_of(width.parts as usize)
-    {
-        return Err(Error::new(format!(
-            "{experts} experts of {intermediate} columns over {} expert and {} tensor ranks",
-            mesh.experts.parts, width.parts
-        )));
-    }
-
-    let routing = Routing {
-        experts,
-        top: config.num_experts_per_tok,
-        // The router's weights are the softmax over the selected logits.
-        renormalize: true,
-        // The block routes one row of the hidden width a token, read through the layer's
-        // hyper-connection: not the forward's streams, which are `hc_count` times as wide.
-        hidden: config.hidden_size,
-        block,
-    };
-    let columns = width.range(intermediate);
-    let held = routing.held(mesh, columns.len())?;
-    // The decoder stack's experts are stored one module an expert (NVFP4); the drafter's as
-    // Hugging Face's two BF16 stacks.
-    let stacks = weights.at("experts");
-    let stacks = match stacks.at("gate_up_proj").holds()? {
-        true => held.stacked(&stacks, (config.hidden_size, intermediate), &columns)?,
-        false => held.modules(
-            &stacks,
-            quantization,
-            (experts, config.hidden_size),
-            &columns,
-        )?,
-    };
-    // Fuse the MoE router (`[experts, hidden]`), shared-expert gate padded to 8 rows (keeping `N`
-    // and every strided output slice 16-byte aligned for Blackwell `tcgen05` GEMM, `topk_softmax`,
-    // and `silu_and_mul`), and shared-expert `gate_proj` + `up_proj` into one input projection
-    // (eliminating two GEMMs per MTP/unfused layer).
-    let shared_rows = mesh.tensor.range(config.shared_expert_intermediate_size);
-    let local_shared = shared_rows.len();
-    let gate_stride = (experts + 1).next_multiple_of(8) - experts;
-    let gate_run = 0..experts;
-    let shared_gate_runs: Vec<Range<usize>> = (0..gate_stride).map(|_| 0..1).collect();
-    let shared_runs = std::slice::from_ref(&shared_rows);
-    let shared_weights = weights.at("shared_expert");
-    let fused_in = Linear::concat(
-        quantization,
-        config.hidden_size,
-        &[
-            (weights.at("gate"), std::slice::from_ref(&gate_run)),
-            (weights.at("shared_expert_gate"), shared_gate_runs.as_slice()),
-            (shared_weights.at("gate_proj"), shared_runs),
-            (shared_weights.at("up_proj"), shared_runs),
-        ],
-    )?;
-    let shared_down = RowLinear::new(
-        shared_weights.at("down_proj"),
-        quantization,
-        config.shared_expert_intermediate_size,
-        config.hidden_size,
-        mesh.tensor,
-    )?;
-
-    Ok(SparseMoe::fused_with_shared(
-        Moe::new(stacks, routing, &held, mesh)?,
-        fused_in,
-        gate_stride,
-        local_shared,
-        shared_down,
-    ))
-}
-
 /// Qwen3.8 Flash Next's language model on one rank.
 pub struct Qwen4Exp {
     config: TextConfig,
@@ -465,8 +59,9 @@ pub struct Qwen4Exp {
     /// The read-out of the streams: its norm and mix, without combine logits.
     hyper_connection_mixer: HyperConnection,
     lm_head: Head,
-    /// The sectioned rotation of every step, over the time, row and column coordinates.
-    rotary: Rotary,
+    /// The sectioned rotation of every step, over the time, row and column coordinates, which
+    /// the drafter shares.
+    rope: Rope,
     /// Bytes of a position of the attention cache.
     /// The key/value heads this rank keeps of every attention layer.
     kv_heads: usize,
@@ -483,39 +78,6 @@ pub struct Qwen4Exp {
 }
 
 impl Qwen4Exp {
-    /// The checkpoint's language model configuration.
-    pub fn config(&self) -> &TextConfig {
-        &self.config
-    }
-
-    /// The model's embedding table, which a drafter reads too.
-    pub fn embedding(&self) -> &Embedding {
-        &self.embed_tokens
-    }
-
-    /// The model's head, which a drafter projects with too.
-    pub fn head(&self) -> &Head {
-        &self.lm_head
-    }
-
-    /// The step's rotary coordinates, `[axes, tokens]` I32: `positions` when a step of image
-    /// tokens states them, and each token's position on every axis otherwise.
-    pub fn coordinates(&self, positions: &Tensor) -> Result<Tensor> {
-        if positions.shape().len() == 2 {
-            return positions.reshape(&positions.shape());
-        }
-        let axes = self.config.mrope_axes();
-        let tokens = positions.len();
-        let row = positions.reshape(&[1, tokens])?;
-
-        concat(&vec![&row; axes], 0)
-    }
-
-    /// The rotation of the step.
-    pub fn rotary(&self) -> &Rotary {
-        &self.rotary
-    }
-
     /// Whether the step of `tokens` tokens is one the layers' fused operators serve: a forward
     /// whose tensor axis has symmetric buffers over its four ranks, which the operators reduce
     /// through, and a stride of at most [`FUSED_SPAN`] tokens a request (a decode, a
@@ -549,8 +111,8 @@ impl Qwen4Exp {
         let entry_rope = match all_fused {
             true => None,
             false => {
-                let coordinates = self.coordinates(positions)?;
-                let (cos, sin) = self.rotary.forward(&coordinates)?;
+                let coordinates = self.rope.coordinates(positions)?;
+                let (cos, sin) = self.rope.rotary().forward(&coordinates)?;
                 Some((coordinates, cos, sin))
             }
         };
@@ -579,7 +141,7 @@ impl Qwen4Exp {
             true => {
                 let before =
                     token_history(self.config.history(), self.config.eos_token_id as usize)?;
-                Some(ngram_context(ids, &before, &columns)?)
+                Some(ngram_context(ids, &before, &columns.entry, &columns.index)?)
             }
             false => None,
         };
@@ -600,7 +162,7 @@ impl Qwen4Exp {
                     residual,
                     pending.take(),
                     rope,
-                    &self.rotary,
+                    self.rope.rotary(),
                     coordinates,
                     &columns,
                     context.as_ref(),
@@ -638,7 +200,7 @@ impl Model for Qwen4Exp {
         let config: Config = checkpoint.config()?;
         let (text, quantization) = (config.text_config, config.quantization);
         let quantization = &quantization;
-        let dtype = text.dtype();
+        let dtype = text.dtype;
         let weights = checkpoint.weights(dtype).at("model").at("language_model");
         text.validate()?;
 
@@ -715,7 +277,7 @@ impl Model for Qwen4Exp {
                 text.vocab_size,
                 mesh.tensor,
             )?,
-            rotary: text.rotary()?,
+            rope: Rope::new(&text)?,
             kv_heads,
             tensor: mesh.tensor,
             dtype,
@@ -746,16 +308,11 @@ impl Model for Qwen4Exp {
         }
     }
 
-    /// The prompt positions no step was issued for, as one prompt step; once every prompt
-    /// position is issued, a verification of the token the request continues from and the
-    /// drafter's proposals after it, or a decode of that token alone without a drafter. The
-    /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
+    /// The prompt positions no step was issued for, then a verification of the MTP drafter's
+    /// proposals, or a decode without a drafter ([`next_step`]).
     fn next(&self, request: &Request) -> Option<Forward> {
-        match (request.unissued(), &self.mtp) {
-            (0, Some(mtp)) => Some(Forward::new("verify", mtp.chain().drafts() as u32 + 1)),
-            (0, None) => Some(Forward::new("forward", 1)),
-            (left, _) => Some(Forward::new("forward", left)),
-        }
+        let drafts = self.mtp.as_ref().map(|mtp| mtp.chain().drafts());
+        Some(next_step(request, drafts))
     }
 
     fn forward(&self, batch: &mut Batch<Qwen4ExpState>) -> Result<Outputs> {
@@ -767,8 +324,8 @@ impl Model for Qwen4Exp {
         let unbound = Tensor::unbound();
         let entry_rope = match needs_entry_rope {
             true => {
-                let coordinates = self.coordinates(batch.positions)?;
-                let (cos, sin) = self.rotary.forward(&coordinates)?;
+                let coordinates = self.rope.coordinates(batch.positions)?;
+                let (cos, sin) = self.rope.rotary().forward(&coordinates)?;
                 Some((coordinates, cos, sin))
             }
             false => None,
@@ -788,7 +345,7 @@ impl Model for Qwen4Exp {
 
         // The read-out is row-wise, so it runs on the rows whose tokens are chosen.
         let rows = streams.take(batch.logits, 0)?;
-        let chosen = if batch.sampling.shape().len() == 2 && batch.sampling.width() == 0 {
+        let chosen = if greedy(batch.sampling) {
             let mixed = self.hyper_connection_mixer.norm_mix(&rows)?;
             self.lm_head.greedy_argmax_rows(&mixed)?
         } else {
@@ -803,7 +360,7 @@ impl Model for Qwen4Exp {
         };
 
         // The drafter reads the streams the stack leaves, at the step's own rotation.
-        let verify = batch.function() == "verify";
+        let verify = batch.function() == VERIFY;
         let symmetric_four = entry_fused || collective::symmetric_ranks(Axis::Tensor)? == Some(4);
         let (cache, ring) = batch
             .contexts
@@ -813,7 +370,9 @@ impl Model for Qwen4Exp {
         let mut contexts = DraftContexts { cache, ring };
         let drafter = Drafting {
             mtp,
-            target: self,
+            embedding: &self.embed_tokens,
+            head: &self.lm_head,
+            rope: &self.rope,
             entry_fused,
             symmetric_four,
         };
