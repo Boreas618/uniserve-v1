@@ -736,17 +736,20 @@ fn subscribed(
     consumed: usize,
     key: String,
     request: evoserve::request::Request,
+    request_id: Option<String>,
 ) -> Result<wire::HandledBytes> {
     let consumed = u64::try_from(consumed).unwrap_or(u64::MAX);
     let Some(evoserve::request::Action::Subscribe { head, after, kinds }) = request.action() else {
         bail!("a subscription's request asks no subscription");
     };
-    let (head, after, kinds) = (head.clone(), *after, kinds.clone());
+    let (after, kinds) = (*after, kinds.clone());
+    let head = handlers::with_request_id(head.clone(), request_id.as_deref());
 
     // The head is written once, now: the notifications carry the request without it.
     let session = handlers::Subscription {
         key,
         request: request.accepted(),
+        request_id,
     };
     let session = service::msgpack::encode(&session)
         .map_err(|err| anyhow::anyhow!("encoding a subscription: {err}"))?;
@@ -965,7 +968,7 @@ fn format_video(
     Ok(Some(wire::operated::Reports::FormattedEvents(
         wire::FormattedEvents {
             session: Vec::new(),
-            response: response.bytes,
+            response: handlers::with_request_id(response.bytes, video.request_id.as_deref()),
             finished: true,
             failed,
             samples: Vec::new(),
@@ -1575,6 +1578,7 @@ impl MainProcess {
                     ),
                     max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
                     max_request_id: usize::try_from(req.max_request_id).unwrap_or(usize::MAX),
+                    request_id_headers: req.request_id_headers,
                 };
                 let mut pooled_host: Option<PooledHandler<'_>> = None;
                 let parsing = service::span::now();
@@ -1647,6 +1651,7 @@ impl MainProcess {
                         consumed,
                         key,
                         request,
+                        request_id,
                     } => {
                         let mut pooled = match pooled_host.take() {
                             Some(pooled) => pooled,
@@ -1698,7 +1703,10 @@ impl MainProcess {
                                     need_more: false,
                                     need_bytes: 0,
                                     consumed: u64::try_from(consumed).unwrap_or(u64::MAX),
-                                    response,
+                                    response: handlers::with_request_id(
+                                        response,
+                                        request_id.as_deref(),
+                                    ),
                                     close_after: false,
                                     compute: None,
                                     subscription: None,
@@ -1724,6 +1732,7 @@ impl MainProcess {
                             let session = handlers::Subscription {
                                 key,
                                 request: request.accepted(),
+                                request_id: request_id.clone(),
                             };
                             let session = service::msgpack::encode(&session)
                                 .map_err(|err| anyhow::anyhow!("encoding a job session: {err}"))?;
@@ -1829,6 +1838,7 @@ impl MainProcess {
                             let subscription = handlers::Subscription {
                                 key,
                                 request: request.accepted(),
+                                request_id: request_id.clone(),
                             };
                             // A job's records are the daemon's; a synchronous request's response
                             // states its record's facts, which its session carries.
@@ -1942,7 +1952,7 @@ impl MainProcess {
                             // Every choice's session holds what the head's call kept for the
                             // request's next call.
                             request.keep(head.state);
-                            head.bytes
+                            handlers::with_request_id(head.bytes, request_id.as_deref())
                         } else {
                             Vec::new()
                         };
@@ -1994,7 +2004,8 @@ impl MainProcess {
                         let (others, tasks): (Vec<_>, Vec<_>) = choices.map(prepare).unzip();
 
                         let (first, first_task) = first;
-                        let session = chat::ChatFormatSession::response(first, others);
+                        let mut session = chat::ChatFormatSession::response(first, others);
+                        session.request_id = request_id.clone();
                         let encoded_session = service::msgpack::encode(&session)
                             .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
                         wire::HandledBytes {
@@ -2022,7 +2033,8 @@ impl MainProcess {
                         consumed,
                         key,
                         request,
-                    } => subscribed(consumed, key, request)?,
+                        request_id,
+                    } => subscribed(consumed, key, request, request_id)?,
                 };
                 Ok(Some(wire::operated::Reports::HandledBytes(handled)))
             })();
@@ -2158,10 +2170,13 @@ impl MainProcess {
                     .map_err(|err| anyhow::anyhow!("{err}"))?;
                 let encoded_session = service::msgpack::encode(&session)
                     .map_err(|err| anyhow::anyhow!("encoding chat session: {err}"))?;
+                // A response that was not streamed writes its head now.
+                let response =
+                    handlers::with_request_id(formatted.response, session.request_id.as_deref());
                 Ok(Some(wire::operated::Reports::FormattedEvents(
                     wire::FormattedEvents {
                         session: encoded_session,
-                        response: formatted.response,
+                        response,
                         finished: formatted.finished,
                         failed: formatted.failed,
                         samples: formatted.samples,
@@ -2232,9 +2247,12 @@ impl MainProcess {
         self.work_pooled(Box::new(move || {
             let id = req.id;
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let handlers::Subscription { key, request } =
-                    service::msgpack::decode(&req.session)
-                        .map_err(|err| anyhow::anyhow!("decoding a job session: {err}"))?;
+                let handlers::Subscription {
+                    key,
+                    request,
+                    request_id,
+                } = service::msgpack::decode(&req.session)
+                    .map_err(|err| anyhow::anyhow!("decoding a job session: {err}"))?;
                 let failed = req.failure.is_some();
                 let outputs = job_outputs(req);
                 let mut pooled = handlers.checkout(
@@ -2249,7 +2267,7 @@ impl MainProcess {
                 Ok(Some(wire::operated::Reports::FormattedEvents(
                     wire::FormattedEvents {
                         session: Vec::new(),
-                        response: response.bytes,
+                        response: handlers::with_request_id(response.bytes, request_id.as_deref()),
                         finished: true,
                         failed,
                         samples: Vec::new(),
@@ -2276,9 +2294,12 @@ impl MainProcess {
 
         let job: Job = Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let handlers::Subscription { key, mut request } =
-                    service::msgpack::decode(&req.session)
-                        .map_err(|err| anyhow::anyhow!("decoding a subscription: {err}"))?;
+                let handlers::Subscription {
+                    key,
+                    mut request,
+                    request_id,
+                } = service::msgpack::decode(&req.session)
+                    .map_err(|err| anyhow::anyhow!("decoding a subscription: {err}"))?;
                 let context = handlers::HandlerContext {
                     events_json: req.events_json,
                     generation_config: chat.generation_config().to_vec(),
@@ -2291,8 +2312,12 @@ impl MainProcess {
 
                 // What the response kept is the handler's at the batch after it.
                 request.keep(response.state);
-                let session = service::msgpack::encode(&handlers::Subscription { key, request })
-                    .map_err(|err| anyhow::anyhow!("encoding a subscription: {err}"))?;
+                let session = service::msgpack::encode(&handlers::Subscription {
+                    key,
+                    request,
+                    request_id,
+                })
+                .map_err(|err| anyhow::anyhow!("encoding a subscription: {err}"))?;
                 Ok(Some(wire::operated::Reports::FormattedEvents(
                     wire::FormattedEvents {
                         session,
