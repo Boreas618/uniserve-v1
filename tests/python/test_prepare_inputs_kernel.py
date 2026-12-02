@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 from evoserve_testing.devices import check_cuda as _checked
+from evoserve_testing.kernels import u32
 
 torch = pytest.importorskip("torch")
 
@@ -124,11 +125,6 @@ def kernel(tmp_path_factory):
     function = _checked(driver.cuModuleGetFunction(module, b"prepare_inputs"))
     yield function
     _checked(driver.cuModuleUnload(module))
-
-
-def u32(values: list[int]) -> torch.Tensor:
-    """A U32 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int64).to(torch.uint32).cuda()
 
 
 def as_int(tensor: torch.Tensor) -> list[int]:
