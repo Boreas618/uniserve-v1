@@ -2004,7 +2004,7 @@ impl BufferPool {
         let ghost f7 =
             |b: BlockId| f6(b) + seq_sum(self.copies.vals_spec(), super::f_copy_list_refs(b));
         let ghost total_f = |b: BlockId| {
-            super::holder_refs_fields(
+            super::principal_refs_fields(
                 self.cache.vals_spec(),
                 self.owners.vals_spec(),
                 self.groups.vals_spec(),
@@ -2037,7 +2037,7 @@ impl BufferPool {
                 self.blocks@.len() == n,
                 counts@.len() == n,
                 counts_match(counts@, total_f),
-                forall|b: BlockId| #[trigger] total_f(b) == super::holder_refs_fields(
+                forall|b: BlockId| #[trigger] total_f(b) == super::principal_refs_fields(
                     self.cache.vals_spec(),
                     self.owners.vals_spec(),
                     self.groups.vals_spec(),

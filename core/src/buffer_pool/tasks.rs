@@ -1512,7 +1512,7 @@ impl BufferPool {
     }
 
     /// The next key of a prefetch or of a put is done.
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     pub fn done(&mut self, task: (QueueId, RequestId), tokens: u16)
         requires
             old(self).inv(),

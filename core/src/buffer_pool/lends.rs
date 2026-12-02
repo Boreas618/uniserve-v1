@@ -1791,7 +1791,7 @@ impl BufferPool {
     /// An import's task ended: the owner takes requests again, and with every page copied its
     /// blocks enter its table, private, responded to with `Imported` with their runs; otherwise they
     /// are released when the copies are dropped, responded to with `Failed`.
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     pub(crate) fn imported(
         &mut self,
         task: (QueueId, RequestId),
