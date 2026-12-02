@@ -6423,8 +6423,8 @@ proof fn lemma_arrived(pre: Serving, post: Serving, slot: int, id: RequestId)
 impl Serving {
     /// A request routed to this scheduler: `Contexts` registers it in its lowest free slot and
     /// admits it, mapping the deepest cached prefix every context reaches, and `Requests` admits
-    /// and mounts its record, which reaches that prefix with no step; the backend's execution
-    /// cache takes its parameters ([`Admit`]) and the model is asked for its first step. A
+    /// and mounts its record, which reaches that prefix with no step; the backend learns it is
+    /// admitted ([`Admit`]) and the model is asked for its first step. A
     /// request of a number served already, an empty prompt or one no shorter than the length
     /// limit, or a group that does not exist, is refused.
     fn arrive(&mut self, arrival: Arrival)
@@ -6440,7 +6440,6 @@ impl Serving {
             seed,
             stop,
             home,
-            params,
             inputs,
             salt,
             skip_reading_prefix_cache,
@@ -6510,13 +6509,13 @@ impl Serving {
         // catalogue, which this one never learned.
         if continues && !skip_reading_prefix_cache && import.is_none() {
             let list = Output::List(List { request, slot, group: home });
-            self.arrive_waiting(request, slot, home, prompt, seed, stop, params, list, Ghost(pre));
+            self.arrive_waiting(request, slot, home, prompt, seed, stop, list, Ghost(pre));
             return;
         }
         let hits = self.contexts.tier_hits(slot);
         if hits.len() > 0 && import.is_none() {
             let load = Output::Load(Load::new(request, slot, home, hits));
-            self.arrive_waiting(request, slot, home, prompt, seed, stop, params, load, Ghost(pre));
+            self.arrive_waiting(request, slot, home, prompt, seed, stop, load, Ghost(pre));
             return;
         }
 
@@ -6636,7 +6635,7 @@ impl Serving {
             lend_due: false,
         }));
         let _ = self.ids.insert(request, slot);
-        self.emit(Output::Admit(Admit { request, params }));
+        self.emit(Output::Admit(Admit { request }));
         proof {
             let r = self.requests.records_spec()[request];
             let c = self.contexts.reqs@[slot as int];
@@ -6655,8 +6654,8 @@ impl Serving {
 impl Serving {
     /// The arrival of `request`, registered waiting in `Contexts` slot `slot` (free before the
     /// arrival `pre`), whose start the host tier's blocks `digests` would deepen: `Requests`
-    /// admits its record, which is not mounted and reaches no position, the backend's execution
-    /// cache takes its parameters ([`Admit`]), and the pool is asked to load the blocks
+    /// admits its record, which is not mounted and reaches no position, the backend learns it is
+    /// admitted ([`Admit`]), and the pool is asked to load the blocks
     /// ([`Load`]). It is admitted in `Contexts` once they are loaded ([`Load::loaded`]).
     fn arrive_waiting(
         &mut self,
@@ -6666,7 +6665,6 @@ impl Serving {
         prompt: Vec<Token>,
         seed: u64,
         stop: Stop,
-        params: Vec<u8>,
         asked: Output,
         Ghost(pre): Ghost<Serving>,
     )
@@ -6733,7 +6731,7 @@ impl Serving {
             lend_due: false,
         }));
         let _ = self.ids.insert(request, slot);
-        self.emit(Output::Admit(Admit { request, params }));
+        self.emit(Output::Admit(Admit { request }));
         self.emit(asked);
         proof {
             let r = self.requests.records_spec()[request];
