@@ -10,8 +10,7 @@ publish = false
 evoserve-core.workspace = true
 libc.workspace = true
 libloading.workspace = true
-# The ELF reader of `NativeLibrary::defined_functions`, `NativeLibrary::section` and
-# `NativeLibrary::soname`.
+# The ELF reader of `NativeLibrary::soname`.
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
 # Joins a driver call's name to its generated CUPTI callback id, so the id and the name the
 # collectors report are one token (`cupti::blocking`). The maintained successor of `paste`, with

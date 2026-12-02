@@ -2308,7 +2308,7 @@ fn the_sticky_error_probe_returns_from_another_thread() {
 }
 
 /// One rank of [`two_ranks_exchange_blocks_and_reduce_across_their_group`],
-/// run on its own thread as design 2.4 gives every device one.
+/// run on its own thread as a worker process gives every device one.
 ///
 /// Rank `r` sends block `j` of two `u32` elements as `[100·j + 10·r, + 1]`, so
 /// both the block's owner and the sender are visible in what each rank reads
@@ -2346,7 +2346,7 @@ fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
     }
 
-    // Design 4.3's shape: the group is reached through a shared reference.
+    // The group is reached through a shared reference, as a worker's ranks reach it.
     let send_range = DeviceRange::new(DevicePtr::from_address(send.address()), 16);
     let recv_range = DeviceRange::new(DevicePtr::from_address(recv.address()), 16);
     group
@@ -2396,7 +2396,7 @@ fn two_rank_half(rank: i32, id: UniqueId) -> Result<(), String> {
     world.destroy().map_err(|error| error.to_string())
 }
 
-/// Two ranks in one process, one thread per device (design 2.4): the shape the
+/// Two ranks in one process, one thread per device: the shape the
 /// workers of one process run a world's groups in, and the only test here that would catch a
 /// collective's per-peer count being confused with a buffer's element count.
 #[test]

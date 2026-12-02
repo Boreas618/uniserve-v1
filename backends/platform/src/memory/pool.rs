@@ -38,7 +38,7 @@ use crate::{DeviceId, Error, PinnedBuffer, PrimaryContext, Result, Stream, recla
 pub(super) const POOLS: usize = 3;
 
 /// The three uses device storage is separated into, each with its own
-/// reserved range (design 4.1).
+/// reserved range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PoolKind {
     /// Activations a captured graph reads and writes. Their addresses must

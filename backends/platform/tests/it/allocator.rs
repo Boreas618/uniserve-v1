@@ -1,4 +1,4 @@
-//! The device-storage allocator of design 4.1 against a real driver: pools as
+//! The device-storage allocator against a real driver: pools as
 //! reserved ranges, blocks created and mapped on demand, freed blocks given
 //! out again, mappings reserved against the device's budget before they are
 //! made, and blocks exported as POSIX descriptors.
@@ -17,7 +17,7 @@ use crate::{Kept, at, locked};
 use crate::gpu::{DEVICE, exclusive_driver, read};
 
 /// The budget the worker implements over the storage client's reservation
-/// request (design 8): it records every total reserved and refuses totals above
+/// request: it records every total reserved and refuses totals above
 /// a limit the test can change.
 struct RecordingBudget {
     limit: AtomicU64,
