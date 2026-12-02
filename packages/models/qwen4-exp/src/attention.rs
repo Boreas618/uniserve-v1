@@ -32,7 +32,9 @@
 //! tokens.
 
 use evoserve::context::{self, CopyPages, CopyPagesArgs};
-use layers::nn::{Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm, kv_split};
+use layers::nn::{
+    Columns, Linear, Partial, Rotary, RowLinear, centred_rms_norm as norm, int, kv_split,
+};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, INDEX_KEYS, IndexPut,
     IndexPutArgs, IndexScores, IndexScoresArgs, IndexedAttention, IndexedAttentionArgs, KvWrite,
@@ -42,7 +44,6 @@ use layers::prelude::*;
 use layers::quantization::Quantization;
 
 use crate::config::TextConfig;
-use crate::step::{Columns, int};
 
 /// Where an attention pass writes and reads beside the step's own columns. The decoder stack's
 /// layers take the step's ([`Placement::step`]); a drafter's chained pass, one token a row past
