@@ -482,40 +482,60 @@ impl Revisions {
                 .collect(),
         };
 
-        // The revision is written under a name that is no number and renamed into place, so a
-        // crash never leaves a partial revision.
-        let temporary = self.root.join(REVISIONS).join(format!("{number}.new"));
-        if temporary.exists() {
-            std::fs::remove_dir_all(&temporary)
-                .with_context(|| format!("removing {}", temporary.display()))?;
-        }
-        // Every file of the revision is written and synced at once, the syncs overlapped
-        // ([`write_tree`]): the directory is renamed into place only once all of them are
-        // durable, so a revision is whole or absent, and its syncs cost a network file system
-        // one round trip rather than one per file.
         let record = toml::to_string_pretty(&record).context("printing the revision's record")?;
         // The revision's engines start out holding the current revision's modules.
         let keys = match self.current()? {
             Some(current) => lines(&self.module_keys(current)?),
             None => String::new(),
         };
-        let source = temporary.join(SOURCE);
-        let mut files: Vec<(PathBuf, &[u8])> = package
-            .files
+        let staged = self.stage(
+            number,
+            &package.files,
+            (!keys.is_empty()).then_some(keys.as_str()),
+            &record,
+        )?;
+        let path = self.path(number);
+        std::fs::rename(&staged, &path)
+            .with_context(|| format!("renaming {} into place", staged.display()))?;
+        sync_directory(&self.root.join(REVISIONS))?;
+        self.traced(serde_json::json!({"k": "begin", "rev": number}));
+        Ok(number)
+    }
+
+    /// Writes revision `number`'s directory under a name that is no number, `<number>.new` in
+    /// `revisions`, and returns it for the caller to rename into place, so a crash never leaves a
+    /// partial revision: the root package's `source` files, the module `keys` when there are any,
+    /// and the `record`. Every file is written and synced at once, the syncs overlapped
+    /// ([`write_tree`]): the directory is renamed into place only once all of them are durable,
+    /// so a revision is whole or absent, and its syncs cost a network file system one round trip
+    /// rather than one per file. A directory a crash left under that name is removed first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the directory cannot be removed or a file cannot be written or synced.
+    fn stage(
+        &self,
+        number: u64,
+        source: &BTreeMap<PathBuf, Vec<u8>>,
+        keys: Option<&str>,
+        record: &str,
+    ) -> anyhow::Result<PathBuf> {
+        let temporary = self.root.join(REVISIONS).join(format!("{number}.new"));
+        if temporary.exists() {
+            std::fs::remove_dir_all(&temporary)
+                .with_context(|| format!("removing {}", temporary.display()))?;
+        }
+        let source_directory = temporary.join(SOURCE);
+        let mut files: Vec<(PathBuf, &[u8])> = source
             .iter()
-            .map(|(path, contents)| (source.join(path), contents.as_slice()))
+            .map(|(path, contents)| (source_directory.join(path), contents.as_slice()))
             .collect();
-        if !keys.is_empty() {
+        if let Some(keys) = keys {
             files.push((temporary.join(MODULE_KEYS), keys.as_bytes()));
         }
         files.push((temporary.join(RECORD), record.as_bytes()));
         write_tree(&files)?;
-        let path = self.path(number);
-        std::fs::rename(&temporary, &path)
-            .with_context(|| format!("renaming {} into place", temporary.display()))?;
-        sync_directory(&self.root.join(REVISIONS))?;
-        self.traced(serde_json::json!({"k": "begin", "rev": number}));
-        Ok(number)
+        Ok(temporary)
     }
 
     /// The keys revision `number` records of the compiled modules its engines loaded, ascending;
@@ -588,6 +608,18 @@ impl Revisions {
     ///
     /// Fails when the record or the link cannot be written.
     pub fn converged(&self, number: u64, seconds: f64, program: bool) -> anyhow::Result<()> {
+        self.record_converged(number, seconds, program)?;
+        self.make_current(number)
+    }
+
+    /// Records in revision `number`'s record that it converged after `seconds`, by this image,
+    /// its module changes as [`Effect::Program`] when `program` ([`Self::converged`]); returns
+    /// the record written.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be read or written.
+    fn record_converged(&self, number: u64, seconds: f64, program: bool) -> anyhow::Result<Record> {
         let mut record = self.record(number)?;
         if program {
             as_program(&mut record);
@@ -597,7 +629,17 @@ impl Revisions {
         record.result = Status::Converged;
         record.seconds = Some(seconds);
         self.write_record(&record)?;
+        Ok(record)
+    }
 
+    /// Makes revision `number` current: a new link is renamed over `current`, so `current` names
+    /// one revision or the other at every moment; the state directory is synced and the
+    /// convergence traced.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the link cannot be written.
+    fn make_current(&self, number: u64) -> anyhow::Result<()> {
         let temporary = self.root.join(format!("{CURRENT}.new"));
         if std::fs::symlink_metadata(&temporary).is_ok() {
             std::fs::remove_file(&temporary)
@@ -770,22 +812,12 @@ impl Revisions {
             .with_context(|| format!("creating {}", revisions_dir.display()))?;
         for rev in &exported.revisions {
             let final_dir = self.path(rev.number);
-            let temporary = revisions_dir.join(format!("{}.new", rev.number));
-            if temporary.exists() {
-                std::fs::remove_dir_all(&temporary)
-                    .with_context(|| format!("removing {}", temporary.display()))?;
-            }
-            let source_dir = temporary.join(SOURCE);
-            let mut files: Vec<(PathBuf, &[u8])> = rev
-                .source
-                .iter()
-                .map(|(path, contents)| (source_dir.join(path), contents.as_slice()))
-                .collect();
-            if let Some(keys) = &rev.module_keys {
-                files.push((temporary.join(MODULE_KEYS), keys.as_bytes()));
-            }
-            files.push((temporary.join(RECORD), rev.record_toml.as_bytes()));
-            write_tree(&files)?;
+            let temporary = self.stage(
+                rev.number,
+                &rev.source,
+                rev.module_keys.as_deref(),
+                &rev.record_toml,
+            )?;
             if final_dir.exists() {
                 std::fs::remove_dir_all(&final_dir)
                     .with_context(|| format!("replacing {}", final_dir.display()))?;
@@ -800,27 +832,12 @@ impl Revisions {
     /// marks `number` converged, records `handover.toml` as `Taken`, and atomically swaps `current`
     /// to point at `revisions/<number>`.
     pub fn take_converged(&self, number: u64, seconds: f64) -> anyhow::Result<Record> {
-        let mut record = self.record(number)?;
-        record.evoserve = super::evoserve_version();
-        record.result = Status::Converged;
-        record.seconds = Some(seconds);
-        self.write_record(&record)?;
+        let record = self.record_converged(number, seconds, false)?;
         self.write_handover_answer(&HandoverAnswer {
             revision: number,
             outcome: HandoverOutcome::Taken,
         })?;
-
-        let temporary = self.root.join(format!("{CURRENT}.new"));
-        if std::fs::symlink_metadata(&temporary).is_ok() {
-            std::fs::remove_file(&temporary)
-                .with_context(|| format!("removing {}", temporary.display()))?;
-        }
-        std::os::unix::fs::symlink(Path::new(REVISIONS).join(number.to_string()), &temporary)
-            .with_context(|| format!("linking {}", temporary.display()))?;
-        std::fs::rename(&temporary, self.root.join(CURRENT))
-            .with_context(|| format!("replacing {}", self.root.join(CURRENT).display()))?;
-        sync_directory(&self.root)?;
-        self.traced(serde_json::json!({"k": "converged", "rev": number}));
+        self.make_current(number)?;
         Ok(record)
     }
 
