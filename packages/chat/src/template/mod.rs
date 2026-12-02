@@ -8,19 +8,19 @@
 //! Rendering converts each message of the conversation (`crate::conversation::Message`)
 //! into a `TemplateMessage`, the JSON shape that Hugging Face templates inspect: assistant
 //! messages split into visible `content`, `reasoning_content`, and `tool_calls`, and message
-//! content takes the shape selected by `ChatTemplateContentFormat` (configured, or detected in
+//! content takes the shape selected by `ContentFormat` (configured, or detected in
 //! `format` when unset). The template is given the tools the model may call. The template
 //! environment's compatibility with Python Jinja lives in `python`.
 
 use evoserve::processor::Refusal;
 
 use crate::conversation::{
-    Content, ContentPart, Function, GenerationPromptMode, Message, Render, Tool, ToolCall,
+    Content, ContentFormat, ContentPart, Function, GenerationPromptMode, Message, Render, Tool,
+    ToolCall,
 };
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue};
 
-use self::format::ChatTemplateContentFormat;
 use self::jinja::{CompiledChatTemplate, RequestVariables, TemplateContext};
 use self::metadata::SpecialTokens;
 use self::python::{TemplateValue, to_template_value};
@@ -62,7 +62,7 @@ impl HfChatRenderer {
     pub fn new(
         template: Option<String>,
         default_template_kwargs: Map<String, JsonValue>,
-        content_format: Option<ChatTemplateContentFormat>,
+        content_format: Option<ContentFormat>,
     ) -> Result<Self, TemplateError> {
         Ok(Self {
             default_template: template
@@ -257,7 +257,7 @@ struct TemplateToolDefinition {
 /// Converts chat messages into the value shape expected by Jinja chat templates.
 fn to_template_messages(
     messages: &[Message],
-    content_format: ChatTemplateContentFormat,
+    content_format: ContentFormat,
     image_markup: Option<&str>,
 ) -> Result<Vec<TemplateMessage>, Refusal> {
     messages
@@ -274,7 +274,7 @@ fn to_template_messages(
 /// as request tools do, an empty list as none.
 fn to_template_message(
     message: &Message,
-    content_format: ChatTemplateContentFormat,
+    content_format: ContentFormat,
     image_markup: Option<&str>,
 ) -> Result<TemplateMessage, Refusal> {
     let message_of = |role, content: &Content| -> Result<TemplateMessage, Refusal> {
@@ -375,17 +375,17 @@ fn to_template_tool_calls(calls: &[ToolCall]) -> Result<Option<Vec<TemplateToolC
 /// templates that branch on `content is string` see the caller's shape.
 fn to_template_content(
     content: &Content,
-    content_format: ChatTemplateContentFormat,
+    content_format: ContentFormat,
     image_markup: Option<&str>,
 ) -> Result<TemplateContent, Refusal> {
     Ok(match content_format {
-        ChatTemplateContentFormat::String => {
+        ContentFormat::String => {
             TemplateContent::String(to_template_string_content(content, image_markup)?)
         }
-        ChatTemplateContentFormat::OpenAi => {
+        ContentFormat::OpenAi => {
             TemplateContent::OpenAi(to_template_openai_content(content, image_markup)?)
         }
-        ChatTemplateContentFormat::Preserve => match content {
+        ContentFormat::Preserve => match content {
             Content::Text(text) => TemplateContent::String(text.clone()),
             Content::Parts(_) => {
                 TemplateContent::OpenAi(to_template_openai_content(content, image_markup)?)
