@@ -119,6 +119,29 @@ impl Scheduler {
         self.publishing.push(Publishing { publish, blocks });
     }
 
+    /// The request of `owner` published checkpoint `block` at column `at` of an overwritten
+    /// class. Past its prompt, the checkpoint is its decode's, and supersedes the checkpoint its
+    /// decode published before (`Blocks::supersede`); a prompt's checkpoints supersede nothing.
+    fn checkpoint_published(&mut self, owner: OwnerId, at: u32, block: usize) {
+        let block_size = self.block_size as u64;
+        let Some(entry) = self
+            .request_of(owner)
+            .and_then(|id| self.cache.get_mut(&id))
+        else {
+            return;
+        };
+        // Column `at` holds the state after `at` blocks of positions.
+        if u64::from(at).saturating_mul(block_size) <= entry.prompt.len() as u64 {
+            return;
+        }
+        let previous = entry.decode_checkpoint.replace(block);
+        if let Some(previous) = previous
+            && previous != block
+        {
+            self.blocks.supersede(previous);
+        }
+    }
+
     /// The pool's answer to a block's `Commit`: `Committed` and `Duplicate` publish it under its
     /// key, anything else does not. A `Publish` whose commits are all answered learns the
     /// identities of its blocks, up to the first not published.
@@ -135,6 +158,11 @@ impl Scheduler {
         };
         let published = matches!(completion, Completion::Committed | Completion::Duplicate);
         let identity = published.then(|| self.blocks.identity(*key, *class));
+        if let Some(block) = identity
+            && self.overwritten.contains(class)
+        {
+            self.checkpoint_published(*owner, *at, block);
+        }
         // Every page a commit names was placed by the step's `Grow` (a checkpoint as the reach
         // of its overwritten class), so a refusal is no lack of a page: the machine took the
         // block as published, and the request cannot run on a block the pool did not take. It
@@ -279,6 +307,12 @@ impl Scheduler {
                     .iter()
                     .map(|(context, index, key)| ((*context, *index), *key)),
             );
+        }
+        // A superseded decode checkpoint another request's prefix ends at is in use again.
+        for (_, _, key) in &blocks {
+            if let Some(block) = self.blocks.id_of(key) {
+                self.blocks.reused(block);
+            }
         }
         // An admission's blocks its loads already put in the owner's pages are not pinned
         // again.
