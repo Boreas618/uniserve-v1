@@ -9,6 +9,9 @@
 //!   [`BufferPool::spec_view`]: P3 disjointness and bounds and exact P6/P7 region free and member
 //!   cardinalities (`lemma_inv_refines_spec_conservation`), invoked by every
 //!   [`crate::Machine::take`].
+//! - Every such state's projection satisfies P1 isolation ([`spec::spec_p1_isolation`]) and P2
+//!   integrity apart from its pin clause ([`spec_p2_integrity_except_pins`])
+//!   (`lemma_inv_refines_spec_isolation`), also invoked by every [`crate::Machine::take`].
 //!
 //! The projection states the regions, owners, slots, host copies, trial, `completed` words,
 //! epochs, and capacity words; it does not project owner tables, device copies, validity,
@@ -36,7 +39,9 @@ use super::spec::{
     SpecTableEntry, SpecTask, SpecTrial, SpecUnit,
 };
 #[cfg(verus_keep_ghost)]
-use super::{Block, ClientId};
+use super::{Block, BlockId, ClientId, Held, Memories, Owner, Validity};
+#[cfg(verus_keep_ghost)]
+use crate::collections::{DenseMap, TableKey, lemma_seq_sum_at, lemma_seq_sum_two_at, seq_sum};
 
 verus! {
 
@@ -1150,7 +1155,7 @@ impl BufferPool {
     }
 
     /// Helper: the first unit `(runs[0].region, runs[0].first)` of any live non-empty-runs block
-    /// is contained in `spec_blocks_units(self.blocks@)`.
+    /// is one of its own units and is contained in `spec_blocks_units(self.blocks@)`.
     proof fn lemma_block_first_unit_in_held(&self, bid: usize)
         requires
             self.inv(),
@@ -1158,6 +1163,9 @@ impl BufferPool {
             self.blocks@[bid as int].is_some(),
             self.blocks@[bid as int].unwrap().runs@.len() > 0,
         ensures
+            spec_runs_units(self.blocks@[bid as int].unwrap().runs@).contains(
+                spec_block_first(self.blocks@, bid),
+            ),
             ({
                 let r0 = self.blocks@[bid as int].unwrap().runs@[0];
                 spec_blocks_units(self.blocks@).contains((r0.region, r0.first))
@@ -1166,6 +1174,28 @@ impl BufferPool {
         let b = self.blocks@[bid as int].unwrap();
         let r0 = b.runs@[0];
         let u: SpecUnit = (r0.region, r0.first);
+        self.lemma_block_runs_bounded(bid as int);
+        lemma_runs_units_membership(b.runs@);
+        assert(r0.count > 0);
+        assert(r0.first as int <= u.1 as int && (u.1 as int) < r0.end_spec());
+        assert(spec_runs_units(b.runs@).contains(u));
+        Self::lemma_blocks_units_contains_block(self.blocks@, bid as int, u);
+    }
+
+    /// Every run of a live block ends within the `u32` unit index space.
+    proof fn lemma_block_runs_bounded(&self, bid: int)
+        requires
+            self.inv(),
+            0 <= bid < self.blocks@.len(),
+            self.blocks@[bid].is_some(),
+        ensures
+            forall|k: int|
+                0 <= k < self.blocks@[bid].unwrap().runs@.len()
+                    ==> (#[trigger] self.blocks@[bid].unwrap().runs@[k]).end_spec()
+                    <= u32::MAX as int + 1,
+    {
+        let b = self.blocks@[bid].unwrap();
+        assert(b.wf(self.regions@));
         assert forall|k: int| 0 <= k < b.runs@.len() implies
             (#[trigger] b.runs@[k]).end_spec() <= u32::MAX as int + 1
         by {
@@ -1176,22 +1206,20 @@ impl BufferPool {
                 self.regions@[rk.region as int].span_spec().1,
             ));
         };
-        lemma_runs_units_membership(b.runs@);
-        assert(r0.count > 0);
-        assert(r0.first as int <= u.1 as int && (u.1 as int) < r0.end_spec());
-        assert(spec_runs_units(b.runs@).contains(u));
-        Self::lemma_blocks_units_contains_block(self.blocks@, bid as int, u);
     }
 
     /// Concrete-to-abstract invariant bridge: for every reachable [`BufferPool`] satisfying
-    /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys [`spec_kv_conserved`], plus
-    /// concrete P8 fill-copy disjointness and sorted owner tables. Invoked by every
-    /// [`crate::Machine::take`], so every step of the machine states it of its result.
+    /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys [`spec_kv_conserved`], full P3
+    /// conservation ([`spec::spec_p3_conservation`]), exact P7 capacity identity
+    /// ([`spec::spec_p7_capacity_identity`]), plus concrete P8 fill-copy disjointness and sorted
+    /// owner tables. Invoked by every [`crate::Machine::take`].
     pub proof fn lemma_inv_refines_spec_conservation(&self)
         requires
             self.inv(),
         ensures
             spec_kv_conserved(self.spec_view()),
+            spec::spec_p3_conservation(self.spec_view()),
+            spec::spec_p7_capacity_identity(self.spec_view()),
             self.fill_copies_disjoint_spec(),
             self.owner_tables_sorted_spec(),
             self.spec_view().now == self.now_spec(),
@@ -1201,11 +1229,45 @@ impl BufferPool {
         lemma_pool_regions_sets(self.regions@);
         lemma_blocks_units_contained_and_disjoint(self.blocks@, self.regions@);
 
+        // Full P3 coverage (`free ∪ held == member`) from `regions_covered`.
+        assert(s.free.union(s.held) =~= s.member) by {
+            assert forall|u: SpecUnit| s.member.contains(u) implies s.free.contains(u) || s.held.contains(u) by {
+                assert((u.0 as int) < self.regions@.len());
+                assert(self.regions@[u.0 as int].member_set().contains(u.1 as int));
+                if !s.free.contains(u) {
+                    assert(!self.regions@[u.0 as int].free_set().contains(u.1 as int));
+                    assert(!super::runs_hold_unit(Seq::empty(), u.0, u.1 as int));
+                    let bid = choose|bid: int|
+                        0 <= bid < self.blocks@.len()
+                            && (#[trigger] self.blocks@[bid]).is_some()
+                            && super::runs_hold_unit(self.blocks@[bid].unwrap().runs@, u.0, u.1 as int);
+                    let b = self.blocks@[bid].unwrap();
+                    let k = choose|k: int|
+                        0 <= k < b.runs@.len()
+                            && (#[trigger] b.runs@[k]).region == u.0
+                            && b.runs@[k].unit_set().contains(u.1 as int);
+                    assert forall|m: int| 0 <= m < b.runs@.len() implies
+                        (#[trigger] b.runs@[m]).end_spec() <= u32::MAX as int + 1
+                    by {
+                        let rm = b.runs@[m];
+                        assert(rm.wf(
+                            rm.region,
+                            self.regions@[rm.region as int].span_spec().0,
+                            self.regions@[rm.region as int].span_spec().1,
+                        ));
+                    };
+                    lemma_runs_units_membership(b.runs@);
+                    assert(spec_runs_units(b.runs@).contains(u));
+                    Self::lemma_blocks_units_contains_block(self.blocks@, bid, u);
+                }
+            };
+        };
+
         assert forall|r: u8| #[trigger] s.region_cap.dom().contains(r) implies {
             &&& spec::spec_region_units(s.member, r).len() == s.region_cap[r]
             &&& spec::spec_free_in(s, r).len() == s.cap_free[r]
             &&& spec::spec_free_in(s, r).len() + spec::spec_held_in(s, r).len()
-                <= s.region_cap[r]
+                == s.region_cap[r]
         } by {
             let reg = self.regions@[r as int];
             lemma_region_units_props(reg, r);
@@ -1215,9 +1277,8 @@ impl BufferPool {
             assert(ff =~= spec_region_free_units(reg));
             assert(fm =~= spec_region_member_units(reg));
             assert(ff.disjoint(fh));
-            assert(ff.union(fh).subset_of(fm));
+            assert(ff.union(fh) =~= fm);
             vstd::set_lib::lemma_set_disjoint_lens(ff, fh);
-            vstd::set_lib::lemma_len_subset(ff.union(fh), fm);
         };
 
         assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
@@ -1280,6 +1341,919 @@ impl BufferPool {
                     self.lemma_block_first_unit_in_held(bid);
                 }
                 None => {}
+            }
+        };
+    }
+}
+
+// ============================================================================
+// P1 isolation and P2 integrity of the projection
+// ============================================================================
+//
+// The projection names each live block by its first unit `(runs[0].region, runs[0].first)`
+// (`spec_block_first`). Live blocks have disjoint runs (`blocks_disjoint`), so that naming is
+// injective, and every spec-level holder of a unit is a concrete holder of the one block it
+// names. The per-block holder counts of `block_roles_ok_fields` (`sl + pr + cw + gp <= 1`, a
+// private block has no cache or pin holder, `cr <= 1`) then give the spec's exclusivity clauses.
+
+/// P2 (Integrity) of `s` apart from its pin clause (every `Shared` owner-table entry names a
+/// cached unit valid in its owner's group memory): each device- and host-cache unit belongs to one
+/// key (and one region), is held and not free, is neither private nor a copy target, and is valid
+/// (a device-cache unit in at least one memory); deferred work holds its units until due.
+pub open spec fn spec_p2_integrity_except_pins(s: SpecPoolState) -> bool {
+    &&& forall|k1: Key, r1: u8, k2: Key, r2: u8|
+        #![trigger s.cache[(k1, r1)], s.cache[(k2, r2)]]
+        s.cache.dom().contains((k1, r1)) && s.cache.dom().contains((k2, r2))
+            && s.cache[(k1, r1)] == s.cache[(k2, r2)]
+            ==> k1 == k2 && r1 == r2
+    &&& forall|k1: Key, k2: Key|
+        #![trigger s.hcache[k1], s.hcache[k2]]
+        s.hcache.dom().contains(k1) && s.hcache.dom().contains(k2)
+            && s.hcache[k1] == s.hcache[k2]
+            ==> k1 == k2
+    &&& forall|k: Key, r: u8|
+        #[trigger] s.cache.dom().contains((k, r)) ==> {
+            let u = s.cache[(k, r)];
+            &&& u.0 == r
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+            &&& !spec::spec_is_private_table(s, u)
+            &&& !spec::spec_is_copy_target(s, u)
+            &&& s.valid.dom().contains(u) && !s.valid[u].is_empty()
+        }
+    &&& forall|k: Key|
+        #[trigger] s.hcache.dom().contains(k) ==> {
+            let u = s.hcache[k];
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+            &&& !spec::spec_is_private_table(s, u)
+            &&& !spec::spec_is_copy_target(s, u)
+            &&& s.valid.dom().contains(u)
+        }
+    &&& forall|d: SpecDeferred|
+        #[trigger] s.deferred.contains(d) ==> {
+            forall|u: SpecUnit| #[trigger] d.units.contains(u) ==> s.held.contains(u) && !s.free.contains(u)
+        }
+}
+
+/// Whether `bid` names a live block with at least one run, the blocks the projection shows.
+pub(crate) open spec fn spec_block_live(blocks: Seq<Option<Block>>, bid: BlockId) -> bool {
+    &&& (bid as int) < blocks.len()
+    &&& blocks[bid as int].is_some()
+    &&& blocks[bid as int].unwrap().runs@.len() > 0
+}
+
+/// The unit that names block `bid` in the projection: the first unit of its first run.
+pub(crate) open spec fn spec_block_first(blocks: Seq<Option<Block>>, bid: BlockId) -> SpecUnit {
+    let r0 = blocks[bid as int].unwrap().runs@[0];
+    (r0.region, r0.first)
+}
+
+/// Two distinct indices' contributions sum to at most `seq_sum`, in either order.
+proof fn lemma_seq_sum_two_any<V>(s: Seq<V>, i: int, j: int, f: spec_fn(V) -> nat)
+    requires
+        0 <= i < s.len(),
+        0 <= j < s.len(),
+        i != j,
+    ensures
+        f(s[i]) + f(s[j]) <= seq_sum(s, f),
+{
+    if i < j {
+        lemma_seq_sum_two_at(s, i, j, f);
+    } else {
+        lemma_seq_sum_two_at(s, j, i, f);
+    }
+}
+
+/// The weight of one key's value in a well-formed dense map is bounded by the sum over its values.
+proof fn lemma_dense_sum_at<K: TableKey, V>(m: &DenseMap<K, V>, k: K, f: spec_fn(V) -> nat)
+    requires
+        m.wf(),
+        m.dom_spec().contains(k),
+    ensures
+        f(m.map_view()[k]) <= seq_sum(m.vals_spec(), f),
+{
+    m.lemma_wf_lens();
+    assert(m.keys_spec().contains(k));
+    let i = choose|i: int| 0 <= i < m.keys_spec().len() && m.keys_spec()[i] == k;
+    m.lemma_map_view_at(i);
+    lemma_seq_sum_at(m.vals_spec(), i, f);
+}
+
+/// The weights of two distinct keys' values in a well-formed dense map sum to at most the sum
+/// over its values: distinct keys sit at distinct dense indices.
+proof fn lemma_dense_sum_two<K: TableKey, V>(
+    m: &DenseMap<K, V>,
+    k1: K,
+    k2: K,
+    f: spec_fn(V) -> nat,
+)
+    requires
+        m.wf(),
+        m.dom_spec().contains(k1),
+        m.dom_spec().contains(k2),
+        k1 != k2,
+    ensures
+        f(m.map_view()[k1]) + f(m.map_view()[k2]) <= seq_sum(m.vals_spec(), f),
+{
+    m.lemma_wf_lens();
+    assert(m.keys_spec().contains(k1));
+    assert(m.keys_spec().contains(k2));
+    let i = choose|i: int| 0 <= i < m.keys_spec().len() && m.keys_spec()[i] == k1;
+    let j = choose|j: int| 0 <= j < m.keys_spec().len() && m.keys_spec()[j] == k2;
+    m.lemma_map_view_at(i);
+    m.lemma_map_view_at(j);
+    lemma_seq_sum_two_any(m.vals_spec(), i, j, f);
+}
+
+/// The index of `pos` in a sorted owner table that holds it: the entry `table_lookup_spec`
+/// reads, since sorted positions are distinct.
+proof fn lemma_table_index(t: Seq<(u32, Held)>, pos: u32) -> (i: int)
+    requires
+        super::table_sorted(t),
+        super::table_lookup_spec(t, pos).is_some(),
+    ensures
+        0 <= i < t.len(),
+        t[i].0 == pos,
+        super::table_lookup_spec(t, pos) == Some(t[i].1),
+{
+    let i = choose|i: int| 0 <= i < t.len() && (#[trigger] t[i]).0 == pos;
+    assert forall|j: int| 0 <= j < t.len() && (#[trigger] t[j]).0 == pos implies j == i by {
+        if j < i {
+            assert(t[j].0 < t[i].0);
+        } else if j > i {
+            assert(t[i].0 < t[j].0);
+        }
+    };
+    i
+}
+
+/// Private references to `bid` in one owner table: one per position that holds it privately.
+proof fn lemma_table_priv_refs(t: Seq<(u32, Held)>, p1: u32, p2: u32, bid: BlockId)
+    requires
+        super::table_sorted(t),
+        super::table_lookup_spec(t, p1) == Some(Held::Private(bid)),
+        super::table_lookup_spec(t, p2) == Some(Held::Private(bid)),
+    ensures
+        super::owner_table_priv_refs(t, bid) >= if p1 == p2 { 1nat } else { 2nat },
+{
+    let f = super::f_held_priv_refs(bid);
+    let i1 = lemma_table_index(t, p1);
+    let i2 = lemma_table_index(t, p2);
+    assert(f(t[i1]) == 1nat);
+    if p1 == p2 {
+        lemma_seq_sum_at(t, i1, f);
+    } else {
+        assert(f(t[i2]) == 1nat);
+        lemma_seq_sum_two_any(t, i1, i2, f);
+    }
+}
+
+/// Private references to `bid` in one owner: one per `(class, position)` that holds it privately.
+proof fn lemma_owner_priv_refs(ow: Owner, c1: u8, p1: u32, c2: u8, p2: u32, bid: BlockId)
+    requires
+        (c1 as int) < ow.tables@.len(),
+        (c2 as int) < ow.tables@.len(),
+        super::table_sorted(ow.tables@[c1 as int]@),
+        super::table_sorted(ow.tables@[c2 as int]@),
+        super::table_lookup_spec(ow.tables@[c1 as int]@, p1) == Some(Held::Private(bid)),
+        super::table_lookup_spec(ow.tables@[c2 as int]@, p2) == Some(Held::Private(bid)),
+    ensures
+        super::owner_priv_refs(ow, bid) >= if c1 == c2 && p1 == p2 { 1nat } else { 2nat },
+{
+    let f = super::f_owner_table_priv_refs(bid);
+    if c1 == c2 {
+        lemma_table_priv_refs(ow.tables@[c1 as int]@, p1, p2, bid);
+        lemma_seq_sum_at(ow.tables@, c1 as int, f);
+    } else {
+        lemma_table_priv_refs(ow.tables@[c1 as int]@, p1, p1, bid);
+        lemma_table_priv_refs(ow.tables@[c2 as int]@, p2, p2, bid);
+        lemma_seq_sum_two_any(ow.tables@, c1 as int, c2 as int, f);
+    }
+}
+
+/// A position holding `bid` shared is a shared reference to `bid` in its owner.
+proof fn lemma_owner_shared_ref(ow: Owner, c: u8, p: u32, bid: BlockId)
+    requires
+        (c as int) < ow.tables@.len(),
+        super::table_sorted(ow.tables@[c as int]@),
+        super::table_lookup_spec(ow.tables@[c as int]@, p) == Some(Held::Shared(bid)),
+    ensures
+        super::owner_shared_refs(ow, bid) >= 1,
+{
+    let t = ow.tables@[c as int]@;
+    let i = lemma_table_index(t, p);
+    lemma_seq_sum_at(t, i, super::f_held_shared_refs(bid));
+    lemma_seq_sum_at(ow.tables@, c as int, super::f_owner_table_shared_refs(bid));
+}
+
+/// A nonzero mask has a member in its `bits_set_below` set: the highest set bit below `n`.
+proof fn lemma_bits_member(mask: u64, n: nat) -> (m: u8)
+    requires
+        n <= 64,
+        (mask & Memories::low_bits(n as u8)) != 0,
+    ensures
+        (m as nat) < n,
+        Memories::bits_set_below(mask, n).contains(m),
+    decreases n,
+{
+    if n == 0 {
+        let z = Memories::low_bits(0);
+        assert(Memories::low_bits(0) == 0u64) by (bit_vector);
+        assert((mask & z) == 0u64) by (bit_vector)
+            requires
+                z == 0u64,
+        ;
+        0
+    } else {
+        let top = (n - 1) as u8;
+        let bit: u64 = 1u64 << (top as u64);
+        let cur = Memories::low_bits(top);
+        let next = Memories::low_bits(n as u8);
+        assert(next == (cur | bit)) by (bit_vector)
+            requires
+                top < 64,
+                bit == (1u64 << (top as u64)),
+                cur == sub(1u64 << (top as u64), 1u64),
+                next == (if top + 1 >= 64 {
+                    u64::MAX
+                } else {
+                    sub(1u64 << ((top + 1) as u64), 1u64)
+                }),
+        ;
+        if (mask & bit) != 0 {
+            top
+        } else {
+            assert((mask & cur) != 0u64) by (bit_vector)
+                requires
+                    (mask & next) != 0u64,
+                    next == (cur | bit),
+                    (mask & bit) == 0u64,
+            ;
+            lemma_bits_member(mask, (n - 1) as nat)
+        }
+    }
+}
+
+/// A validity that names a memory has a nonempty memory set.
+proof fn lemma_validity_nonempty(v: Validity)
+    requires
+        v.nonempty_spec(),
+    ensures
+        !v.to_set_spec().is_empty(),
+{
+    let mask = match v {
+        Validity::Everywhere => u64::MAX,
+        Validity::In(valid) => valid.0,
+    };
+    let all = Memories::low_bits(64);
+    assert(all == u64::MAX);
+    assert((mask & all) != 0u64) by (bit_vector)
+        requires
+            mask != 0u64,
+            all == u64::MAX,
+    ;
+    let m = lemma_bits_member(mask, 64);
+    assert(v.to_set_spec().contains(m));
+}
+
+impl BufferPool {
+    /// Slot references to `bid` across the pool's owners (`sl` of `block_roles_ok_fields`).
+    spec fn spec_slot_refs(&self, bid: BlockId) -> nat {
+        seq_sum(self.owners.vals_spec(), super::f_owner_slot_refs(bid))
+    }
+
+    /// Private owner-table references to `bid` (`pr`).
+    spec fn spec_priv_refs(&self, bid: BlockId) -> nat {
+        seq_sum(self.owners.vals_spec(), super::f_owner_priv_refs(bid))
+    }
+
+    /// Shared (pinning) owner-table references to `bid` (`sh`).
+    spec fn spec_shared_refs(&self, bid: BlockId) -> nat {
+        seq_sum(self.owners.vals_spec(), super::f_owner_shared_refs(bid))
+    }
+
+    /// Device-cache references to `bid` (`cd`).
+    spec fn spec_device_refs(&self, bid: BlockId) -> nat {
+        seq_sum(self.cache.vals_spec(), super::f_entry_device_refs(bid))
+    }
+
+    /// Host-cache references to `bid` (`ch`).
+    spec fn spec_host_refs(&self, bid: BlockId) -> nat {
+        seq_sum(self.cache.vals_spec(), super::f_entry_host_refs(bid))
+    }
+
+    /// The role exclusivity `roles_inv` keeps for `bid`: at most one private holder (slot or
+    /// table), none of them beside a cache or pin holder, and at most one cache holder.
+    proof fn lemma_block_roles(&self, bid: BlockId)
+        requires
+            self.inv(),
+        ensures
+            self.spec_slot_refs(bid) + self.spec_priv_refs(bid) <= 1,
+            self.spec_slot_refs(bid) + self.spec_priv_refs(bid) > 0 ==> {
+                &&& self.spec_device_refs(bid) + self.spec_host_refs(bid) == 0
+                &&& self.spec_shared_refs(bid) == 0
+            },
+            self.spec_device_refs(bid) + self.spec_host_refs(bid) <= 1,
+    {
+        assert(super::block_roles_ok_fields(
+            self.cache.vals_spec(),
+            self.owners.vals_spec(),
+            self.groups.vals_spec(),
+            self.holds.vals_spec(),
+            self.copies.vals_spec(),
+            self.ghost_held@,
+            self.ghost_priv@,
+            self.ghost_commit@,
+            bid,
+        ));
+    }
+
+    /// A unit lies in the runs of at most one live block (`blocks_disjoint`).
+    proof fn lemma_unit_block_unique(&self, b1: int, b2: int, u: SpecUnit)
+        requires
+            self.inv(),
+            0 <= b1 < self.blocks@.len(),
+            0 <= b2 < self.blocks@.len(),
+            self.blocks@[b1].is_some(),
+            self.blocks@[b2].is_some(),
+            spec_runs_units(self.blocks@[b1].unwrap().runs@).contains(u),
+            spec_runs_units(self.blocks@[b2].unwrap().runs@).contains(u),
+        ensures
+            b1 == b2,
+    {
+        if b1 != b2 {
+            let runs1 = self.blocks@[b1].unwrap().runs@;
+            let runs2 = self.blocks@[b2].unwrap().runs@;
+            self.lemma_block_runs_bounded(b1);
+            self.lemma_block_runs_bounded(b2);
+            lemma_runs_units_membership(runs1);
+            lemma_runs_units_membership(runs2);
+            let k1 = choose|k: int|
+                0 <= k < runs1.len()
+                    && (#[trigger] runs1[k]).region == u.0
+                    && runs1[k].first as int <= u.1 as int
+                    && (u.1 as int) < runs1[k].end_spec();
+            let k2 = choose|k: int|
+                0 <= k < runs2.len()
+                    && (#[trigger] runs2[k]).region == u.0
+                    && runs2[k].first as int <= u.1 as int
+                    && (u.1 as int) < runs2[k].end_spec();
+            assert(runs1[k1].unit_set().contains(u.1 as int));
+            assert(runs2[k2].unit_set().contains(u.1 as int));
+            assert(self.blocks@[b1].unwrap().runs@[k1].unit_set().disjoint(
+                self.blocks@[b2].unwrap().runs@[k2].unit_set(),
+            ));
+        }
+    }
+
+    /// The projection's naming of live blocks by their first unit is injective.
+    proof fn lemma_first_injective(&self, b1: BlockId, b2: BlockId)
+        requires
+            self.inv(),
+            spec_block_live(self.blocks@, b1),
+            spec_block_live(self.blocks@, b2),
+            spec_block_first(self.blocks@, b1) == spec_block_first(self.blocks@, b2),
+        ensures
+            b1 == b2,
+    {
+        self.lemma_block_first_unit_in_held(b1);
+        self.lemma_block_first_unit_in_held(b2);
+        self.lemma_unit_block_unique(b1 as int, b2 as int, spec_block_first(self.blocks@, b1));
+    }
+
+    /// The projected validity of a live block's first unit is that block's own validity.
+    proof fn lemma_first_valid(&self, b: BlockId)
+        requires
+            self.inv(),
+            spec_block_live(self.blocks@, b),
+        ensures
+            self.spec_view().valid.dom().contains(spec_block_first(self.blocks@, b)),
+            self.spec_view().valid[spec_block_first(self.blocks@, b)]
+                == self.blocks@[b as int].unwrap().valid.to_set_spec(),
+    {
+        let u = spec_block_first(self.blocks@, b);
+        self.lemma_block_first_unit_in_held(b);
+        assert(0 <= b < self.blocks@.len()
+            && (#[trigger] self.blocks@[b as int]).is_some()
+            && spec_runs_units(self.blocks@[b as int].unwrap().runs@).contains(u));
+        let bid = choose|bid: int|
+            0 <= bid < self.blocks@.len()
+                && (#[trigger] self.blocks@[bid]).is_some()
+                && spec_runs_units(self.blocks@[bid].unwrap().runs@).contains(u);
+        self.lemma_unit_block_unique(bid, b as int, u);
+    }
+
+    /// The block behind a projected owner-table entry, and the table position that holds it.
+    proof fn lemma_table_block(&self, o: SpecOwner, c: u8, p: u32) -> (bid: BlockId)
+        requires
+            self.inv(),
+            self.spec_view().table.dom().contains((o, c, p)),
+        ensures
+            self.owners.dom_spec().contains(o),
+            (c as int) < self.owners.map_view()[o].tables@.len(),
+            spec_block_live(self.blocks@, bid),
+            match self.spec_view().table[(o, c, p)] {
+                SpecTableEntry::Private(u) => {
+                    &&& u == spec_block_first(self.blocks@, bid)
+                    &&& super::table_lookup_spec(self.owners.map_view()[o].tables@[c as int]@, p)
+                        == Some(Held::Private(bid))
+                }
+                SpecTableEntry::Shared(u) => {
+                    &&& u == spec_block_first(self.blocks@, bid)
+                    &&& super::table_lookup_spec(self.owners.map_view()[o].tables@[c as int]@, p)
+                        == Some(Held::Shared(bid))
+                }
+                SpecTableEntry::Empty => false,
+            },
+    {
+        assert(self.owners.keys_spec().subrange(0, self.owners.keys_spec().len() as int) =~= self.owners.keys_spec());
+        assert(self.owners.vals_spec().subrange(0, self.owners.vals_spec().len() as int) =~= self.owners.vals_spec());
+        lemma_all_tables_dom_member(&self.owners, self.owners.keys_spec().len() as int, self.blocks@, (o, c, p));
+        match super::table_lookup_spec(self.owners.map_view()[o].tables@[c as int]@, p) {
+            Some(Held::Private(b)) => b,
+            Some(Held::Shared(b)) => b,
+            None => 0,
+        }
+    }
+
+    /// The block behind a projected device-cache entry, valid somewhere and referenced by the
+    /// entry's key.
+    proof fn lemma_cache_block(&self, k: Key, r: u8) -> (bid: BlockId)
+        requires
+            self.inv(),
+            self.spec_view().cache.dom().contains((k, r)),
+        ensures
+            self.cache.dom_spec().contains(k),
+            spec_block_live(self.blocks@, bid),
+            self.spec_view().cache[(k, r)] == spec_block_first(self.blocks@, bid),
+            spec_block_first(self.blocks@, bid).0 == r,
+            self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
+            super::entry_device_refs(self.cache.map_view()[k], bid) >= 1,
+    {
+        assert(self.cache.keys_spec().subrange(0, self.cache.keys_spec().len() as int) =~= self.cache.keys_spec());
+        assert(self.cache.vals_spec().subrange(0, self.cache.vals_spec().len() as int) =~= self.cache.vals_spec());
+        lemma_all_cache_dom_member(&self.cache, self.cache.keys_spec().len() as int, self.blocks@, (k, r));
+        let dev = self.cache.map_view()[k].device@;
+        let d = choose|d: int|
+            0 <= d < dev.len() && ({
+                let bid = (#[trigger] dev[d]).0;
+                (bid as int) < self.blocks@.len()
+                    && self.blocks@[bid as int].is_some()
+                    && self.blocks@[bid as int].unwrap().runs@.len() > 0
+                    && self.blocks@[bid as int].unwrap().runs@[0].region == r
+            });
+        let bid = dev[d].0;
+        lemma_seq_sum_at(dev, d, super::f_device_refs(bid));
+
+        // `cache_entries_wf` speaks of the dense value sequence; find the key's index in it.
+        self.cache.lemma_wf_lens();
+        assert(self.cache.keys_spec().contains(k));
+        let ci = choose|i: int| 0 <= i < self.cache.keys_spec().len() && self.cache.keys_spec()[i] == k;
+        self.cache.lemma_map_view_at(ci);
+        assert(self.cache.vals_spec()[ci].device@[d].0 == bid);
+        bid
+    }
+
+    /// The block behind a projected host-cache entry, referenced by the entry's key.
+    proof fn lemma_hcache_block(&self, k: Key) -> (bid: BlockId)
+        requires
+            self.inv(),
+            self.spec_view().hcache.dom().contains(k),
+        ensures
+            self.cache.dom_spec().contains(k),
+            spec_block_live(self.blocks@, bid),
+            self.spec_view().hcache[k] == spec_block_first(self.blocks@, bid),
+            super::entry_host_refs(self.cache.map_view()[k], bid) >= 1,
+    {
+        self.cache.map_view()[k].host.unwrap().0
+    }
+
+    /// The pool has at least one (and at most one, by `roles_inv`) private holder at a position
+    /// `(o1, c1, p1)`, and two when a second distinct position also holds `bid` privately.
+    proof fn lemma_priv_refs_pair(
+        &self,
+        o1: SpecOwner,
+        c1: u8,
+        p1: u32,
+        o2: SpecOwner,
+        c2: u8,
+        p2: u32,
+        bid: BlockId,
+    )
+        requires
+            self.inv(),
+            self.owners.dom_spec().contains(o1),
+            self.owners.dom_spec().contains(o2),
+            (c1 as int) < self.owners.map_view()[o1].tables@.len(),
+            (c2 as int) < self.owners.map_view()[o2].tables@.len(),
+            super::table_lookup_spec(self.owners.map_view()[o1].tables@[c1 as int]@, p1)
+                == Some(Held::Private(bid)),
+            super::table_lookup_spec(self.owners.map_view()[o2].tables@[c2 as int]@, p2)
+                == Some(Held::Private(bid)),
+        ensures
+            self.spec_priv_refs(bid) >= if o1 == o2 && c1 == c2 && p1 == p2 { 1nat } else { 2nat },
+    {
+        let f = super::f_owner_priv_refs(bid);
+        let ow1 = self.owners.map_view()[o1];
+        let ow2 = self.owners.map_view()[o2];
+        assert(super::table_sorted(ow1.tables@[c1 as int]@));
+        assert(super::table_sorted(ow2.tables@[c2 as int]@));
+        if o1 == o2 {
+            lemma_owner_priv_refs(ow1, c1, p1, c2, p2, bid);
+            lemma_dense_sum_at(&self.owners, o1, f);
+        } else {
+            lemma_owner_priv_refs(ow1, c1, p1, c1, p1, bid);
+            lemma_owner_priv_refs(ow2, c2, p2, c2, p2, bid);
+            lemma_dense_sum_two(&self.owners, o1, o2, f);
+        }
+    }
+
+    /// A position holding `bid` shared is a pinning reference to `bid`.
+    proof fn lemma_shared_ref(&self, o: SpecOwner, c: u8, p: u32, bid: BlockId)
+        requires
+            self.inv(),
+            self.owners.dom_spec().contains(o),
+            (c as int) < self.owners.map_view()[o].tables@.len(),
+            super::table_lookup_spec(self.owners.map_view()[o].tables@[c as int]@, p)
+                == Some(Held::Shared(bid)),
+        ensures
+            self.spec_shared_refs(bid) >= 1,
+    {
+        assert(super::table_sorted(self.owners.map_view()[o].tables@[c as int]@));
+        lemma_owner_shared_ref(self.owners.map_view()[o], c, p, bid);
+        lemma_dense_sum_at(&self.owners, o, super::f_owner_shared_refs(bid));
+    }
+
+    /// P1 table clause: a unit held privately at two positions is one position, and a unit held
+    /// privately is not held shared anywhere.
+    proof fn lemma_spec_table_pair_isolated(
+        &self,
+        o1: SpecOwner,
+        c1: u8,
+        p1: u32,
+        o2: SpecOwner,
+        c2: u8,
+        p2: u32,
+    )
+        requires
+            self.inv(),
+            self.spec_view().table.dom().contains((o1, c1, p1)),
+            self.spec_view().table.dom().contains((o2, c2, p2)),
+        ensures
+            match (self.spec_view().table[(o1, c1, p1)], self.spec_view().table[(o2, c2, p2)]) {
+                (SpecTableEntry::Private(u1), SpecTableEntry::Private(u2)) =>
+                    u1 == u2 ==> (o1 == o2 && c1 == c2 && p1 == p2),
+                (SpecTableEntry::Private(u1), SpecTableEntry::Shared(u2)) => u1 != u2,
+                _ => true,
+            },
+    {
+        let s = self.spec_view();
+        let b1 = self.lemma_table_block(o1, c1, p1);
+        let b2 = self.lemma_table_block(o2, c2, p2);
+        match (s.table[(o1, c1, p1)], s.table[(o2, c2, p2)]) {
+            (SpecTableEntry::Private(u1), SpecTableEntry::Private(u2)) => {
+                if u1 == u2 {
+                    self.lemma_first_injective(b1, b2);
+                    self.lemma_priv_refs_pair(o1, c1, p1, o2, c2, p2, b1);
+                    self.lemma_block_roles(b1);
+                }
+            }
+            (SpecTableEntry::Private(u1), SpecTableEntry::Shared(u2)) => {
+                if u1 == u2 {
+                    self.lemma_first_injective(b1, b2);
+                    self.lemma_priv_refs_pair(o1, c1, p1, o1, c1, p1, b1);
+                    self.lemma_shared_ref(o2, c2, p2, b1);
+                    self.lemma_block_roles(b1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// P1 slot clause: two owners never project the same slot unit.
+    proof fn lemma_spec_oslot_injective(&self, o1: SpecOwner, o2: SpecOwner)
+        requires
+            self.inv(),
+            self.spec_view().oslot.dom().contains(o1),
+            self.spec_view().oslot.dom().contains(o2),
+            self.spec_view().oslot[o1] == self.spec_view().oslot[o2],
+        ensures
+            o1 == o2,
+    {
+        let b1 = self.owners.map_view()[o1].slot;
+        let b2 = self.owners.map_view()[o2].slot;
+        self.lemma_first_injective(b1, b2);
+        if o1 != o2 {
+            lemma_dense_sum_two(&self.owners, o1, o2, super::f_owner_slot_refs(b1));
+            self.lemma_block_roles(b1);
+        }
+    }
+
+    /// A privately held projected unit names a block with a private (slot or table) holder.
+    proof fn lemma_spec_private_unit_block(&self, u: SpecUnit) -> (b: BlockId)
+        requires
+            self.inv(),
+            spec::spec_is_private_table(self.spec_view(), u),
+        ensures
+            spec_block_live(self.blocks@, b),
+            spec_block_first(self.blocks@, b) == u,
+            self.spec_slot_refs(b) + self.spec_priv_refs(b) > 0,
+    {
+        let s = self.spec_view();
+        if exists|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) && s.oslot[o] == u {
+            let o = choose|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) && s.oslot[o] == u;
+            let b = self.owners.map_view()[o].slot;
+            lemma_dense_sum_at(&self.owners, o, super::f_owner_slot_refs(b));
+            b
+        } else {
+            let (o, c, p) = choose|o: SpecOwner, c: u8, p: u32|
+                #[trigger] s.table.dom().contains((o, c, p))
+                    && s.table[(o, c, p)] == SpecTableEntry::Private(u);
+            let b = self.lemma_table_block(o, c, p);
+            self.lemma_priv_refs_pair(o, c, p, o, c, p, b);
+            b
+        }
+    }
+
+    /// A cached projected unit is a cache reference to the block it names.
+    proof fn lemma_spec_cached_unit_refs(&self, u: SpecUnit, b: BlockId)
+        requires
+            self.inv(),
+            spec_block_live(self.blocks@, b),
+            spec_block_first(self.blocks@, b) == u,
+            spec::spec_is_cached(self.spec_view(), u),
+        ensures
+            self.spec_device_refs(b) + self.spec_host_refs(b) > 0,
+    {
+        let s = self.spec_view();
+        if exists|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u {
+            let (k, r) = choose|k: Key, r: u8|
+                #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u;
+            let b2 = self.lemma_cache_block(k, r);
+            self.lemma_first_injective(b, b2);
+            lemma_dense_sum_at(&self.cache, k, super::f_entry_device_refs(b));
+        } else {
+            let k = choose|k: Key| #[trigger] s.hcache.dom().contains(k) && s.hcache[k] == u;
+            let b2 = self.lemma_hcache_block(k);
+            self.lemma_first_injective(b, b2);
+            lemma_dense_sum_at(&self.cache, k, super::f_entry_host_refs(b));
+        }
+    }
+
+    /// A pinned projected unit is a shared reference to the block it names.
+    proof fn lemma_spec_pinned_unit_refs(&self, u: SpecUnit, b: BlockId)
+        requires
+            self.inv(),
+            spec_block_live(self.blocks@, b),
+            spec_block_first(self.blocks@, b) == u,
+            spec::spec_is_pinned(self.spec_view(), u),
+        ensures
+            self.spec_shared_refs(b) > 0,
+    {
+        let s = self.spec_view();
+        let (o, c, p) = choose|o: SpecOwner, c: u8, p: u32|
+            #[trigger] s.table.dom().contains((o, c, p))
+                && s.table[(o, c, p)] == SpecTableEntry::Shared(u);
+        let b2 = self.lemma_table_block(o, c, p);
+        self.lemma_first_injective(b, b2);
+        self.lemma_shared_ref(o, c, p, b);
+    }
+
+    /// A privately held projected unit is neither cached nor pinned.
+    proof fn lemma_spec_private_exclusive(&self, u: SpecUnit)
+        requires
+            self.inv(),
+            spec::spec_is_private_table(self.spec_view(), u),
+        ensures
+            !spec::spec_is_cached(self.spec_view(), u),
+            !spec::spec_is_pinned(self.spec_view(), u),
+    {
+        let b = self.lemma_spec_private_unit_block(u);
+        self.lemma_block_roles(b);
+        if spec::spec_is_cached(self.spec_view(), u) {
+            self.lemma_spec_cached_unit_refs(u, b);
+        }
+        if spec::spec_is_pinned(self.spec_view(), u) {
+            self.lemma_spec_pinned_unit_refs(u, b);
+        }
+    }
+
+    /// A free projected unit has no private, pin, cache, or copy holder: every such holder's
+    /// unit is held, and free and held units are disjoint.
+    proof fn lemma_spec_free_unheld(&self, u: SpecUnit)
+        requires
+            self.inv(),
+            spec_kv_conserved(self.spec_view()),
+            self.spec_view().free.contains(u),
+        ensures
+            !spec::spec_is_private_table(self.spec_view(), u),
+            !spec::spec_is_pinned(self.spec_view(), u),
+            !spec::spec_is_cached(self.spec_view(), u),
+            !spec::spec_is_copy_target(self.spec_view(), u),
+    {
+        let s = self.spec_view();
+        if exists|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) && s.oslot[o] == u {
+            let o = choose|o: SpecOwner| #[trigger] s.oslot.dom().contains(o) && s.oslot[o] == u;
+            assert(s.held.contains(s.oslot[o]));
+        }
+        if exists|o: SpecOwner, c: u8, p: u32|
+            #[trigger] s.table.dom().contains((o, c, p))
+                && (s.table[(o, c, p)] == SpecTableEntry::Private(u)
+                    || s.table[(o, c, p)] == SpecTableEntry::Shared(u))
+        {
+            let (o, c, p) = choose|o: SpecOwner, c: u8, p: u32|
+                #[trigger] s.table.dom().contains((o, c, p))
+                    && (s.table[(o, c, p)] == SpecTableEntry::Private(u)
+                        || s.table[(o, c, p)] == SpecTableEntry::Shared(u));
+            assert(s.held.contains(u));
+        }
+        if exists|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u {
+            let (k, r) = choose|k: Key, r: u8|
+                #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u;
+            assert(s.held.contains(s.cache[(k, r)]));
+        }
+        if exists|k: Key| #[trigger] s.hcache.dom().contains(k) && s.hcache[k] == u {
+            let k = choose|k: Key| #[trigger] s.hcache.dom().contains(k) && s.hcache[k] == u;
+            assert(s.held.contains(s.hcache[k]));
+        }
+    }
+
+    /// P2 device-cache clause for one entry: a cached unit is neither private nor a copy target,
+    /// and is valid in at least one memory.
+    proof fn lemma_spec_cache_entry_integrity(&self, k: Key, r: u8)
+        requires
+            self.inv(),
+            self.spec_view().cache.dom().contains((k, r)),
+        ensures
+            !spec::spec_is_private_table(self.spec_view(), self.spec_view().cache[(k, r)]),
+            !spec::spec_is_copy_target(self.spec_view(), self.spec_view().cache[(k, r)]),
+            self.spec_view().valid.dom().contains(self.spec_view().cache[(k, r)]),
+            !self.spec_view().valid[self.spec_view().cache[(k, r)]].is_empty(),
+    {
+        let s = self.spec_view();
+        let u = s.cache[(k, r)];
+        let b = self.lemma_cache_block(k, r);
+        self.lemma_first_valid(b);
+        lemma_validity_nonempty(self.blocks@[b as int].unwrap().valid);
+        assert(spec::spec_is_cached(s, u));
+        if spec::spec_is_private_table(s, u) {
+            self.lemma_spec_private_exclusive(u);
+        }
+    }
+
+    /// P2 host-cache clause for one entry: a host-cached unit is neither private nor a copy target.
+    proof fn lemma_spec_hcache_entry_integrity(&self, k: Key)
+        requires
+            self.inv(),
+            self.spec_view().hcache.dom().contains(k),
+        ensures
+            !spec::spec_is_private_table(self.spec_view(), self.spec_view().hcache[k]),
+            !spec::spec_is_copy_target(self.spec_view(), self.spec_view().hcache[k]),
+    {
+        let s = self.spec_view();
+        let u = s.hcache[k];
+        assert(spec::spec_is_cached(s, u));
+        if spec::spec_is_private_table(s, u) {
+            self.lemma_spec_private_exclusive(u);
+        }
+    }
+
+    /// P2 key clauses: a device-cache unit belongs to one `(key, region)` and a host-cache unit
+    /// to one key, since a block has at most one cache holder.
+    proof fn lemma_spec_cache_injective(&self, k1: Key, r1: u8, k2: Key, r2: u8)
+        requires
+            self.inv(),
+            self.spec_view().cache.dom().contains((k1, r1)),
+            self.spec_view().cache.dom().contains((k2, r2)),
+            self.spec_view().cache[(k1, r1)] == self.spec_view().cache[(k2, r2)],
+        ensures
+            k1 == k2 && r1 == r2,
+    {
+        let b1 = self.lemma_cache_block(k1, r1);
+        let b2 = self.lemma_cache_block(k2, r2);
+        self.lemma_first_injective(b1, b2);
+        if k1 != k2 {
+            lemma_dense_sum_two(&self.cache, k1, k2, super::f_entry_device_refs(b1));
+            self.lemma_block_roles(b1);
+        }
+    }
+
+    /// See [`Self::lemma_spec_cache_injective`].
+    proof fn lemma_spec_hcache_injective(&self, k1: Key, k2: Key)
+        requires
+            self.inv(),
+            self.spec_view().hcache.dom().contains(k1),
+            self.spec_view().hcache.dom().contains(k2),
+            self.spec_view().hcache[k1] == self.spec_view().hcache[k2],
+        ensures
+            k1 == k2,
+    {
+        let b1 = self.lemma_hcache_block(k1);
+        let b2 = self.lemma_hcache_block(k2);
+        self.lemma_first_injective(b1, b2);
+        if k1 != k2 {
+            lemma_dense_sum_two(&self.cache, k1, k2, super::f_entry_host_refs(b1));
+            self.lemma_block_roles(b1);
+        }
+    }
+
+    /// P2 apart from its pin clause holds of the projection of every pool satisfying
+    /// [`BufferPool::inv`].
+    pub proof fn lemma_inv_refines_spec_integrity(&self)
+        requires
+            self.inv(),
+        ensures
+            spec_p2_integrity_except_pins(self.spec_view()),
+    {
+        let s = self.spec_view();
+        self.lemma_inv_refines_spec_conservation();
+        assert forall|k1: Key, r1: u8, k2: Key, r2: u8|
+            #![trigger s.cache[(k1, r1)], s.cache[(k2, r2)]]
+            s.cache.dom().contains((k1, r1)) && s.cache.dom().contains((k2, r2))
+                && s.cache[(k1, r1)] == s.cache[(k2, r2)]
+            implies k1 == k2 && r1 == r2
+        by {
+            self.lemma_spec_cache_injective(k1, r1, k2, r2);
+        };
+        assert forall|k1: Key, k2: Key|
+            #![trigger s.hcache[k1], s.hcache[k2]]
+            s.hcache.dom().contains(k1) && s.hcache.dom().contains(k2)
+                && s.hcache[k1] == s.hcache[k2]
+            implies k1 == k2
+        by {
+            self.lemma_spec_hcache_injective(k1, k2);
+        };
+        assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
+            let u = s.cache[(k, r)];
+            &&& u.0 == r
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+            &&& !spec::spec_is_private_table(s, u)
+            &&& !spec::spec_is_copy_target(s, u)
+            &&& s.valid.dom().contains(u) && !s.valid[u].is_empty()
+        } by {
+            self.lemma_spec_cache_entry_integrity(k, r);
+        };
+        assert forall|k: Key| #[trigger] s.hcache.dom().contains(k) implies {
+            let u = s.hcache[k];
+            &&& s.held.contains(u)
+            &&& !s.free.contains(u)
+            &&& !spec::spec_is_private_table(s, u)
+            &&& !spec::spec_is_copy_target(s, u)
+            &&& s.valid.dom().contains(u)
+        } by {
+            self.lemma_spec_hcache_entry_integrity(k);
+        };
+    }
+
+    /// Concrete-to-abstract isolation bridge: the projection of every pool satisfying
+    /// [`BufferPool::inv`] obeys P1 ([`spec::spec_p1_isolation`]) and P2 apart from its pin
+    /// clause ([`spec_p2_integrity_except_pins`]). Invoked by every [`crate::Machine::take`].
+    pub proof fn lemma_inv_refines_spec_isolation(&self)
+        requires
+            self.inv(),
+        ensures
+            spec::spec_p1_isolation(self.spec_view()),
+            spec_p2_integrity_except_pins(self.spec_view()),
+    {
+        let s = self.spec_view();
+        self.lemma_inv_refines_spec_conservation();
+        self.lemma_inv_refines_spec_integrity();
+        assert forall|u: SpecUnit| #[trigger] s.free.contains(u) implies {
+            &&& !spec::spec_is_private_table(s, u)
+            &&& !spec::spec_is_pinned(s, u)
+            &&& !spec::spec_is_cached(s, u)
+            &&& !spec::spec_is_copy_target(s, u)
+        } by {
+            self.lemma_spec_free_unheld(u);
+        };
+        assert forall|o1: SpecOwner, c1: u8, p1: u32, o2: SpecOwner, c2: u8, p2: u32|
+            #![trigger s.table[(o1, c1, p1)], s.table[(o2, c2, p2)]]
+            s.table.dom().contains((o1, c1, p1)) && s.table.dom().contains((o2, c2, p2))
+            implies match (s.table[(o1, c1, p1)], s.table[(o2, c2, p2)]) {
+                (SpecTableEntry::Private(u1), SpecTableEntry::Private(u2)) =>
+                    u1 == u2 ==> (o1 == o2 && c1 == c2 && p1 == p2),
+                (SpecTableEntry::Private(u1), SpecTableEntry::Shared(u2)) => u1 != u2,
+                _ => true,
+            }
+        by {
+            self.lemma_spec_table_pair_isolated(o1, c1, p1, o2, c2, p2);
+        };
+        assert forall|o1: SpecOwner, o2: SpecOwner|
+            #![trigger s.oslot[o1], s.oslot[o2]]
+            s.oslot.dom().contains(o1) && s.oslot.dom().contains(o2) && s.oslot[o1] == s.oslot[o2]
+            implies o1 == o2
+        by {
+            self.lemma_spec_oslot_injective(o1, o2);
+        };
+        // The projection has no copies, so no unit is a copy target.
+        assert forall|u: SpecUnit|
+            spec::spec_is_private_table(s, u) || spec::spec_is_copy_target(s, u)
+            implies !spec::spec_is_cached(s, u) && !spec::spec_is_pinned(s, u)
+        by {
+            if spec::spec_is_private_table(s, u) {
+                self.lemma_spec_private_exclusive(u);
             }
         };
     }

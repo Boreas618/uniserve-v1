@@ -1595,16 +1595,38 @@ pub(crate) fn sort_keys_vec(items: &mut Vec<Key>) {
 }
 
 /// Bottom-up O(N log N) merge sort on `Vec<(u32, u32)>` lexicographically.
-pub(crate) fn sort_u32_pairs(items: &mut Vec<(u32, u32)>) {
+/// Spec helper: whether `p` occurs in `s`.
+#[cfg(verus_keep_ghost)]
+pub(crate) open spec fn pair_in_seq(s: Seq<(u32, u32)>, p: (u32, u32)) -> bool {
+    exists|j: int| 0 <= j < s.len() && s[j] == p
+}
+
+pub(crate) fn sort_u32_pairs(items: &mut Vec<(u32, u32)>)
+    ensures
+        final(items)@.len() == old(items)@.len(),
+        forall|k: int| 0 <= k < final(items)@.len() ==> pair_in_seq(old(items)@, #[trigger] final(items)@[k]),
+{
     let n = items.len();
     if n <= 1 {
+        proof {
+            assert forall|k: int| 0 <= k < items@.len() implies pair_in_seq(old(items)@, #[trigger] items@[k]) by {
+                assert(old(items)@[k] == items@[k]);
+            };
+        }
         return;
+    }
+    proof {
+        assert forall|k: int| 0 <= k < items@.len() implies pair_in_seq(old(items)@, #[trigger] items@[k]) by {
+            assert(old(items)@[k] == items@[k]);
+        };
     }
     let mut width: usize = 1;
     while width < n
         invariant
             items@.len() == n,
+            n == old(items)@.len(),
             width >= 1,
+            forall|k: int| 0 <= k < items@.len() ==> pair_in_seq(old(items)@, #[trigger] items@[k]),
         decreases if n > width { n - width } else { 0 },
     {
         let mut out: Vec<(u32, u32)> = Vec::with_capacity(n);
@@ -1612,9 +1634,12 @@ pub(crate) fn sort_u32_pairs(items: &mut Vec<(u32, u32)>) {
         while left < n
             invariant
                 items@.len() == n,
+                n == old(items)@.len(),
                 out@.len() == left,
                 0 <= left <= n,
                 width >= 1,
+                forall|k: int| 0 <= k < items@.len() ==> pair_in_seq(old(items)@, #[trigger] items@[k]),
+                forall|k: int| 0 <= k < out@.len() ==> pair_in_seq(old(items)@, #[trigger] out@[k]),
             decreases n - left,
         {
             let mid = if width < n - left { left + width } else { n };
@@ -1624,8 +1649,11 @@ pub(crate) fn sort_u32_pairs(items: &mut Vec<(u32, u32)>) {
             while a < mid && b < right
                 invariant
                     items@.len() == n,
+                    n == old(items)@.len(),
                     left <= a <= mid <= b <= right <= n,
                     out@.len() == left + (a - left) + (b - mid),
+                    forall|k: int| 0 <= k < items@.len() ==> pair_in_seq(old(items)@, #[trigger] items@[k]),
+                    forall|k: int| 0 <= k < out@.len() ==> pair_in_seq(old(items)@, #[trigger] out@[k]),
                 decreases (mid - a) + (right - b),
             {
                 let x = items[a];
@@ -1641,8 +1669,11 @@ pub(crate) fn sort_u32_pairs(items: &mut Vec<(u32, u32)>) {
             while a < mid
                 invariant
                     items@.len() == n,
+                    n == old(items)@.len(),
                     left <= a <= mid <= b <= right <= n,
                     out@.len() == left + (a - left) + (b - mid),
+                    forall|k: int| 0 <= k < items@.len() ==> pair_in_seq(old(items)@, #[trigger] items@[k]),
+                    forall|k: int| 0 <= k < out@.len() ==> pair_in_seq(old(items)@, #[trigger] out@[k]),
                 decreases mid - a,
             {
                 out.push(items[a]);
@@ -1651,8 +1682,11 @@ pub(crate) fn sort_u32_pairs(items: &mut Vec<(u32, u32)>) {
             while b < right
                 invariant
                     items@.len() == n,
+                    n == old(items)@.len(),
                     left <= a <= mid <= b <= right <= n,
                     out@.len() == left + (a - left) + (b - mid),
+                    forall|k: int| 0 <= k < items@.len() ==> pair_in_seq(old(items)@, #[trigger] items@[k]),
+                    forall|k: int| 0 <= k < out@.len() ==> pair_in_seq(old(items)@, #[trigger] out@[k]),
                 decreases right - b,
             {
                 out.push(items[b]);
