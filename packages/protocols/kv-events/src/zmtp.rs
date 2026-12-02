@@ -218,6 +218,8 @@ pub struct Pub {
     address: String,
     listening: Option<Listening>,
     peers: Vec<u32>,
+    /// Whether the last dial of a dialing socket's subscriber failed.
+    unreachable: bool,
 }
 
 impl Pub {
@@ -227,6 +229,7 @@ impl Pub {
             listening: bind.then(|| Listening::new(address.clone())),
             address,
             peers: Vec::new(),
+            unreachable: false,
         }
     }
 
@@ -235,20 +238,29 @@ impl Pub {
         self.address == address && self.listening.is_some() == bind
     }
 
-    /// Sends the message of `frames` to every peer: the subscribers that dialed since the last
-    /// send first join, greeted; a dialed socket dials its subscriber when it has none. A peer
-    /// whose connection fails is dropped (a subscriber dials again). What peers sent is read
-    /// and dropped: a PUB socket's peers send only their subscriptions.
-    pub fn send(&mut self, frames: &[Vec<u8>]) {
+    /// Admits the subscribers that dialed since the last call, greeted; a dialed socket dials its
+    /// subscriber when it has none. What peers sent is read and dropped (a PUB socket's peers
+    /// send only their subscriptions, which a ZMQ SUB peer also applies on receipt), and a peer
+    /// whose connection fails is dropped (a subscriber dials again). The publisher calls it at
+    /// every flush, with or without a message to send, so a subscriber that dials while nothing
+    /// is published is greeted and receives the next message whole.
+    pub fn admit(&mut self) {
         let joined = match &mut self.listening {
             Some(listening) => listening.accept(),
             None if self.peers.is_empty() => match base::connect(&self.address) {
-                Ok(connection) => vec![connection],
+                Ok(connection) => {
+                    self.unreachable = false;
+                    vec![connection]
+                }
                 Err(error) => {
-                    warn(&format!(
-                        "dialing the subscriber at {}: {error}",
-                        self.address
-                    ));
+                    // A subscriber that stays down is dialed again at every flush; its first
+                    // refusal alone is logged.
+                    if !std::mem::replace(&mut self.unreachable, true) {
+                        warn(&format!(
+                            "dialing the subscriber at {}: {error}",
+                            self.address
+                        ));
+                    }
                     Vec::new()
                 }
             },
@@ -262,11 +274,21 @@ impl Pub {
                 let _ = base::connection_close(connection);
             }
         }
+        self.peers.retain(|&connection| {
+            let live = base::connection_read(connection, READ).is_ok();
+            if !live {
+                let _ = base::connection_close(connection);
+            }
+            live
+        });
+    }
 
+    /// Sends the message of `frames` to every admitted peer ([`Pub::admit`]); a peer whose
+    /// connection fails is dropped.
+    pub fn send(&mut self, frames: &[Vec<u8>]) {
         let wire = encode_multipart(frames);
         self.peers.retain(|&connection| {
-            let live = base::connection_write(connection, &wire).is_ok()
-                && base::connection_read(connection, READ).is_ok();
+            let live = base::connection_write(connection, &wire).is_ok();
             if !live {
                 let _ = base::connection_close(connection);
             }

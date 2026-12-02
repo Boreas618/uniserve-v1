@@ -479,8 +479,13 @@ impl KvEventsProbe {
             .encode();
             state.publisher.sequence(publication, payload)
         });
-        if let (Some(parts), Some(publish)) = (&parts, &mut state.publisher.publish) {
-            publish.send(parts);
+        // Every flush admits the subscribers that dialed since the last, so one that dials while
+        // the scheduler states no event receives the next batch whole.
+        if let Some(publish) = &mut state.publisher.publish {
+            publish.admit();
+            if let Some(parts) = &parts {
+                publish.send(parts);
+            }
         }
         let Publisher {
             replay: kept,
