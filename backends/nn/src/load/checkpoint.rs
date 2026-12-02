@@ -730,6 +730,23 @@ impl Checkpoint {
         Ok(self)
     }
 
+    /// Fuse `adapter` into this pipeline's stage `name` ([`Checkpoint::attach`]) and return the
+    /// adapted pipeline: the stage its model family or its deployment states the adapter edits.
+    /// Every other stage and directory reads as it did.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the pipeline composes no stage `name`, or [`Checkpoint::attach`] refuses the
+    /// stage.
+    pub fn attach_stage(mut self, name: &str, adapter: Adapter) -> Result<Self> {
+        let stage = self.stages.remove(name).ok_or_else(|| Error::Checkpoint {
+            path: self.root().to_path_buf(),
+            problem: format!("composes no stage `{name}` to fuse an adapter into"),
+        })?;
+        self.stages.insert(name.to_owned(), stage.attach(adapter)?);
+        Ok(self)
+    }
+
     /// The adapter fused into this shard set, when one is.
     pub fn adapter(&self) -> Option<&Fusion> {
         self.adapter.as_ref()

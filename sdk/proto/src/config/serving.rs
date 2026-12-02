@@ -147,8 +147,9 @@ pub struct ServerConfig {
     /// of it ([`video_body_bytes`]); a larger body is responded to with 413.
     #[serde(with = "values::byte_count")]
     pub max_request_body: usize,
-    /// Time a server-sent-events response waits for its next event before a
-    /// comment keeps the connection alive.
+    /// Time a server-sent-events response waits for its next event, once its
+    /// head is sent, before a comment keeps the connection alive; zero sends
+    /// none.
     #[serde(with = "values::duration")]
     pub stream_keep_alive: Duration,
     /// Longest client `X-Request-Id` taken as the request's ID; a longer one

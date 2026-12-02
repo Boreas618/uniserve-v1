@@ -31,8 +31,8 @@ pub use engine::{
 };
 pub use media::{
     ChatConfig, ChatTemplateContentFormat, ChatTemplateSource, ConditionMedia,
-    DEFAULT_FIRST_TEXT_CAPACITY, DEFAULT_LATENT_PAGE_BYTES, DEFAULT_TEXT_CAPACITY_STEP,
-    MediaConfig, MediaDefaults, MediaSources, ReasoningParser, VideoConfig,
+    DEFAULT_FIRST_TEXT_CAPACITY, DEFAULT_TEXT_CAPACITY_STEP, MediaConfig, MediaDefaults,
+    MediaSources, ReasoningParser, VideoConfig,
 };
 pub use serving::{
     ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_HOST_RATIO, DEFAULT_LEASE,

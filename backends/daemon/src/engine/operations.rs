@@ -49,6 +49,7 @@ impl EngineClient {
                 api_key,
                 max_request_body,
                 max_request_head,
+                max_request_id,
                 trace,
                 store,
                 media,
@@ -65,6 +66,7 @@ impl EngineClient {
                     api_key,
                     max_request_body,
                     max_request_head,
+                    max_request_id,
                     trace,
                 };
                 self.handle_bytes(handle, store, media).await

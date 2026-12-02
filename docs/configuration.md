@@ -380,7 +380,7 @@ A checkpoint that declares its own quantization in `config.json`'s `quantization
 | `request_id_headers` | `false` | Add an `X-Request-Id` response header with the ID the request ran under |
 | `max_request_head` | `"64KiB"` | Largest request head (request line and headers), and largest trailer section of a chunked request body; a larger head is responded to with 431 |
 | `max_request_body` | `"64MiB"` | Largest request body of every route but the video submissions, which take what `media_config.max_request_bytes` of base64 media needs on top of it; a larger body is responded to with 413 |
-| `stream_keep_alive` | `"15s"` | Time a server-sent-events response waits for its next event before a comment (`:`) keeps the connection alive |
+| `stream_keep_alive` | `"15s"` | Time a server-sent-events response waits for its next event, once its head is sent, before a comment (`:`) keeps the connection alive; zero sends none |
 | `max_request_id` | `128` | Longest client `X-Request-Id`, in bytes, taken as the request's ID; a longer one is replaced by a generated ID |
 | `retry_after` | `"1s"` | `Retry-After` of a request the concurrency limit sheds, in whole seconds |
 | `video_jobs` | `{ max_jobs = 1024, max_retained_bytes = "1GiB", retention = "1h" }` | The records the leader daemon keeps of background requests (video jobs): `max_jobs` records at once, of running and finished jobs alike, a creation beyond them refused with 429 (`job_capacity_exceeded`) until one is cancelled or expires; `max_retained_bytes` of media held by completed records together, a job whose media does not fit beside theirs failing with 507 (`artifact_capacity_exceeded`); and `retention`, how long a finished record and its media are kept after the job finished. A change applies from the next operation on the records, and never removes a kept record before its retention ends. A video deployment reports them under `video_jobs` of `/v1/capabilities` (`max_jobs`, `max_retained_bytes` in bytes, `retention_seconds`) |
@@ -687,7 +687,6 @@ The [FastH3 guide](minimax_h3/minimax_h3.md#startup-and-capacity) explains how t
 | `sizes` | The model family's sizes (`["1344x768", "768x1344"]` for MiniMax-H3) | Output sizes startup prepares and requests may name, each `WxH` in pixels, the first the size of a request that names none; the served model refuses at startup a size its checkpoint does not generate |
 | `text_capacities` | `1024`, then steps of 2048, below `max_model_len` | Prompt capacities startup captures, strictly increasing and none above `max_model_len`; `max_model_len` itself completes them as the largest, so every admitted prompt runs in the smallest capacity that holds it |
 | `max_condition_rows` | Largest condition set | Denoiser rows one request's conditions may take |
-| `latent_page_bytes` | `1048576` (one MiB) | Bytes of one page of a denoising rank's host latent region, where a preempted request's trajectory is saved; a whole number of float32 samples. A saved trajectory takes whole pages |
 
 ### `media_config`
 
@@ -708,7 +707,7 @@ Condition media of video requests.
 | `max_bytes` | `"256MiB"` | Largest medium, fetched, read or `data:` |
 | `max_request_bytes` | `"256MiB"` | Media one request may carry in total; a video model's request body limit follows it |
 | `probe_timeout` | `"30s"` | Time a demuxer may take to read one audio or video medium's streams |
-| `max_concurrent_probes` | The daemon's available parallelism | Media probed at once across requests |
+| `max_concurrent_probes` | The engine process's available parallelism | Media probed at once across requests |
 
 A reference named by URL is resolved by the leader's daemon while the request's handler waits: a `file://` path below `directory` (its `.` and `..` segments resolved, and a symbolic link that leads out of the directory refused), and an `http(s)://` medium through the `evoserve-download` helper, under the destination, redirect, time and size rules above; the engine reads the `data:` references a request carries itself. A refused reference fails the request with `400` (`invalid_request_error`), naming the reference (`input_references[i]`) and why. Audio and reference videos are probed and decoded by the [media component](#media-component), which a video deployment needs on each of its hosts; images are read in the engine's process ([Image inputs](#image-inputs)).
 
