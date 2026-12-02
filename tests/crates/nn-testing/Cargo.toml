@@ -1,12 +1,12 @@
 [package]
 name = "nn-testing"
-description = "Test support of the neural-network library and the model families: checkpoints written and embedded by tests, released checkpoints by Hugging Face identifier, meta forwards and their recordings"
+description = "Test support of the neural-network library and the model families: checkpoints written by tests, released checkpoints by Hugging Face identifier, meta forwards and their recordings"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
-# A development dependency of `nn` and `models` only, never of a serving build. It depends on
+# A development dependency of `nn`, `engine` and `testkit`, never of a serving build. It depends on
 # `nn`, so `nn`'s own unit tests cannot use it: their build of `nn` is another crate than the
 # one this crate links.
 [dependencies]
@@ -26,8 +26,6 @@ safetensors.workspace = true
 serde_json.workspace = true
 # Released checkpoints, resolved through the standard Hugging Face cache.
 hf-hub.workspace = true
-# The directories committed fixtures are written out to.
-tempfile.workspace = true
 
 [lints]
 workspace = true

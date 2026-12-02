@@ -3185,7 +3185,6 @@ dependencies = [
  "proto",
  "safetensors",
  "serde_json",
- "tempfile",
 ]
 
 [[package]]
