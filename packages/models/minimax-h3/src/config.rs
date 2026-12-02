@@ -133,19 +133,35 @@ impl TransformerConfig {
 /// A FastH3 student's video sparse attention.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct VsaConfig {
+    /// The rows of a tile, never zero.
     pub(crate) tile_rows: u32,
+    /// The tile's extents `[frames, rows, columns]` over a video's patch grid, whose product is
+    /// `tile_rows`: the known tile sizes' cubes ([`TILE_SHAPES`]), else one run of `tile_rows`
+    /// columns.
+    pub(crate) tile_shape: [u32; 3],
     pub(crate) sparsity: f64,
     /// The keep rate of a reference's tiles, when it differs from the generated video's.
     pub(crate) reference_keep: Option<f64>,
 }
 
 impl VsaConfig {
-    /// The tile's extents `[frames, rows, columns]` over a video's patch grid.
-    pub(crate) fn tile_shape(&self) -> [u32; 3] {
-        TILE_SHAPES
+    /// The sparse attention of tiles of `tile_rows` rows: refused for an empty tile.
+    fn new(tile_rows: u32, sparsity: f64, reference_keep: Option<f64>) -> Result<Self> {
+        if tile_rows == 0 {
+            return Err(Error::new(format!(
+                "{CONTRACT} states a vsa_tile_size of 0"
+            )));
+        }
+        let tile_shape = TILE_SHAPES
             .iter()
-            .find_map(|(rows, shape)| (*rows == self.tile_rows).then_some(*shape))
-            .unwrap_or([1, 1, self.tile_rows])
+            .find_map(|(rows, shape)| (*rows == tile_rows).then_some(*shape))
+            .unwrap_or([1, 1, tile_rows]);
+        Ok(Self {
+            tile_rows,
+            tile_shape,
+            sparsity,
+            reference_keep,
+        })
     }
 
     /// The tiles of `tiles` a query keeps at the keep rate `rate`: at least one.
@@ -387,8 +403,10 @@ pub(crate) struct DenoiserConfig {
     pub(crate) transformer: TransformerConfig,
     pub(crate) schedule: ScheduleConfig,
     pub(crate) vsa: Option<VsaConfig>,
-    /// The checkpoint's directory of the network's weights.
+    /// The checkpoint's directory of the network's weights: the first of [`Self::networks`].
     pub(crate) network: &'static str,
+    /// Every network the checkpoint presents ([`networks`]), each a denoiser block of its own.
+    pub(crate) networks: Vec<&'static str>,
 }
 
 impl DenoiserConfig {
@@ -404,7 +422,8 @@ impl DenoiserConfig {
         let shifts = (shift("scheduler")?, shift("audio_scheduler")?);
 
         let stated = contract(checkpoint)?;
-        let network = networks(checkpoint)?[0];
+        let networks = presented(checkpoint, stated.as_ref())?;
+        let network = networks[0];
 
         let file = format!("{network}/config.json");
         let transformer: TransformerConfig = sidecar(checkpoint, &file)?;
@@ -431,6 +450,7 @@ impl DenoiserConfig {
             schedule,
             vsa,
             network,
+            networks,
         })
     }
 }
@@ -445,7 +465,13 @@ impl DenoiserConfig {
 ///
 /// A contract that names no network, or a release that holds none.
 pub(crate) fn networks(checkpoint: &Checkpoint) -> Result<Vec<&'static str>> {
-    if let Some(contract) = contract(checkpoint)? {
+    presented(checkpoint, contract(checkpoint)?.as_ref())
+}
+
+/// The networks `checkpoint` presents ([`networks`]) under its contract `stated`, `None` for a
+/// release: never empty.
+fn presented(checkpoint: &Checkpoint, stated: Option<&Contract>) -> Result<Vec<&'static str>> {
+    if let Some(contract) = stated {
         return Ok(vec![contract.network()?]);
     }
     let held: Vec<&'static str> = NETWORKS
@@ -592,11 +618,11 @@ fn student(
 
     let vsa = match contract.attention_backend {
         Some(AttentionBackend::Dense) => None,
-        Some(AttentionBackend::VideoSparse) => Some(VsaConfig {
-            tile_rows: stated(contract.vsa_tile_size, "vsa_tile_size")?,
-            sparsity: stated(contract.vsa_sparsity, "vsa_sparsity")?,
-            reference_keep: contract.vsa_ref_keep_rate,
-        }),
+        Some(AttentionBackend::VideoSparse) => Some(VsaConfig::new(
+            stated(contract.vsa_tile_size, "vsa_tile_size")?,
+            stated(contract.vsa_sparsity, "vsa_sparsity")?,
+            contract.vsa_ref_keep_rate,
+        )?),
         None => {
             return Err(Error::new(format!(
                 "{CONTRACT} states no attention_backend"

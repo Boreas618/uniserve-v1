@@ -190,12 +190,14 @@ pub(crate) struct AudioDecoder {
     activation_post: Activation,
     conv_post: Convolution,
     latent_channels: usize,
-    rates: Vec<u32>,
+    /// The configuration the decoder was built from, whose upsampling rates fix the samples a
+    /// track decodes to ([`AudioVaeConfig::samples`]).
+    config: AudioVaeConfig,
 }
 
 impl AudioDecoder {
     /// The decoder at `weights` (the audio VAE's directory).
-    pub(crate) fn new(config: AudioVaeConfig, weights: &Weights<'_>) -> Result<Self> {
+    pub(crate) fn new(config: &AudioVaeConfig, weights: &Weights<'_>) -> Result<Self> {
         let decoder = weights.at("decoder");
         let kernels = config.resblock_kernels.len();
 
@@ -263,7 +265,7 @@ impl AudioDecoder {
             conv_post: Convolution::new(&decoder.at("conv_post"), (1, 3, 1))?,
             dec_in_proj,
             latent_channels: channels,
-            rates: config.rates,
+            config: config.clone(),
         })
     }
 
@@ -283,9 +285,7 @@ impl AudioDecoder {
 
     /// The samples a track of `frames` latent frames decodes to.
     pub(crate) fn samples(&self, frames: usize) -> usize {
-        self.rates
-            .iter()
-            .fold(frames, |samples, rate| samples * *rate as usize)
+        self.config.samples(frames)
     }
 
     /// Decodes a track of `frames` latent frames from `latents` (its denoiser rows, channel-major:

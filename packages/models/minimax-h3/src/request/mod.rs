@@ -132,6 +132,23 @@ pub const PROCESSOR_FILES: [(&str, &str); 2] = [
     (PROCESSOR_STAGE, ProcessorConfig::FILES[1]),
 ];
 
+/// The texts of the conditioner's processor files ([`PROCESSOR_FILES`]) in `checkpoint`, in their
+/// order: what both the model's image rules and the processor's configuration are parsed from.
+///
+/// # Errors
+///
+/// A file the checkpoint lacks, or one that is not UTF-8, named by its path.
+pub(crate) fn processor_texts(
+    checkpoint: &evoserve::checkpoint::Checkpoint,
+) -> evoserve::Result<[String; 2]> {
+    let text = |(stage, file): (&str, &str)| {
+        let path = format!("{stage}/{file}");
+        String::from_utf8(checkpoint.file(&path)?)
+            .map_err(|error| evoserve::Error::new(format!("{path}: {error}")))
+    };
+    Ok([text(PROCESSOR_FILES[0])?, text(PROCESSOR_FILES[1])?])
+}
+
 /// The resolutions every H3 checkpoint generates: the resolution rule's resolution of each named aspect ratio,
 /// named by the rule's short edge and the ratio, in [`NAMED_ASPECT_RATIOS`]' order (1536x672 for
 /// 21:9 to 768x1344 for 9:16). A deployment serves a subset of them.
