@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Rust -> TLC: the shipped `Scheduler` and `Executor`, run and checked against their models.
 
-Both machines are those of `core/src/scheduler.rs`.
+Both machines are those of `core/src/scheduler.rs` and `scheduler/executor.rs`.
 
 - `Scheduler`: the shared workloads (`core_rs.workloads`) run on the shipped scheduler, and each
   run's inputs become a behaviour of `model/Scheduler.tla`: every input is the action it takes
