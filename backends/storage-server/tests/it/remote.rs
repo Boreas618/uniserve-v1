@@ -55,7 +55,7 @@ fn rdma_host(fabric: bool) -> Running {
         program: helper(),
         node: crate::server::NODE.to_owned(),
         connector: None,
-        transfer: Some(options),
+        transfer: options,
     }));
     transfer_pid(&server.socket, None);
     server
@@ -1352,7 +1352,7 @@ mod device {
             program: crate::server::helper(),
             node: crate::server::NODE.to_owned(),
             connector: None,
-            transfer: Some(options),
+            transfer: options,
         }));
         crate::transfer::transfer_pid(&server.socket, None);
         server
