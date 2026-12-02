@@ -1,5 +1,5 @@
 //! The probed facts of a request's media, which a model prepares its conditions from: the
-//! processing interface's types (`crate::protocol::video`), and the length of a resampled
+//! processing interface's types ([`super`]), and the length of a resampled
 //! track.
 
 pub use super::{AudioMetadata, FrameRate, ImageMetadata, MediaMetadata, VideoMetadata};
