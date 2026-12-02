@@ -630,10 +630,11 @@ impl Recorder {
                 }
             }
             if !batch.is_empty() {
-                if let Err(error) =
-                    self.store()
-                        .record_counters_batch("evoserve_expert_tokens_total", revision, &batch)
-                {
+                if let Err(error) = self.store().record_counters_batch(
+                    "evoserve_expert_tokens_total",
+                    revision,
+                    &batch,
+                ) {
                     tracing::warn!(
                         metric = "evoserve_expert_tokens_total",
                         %error,
@@ -947,6 +948,10 @@ impl Request {
             seconds_between(self.arrived, ended).into(),
         );
         if let Some((prompt_tokens, output_tokens)) = usage {
+            recorder
+                .inner
+                .log
+                .usage(prompt_tokens as u64, output_tokens as u64);
             fields.insert("prompt_tokens".to_owned(), prompt_tokens.into());
             fields.insert(
                 "cached_tokens".to_owned(),
@@ -1047,6 +1052,37 @@ mod tests {
             Store::new(Arc::new(System), Retention::default()).unwrap(),
             7,
         )
+    }
+
+    /// The requests that finished in an interval give the statistics log's line of it their
+    /// prompt and generated tokens, and those tokens over the interval's seconds; a request that
+    /// ended without finishing adds none, and the next interval starts from none.
+    #[test]
+    fn finished_requests_give_the_stats_line_their_tokens_and_throughput() {
+        let recorder = recorder();
+        let finish = |prompt_tokens, completion_tokens| {
+            let mut request = Request::new(recorder.clone(), (0, Some(0)), SystemTime::now(), 0);
+            request.observe(&Event::Finished {
+                reason: FinishReason::Eos,
+                stop_reason: None,
+                prompt_tokens,
+                completion_tokens,
+            });
+        };
+        finish(100, 20);
+        finish(300, 40);
+        finish(200, 60);
+        // A request whose response failed before the engine finished it reports no usage.
+        Request::new(recorder.clone(), (0, Some(0)), SystemTime::now(), 0).end("error");
+
+        let line = recorder.log().take_line(4.0);
+        assert_eq!((line.prompt_tokens, line.generation_tokens), (600, 120));
+        assert_eq!(line.prompt_throughput, 150.0);
+        assert_eq!(line.generation_throughput, 30.0);
+
+        let next = recorder.log().take_line(4.0);
+        assert_eq!((next.prompt_tokens, next.generation_tokens), (0, 0));
+        assert_eq!(next.generation_throughput, 0.0);
     }
 
     #[test]
