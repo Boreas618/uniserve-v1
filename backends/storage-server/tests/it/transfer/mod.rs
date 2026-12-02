@@ -285,7 +285,13 @@ fn a_calibration_of_an_earlier_format_is_measured_again() {
 
     let mut settings = ::storage::Settings::default();
     settings.server.transfer_calibration = Some(path.clone());
-    storage_server::Children::of(crate::server::helper(), crate::server::NODE, &settings).unwrap();
+    storage_server::Children::of(
+        crate::server::helper(),
+        crate::server::NODE,
+        &settings,
+        None,
+    )
+    .unwrap();
     let measured = Calibration::read(&path).unwrap();
     assert_eq!(
         measured.format,
@@ -304,7 +310,13 @@ fn a_calibration_of_an_earlier_format_is_measured_again() {
 
     // The current record stands: making the children again leaves it as it is.
     let written = std::fs::read(&path).unwrap();
-    storage_server::Children::of(crate::server::helper(), crate::server::NODE, &settings).unwrap();
+    storage_server::Children::of(
+        crate::server::helper(),
+        crate::server::NODE,
+        &settings,
+        None,
+    )
+    .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), written);
 }
 

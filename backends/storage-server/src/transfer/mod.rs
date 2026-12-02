@@ -199,15 +199,30 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
     let calibration = match &options.calibration {
         Some(calibration) => calibration.clone(),
         None => {
-            tracing::info!(
-                "no transfer calibration is set (`transfer_calibration`): the Transfer Server \
-                 allocates device storage on every GPU the driver shows and copies over no path"
-            );
             let contexts = match &options.contexts {
                 Some(contexts) => contexts.clone(),
                 None => calibration::measure::contexts()?,
             };
-            Calibration::untimed(contexts)
+            // The pairs whose destination's copy engines reach the source, as the calibration
+            // step times them.
+            let uuids: Vec<[u8; 16]> = contexts.iter().map(|context| context.gpu).collect();
+            let shown = Gpus::of(&uuids)?;
+            let mut peers = Vec::new();
+            for gpu in shown.iter() {
+                for peer in shown.iter() {
+                    if peer.device != gpu.device && peer.readers.contains(&gpu.device) {
+                        peers.push((peer.uuid, gpu.uuid));
+                    }
+                }
+            }
+            tracing::warn!(
+                peers = peers.len(),
+                "the host has no transfer calibration timed on idle GPUs: the Transfer Server \
+                 copies within each GPU, between peer GPUs and between each GPU and host storage \
+                 at stated conservative costs, over no other path, until a later start measures \
+                 the host on idle GPUs"
+            );
+            Calibration::untimed(contexts, &peers)
         }
     };
     let calibration = Arc::new(calibration);

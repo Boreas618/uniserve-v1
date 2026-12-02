@@ -103,7 +103,17 @@ pub struct Arguments {
     /// Transfer Engine (`docs/mooncake.md`) and a usable RDMA port.
     #[arg(long)]
     pub mooncake_reads: bool,
+    /// Time nothing while a process holds a context on a GPU the step would time, as NVML lists
+    /// the GPUs' compute and graphics processes, and end with status [`BUSY`] without writing;
+    /// on a host whose driver shows no GPU, time host storage alone. The Storage Server measures
+    /// the host's own record so (`Calibration::host`), never timing a busy host.
+    #[arg(long, conflicts_with = "host_only")]
+    pub when_idle: bool,
 }
+
+/// The status the step ends with when `--when-idle` found a process on a GPU it would time
+/// (`EX_TEMPFAIL`): the host is busy, and the step wrote nothing.
+pub const BUSY: i32 = 75;
 
 /// Runs the step: calibrates the host as `arguments` state and writes the record to its output.
 ///
@@ -111,6 +121,21 @@ pub struct Arguments {
 ///
 /// Fails when a path cannot be timed or the record cannot be written.
 pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
+    let mut arguments = arguments.clone();
+    if arguments.when_idle {
+        match occupancy()? {
+            Occupancy::Idle => {}
+            Occupancy::NoGpu => arguments.host_only = true,
+            Occupancy::Held(gpus) => {
+                tracing::warn!(
+                    gpus = ?gpus,
+                    "a process holds a context on a GPU the step would time: timing nothing"
+                );
+                std::process::exit(BUSY);
+            }
+        }
+    }
+    let arguments = &arguments;
     let calibration = calibrate(arguments)?;
     calibration
         .write(&arguments.output)
@@ -143,6 +168,36 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
         );
     }
     Ok(())
+}
+
+/// Whether a process holds a context on a GPU the driver shows.
+enum Occupancy {
+    Idle,
+    /// The driver shows no GPU (or cannot be loaded): there is none to time.
+    NoGpu,
+    /// The GPUs, by UUID, NVML lists a compute or graphics process on.
+    Held(Vec<String>),
+}
+
+/// Whether the GPUs the driver shows are idle: no compute or graphics process holds a context on
+/// any (NVML). This process holds none yet: the driver is loaded but no context retained.
+fn occupancy() -> Result<Occupancy, Error> {
+    let gpus = match Gpus::shown() {
+        Ok(gpus) if !gpus.is_empty() => gpus,
+        _ => return Ok(Occupancy::NoGpu),
+    };
+    let nvml = Nvml::init()?;
+    let mut busy = Vec::new();
+    for gpu in gpus.iter() {
+        if !nvml.is_idle(gpu.device)? {
+            busy.push(platform::DeviceUuid(gpu.uuid).to_string());
+        }
+    }
+    Ok(if busy.is_empty() {
+        Occupancy::Idle
+    } else {
+        Occupancy::Held(busy)
+    })
 }
 
 /// The calibration of this host as `arguments` state, checked; the process holds no CUDA

@@ -23,16 +23,26 @@
 //! at its bandwidth, and of at least its fixed cost, and keeps as many chunks in flight as that
 //! fixed cost lasts chunks, plus the one copying ([`Sizing`]); its byte budget is a share of the
 //! bandwidth. A copy over a path the record does not state fails, naming the path: the Transfer
-//! Server never measures a path itself, and never assumes a rate.
+//! Server never measures a path itself, and assumes only stated conservative costs until the
+//! host is measured: while no record timed on idle GPUs exists, it copies within each GPU, between
+//! GPUs whose copy engines reach each other and between each GPU and host storage at the costs
+//! [`WITHIN_GPU`], [`PEER`] and [`HOST`] state ([`Calibration::untimed`]), each below what such a
+//! path measures, and over no other path. A stated cost shapes a plan and the pace of its copies,
+//! never what they copy.
 //!
 //! The record states the version of its format ([`FORMAT`]). The Storage Server reads the record
 //! its settings name (`storage_config.transfer_calibration`) when it starts: a record of another
 //! format, or of none (records written before the format was versioned), was measured by an
 //! earlier calibration step and lacks what this one measures, so the server measures the host
-//! again with the paths the stale record timed and replaces it ([`Calibration::current`]); it
-//! refuses a current record that does not hold together ([`Calibration::check`]), and gives the
-//! record to its Transfer Server; the Transfer Server refuses to start when the driver shows no GPU of
-//! the record's.
+//! again with the paths the stale record timed and replaces it ([`Calibration::current`]). A
+//! server whose settings name no record uses the host's own, in its user's state directory, one
+//! per set of visible GPUs, which every deployment of the user on the host that sees those GPUs
+//! shares ([`Calibration::host_record`]): absent or
+//! stale, the server measures the host into it when it starts, but only while NVML lists no
+//! process on the GPUs the step would time, and otherwise copies at the stated costs until a
+//! later start finds the GPUs idle ([`Calibration::host`]). The server refuses a current record
+//! that does not hold together ([`Calibration::check`]), and gives the record to its Transfer
+//! Server; the Transfer Server refuses to start when the driver shows no GPU of the record's.
 
 pub mod measure;
 
@@ -124,12 +134,57 @@ pub struct RemoteCost {
     pub cost: Cost,
 }
 
+/// The stated cost of a copy between two GPUs whose copy engines reach each other
+/// (`cuDeviceCanAccessPeer`) over a link no calibration timed: well below what NVLink links
+/// measure (776 to 824 GB/s on GB200), and of the order of a PCIe peer copy.
+pub const PEER: Cost = Cost {
+    bytes_per_second: 100_000_000_000,
+    overhead_ns: 30_000,
+};
+
+/// The stated cost of a copy between a GPU and host storage over a link no calibration timed:
+/// well below what GB200 calibrations measure (192 to 211 GB/s), and of the order of a PCIe
+/// Gen4 x8 link.
+pub const HOST: Cost = Cost {
+    bytes_per_second: 10_000_000_000,
+    overhead_ns: 30_000,
+};
+
 impl Calibration {
-    /// The record a Transfer Server copies by when its server's settings name no calibration:
-    /// `gpus`, each with the device storage its context takes, and no path timed, so a copy
-    /// over any path fails naming it. It is never written, and [`Calibration::check`] refuses it
-    /// for timing nothing.
-    pub fn untimed(gpus: Vec<ContextBytes>) -> Self {
+    /// The record a Transfer Server copies by while its host has no calibration timed on idle
+    /// GPUs (`Calibration::current`): `gpus`, each with the device storage its context takes,
+    /// and the stated costs of the paths every such host has: each GPU to itself
+    /// ([`WITHIN_GPU`]), each pair `(source, destination)` of `peers`, whose destination's copy
+    /// engines reach the source ([`PEER`]), and each GPU to and from host storage ([`HOST`]).
+    /// Every other path (host storage to itself, another host's storage) states no cost, and a
+    /// copy over it fails naming it. A stated cost lies below what the path measures, so it
+    /// shapes a plan (a copy manifest prefers measured paths and divides blocks by these rates)
+    /// and the pace of its copies, never what they copy. It is never written, and
+    /// [`Calibration::check`] refuses it for timing nothing.
+    pub fn untimed(gpus: Vec<ContextBytes>, peers: &[([u8; 16], [u8; 16])]) -> Self {
+        let stated = |source: LinkEnd, destination: LinkEnd, cost: Cost| LinkCost {
+            link: Link {
+                source,
+                destination,
+            },
+            cost,
+        };
+        let mut links = Vec::new();
+        for context in &gpus {
+            let gpu = LinkEnd::Device { gpu: context.gpu };
+            links.push(stated(gpu.clone(), gpu.clone(), WITHIN_GPU));
+            links.push(stated(LinkEnd::Host, gpu.clone(), HOST));
+            links.push(stated(gpu, LinkEnd::Host, HOST));
+        }
+        for (source, destination) in peers {
+            if source != destination {
+                links.push(stated(
+                    LinkEnd::Device { gpu: *source },
+                    LinkEnd::Device { gpu: *destination },
+                    PEER,
+                ));
+            }
+        }
         Self {
             format: FORMAT,
             method: Method {
@@ -138,7 +193,7 @@ impl Calibration {
                 samples: 0,
             },
             gpus,
-            links: Vec::new(),
+            links,
             ends: Vec::new(),
             remote: Vec::new(),
         }
@@ -165,14 +220,14 @@ impl Calibration {
         Ok(calibration)
     }
 
-    /// The calibration of the record at `path`, measured again first when the record is of
-    /// another format than [`FORMAT`]: `program`'s calibration step (`storage-server calibrate`)
-    /// times the same paths the stale record states (host storage alone when it states no GPU,
-    /// READs, Transfer Engine READs and fabric copies when it states their rates) with its
-    /// sample and copies, in chunks of the server's `chunk` time, and replaces the record. The measurement holds an exclusive lock of
-    /// `<path>.lock`, so servers starting together on one host measure it once and never time
-    /// each other's copies; one that waited reads the record the other wrote. The step needs
-    /// the host's GPUs idle to time them faithfully, as the calibration step always does.
+    /// The calibration of the record at `path`, which the server's settings name, measured
+    /// again first when the record is of another format than [`FORMAT`]: `program`'s
+    /// calibration step (`storage-server calibrate`) times the same paths the stale record
+    /// states (host storage alone when it states no GPU, READs, Transfer Engine READs and
+    /// fabric copies when it states their rates) with its sample and copies, in chunks of the
+    /// server's `chunk` time, and replaces the record ([`Calibration::measure`]). The step
+    /// needs the host's GPUs idle to time them faithfully; a named record is measured however
+    /// busy they are, as its operator asked.
     ///
     /// # Errors
     ///
@@ -183,8 +238,131 @@ impl Calibration {
         program: &crate::Program,
         chunk: Duration,
     ) -> Result<Self, crate::Error> {
-        if Self::stale(path)?.is_none() {
-            return Self::read(path);
+        match Self::state(path)? {
+            Record::Current => Self::read(path),
+            Record::Absent => Err(crate::Error::Calibration(format!(
+                "{} cannot be read: it does not exist",
+                path.display()
+            ))),
+            Record::Stale(_) => {
+                Self::measure(path, program, chunk, false)?;
+                Self::read(path)
+            }
+        }
+    }
+
+    /// The host's own record, for a server whose settings name none: the record at `path`
+    /// (its user's state directory's for the GPUs it sees, [`Calibration::host_record`], which
+    /// every deployment of the user on the host that sees them shares), measured first when it is absent or of another format, but
+    /// only while no process holds a context on a GPU the step would time (NVML), so a busy
+    /// host is never timed. `None` while the host is busy, or when the record cannot be
+    /// measured or read: the Transfer Server then copies at the stated costs of
+    /// [`Calibration::untimed`], and a later start measures the host once its GPUs are idle.
+    pub fn host(path: &Path, program: &crate::Program, chunk: Duration) -> Option<Self> {
+        let (measured, fresh) = match Self::state(path) {
+            Ok(Record::Current) => (Ok(true), false),
+            Ok(Record::Absent | Record::Stale(_)) => {
+                (Self::measure(path, program, chunk, true), true)
+            }
+            Err(error) => (Err(error), false),
+        };
+        match measured.and_then(|measured| measured.then(|| Self::read(path)).transpose()) {
+            Ok(Some(calibration)) => {
+                tracing::info!(
+                    path = %path.display(),
+                    measured_now = fresh,
+                    "the Transfer Server copies by the host's own transfer calibration"
+                );
+                Some(calibration)
+            }
+            Ok(None) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "the host's GPUs are busy: its transfer paths stay untimed, at stated \
+                     conservative costs, until a start finds them idle and measures them"
+                );
+                None
+            }
+            Err(error) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    %error,
+                    "the host's transfer calibration cannot be measured or read: its transfer \
+                     paths stay untimed, at stated conservative costs"
+                );
+                None
+            }
+        }
+    }
+
+    /// Where the host's own record lies for this process's user and the GPUs it sees: in
+    /// `$XDG_STATE_HOME`, else in `~/.local/state`, `evoserve/transfer-calibration.json` when
+    /// `CUDA_VISIBLE_DEVICES` is unset, else `evoserve/transfer-calibration-<devices>.json`;
+    /// `None` when neither state variable names a directory ([`Calibration::host_record_in`]).
+    pub fn host_record() -> Option<std::path::PathBuf> {
+        Self::host_record_in(
+            std::env::var_os("XDG_STATE_HOME"),
+            std::env::var_os("HOME"),
+            std::env::var_os("CUDA_VISIBLE_DEVICES"),
+        )
+    }
+
+    /// The host's own record for the state directory `state` (else `<home>/.local/state`) and
+    /// the GPUs `visible` (`CUDA_VISIBLE_DEVICES`) names. A record states the GPUs it timed, and
+    /// a Transfer Server serves exactly those, refusing to start when the driver shows one of
+    /// them not; so each set of visible GPUs has a record of its own, and a server that sees
+    /// other GPUs than another of the user's never reads a record of theirs. The set is named by
+    /// the variable's value, each character other than an ASCII letter, digit or `-` written as
+    /// `_` (`0,1,2,3` is `transfer-calibration-0_1_2_3.json`).
+    pub fn host_record_in(
+        state: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+        visible: Option<std::ffi::OsString>,
+    ) -> Option<std::path::PathBuf> {
+        let base = match state.filter(|value| !value.is_empty()) {
+            Some(state) => std::path::PathBuf::from(state),
+            None => std::path::PathBuf::from(home.filter(|value| !value.is_empty())?)
+                .join(".local/state"),
+        };
+        let name = match visible {
+            Some(visible) => {
+                let devices: String = visible
+                    .to_string_lossy()
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("transfer-calibration-{devices}.json")
+            }
+            None => "transfer-calibration.json".to_owned(),
+        };
+        Some(base.join("evoserve").join(name))
+    }
+
+    /// Measure the host into the record at `path` with `program`'s calibration step, holding an
+    /// exclusive lock of `<path>.lock`, so servers starting together on one host measure it once
+    /// and never time each other's copies; one that waited finds the record the other wrote.
+    /// The step times the paths and method a stale record states, or the step's defaults for
+    /// an absent one, in chunks of `chunk` time. `when_idle` has the step time nothing while a
+    /// process holds a context on a GPU it would time (`calibrate --when-idle`). Returns
+    /// whether the record is now of the current format: `false` when the step found the host
+    /// busy.
+    fn measure(
+        path: &Path,
+        program: &crate::Program,
+        chunk: Duration,
+        when_idle: bool,
+    ) -> Result<bool, crate::Error> {
+        let failed = |reason: String| {
+            crate::Error::Calibration(format!("measuring {} failed: {reason}", path.display()))
+        };
+        if let Some(directory) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+            std::fs::create_dir_all(directory).map_err(|error| failed(error.to_string()))?;
         }
         let lock = std::fs::OpenOptions::new()
             .create(true)
@@ -195,74 +373,90 @@ impl Calibration {
                 lock.push(".lock");
                 lock
             })
-            .map_err(|error| {
-                crate::Error::Calibration(format!("locking {}: {error}", path.display()))
-            })?;
-        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).map_err(|error| {
-            crate::Error::Calibration(format!("locking {}: {error}", path.display()))
-        })?;
+            .map_err(|error| failed(format!("locking: {error}")))?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
+            .map_err(|error| failed(format!("locking: {error}")))?;
         // Another server may have measured the host while this one waited for the lock.
-        let Some(stale) = Self::stale(path)? else {
-            return Self::read(path);
+        let stale = match Self::state(path)? {
+            Record::Current => return Ok(true),
+            Record::Stale(stale) => Some(stale),
+            Record::Absent => None,
         };
         tracing::warn!(
             path = %path.display(),
-            format = ?stale.format,
+            format = ?stale.as_ref().map(|stale| stale.format),
             current = FORMAT,
-            "the transfer calibration is of another format: measuring the host again"
+            "the transfer calibration is absent or of another format: measuring the host"
         );
         let mut entry: Vec<std::ffi::OsString> = vec![
             "calibrate".into(),
             "--output".into(),
             path.as_os_str().to_owned(),
-            "--sample-mib".into(),
-            (stale.method.sample_bytes >> 20).max(1).to_string().into(),
-            "--samples".into(),
-            stale.method.samples.max(1).to_string().into(),
             "--chunk-us".into(),
             chunk.as_micros().max(1).to_string().into(),
         ];
-        let flags = [
-            (stale.gpus.is_empty(), "--host-only"),
-            (stale.paths.contains(&RemotePath::Read), "--reads"),
-            (
-                stale.paths.contains(&RemotePath::Mooncake),
-                "--mooncake-reads",
-            ),
-            (stale.paths.contains(&RemotePath::Fabric), "--fabric"),
-        ];
-        entry.extend(
-            flags
-                .into_iter()
-                .filter(|(stated, _)| *stated)
-                .map(|(_, flag)| flag.into()),
-        );
-        let failed = |reason: String| {
-            crate::Error::Calibration(format!(
-                "measuring {} again failed: {reason}",
-                path.display()
-            ))
-        };
+        if when_idle {
+            entry.push("--when-idle".into());
+        }
+        if let Some(stale) = &stale {
+            entry.extend([
+                "--sample-mib".into(),
+                (stale.method.sample_bytes >> 20).max(1).to_string().into(),
+                "--samples".into(),
+                stale.method.samples.max(1).to_string().into(),
+            ]);
+            let flags = [
+                (stale.gpus.is_empty(), "--host-only"),
+                (stale.paths.contains(&RemotePath::Read), "--reads"),
+                (
+                    stale.paths.contains(&RemotePath::Mooncake),
+                    "--mooncake-reads",
+                ),
+                (stale.paths.contains(&RemotePath::Fabric), "--fabric"),
+            ];
+            entry.extend(
+                flags
+                    .into_iter()
+                    .filter(|(stated, _)| *stated)
+                    .map(|(_, flag)| flag.into()),
+            );
+        }
         let (mut child, _pidfd) = program
             .spawn(&entry, &[], std::process::Stdio::null())
             .map_err(|error| failed(error.to_string()))?;
         let status = child.wait().map_err(|error| failed(error.to_string()))?;
+        if when_idle && status.code() == Some(measure::BUSY) {
+            return Ok(false);
+        }
         if !status.success() {
             return Err(failed(format!("the calibration step ended {status}")));
         }
-        Self::read(path)
+        Ok(true)
     }
 
-    /// What a stale record at `path` states of how it was measured; `None` when the record is
-    /// of the current format.
-    fn stale(path: &Path) -> Result<Option<Stale>, crate::Error> {
-        let document = std::fs::read(path).map_err(|error| {
-            crate::Error::Calibration(format!("{} cannot be read: {error}", path.display()))
-        })?;
+    /// Whether the record at `path` is current, stale (and what it states of how it was
+    /// measured), or absent.
+    fn state(path: &Path) -> Result<Record, crate::Error> {
+        let document = match std::fs::read(path) {
+            Ok(document) => document,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Record::Absent);
+            }
+            Err(error) => {
+                return Err(crate::Error::Calibration(format!(
+                    "{} cannot be read: {error}",
+                    path.display()
+                )));
+            }
+        };
         let stale: Stale = serde_json::from_slice(&document).map_err(|error| {
             crate::Error::Calibration(format!("{} is no calibration: {error}", path.display()))
         })?;
-        Ok((stale.format != Some(FORMAT)).then_some(stale))
+        Ok(if stale.format == Some(FORMAT) {
+            Record::Current
+        } else {
+            Record::Stale(stale)
+        })
     }
 
     /// Writes this calibration atomically as JSON to `path` after verifying it holds together
@@ -524,6 +718,13 @@ impl Calibration {
     }
 }
 
+/// A record at a path, as the server finds it when it starts.
+enum Record {
+    Current,
+    Stale(Stale),
+    Absent,
+}
+
 /// What a record of any format states of how it was measured: its format, method, GPUs and the
 /// paths from other hosts it timed.
 #[derive(Deserialize)]
@@ -605,6 +806,37 @@ impl Sizing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host's own record lies in the user's state directory, one per set of visible GPUs:
+    /// servers that see other GPUs never share a record, and one that sees every GPU has the
+    /// record named without devices.
+    #[test]
+    fn each_set_of_visible_gpus_has_a_host_record_of_its_own() {
+        let record = |state: Option<&str>, home: Option<&str>, visible: Option<&str>| {
+            Calibration::host_record_in(
+                state.map(Into::into),
+                home.map(Into::into),
+                visible.map(Into::into),
+            )
+        };
+        assert_eq!(
+            record(Some("/state"), Some("/home/user"), None),
+            Some("/state/evoserve/transfer-calibration.json".into())
+        );
+        assert_eq!(
+            record(Some(""), Some("/home/user"), Some("0,1,2,3")),
+            Some("/home/user/.local/state/evoserve/transfer-calibration-0_1_2_3.json".into())
+        );
+        assert_ne!(
+            record(None, Some("/home/user"), Some("0,1,2,3")),
+            record(None, Some("/home/user"), Some("4,5,6,7"))
+        );
+        assert_eq!(
+            record(None, Some("/h"), Some("GPU-5e2f a/b")),
+            Some("/h/.local/state/evoserve/transfer-calibration-GPU-5e2f_a_b.json".into())
+        );
+        assert_eq!(record(None, None, Some("0")), None);
+    }
 
     const GPU: [u8; 16] = [7; 16];
 
@@ -695,42 +927,15 @@ mod tests {
         assert_eq!(read.bandwidths().len(), 4);
     }
 
-    /// A server that runs by no calibration still copies within each of its GPUs, at the stated
-    /// cost, and states that link in its listing; it copies over no other path.
+    /// A calibration that timed a GPU's link to itself states its measured cost for it, once,
+    /// rather than the stated cost of an untimed copy within a GPU.
     #[test]
-    fn an_untimed_calibration_copies_within_each_gpu_at_the_stated_cost() {
+    fn a_timed_link_within_a_gpu_states_its_measured_cost_once() {
         let gpu = LinkEnd::Device { gpu: GPU };
-        let other = LinkEnd::Device { gpu: [8; 16] };
-        let untimed = Calibration::untimed(vec![ContextBytes {
-            gpu: GPU,
-            bytes: 500 << 20,
-        }]);
         let within = Link {
             source: gpu.clone(),
-            destination: gpu.clone(),
+            destination: gpu,
         };
-        assert_eq!(untimed.link(&within), Some(WITHIN_GPU));
-        for (source, destination) in [
-            (gpu.clone(), other.clone()),
-            (other.clone(), other.clone()),
-            (LinkEnd::Host, gpu.clone()),
-            (gpu.clone(), LinkEnd::Host),
-        ] {
-            let link = Link {
-                source,
-                destination,
-            };
-            assert_eq!(untimed.link(&link), None, "{link:?}");
-        }
-        assert_eq!(
-            untimed.bandwidths(),
-            vec![LinkBandwidth {
-                link: within.clone(),
-                bytes_per_second: WITHIN_GPU.bytes_per_second,
-            }]
-        );
-
-        // A calibration that timed the link states its measured cost, once.
         let timed = calibration();
         assert_eq!(timed.link(&within), Some(cost(2e12 as u64)));
         assert_eq!(timed.bandwidths().len(), 4);
@@ -777,6 +982,47 @@ mod tests {
         for refused in [missing, stranger, twice, idle, untimed, fabric_into_host] {
             assert!(refused.check().is_err(), "{refused:?} was not refused");
         }
+    }
+
+    /// With no record timed, each GPU copies to itself, to and from host storage and to each
+    /// GPU whose copy engines reach it at the stated costs, which the listing states; host
+    /// storage to itself and every other path state none, and the record is never one to write.
+    #[test]
+    fn an_untimed_record_states_conservative_costs_for_the_paths_every_host_has() {
+        let (one, two, three) = (
+            LinkEnd::Device { gpu: GPU },
+            LinkEnd::Device { gpu: [8; 16] },
+            LinkEnd::Device { gpu: [9; 16] },
+        );
+        let contexts = [GPU, [8; 16], [9; 16]]
+            .map(|gpu| ContextBytes {
+                gpu,
+                bytes: 500 << 20,
+            })
+            .to_vec();
+        // GPU 8's copy engines reach GPU 7's storage, and no other pair reaches.
+        let untimed = Calibration::untimed(contexts, &[(GPU, [8; 16])]);
+        let link = |source: &LinkEnd, destination: &LinkEnd| Link {
+            source: source.clone(),
+            destination: destination.clone(),
+        };
+        for gpu in [&one, &two, &three] {
+            assert_eq!(untimed.link(&link(gpu, gpu)), Some(WITHIN_GPU));
+            assert_eq!(untimed.link(&link(&LinkEnd::Host, gpu)), Some(HOST));
+            assert_eq!(untimed.link(&link(gpu, &LinkEnd::Host)), Some(HOST));
+        }
+        assert_eq!(untimed.link(&link(&one, &two)), Some(PEER));
+        for (source, destination) in [
+            (&two, &one),
+            (&one, &three),
+            (&three, &two),
+            (&LinkEnd::Host, &LinkEnd::Host),
+        ] {
+            assert_eq!(untimed.link(&link(source, destination)), None);
+        }
+        assert_eq!(untimed.bandwidths().len(), 3 * 3 + 1);
+        assert!(untimed.ends.is_empty());
+        assert!(untimed.check().is_err());
     }
 
     /// A calibration of host storage and two GPUs that reach each other: both GPUs and host
