@@ -15,6 +15,9 @@ _PUBLISH_SIG = {
     "my_rank": "i32",
 }
 
+# The 64-token publish also names the ring position of its first token.
+_PUBLISH_64_SIG = {**_PUBLISH_SIG, "first_token": "i32"}
+
 KERNELS = {
     "evoserve_fold_route_lin_bf16": (
         8,
@@ -43,7 +46,7 @@ KERNELS = {
     "evoserve_oproj_rlin_publish_64_bf16": (
         8,
         True,
-        _PUBLISH_SIG,
+        _PUBLISH_64_SIG,
         ("w_out", "w_rlin"),
     ),
     "evoserve_lamport_ar_norm_rlin_bf16": (
