@@ -77,7 +77,7 @@ pub struct GatedDeltaMoeLayer {
 
 impl GatedDeltaMoeLayer {
     /// Whether the operator's kernels serve this layer on this device and rank
-    /// ([`fused_device`]): the shapes they are written for ([`fused_blocks`]), 16 key heads and
+    /// (`fused_device`): the shapes they are written for (`fused_blocks`), 16 key heads and
     /// 48 value heads of 128 with a convolution of width 4, a sigmoid output gate, its matrices
     /// stored `[value, key]` and norms of ε 10⁻⁶.
     ///

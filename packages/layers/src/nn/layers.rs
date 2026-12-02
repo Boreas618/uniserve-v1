@@ -932,7 +932,7 @@ pub fn kv_split(split: Split, heads: usize, kv_heads: usize) -> Result<Split> {
 
 /// The appended context `layers` attention layers keep on a rank that holds `heads` of their
 /// key/value heads, of `head_dim` elements each: each position's keys and values in `dtype`
-/// ([`KEYS`], [`VALUES`]), `[heads.count, head_dim]` each, which [`PagedAttention`] writes and
+/// ([`KEYS`], [`VALUES`]), `[heads.count, head_dim]` each, which [`crate::ops::PagedAttention`] writes and
 /// attends. Both are split over the tensor-parallel group by their heads (`Context::shard`):
 /// `heads` is the rank's slice of the layer's key/value heads, the one its projections compute,
 /// which other ranks also hold when the group outnumbers the heads ([`kv_split`]).
