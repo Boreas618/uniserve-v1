@@ -6,10 +6,11 @@
 //! machine's [`Dial`] permit, which the dial settles by the connection it established
 //! (`Establish`) or by its failure (`DialFailed`): a refused, unreachable or timed-out dial is a
 //! stated outcome of the machine, and an exec's handover starts only once no dial is outstanding
-//! (C4). A dialed connection is served as an accepted one (its bytes buffered by the machine, its
-//! writes ordered, carried across an exec), except that the bytes its peer sends are the
-//! package's to read ([`ConnectionManager::receive`]) and never reach a handler, and its peer's
-//! close leaves the bytes received before it readable.
+//! (no connection is dialed outside the handover, `evoserve_core::connections`). A dialed
+//! connection is served as an accepted one (its bytes buffered by the machine, its writes
+//! ordered, carried across an exec), except that the bytes its peer sends are the package's to
+//! read ([`ConnectionManager::receive`]) and never reach a handler, and its peer's close leaves
+//! the bytes received before it readable.
 
 use std::sync::Mutex;
 use std::time::Duration;
@@ -163,8 +164,8 @@ impl ConnectionManager {
     }
 
     /// Hands a package up to `max_bytes` of the bytes dialed connection `id` received and it has
-    /// not read, in order and each once: the machine commits them as read (C1). Empty when none
-    /// waits.
+    /// not read, in order and each once: the machine commits them as read (inbound order, exactly
+    /// once). Empty when none waits.
     ///
     /// # Errors
     ///
@@ -218,7 +219,8 @@ impl ConnectionManager {
     }
 
     /// Queues `bytes` to be written to dialed connection `id` after every byte queued before,
-    /// under the engine generation the machine states alive (C2).
+    /// under the engine generation the machine states alive (outbound order, exactly once or
+    /// closed).
     ///
     /// # Errors
     ///
@@ -416,7 +418,7 @@ mod tests {
 
     /// An exec's handover holds a dialed connection with the bytes it received and has not
     /// read: the next image hands them to the package's read, keeps the connection dialed, and
-    /// writes to the same peer (C3).
+    /// writes to the same peer: a connection survives a daemon exec.
     #[tokio::test]
     async fn a_handover_keeps_a_dialed_connections_bytes() {
         let (listener, egress) = peer().await;
