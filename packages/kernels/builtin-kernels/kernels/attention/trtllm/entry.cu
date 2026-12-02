@@ -300,11 +300,18 @@ extern "C" int32_t evoserve_launch(const evoserve_paged_attention_call* call, vo
     if (!windowed && base_ctas > 0 && call->head_dim < 512) {
       const int64_t one_wave_splits = static_cast<int64_t>(sm_count) / base_ctas;
       const int64_t two_wave_splits = (2 * static_cast<int64_t>(sm_count)) / base_ctas;
-      // FlashInfer's multi-wave rule triggers when `oneWaveSplits <= 2` and scales by 4 waves.
+      // At BS=1 with 1 KV head, FlashInfer splits across all SMs (e.g. 148 on GB200),
+      // incurring heavy GMEM partial-reduction overhead and tiny KV chunks per CTA.
+      // Capping at 64 splits keeps each CTA's KV tile large (~2K tokens at 128K context)
+      // while preserving full memory-bandwidth saturation.
+      //
+      // Otherwise, FlashInfer's multi-wave rule triggers when `oneWaveSplits <= 2` and scales by 4 waves.
       // When 1 wave yields 3-4 splits covering < 90% of SMs (e.g. 32 x 4 = 128 / 148 SMs),
       // halving the reported SM count triggers a 2-wave split (`4 * (sm/2) / base_ctas`, e.g.
       // 32 x 9 = 288 CTAs = 97.3% SM util) that still fits inside the 16-CTA CGA cluster limit.
-      if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
+      if (base_ctas == 1) {
+        effective_sms = std::min(sm_count, 64);
+      } else if (one_wave_splits >= 3 && one_wave_splits <= 4 &&
           base_ctas * one_wave_splits * 10 < static_cast<int64_t>(sm_count) * 9 &&
           two_wave_splits > one_wave_splits && two_wave_splits <= 16 &&
           call->max_kv_len >= two_wave_splits * 256) {
