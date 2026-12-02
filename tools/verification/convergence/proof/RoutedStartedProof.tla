@@ -130,9 +130,9 @@ LEMMA LifeKept ==
             \/ eng' = [eng EXCEPT ![l] = [e EXCEPT !.gst = "steady", !.gen = e.next, !.next = 0]]
             \/ eng' = [eng EXCEPT ![l] = [e EXCEPT !.gst = "steady", !.next = 0]]
             \/ eng' = [eng EXCEPT ![l].life = "serving"]
-            \/ eng' = [eng EXCEPT ![l] = [e EXCEPT !.life = "draining", !.shrink = mm.shrink]]
+            \/ eng' = [eng EXCEPT ![l] = [e EXCEPT !.life = "draining", !.shrink = mm.shrink, !.lend = mm.lend]]
         BY <2>1 DEF Receive
-      <3>2. CASE eng' = [eng EXCEPT ![l] = [e EXCEPT !.life = "draining", !.shrink = mm.shrink]]
+      <3>2. CASE eng' = [eng EXCEPT ![l] = [e EXCEPT !.life = "draining", !.shrink = mm.shrink, !.lend = mm.lend]]
         BY <3>2, <2>0 DEF LiveKept, StreamInv, StreamTypeOK, EFields
       <3>3. CASE eng' = [eng EXCEPT ![l].life = "serving"]
         BY <3>3, ExceptLife
@@ -195,8 +195,8 @@ LEMMA LifeKept ==
       BY DEF SwitchWhole, SwitchEnds, GoesBack, SwitchBucket, Batch, engineVars
     <2> QED
       BY <2>0, <2>1, <1>0, ExceptOther DEF EFields
-  <1>6. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
-    BY <1>6, <1>0 DEF Decode, Finish, Migrate, Arrive, ArriveAt, engineVars
+  <1>6. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q) \/ \E r \in Replicas : Arrive(q, r)
+    BY <1>6, <1>0 DEF Decode, Finish, Migrate, LendEnds, Arrive, ArriveAt, engineVars
   <1>7. CASE \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>7, <1>0 DEF Follow, RoleSwitch, engineVars
   <1> QED
@@ -903,10 +903,10 @@ LEMMA RouteNext ==
         BY <3>1, <3>2
     <2> QED
       BY <2>1, <2>3, <1>0, <1>a, <1>b DEF RouteEnvInv, Launched, LaunchedNext, DoneFact, DoneFactNext
-  <1>12. CASE \/ \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
+  <1>12. CASE \/ \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q) \/ \E r \in Replicas : Arrive(q, r)
               \/ \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     <2>1. d' = d /\ asks' = asks /\ replies' = replies /\ reports' = reports
-      BY <1>12 DEF Decode, Finish, Migrate, Arrive, ArriveAt, Follow, RoleSwitch, daemonVars, effectVars, engineVars
+      BY <1>12 DEF Decode, Finish, Migrate, LendEnds, Arrive, ArriveAt, Follow, RoleSwitch, daemonVars, effectVars, engineVars
     <2> QED
       BY <2>1, <1>0, <1>a, <1>b, <1>c DEF RouteEnvInv
   <1> QED
@@ -996,9 +996,9 @@ LEMMA RoutedStep ==
   <1>10. CASE \E w \in Worlds : \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)
                                 \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
     BY <1>10 DEF SwitchWhole, SwitchEnds, GoesBack, SwitchBucket, Batch, blockVars
-  <1>11. CASE \/ \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
+  <1>11. CASE \/ \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q) \/ \E r \in Replicas : Arrive(q, r)
               \/ \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
-    BY <1>11 DEF Decode, Finish, Migrate, Arrive, ArriveAt, Follow, RoleSwitch
+    BY <1>11 DEF Decode, Finish, Migrate, LendEnds, Arrive, ArriveAt, Follow, RoleSwitch
   <1> QED
     BY <1>1, <1>2, <1>3, <1>3a, <1>4, <1>5, <1>6, <1>8, <1>9, <1>10, <1>11 DEF Next
 
