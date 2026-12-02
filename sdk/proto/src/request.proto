@@ -813,6 +813,9 @@ message HandleBytes {
   // (`server_config.max_request_id`); a longer one is removed before it reads
   // the request.
   uint64 max_request_id = 14;
+  // Whether every response head states the ID the request runs under in an
+  // `X-Request-Id` header (`server_config.request_id_headers`).
+  bool request_id_headers = 15;
   // The trace id the daemon gave the request these bytes may complete, which
   // the spans of the engine's handling name and every request it lowers
   // carries (`Request.trace`); 0 for bytes the daemon traces not, whose

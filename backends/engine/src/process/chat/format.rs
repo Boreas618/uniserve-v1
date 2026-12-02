@@ -129,6 +129,11 @@ pub(crate) struct ChatFormatSession {
     /// The trace id the request's spans name, 0 for a request nothing traces.
     #[serde(default)]
     trace: u64,
+    /// The ID the request runs under, which the response's head states in its `X-Request-Id`
+    /// (`server_config.request_id_headers`, `handlers::with_request_id`); `None` when the
+    /// listener states none.
+    #[serde(default)]
+    pub(crate) request_id: Option<String>,
 }
 
 impl ChatFormatSession {
@@ -202,6 +207,7 @@ impl ChatFormatSession {
             ended: None,
             others: Vec::new(),
             trace: lowered.generation.trace,
+            request_id: None,
         }
     }
 

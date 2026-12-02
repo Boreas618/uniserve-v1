@@ -89,6 +89,9 @@ pub enum EngineOp {
         /// The longest client `X-Request-Id` the request's handler reads
         /// (`server_config.max_request_id`, `wire::HandleBytes::max_request_id`).
         max_request_id: u64,
+        /// Whether every response head states the ID the request runs under
+        /// (`server_config.request_id_headers`, `wire::HandleBytes::request_id_headers`).
+        request_id_headers: bool,
         /// The trace id the daemon gave the request the bytes may complete
         /// (`wire::HandleBytes::trace`).
         trace: u64,

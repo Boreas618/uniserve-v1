@@ -377,7 +377,7 @@ A checkpoint that declares its own quantization in `config.json`'s `quantization
 | `request_timeout` | Unset | Time until a response head is sent, counted from the request's arrival through its acceptance, its compute and a hot restart that hands it over, responded with 504 when it expires; streamed bodies are not bounded |
 | `max_concurrent_requests` | Unset | In-flight chat and synchronous video requests above which requests are shed with 503 |
 | `shutdown_timeout` | `"30s"` | Longest drain of in-flight requests at shutdown; `0` stops at once |
-| `request_id_headers` | `false` | Add an `X-Request-Id` response header with the ID the request ran under |
+| `request_id_headers` | `false` | Add an `X-Request-Id` header to every HTTP response with the ID the request ran under: the client's `X-Request-Id` that `max_request_id` admits, else one the server generates, which the request then runs under (and is named by, in place of an ID its body states) |
 | `max_request_head` | `"64KiB"` | Largest request head (request line and headers), and largest trailer section of a chunked request body; a larger head is responded to with 431 |
 | `max_request_body` | `"64MiB"` | Largest request body of every route but the video submissions, which take what `media_config.max_request_bytes` of base64 media needs on top of it; a larger body is responded to with 413 |
 | `stream_keep_alive` | `"15s"` | Time a server-sent-events response waits for its next event, once its head is sent, before a comment (`:`) keeps the connection alive; zero sends none |

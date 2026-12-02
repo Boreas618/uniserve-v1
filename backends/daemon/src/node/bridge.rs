@@ -60,6 +60,9 @@ struct Call {
     /// The longest client `X-Request-Id` the request's handler reads
     /// (`server_config.max_request_id`).
     max_request_id: u64,
+    /// Whether every response head states the ID the request runs under
+    /// (`server_config.request_id_headers`).
+    request_id_headers: bool,
     /// When the request's response head is due (`server_config.request_timeout`, counted from
     /// its arrival): the acceptance, a retry on a replacement engine and the compute after it all
     /// spend this one deadline. The admin socket's requests have none.
@@ -259,6 +262,7 @@ impl Bridge {
             max_request_body: u64::try_from(server.max_request_body).unwrap_or(u64::MAX),
             max_request_head: u64::try_from(server.max_request_head).unwrap_or(u64::MAX),
             max_request_id: u64::try_from(server.max_request_id).unwrap_or(u64::MAX),
+            request_id_headers: server.request_id_headers,
             deadline: (!admin)
                 .then(|| response_head_deadline(arrived, server.request_timeout))
                 .flatten(),
@@ -475,6 +479,7 @@ impl Bridge {
             max_request_body: call.max_request_body,
             max_request_head: call.max_request_head,
             max_request_id: call.max_request_id,
+            request_id_headers: call.request_id_headers,
             trace: call.trace,
             store: Some(self.recorder.store().clone()),
             media: Some(Arc::clone(&self.media)),
