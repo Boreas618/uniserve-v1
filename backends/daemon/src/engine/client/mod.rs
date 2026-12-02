@@ -568,7 +568,7 @@ impl EngineClient {
     ///
     /// `acknowledgement` is where the previous consumer's stop-string
     /// acknowledgements stood, for a request whose tokens await the decoder
-    /// ([`EventStream::acknowledgement`]): the stream counts its text tokens on
+    /// ([`EventStream`]): the stream counts its text tokens on
     /// from what that consumer received, and states what it acknowledged on
     /// this connection right after the takeover. The previous consumer's own
     /// last acknowledgement travels on its connection, which the engine reads
