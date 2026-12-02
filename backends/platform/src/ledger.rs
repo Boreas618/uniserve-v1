@@ -199,7 +199,7 @@ pub struct DeviceLedger {
     /// Per-model-unit flag: whether the arena unit was already seen by an entry, map, or unmap
     /// (the startup `map` of an untouched held unit needs no `Grow`).
     units_seen: Vec<bool>,
-    /// All refusals recorded since creation or the last [`Self::clear_refusals`].
+    /// All refusals recorded since creation.
     refusals: Vec<Refusal>,
     /// First refusal recorded by an infallible (`Drop`) site not yet surfaced to a fallible call.
     pending_refusal: Option<Refusal>,
@@ -1057,17 +1057,6 @@ impl DeviceLedger {
         self.model.faulted()
     }
 
-    /// All refusals recorded by this ledger.
-    pub fn refusals(&self) -> &[Refusal] {
-        &self.refusals
-    }
-
-    /// Drains and returns all refusals recorded so far.
-    pub fn clear_refusals(&mut self) -> Vec<Refusal> {
-        self.pending_refusal = None;
-        std::mem::take(&mut self.refusals)
-    }
-
     /// Counters and current compacted live sizes.
     pub fn stats(&self) -> LedgerStats {
         let (pending_items, live_points, live_uses, live_leases) = self.model.live_counts();
@@ -1103,27 +1092,6 @@ pub(crate) fn configured_enabled() -> bool {
     }
     std::env::var_os(crate::trace::DIRECTORY).is_some()
         && std::env::var_os(crate::trace::RECORDS).is_none()
-}
-
-/// Whether the process-wide ledger is active.
-pub fn enabled() -> bool {
-    crate::trace::ledger_enabled()
-}
-
-/// Returns the first refusal recorded at an infallible (`Drop`) site on the process-wide ledger,
-/// if any, clearing the pending slot.
-pub fn check_pending() -> crate::Result<()> {
-    crate::trace::check_ledger_pending()
-}
-
-/// Drains and returns every refusal recorded on the process-wide ledger.
-pub fn take_refusals() -> Vec<Refusal> {
-    crate::trace::take_ledger_refusals()
-}
-
-/// Current statistics of the process-wide ledger, or `None` if it is inactive.
-pub fn stats() -> Option<LedgerStats> {
-    crate::trace::ledger_stats()
 }
 
 #[cfg(test)]
@@ -1653,12 +1621,12 @@ mod tests {
     }
 
     #[test]
-    fn prefix_hit_128k_tp4_batch_is_linear_and_compacts() {
+    fn batched_reads_of_registered_pages_compact_once_observed() {
         let mut ledger = DeviceLedger::new();
         let blocks = 7_808usize;
         let ranks = 4usize;
 
-        // Warmup: register all 4 ranks' arenas, units, and filled prefix pages once.
+        // Register every rank's arena, units and filled pages once.
         let mut rank_entries: Vec<Vec<EntryWrite>> = Vec::with_capacity(ranks);
         let mut rank_reads: Vec<Vec<IssueOp>> = Vec::with_capacity(ranks);
         for r in 0..ranks {
@@ -1704,15 +1672,14 @@ mod tests {
             rank_reads.push(reads);
         }
 
-        // Timed 128K prefix-hit waves (cold first registration + warm steady-state slot reuse):
-        for (wave, label) in [(0u64, "cold"), (1u64, "warm")] {
-            let t0 = std::time::Instant::now();
+        // Two rounds of table writes and reads over the same pages: the first registers each
+        // slot, the second reuses it.
+        for wave in [0u64, 1u64] {
             for (r, entries) in rank_entries.iter().enumerate() {
                 let stream = 0x100 + r;
                 let base = 0x1000_0000_0000u64 + (r as u64) * 0x1_0000_0000u64;
                 assert_eq!(ledger.entry_batch(stream, base, entries), Ok(()));
             }
-            let t1 = std::time::Instant::now();
             for (r, reads) in rank_reads.iter().enumerate() {
                 let stream = 0x100 + r;
                 assert_eq!(
@@ -1720,7 +1687,6 @@ mod tests {
                     Ok(())
                 );
             }
-            let t2 = std::time::Instant::now();
             assert_eq!(ledger.stats().live_uses, blocks * ranks);
             for r in 0..ranks {
                 let stream = 0x100 + r;
@@ -1728,17 +1694,7 @@ mod tests {
                 assert_eq!(ledger.record(stream, pt), Ok(()));
                 assert_eq!(ledger.observe(pt), Ok(()));
             }
-            let t3 = std::time::Instant::now();
             assert_eq!(ledger.stats().live_uses, 0);
-            eprintln!(
-                "128K TP4 prefix-hit {label} ({} entries + {} reads): total={:.2} ms (entry={:.2} ms, issue={:.2} ms, observe={:.2} ms)",
-                blocks * ranks,
-                blocks * ranks,
-                (t3 - t0).as_secs_f64() * 1e3,
-                (t1 - t0).as_secs_f64() * 1e3,
-                (t2 - t1).as_secs_f64() * 1e3,
-                (t3 - t2).as_secs_f64() * 1e3,
-            );
         }
     }
 }

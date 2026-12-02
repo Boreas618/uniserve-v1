@@ -139,16 +139,15 @@ impl Drop for PendingCommunicator {
 /// # A captured graph outlives no communicator
 ///
 /// A graph that captured a collective must be destroyed before its
-/// communicator's [`Communicator::try_destroy`] / [`Communicator::destroy`] runs:
+/// communicator's [`Communicator::destroy`] runs:
 /// `ncclCommDestroy` waits for the communicator's work and does not return while
 /// such a graph still references it. The owner's order is therefore: destroy
 /// or rebind a captured graph, drain its stream, then destroy the
 /// communicator.
 ///
-/// Release is explicit because it is collective: [`Communicator::try_destroy`]
+/// Release is explicit because it is collective: [`Communicator::destroy`]
 /// checks preconditions (symmetric buffer leases idle, context entry) before
-/// calling `ncclCommDestroy` and returns `self` intact on precondition failure,
-/// [`Communicator::destroy`] delegates to it, and [`Communicator::abort`] tears
+/// calling `ncclCommDestroy`, and [`Communicator::abort`] tears
 /// the communicator down locally after a failure. Dropping a communicator that
 /// was neither destroyed nor aborted leaks its `ncclComm_t` deliberately: an
 /// implicit destroy could wait forever for peers that never arrive, and an abort
@@ -583,43 +582,22 @@ impl Communicator {
         }))
     }
 
-    /// Non-destructive collective destruction of the communicator.
+    /// Destroys the communicator. Collective: every rank calls it after all work
+    /// using the communicator, including graphs that captured it, has retired.
     ///
-    /// Validates every precondition (symmetric buffer leases idle, NCCL API loaded,
-    /// device context current) before invoking `ncclCommDestroy`. When a precondition
-    /// fails, returns `Err(Box<DestroyError>)` with `communicator: Some(self)` intact
-    /// so the caller can retry or inspect without leaking `ncclComm_t`. Once
-    /// `ncclCommDestroy` is invoked, any driver failure consumes the communicator
-    /// (`communicator: None`).
-    pub fn try_destroy(self) -> std::result::Result<(), Box<DestroyError>> {
-        // Check symmetric leases and context entry before invoking `ncclCommDestroy`
-        // so precondition refusal never consumes or leaks the communicator.
-        if let Some(symmetric) = &self.symmetric
-            && let Err(error) = symmetric.require_idle()
-        {
-            return Err(Box::new(DestroyError {
-                communicator: Some(self),
-                error,
-            }));
+    /// Every precondition (symmetric buffer leases idle, NCCL API loaded, device
+    /// context current) is checked before `ncclCommDestroy` runs. A refused
+    /// precondition returns its error and drops the communicator without
+    /// destroying it, which leaks its `ncclComm_t` as any undestroyed
+    /// communicator does. If a symmetric buffer lease is still held, the call
+    /// returns [`Error::Leased`] and every leased symmetric buffer stays mapped
+    /// via its backing-coupled [`crate::Lender`] until the final lease drops.
+    pub fn destroy(self) -> Result<()> {
+        if let Some(symmetric) = &self.symmetric {
+            symmetric.require_idle()?;
         }
-        let api = match api() {
-            Ok(api) => api,
-            Err(error) => {
-                return Err(Box::new(DestroyError {
-                    communicator: Some(self),
-                    error,
-                }));
-            }
-        };
-        let _guard = match self.context.enter() {
-            Ok(guard) => guard,
-            Err(error) => {
-                return Err(Box::new(DestroyError {
-                    communicator: Some(self),
-                    error,
-                }));
-            }
-        };
+        let api = api()?;
+        let _guard = self.context.enter()?;
 
         // SAFETY: all preconditions hold; the communicator is owned and destroyed once.
         api.check_comm(
@@ -627,34 +605,7 @@ impl Communicator {
             "ncclCommDestroy",
             self.raw,
         )
-        .map_err(|error| {
-            Box::new(DestroyError {
-                communicator: None,
-                error,
-            })
-        })
     }
-
-    /// Destroys the communicator. Collective:
-    /// every rank calls it after all work using the communicator, including
-    /// graphs that captured it, has retired.
-    ///
-    /// Delegates to [`Self::try_destroy`]. If a symmetric buffer lease is still
-    /// held, the call returns [`Error::Leased`] and every leased symmetric buffer
-    /// stays mapped via its backing-coupled [`crate::Lender`] until the final
-    /// lease drops.
-    pub fn destroy(self) -> Result<()> {
-        self.try_destroy().map_err(|failure| failure.error)
-    }
-}
-
-/// Failure returned by [`Communicator::try_destroy`].
-///
-/// When a precondition failed before `ncclCommDestroy` ran, `communicator` holds
-/// `Some(self)` so the caller retains ownership instead of leaking the handle.
-pub struct DestroyError {
-    pub communicator: Option<Communicator>,
-    pub error: Error,
 }
 
 /// An element type NCCL moves, as `nccl.h` declares it (`ncclDataType_t`): what a collective's

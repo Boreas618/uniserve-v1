@@ -520,10 +520,10 @@ impl Server {
                 },
             );
         }
-        // Pre-fix images could retain an active/published epoch in `discarded` when a daemon exec
-        // reused a previously rolled-back epoch number, making that epoch permanently private.
-        // Strip any active epoch from `discarded` so live deployments heal across exec without
-        // restart; post-fix images uphold `epochs ∩ discarded = ∅` by invariant (no-op here).
+        // An image may name an epoch both serving and discarded: one a daemon exec reused after
+        // rolling it back, which `discarded` would otherwise keep private for good. Serving wins,
+        // so the epoch is removed from `discarded`; an image that upholds
+        // `epochs ∩ discarded = ∅` is unchanged.
         for (dep_id, dep) in &mut handoff.ledger.deployments {
             let overlap: Vec<u64> = dep
                 .discarded
@@ -536,7 +536,7 @@ impl Server {
                 tracing::warn!(
                     deployment = handoff.names.deployment(*dep_id),
                     healed_epochs = ?overlap,
-                    "cleared active epoch(s) from discarded set in pre-fix ledger handoff"
+                    "cleared serving epoch(s) from the discarded set of a ledger handoff"
                 );
             }
         }
@@ -562,9 +562,7 @@ impl Server {
             .map_err(io::Error::other)?;
         // A Transfer Server that runs by no calibration goes on with the contexts the previous
         // image's measured.
-        if let Some(transfer) = children
-            .as_mut()
-            .and_then(|children| children.transfer.as_mut())
+        if let Some(transfer) = children.as_mut().map(|children| &mut children.transfer)
             && transfer.calibration.is_none()
         {
             transfer.contexts = handoff.transfer_contexts;
@@ -1268,12 +1266,12 @@ mod tests {
         assert!(thread.join().unwrap().is_none());
     }
 
-    /// A pre-fix Storage Server image whose committed serving epoch was also left in `discarded`
-    /// heals across `Server::thaw`, reports its highest epoch (including discarded trial epochs),
+    /// A Storage Server image whose committed serving epoch is also in `discarded` serves that
+    /// epoch after `Server::thaw`, reports its highest epoch (including discarded trial epochs),
     /// still refuses reclaiming genuinely discarded epochs, and lets a fresh successor epoch read
     /// both shared weights and exclusive KV-cache tensors published by the healed epoch.
     #[test]
-    fn a_pre_fix_handoff_with_published_epoch_in_discarded_heals_on_thaw() {
+    fn an_epoch_named_both_serving_and_discarded_serves_after_thaw() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("storage.sock");
         let (listener, starting) = service::host::bind::<::storage::Settings>(&path)
@@ -1344,7 +1342,7 @@ mod tests {
         head.claim(Claimant::Head, 3, vec![scope.clone()], vec![4])
             .unwrap();
 
-        // Freeze and inject the pre-fix bug: committed epoch 3 is ALSO in `discarded`.
+        // Freeze and name committed epoch 3 in `discarded` too.
         control.ask_exec(None);
         let (server, settings) = thread.join().unwrap().unwrap();
         let mut handoff = server.freeze(settings, lock.hand_over()).unwrap();
@@ -1404,20 +1402,20 @@ mod tests {
         assert!(thread.join().unwrap().is_none());
     }
 
-    /// A pre-derive Storage Server image whose `StorageImage` entries omit the `derivation` field
-    /// deserializes cleanly with `derivation: None` so live deployments started on older releases
-    /// can `exec` directly onto this image without restarting.
+    /// A Storage Server image whose `StorageImage` entries omit the `derivation` field decodes
+    /// with `derivation: None`, so a server can `exec` onto this image from an image that states
+    /// no derivations.
     #[test]
-    fn a_pre_derive_storage_image_without_derivation_field_decodes() {
+    fn a_storage_image_without_a_derivation_reads_as_underived() {
         #[derive(Serialize)]
-        struct PreDeriveStorageImage {
+        struct UnderivedStorageImage {
             location: u32,
             size: u64,
             owner: u32,
             state: evoserve_core::device_storage::StorageState,
             origin: Option<u32>,
         }
-        let encoded = ::storage::protocol::encode(&PreDeriveStorageImage {
+        let encoded = ::storage::protocol::encode(&UnderivedStorageImage {
             location: 1,
             size: 4096,
             owner: 0,

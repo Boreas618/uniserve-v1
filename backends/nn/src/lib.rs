@@ -1,12 +1,12 @@
-//! The neural-network library: fused operators, weight loading and the capability traits
-//! execution serves a model through, over the tensor library.
+//! The neural-network library: fused operators, weight loading and the batch values execution
+//! passes a model, over the tensor library.
 //!
 //! ## Where this crate sits
 //!
 //! Three layers, as in PyTorch: the tensor library (`tensor`: tensors, views, the CPU
 //! device), its device side (`ops`: the operators and their kernels, the CUDA and meta devices,
-//! the execution context, the one dispatch point of every kernel) and this crate, the `torch.nn`
-//! of the tree.
+//! the execution context, the one dispatch point of every kernel) and this crate, which holds
+//! what the layers above them share: weight loading and fused operators.
 //!
 //! `nn` owns no runtime object: it never creates a context, a stream or a graph, and it
 //! allocates only through the tensor operations and fused operators it computes with. Which
@@ -26,7 +26,7 @@
 //! | --- | --- |
 //! | [`weights`], [`checkpoint`], [`adapter`] | [`VarBuilder`], [`WeightLoader`] and retained storage; safetensors shards and the quantization a checkpoint declares; adapter fusion |
 //! | [`functional`] | The fused operators and stateless functions |
-//! | [`capability`] | The traits execution calls and the input values of their methods |
+//! | [`capability`] | The input values execution passes a model: a batch's index columns |
 //! | [`family`] | How a deployment splits a model across ranks and places its routed experts |
 //! | [`collective`] | The model-facing forms of the device side's collectives |
 
@@ -46,8 +46,8 @@ pub use checkpoint::{
     TensorLocation,
 };
 pub use collective::Split;
-pub use error::{Error, ModelId, Refusal, Result};
-pub use tensor::{D, DType, Device, IndexOp, Module, Shape, Tensor};
+pub use error::{Error, Result};
+pub use tensor::{DType, Device, Shape, Tensor};
 pub use weights::{
     Layout, MetaWeights, Padding, PartBlock, Provenance, Region, RetainedWeights, Rows, Runs,
     Tiles, VarBuilder, WeightKey, WeightLoader, WeightSource, arrange, arrange_runs, canonical,

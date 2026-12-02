@@ -28,7 +28,7 @@
 //! Execution installs the comparison on the context of a diagnostic forward
 //! ([`crate::Context::set_comparison`]); whoever calls a function it names lends the candidate the
 //! shadow outputs ([`Comparison::lend`]) and, once the reference ran, compares them with what the
-//! reference wrote ([`Comparison::compare`]).
+//! reference wrote ([`compare`]).
 
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -38,8 +38,8 @@ use tensor::DType;
 use crate::Operand;
 use crate::allocator::ALIGNMENT;
 pub(crate) use crate::kernel::DIFFERENCES_AREA;
-use crate::kernel::{DIFFERENCE_BYTES, PENDING_PAIRS, Packages, whole_bytes};
 pub use crate::kernel::shadow_bytes as bytes;
+use crate::kernel::{DIFFERENCE_BYTES, PENDING_PAIRS, Packages, whole_bytes};
 use crate::{Error, Result, context};
 
 /// What a diagnostic forward compared: its compared calls, the largest difference among them,
@@ -262,7 +262,7 @@ impl Comparison {
     ///
     /// # Errors
     ///
-    /// The first refusal recorded by [`Comparison::candidate`] or [`Comparison::compare`] during
+    /// The first refusal recorded by [`Comparison::candidate`] or [`compare`] during
     /// this diagnostic forward, or a copy or wait the driver refuses.
     pub fn finish(&mut self, stream: &Stream) -> Result<Compared> {
         if let Err(error) = self.read_pending(stream) {
@@ -764,11 +764,6 @@ impl std::fmt::Debug for Comparison {
     }
 }
 
-/// The bytes a comparison's region takes for one call that writes `written`: the differences area
-/// its pending differences take ([`PENDING_PAIRS`]), then the shadow outputs of the tensors,
-/// each from an [`ALIGNMENT`] boundary: what a profile run records of every call, which sizes
-/// the region. A tensor of elements of no
-/// whole-byte size is never lent and takes none.
 impl context::Context {
     /// The comparison of an update's two sides the forwards under this context compute, or
     /// `None` outside a diagnostic forward ([`crate::comparison`]).
@@ -786,39 +781,6 @@ pub fn current() -> Option<(Arc<Mutex<Comparison>>, Stream)> {
     let comparison = Arc::downcast::<Mutex<Comparison>>(comparison).ok()?;
     let stream = context.stream()?.clone();
     Some((comparison, stream))
-}
-
-/// Runs `f` with the current thread's diagnostic-forward comparison temporarily suspended.
-///
-/// Used by paired-forward harness setup (such as copying live recurrent state into isolated
-/// verification blocks inside the full multi-gigabyte state pool before the model executes) so
-/// internal setup copies do not attempt to shadow-clone the entire state pool into the bounded
-/// per-call shadow region. Every model operator inside the forward still runs under full
-/// shadow comparison.
-pub fn without_comparison<T>(f: impl FnOnce() -> T) -> T {
-    let context = context::installed();
-    let saved = context.as_ref().and_then(|ctx| {
-        let mut state = ctx.state();
-        state.uncompared += 1;
-        state.comparison.take()
-    });
-    struct Restore(
-        Option<Arc<context::Context>>,
-        Option<Arc<dyn std::any::Any + Send + Sync>>,
-    );
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            if let Some(ctx) = self.0.take() {
-                let mut state = ctx.state();
-                state.uncompared = state.uncompared.saturating_sub(1);
-                if let Some(comparison) = self.1.take() {
-                    state.comparison = Some(comparison);
-                }
-            }
-        }
-    }
-    let _restore = Restore(context, saved);
-    f()
 }
 
 /// Makes the calls this thread's diagnostic forward launches from now on compute under the kept

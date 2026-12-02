@@ -370,9 +370,8 @@ pub struct Children {
     pub node: String,
     /// The Mooncake connector's settings; no connector when `None`.
     pub connector: Option<::storage::connector::Settings>,
-    /// The Transfer Server's options; no Transfer Server when `None`, so that the server
-    /// creates no device storage and copies nothing it holds.
-    pub transfer: Option<crate::transfer::Options>,
+    /// The Transfer Server's options.
+    pub transfer: crate::transfer::Options,
 }
 
 impl Children {
@@ -406,11 +405,7 @@ impl Children {
             program,
             node: node.to_owned(),
             connector: settings.connector.clone(),
-            transfer: Some(crate::transfer::Options::of(
-                &settings.server,
-                node,
-                calibration,
-            )),
+            transfer: crate::transfer::Options::of(&settings.server, node, calibration),
         })
     }
 }
@@ -442,7 +437,7 @@ pub(super) fn supervisors(
             }),
             backoff,
         )?,
-        Process::new(children.transfer.map(Launch::Transfer), backoff)?,
+        Process::new(Some(Launch::Transfer(children.transfer)), backoff)?,
     ))
 }
 

@@ -1536,9 +1536,9 @@ pub(super) fn same_launches(
             })
 }
 
-/// Whether `next` launches `operator` under `key` with another kernel than `serving`.
-fn kernel_changed(operator: &str, key: &str, serving: &Generation, next: &Generation) -> bool {
-    let (held, new) = (serving.images(operator, key), next.images(operator, key));
+/// Whether `next` launches the call under `key` with another kernel than `serving`.
+fn kernel_changed(key: &str, serving: &Generation, next: &Generation) -> bool {
+    let (held, new) = (serving.images(key), next.images(key));
     held.len() != new.len()
         || held
             .iter()
@@ -1553,7 +1553,7 @@ fn changed_launches(table: &Table, serving: &Generation, next: &Generation) -> V
         .iter()
         .filter(|(operator, _, _)| operator.as_ref() != BREAK)
         .enumerate()
-        .filter(|(_, (operator, key, _))| kernel_changed(operator, key, serving, next))
+        .filter(|(_, (_, key, _))| kernel_changed(key, serving, next))
         .map(|(index, _)| index)
         .collect()
 }
@@ -1593,8 +1593,8 @@ pub(super) fn first_uses(
     used: &super::FirstUses,
 ) -> Vec<Arc<ops::Image>> {
     let mut first: Vec<Arc<ops::Image>> = Vec::new();
-    for (operator, key, _) in profiled {
-        for kernel in next.images(operator, key) {
+    for (_, key, _) in profiled {
+        for kernel in next.images(key) {
             let address = Arc::as_ptr(&kernel) as usize;
             let ran = used
                 .get(&address)

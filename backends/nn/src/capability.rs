@@ -4,7 +4,7 @@
 //! Execution dispatches by model interface, never by concrete model: a causal language model is a
 //! model package (`evoserve::model::Model`), which the base serves over the contexts it declares,
 //! with the index columns of [`TokenBatch`], and a video pipeline is called by its functions'
-//! names (`crate::family::VideoModel::forward`). Every call takes and returns tensors and small
+//! names. Every call takes and returns tensors and small
 //! plain values: no request identity, no sampling state, no pool slot, no context and no stream
 //! crosses this boundary (`AGENTS.md`, Model Library Boundary). The execution context a call
 //! computes under is the thread's, installed by execution around the call.
