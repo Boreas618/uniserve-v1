@@ -760,12 +760,36 @@ mod boundary {
         /// checkpoint's own; `None` renders the checkpoint's.
         pub template: Option<String>,
         /// Keyword arguments bound into every render, beneath a request's own
-        /// `chat_template_kwargs` of the same name.
+        /// `chat_template_kwargs` of the same name. They cross the boundary as one JSON
+        /// document, since the boundary's encoding (postcard) does not describe itself and so
+        /// cannot carry a JSON value of any shape.
+        #[serde(with = "json_object")]
         pub template_kwargs: serde_json::Map<String, serde_json::Value>,
         /// The shape message content renders in; `None` detects it from the template.
         pub content_format: Option<ContentFormat>,
         /// Whether completions are parsed into reasoning and content.
         pub reasoning_parser: ReasoningParser,
+    }
+
+    /// A JSON object as a field encodes it: its JSON text.
+    mod json_object {
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        pub(super) fn serialize<S: Serializer>(
+            object: &serde_json::Map<String, serde_json::Value>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            serde_json::to_string(object)
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer)
+        }
+
+        pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
+            let text = String::deserialize(deserializer)?;
+            serde_json::from_str(&text).map_err(serde::de::Error::custom)
+        }
     }
 
     impl Messages {
