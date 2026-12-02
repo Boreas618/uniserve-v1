@@ -18,6 +18,15 @@ LOG="$LOGS/verus-updater.log"
     --verify-module updater::types \
     --verify-module updater::spec \
     --verify-module updater::transitions \
+    --verify-module updater::transitions::answers \
+    --verify-module updater::transitions::claims \
+    --verify-module updater::transitions::prepare \
+    --verify-module updater::transitions::programs \
+    --verify-module updater::transitions::progress \
+    --verify-module updater::transitions::recovery \
+    --verify-module updater::transitions::reports \
+    --verify-module updater::transitions::retention \
+    --verify-module updater::transitions::rollback \
     "$ROOT/core/src/lib.rs" \
     "$@" 2>&1 | tee "$LOG"
 
