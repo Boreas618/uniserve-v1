@@ -616,7 +616,8 @@ impl ConnectionManager {
     }
 
     /// Starts the machine's next engine generation, handled by the same consumer, once the engine
-    /// processes the consumer hands the connections' bytes to changed (C3): every handler call in
+    /// processes the consumer hands the connections' bytes to changed (the connections survive
+    /// engine loss, `evoserve_core::connections`): every handler call in
     /// flight and every response formatted under the generation that ends are refused, their
     /// request bytes left unread, and every connection's unread bytes are handed to the next
     /// generation's calls. Sockets stay open and no byte is dropped.
@@ -636,7 +637,8 @@ impl ConnectionManager {
     }
 
     /// Runs the accept loop on `listener`, registering accepted sockets under `listener_id`, until
-    /// `accepting` is cancelled. The loop drives the machine's intake (C4): it takes a connection
+    /// `accepting` is cancelled. The loop drives the machine's intake (no connection is taken
+    /// outside the exec's handover, `evoserve_core::connections`): it takes a connection
     /// from the listener's backlog only under a take the machine granted (a [`Grant`]), and
     /// while an exec stops the intake it takes none, so a client that connects meanwhile waits in
     /// the backlog for the next image, which inherits the listener and accepts it.
