@@ -3159,7 +3159,6 @@ name = "nn"
 version = "2.0.0"
 dependencies = [
  "evoserve",
- "float8",
  "half",
  "nn-testing",
  "ops",
