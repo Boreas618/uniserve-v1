@@ -63,13 +63,6 @@ pub enum Error {
         shape: Shape,
     },
 
-    #[error("{msg}, expected: {expected:?}, got: {got:?}")]
-    UnexpectedShape {
-        msg: String,
-        expected: Shape,
-        got: Shape,
-    },
-
     #[error(
         "Shape mismatch, got buffer of size {buffer_size} which is compatible with shape {shape:?}"
     )]
@@ -90,13 +83,6 @@ pub enum Error {
         first_shape: Shape,
         n: usize,
         nth_shape: Shape,
-    },
-
-    #[error("Cannot divide tensor of shape {shape:?} equally along dim {dim} into {n_parts}")]
-    ShapeMismatchSplit {
-        shape: Shape,
-        dim: usize,
-        n_parts: usize,
     },
 
     #[error("{op} can only be performed on a single dimension")]
@@ -157,10 +143,6 @@ pub enum Error {
     #[error("{op} expects at least two tensors")]
     OpRequiresAtLeastTwoTensors { op: &'static str },
 
-    // === Other Errors ===
-    #[error("cannot find tensor {path}")]
-    CannotFindTensor { path: String },
-
     /// The CPU executor refused a configuration or a second start
     /// (`cpu_backend::CpuExecutor::install`).
     #[error("CPU executor: {0}")]
@@ -171,16 +153,9 @@ pub enum Error {
     #[error(transparent)]
     Backend(Box<dyn std::error::Error + Send + Sync>),
 
-    #[error(transparent)]
-    TryFromIntError(#[from] core::num::TryFromIntError),
-
     /// I/O error.
     #[error(transparent)]
     Io(#[from] std::io::Error),
-
-    /// Arbitrary errors wrapping.
-    #[error("{0}")]
-    Wrapped(Box<dyn std::fmt::Display + Send + Sync>),
 
     /// Arbitrary errors wrapping with context.
     #[error("{wrapped:?}\n{context:?}")]
@@ -195,13 +170,6 @@ pub enum Error {
         context: Box<dyn std::fmt::Display + Send + Sync>,
     },
 
-    /// Adding path information to an error.
-    #[error("path: {path:?} {inner}")]
-    WithPath {
-        inner: Box<Self>,
-        path: std::path::PathBuf,
-    },
-
     #[error("{inner}\n{backtrace}")]
     WithBacktrace {
         inner: Box<Self>,
@@ -211,24 +179,13 @@ pub enum Error {
     /// User generated error message, typically created via `bail!`.
     #[error("{0}")]
     Msg(String),
-
-    #[error("unwrap none")]
-    UnwrapNone,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
-    pub fn wrap(err: impl std::fmt::Display + Send + Sync + 'static) -> Self {
-        Self::Wrapped(Box::new(err)).bt()
-    }
-
     pub fn msg(err: impl std::fmt::Display) -> Self {
         Self::Msg(err.to_string()).bt()
-    }
-
-    pub fn debug(err: impl std::fmt::Debug) -> Self {
-        Self::Msg(format!("{err:?}")).bt()
     }
 
     pub fn bt(self) -> Self {
@@ -240,13 +197,6 @@ impl Error {
                 inner: Box::new(self),
                 backtrace: Box::new(backtrace),
             },
-        }
-    }
-
-    pub fn with_path<P: AsRef<std::path::Path>>(self, p: P) -> Self {
-        Self::WithPath {
-            inner: Box::new(self),
-            path: p.as_ref().to_path_buf(),
         }
     }
 
@@ -271,14 +221,6 @@ macro_rules! bail {
     };
 }
 
-pub fn zip<T, U>(r1: Result<T>, r2: Result<U>) -> Result<(T, U)> {
-    match (r1, r2) {
-        (Ok(r1), Ok(r2)) => Ok((r1, r2)),
-        (Err(e), _) => Err(e),
-        (_, Err(e)) => Err(e),
-    }
-}
-
 impl<T, E> crate::dtype::Sealed for std::result::Result<T, E> where E: std::error::Error {}
 impl<T> crate::dtype::Sealed for Option<T> {}
 
@@ -291,13 +233,6 @@ pub trait Context<T, E>: crate::dtype::Sealed {
     fn context<C>(self, context: C) -> std::result::Result<T, Error>
     where
         C: Display + Send + Sync + 'static;
-
-    /// Wrap the error value with additional context that is evaluated lazily
-    /// only once an error does occur.
-    fn with_context<C, F>(self, f: F) -> std::result::Result<T, Error>
-    where
-        C: Display + Send + Sync + 'static,
-        F: FnOnce() -> C;
 }
 
 impl<T, E> Context<T, E> for std::result::Result<T, E>
@@ -319,21 +254,6 @@ where
             .bt()),
         }
     }
-
-    fn with_context<C, F>(self, context: F) -> std::result::Result<T, Error>
-    where
-        C: Display + Send + Sync + 'static,
-        F: FnOnce() -> C,
-    {
-        match self {
-            Ok(ok) => Ok(ok),
-            Err(error) => Err(Error::WrappedContext {
-                wrapped: Box::new(error),
-                context: context().to_string(),
-            }
-            .bt()),
-        }
-    }
 }
 
 impl<T> Context<T, Infallible> for Option<T> {
@@ -346,17 +266,6 @@ impl<T> Context<T, Infallible> for Option<T> {
         match self {
             Some(ok) => Ok(ok),
             None => Err(Error::msg(context).bt()),
-        }
-    }
-
-    fn with_context<C, F>(self, context: F) -> std::result::Result<T, Error>
-    where
-        C: Display + Send + Sync + 'static,
-        F: FnOnce() -> C,
-    {
-        match self {
-            Some(v) => Ok(v),
-            None => Err(Error::UnwrapNone.context(context()).bt()),
         }
     }
 }
@@ -509,21 +418,6 @@ impl Shape {
         }
         let mut acc = 1;
         for (&stride, &dim) in stride.iter().zip(self.0.iter()).rev() {
-            if dim > 1 && stride != acc {
-                return false;
-            }
-            acc *= dim;
-        }
-        true
-    }
-
-    /// Returns true if the strides are Fortran contiguous (aka column major).
-    pub fn is_fortran_contiguous(&self, stride: &[usize]) -> bool {
-        if self.0.len() != stride.len() {
-            return false;
-        }
-        let mut acc = 1;
-        for (&stride, &dim) in stride.iter().zip(self.0.iter()) {
             if dim > 1 && stride != acc {
                 return false;
             }
@@ -1087,81 +981,6 @@ impl Layout {
         Some(outer_stride)
     }
 
-    /// Checks if more than one logical index lands on the same cell (or when we can't prove it does not)
-    pub fn has_internal_overlap(&self) -> bool {
-        !self.range().is_some_and(|f| f.injective)
-    }
-
-    /// Returns range of cells this layout can reach, and wether it reaches all of them.
-    /// Returns `None` on arithmetic overflow.
-    fn range(&self) -> Option<LayoutRange> {
-        // Filter out dims <= 1 as their strides are irrelevant.
-        let mut axes: Vec<(usize, usize)> = self
-            .dims()
-            .iter()
-            .zip(self.stride())
-            .filter(|&(&d, _)| d > 1)
-            .map(|(&d, &s)| (d, s))
-            .collect();
-        axes.sort_unstable_by_key(|&(_, s)| s);
-
-        let mut span = 0usize;
-        let mut injective = true;
-        let mut dense = true;
-
-        for (d, s) in axes {
-            if s <= span {
-                // This dim can land on a cell another dim already reaches.
-                injective = false;
-                dense = false;
-            } else if s - span != 1 {
-                // Has a gap
-                dense = false;
-            }
-            span = span.checked_add((d - 1).checked_mul(s)?)?;
-        }
-
-        let lo = self.start_offset();
-        Some(LayoutRange {
-            lo,
-            hi: lo.checked_add(span)?,
-            injective,
-            dense,
-        })
-    }
-
-    /// Relation between this layout and another
-    pub fn relation(&self, other: &Self) -> LayoutRelation {
-        if self == other {
-            return LayoutRelation::Identical;
-        }
-
-        if self.shape().elem_count() == 0 || other.shape().elem_count() == 0 {
-            return LayoutRelation::Disjoint;
-        }
-
-        // Extract [`LayoutRange`] from layout.
-        let (a, b) = match (self.range(), other.range()) {
-            (Some(a), Some(b)) => (a, b),
-            _ => return LayoutRelation::Unknown, // address arithmetic overflowed
-        };
-
-        if a.separated_from(&b) {
-            return LayoutRelation::Disjoint;
-        }
-
-        if a.densely_contains(&b) || b.densely_contains(&a) {
-            return LayoutRelation::Overlapping;
-        }
-
-        // We end up here when layouts ranges overlap and neither is dense, such as disjoint
-        // column slices. Figuring out these cases is a bounded integer feasibility problem
-        // over the strides. This is NP-hard in general. Cheap at common tensor ranks.
-        // If we want to move more cases out of unknown into disjoint/overlapping it can be done using the
-        // same approach as numpy: https://github.com/numpy/numpy/blob/main/numpy/_core/src/common/mem_overlap.c
-        LayoutRelation::Unknown
-    }
-
     /// Returns the appropriate start and stop offset if the data is stored in a C
     /// contiguous (aka row major) way.
     pub fn contiguous_offsets(&self) -> Option<(usize, usize)> {
@@ -1178,25 +997,6 @@ impl Layout {
     /// elements at the end of the storage.
     pub fn is_contiguous(&self) -> bool {
         self.shape.is_contiguous(&self.stride)
-    }
-
-    /// Returns true if the data is stored in a Fortran contiguous (aka column major) way.
-    pub fn is_fortran_contiguous(&self) -> bool {
-        self.shape.is_fortran_contiguous(&self.stride)
-    }
-
-    pub fn is_scalar(&self) -> bool {
-        let dims = self.dims();
-        dims.is_empty() || dims.iter().all(|d| *d == 1)
-    }
-
-    /// Returns true if the data is actually a scalar during broadcast
-    pub fn is_scalar_broadcast(&self) -> bool {
-        self.stride().iter().all(|s| *s == 0)
-    }
-
-    pub fn is_scalar_like(&self) -> bool {
-        self.is_scalar() || self.is_scalar_broadcast()
     }
 
     pub fn narrow(&self, dim: usize, start: usize, len: usize) -> Result<Self> {
@@ -1429,45 +1229,6 @@ impl Layout {
             }
         }
     }
-}
-
-/// Describes the range of cells a [`Layout`] can reach within its allocation,
-/// and whether it reaches all of them.
-struct LayoutRange {
-    /// Lowest reachable cell. Equal to layout `start_offset`.
-    lo: usize,
-    /// Highest reachable cell (inclusive).
-    hi: usize,
-    /// Proven to map distinct logical indices to distinct cells.
-    injective: bool,
-    /// Indicates that layout occupies every cell in `lo..=hi`.
-    /// Does not necessarily mean that layout is contiguous.
-    dense: bool,
-}
-
-impl LayoutRange {
-    /// Bounding intervals cannot meet, which means these layouts are seperate.
-    fn separated_from(&self, other: &Self) -> bool {
-        self.hi < other.lo || other.hi < self.lo
-    }
-
-    /// If a dense layout contains another's `lo` there is overlap.
-    fn densely_contains(&self, other: &Self) -> bool {
-        self.dense && other.lo >= self.lo && other.lo <= self.hi
-    }
-}
-
-/// How two layouts over the same allocation relate.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
-pub enum LayoutRelation {
-    /// Simple assignment. x[i] += x[i]
-    Identical,
-    /// Completely distinct layouts.
-    Disjoint,
-    /// Any kind of overlap.
-    Overlapping,
-    /// Could not prove relation.
-    Unknown,
 }
 
 /// An iterator over offset position for items of an N-dimensional arrays stored in a

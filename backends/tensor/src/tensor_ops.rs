@@ -375,11 +375,6 @@ impl Tensor {
         self.broadcast_as(dims)
     }
 
-    /// An alias for broadcast_as.
-    pub fn expand<S: Into<Shape>>(&self, shape: S) -> Result<Self> {
-        self.broadcast_as(shape)
-    }
-
     /// Returns a tensor that is in row major order. This is the same as the original tensor if it
     /// was already contiguous, otherwise a copy is triggered.
     pub fn contiguous(&self) -> Result<Tensor> {
