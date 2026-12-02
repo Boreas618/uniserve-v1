@@ -21,14 +21,14 @@
 
 pub mod attention;
 pub mod config;
-pub mod hyper;
+pub mod layer;
 mod model;
 pub mod mtp;
-pub mod ngram;
-pub mod step;
+pub mod rope;
 
 pub use config::{Config, LayerType, TextConfig};
-pub use model::{DecoderLayer, Qwen4Exp, Qwen4ExpState};
+pub use layer::DecoderLayer;
+pub use model::{Qwen4Exp, Qwen4ExpState};
 
 use evoserve::register;
 
