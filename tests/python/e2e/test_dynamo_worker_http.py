@@ -185,9 +185,7 @@ async def main(namespace, block_size, model, tokens, wait_s, joined_s):
         asyncio.get_running_loop(), "etcd", "tcp", event_plane="zmq"
     )
     try:
-        endpoint = runtime.namespace(namespace).component("backend").endpoint(
-            "generate"
-        )
+        endpoint = runtime.endpoint(f"{namespace}.backend.generate")
         router = KvRouter(endpoint, block_size, KvRouterConfig())
         before = await router.get_overlap_scores(tokens)
         # The router's subscriber is admitted at the worker's next flush, at
