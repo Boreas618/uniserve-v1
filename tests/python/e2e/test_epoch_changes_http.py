@@ -983,6 +983,19 @@ DEGREE_CHECKPOINTS = [
 ]
 
 
+def _degree_model(checkpoint: str) -> Config:
+    """The model options of a degree change of `checkpoint`. Qwen3.8 Flash
+    Next caches its keys and values in E4M3, as its release deployment does:
+    a drain lends no E4M3 page (its scale lies in the engine's per-page
+    state, outside the page's bytes), so its crossing count computes its
+    state again on the target.
+    """  # noqa: D205
+    model: Config = {"model": CHECKPOINTS[checkpoint].model}
+    if checkpoint == "qwen3.8-flash-next-nvfp4":
+        model["kv_cache_config"] = {"dtype": "float8_e4m3fn"}
+    return model
+
+
 def _degree_changed(
     server: Server, target: Config
 ) -> tuple[dict[str, int], dict[str, int]]:
@@ -1062,9 +1075,11 @@ def test_a_change_of_tensor_parallel_degree_copies_the_weights_between_gpus(
     switch moves to the target, which continues it, so the client reads one
     uninterrupted count.
     """  # noqa: D205
-    model = {"model": CHECKPOINTS[checkpoint].model}
     with _serve(
-        deployments, model, _tensor_parallel(serving), READ_TRIAL
+        deployments,
+        _degree_model(checkpoint),
+        _tensor_parallel(serving),
+        READ_TRIAL,
     ) as server:
         read, derived = _degree_changed(server, _tensor_parallel(target))
 
@@ -1111,7 +1126,7 @@ def test_a_tensor_group_over_two_hosts_changes_its_degree_in_place(
     """  # noqa: D205
     config = merged(
         OPTIONS,
-        {"model": CHECKPOINTS[checkpoint].model},
+        _degree_model(checkpoint),
         two_hosts(peer_host),
         _over_two_hosts(peer_host, serving),
         READ_TRIAL,
