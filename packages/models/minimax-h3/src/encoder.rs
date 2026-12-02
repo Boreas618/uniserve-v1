@@ -17,7 +17,8 @@ use layers::ops::{
 use layers::prelude::*;
 use serde::Deserialize;
 
-use crate::config::{FRAMES, sidecar};
+use crate::config::sidecar;
+use crate::request::FRAMES;
 use crate::vae::tile_ranges;
 
 /// The frames a causal convolution pads in front of the first.
@@ -308,12 +309,8 @@ impl VideoEncoder {
             }
             if let Some(conv) = &block.downsampler {
                 let edge = block.edge;
-                let padded = causal_pad(
-                    &hidden,
-                    [0, edge, 0, edge],
-                    CAUSAL_FRONT,
-                    config.padding(),
-                )?;
+                let padded =
+                    causal_pad(&hidden, [0, edge, 0, edge], CAUSAL_FRONT, config.padding())?;
                 hidden = conv.forward(&padded)?;
             }
         }

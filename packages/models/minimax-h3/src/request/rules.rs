@@ -89,7 +89,7 @@ pub(super) fn is_keyframe(reference: &Reference) -> bool {
 
 /// The output frame count of an explicit duration: `seconds * FPS` rounded half to even
 /// ([`requested_frames`]), extended upward to the next count of the frame rule
-/// ([`crate::FrameClips::align_up`]). The output may therefore last longer than requested: 4
+/// ([`FrameClips::align_up`](super::video::frames::FrameClips::align_up)). The output may therefore last longer than requested: 4
 /// seconds yield 107 frames and 15 seconds 362.
 ///
 /// # Errors
@@ -174,7 +174,7 @@ impl ReferenceSizing {
 }
 
 /// The samples of a soundtrack the request conditions on: what the media reader decodes
-/// ([`crate::protocol::video::AudioClip`]) and the latents it encodes to.
+/// ([`super::video::AudioClip`]) and the latents it encodes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct AudioClip {
     /// The native sample rate.
@@ -825,9 +825,9 @@ pub(super) mod tests {
     use super::super::processor::H3Processor;
     use super::super::prompt::present;
     use super::super::prompt::tests::CharacterTokenizer;
+    use super::super::video::media::FrameRate;
     use super::super::{DenoiserInfo, REFERENCE_LIMITS, ServedResolution, vectors};
     use super::*;
-    use super::super::video::media::FrameRate;
 
     /// The conditioner's processor the vectors were generated with.
     pub(in crate::request) fn vision(vectors: &Value) -> ProcessorConfig {
@@ -968,7 +968,7 @@ pub(super) mod tests {
                 .unwrap()
                 .iter()
                 .map(|reference| Reference {
-                    kind: ReferenceKind::named(reference["type"].as_str().unwrap()).unwrap(),
+                    kind: serde_json::from_value(reference["type"].clone()).unwrap(),
                     frame_index: reference.get("frame_index").and_then(Value::as_i64),
                     start_time_seconds: reference.get("start_time_seconds").and_then(Value::as_f64),
                 })

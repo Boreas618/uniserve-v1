@@ -36,7 +36,7 @@ use layers::prelude::*;
 use layers::quantization::Quantization;
 
 use crate::audio::{AudioVaeConfig, Convolution};
-use crate::config::AUDIO_CHANNELS;
+use crate::request::AUDIO_CHANNELS;
 use layers::ops::made;
 
 /// The residual units' dilations, in the order the checkpoint names the units.

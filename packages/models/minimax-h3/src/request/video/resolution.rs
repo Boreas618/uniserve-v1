@@ -76,18 +76,6 @@ impl ResolutionRule {
             && width * u64::from(self.narrowest.1) >= u64::from(self.narrowest.0) * height
     }
 
-    /// Whether the rule's values are positive, its range holds a square and its cap holds one.
-    pub fn is_valid(&self) -> bool {
-        self.short_edge > 0
-            && self.multiple > 0
-            && u64::from(self.max_pixels) >= u64::from(self.short_edge).pow(2)
-            && self.narrowest.0 > 0
-            && self.narrowest.1 > 0
-            && self.widest.0 > 0
-            && self.widest.1 > 0
-            && self.admits(1, 1)
-    }
-
     /// Resolves a display aspect into a resolution.
     ///
     /// Only the ratio of the arguments matters.
@@ -143,60 +131,6 @@ impl ResolutionRule {
         // Sides stay far below `u32::MAX`, so the conversion is exact.
         ((value / multiple).round_ties_even() * multiple).max(multiple) as u32
     }
-
-    /// Every resolution the rule resolves a display aspect to, each once, from the narrowest aspect to
-    /// the widest.
-    ///
-    /// [`Self::resolution`] is piecewise constant in the ratio: a side changes only where its unrounded
-    /// length crosses an odd multiple of half [`Self::multiple`]. Below the area cap the long side is
-    /// the short edge times the ratio (its reciprocal for a portrait aspect); above it the long side
-    /// is `sqrt(cap * ratio)` and the short side `sqrt(cap / ratio)`. Those crossings, the ends of the
-    /// range and the ratio the cap starts at cut the range into intervals of one resolution each, so the
-    /// resolutions at the cuts and at the midpoints between them are all of them.
-    pub fn resolutions(&self) -> Vec<Resolution> {
-        let short_edge = f64::from(self.short_edge);
-        let max_pixels = f64::from(self.max_pixels);
-        let multiple = f64::from(self.multiple);
-        let (min_ratio, max_ratio) = (self.min_ratio(), self.max_ratio());
-        let cap = max_pixels / (short_edge * short_edge);
-        let mut cuts = vec![min_ratio, max_ratio, 1.0, cap, 1.0 / cap];
-        // No side of the range is longer than the long side at the widest or the narrowest aspect
-        // under the cap.
-        let longest = (max_pixels * max_ratio.max(1.0 / min_ratio)).sqrt();
-        let mut crossing = multiple / 2.0;
-        while crossing <= longest + multiple {
-            for ratio in [
-                crossing / short_edge,
-                crossing * crossing / max_pixels,
-                max_pixels / (crossing * crossing),
-            ] {
-                cuts.extend([ratio, 1.0 / ratio]);
-            }
-            crossing += multiple;
-        }
-        cuts.retain(|ratio| (min_ratio..=max_ratio).contains(ratio));
-        cuts.sort_by(f64::total_cmp);
-        cuts.dedup();
-
-        let midpoints: Vec<f64> = cuts
-            .windows(2)
-            .map(|pair| f64::midpoint(pair[0], pair[1]))
-            .collect();
-        let mut ratios = cuts;
-        ratios.extend(midpoints);
-        ratios.sort_by(f64::total_cmp);
-        let mut resolutions = Vec::new();
-        // Every ratio lies within the range, which the rule accepts.
-        for size in ratios
-            .into_iter()
-            .filter_map(|ratio| self.resolution(ratio, 1.0).ok())
-        {
-            if !resolutions.contains(&size) {
-                resolutions.push(size);
-            }
-        }
-        resolutions
-    }
 }
 
 /// An aspect-preserving resize followed by a centred crop.
@@ -235,8 +169,6 @@ pub fn cover_crop(width: u32, height: u32, resolution: Resolution) -> CoverCrop 
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use super::*;
 
     /// A rule of a 512-pixel short edge, a cap of `512 * 896` pixels, a 64-pixel grid and aspects
@@ -279,25 +211,6 @@ mod tests {
         let error = RULE.resolution(4.0, 1.0).unwrap_err();
         assert_eq!(error.to_string(), "aspect 4:1 lies outside 1:3 to 3:1");
         assert!(RULE.resolution(0.0, 1.0).is_err());
-    }
-
-    /// The listed resolutions are exactly those a dense sweep of the range resolves to, each listed
-    /// once.
-    #[test]
-    fn the_listed_resolutions_are_every_resolution_of_the_range() {
-        let listed = RULE.resolutions();
-        let unique: HashSet<Resolution> = listed.iter().copied().collect();
-        assert_eq!(unique.len(), listed.len());
-
-        let steps = 1_000_000;
-        let swept: HashSet<Resolution> = (0..=steps)
-            .map(|step| {
-                let ratio = RULE.min_ratio()
-                    + (RULE.max_ratio() - RULE.min_ratio()) * f64::from(step) / f64::from(steps);
-                RULE.resolution(ratio, 1.0).unwrap()
-            })
-            .collect();
-        assert_eq!(swept, unique);
     }
 
     #[test]
