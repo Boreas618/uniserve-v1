@@ -34,11 +34,6 @@ verus! {
 /// Byte-sequence path key (UTF-8 encoding of a `/`-separated path).
 pub type SpecPath = Seq<u8>;
 
-/// UTF-8 byte sequence of an owned `String` (equals `s.as_str().spec_bytes()`).
-pub open spec fn str_bytes(s: Seq<char>) -> SpecPath {
-    encode_utf8(s)
-}
-
 /// Registry generation identifier in the `Registry.tla` specification.
 pub type SpecRegId = nat;
 

@@ -14,9 +14,8 @@
 //!
 //! - **Arrival** ([`Input::Arrived`]): `Contexts` registers the request and admits it, mapping
 //!   the deepest cached prefix every context reaches ([`Map`]); `Requests` admits and mounts its
-//!   record, which reaches the cached prefix with no step. The backend's execution cache takes
-//!   the request's immutable parameters ([`Admit`]), and the model is asked what the request
-//!   computes next ([`Next`]).
+//!   record, which reaches the cached prefix with no step. The backend learns the request is
+//!   admitted ([`Admit`]), and the model is asked what the request computes next ([`Next`]).
 //! - **A continuation** ([`Arrival::continues`]): a request that continues a record another
 //!   engine computed (a migrated request) may find its blocks in the pool though its group's
 //!   catalogue never learned them: it waits, holding no position, while the pool lists the
@@ -182,9 +181,6 @@ pub struct Arrival {
     pub stop: Stop,
     /// The group whose ranks compute the request's steps.
     pub home: GroupId,
-    /// The request's immutable execution parameters (sampling, bias, bad words, extras), opaque
-    /// to the core: they reach the backend's execution cache through [`Admit`].
-    pub params: Vec<u8>,
     /// The prompt's inputs, in the order of their positions: each takes rows of the prompt that
     /// no other input takes, at least one.
     pub inputs: Vec<Placeholder>,
@@ -471,11 +467,10 @@ pub enum Input {
     Listed(Listed),
 }
 
-/// The execution-cache entry of a request: inserted by consuming it.
+/// A request's admission: it holds its record from here on, waiting or running.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Admit {
     request: RequestId,
-    params: Vec<u8>,
 }
 
 /// The question `Model::next` answers for a request.
@@ -1162,11 +1157,6 @@ impl Reclaim {
 impl Admit {
     pub fn request(&self) -> RequestId {
         self.request
-    }
-
-    /// The parameters, taken into the execution cache.
-    pub fn into_params(self) -> Vec<u8> {
-        self.params
     }
 }
 

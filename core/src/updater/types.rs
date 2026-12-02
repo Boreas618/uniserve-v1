@@ -1565,63 +1565,6 @@ pub open spec fn idx_set_wf(v: Seq<usize>, bound: nat) -> bool {
     &&& forall|i: int, j: int| 0 <= i < j < v.len() ==> v[i] < v[j]
 }
 
-pub(super) proof fn lemma_idx_set_lower_bound(v: Seq<usize>, bound: nat, i: int)
-    requires
-        idx_set_wf(v, bound),
-        0 <= i < v.len(),
-    ensures
-        i <= v[i],
-    decreases i,
-{
-    if i > 0 {
-        lemma_idx_set_lower_bound(v, bound, i - 1);
-        assert(v[i - 1] < v[i]);
-    }
-}
-
-pub(super) proof fn lemma_idx_set_len_bound(v: Seq<usize>, bound: nat)
-    requires
-        idx_set_wf(v, bound),
-    ensures
-        v.len() <= bound,
-{
-    if v.len() > 0 {
-        lemma_idx_set_lower_bound(v, bound, v.len() - 1);
-        assert(v[v.len() - 1] < bound);
-    }
-}
-
-pub(super) proof fn lemma_idx_set_full(v: Seq<usize>, bound: nat)
-    requires
-        idx_set_wf(v, bound),
-        v.len() == bound,
-    ensures
-        forall|k: usize| k < bound ==> v.to_set().contains(k),
-{
-    assert forall|k: usize| k < bound implies v.to_set().contains(k) by {
-        lemma_idx_set_exact(v, bound, k as int);
-        assert(v[k as int] == k);
-    };
-}
-
-pub(super) proof fn lemma_idx_set_exact(v: Seq<usize>, bound: nat, i: int)
-    requires
-        idx_set_wf(v, bound),
-        v.len() == bound,
-        0 <= i < bound,
-    ensures
-        v[i] == i,
-    decreases bound - i,
-{
-    lemma_idx_set_lower_bound(v, bound, i);
-    if i == bound - 1 {
-        assert(v[i] < bound);
-    } else {
-        lemma_idx_set_exact(v, bound, i + 1);
-        assert(v[i] < v[i + 1]);
-    }
-}
-
 pub(super) fn idx_set_contains(v: &Vec<usize>, x: usize) -> (res: bool)
     ensures
         res <==> v@.to_set().contains(x),

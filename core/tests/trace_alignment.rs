@@ -4963,7 +4963,6 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                     ignore_eos: false,
                 },
                 home: 0,
-                params: Vec::new(),
                 inputs: Vec::new(),
                 salt: Vec::new(),
                 skip_reading_prefix_cache: false,
