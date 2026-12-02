@@ -3053,7 +3053,6 @@ dependencies = [
  "evoserve",
  "evoserve-testing",
  "layers",
- "prost",
  "qwen3-vl",
  "serde",
  "serde_json",
