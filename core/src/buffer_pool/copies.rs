@@ -827,7 +827,7 @@ impl BufferPool {
         false
     }
 
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     pub(crate) fn load(
         &mut self,
         queue: QueueId,
@@ -2839,7 +2839,7 @@ impl BufferPool {
     /// The end of a copy takes effect (R3: its workers have ended the batch
     /// it ran with). When it failed the destinations retire, nothing is
     /// cached and the positions are free.
-    #[verifier::rlimit(45)]
+    #[verifier::spinoff_prover]
     pub(crate) fn finished(&mut self, queue: QueueId, copy: RequestId, ok: bool) -> (res: Completion)
         requires
             old(self).inv(),
@@ -3167,7 +3167,7 @@ impl BufferPool {
     }
 
     /// Apply one completed copy's effects before releasing its references.
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     fn finish_one_copy(
         &mut self,
         client: ClientId,

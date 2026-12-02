@@ -1544,7 +1544,7 @@ impl BufferPool {
 
     /// Takes private block `bid` out of the owner's table at `(class, position)`, where it still
     /// is, and drops the table's reference to it.
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     fn unlist(&mut self, client: ClientId, owner: OwnerId, class: u8, position: u32, bid: BlockId)
         requires
             old(self).inv(),

@@ -478,7 +478,7 @@ impl Machine for BufferPool {
         }
     }
 
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     fn next(&mut self) -> Option<Output> {
         if let Some((queue, id, completion)) = self.next_completion() {
             return Some(Output::Completion {

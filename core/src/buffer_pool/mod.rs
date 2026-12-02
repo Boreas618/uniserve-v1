@@ -834,8 +834,293 @@ pub(crate) fn table_get(table: &[(u32, Held)], pos: u32) -> (res: Option<Held>)
     None
 }
 
+/// Proof of [`table_insert`] when `pos` is already at index `lo` of the sorted table `pre`:
+/// replacing that entry keeps the table sorted and moves one reference from the old entry to `val`.
+proof fn lemma_table_replace_at(pre: Seq<(u32, Held)>, post: Seq<(u32, Held)>, lo: int, pos: u32, val: Held)
+    requires
+        table_sorted(pre),
+        0 <= lo < pre.len(),
+        pre[lo].0 == pos,
+        post == pre.update(lo, (pos, val)),
+    ensures
+        table_sorted(post),
+        table_lookup_spec(post, pos) == Some(val),
+        forall|p: u32| p != pos ==> table_lookup_spec(post, p) == table_lookup_spec(pre, p),
+        table_lookup_spec(pre, pos) == Some(pre[lo].1),
+        forall|bid: BlockId|
+            owner_table_refs(post, bid) + (if pre[lo].1.block_id_spec() == bid { 1nat } else { 0nat })
+                == owner_table_refs(pre, bid) + (if val.block_id_spec() == bid { 1nat } else { 0nat }),
+        forall|bid: BlockId|
+            owner_table_priv_refs(post, bid) + match pre[lo].1 { Held::Private(b) if b == bid => 1nat, _ => 0nat }
+                == owner_table_priv_refs(pre, bid) + match val { Held::Private(b) if b == bid => 1nat, _ => 0nat },
+        forall|bid: BlockId|
+            owner_table_shared_refs(post, bid) + match pre[lo].1 { Held::Shared(b) if b == bid => 1nat, _ => 0nat }
+                == owner_table_shared_refs(pre, bid) + match val { Held::Shared(b) if b == bid => 1nat, _ => 0nat },
+{
+        assert(pre[lo].0 == pos);
+        assert(table_has_pos(pre, pos));
+        let c_old = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == pos;
+        assert(c_old == lo) by {
+            if c_old < lo {
+                assert(pre[c_old].0 < pre[lo].0);
+            } else if c_old > lo {
+                assert(pre[lo].0 < pre[c_old].0);
+            }
+        };
+        assert(table_sorted(post)) by {
+            assert forall|i: int, j: int|
+                #![trigger post[i], post[j]]
+                0 <= i < j < post.len() implies post[i].0 < post[j].0
+            by {
+                assert(post[i].0 == pre[i].0);
+                assert(post[j].0 == pre[j].0);
+            };
+        };
+        assert forall|bid: BlockId|
+            owner_table_refs(post, bid)
+                + (if pre[lo].1.block_id_spec() == bid { 1nat } else { 0nat })
+                == owner_table_refs(pre, bid)
+                    + (if val.block_id_spec() == bid { 1nat } else { 0nat })
+        by {
+            lemma_seq_sum_update(pre, lo, (pos, val), f_held_refs(bid));
+        };
+        assert forall|bid: BlockId|
+            owner_table_priv_refs(post, bid)
+                + match pre[lo].1 { Held::Private(b) if b == bid => 1nat, _ => 0nat }
+                == owner_table_priv_refs(pre, bid)
+                    + match val { Held::Private(b) if b == bid => 1nat, _ => 0nat }
+        by {
+            lemma_seq_sum_update(pre, lo, (pos, val), f_held_priv_refs(bid));
+        };
+        assert forall|bid: BlockId|
+            owner_table_shared_refs(post, bid)
+                + match pre[lo].1 { Held::Shared(b) if b == bid => 1nat, _ => 0nat }
+                == owner_table_shared_refs(pre, bid)
+                    + match val { Held::Shared(b) if b == bid => 1nat, _ => 0nat }
+        by {
+            lemma_seq_sum_update(pre, lo, (pos, val), f_held_shared_refs(bid));
+        };
+        assert(table_has_pos(post, pos)) by {
+            assert(post[lo].0 == pos);
+        };
+        let c_new = choose|i: int| 0 <= i < post.len() && (#[trigger] post[i]).0 == pos;
+        assert(c_new == lo) by {
+            if c_new < lo {
+                assert(post[c_new].0 < post[lo].0);
+            } else if c_new > lo {
+                assert(post[lo].0 < post[c_new].0);
+            }
+        };
+        assert forall|p: u32| p != pos implies
+            table_lookup_spec(post, p) == table_lookup_spec(pre, p)
+        by {
+            assert(table_has_pos(post, p) == table_has_pos(pre, p)) by {
+                if table_has_pos(post, p) {
+                    let i = choose|i: int| 0 <= i < post.len() && (#[trigger] post[i]).0 == p;
+                    assert(i != lo);
+                    assert(pre[i] == post[i]);
+                }
+                if table_has_pos(pre, p) {
+                    let i = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
+                    assert(i != lo);
+                    assert(post[i] == pre[i]);
+                }
+            };
+            if table_has_pos(pre, p) {
+                let i1 = choose|i: int| 0 <= i < post.len() && (#[trigger] post[i]).0 == p;
+                let i2 = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
+                assert(i1 != lo && i2 != lo);
+                assert(i1 == i2) by {
+                    if i1 < i2 {
+                        assert(pre[i1].0 < pre[i2].0);
+                    } else if i1 > i2 {
+                        assert(pre[i2].0 < pre[i1].0);
+                    }
+                };
+            }
+        };
+}
+
+/// Sortedness half of [`lemma_table_insert_at`]: `pos` is absent from `pre`, and inserting it at
+/// its insertion point `lo` keeps the table strictly ascending.
+proof fn lemma_table_insert_sorted(pre: Seq<(u32, Held)>, post: Seq<(u32, Held)>, lo: int, pos: u32, val: Held)
+    requires
+        table_sorted(pre),
+        0 <= lo <= pre.len(),
+        forall|k: int| 0 <= k < lo ==> (#[trigger] pre[k]).0 < pos,
+        forall|k: int| lo <= k < pre.len() ==> pos <= (#[trigger] pre[k]).0,
+        !(lo < pre.len() && pre[lo].0 == pos),
+        post == pre.insert(lo, (pos, val)),
+    ensures
+        table_sorted(post),
+        !table_has_pos(pre, pos),
+{
+        assert(!table_has_pos(pre, pos)) by {
+            if table_has_pos(pre, pos) {
+                let i = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == pos;
+                if i < lo {
+                    assert(pre[i].0 < pos);
+                } else if i == lo {
+                    assert(pre[lo].0 != pos);
+                } else {
+                    assert(pre[lo].0 < pre[i].0);
+                    assert(pos <= pre[lo].0);
+                }
+            }
+        };
+        assert(table_sorted(post)) by {
+            assert forall|i: int, j: int|
+                #![trigger post[i], post[j]]
+                0 <= i < j < post.len() implies post[i].0 < post[j].0
+            by {
+                if j < lo {
+                    assert(post[i] == pre[i] && post[j] == pre[j]);
+                } else if j == lo {
+                    assert(post[i] == pre[i] && post[j].0 == pos);
+                } else if i == lo {
+                    assert(post[i].0 == pos && post[j] == pre[j - 1]);
+                    if j - 1 == lo {
+                        assert(pos <= pre[lo].0 && pre[lo].0 != pos);
+                    } else {
+                        assert(pos <= pre[lo].0 && pre[lo].0 < pre[j - 1].0);
+                    }
+                } else if i < lo {
+                    assert(post[i] == pre[i] && post[j] == pre[j - 1]);
+                } else {
+                    assert(post[i] == pre[i - 1] && post[j] == pre[j - 1]);
+                }
+            };
+        };
+}
+
+/// Reference-count half of [`lemma_table_insert_at`]: inserting one entry adds exactly that entry's
+/// contribution to each per-block table sum.
+proof fn lemma_table_insert_sums(pre: Seq<(u32, Held)>, post: Seq<(u32, Held)>, lo: int, pos: u32, val: Held)
+    requires
+        0 <= lo <= pre.len(),
+        post == pre.insert(lo, (pos, val)),
+    ensures
+        forall|bid: BlockId|
+            owner_table_refs(post, bid) == owner_table_refs(pre, bid) + (if val.block_id_spec() == bid { 1nat } else { 0nat }),
+        forall|bid: BlockId|
+            owner_table_priv_refs(post, bid)
+                == owner_table_priv_refs(pre, bid) + match val { Held::Private(b) if b == bid => 1nat, _ => 0nat },
+        forall|bid: BlockId|
+            owner_table_shared_refs(post, bid)
+                == owner_table_shared_refs(pre, bid) + match val { Held::Shared(b) if b == bid => 1nat, _ => 0nat },
+{
+        assert forall|bid: BlockId|
+            owner_table_refs(post, bid)
+                == owner_table_refs(pre, bid)
+                    + (if val.block_id_spec() == bid { 1nat } else { 0nat })
+        by {
+            lemma_seq_sum_insert(pre, lo, (pos, val), f_held_refs(bid));
+        };
+        assert forall|bid: BlockId|
+            owner_table_priv_refs(post, bid)
+                == owner_table_priv_refs(pre, bid)
+                    + match val { Held::Private(b) if b == bid => 1nat, _ => 0nat }
+        by {
+            lemma_seq_sum_insert(pre, lo, (pos, val), f_held_priv_refs(bid));
+        };
+        assert forall|bid: BlockId|
+            owner_table_shared_refs(post, bid)
+                == owner_table_shared_refs(pre, bid)
+                    + match val { Held::Shared(b) if b == bid => 1nat, _ => 0nat }
+        by {
+            lemma_seq_sum_insert(pre, lo, (pos, val), f_held_shared_refs(bid));
+        };
+}
+
+/// Lookup half of [`lemma_table_insert_at`]: after inserting at `lo` in a sorted table where `pos`
+/// was absent, `pos` maps to `val` and every other position keeps its previous lookup.
+proof fn lemma_table_insert_lookup(pre: Seq<(u32, Held)>, post: Seq<(u32, Held)>, lo: int, pos: u32, val: Held)
+    requires
+        table_sorted(pre),
+        table_sorted(post),
+        !table_has_pos(pre, pos),
+        0 <= lo <= pre.len(),
+        post == pre.insert(lo, (pos, val)),
+    ensures
+        table_lookup_spec(post, pos) == Some(val),
+        forall|p: u32| p != pos ==> table_lookup_spec(post, p) == table_lookup_spec(pre, p),
+{
+        assert(table_has_pos(post, pos)) by {
+            assert(post[lo].0 == pos);
+        };
+        let c_new = choose|i: int| 0 <= i < post.len() && (#[trigger] post[i]).0 == pos;
+        assert(c_new == lo) by {
+            if c_new < lo {
+                assert(post[c_new].0 < post[lo].0);
+            } else if c_new > lo {
+                assert(post[lo].0 < post[c_new].0);
+            }
+        };
+        assert forall|p: u32| p != pos implies
+            table_lookup_spec(post, p) == table_lookup_spec(pre, p)
+        by {
+            assert(table_has_pos(post, p) == table_has_pos(pre, p)) by {
+                if table_has_pos(post, p) {
+                    let i = choose|i: int| 0 <= i < post.len() && (#[trigger] post[i]).0 == p;
+                    assert(i != lo);
+                    let oi = if i < lo { i } else { i - 1 };
+                    assert(pre[oi] == post[i]);
+                }
+                if table_has_pos(pre, p) {
+                    let i = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
+                    let ni = if i < lo { i } else { i + 1 };
+                    assert(post[ni] == pre[i]);
+                }
+            };
+            if table_has_pos(pre, p) {
+                let i1 = choose|i: int| 0 <= i < post.len() && (#[trigger] post[i]).0 == p;
+                let i2 = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
+                assert(i1 != lo);
+                let oi = if i1 < lo { i1 } else { i1 - 1 };
+                assert(pre[oi] == post[i1]);
+                assert(oi == i2) by {
+                    if oi < i2 {
+                        assert(pre[oi].0 < pre[i2].0);
+                    } else if oi > i2 {
+                        assert(pre[i2].0 < pre[oi].0);
+                    }
+                };
+            }
+        };
+}
+
+/// Inserting `(pos, val)` at the insertion point `lo` of a sorted owner table: the result stays
+/// sorted, `pos` maps to `val`, other lookups are unchanged, and each per-block sum gains exactly
+/// the new entry's contribution.
+proof fn lemma_table_insert_at(pre: Seq<(u32, Held)>, post: Seq<(u32, Held)>, lo: int, pos: u32, val: Held)
+    requires
+        table_sorted(pre),
+        0 <= lo <= pre.len(),
+        forall|k: int| 0 <= k < lo ==> (#[trigger] pre[k]).0 < pos,
+        forall|k: int| lo <= k < pre.len() ==> pos <= (#[trigger] pre[k]).0,
+        !(lo < pre.len() && pre[lo].0 == pos),
+        post == pre.insert(lo, (pos, val)),
+    ensures
+        table_sorted(post),
+        table_lookup_spec(post, pos) == Some(val),
+        forall|p: u32| p != pos ==> table_lookup_spec(post, p) == table_lookup_spec(pre, p),
+        table_lookup_spec(pre, pos) is None,
+        forall|bid: BlockId|
+            owner_table_refs(post, bid) == owner_table_refs(pre, bid) + (if val.block_id_spec() == bid { 1nat } else { 0nat }),
+        forall|bid: BlockId|
+            owner_table_priv_refs(post, bid)
+                == owner_table_priv_refs(pre, bid) + match val { Held::Private(b) if b == bid => 1nat, _ => 0nat },
+        forall|bid: BlockId|
+            owner_table_shared_refs(post, bid)
+                == owner_table_shared_refs(pre, bid) + match val { Held::Shared(b) if b == bid => 1nat, _ => 0nat },
+{
+    lemma_table_insert_sorted(pre, post, lo, pos, val);
+    lemma_table_insert_sums(pre, post, lo, pos, val);
+    lemma_table_insert_lookup(pre, post, lo, pos, val);
+}
+
 /// Inserts `(pos, val)` into a position-sorted owner table, returning any previous entry at `pos`.
-#[verifier::rlimit(25)]
+#[verifier::spinoff_prover]
 pub(crate) fn table_insert(table: &mut Vec<(u32, Held)>, pos: u32, val: Held) -> (prev: Option<Held>)
     requires
         table_sorted(old(table)@),
@@ -906,192 +1191,16 @@ pub(crate) fn table_insert(table: &mut Vec<(u32, Held)>, pos: u32, val: Held) ->
         let prev = table[lo].1;
         table.set(lo, (pos, val));
         proof {
-            assert(pre[lo as int].0 == pos);
-            assert(table_has_pos(pre, pos));
-            let c_old = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == pos;
-            assert(c_old == lo as int) by {
-                if c_old < lo as int {
-                    assert(pre[c_old].0 < pre[lo as int].0);
-                } else if c_old > lo as int {
-                    assert(pre[lo as int].0 < pre[c_old].0);
-                }
-            };
-            assert(table_sorted(table@)) by {
-                assert forall|i: int, j: int|
-                    #![trigger table@[i], table@[j]]
-                    0 <= i < j < table@.len() implies table@[i].0 < table@[j].0
-                by {
-                    assert(table@[i].0 == pre[i].0);
-                    assert(table@[j].0 == pre[j].0);
-                };
-            };
-            assert forall|bid: BlockId|
-                owner_table_refs(table@, bid)
-                    + (if prev.block_id_spec() == bid { 1nat } else { 0nat })
-                    == owner_table_refs(pre, bid)
-                        + (if val.block_id_spec() == bid { 1nat } else { 0nat })
-            by {
-                lemma_seq_sum_update(pre, lo as int, (pos, val), f_held_refs(bid));
-            };
-            assert forall|bid: BlockId|
-                owner_table_priv_refs(table@, bid)
-                    + match prev { Held::Private(b) if b == bid => 1nat, _ => 0nat }
-                    == owner_table_priv_refs(pre, bid)
-                        + match val { Held::Private(b) if b == bid => 1nat, _ => 0nat }
-            by {
-                lemma_seq_sum_update(pre, lo as int, (pos, val), f_held_priv_refs(bid));
-            };
-            assert forall|bid: BlockId|
-                owner_table_shared_refs(table@, bid)
-                    + match prev { Held::Shared(b) if b == bid => 1nat, _ => 0nat }
-                    == owner_table_shared_refs(pre, bid)
-                        + match val { Held::Shared(b) if b == bid => 1nat, _ => 0nat }
-            by {
-                lemma_seq_sum_update(pre, lo as int, (pos, val), f_held_shared_refs(bid));
-            };
-            assert(table_has_pos(table@, pos)) by {
-                assert(table@[lo as int].0 == pos);
-            };
-            let c_new = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == pos;
-            assert(c_new == lo as int) by {
-                if c_new < lo as int {
-                    assert(table@[c_new].0 < table@[lo as int].0);
-                } else if c_new > lo as int {
-                    assert(table@[lo as int].0 < table@[c_new].0);
-                }
-            };
-            assert forall|p: u32| p != pos implies
-                table_lookup_spec(table@, p) == table_lookup_spec(pre, p)
-            by {
-                assert(table_has_pos(table@, p) == table_has_pos(pre, p)) by {
-                    if table_has_pos(table@, p) {
-                        let i = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == p;
-                        assert(i != lo as int);
-                        assert(pre[i] == table@[i]);
-                    }
-                    if table_has_pos(pre, p) {
-                        let i = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
-                        assert(i != lo as int);
-                        assert(table@[i] == pre[i]);
-                    }
-                };
-                if table_has_pos(pre, p) {
-                    let i1 = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == p;
-                    let i2 = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
-                    assert(i1 != lo as int && i2 != lo as int);
-                    assert(i1 == i2) by {
-                        if i1 < i2 {
-                            assert(pre[i1].0 < pre[i2].0);
-                        } else if i1 > i2 {
-                            assert(pre[i2].0 < pre[i1].0);
-                        }
-                    };
-                }
-            };
+            lemma_table_replace_at(pre, table@, lo as int, pos, val);
+            assert(pre[lo as int] == (pos, prev));
+            assert(table@ =~= pre.update(lo as int, (pos, val)));
         }
         Some(prev)
     } else {
         table.insert(lo, (pos, val));
         proof {
-            assert(!table_has_pos(pre, pos)) by {
-                if table_has_pos(pre, pos) {
-                    let i = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == pos;
-                    if i < lo as int {
-                        assert(pre[i].0 < pos);
-                    } else if i == lo as int {
-                        assert(pre[lo as int].0 != pos);
-                    } else {
-                        assert(pre[lo as int].0 < pre[i].0);
-                        assert(pos <= pre[lo as int].0);
-                    }
-                }
-            };
-            assert(table_sorted(table@)) by {
-                assert forall|i: int, j: int|
-                    #![trigger table@[i], table@[j]]
-                    0 <= i < j < table@.len() implies table@[i].0 < table@[j].0
-                by {
-                    if j < lo as int {
-                        assert(table@[i] == pre[i] && table@[j] == pre[j]);
-                    } else if j == lo as int {
-                        assert(table@[i] == pre[i] && table@[j].0 == pos);
-                    } else if i == lo as int {
-                        assert(table@[i].0 == pos && table@[j] == pre[j - 1]);
-                        if j - 1 == lo as int {
-                            assert(pos <= pre[lo as int].0 && pre[lo as int].0 != pos);
-                        } else {
-                            assert(pos <= pre[lo as int].0 && pre[lo as int].0 < pre[j - 1].0);
-                        }
-                    } else if i < lo as int {
-                        assert(table@[i] == pre[i] && table@[j] == pre[j - 1]);
-                    } else {
-                        assert(table@[i] == pre[i - 1] && table@[j] == pre[j - 1]);
-                    }
-                };
-            };
-            assert forall|bid: BlockId|
-                owner_table_refs(table@, bid)
-                    == owner_table_refs(pre, bid)
-                        + (if val.block_id_spec() == bid { 1nat } else { 0nat })
-            by {
-                lemma_seq_sum_insert(pre, lo as int, (pos, val), f_held_refs(bid));
-            };
-            assert forall|bid: BlockId|
-                owner_table_priv_refs(table@, bid)
-                    == owner_table_priv_refs(pre, bid)
-                        + match val { Held::Private(b) if b == bid => 1nat, _ => 0nat }
-            by {
-                lemma_seq_sum_insert(pre, lo as int, (pos, val), f_held_priv_refs(bid));
-            };
-            assert forall|bid: BlockId|
-                owner_table_shared_refs(table@, bid)
-                    == owner_table_shared_refs(pre, bid)
-                        + match val { Held::Shared(b) if b == bid => 1nat, _ => 0nat }
-            by {
-                lemma_seq_sum_insert(pre, lo as int, (pos, val), f_held_shared_refs(bid));
-            };
-            assert(table_has_pos(table@, pos)) by {
-                assert(table@[lo as int].0 == pos);
-            };
-            let c_new = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == pos;
-            assert(c_new == lo as int) by {
-                if c_new < lo as int {
-                    assert(table@[c_new].0 < table@[lo as int].0);
-                } else if c_new > lo as int {
-                    assert(table@[lo as int].0 < table@[c_new].0);
-                }
-            };
-            assert forall|p: u32| p != pos implies
-                table_lookup_spec(table@, p) == table_lookup_spec(pre, p)
-            by {
-                assert(table_has_pos(table@, p) == table_has_pos(pre, p)) by {
-                    if table_has_pos(table@, p) {
-                        let i = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == p;
-                        assert(i != lo as int);
-                        let oi = if i < lo as int { i } else { i - 1 };
-                        assert(pre[oi] == table@[i]);
-                    }
-                    if table_has_pos(pre, p) {
-                        let i = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
-                        let ni = if i < lo as int { i } else { i + 1 };
-                        assert(table@[ni] == pre[i]);
-                    }
-                };
-                if table_has_pos(pre, p) {
-                    let i1 = choose|i: int| 0 <= i < table@.len() && (#[trigger] table@[i]).0 == p;
-                    let i2 = choose|i: int| 0 <= i < pre.len() && (#[trigger] pre[i]).0 == p;
-                    assert(i1 != lo as int);
-                    let oi = if i1 < lo as int { i1 } else { i1 - 1 };
-                    assert(pre[oi] == table@[i1]);
-                    assert(oi == i2) by {
-                        if oi < i2 {
-                            assert(pre[oi].0 < pre[i2].0);
-                        } else if oi > i2 {
-                            assert(pre[i2].0 < pre[oi].0);
-                        }
-                    };
-                }
-            };
+            lemma_table_insert_at(pre, table@, lo as int, pos, val);
+            assert(table@ =~= pre.insert(lo as int, (pos, val)));
         }
         None
     }
@@ -1851,7 +1960,7 @@ proof fn lemma_groups_weight_update(
 }
 
 // ============================================================================
-// Exact 7-table holder reference counting (`holder_refs`) and `ghost_held`
+// Exact 7-table principal reference counting (`principal_refs`) and `ghost_held`
 // ============================================================================
 
 /// Weight function counting occurrences of `bid` in a `Seq<BlockId>`.
@@ -1984,8 +2093,8 @@ pub(crate) open spec fn f_copy_list_refs(bid: BlockId) -> spec_fn(Vec<Copy>) -> 
     |cs: Vec<Copy>| copy_list_refs(cs@, bid)
 }
 
-/// Total references to `bid` across all 7 holder tables (matching `blocks_scan`).
-pub(crate) open spec fn holder_refs_fields(
+/// Total references to `bid` across all 7 principal tables (matching `blocks_scan`).
+pub(crate) open spec fn principal_refs_fields(
     cache: Seq<Entry>,
     owners: Seq<Owner>,
     groups: Seq<Group>,
@@ -2076,8 +2185,8 @@ pub(crate) open spec fn held_dec(
 }
 
 /// Exact refcount conservation for one `bid`: live blocks satisfy `refs > 0` and
-/// `refs < u32::MAX ==> holder_refs + ghost_held == refs` (sticky `u32::MAX` saturation),
-/// while freed and out-of-bounds blocks satisfy `holder_refs + ghost_held == 0`.
+/// `refs < u32::MAX ==> principal_refs + ghost_held == refs` (sticky `u32::MAX` saturation),
+/// while freed and out-of-bounds blocks satisfy `principal_refs + ghost_held == 0`.
 pub(crate) open spec fn block_refs_ok_fields(
     blocks: Seq<Option<Block>>,
     ghost_held: spec_fn(BlockId) -> nat,
@@ -2090,7 +2199,7 @@ pub(crate) open spec fn block_refs_ok_fields(
     copies: Seq<Vec<Copy>>,
     bid: BlockId,
 ) -> bool {
-    let total = holder_refs_fields(cache, owners, groups, holds, borrows, placing, copies, bid)
+    let total = principal_refs_fields(cache, owners, groups, holds, borrows, placing, copies, bid)
         + held_at(ghost_held, bid);
     if (bid as int) < blocks.len() {
         match blocks[bid as int] {
@@ -2404,9 +2513,9 @@ pub(crate) open spec fn f_copy_list_slot_write_refs(bid: BlockId) -> spec_fn(Vec
     |cs: Vec<Copy>| copy_list_slot_write_refs(cs@, bid)
 }
 
-/// Decomposes total `cache`, `owners`, `groups`, and `copies` holder refcounts into their P1/P2
+/// Decomposes total `cache`, `owners`, `groups`, and `copies` principal refcounts into their P1/P2
 /// role sub-counts for `bid`.
-pub(crate) proof fn lemma_subcounts_from_holder_refs(
+pub(crate) proof fn lemma_subcounts_from_principal_refs(
     cache: Seq<Entry>,
     owners: Seq<Owner>,
     groups: Seq<Group>,
@@ -2830,6 +2939,363 @@ pub(crate) open spec fn owners_priv_valid_wf(
         }
 }
 
+/// [`owners_priv_valid_wf`] carries over when one owner's table at `class` is replaced by a sorted
+/// table that maps `pos` to `held` (a valid private block, or a shared one) and agrees with the
+/// previous table at every other position; all other owners and tables are unchanged.
+pub(crate) proof fn lemma_owners_priv_valid_wf_table(
+    pre: Seq<Owner>,
+    post: Seq<Owner>,
+    blocks: Seq<Option<Block>>,
+    oidx: int,
+    class: int,
+    pos: u32,
+    held: Held,
+)
+    requires
+        owners_priv_valid_wf(pre, blocks),
+        0 <= oidx < pre.len(),
+        0 <= class < pre[oidx].tables@.len(),
+        post =~= pre.update(oidx, post[oidx]),
+        post[oidx].tables@ =~= pre[oidx].tables@.update(class, post[oidx].tables@[class]),
+        table_sorted(post[oidx].tables@[class]@),
+        table_lookup_spec(post[oidx].tables@[class]@, pos) == Some(held),
+        forall|p: u32| p != pos ==> table_lookup_spec(post[oidx].tables@[class]@, p)
+            == table_lookup_spec(pre[oidx].tables@[class]@, p),
+        match held {
+            Held::Private(b) => (b as int) < blocks.len()
+                && blocks[b as int].is_some()
+                && blocks[b as int].unwrap().valid.nonempty_spec(),
+            Held::Shared(_) => true,
+        },
+    ensures
+        owners_priv_valid_wf(post, blocks),
+{
+    assert forall|oi: int, cls: int, j: int|
+        0 <= oi < post.len()
+            && 0 <= cls < (#[trigger] post[oi]).tables@.len()
+            && 0 <= j < (#[trigger] post[oi].tables@[cls])@.len()
+    implies match (#[trigger] post[oi].tables@[cls]@[j]).1 {
+        Held::Private(bid) => (bid as int) < blocks.len()
+            && blocks[bid as int].is_some()
+            && blocks[bid as int].unwrap().valid.nonempty_spec(),
+        Held::Shared(_) => true,
+    } by {
+        if oi == oidx && cls == class {
+            let tbl_s = post[oidx].tables@[class]@;
+            let pre_s = pre[oidx].tables@[class]@;
+            let pair = tbl_s[j];
+            // Sortedness makes `j` the unique index holding `pair.0`, so the lookup returns `pair.1`.
+            assert(table_lookup_spec(tbl_s, pair.0) == Some(pair.1)) by {
+                let idx_j = choose|m: int| 0 <= m < tbl_s.len() && tbl_s[m].0 == pair.0;
+                if idx_j < j {
+                    assert(tbl_s[idx_j].0 < tbl_s[j].0);
+                } else if j < idx_j {
+                    assert(tbl_s[j].0 < tbl_s[idx_j].0);
+                }
+            };
+            if pair.0 != pos {
+                assert(table_lookup_spec(pre_s, pair.0) == Some(pair.1));
+                let pj = choose|m: int| 0 <= m < pre_s.len() && pre_s[m].0 == pair.0;
+                assert(pre_s[pj].1 == pair.1);
+                assert(pre[oidx].tables@[class]@[pj] == pre_s[pj]);
+            }
+        } else if oi == oidx {
+            assert(post[oi].tables@[cls] == pre[oi].tables@[cls]);
+            assert(post[oi].tables@[cls]@[j] == pre[oi].tables@[cls]@[j]);
+        } else {
+            assert(post[oi] == pre[oi]);
+        }
+    };
+}
+
+/// Per-block owner sums after `owner_table_insert` puts `held` into owner `oidx`'s table `class`
+/// and displaces `prev`: each sum gains `held`'s contribution and loses `prev`'s, and slot
+/// references are unchanged.
+proof fn lemma_owner_table_insert_sums(
+    pre: Seq<Owner>,
+    post: Seq<Owner>,
+    oidx: int,
+    class: int,
+    held: Held,
+    prev: Option<Held>,
+)
+    requires
+        0 <= oidx < pre.len(),
+        0 <= class < pre[oidx].tables@.len(),
+        post =~= pre.update(oidx, post[oidx]),
+        post[oidx].tables@ =~= pre[oidx].tables@.update(class, post[oidx].tables@[class]),
+        post[oidx].slot == pre[oidx].slot,
+        forall|bid: BlockId|
+            owner_table_refs(post[oidx].tables@[class]@, bid)
+                + match prev { Some(h) if h.block_id_spec() == bid => 1nat, _ => 0nat }
+                == owner_table_refs(pre[oidx].tables@[class]@, bid)
+                    + (if held.block_id_spec() == bid { 1nat } else { 0nat }),
+        forall|bid: BlockId|
+            owner_table_priv_refs(post[oidx].tables@[class]@, bid)
+                + match prev { Some(Held::Private(b)) if b == bid => 1nat, _ => 0nat }
+                == owner_table_priv_refs(pre[oidx].tables@[class]@, bid)
+                    + match held { Held::Private(b) if b == bid => 1nat, _ => 0nat },
+        forall|bid: BlockId|
+            owner_table_shared_refs(post[oidx].tables@[class]@, bid)
+                + match prev { Some(Held::Shared(b)) if b == bid => 1nat, _ => 0nat }
+                == owner_table_shared_refs(pre[oidx].tables@[class]@, bid)
+                    + match held { Held::Shared(b) if b == bid => 1nat, _ => 0nat },
+    ensures
+        forall|b: BlockId|
+            #[trigger] seq_sum(post, f_owner_refs(b))
+                + match prev { Some(h) if h.block_id_spec() == b => 1nat, _ => 0nat }
+                == seq_sum(pre, f_owner_refs(b)) + (if held.block_id_spec() == b { 1nat } else { 0nat }),
+        forall|b: BlockId|
+            #[trigger] seq_sum(post, f_owner_slot_refs(b)) == seq_sum(pre, f_owner_slot_refs(b)),
+        forall|b: BlockId|
+            #[trigger] seq_sum(post, f_owner_priv_refs(b))
+                + match prev { Some(Held::Private(pb)) if pb == b => 1nat, _ => 0nat }
+                == seq_sum(pre, f_owner_priv_refs(b))
+                    + match held { Held::Private(hb) if hb == b => 1nat, _ => 0nat },
+        forall|b: BlockId|
+            #[trigger] seq_sum(post, f_owner_shared_refs(b))
+                + match prev { Some(Held::Shared(pb)) if pb == b => 1nat, _ => 0nat }
+                == seq_sum(pre, f_owner_shared_refs(b))
+                    + match held { Held::Shared(hb) if hb == b => 1nat, _ => 0nat },
+{
+    let pre_o = pre[oidx];
+    let post_o = post[oidx];
+    let tbl = post_o.tables@[class];
+    assert forall|b: BlockId|
+        #[trigger] seq_sum(post, f_owner_refs(b))
+            + match prev { Some(h) if h.block_id_spec() == b => 1nat, _ => 0nat }
+            == seq_sum(pre, f_owner_refs(b)) + (if held.block_id_spec() == b { 1nat } else { 0nat })
+    by {
+        lemma_seq_sum_update(pre_o.tables@, class, tbl, f_owner_table_refs(b));
+        lemma_seq_sum_update(pre, oidx, post_o, f_owner_refs(b));
+    };
+    assert forall|b: BlockId|
+        #[trigger] seq_sum(post, f_owner_slot_refs(b)) == seq_sum(pre, f_owner_slot_refs(b))
+    by {
+        lemma_seq_sum_update(pre, oidx, post_o, f_owner_slot_refs(b));
+    };
+    assert forall|b: BlockId|
+        #[trigger] seq_sum(post, f_owner_priv_refs(b))
+            + match prev { Some(Held::Private(pb)) if pb == b => 1nat, _ => 0nat }
+            == seq_sum(pre, f_owner_priv_refs(b))
+                + match held { Held::Private(hb) if hb == b => 1nat, _ => 0nat }
+    by {
+        lemma_seq_sum_update(pre_o.tables@, class, tbl, f_owner_table_priv_refs(b));
+        lemma_seq_sum_update(pre, oidx, post_o, f_owner_priv_refs(b));
+    };
+    assert forall|b: BlockId|
+        #[trigger] seq_sum(post, f_owner_shared_refs(b))
+            + match prev { Some(Held::Shared(pb)) if pb == b => 1nat, _ => 0nat }
+            == seq_sum(pre, f_owner_shared_refs(b))
+                + match held { Held::Shared(hb) if hb == b => 1nat, _ => 0nat }
+    by {
+        lemma_seq_sum_update(pre_o.tables@, class, tbl, f_owner_table_shared_refs(b));
+        lemma_seq_sum_update(pre, oidx, post_o, f_owner_shared_refs(b));
+    };
+}
+
+/// Replacing one owner table entry keeps every pending commit's private placement intact: after
+/// `owner_table_insert` puts `held` at `(owner oidx, class, pos)` and displaces `prev`, every
+/// deferred commit still names a private placement that exists ([`deferred_commits_wf`]), and
+/// every placement a pending commit relies on survives ([`keeps_pending_commits`]).
+///
+/// A commit-tracked block has no free private token, so `held` never names it; the only placement
+/// that changes is `pos`, and a commit-tracked block displaced from there has no private
+/// reference left, which makes [`owner_priv_at_ok`] hold vacuously.
+proof fn lemma_owner_table_insert_commits(
+    pre: BufferPool,
+    post: BufferPool,
+    oidx: int,
+    class: u8,
+    pos: u32,
+    held: Held,
+    prev: Option<Held>,
+)
+    requires
+        pre.inv(),
+        0 <= oidx < pre.owners.keys_spec().len(),
+        (class as int) < pre.owners.vals_spec()[oidx].tables@.len(),
+        match held {
+            Held::Private(b) => held_at(pre.ghost_priv@, b) >= 1,
+            Held::Shared(_) => true,
+        },
+        post.owners.vals_spec() =~= pre.owners.vals_spec().update(oidx, post.owners.vals_spec()[oidx]),
+        post.owners.map_view() =~= pre.owners.map_view().insert(
+            pre.owners.keys_spec()[oidx],
+            post.owners.vals_spec()[oidx],
+        ),
+        pre.owners.map_view()[pre.owners.keys_spec()[oidx]] == pre.owners.vals_spec()[oidx],
+        post.owners.vals_spec()[oidx].tables@ =~= pre.owners.vals_spec()[oidx].tables@.update(
+            class as int,
+            post.owners.vals_spec()[oidx].tables@[class as int],
+        ),
+        prev == table_lookup_spec(pre.owners.vals_spec()[oidx].tables@[class as int]@, pos),
+        forall|p: u32| p != pos ==> table_lookup_spec(post.owners.vals_spec()[oidx].tables@[class as int]@, p)
+            == table_lookup_spec(pre.owners.vals_spec()[oidx].tables@[class as int]@, p),
+        forall|b: BlockId|
+            #[trigger] seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b))
+                + match prev { Some(Held::Private(pb)) if pb == b => 1nat, _ => 0nat }
+                == seq_sum(pre.owners.vals_spec(), f_owner_priv_refs(b))
+                    + match held { Held::Private(hb) if hb == b => 1nat, _ => 0nat },
+        post.groups == pre.groups,
+        post.cache == pre.cache,
+        post.holds == pre.holds,
+        post.copies == pre.copies,
+        post.blocks@ == pre.blocks@,
+        post.ghost_commit@ == pre.ghost_commit@,
+    ensures
+        deferred_commits_wf(post.groups.vals_spec(), post.owners.vals_spec(), post.owners.map_view(), post.blocks@),
+        keeps_pending_commits(pre, post),
+{
+    let pre_owners = pre.owners.vals_spec();
+    let pre_owners_map = pre.owners.map_view();
+    let okey = pre.owners.keys_spec()[oidx];
+    let pre_tbl = pre_owners[oidx].tables@[class as int]@;
+
+    // A placement of a commit-tracked block `b2` still exists in `post` whenever it existed in
+    // `pre` and `post` still holds a private reference to `b2`.
+    assert forall|c: ClientId, o: OwnerId, cls: u8, a: u32, b2: BlockId|
+        #![trigger owner_priv_at_ok(post.owners.vals_spec(), post.owners.map_view(), c, o, cls, a, b2)]
+        held_at(pre.ghost_commit@, b2) >= 1
+            && owner_priv_at_ok(pre_owners, pre_owners_map, c, o, cls, a, b2)
+    implies owner_priv_at_ok(post.owners.vals_spec(), post.owners.map_view(), c, o, cls, a, b2) by {
+        if seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+            // `b2` is commit-tracked, so it has no free private token: `held` cannot name it.
+            assert(block_roles_ok_fields(
+                pre.cache.vals_spec(),
+                pre_owners,
+                pre.groups.vals_spec(),
+                pre.holds.vals_spec(),
+                pre.copies.vals_spec(),
+                pre.ghost_held@,
+                pre.ghost_priv@,
+                pre.ghost_commit@,
+                b2,
+            ));
+            assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) > 0);
+            if (c, o) == okey && cls == class && a == pos {
+                assert(table_lookup_spec(pre_tbl, pos) == Some(Held::Private(b2)));
+                assert(prev == Some(Held::Private(b2)));
+                assert(seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
+            }
+        }
+    };
+
+    assert forall|gi: int, di: int|
+        0 <= gi < post.groups.vals_spec().len()
+            && 0 <= di < (#[trigger] post.groups.vals_spec()[gi]).deferred@.len()
+    implies deferred_item_wf(
+        post.owners.vals_spec(),
+        post.owners.map_view(),
+        post.blocks@,
+        (#[trigger] post.groups.vals_spec()[gi].deferred@[di]).1,
+    ) by {
+        let d = post.groups.vals_spec()[gi].deferred@[di].1;
+        assert(deferred_item_wf(pre_owners, pre_owners_map, pre.blocks@, d));
+        match d {
+            Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
+                if seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
+                    // A deferred commit of `b2` is itself a commit reference to `b2`.
+                    assert(block_roles_ok_fields(
+                        pre.cache.vals_spec(),
+                        pre_owners,
+                        pre.groups.vals_spec(),
+                        pre.holds.vals_spec(),
+                        pre.copies.vals_spec(),
+                        pre.ghost_held@,
+                        pre.ghost_priv@,
+                        pre.ghost_commit@,
+                        b2,
+                    ));
+                    lemma_seq_sum_at(pre.groups.vals_spec()[gi].deferred@, di, f_deferred_pair_commit_refs(b2));
+                    lemma_seq_sum_at(pre.groups.vals_spec(), gi, f_group_commit_refs(b2));
+                    assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) > 0);
+                    if (queue.0, oid) == okey && c2 == class && at2 == pos {
+                        assert(table_lookup_spec(pre_tbl, pos) == Some(Held::Private(b2)));
+                        assert(prev == Some(Held::Private(b2)));
+                        assert(seq_sum(post.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+}
+
+/// [`slot_copies_wf`] carries over when the owner at `key` is replaced by one with the same slot.
+pub(crate) proof fn lemma_slot_copies_wf_same_slot(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    pre: Map<(ClientId, OwnerId), Owner>,
+    post: Map<(ClientId, OwnerId), Owner>,
+    key: (ClientId, OwnerId),
+    owner: Owner,
+)
+    requires
+        slot_copies_wf(copies, pre),
+        pre.dom().contains(key),
+        post =~= pre.insert(key, owner),
+        owner.slot == pre[key].slot,
+    ensures
+        slot_copies_wf(copies, post),
+{
+    assert forall|task: (QueueId, RequestId), ci: int|
+        copies.dom().contains(task) && 0 <= ci < (#[trigger] copies[task])@.len()
+    implies {
+        let cp = (#[trigger] copies[task]@[ci]);
+        match cp.to {
+            Target::Slot { owner: ow } => {
+                &&& !cp.fill
+                &&& forall|c2: ClientId, o2: OwnerId|
+                    #![trigger post[(c2, o2)]]
+                    post.dom().contains((c2, o2)) && post[(c2, o2)].slot == cp.write
+                        ==> c2 == task.0.0 && o2 == ow
+            }
+            _ => true,
+        }
+    } by {
+        let cp = copies[task]@[ci];
+        match cp.to {
+            Target::Slot { owner: ow } => {
+                assert forall|c2: ClientId, o2: OwnerId|
+                    #![trigger post[(c2, o2)]]
+                    post.dom().contains((c2, o2)) && post[(c2, o2)].slot == cp.write
+                implies c2 == task.0.0 && o2 == ow by {
+                    assert(pre[(c2, o2)].slot == cp.write);
+                };
+            }
+            _ => {}
+        }
+    };
+}
+
+/// [`owners_priv_valid_wf`] carries over to any owner sequence whose every owner is one of
+/// `pre`'s (a removal or a swap-removal of an owner).
+pub(crate) proof fn lemma_owners_priv_valid_wf_sub(
+    pre: Seq<Owner>,
+    post: Seq<Owner>,
+    blocks: Seq<Option<Block>>,
+)
+    requires
+        owners_priv_valid_wf(pre, blocks),
+        forall|i: int| 0 <= i < post.len() ==> exists|k: int| 0 <= k < pre.len() && #[trigger] post[i] == pre[k],
+    ensures
+        owners_priv_valid_wf(post, blocks),
+{
+    assert forall|oi: int, cls: int, j: int|
+        0 <= oi < post.len()
+            && 0 <= cls < (#[trigger] post[oi]).tables@.len()
+            && 0 <= j < (#[trigger] post[oi].tables@[cls])@.len()
+    implies match (#[trigger] post[oi].tables@[cls]@[j]).1 {
+        Held::Private(bid) => (bid as int) < blocks.len()
+            && blocks[bid as int].is_some()
+            && blocks[bid as int].unwrap().valid.nonempty_spec(),
+        Held::Shared(_) => true,
+    } by {
+        let k = choose|k: int| 0 <= k < pre.len() && post[oi] == pre[k];
+        assert(pre[k].tables@[cls]@[j] == post[oi].tables@[cls]@[j]);
+    };
+}
+
 /// Every `Clone`/`Load` copy carries a non-empty destination memory bitmask, every non-fill `Load`
 /// copy target has backing storage, and every `Import` copy target has non-empty validity.
 pub(crate) open spec fn copies_valid_mem_wf(
@@ -2869,7 +3335,7 @@ pub(crate) open spec fn memories_indices_wf(
 }
 
 /// Proves exact refcount balance and role exclusivity after `share_commit_swap`.
-#[verifier::rlimit(25)]
+#[verifier::spinoff_prover]
 proof fn lemma_share_swap_refs_and_roles(
     blocks: Seq<Option<Block>>,
     pre_cache: Seq<Entry>,
@@ -3006,7 +3472,7 @@ proof fn lemma_share_swap_refs_and_roles(
 }
 
 /// Proves cache/copy/deferred/slot/owner-validity well-formedness after `share_commit_swap`.
-#[verifier::rlimit(25)]
+#[verifier::spinoff_prover]
 proof fn lemma_share_swap_wf(
     blocks: Seq<Option<Block>>,
     pre_cache: Seq<Entry>,
@@ -3439,7 +3905,7 @@ pub(crate) proof fn lemma_blocks_meta_preserves_roles_inv(
     };
 }
 
-/// Clearing a block slot `id` whose 7-table `holder_refs` is 0 preserves all block-dependent
+/// Clearing a block slot `id` whose 7-table `principal_refs` is 0 preserves all block-dependent
 /// role invariants.
 pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
     old_blocks: Seq<Option<Block>>,
@@ -3459,7 +3925,7 @@ pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
         deferred_commits_wf(groups, owners_vals, owners_map, old_blocks),
         owners_priv_valid_wf(owners_vals, old_blocks),
         copies_valid_mem_wf(copies, old_blocks),
-        holder_refs_fields(cache, owners_vals, groups, holds, borrows, placing, copies, id) == 0,
+        principal_refs_fields(cache, owners_vals, groups, holds, borrows, placing, copies, id) == 0,
         new_blocks.len() == old_blocks.len(),
         forall|bid: int| 0 <= bid < old_blocks.len() && bid != id as int ==>
             new_blocks[bid] == old_blocks[bid],
@@ -3567,6 +4033,79 @@ pub(crate) proof fn lemma_reclaim_last_preserves_roles_inv(
     };
 }
 
+/// Reference-count half of removing one single-reference cache copy of `id` (the device copy at
+/// `dev_at`, or the host copy when `dev_at` is `None`), possibly dropping the emptied entry by
+/// swap-removal: the cache's reference moves into `post_gh`, so every block's
+/// [`block_refs_ok_fields`] balance still holds.
+pub(crate) proof fn lemma_cache_remove_single_ref_refs(
+    blocks: Seq<Option<Block>>,
+    pre_cache: Seq<Entry>,
+    mid_cache: Seq<Entry>,
+    post_cache: Seq<Entry>,
+    cidx: int,
+    pre_entry: Entry,
+    new_entry: Entry,
+    dev_at: Option<int>,
+    empty: bool,
+    owners: Seq<Owner>,
+    groups: Seq<Group>,
+    holds: Seq<Vec<BlockId>>,
+    borrows: Seq<Vec<BlockId>>,
+    placing: Seq<Placing>,
+    copies: Seq<Vec<Copy>>,
+    pre_gh: spec_fn(BlockId) -> nat,
+    post_gh: spec_fn(BlockId) -> nat,
+    id: BlockId,
+)
+    requires
+        forall|b: BlockId| #[trigger] block_refs_ok_fields(
+            blocks, pre_gh, pre_cache, owners, groups, holds, borrows, placing, copies, b),
+        0 <= cidx < pre_cache.len(),
+        pre_entry == pre_cache[cidx],
+        match dev_at {
+            Some(at) => 0 <= at < pre_entry.device@.len()
+                && pre_entry.device@[at].0 == id
+                && new_entry.device@ =~= pre_entry.device@.remove(at)
+                && new_entry.host == pre_entry.host,
+            None => (exists|m: Option<u64>, t: Encoding| pre_entry.host == Some((id, m, t)))
+                && new_entry.device@ =~= pre_entry.device@
+                && new_entry.host.is_none(),
+        },
+        mid_cache =~= pre_cache.update(cidx, new_entry),
+        empty ==> (
+            new_entry.device@.len() == 0
+                && new_entry.host.is_none()
+                && post_cache =~= if cidx == mid_cache.len() - 1 {
+                    mid_cache.drop_last()
+                } else {
+                    mid_cache.update(cidx, mid_cache.last()).drop_last()
+                }
+        ),
+        !empty ==> post_cache =~= mid_cache,
+        post_gh == held_inc(pre_gh, id, 1),
+    ensures
+        forall|b: BlockId| #[trigger] block_refs_ok_fields(
+            blocks, post_gh, post_cache, owners, groups, holds, borrows, placing, copies, b),
+{
+    assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+        blocks, post_gh, post_cache, owners, groups, holds, borrows, placing, copies, b)
+    by {
+        assert(block_refs_ok_fields(blocks, pre_gh, pre_cache, owners, groups, holds, borrows, placing, copies, b));
+        match dev_at {
+            Some(at) => {
+                lemma_seq_sum_remove(pre_entry.device@, at, f_device_refs(b));
+            }
+            None => {}
+        }
+        assert(entry_refs(pre_entry, b) == entry_refs(new_entry, b) + (if b == id { 1nat } else { 0nat }));
+        lemma_seq_sum_update(pre_cache, cidx, new_entry, f_entry_refs(b));
+        if empty {
+            assert(entry_refs(new_entry, b) == 0);
+            lemma_seq_sum_swap_remove(mid_cache, cidx, f_entry_refs(b));
+        }
+    };
+}
+
 /// Removing a single cache entry for a block with `refs == 1` preserves `roles_ok_fields`,
 /// `cache_entries_wf`, and `fill_copies_cache_wf` (shared by `uncache_closed` and `cache_evict_at`).
 pub(crate) proof fn lemma_cache_remove_single_ref_preserves_roles_inv(
@@ -3642,7 +4181,7 @@ pub(crate) proof fn lemma_cache_remove_single_ref_preserves_roles_inv(
         None => {}
     }
     lemma_seq_sum_at(pre_cache, cidx, f_entry_refs(id));
-    lemma_subcounts_from_holder_refs(pre_cache, owners, groups, copies, id);
+    lemma_subcounts_from_principal_refs(pre_cache, owners, groups, copies, id);
     assert(seq_sum(owners, f_owner_refs(id)) == 0);
     assert(seq_sum(holds, f_vec_bid_refs(id)) == 0);
     assert(seq_sum(copies, f_copy_list_refs(id)) == 0);
@@ -4017,9 +4556,9 @@ impl BufferPool {
         &&& self.asked.wf()
     }
 
-    /// Exact 7-table holder reference count for `bid`.
-    pub open(crate) spec fn holder_refs(&self, bid: BlockId) -> nat {
-        holder_refs_fields(
+    /// Exact 7-table principal reference count for `bid`.
+    pub open(crate) spec fn principal_refs(&self, bid: BlockId) -> nat {
+        principal_refs_fields(
             self.cache.vals_spec(),
             self.owners.vals_spec(),
             self.groups.vals_spec(),
@@ -4093,12 +4632,12 @@ impl BufferPool {
         &&& ghost_held_empty_map(self.ghost_commit@)
     }
 
-    /// Helper lemma: any `bid` with `holder_refs(bid) + held_at(ghost_held, bid) > 0` is a live
+    /// Helper lemma: any `bid` with `principal_refs(bid) + held_at(ghost_held, bid) > 0` is a live
     /// arena block.
     pub(crate) proof fn lemma_held_is_live(&self, bid: BlockId)
         requires
             self.refs_balanced(),
-            self.holder_refs(bid) + held_at(self.ghost_held@, bid) > 0,
+            self.principal_refs(bid) + held_at(self.ghost_held@, bid) > 0,
         ensures
             (bid as int) < self.blocks@.len(),
             self.blocks@[bid as int].is_some(),
@@ -5583,7 +6122,7 @@ impl BufferPool {
                             self.copies.vals_spec(),
                             id,
                         ));
-                        lemma_subcounts_from_holder_refs(
+                        lemma_subcounts_from_principal_refs(
                             self.cache.vals_spec(),
                             self.owners.vals_spec(),
                             self.groups.vals_spec(),
@@ -5859,6 +6398,7 @@ impl BufferPool {
     }
 
     /// Takes `size` contiguous units from `region` and appends that run to existing arena block `id`.
+    #[verifier::spinoff_prover]
     pub(crate) fn take_and_append_run(&mut self, id: BlockId, region: u8, size: u32) -> (ok: bool)
         requires
             old(self).inv(),
@@ -6280,7 +6820,7 @@ impl BufferPool {
             ));
             assert(held_at(pre_gh, id) >= 1);
             assert(pre_blocks[id as int].is_some() && pre_blocks[id as int].unwrap().refs == 1);
-            assert(self.holder_refs(id) == 0 && held_at(pre_gh, id) == 1);
+            assert(self.principal_refs(id) == 0 && held_at(pre_gh, id) == 1);
         }
         let mut taken: Option<Block> = None;
         self.blocks.set_and_swap(id, &mut taken);
@@ -6566,7 +7106,7 @@ impl BufferPool {
     /// left is the cache (its count of references is 1 and a cache entry names it): the copy
     /// leaves its entry, the entry goes with its last copy, and the block names no key. Returns
     /// whether it did; the caller then drops the block's last reference. Nothing else changes.
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     fn uncache_closed(&mut self, id: BlockId) -> (res: bool)
         requires
             old(self).inv(),
@@ -8033,7 +8573,7 @@ impl BufferPool {
     /// entry. Transfers 1 reference of `held.block_id()` from `ghost_held` into `self.owners` (and
     /// 1 private token from `ghost_priv` when `held` is `Held::Private`), moving any displaced
     /// `prev.block_id()`'s reference into `ghost_held`.
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     pub(crate) fn owner_table_insert(
         &mut self,
         oidx: usize,
@@ -8116,6 +8656,9 @@ impl BufferPool {
                 }
                 Held::Shared(_) => {}
             }
+            assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
+            assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+            lemma_owner_table_insert_sums(pre_owners, self.owners.vals_spec(), oidx as int, class as int, held, prev);
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.blocks@,
                 self.ghost_held@,
@@ -8140,45 +8683,6 @@ impl BufferPool {
                     self.copies.vals_spec(),
                     b,
                 ));
-                assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-                lemma_seq_sum_update(
-                    pre_owner.tables@,
-                    class as int,
-                    new_owner.tables@[class as int],
-                    f_owner_table_refs(b),
-                );
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
-                lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_refs(b));
-            };
-            assert forall|b: BlockId|
-                seq_sum(self.owners.vals_spec(), f_owner_slot_refs(b))
-                    == seq_sum(pre_owners, f_owner_slot_refs(b))
-                && seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b))
-                    + match prev { Some(Held::Private(pb)) if pb == b => 1nat, _ => 0nat }
-                    == seq_sum(pre_owners, f_owner_priv_refs(b))
-                        + match held { Held::Private(hb) if hb == b => 1nat, _ => 0nat }
-                && seq_sum(self.owners.vals_spec(), f_owner_shared_refs(b))
-                    + match prev { Some(Held::Shared(pb)) if pb == b => 1nat, _ => 0nat }
-                    == seq_sum(pre_owners, f_owner_shared_refs(b))
-                        + match held { Held::Shared(hb) if hb == b => 1nat, _ => 0nat }
-            by {
-                assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
-                assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
-                lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_slot_refs(b));
-                lemma_seq_sum_update(
-                    pre_owner.tables@,
-                    class as int,
-                    new_owner.tables@[class as int],
-                    f_owner_table_priv_refs(b),
-                );
-                lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_priv_refs(b));
-                lemma_seq_sum_update(
-                    pre_owner.tables@,
-                    class as int,
-                    new_owner.tables@[class as int],
-                    f_owner_table_shared_refs(b),
-                );
-                lemma_seq_sum_update(pre_owners, oidx as int, new_owner, f_owner_shared_refs(b));
             };
             assert(roles_ok_fields(
                 self.cache.vals_spec(),
@@ -8233,170 +8737,24 @@ impl BufferPool {
                 old(self).owners.lemma_map_view_at(oidx as int);
             };
             assert(owner_tables_wf(self.owners.map_view()));
-            assert(deferred_commits_wf(
-                self.groups.vals_spec(),
-                self.owners.vals_spec(),
+            lemma_owner_table_insert_commits(*old(self), *self, oidx as int, class, pos, held, prev);
+            lemma_slot_copies_wf_same_slot(
+                self.copies.map_view(),
+                pre_owners_map,
                 self.owners.map_view(),
+                okey,
+                new_owner,
+            );
+            assert(pre_owners[oidx as int] == pre_owner);
+            lemma_owners_priv_valid_wf_table(
+                pre_owners,
+                self.owners.vals_spec(),
                 self.blocks@,
-            )) by {
-                assert forall|gi: int, di: int|
-                    0 <= gi < self.groups.vals_spec().len()
-                        && 0 <= di < (#[trigger] self.groups.vals_spec()[gi]).deferred@.len()
-                implies deferred_item_wf(
-                    self.owners.vals_spec(),
-                    self.owners.map_view(),
-                    self.blocks@,
-                    (#[trigger] self.groups.vals_spec()[gi].deferred@[di]).1,
-                ) by {
-                    let d = self.groups.vals_spec()[gi].deferred@[di].1;
-                    assert(deferred_item_wf(pre_owners, pre_owners_map, self.blocks@, d));
-                    match d {
-                        Deferred::Commit { queue, owner: oid, class: c2, at: at2, block: b2, .. } => {
-                            if seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
-                                assert(block_roles_ok_fields(
-                                    self.cache.vals_spec(),
-                                    pre_owners,
-                                    self.groups.vals_spec(),
-                                    self.holds.vals_spec(),
-                                    self.copies.vals_spec(),
-                                    pre_gh,
-                                    pre_gp,
-                                    self.ghost_commit@,
-                                    b2,
-                                ));
-                                lemma_seq_sum_at(
-                                    self.groups.vals_spec()[gi].deferred@,
-                                    di,
-                                    f_deferred_pair_commit_refs(b2),
-                                );
-                                lemma_seq_sum_at(
-                                    self.groups.vals_spec(),
-                                    gi,
-                                    f_group_commit_refs(b2),
-                                );
-                                // `b2` has `dc >= 1`, so `pre_gp(b2) == 0`, hence `held != Held::Private(b2)`.
-                                assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) > 0);
-                                if (queue.0, oid) == okey && c2 == class && at2 == pos {
-                                    assert(table_lookup_spec(pre_owner.tables@[class as int]@, pos) == Some(Held::Private(b2)));
-                                    assert(prev == Some(Held::Private(b2)));
-                                    assert(seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                };
-            };
-            assert(keeps_pending_commits(*old(self), *self)) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
-                assert(pre_owners_map[okey] == pre_owner) by {
-                    old(self).owners.lemma_map_view_at(oidx as int);
-                };
-                assert forall|c: ClientId, o: OwnerId, cls: u8, a: u32, b2: BlockId|
-                    #![trigger owner_priv_at_ok(self.owners.vals_spec(), self.owners.map_view(), c, o, cls, a, b2)]
-                    held_at(self.ghost_commit@, b2) >= 1
-                        && owner_priv_at_ok(pre_owners, pre_owners_map, c, o, cls, a, b2)
-                implies owner_priv_at_ok(self.owners.vals_spec(), self.owners.map_view(), c, o, cls, a, b2) by {
-                    if seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b2)) > 0 {
-                        assert(block_roles_ok_fields(
-                            self.cache.vals_spec(),
-                            pre_owners,
-                            self.groups.vals_spec(),
-                            self.holds.vals_spec(),
-                            self.copies.vals_spec(),
-                            pre_gh,
-                            pre_gp,
-                            self.ghost_commit@,
-                            b2,
-                        ));
-                        assert(seq_sum(pre_owners, f_owner_priv_refs(b2)) > 0);
-                        if (c, o) == okey && cls == class && a == pos {
-                            assert(table_lookup_spec(pre_owner.tables@[class as int]@, pos) == Some(Held::Private(b2)));
-                            assert(prev == Some(Held::Private(b2)));
-                            assert(seq_sum(self.owners.vals_spec(), f_owner_priv_refs(b2)) == 0);
-                        }
-                    }
-                };
-            };
-            assert(slot_copies_wf(self.copies.map_view(), self.owners.map_view())) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
-                assert(pre_owners_map[okey] == pre_owner) by {
-                    old(self).owners.lemma_map_view_at(oidx as int);
-                };
-                assert forall|task: (QueueId, RequestId), ci: int|
-                    self.copies.dom_spec().contains(task)
-                        && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
-                implies {
-                    let cp = (#[trigger] self.copies.map_view()[task]@[ci]);
-                    match cp.to {
-                        Target::Slot { owner: ow } => {
-                            &&& !cp.fill
-                            &&& forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
-                                    ==> c2 == task.0.0 && o2 == ow
-                        }
-                        _ => true,
-                    }
-                } by {
-                    let cp = self.copies.map_view()[task]@[ci];
-                    match cp.to {
-                        Target::Slot { owner: ow } => {
-                            assert forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
-                            implies c2 == task.0.0 && o2 == ow by {
-                                assert(pre_owners_map[(c2, o2)].slot == cp.write);
-                            };
-                        }
-                        _ => {}
-                    }
-                };
-            };
-            assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
-                assert forall|oi: int, cls: int, j: int|
-                    0 <= oi < self.owners.vals_spec().len()
-                        && 0 <= cls < (#[trigger] self.owners.vals_spec()[oi]).tables@.len()
-                        && 0 <= j < (#[trigger] self.owners.vals_spec()[oi].tables@[cls])@.len()
-                implies match (#[trigger] self.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
-                    Held::Private(bid) => (bid as int) < self.blocks@.len()
-                        && self.blocks@[bid as int].is_some()
-                        && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
-                    Held::Shared(_) => true,
-                } by {
-                    if oi == oidx as int && cls == class as int {
-                        let pair = new_owner.tables@[class as int]@[j];
-                        assert(table_lookup_spec(new_owner.tables@[class as int]@, pair.0) == Some(pair.1)) by {
-                            let tbl_s = new_owner.tables@[class as int]@;
-                            let k = pair.0;
-                            assert(table_sorted(tbl_s));
-                            assert(tbl_s[j] == pair);
-                            let idx_j = choose|m: int| 0 <= m < tbl_s.len() && tbl_s[m].0 == k;
-                            if idx_j < j {
-                                assert(tbl_s[idx_j].0 < tbl_s[j].0);
-                            } else if j < idx_j {
-                                assert(tbl_s[j].0 < tbl_s[idx_j].0);
-                            }
-                        };
-                        if pair.0 == pos {
-                            assert(pair.1 == held);
-                        } else {
-                            assert(table_lookup_spec(pre_owner.tables@[class as int]@, pair.0) == Some(pair.1));
-                            let pj = choose|m: int|
-                                0 <= m < pre_owner.tables@[class as int]@.len()
-                                    && pre_owner.tables@[class as int]@[m].0 == pair.0;
-                            assert(pre_owner.tables@[class as int]@[pj].1 == pair.1);
-                            assert(pre_owners[oidx as int] == pre_owner);
-                        }
-                    } else if oi == oidx as int {
-                        assert(self.owners.vals_spec()[oi].tables@[cls]@ == pre_owners[oi].tables@[cls]@);
-                    } else {
-                        assert(self.owners.vals_spec()[oi] == pre_owners[oi]);
-                    }
-                };
-            };
+                oidx as int,
+                class as int,
+                pos,
+                held,
+            );
         }
         prev
     }
@@ -8886,22 +9244,17 @@ impl BufferPool {
                     };
                 };
                 assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
-                    assert forall|oi: int, cls: int, j: int|
-                        0 <= oi < self.owners.vals_spec().len()
-                            && 0 <= cls < (#[trigger] self.owners.vals_spec()[oi]).tables@.len()
-                            && 0 <= j < (#[trigger] self.owners.vals_spec()[oi].tables@[cls])@.len()
-                    implies match (#[trigger] self.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
-                        Held::Private(bid) => (bid as int) < self.blocks@.len()
-                            && self.blocks@[bid as int].is_some()
-                            && self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
-                        Held::Shared(_) => true,
-                    } by {
-                        if oi == idx && idx < pre_owners.len() - 1 {
-                            assert(self.owners.vals_spec()[oi] == pre_owners[pre_owners.len() - 1]);
+                    let post = self.owners.vals_spec();
+                    assert forall|i: int| 0 <= i < post.len()
+                        implies exists|k: int| 0 <= k < pre_owners.len() && #[trigger] post[i] == pre_owners[k]
+                    by {
+                        if i == idx && idx < pre_owners.len() - 1 {
+                            assert(post[i] == pre_owners[pre_owners.len() - 1]);
                         } else {
-                            assert(self.owners.vals_spec()[oi] == pre_owners[oi]);
+                            assert(post[i] == pre_owners[i]);
                         }
                     };
+                    lemma_owners_priv_valid_wf_sub(pre_owners, post, self.blocks@);
                 };
             }
         }
@@ -12313,7 +12666,7 @@ impl BufferPool {
 
     /// Removes one device or host block (whose `refs == 1`) from `self.cache` at `cidx`, removing
     /// the cache entry if empty, and transfers its 1 reference into `self.ghost_held`.
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     fn cache_evict_at(&mut self, cidx: usize, dev_at: Option<usize>) -> (res: Option<BlockId>)
         requires
             old(self).inv(),
@@ -12383,44 +12736,6 @@ impl BufferPool {
         }
         proof {
             self.ghost_held = Ghost(held_inc(pre_gh, left, 1));
-            assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                b,
-            ) by {
-                assert(block_refs_ok_fields(
-                    self.blocks@,
-                    pre_gh,
-                    pre_cache,
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    b,
-                ));
-                match dev_at {
-                    Some(at) => {
-                        lemma_seq_sum_remove(pre_entry.device@, at as int, f_device_refs(b));
-                    }
-                    None => {}
-                }
-                assert(entry_refs(pre_entry, b) == entry_refs(new_entry, b) + (if b == left { 1nat } else { 0nat }));
-                assert(mid_cache =~= pre_cache.update(cidx as int, new_entry));
-                lemma_seq_sum_update(pre_cache, cidx as int, new_entry, f_entry_refs(b));
-                if empty {
-                    assert(entry_refs(new_entry, b) == 0);
-                    lemma_seq_sum_swap_remove(mid_cache, cidx as int, f_entry_refs(b));
-                }
-            };
             let ghost dev_at_int: Option<int> = match dev_at {
                 Some(at) => Some(at as int),
                 None => None,
@@ -12432,6 +12747,26 @@ impl BufferPool {
                 };
                 assert(pre_entry.host == Some((left, hm, he)));
             }
+            lemma_cache_remove_single_ref_refs(
+                self.blocks@,
+                pre_cache,
+                mid_cache,
+                self.cache.vals_spec(),
+                cidx as int,
+                pre_entry,
+                new_entry,
+                dev_at_int,
+                empty,
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                pre_gh,
+                self.ghost_held@,
+                left,
+            );
             assert(block_roles_ok_fields(
                 pre_cache,
                 self.owners.vals_spec(),
@@ -12727,7 +13062,7 @@ impl BufferPool {
         None
     }
 
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     fn pin(&mut self, queue: QueueId, owner: OwnerId, class: u8, at: u32, keys: &[Key]) -> Taken
         requires
             old(self).inv(),
@@ -13199,7 +13534,7 @@ impl BufferPool {
         }))
     }
 
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     fn release(
         &mut self,
         queue: QueueId,
@@ -15191,7 +15526,7 @@ impl BufferPool {
 
     /// A commit takes effect: the private block becomes shared under its key.
     /// Consumes the commit's 1 reference to `block` from `ghost_held` and 1 token from `ghost_commit`.
-    #[verifier::rlimit(45)]
+    #[verifier::spinoff_prover]
     #[allow(clippy::too_many_arguments)]
     fn share(
         &mut self,
@@ -15341,7 +15676,7 @@ impl BufferPool {
 
     /// Atomically transitions `block` from waiting-commit private to device-cached shared in
     /// `self.cache[cidx]` and (when `match_oidx` is `Some`) in `(client, owner)`'s `class` table.
-    #[verifier::rlimit(25)]
+    #[verifier::spinoff_prover]
     #[allow(clippy::too_many_arguments, unused_variables)]
     fn share_commit_swap(
         &mut self,
