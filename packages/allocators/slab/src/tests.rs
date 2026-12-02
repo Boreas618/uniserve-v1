@@ -240,6 +240,72 @@ fn migrating_empties_the_window_that_holds_the_fewest_live_bytes() {
     assert_eq!(base.run(|| slabs.allocate(&state)), [Some(SLAB)]);
 }
 
+/// A page whose bytes its alignment does not divide takes a slot of its bytes rounded up to the
+/// alignment, and a migration names it by the bytes the base holds it with, which the base
+/// requires of a move: the index ring state of a multi-token-prediction layer, 8 keys of 128
+/// BF16 values (2,048 bytes) and their 8 × 4 I32 positions padded to 256 bytes, read at 2,048.
+#[test]
+fn a_migration_names_each_page_by_the_bytes_it_was_placed_with() {
+    let mut base = base(4);
+    let mut slabs = Slabs::new(64);
+    let ring = 2 * KIB + 256;
+    let ring_demand = Demand {
+        align: 2 * KIB,
+        ..demand(1, 0, ring, 64)
+    };
+    let fill: Vec<Demand> = (0..4 * 512).map(|_| ring_demand.clone()).collect();
+    let pages: Vec<Page> = base
+        .run(|| slabs.allocate(&fill))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.unwrap(),
+            bytes: ring,
+        })
+        .collect();
+    assert!(
+        pages.iter().all(|page| page.offset.is_multiple_of(2 * KIB)),
+        "every page lies at its alignment"
+    );
+
+    // Slab 1 keeps three pages and slab 2 has room for them.
+    let by_slab = |slab: u64| -> Vec<Page> {
+        pages
+            .iter()
+            .copied()
+            .filter(|page| page.offset / SLAB == slab)
+            .collect()
+    };
+    let leaving: Vec<Page> = by_slab(1)[3..]
+        .iter()
+        .chain(&by_slab(2)[..8])
+        .copied()
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+
+    let state = [demand(2, 1, 2 * MIB, 64)];
+    assert_eq!(base.run(|| slabs.allocate(&state)), [None]);
+    let moves = base.run(|| slabs.migrate(&state));
+
+    let sources: Vec<Page> = moves.iter().map(|planned| planned.page).collect();
+    assert_eq!(sources, by_slab(1)[..3]);
+    for planned in &moves {
+        let Location::Page(to) = &planned.to else {
+            panic!("a move within the arena");
+        };
+        assert_eq!(to.bytes, ring, "the destination holds the page's bytes");
+        assert_eq!(
+            to.offset / SLAB,
+            2,
+            "the destination is a vacant slot of slab 2"
+        );
+        assert!(to.offset.is_multiple_of(2 * KIB));
+    }
+
+    base.run(|| slabs.deallocate(&sources));
+    assert_eq!(base.run(|| slabs.allocate(&state)), [Some(SLAB)]);
+}
+
 /// An instance that takes over an arena places nothing over the pages the base holds there: a
 /// held page where a run of its size would hold it joins that run, whose vacant slots fill first;
 /// any other held page keeps its slab out of use until it leaves.
