@@ -18,7 +18,8 @@ use layers::ops::{Activation1d, Activation1dArgs, Window, conv, made};
 use layers::prelude::*;
 use serde::Deserialize;
 
-use crate::config::{AUDIO_CHANNELS, sidecar};
+use crate::config::sidecar;
+use crate::request::AUDIO_CHANNELS;
 
 /// The anti-aliased activations' upsampling ratio.
 const ACTIVATION_RATIO: usize = 2;

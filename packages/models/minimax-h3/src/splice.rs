@@ -9,12 +9,12 @@
 use layers::ops::{Blend, BlendArgs};
 use layers::prelude::*;
 
-use crate::config::FRAMES;
+use crate::request::FRAMES;
 
 /// Frames of a clip's own the timeline keeps before its tail, and the frames its tail overlaps
 /// the next clip by.
 const BODY: usize = FRAMES.clip_frames as usize;
-pub(crate) const OVERLAP: usize = (FRAMES.min_frames - FRAMES.clip_frames) as usize;
+pub(crate) const OVERLAP: usize = FRAMES.tail_frames() as usize;
 
 /// Frames a clip decodes beyond its body and its tail, which the timeline never shows.
 const PADDING: usize = (FRAMES.clip_latent_frames - FRAMES.tail_latent_frames) as usize;
