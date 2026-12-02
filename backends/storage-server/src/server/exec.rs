@@ -554,7 +554,10 @@ impl Server {
         let sessions = Sessions::resume(handoff.sessions, queues, &handoff.settings.server)?;
         let shootdowns = ShootDowns::new(handoff.settings.server.shoot_down())?;
         let mut children = program
-            .map(|program| crate::Children::of(program, &node, &handoff.settings))
+            .map(|program| {
+                let host_record = crate::transfer::Calibration::host_record();
+                crate::Children::of(program, &node, &handoff.settings, host_record.as_deref())
+            })
             .transpose()
             .map_err(io::Error::other)?;
         // A Transfer Server that runs by no calibration goes on with the contexts the previous

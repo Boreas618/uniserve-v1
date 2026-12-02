@@ -60,7 +60,8 @@ impl Storage {
                 socket.display()
             ),
         };
-        let children = Children::of(program, node, &settings)?;
+        let host_record = crate::transfer::Calibration::host_record();
+        let children = Children::of(program, node, &settings, host_record.as_deref())?;
         let mut server = Server::new(listener, node.to_owned(), settings.clone(), Some(children))?;
         if let Some(endpoint) = &settings.server.tcp {
             let bound = bind_tcp(endpoint)

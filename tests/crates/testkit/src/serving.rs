@@ -150,7 +150,9 @@ impl StorageServer {
         settings: ::storage::Settings,
         listen_tcp: bool,
     ) -> Self {
-        let children = storage_server::Children::of(program, NODE, &settings).unwrap();
+        // A test's server never measures or writes the user's own record of the host: with
+        // none named, its Transfer Server copies at the stated conservative costs.
+        let children = storage_server::Children::of(program, NODE, &settings, None).unwrap();
         let server = Self::serve(Some(children), settings, listen_tcp);
 
         // The Transfer Server connects once it has measured each GPU's bare context, and states

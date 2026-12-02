@@ -10,14 +10,13 @@ use ::storage::protocol::{
 };
 use ::storage::{Claimant, Sharing};
 use platform::{
-    DeviceAllocation, DeviceId, HandleType, Nvml, PeerMapping, Protection, ShareableHandle,
-    Stream,
+    DeviceAllocation, DeviceId, HandleType, Nvml, PeerMapping, Protection, ShareableHandle, Stream,
 };
 
 use super::{Gpus, Paths, calibration, end_of, pattern, read, serving, span, tensor_region};
 use crate::server::{
-    Running, epoch_worker, head, host, key, memfd, publish_whole, scope, tensor,
-    transfer_child, worker,
+    Running, epoch_worker, head, host, key, memfd, publish_whole, scope, tensor, transfer_child,
+    worker,
 };
 
 /// The derivation of `key(9)` at `target`, two rows of `ROW` bytes from read-only `key(1)`
@@ -165,8 +164,13 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
     let settings = ::storage::Settings::default();
     assert_eq!(settings.server.transfer_calibration, None);
     let server = Running::with_children(Some(
-        storage_server::Children::of(crate::server::helper(), crate::server::NODE, &settings)
-            .unwrap(),
+        storage_server::Children::of(
+            crate::server::helper(),
+            crate::server::NODE,
+            &settings,
+            None,
+        )
+        .unwrap(),
     ));
     let [gpu] = gpus::<1>();
     let granularity = DeviceAllocation::granularity(gpu).unwrap();
@@ -204,6 +208,97 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
     worker.derive(here, derived, spans).unwrap();
     let (held, _) = mapped(&mut worker, key(9), here);
     assert_eq!(held, [&contents[..256], &contents[1024..1280]].concat());
+}
+
+/// A server whose settings name no calibration uses the host's own record. While a process
+/// holds a context on a GPU, it times nothing and writes no record: its Transfer Server copies
+/// at the stated costs, which its listing states. Once the GPUs are idle, the next start
+/// measures the host into the record, and the start after reads it as it is.
+#[test]
+#[ignore = "requires a CUDA device"]
+fn a_server_naming_no_calibration_measures_the_host_on_idle_gpus_alone() {
+    use storage_server::transfer::Calibration;
+    use storage_server::transfer::calibration::{FORMAT, HOST, WITHIN_GPU};
+
+    let directory = tempfile::tempdir().unwrap();
+    let record = directory.path().join("evoserve/transfer-calibration.json");
+    let settings = ::storage::Settings::default();
+    assert_eq!(settings.server.transfer_calibration, None);
+    let [device] = gpus::<1>();
+    let gpu = LinkEnd::Device {
+        gpu: device.uuid().unwrap().0,
+    };
+    let children = |record: &std::path::Path| {
+        storage_server::Children::of(
+            crate::server::helper(),
+            crate::server::NODE,
+            &settings,
+            Some(record),
+        )
+        .unwrap()
+    };
+    let stated = |socket: &std::path::Path| {
+        let mut operator = ::storage::Client::connect(socket, ::storage::Role::Operator).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(transfer) = operator.list().unwrap().transfer
+                && !transfer.links.is_empty()
+            {
+                return transfer;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no Transfer Server stated its links"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let rate = |transfer: &::storage::protocol::TransferListing,
+                source: &LinkEnd,
+                destination: &LinkEnd| {
+        transfer
+            .links
+            .iter()
+            .find(|measured| {
+                measured.link.source == *source && measured.link.destination == *destination
+            })
+            .map(|measured| measured.bytes_per_second)
+    };
+
+    // Busy: this process holds a context on the GPU.
+    {
+        let _held = platform::PrimaryContext::retain(device).unwrap();
+        let children = children(&record);
+        assert!(!record.exists(), "a busy host was timed");
+        let server = Running::with_children(Some(children));
+        let transfer = stated(&server.socket);
+        assert_eq!(
+            rate(&transfer, &gpu, &gpu),
+            Some(WITHIN_GPU.bytes_per_second)
+        );
+        assert_eq!(
+            rate(&transfer, &LinkEnd::Host, &gpu),
+            Some(HOST.bytes_per_second)
+        );
+        assert!(transfer.ends.is_empty());
+    }
+    platform::reclaim::flush().unwrap();
+
+    // Idle: the next start measures the host.
+    let measuring = children(&record);
+    let measured = Calibration::read(&record).unwrap();
+    assert_eq!(measured.format, FORMAT);
+    let server = Running::with_children(Some(measuring));
+    let transfer = stated(&server.socket);
+    let timed = rate(&transfer, &LinkEnd::Host, &gpu).unwrap();
+    assert_ne!(timed, HOST.bytes_per_second);
+    assert!(!transfer.ends.is_empty());
+    drop(server);
+
+    // The start after reads the record as it is.
+    let written = std::fs::read(&record).unwrap();
+    children(&record);
+    assert_eq!(std::fs::read(&record).unwrap(), written);
 }
 
 /// The first `N` GPUs the driver shows, which the case states it requires.
@@ -375,8 +470,8 @@ pub(crate) fn record(device: DeviceId, bytes: usize) -> StorageRecord {
 fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
     use ::storage::manifest::Span as LogicalSpan;
     use ::storage::manifest::{
-        Binding, Chunk, Encoding, Epoch, Field, Logical, Manifest, Rank, Request, Segment,
-        Storage, StorageLayout,
+        Binding, Chunk, Encoding, Epoch, Field, Logical, Manifest, Rank, Request, Segment, Storage,
+        StorageLayout,
     };
 
     let server = serving(Gpus::Visible);
@@ -507,8 +602,8 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
 fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
     use ::storage::manifest::Span as LogicalSpan;
     use ::storage::manifest::{
-        Binding, Chunk, Encoding, Epoch, Field, Logical, Manifest, Rank, Request, Segment,
-        Storage, StorageLayout,
+        Binding, Chunk, Encoding, Epoch, Field, Logical, Manifest, Rank, Request, Segment, Storage,
+        StorageLayout,
     };
 
     // Rows of one MiB: the manifest cuts blocks at rows.

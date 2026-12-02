@@ -376,32 +376,32 @@ pub struct Children {
 }
 
 impl Children {
-    /// The children of a server serving the node `node` with `settings`, run from `program`: the
-    /// connector the settings state, and the Transfer Server, the server's allocator of device storage, which
-    /// copies by the host's calibration the settings name; without one it copies over no path
-    /// ([`crate::transfer::Options::calibration`]).
+    /// The children of a server serving the node `node` with `settings`, run from `program`: the connector the
+    /// settings state, and the Transfer Server, the server's allocator of device storage, which
+    /// copies by the host's calibration: the record the settings name, measured again first when
+    /// it is stale ([`crate::transfer::Calibration::current`]), else the host's own record at
+    /// `host_record` ([`crate::transfer::Calibration::host_record`]), measured first when absent
+    /// or stale and the host's GPUs are idle ([`crate::transfer::Calibration::host`]); without
+    /// either it copies at stated conservative costs ([`crate::transfer::Calibration::untimed`]).
     ///
     /// # Errors
     ///
     /// Fails when the calibration the settings name cannot be read or does not hold together,
-    /// or is of an earlier format and cannot be measured again ([`crate::transfer::Calibration::current`]).
+    /// or is of an earlier format and cannot be measured again.
     pub fn of(
         program: Program,
         node: &str,
         settings: &::storage::Settings,
+        host_record: Option<&Path>,
     ) -> Result<Self, crate::Error> {
-        let calibration = settings
-            .server
-            .transfer_calibration
-            .as_deref()
-            .map(|path| {
-                crate::transfer::Calibration::current(
-                    path,
-                    &program,
-                    settings.server.transfer_chunk(),
-                )
-            })
-            .transpose()?;
+        let chunk = settings.server.transfer_chunk();
+        let calibration = match settings.server.transfer_calibration.as_deref() {
+            Some(path) => Some(crate::transfer::Calibration::current(
+                path, &program, chunk,
+            )?),
+            None => host_record
+                .and_then(|path| crate::transfer::Calibration::host(path, &program, chunk)),
+        };
         Ok(Self {
             program,
             node: node.to_owned(),
