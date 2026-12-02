@@ -314,9 +314,10 @@ pub struct Scheduler {
     offers: Vec<(RequestId, usize, usize, storage::Key)>,
     /// Whether this pass stated a block's event, which a `flush` event then closes.
     block_events: bool,
-    /// Whether the deployment asks for KV events (`kv_events_config.endpoint`, a step value):
-    /// only then does the scheduler state its blocks' changes ([`Scheduler::block_events_observed`]).
-    kv_events: bool,
+    /// The deployment's KV events (`kv_events_config`, a step value), while it states an
+    /// endpoint: only then does the scheduler state its blocks' changes
+    /// ([`Scheduler::block_events_observed`]), and each flush states where they are published.
+    kv_events: Option<proto::config::KvEventsConfig>,
     /// The runs of shared blocks maps named that wait for their keys' commits at the pool.
     pinning: Vec<Pinning>,
     /// The owners whose slot row is on its way back to the pool, each with the index of its home
@@ -719,7 +720,8 @@ impl Scheduler {
         // above every one it took, so neither counter starts at 0.
         let rank = u64::try_from(scheduler).unwrap_or(u64::MAX) & 0xffff;
         let index = u32::try_from(rank).unwrap_or(u32::MAX);
-        let kv_events = tuning.load().kv_events.endpoint.is_some();
+        let kv_events =
+            Some(tuning.load().kv_events.clone()).filter(|config| config.endpoint.is_some());
         Ok(Self {
             config,
             stated: given,
@@ -794,7 +796,9 @@ impl Scheduler {
             session: opened.session,
             moving: HashMap::new(),
             offers: Vec::new(),
-            block_events: false,
+            // A scheduler that publishes flushes at its first pass, so the probes open its
+            // sockets before its first event.
+            block_events: kv_events.is_some(),
             kv_events,
             pinning: Vec::new(),
             detaching: HashMap::new(),
@@ -1077,7 +1081,11 @@ impl Scheduler {
     /// period, the schedule's fuel, which the allocator's calls share, and whether the deployment
     /// asks for KV events.
     fn retune(&mut self, tuning: &Tuning) {
-        self.kv_events = tuning.kv_events.endpoint.is_some();
+        let kv_events = Some(tuning.kv_events.clone()).filter(|config| config.endpoint.is_some());
+        // A publication that changed is flushed at the next pass, so the probes open its sockets
+        // before the scheduler's next event.
+        self.block_events |= kv_events.is_some() && kv_events != self.kv_events;
+        self.kv_events = kv_events;
         self.config.report_period = tuning.report_period;
         self.config.starvation_timeout = tuning.starvation_timeout;
         self.config.schedule_fuel = tuning.schedule_fuel;

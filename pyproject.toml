@@ -55,6 +55,10 @@ test = [
     # The Dynamo case states the checkpoint's files in its worker's model card with their
     # BLAKE3 checksums, which Dynamo's frontend verifies.
     "blake3>=1.0",
+    # The KV event cases subscribe to the deployment's publishers with libzmq and decode their
+    # MessagePack batches.
+    "pyzmq>=26",
+    "msgpack>=1.0",
 ]
 dev = [
     "build>=1.2",

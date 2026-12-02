@@ -17,6 +17,7 @@ use evoserve::probe::{Batch as Computed, Work};
 use evoserve::request::{Request as View, RequestId as ViewId};
 use evoserve::schedule::{Group, Queue};
 use evoserve::time::Instant as At;
+use proto::config::KvEventsConfig;
 use proto::request::RequestId;
 use registry::{Closed, Record};
 
@@ -180,7 +181,8 @@ pub(super) enum BlockEvent {
     Changed { key: [u8; 32], tiers: u8 },
     /// The block's publication ended: a block no tier holds is forgotten.
     Settled { key: [u8; 32] },
-    /// The events since the last flush are one batch.
+    /// The events since the last flush are one batch, which the probes publish as the
+    /// deployment's `kv_events_config` states.
     Flush,
 }
 
@@ -188,8 +190,13 @@ pub(super) enum BlockEvent {
 pub(super) const DEVICE: u8 = 1;
 
 impl BlockEvent {
-    /// The span record of the event.
-    pub(super) fn record(&self) -> Vec<u8> {
+    /// The span record of the event of the deployment's scheduler `scheduler`: every record
+    /// names it, since one probe thread reads every scheduler's events, and a flush states where
+    /// the batch is published, as `config` states it for this scheduler (its ports offset by
+    /// `scheduler`, [`KvEventsConfig::address`]): `endpoint` (a `<host>:<port>`), whether the
+    /// publisher binds it (`bind`, [`KvEventsConfig::binds`]), the `replay` socket's address,
+    /// the `topic` and the batches kept for replay (`buffer`).
+    pub(super) fn record(&self, scheduler: u32, config: Option<&KvEventsConfig>) -> Vec<u8> {
         let value = match self {
             Self::Offer {
                 key,
@@ -209,8 +216,26 @@ impl BlockEvent {
                 serde_json::json!({ "op": "changed", "key": key, "tiers": tiers })
             }
             Self::Settled { key } => serde_json::json!({ "op": "settled", "key": key }),
-            Self::Flush => serde_json::json!({ "op": "flush" }),
+            Self::Flush => match config {
+                Some(config) => serde_json::json!({
+                    "op": "flush",
+                    "endpoint": config
+                        .endpoint
+                        .as_deref()
+                        .and_then(|endpoint| KvEventsConfig::address(endpoint, scheduler)),
+                    "bind": config.endpoint.as_deref().is_some_and(KvEventsConfig::binds),
+                    "replay": config
+                        .replay_endpoint
+                        .as_deref()
+                        .and_then(|endpoint| KvEventsConfig::address(endpoint, scheduler)),
+                    "topic": config.topic,
+                    "buffer": config.buffer_steps,
+                }),
+                None => serde_json::json!({ "op": "flush" }),
+            },
         };
+        let mut value = value;
+        value["scheduler"] = scheduler.into();
         serde_json::to_vec(&value).unwrap_or_default()
     }
 }
@@ -220,7 +245,7 @@ impl Scheduler {
     /// `kv_events_config.endpoint` and a probe attached to `kv.block_event`, so a deployment
     /// that asks for no KV events spends nothing on them.
     pub(super) fn block_events_observed(&self) -> bool {
-        self.kv_events && crate::probes::attached(crate::probes::BLOCK_EVENT)
+        self.kv_events.is_some() && crate::probes::attached(crate::probes::BLOCK_EVENT)
     }
 
     /// Closes the span of `event`, now.
@@ -232,7 +257,7 @@ impl Scheduler {
             now,
             self.step,
         );
-        closed.record = event.record();
+        closed.record = event.record(self.ordinal, self.kv_events.as_ref());
         crate::probes::close(closed);
     }
 }
@@ -295,7 +320,7 @@ mod tests {
             (BlockEvent::Flush, Read::Flush),
         ];
         for (event, read) in cases {
-            let record = event.record();
+            let record = event.record(0, None);
             assert_eq!(serde_json::from_slice::<Read>(&record).unwrap(), read);
             let value: serde_json::Value = serde_json::from_slice(&record).unwrap();
             assert!(
