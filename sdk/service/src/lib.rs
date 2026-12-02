@@ -40,7 +40,8 @@
 //!
 //! Every interface between a deployment's processes is spoken in a window of versions
 //! ([`Versions`]), and the two peers of a connection agree at its hello on the newest version
-//! both speak.
+//! both speak. A value that another build wrote, such as the handoff of a hot restart, is read
+//! with the fields this build's types no longer name skipped ([`lenient`]).
 
 mod connection;
 mod directories;
@@ -49,6 +50,7 @@ mod endpoint;
 pub mod exit_reason;
 pub mod frame;
 pub mod host;
+pub mod lenient;
 pub mod logging;
 mod mapping;
 pub mod msgpack;
