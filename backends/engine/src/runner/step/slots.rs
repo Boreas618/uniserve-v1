@@ -900,14 +900,6 @@ impl Slots {
         Ok(())
     }
 
-    /// Whether any folded page-locked staging blocks are retained awaiting quiescent boundary
-    /// reclamation.
-    pub(crate) fn has_retired(&self) -> bool {
-        self.device
-            .as_ref()
-            .is_some_and(|device| !device.retired.is_empty())
-    }
-
     /// Drops folded page-locked staging blocks retained from earlier growths, returning the number
     /// of buffers released.
     ///

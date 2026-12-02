@@ -288,20 +288,6 @@ pub fn all_pages(contexts: &[ContextLayout]) -> Vec<(&str, u32)> {
         .collect()
 }
 
-/// Every layer of the overwritten contexts of `contexts`, in declaration order.
-pub fn state_layers(contexts: &[ContextLayout]) -> Vec<Vec<StateField>> {
-    contexts
-        .iter()
-        .filter(|ctx| ctx.is_overwrite())
-        .flat_map(|ctx| ctx.fields.iter().cloned())
-        .collect()
-}
-
-/// Whether `contexts` declares any content-keyed context.
-pub fn has_content(contexts: &[ContextLayout]) -> bool {
-    contexts.iter().any(ContextLayout::is_content)
-}
-
 #[cfg(test)]
 mod tests {
     use tensor::DType;
@@ -348,7 +334,7 @@ mod tests {
         assert_eq!(pages(&layouts), Some(2));
         assert_eq!(all_pages(&layouts), [("kv_full", 2), ("kv_window", 2)]);
         assert_eq!(layouts[1].decl.window, 128);
-        assert_eq!(state_layers(&layouts).len(), 1);
-        assert!(has_content(&layouts));
+        assert_eq!(layouts.iter().filter(|ctx| ctx.is_overwrite()).count(), 1);
+        assert!(layouts.iter().any(ContextLayout::is_content));
     }
 }

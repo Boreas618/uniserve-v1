@@ -753,21 +753,6 @@ impl Runner for StepRunner {
         self.union.take().map(crate::runner::UnionMember::new)
     }
 
-    fn has_retired(&self) -> bool {
-        self.readback
-            .as_ref()
-            .is_some_and(|readback| lock(readback).has_retired())
-            || self.slots.has_retired()
-            || self
-                .prepared
-                .as_ref()
-                .is_some_and(|(_, shape)| shape.slots.has_retired())
-            || self
-                .kept
-                .as_ref()
-                .is_some_and(|(_, shape)| shape.slots.has_retired())
-    }
-
     fn drain_retired(&mut self) -> usize {
         let mut drained = self
             .readback

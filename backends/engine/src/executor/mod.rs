@@ -60,7 +60,6 @@ use crossbeam_channel::{Receiver, Sender};
 use storage::runtime::{self, Completion, GroupId};
 
 pub use self::route::Route;
-pub use self::upstream::{Operate, Upstream};
 use crate::batch::{Batch, BatchOutput};
 pub use crate::scheduler::Executor;
 use crate::scheduler::{Error, Message};
