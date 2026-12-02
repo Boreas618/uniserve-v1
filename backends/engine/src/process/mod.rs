@@ -1571,6 +1571,7 @@ impl MainProcess {
                         &engine_config.media,
                     ),
                     max_request_head: usize::try_from(req.max_request_head).unwrap_or(0),
+                    max_request_id: usize::try_from(req.max_request_id).unwrap_or(usize::MAX),
                 };
                 let mut pooled_host: Option<PooledHandler<'_>> = None;
                 let parsing = service::span::now();
