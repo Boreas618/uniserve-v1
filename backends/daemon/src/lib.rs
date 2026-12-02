@@ -23,7 +23,7 @@ pub mod supervision;
 pub(crate) mod test_support;
 pub(crate) mod updates;
 
-pub use crate::leader::{AdapterSelection, Leader, Task, experts, migration, standby};
+pub use crate::leader::{AdapterSelection, Leader, experts, migration, standby};
 pub use crate::node::{exec, serve};
 pub use crate::supervision::lease::DEFAULT_NODE_LEASE;
 pub use crate::supervision::{Daemon, DaemonOptions, JOIN_TIMEOUT, JOIN_WAIT};

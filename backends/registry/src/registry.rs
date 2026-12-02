@@ -195,15 +195,6 @@ impl Registry {
             .is_some_and(|entry| entry.origin == Origin::Deployment)
     }
 
-    /// Whether the deployment module registered any entry for `interface`.
-    pub fn deployment_registers(&self, interface: &str) -> bool {
-        self.store
-            .data()
-            .table
-            .all(interface)
-            .any(|(_, entry)| entry.origin == Origin::Deployment)
-    }
-
     /// Every currently active key of `interface`, sorted and deduplicated.
     pub fn keys(&self, interface: &str) -> Vec<String> {
         self.store
