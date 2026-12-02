@@ -1,7 +1,7 @@
 //! A device's allocator: one reserved virtual address range per pool, device
 //! storage created and mapped on demand, freed blocks kept and given out
 //! again, and every mapping reserved against the device's budget before it is
-//! made (design 4.1).
+//! made.
 //!
 //! There is no framework cache allocator behind this crate, so every byte of
 //! device storage that is not a weight held by the Storage Server goes through
@@ -41,8 +41,7 @@ use crate::{Device, DeviceId, DevicePtr, DeviceRange, Error, Protection, Result}
 /// freed while any executable of that graph can still run: freeing returns the
 /// block to its pool, which may hand the same address to the next allocation,
 /// and the graph would then read or write someone else's storage. The graph's
-/// owner keeps its activations for as long as the executable lives (design 4.1
-/// and 7.3), which is what makes two generations of graphs over one buffer
+/// owner keeps its activations for as long as the executable lives, which is what makes two generations of graphs over one buffer
 /// replay correctly in turn.
 pub struct Buffer {
     block: Arc<Block>,
@@ -94,14 +93,13 @@ impl Buffer {
     ///
     /// The block stays mapped in this process and the pool keeps the handle it
     /// created the storage with, so **exporting does not move this process's
-    /// NVML attribution**: design 8's rule is for storage whose attribution
-    /// belongs elsewhere, and it is met by creating and exporting such storage
-    /// through [`crate::SegmentedMapping::create`], which maps its own
-    /// import of the exported descriptor and drops the creating handle. Storage
-    /// retained by the Storage Server is created that way (the retired worker's
-    /// `retainable` allocation); a pool block
-    /// passed on with this descriptor is memory mapped in two processes and
-    /// NVML counts it in both.
+    /// NVML attribution**: storage whose attribution belongs elsewhere is
+    /// created and exported through [`crate::SegmentedMapping::create`], which
+    /// maps its own import of the exported descriptor and drops the creating
+    /// handle. Storage retained by the Storage Server is created that way (the
+    /// retired worker's `retainable` allocation); a pool block passed on with
+    /// this descriptor is memory mapped in two processes and NVML counts it in
+    /// both.
     pub fn export(&self) -> Result<OwnedFd> {
         self.block.export()
     }
@@ -286,9 +284,8 @@ impl Allocator {
     }
 
     /// Changes what the pool's device and its peers may do with `buffer`'s
-    /// storage, at its unchanged address: design 8's park makes a standby's
-    /// blocks read-only and promotion makes them read-write again, so a
-    /// captured graph that addresses them stays valid across the pair.
+    /// storage, at its unchanged address, so a captured graph that addresses it
+    /// stays valid across a change from read-write to read-only and back.
     ///
     /// # Errors
     ///
@@ -314,7 +311,7 @@ impl Allocator {
             .map_or(0, VirtualPool::mapped_bytes)
     }
 
-    /// Suspends every reserved pool for a parked standby (design 2.5): each
+    /// Suspends every reserved pool for a parked standby: each
     /// block's contents are copied to page-locked host storage, the physical
     /// storage is released at unchanged addresses, and each pool's reserved total
     /// drops to what it maps, so the parked process does not hold the device's

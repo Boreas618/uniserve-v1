@@ -68,7 +68,7 @@ use std::time::Duration;
 use storage::ServerSettings;
 
 pub use evoserve_core::buffer_pool::{
-    Allocate, BufferPool, Class, ClientId, FORMATS, Group, ImportWork, Input, LentBlocks, Memories,
+    Allocate, BufferPool, Class, ClientId, FORMATS, ImportWork, Input, LentBlocks, Memories,
     Migrate, Move, NamedPage, Output, QueueId, Revoke, SpanEvent, Validity,
 };
 

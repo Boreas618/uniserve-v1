@@ -35,7 +35,11 @@ crate::listed_enumerations!(Reduction);
 
 /// The element type of `function`'s result over an input of `dtype`: `u32` for a position.
 pub fn output(function: Reduction, dtype: DType) -> DType {
-    if function.indexes() { DType::U32 } else { dtype }
+    if function.indexes() {
+        DType::U32
+    } else {
+        dtype
+    }
 }
 
 /// The arguments of one `reduce`.

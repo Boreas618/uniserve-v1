@@ -1254,8 +1254,8 @@ impl SegmentedMapping {
                     let (creating, created_bytes) = unique.take_created();
                     if let Some(creating) = creating {
                         // SAFETY: `unique` was the sole owner of the creating handle.
-                        let creating_released = driver
-                            .check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
+                        let creating_released =
+                            driver.check(unsafe { (driver.mem_release)(creating) }, "cuMemRelease");
                         if creating_released.is_ok() && created_bytes > 0 {
                             count_created(self.device, created_bytes, false);
                         }
@@ -1292,8 +1292,8 @@ impl SegmentedMapping {
     }
 
     /// Changes segment `index`'s access protection in place (`cuMemSetAccess`) at unchanged
-    /// addresses: used to switch published shared blocks to [`Protection::ReadOnly`] (V1) and
-    /// restored private blocks back to [`Protection::ReadWrite`].
+    /// addresses: a published shared block is switched to [`Protection::ReadOnly`] and a restored
+    /// private block back to [`Protection::ReadWrite`].
     ///
     /// # Errors
     ///
