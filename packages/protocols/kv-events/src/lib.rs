@@ -1,17 +1,24 @@
 //! SGLang KV events [`Probe`](evoserve::probe::Probe) package.
 //!
-//! Tracks block chains and multi-seed holder reference counts, encodes SGLang MessagePack
-//! `[timestamp, events, rank]` batches and ZMTP 3.0 PUB / replay frames, and
-//! pushes them over outbound connections provided by the daemon's `Connections` OS backend.
+//! Each scheduler that states its pages' changes (`kv.block_event`, while the deployment states
+//! `kv_events_config.endpoint`) is one SGLang publisher: its [`Tracker`] chains the pages'
+//! block hashes and counts each hash's holders per medium, and at each flush the events since
+//! the last make one MessagePack `[timestamp, events, rank]` batch, framed
+//! `[topic, sequence, payload]` and sent over the scheduler's ZMQ PUB socket, which binds the
+//! scheduler's endpoint for subscribers to dial or dials a subscriber that binds, as SGLang
+//! decides ([`zmtp::Pub`]). The publisher keeps the last batches (`buffer_steps`) for its replay
+//! ROUTER socket, whose requests it answers at each flush ([`replay`]). The sockets are the
+//! base's connections and listeners (`evoserve::base::listen`, `connect`), on the leader's
+//! node.
 
 pub mod zmtp;
 
 use std::collections::{HashMap, VecDeque};
 
-use serde::Deserialize;
-use sha2::{Digest as _, Sha256};
 pub use evoserve::kv::Medium;
 use evoserve::probe::{Function, Probe, Span};
+use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
 
 /// Tier bits matching `engine::scheduler::kv`.
 pub const DEVICE: u8 = 1 << 0;
@@ -207,51 +214,28 @@ struct Page {
     tiers: u8,
 }
 
-/// Scheduler KV-cache lifecycle tracker and ZMTP 3.0 event publisher probe.
-pub struct KvEventsProbe {
-    ordinal: u32,
-    topic: String,
-    endpoint: Option<String>,
-    connection: Option<u32>,
-    buffer_limit: usize,
-    sequence: u64,
+/// One scheduler's cached pages as SGLang states them: each page's chained block hash, the
+/// holders of each hash on each medium (several requests' pages may hold the same content), and
+/// the events stated since the last batch was taken.
+///
+/// A hash is stored on a medium when its first holder enters it and removed when its last holder
+/// leaves it, so an event names a change of what the medium holds, never of one request's page.
+#[derive(Default)]
+pub struct Tracker {
     pages: HashMap<[u8; 32], Page>,
     holders: HashMap<(i64, u8), u32>,
+    /// The distinct hashes each medium holds, by its tag.
+    held: [usize; 3],
     pending: Vec<KvEvent>,
-    replay: VecDeque<(u64, Vec<u8>)>,
 }
 
-impl KvEventsProbe {
-    /// Creates a new KV events probe for scheduler `ordinal`.
-    pub fn new(ordinal: u32, topic: impl Into<String>, buffer_limit: usize) -> Self {
-        Self {
-            ordinal,
-            topic: topic.into(),
-            endpoint: None,
-            connection: None,
-            buffer_limit: buffer_limit.max(1),
-            sequence: 0,
-            pages: HashMap::new(),
-            holders: HashMap::new(),
-            pending: Vec::new(),
-            replay: VecDeque::new(),
-        }
-    }
-
-    /// Configures an outbound endpoint (`host:port`) to push ZMTP 3.0 PUB messages to.
-    pub fn set_endpoint(&mut self, endpoint: Option<String>) {
-        if let Some(conn) = self.connection.take() {
-            let _ = evoserve::base::connection_close(conn);
-        }
-        self.endpoint = endpoint;
-    }
-
+impl Tracker {
     /// Offers a newly committed page: its own `tokens`, its block `position` in its request's
     /// record and the key of the page before it (`previous`). The page's hash chains from the
-    /// page before it, which was offered first; a page whose predecessor this probe was never
-    /// offered (one committed before the probe started) cannot be hashed as SGLang hashes it and
-    /// is left out, so it and the pages after it state no event, which costs a router a reuse
-    /// and never names a wrong page.
+    /// page before it, which was offered first; a page whose predecessor this tracker was never
+    /// offered (one committed before the scheduler stated events) cannot be hashed as SGLang
+    /// hashes it and is left out, so it and the pages after it state no event, which costs a
+    /// router a reuse and never names a wrong page.
     pub fn offer(
         &mut self,
         key: [u8; 32],
@@ -281,7 +265,7 @@ impl KvEventsProbe {
         );
     }
 
-    /// Updates the cached tier bitmask of `key`, emitting `Stored` on 0->1 holders and `Removed`
+    /// Updates the cached tier bitmask of `key`, stating `Stored` on 0->1 holders and `Removed`
     /// on 1->0 holders.
     pub fn changed(&mut self, key: &[u8; 32], after: u8) {
         let Some(page) = self.pages.get_mut(key) else {
@@ -295,6 +279,7 @@ impl KvEventsProbe {
                 let count = self.holders.entry((page.hash, tag)).or_default();
                 *count += 1;
                 if *count == 1 {
+                    self.held[usize::from(tag)] += 1;
                     self.pending.push(KvEvent::Stored {
                         hashes: vec![page.hash],
                         parent: page.parent,
@@ -310,6 +295,7 @@ impl KvEventsProbe {
                 *count -= 1;
                 if *count == 0 {
                     self.holders.remove(&(page.hash, tag));
+                    self.held[usize::from(tag)] -= 1;
                     self.pending.push(KvEvent::Removed {
                         hashes: vec![page.hash],
                         medium,
@@ -329,72 +315,193 @@ impl KvEventsProbe {
         }
     }
 
-    /// Flushes accumulated step events into one sequenced ZMTP 3.0 multipart message and appends
-    /// it to the replay ring buffer. Returns the encoded ZMTP wire bytes if any events existed.
-    pub fn flush(&mut self, timestamp_secs: f64) -> Option<Vec<u8>> {
-        if self.pending.is_empty() {
-            return None;
+    /// Applies the change a `kv.block_event` span's record states; a flush is the caller's.
+    pub fn apply(&mut self, event: &SpanEvent) {
+        match event {
+            SpanEvent::Offer {
+                key,
+                previous,
+                position,
+                tokens,
+                isolation,
+                ..
+            } => self.offer(*key, previous.as_ref(), *position, tokens, *isolation),
+            SpanEvent::Changed { key, tiers, .. } => self.changed(key, *tiers),
+            SpanEvent::Settled { key, .. } => self.settled(key),
+            SpanEvent::Flush { .. } => {}
         }
-        let events = std::mem::take(&mut self.pending);
-        let payload = Batch {
-            time: timestamp_secs,
-            events,
-            rank: Some(self.ordinal),
-        }
-        .encode();
-        let seq = self.sequence;
-        self.sequence = self.sequence.saturating_add(1);
-        let parts = frames(&self.topic, seq, payload.clone());
-        let wire = zmtp::encode_multipart(&parts);
-
-        self.replay.push_back((seq, payload));
-        while self.replay.len() > self.buffer_limit {
-            self.replay.pop_front();
-        }
-
-        if let Some(endpoint) = self.endpoint.clone() {
-            let conn = match self.connection {
-                Some(c) => Some(c),
-                None => match evoserve::base::connect(&endpoint) {
-                    Ok(c) => {
-                        let mut handshake = zmtp::encode_greeting();
-                        handshake.extend_from_slice(&zmtp::encode_ready("PUB"));
-                        let _ = evoserve::base::connection_write(c, &handshake);
-                        self.connection = Some(c);
-                        Some(c)
-                    }
-                    Err(_) => None,
-                },
-            };
-            if let Some(c) = conn
-                && evoserve::base::connection_write(c, &wire).is_err()
-            {
-                let _ = evoserve::base::connection_close(c);
-                self.connection = None;
-            }
-        }
-        Some(wire)
     }
 
-    /// Builds replay messages for every buffered batch from `start` onwards, followed by the `END`
-    /// sentinel frame.
-    pub fn replay_from(&self, start: u64) -> Vec<[Vec<u8>; 3]> {
-        let mut out: Vec<[Vec<u8>; 3]> = self
-            .replay
-            .iter()
-            .filter(|(seq, _)| *seq >= start)
-            .map(|(seq, payload)| frames(&self.topic, *seq, payload.clone()))
-            .collect();
-        out.push([Vec::new(), END.to_be_bytes().to_vec(), Vec::new()]);
-        out
+    /// The distinct contents `medium` holds: the hashes stored on it and not removed since.
+    pub fn held(&self, medium: Medium) -> usize {
+        self.held[usize::from(medium_tag(medium))]
+    }
+
+    /// The events stated since the last call, in order.
+    pub fn take(&mut self) -> Vec<KvEvent> {
+        std::mem::take(&mut self.pending)
     }
 }
 
-/// Wire JSON record emitted on `kv.block_event` spans consumed by [`KvEventsProbe`].
-#[derive(Deserialize)]
+/// Where one scheduler's batches are published, as its flush states it
+/// (`kv_events_config`, its ports offset by the scheduler's number).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq)]
+pub struct Publication {
+    /// The `<host>:<port>` the PUB socket binds or dials; none publishes without it.
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Whether the PUB socket binds `endpoint` (subscribers dial it) rather than dialing it.
+    #[serde(default)]
+    pub bind: bool,
+    /// The `<host>:<port>` the replay ROUTER socket binds.
+    #[serde(default)]
+    pub replay: Option<String>,
+    /// The topic every batch is published under.
+    #[serde(default)]
+    pub topic: String,
+    /// The batches kept for replay.
+    #[serde(default)]
+    pub buffer: usize,
+}
+
+/// One scheduler's SGLang publisher: its batches' sequence, the batches it keeps for replay,
+/// and its PUB and replay sockets.
+#[derive(Default)]
+struct Publisher {
+    sequence: u64,
+    replay: VecDeque<(u64, Vec<u8>)>,
+    publish: Option<zmtp::Pub>,
+    router: Option<zmtp::Router>,
+}
+
+impl Publisher {
+    /// Numbers the batch `payload`, keeps it for replay within `publication.buffer`, and returns
+    /// its three frames.
+    fn sequence(&mut self, publication: &Publication, payload: Vec<u8>) -> [Vec<u8>; 3] {
+        let sequence = self.sequence;
+        self.sequence = self.sequence.saturating_add(1);
+        let parts = frames(&publication.topic, sequence, payload.clone());
+        self.replay.push_back((sequence, payload));
+        while self.replay.len() > publication.buffer.max(1) {
+            self.replay.pop_front();
+        }
+        parts
+    }
+
+    /// The sockets `publication` states, kept while it states the same addresses.
+    fn bind(&mut self, publication: &Publication) {
+        let publish = publication.endpoint.as_deref();
+        let kept = match (&self.publish, publish) {
+            (Some(socket), Some(address)) => socket.is_at(address, publication.bind),
+            (None, None) => true,
+            _ => false,
+        };
+        if !kept {
+            self.publish =
+                publish.map(|address| zmtp::Pub::new(address.to_owned(), publication.bind));
+        }
+        let replay = publication.replay.as_deref();
+        if self.router.as_ref().map(zmtp::Router::address) != replay {
+            self.router = replay.map(|address| zmtp::Router::new(address.to_owned()));
+        }
+    }
+}
+
+/// The replay messages answering a request whose last frame is the first sequence number asked
+/// for, big-endian (SGLang's `[identity, "", start_seq]` as a ROUTER reads it, here without the
+/// identity, which the connection is), from the batches `kept`: `["", sequence, payload]` for
+/// each kept batch from it on, then `["", END, ""]`. A request of another shape is answered by
+/// nothing.
+pub fn replay(kept: &VecDeque<(u64, Vec<u8>)>, request: &[Vec<u8>]) -> Vec<Vec<Vec<u8>>> {
+    let Some(start) = request
+        .last()
+        .and_then(|frame| <[u8; 8]>::try_from(frame.as_slice()).ok())
+    else {
+        return Vec::new();
+    };
+    let start = u64::from_be_bytes(start);
+    kept.iter()
+        .filter(|(sequence, _)| *sequence >= start)
+        .map(|(sequence, payload)| {
+            vec![Vec::new(), sequence.to_be_bytes().to_vec(), payload.clone()]
+        })
+        .chain(std::iter::once(vec![
+            Vec::new(),
+            END.to_be_bytes().to_vec(),
+            Vec::new(),
+        ]))
+        .collect()
+}
+
+/// One scheduler's pages and publisher.
+#[derive(Default)]
+struct Scheduler {
+    tracker: Tracker,
+    publisher: Publisher,
+}
+
+/// The `kv.block_event` probe publishing every scheduler's KV events as SGLang's publisher
+/// does: each flush's events one batch, sent on the scheduler's PUB socket and kept for its
+/// replay socket, whose requests are answered at each flush.
+#[derive(Default)]
+pub struct KvEventsProbe {
+    schedulers: HashMap<u32, Scheduler>,
+}
+
+impl KvEventsProbe {
+    /// A probe that has published nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Takes scheduler `scheduler`'s change `event`; a flush makes the events since the last
+    /// one a batch at `timestamp_secs`, published as it states, and returns the batch's three
+    /// frames (none when no event was stated).
+    pub fn take(
+        &mut self,
+        scheduler: u32,
+        event: &SpanEvent,
+        timestamp_secs: f64,
+    ) -> Option<[Vec<u8>; 3]> {
+        let state = self.schedulers.entry(scheduler).or_default();
+        let SpanEvent::Flush { publication, .. } = event else {
+            state.tracker.apply(event);
+            return None;
+        };
+        state.publisher.bind(publication);
+        let events = state.tracker.take();
+        let parts = (!events.is_empty()).then(|| {
+            let payload = Batch {
+                time: timestamp_secs,
+                events,
+                rank: Some(scheduler),
+            }
+            .encode();
+            state.publisher.sequence(publication, payload)
+        });
+        if let (Some(parts), Some(publish)) = (&parts, &mut state.publisher.publish) {
+            publish.send(parts);
+        }
+        let Publisher {
+            replay: kept,
+            router,
+            ..
+        } = &mut state.publisher;
+        if let Some(router) = router {
+            router.serve(|request| replay(kept, request));
+        }
+        parts
+    }
+}
+
+/// The record of a `kv.block_event` span (the engine's scheduler, `BlockEvent`): JSON tagged by
+/// `op`, each naming the deployment's scheduler that stated it.
+#[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
-enum SpanEvent {
+pub enum SpanEvent {
     Offer {
+        #[serde(default)]
+        scheduler: u32,
         key: [u8; 32],
         previous: Option<[u8; 32]>,
         position: usize,
@@ -402,88 +509,166 @@ enum SpanEvent {
         isolation: Option<u64>,
     },
     Changed {
+        #[serde(default)]
+        scheduler: u32,
         key: [u8; 32],
         tiers: u8,
     },
     Settled {
+        #[serde(default)]
+        scheduler: u32,
         key: [u8; 32],
     },
-    Flush,
+    Flush {
+        #[serde(default)]
+        scheduler: u32,
+        #[serde(flatten)]
+        publication: Publication,
+    },
+}
+
+impl SpanEvent {
+    /// The deployment's scheduler that stated the event.
+    pub fn scheduler(&self) -> u32 {
+        match self {
+            Self::Offer { scheduler, .. }
+            | Self::Changed { scheduler, .. }
+            | Self::Settled { scheduler, .. }
+            | Self::Flush { scheduler, .. } => *scheduler,
+        }
+    }
+
+    /// The event a span's record states, when it states one.
+    pub fn of(span: &Span) -> Option<Self> {
+        let record = span.record();
+        if record.is_empty() {
+            return None;
+        }
+        serde_json::from_slice(&record).ok()
+    }
 }
 
 impl Probe for KvEventsProbe {
     fn enabled(&self, function: &Function) -> bool {
-        function.is("kv.block_event") || function.is("Schedule::pick")
+        function.is("kv.block_event")
     }
 
     fn on_close(&mut self, span: &Span) {
-        let record = span.record();
-        if !record.is_empty()
-            && let Ok(event) = serde_json::from_slice::<SpanEvent>(&record)
-        {
-            match event {
-                SpanEvent::Offer {
-                    key,
-                    previous,
-                    position,
-                    tokens,
-                    isolation,
-                } => self.offer(key, previous.as_ref(), position, &tokens, isolation),
-                SpanEvent::Changed { key, tiers } => self.changed(&key, tiers),
-                SpanEvent::Settled { key } => self.settled(&key),
-                SpanEvent::Flush => {
-                    let secs = span.end().as_nanos() as f64 / 1e9;
-                    let _ = self.flush(secs);
-                }
-            }
+        if let Some(event) = SpanEvent::of(span) {
+            let secs = span.end().as_nanos() as f64 / 1e9;
+            let _ = self.take(event.scheduler(), &event, secs);
         }
     }
 }
 
 /// Registers the built-in KV events probe.
 pub fn register() {
-    evoserve::register::probe("kv-events", KvEventsProbe::new(0, "kv-events", 1024));
+    evoserve::register::probe("kv-events", KvEventsProbe::new());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// A flush that names no socket: the batch is framed and kept, nothing is sent.
+    fn flush(scheduler: u32, topic: &str, buffer: usize) -> SpanEvent {
+        SpanEvent::Flush {
+            scheduler,
+            publication: Publication {
+                topic: topic.to_owned(),
+                buffer,
+                ..Publication::default()
+            },
+        }
+    }
+
+    /// One scheduler's change `record`, as the engine's scheduler states it.
+    fn event(record: serde_json::Value) -> SpanEvent {
+        serde_json::from_value(record).unwrap()
+    }
+
+    /// The content of one page enters the device under two requests' pages: one `BlockStored`,
+    /// and one `BlockRemoved` once the last holder left. Batches are numbered from 0 under the
+    /// stated topic, and a replay request answers the kept batches from the sequence it asks
+    /// for, then the end marker, as SGLang's ROUTER does.
     #[test]
     fn multi_seed_refcounting_and_replay_preserve_sglang_semantics() {
-        let mut probe = KvEventsProbe::new(0, "kv-events", 8);
+        let mut probe = KvEventsProbe::new();
         let tokens = [10u32, 20, 30, 40];
-        let k1 = [1u8; 32];
-        let k2 = [2u8; 32];
-        probe.offer(k1, None, 0, &tokens, None);
-        probe.offer(k2, None, 0, &tokens, None);
+        for key in [[1u8; 32], [2u8; 32]] {
+            let offer = event(
+                serde_json::json!({"op": "offer", "scheduler": 3, "key": key,
+                "previous": null, "position": 0, "tokens": tokens, "isolation": null}),
+            );
+            assert!(probe.take(3, &offer, 0.0).is_none());
+            let stored = event(
+                serde_json::json!({"op": "changed", "scheduler": 3, "key": key,
+                "tiers": DEVICE}),
+            );
+            assert!(probe.take(3, &stored, 0.0).is_none());
+        }
+        let first = probe.take(3, &flush(3, "kv", 2), 100.0).unwrap();
+        assert_eq!(first[0], b"kv");
+        assert_eq!(first[1], 0u64.to_be_bytes());
+        assert!(
+            first[2]
+                .windows(b"BlockStored".len())
+                .any(|w| w == b"BlockStored")
+        );
 
-        // First seed enters GPU -> emits BlockStored.
-        probe.changed(&k1, DEVICE);
-        // Second seed of same tokens enters GPU -> refcount 2, no duplicate BlockStored.
-        probe.changed(&k2, DEVICE);
-        let wire1 = probe.flush(100.0).unwrap();
-        let decoded1 = zmtp::decode_multipart(&wire1).unwrap();
-        assert_eq!(decoded1.len(), 3);
-        assert_eq!(decoded1[0], b"kv-events");
-        assert_eq!(u64::from_be_bytes(decoded1[1].clone().try_into().unwrap()), 0);
-        assert!(decoded1[2].windows(b"BlockStored".len()).any(|w| w == b"BlockStored"));
+        let left =
+            |key: [u8; 32]| event(serde_json::json!({"op": "changed", "key": key, "tiers": 0}));
+        probe.take(3, &left([1u8; 32]), 0.0);
+        assert!(
+            probe.take(3, &flush(3, "kv", 2), 101.0).is_none(),
+            "a holder remains"
+        );
+        probe.take(3, &left([2u8; 32]), 0.0);
+        let second = probe.take(3, &flush(3, "kv", 2), 102.0).unwrap();
+        assert_eq!(second[1], 1u64.to_be_bytes());
+        assert!(
+            second[2]
+                .windows(b"BlockRemoved".len())
+                .any(|w| w == b"BlockRemoved")
+        );
 
-        // First seed evicted -> holder count 1, nothing emitted.
-        probe.changed(&k1, 0);
-        assert!(probe.flush(101.0).is_none());
+        let kept = &probe.schedulers[&3].publisher.replay;
+        let replayed = replay(kept, &[Vec::new(), 1u64.to_be_bytes().to_vec()]);
+        assert_eq!(
+            replayed,
+            vec![
+                vec![Vec::new(), 1u64.to_be_bytes().to_vec(), second[2].clone()],
+                vec![Vec::new(), END.to_be_bytes().to_vec(), Vec::new()],
+            ]
+        );
+        assert!(replay(kept, &[b"junk".to_vec()]).is_empty());
+    }
 
-        // Second seed evicted -> holder count 0 -> emits BlockRemoved.
-        probe.changed(&k2, 0);
-        let wire2 = probe.flush(102.0).unwrap();
-        let decoded2 = zmtp::decode_multipart(&wire2).unwrap();
-        assert_eq!(u64::from_be_bytes(decoded2[1].clone().try_into().unwrap()), 1);
-        assert!(decoded2[2].windows(b"BlockRemoved".len()).any(|w| w == b"BlockRemoved"));
-
-        // Replay from 0 yields both batches plus END sentinel.
-        let replayed = probe.replay_from(0);
-        assert_eq!(replayed.len(), 3);
-        assert_eq!(replayed[2][1], END.to_be_bytes().to_vec());
+    /// A flush's record states the scheduler's publication beside its op, as the engine's
+    /// scheduler writes it.
+    #[test]
+    fn a_flush_record_states_its_publication() {
+        let flushed = event(serde_json::json!({"op": "flush", "scheduler": 2,
+            "endpoint": "0.0.0.0:5559", "bind": true, "replay": "0.0.0.0:5562", "topic": "t",
+            "buffer": 10000}));
+        let SpanEvent::Flush {
+            scheduler,
+            publication,
+        } = flushed
+        else {
+            panic!("a flush");
+        };
+        assert_eq!(scheduler, 2);
+        assert_eq!(
+            publication,
+            Publication {
+                endpoint: Some("0.0.0.0:5559".to_owned()),
+                bind: true,
+                replay: Some("0.0.0.0:5562".to_owned()),
+                topic: "t".to_owned(),
+                buffer: 10000,
+            }
+        );
     }
 
     /// The `(block_hashes, parent_block_hash)` of each `BlockStored` of a published batch's
@@ -564,14 +749,19 @@ mod tests {
     fn pages_offered_with_their_own_tokens_chain_from_the_page_before_them() {
         let pages: [&[u32]; 3] = [&[1, 2, 3, 4], &[5, 6, 7, 8], &[9, 10, 11, 12]];
         let keys = [[1u8; 32], [2u8; 32], [3u8; 32]];
-        let mut probe = KvEventsProbe::new(0, "kv-events", 8);
+        let mut tracker = Tracker::default();
         for (position, page) in pages.iter().enumerate() {
             let previous = position.checked_sub(1).map(|before| &keys[before]);
-            probe.offer(keys[position], previous, position, page, None);
-            probe.changed(&keys[position], DEVICE);
+            tracker.offer(keys[position], previous, position, page, None);
+            tracker.changed(&keys[position], DEVICE);
         }
-        let wire = probe.flush(1.0).unwrap();
-        let frames = zmtp::decode_multipart(&wire).unwrap();
+        let payload = Batch {
+            time: 1.0,
+            events: tracker.take(),
+            rank: Some(0),
+        }
+        .encode();
+        let frames = [Vec::new(), Vec::new(), payload];
         let expected = prefix_hashes(&pages);
         assert_eq!(
             stored(&frames[2]),
@@ -583,11 +773,11 @@ mod tests {
         );
 
         // A page after one the probe was never offered, and the page after it.
-        let mut late = KvEventsProbe::new(0, "kv-events", 8);
+        let mut late = Tracker::default();
         late.offer(keys[1], Some(&keys[0]), 1, pages[1], None);
         late.offer(keys[2], Some(&keys[1]), 2, pages[2], None);
         late.changed(&keys[1], DEVICE);
         late.changed(&keys[2], DEVICE);
-        assert!(late.flush(2.0).is_none());
+        assert!(late.take().is_empty());
     }
 }
