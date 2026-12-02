@@ -10,7 +10,7 @@ use super::device::{
     CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
     MoeConfig, Package, ShadowBounds, WorkerConfig,
 };
-use super::media::{MediaConfig, VideoConfig};
+use super::media::{ChatConfig, MediaConfig, VideoConfig};
 use super::serving::{
     ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE,
     DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig,
@@ -484,6 +484,12 @@ pub struct EngineConfig {
     #[serde(default)]
     #[reload(epoch)]
     pub processor_options: serde_json::Map<String, serde_json::Value>,
+    /// How the model's processor renders and parses chat requests (`chat_config`), its template
+    /// file read into its source as the configuration resolves. Each processor reads it as it
+    /// opens, so a change builds a new epoch.
+    #[serde(default)]
+    #[reload(epoch)]
+    pub chat: ChatConfig,
     #[reload(fields)]
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
@@ -571,6 +577,7 @@ impl EngineConfig {
             speculative,
             video,
             processor_options,
+            chat,
             profiling,
             kv_events: _,
             // The deployment's root crate and the built-in packages: a generation captures its
@@ -659,6 +666,7 @@ impl EngineConfig {
             host_queue_depth: *host_queue_depth,
             video,
             processor_options,
+            chat,
         }
     }
 
@@ -748,6 +756,7 @@ pub struct BuildPart<'a> {
     pub host_queue_depth: NonZeroUsize,
     pub video: &'a VideoConfig,
     pub processor_options: &'a serde_json::Map<String, serde_json::Value>,
+    pub chat: &'a ChatConfig,
 }
 
 /// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
@@ -1263,6 +1272,7 @@ mod tests {
             speculative: SpeculativeConfig::default(),
             video: VideoConfig::default(),
             processor_options: serde_json::Map::new(),
+            chat: ChatConfig::default(),
             profiling: ProfilingConfig::default(),
             kv_events: KvEventsConfig::default(),
             package: None,

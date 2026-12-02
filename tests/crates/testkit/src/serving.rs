@@ -358,6 +358,7 @@ pub fn launch() -> EngineArgs {
         speculative: Default::default(),
         video: Default::default(),
         processor_options: Default::default(),
+        chat: Default::default(),
         profiling: Default::default(),
         kv_events: Default::default(),
         package: None,

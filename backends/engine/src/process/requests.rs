@@ -576,6 +576,7 @@ impl MainProcess {
                 crate::process::video::serves(config),
                 model.max_model_len,
                 &model.eos,
+                &config.chat,
             ))
         }))
     }

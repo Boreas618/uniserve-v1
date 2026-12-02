@@ -512,13 +512,15 @@ impl ChatEngine {
     /// Checkpoints that serve only pre-tokenized `prompt_token_ids` requests may omit
     /// `tokenizer.json`; when `tokenizer.json` is present and unreadable, the load error is
     /// recorded and surfaced to text-tokenizing callers. A deployment that serves `video` lends
-    /// its processors the checkpoint's vocabulary ([`Processors::new`]).
+    /// its processors the checkpoint's vocabulary ([`Processors::new`]), and every processor
+    /// renders and parses as the deployment's `chat` options state.
     pub(super) fn load(
         checkpoint_dir: &Path,
         base: Option<&Path>,
         video: bool,
         configured_max_model_len: u32,
         _configured_eos: &[u32],
+        chat: &proto::config::ChatConfig,
     ) -> Self {
         let config_text = read_optional(checkpoint_dir, CONFIG);
         let tokenizer_config_text = read_optional(checkpoint_dir, TOKENIZER_CONFIG);
@@ -567,7 +569,7 @@ impl ChatEngine {
         Self {
             tokenizer,
             tokenizer_error,
-            processors: Processors::new(checkpoint_dir, base, video),
+            processors: Processors::new(checkpoint_dir, base, video, chat),
             generation_config,
             max_model_len,
             max_token_id,
@@ -2521,7 +2523,7 @@ mod tests {
     /// The chat engine of the checkpoint at `dir`, its requests processed by the processors the
     /// tree's built-in packages register, which read images through the engine's media backend.
     fn engine(dir: &Path, max_model_len: u32) -> ChatEngine {
-        let engine = ChatEngine::load(dir, None, false, max_model_len, &[]);
+        let engine = ChatEngine::load(dir, None, false, max_model_len, &[], &Default::default());
         let builtins = registry::tree_builtins().expect("the built-in packages build");
         engine
             .processors
@@ -4359,7 +4361,7 @@ mod tests {
     /// the tree's built-in packages' and the deployment `tests/deployments/ergo`'s, which
     /// registers Ergo's processor.
     fn ergo_engine(dir: &Path) -> (ChatEngine, Modules) {
-        let engine = ChatEngine::load(dir, None, false, 0, &[]);
+        let engine = ChatEngine::load(dir, None, false, 0, &[], &Default::default());
         let deployment = proto::config::Package {
             directory: Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/deployments/ergo")
@@ -4434,7 +4436,7 @@ mod tests {
     #[test]
     fn a_skipping_decode_keeps_the_declared_delimiters_alone() {
         let dir = ergo_checkpoint(true);
-        let ergo = ChatEngine::load(dir.path(), None, false, 0, &[]);
+        let ergo = ChatEngine::load(dir.path(), None, false, 0, &[], &Default::default());
         let tok = ergo.tokenizer.as_ref().unwrap();
 
         let kept: Vec<u32> = ["<ctrl1>", "<ctrl2>"]

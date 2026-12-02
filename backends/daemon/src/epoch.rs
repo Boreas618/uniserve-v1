@@ -512,12 +512,6 @@ mod tests {
             config
         }
 
-        // The frontend's own options: a `Host` change.
-        let host_frontend: Vec<Case> = vec![("chat_config", |config: &mut Config| {
-            config.chat_config.template = Some(proto::config::ChatTemplateSource::Inline(
-                "{{messages}}".to_owned(),
-            ))
-        })];
         // The daemon's own options: a `Host` change.
         let host_daemon: Vec<Case> =
             vec![("logging_config.log_requests", |config: &mut Config| {
@@ -530,6 +524,12 @@ mod tests {
             }),
             ("max_model_len", |config: &mut Config| {
                 config.max_model_len = Some(NonZeroU32::new(2048).unwrap())
+            }),
+            // Every processor reads the chat options as it opens.
+            ("chat_config", |config: &mut Config| {
+                config.chat_config.template = Some(proto::config::ChatTemplateSource::Inline(
+                    "{{messages}}".to_owned(),
+                ))
             }),
             // A larger share is divided by a new epoch's ranks.
             ("mem_fraction_static", |config: &mut Config| {
@@ -700,7 +700,7 @@ mod tests {
             );
         }
 
-        for (what, edit) in host_frontend.iter().chain(host_daemon.iter()) {
+        for (what, edit) in &host_daemon {
             let next = Epoch::of(set(*edit)).expect("the configuration resolves");
             assert_eq!(
                 change(&base, &next),
@@ -769,11 +769,7 @@ mod tests {
 
         // Only an epoch update's values build the engine: the daemon's own
         // options and a generation update's leave the build config equal.
-        for (what, change) in host_frontend
-            .iter()
-            .chain(host_daemon.iter())
-            .chain(package.iter())
-        {
+        for (what, change) in host_daemon.iter().chain(package.iter()) {
             assert_eq!(
                 crate::config::engine_config(&set(*change))
                     .expect("the configuration resolves")

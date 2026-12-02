@@ -376,7 +376,7 @@ pub struct Config {
     pub kv_events_config: proto::config::KvEventsConfig,
     #[reload(daemon)]
     pub logging_config: LoggingConfig,
-    #[reload(daemon)]
+    #[reload(epoch)]
     pub chat_config: ChatConfig,
     #[reload(epoch)]
     pub video_config: VideoConfig,
@@ -602,6 +602,19 @@ impl Default for UpdateConfig {
     }
 }
 
+/// The chat options the epoch's engines read: `chat_config` with its template file read into
+/// its source, so every engine of the epoch renders the template the leader read, wherever it
+/// runs.
+fn chat(config: &ChatConfig) -> anyhow::Result<ChatConfig> {
+    let mut chat = config.clone();
+    if let Some(proto::config::ChatTemplateSource::File(path)) = &chat.template {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("reading `chat_config.template` {}", path.display()))?;
+        chat.template = Some(proto::config::ChatTemplateSource::Inline(source));
+    }
+    Ok(chat)
+}
+
 /// The configuration this deployment's epoch engines are built from.
 ///
 /// The engines' build is the one this daemon's image starts with this daemon's sysroot
@@ -677,6 +690,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         speculative: config.speculative_config.clone(),
         video: config.video_config.clone(),
         processor_options: config.mm_processor_kwargs.clone(),
+        chat: chat(&config.chat_config)?,
         profiling: config.profiling_config.clone(),
         kv_events: config.kv_events_config.clone(),
         package: config.package.clone(),

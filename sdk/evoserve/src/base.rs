@@ -481,6 +481,12 @@ pub fn checkpoint_acceptance(checkpoint: u32) -> Acceptance {
     Proxy::<dyn CheckpointObject>::new(checkpoint).acceptance()
 }
 
+/// How the deployment renders and parses chat requests (`chat_config`), as a processor's
+/// checkpoint states it.
+pub fn checkpoint_chat(checkpoint: u32) -> Result<crate::processor::ChatOptions> {
+    Proxy::<dyn CheckpointObject>::new(checkpoint).chat()
+}
+
 /// The properties of the rank's GPU (`compute::properties`).
 pub fn properties() -> Result<Properties> {
     Proxy::<dyn DeviceObject>::startup()?.properties()

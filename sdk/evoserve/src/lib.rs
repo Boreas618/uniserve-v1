@@ -717,13 +717,55 @@ mod boundary {
     }
 
     /// A conversation to render, as JSON: `messages` as the client sent them; `tools`, the tools
-    /// the model may call, absent when it may call none; `chat_template_kwargs`, the deployment's
-    /// template arguments with the request's over them; `reasoning_effort`; and
+    /// the model may call, absent when it may call none; `chat_template_kwargs`, the request's
+    /// template arguments, which a processor binds over the deployment's
+    /// ([`ChatOptions::template_kwargs`]); `reasoning_effort`; and
     /// `add_generation_prompt` and `continue_final_message`, how the prompt ends after the
     /// conversation, absent when the request states none.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Messages {
         json: Vec<u8>,
+    }
+
+    /// The shape a chat template takes message `content` in (`chat_config.template_content_format`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ContentFormat {
+        /// Content is one string.
+        String,
+        /// Content is a list of typed parts, as OpenAI states it.
+        OpenAi,
+        /// String content stays a string and a list stays a list.
+        Preserve,
+    }
+
+    /// Whether a chat processor parses a completion's reasoning apart from its content
+    /// (`chat_config.reasoning_parser`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ReasoningParser {
+        /// The model's reasoning format splits `reasoning_content` from `content`.
+        #[default]
+        Auto,
+        /// Nothing is parsed as reasoning: the reasoning delimiters and what they enclose are
+        /// content.
+        None,
+    }
+
+    /// How the deployment renders and parses its chat requests (`chat_config`), which a chat
+    /// processor reads when it opens (`Checkpoint::chat`).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ChatOptions {
+        /// The Jinja source of the chat template every request renders with, in place of the
+        /// checkpoint's own; `None` renders the checkpoint's.
+        pub template: Option<String>,
+        /// Keyword arguments bound into every render, beneath a request's own
+        /// `chat_template_kwargs` of the same name.
+        pub template_kwargs: serde_json::Map<String, serde_json::Value>,
+        /// The shape message content renders in; `None` detects it from the template.
+        pub content_format: Option<ContentFormat>,
+        /// Whether completions are parsed into reasoning and content.
+        pub reasoning_parser: ReasoningParser,
     }
 
     impl Messages {

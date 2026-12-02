@@ -942,7 +942,13 @@ mod tests {
                 function: crate::ENCODE,
             }),
         };
-        chat::Chat::new(formats, Some(TEMPLATE.to_owned()), None).expect("a template")
+        chat::Chat::new(
+            formats,
+            Some(TEMPLATE.to_owned()),
+            None,
+            evoserve::processor::ChatOptions::default(),
+        )
+        .expect("a template")
     }
 
     /// A user message of `parts`, each an image of the base64 `bytes` or a text.
@@ -1128,6 +1134,10 @@ mod tests {
 
         fn acceptance(&self) -> evoserve::progress::Acceptance {
             evoserve::progress::Acceptance::default()
+        }
+
+        fn chat(&self) -> SdkResult<evoserve::processor::ChatOptions> {
+            Ok(evoserve::processor::ChatOptions::default())
         }
     }
 
