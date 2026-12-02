@@ -1,8 +1,8 @@
 //! `evoserve stats <address>`: a serving deployment's time series on the command line.
 //!
 //! The command reads the package at the address for its name, the deployment's, connects to the
-//! socket of the daemon that serves that name on this node (`daemon::connections::command::socket`) and
-//! asks it for the series of the named metrics (`Submit::Stats`), every metric the deployment's
+//! socket of the daemon that serves that name on this node (`daemon::connections::command::socket`)
+//! and asks it for the series of the named metrics (`Submit::Stats`), every metric the deployment's
 //! probes wrote when none is named. It prints each metric and label set over the whole span and
 //! then interval by interval, oldest first, as the daemon's observation store keeps them: a
 //! histogram as its median, 99th percentile and count, a counter as its increase, a gauge as its

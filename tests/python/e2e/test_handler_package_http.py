@@ -7,7 +7,7 @@ request's outputs into the response, which the base streams. The OpenAI
 endpoints are the built-in package ``openai``; a deployment's handler at a
 path covers the built-in one there.
 
-Qwen3-32B serves on one GPU as the package ``packages/qwen3`` with the
+Qwen3-32B serves on one GPU as the package ``packages/models/qwen3`` with the
 endpoints of ``tests/deployments/qwen3-echo``: ``POST /v1/echo`` takes a
 prompt as plain text and responds with the model's greedy completion of it,
 ended by a newline, and ``POST /v1/chat/completions`` is the built-in chat

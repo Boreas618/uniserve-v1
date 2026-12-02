@@ -142,11 +142,7 @@ LOCK_RETRY_S = 10.0
 #: large load, which first states its want (``host-<host>.want``) so that no
 #: new shared holder overtakes it.
 _DEFAULT_HOST_LOCKS = (
-    SHARED_REPOSITORY
-    / "artifacts"
-    / "ownership"
-    / "engine-integration"
-    / "e2e"
+    SHARED_REPOSITORY / "artifacts" / "ownership" / "engine-integration" / "e2e"
 )
 HOST_LOCKS = Path(
     os.environ.get("EVOSERVE_HOST_LOCKS_DIR") or str(_DEFAULT_HOST_LOCKS)

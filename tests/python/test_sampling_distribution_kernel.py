@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from evoserve_testing.devices import check_cuda as checked
 
 torch = pytest.importorskip("torch")
 
@@ -89,13 +90,6 @@ ENTRIES = (
     "evoserve_sampling_distribution",
     "evoserve_sampling_one_hot",
 )
-
-
-def checked(result: tuple) -> object:
-    """The values of a driver call, which must succeed."""
-    error, *values = result
-    assert int(error) == 0, error
-    return values[0] if values else None
 
 
 class Sampler:

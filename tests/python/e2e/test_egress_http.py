@@ -1,13 +1,13 @@
 """Outbound connections: a package dials through the leader daemon.
 
-Qwen3-32B, a dense Qwen3, serves on one GPU as a deployment crate whose
-``main`` registers the model package ``packages/qwen3`` and a probe, ``egress``,
+Qwen3-32B, a dense Qwen3, serves on one GPU as a deployment crate whose ``main``
+registers the model package ``packages/models/qwen3`` and a probe, ``egress``,
 attached to ``Schedule::pick``. The deployment's ``server_config.egress`` names
 two addresses: a local listener, which answers, and a port nothing listens on.
-At its first span the probe dials the port nothing listens on and an address
-the allowlist does not name; then it dials the listener, writes ``hello``,
-reads at each later span until the listener's ``pong`` arrived, writes
-``ack:pong`` and hangs up. The case shows each outcome a package's dial has:
+At its first span the probe dials the port nothing listens on and an address the
+allowlist does not name; then it dials the listener, writes ``hello``, reads at
+each later span until the listener's ``pong`` arrived, writes ``ack:pong`` and
+hangs up. The case shows each outcome a package's dial has:
 
 - **Carried.** The listener reads ``hello``, then ``ack:pong`` after its own
   ``pong`` reached the package, then the connection's end: the package's

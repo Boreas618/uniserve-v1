@@ -26,7 +26,6 @@ members = [
     "qwen36-chunked-delta",
     "qwen36-f16",
     "qwen36-mock",
-    "qwen36-mtp",
     "qwen36-trap",
     "qwen4-exp",
     "reclaim",

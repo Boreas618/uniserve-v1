@@ -1,11 +1,11 @@
-//! Queue pair (SD §8.1): the scheduler's end of its queue pair with the buffer pool (SD §3.1,
-//! §3.5, §4.1; the architecture documentation, §11). Requests are held when the queues have no
-//! room; each completion is matched to its request by its number, dropped when its owner is
-//! gone, and passed to the executor before a batch reads it; a `Commit` outlives its owner's
-//! `Detach`; a refusal of a request's pages fails that request; and every question the pool asks
-//! the queue pair's allocator is answered once.
+//! Queue pair: the scheduler's end of its queue pair with the buffer pool. Requests are held when
+//! the queues have no room; each completion is matched to its request by its number, dropped when
+//! its owner is gone, and passed to the executor before a batch reads it; a `Commit` outlives its
+//! owner's `Detach`; a refusal of a request's pages fails that request; and every question the pool
+//! asks the queue pair's allocator is answered once.
 //!
-//! The case of completions delayed and reordered with every request ending is L6's (`l6.rs`).
+//! The case of completions delayed and reordered with every request ending is
+//! `late_completions.rs`'s.
 //! Every step of every case checks the scheduler's side of A1 to A4.
 
 use std::collections::{HashMap, HashSet};
@@ -44,8 +44,8 @@ fn sharing(id: u64, of: u64, tokens: u32, max: usize) -> GenerationRequest {
 }
 
 /// While the buffer pool takes nothing, its submission queue fills: the scheduler holds the
-/// requests it has no room for and forms no step whose pages are not placed; once the buffer
-/// pool serves again, it writes what it held and every request runs to its end (SD §3.1; BP §10).
+/// requests it has no room for and forms no step whose pages are not placed; once the buffer pool
+/// serves again, it writes what it held and every request runs to its end.
 #[test]
 fn a_stopped_pool_holds_the_requests_and_every_request_ends_once_it_serves_again() {
     let mut harness = Deployment::tokens().ring_bytes(256).build();
@@ -73,7 +73,7 @@ fn a_stopped_pool_holds_the_requests_and_every_request_ends_once_it_serves_again
 
 /// The scheduler writes a request only while the completion queue has room for the responses of
 /// every request outstanding: while the buffer pool withholds every response, it stops writing;
-/// once released, every withheld response fits the completion queue at once (SD §3.1; BP §9).
+/// once released, every withheld response fits the completion queue at once.
 #[test]
 fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_response() {
     const RING: usize = 512;
@@ -114,8 +114,7 @@ fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_response()
 }
 
 /// A completion for an owner the scheduler gave up is dropped: a request cancelled while its
-/// admission's responses were withheld has its owner detached, and its responses reach no worker
-/// (SD §3.5 `responded`).
+/// admission's responses were withheld has its owner detached, and its responses reach no worker.
 #[test]
 fn a_completion_for_a_forgotten_owner_is_dropped() {
     let mut harness = Deployment::tokens().build();
@@ -174,9 +173,9 @@ fn completions_in_any_order_are_matched_to_their_requests_by_number() {
 }
 
 /// The completions of requests the buffer pool defers to their stamps (`Commit`, `Release`,
-/// `Detach`) arrive in another order than the requests (BP §9 "Order"): withheld over several
-/// steps, they are written after the responses of requests taken after them; each is matched to
-/// its request by its number, and every request ends.
+/// `Detach`) arrive in another order than the requests: withheld over several steps, they are
+/// written after the responses of requests taken after them; each is matched to its request by its
+/// number, and every request ends.
 #[test]
 fn completions_of_stamped_requests_in_another_order_are_matched_by_number() {
     let mut harness = Deployment::tokens().build();
@@ -219,10 +218,9 @@ fn reversed_and_ended(harness: &Harness, ids: &[RequestId]) {
     assert_eq!(harness.failure(), None);
 }
 
-/// Every completion that gives entries is passed to the executor with the request it responds,
-/// and before any batch reads the entries: every block a batch's rows read, the cached prefix a
-/// request pinned included, is in the workers' tables under the row's slot when the batch is
-/// formed (SD §3.5 `responded`; BP §9, obligation 1).
+/// Every completion that gives entries is passed to the executor with the request it responds, and
+/// before any batch reads the entries: every block a batch's rows read, the cached prefix a request
+/// pinned included, is in the workers' tables under the row's slot when the batch is formed.
 #[test]
 fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
     let mut harness = Deployment::tokens().build();
@@ -289,9 +287,9 @@ fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
     }
 }
 
-/// A `Commit` followed by its request's `Detach` still commits the block (BP §9, R6): the
-/// buffer pool takes the commit before the detach, answers it `Committed`, and a later request
-/// of a prompt that continues the block's computes from after it.
+/// A `Commit` followed by its request's `Detach` still commits the block: the buffer pool takes the
+/// commit before the detach, answers it `Committed`, and a later request of a prompt that continues
+/// the block's computes from after it.
 #[test]
 fn a_commit_followed_by_its_requests_detach_still_commits() {
     let mut harness = Deployment::tokens().build();
@@ -328,8 +326,7 @@ fn a_commit_followed_by_its_requests_detach_still_commits() {
 }
 
 /// A refusal of a request's pages ends that request with an error naming the cause, and the
-/// scheduler serves on: a later request whose pages the pool places runs to its end (SD §3.5
-/// `Refused`).
+/// scheduler serves on: a later request whose pages the pool places runs to its end.
 #[test]
 fn a_refused_grow_fails_its_request_with_the_cause() {
     let mut harness = Deployment::tokens().build();
@@ -364,7 +361,7 @@ fn a_refused_grow_fails_its_request_with_the_cause() {
 }
 
 /// Every question the buffer pool asks the queue pair's allocator (`Completion::Ask`) is answered
-/// once, by an `Answer` naming it (BP: the queue pair's allocator).
+/// once, by an `Answer` naming it.
 #[test]
 fn every_question_the_pool_asks_is_answered_once() {
     let mut harness = Deployment::tokens().build();

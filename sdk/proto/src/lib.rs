@@ -62,7 +62,7 @@ pub mod process {
 /// The versions of the engine interface this build speaks: the process and request messages an
 /// engine exchanges with its daemon and a daemon with its members (this crate's schemas), and
 /// those a daemon's hot restart hands its successor inside its handoff (the records and events of
-/// the responses in flight, `backends/daemon/src/node/handoff.rs`).
+/// the responses in flight, `backends/daemon/src/node/handoff/`).
 ///
 /// A peer states the window in its hello and the daemon serves it in the newest version both
 /// speak ([`agree`]), refusing a peer whose window shares none with a typed refusal that names

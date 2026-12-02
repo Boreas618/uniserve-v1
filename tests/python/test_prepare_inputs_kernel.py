@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
+from evoserve_testing.kernels import u32
 
 torch = pytest.importorskip("torch")
 
@@ -93,18 +95,6 @@ def test_the_reference_philox_is_random123s() -> None:
     ]
 
 
-def _checked(result):
-    from cuda.bindings import driver
-
-    err = result[0] if isinstance(result, tuple) else result
-    assert err == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {err}"
-    return (
-        result[1]
-        if isinstance(result, tuple) and len(result) == 2
-        else result[1:]
-    )
-
-
 @pytest.fixture(scope="module")
 def kernel(tmp_path_factory):
     """The compiled ``prepare_inputs`` CUDA function on the active GPU."""
@@ -135,16 +125,6 @@ def kernel(tmp_path_factory):
     function = _checked(driver.cuModuleGetFunction(module, b"prepare_inputs"))
     yield function
     _checked(driver.cuModuleUnload(module))
-
-
-def u32(values: list[int]) -> torch.Tensor:
-    """A U32 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int64).to(torch.uint32).cuda()
-
-
-def i32(values: list[int]) -> torch.Tensor:
-    """An I32 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int32).cuda()
 
 
 def as_int(tensor: torch.Tensor) -> list[int]:

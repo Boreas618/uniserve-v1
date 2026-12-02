@@ -1,10 +1,10 @@
 """A deployment's model package.
 
-Qwen3-32B, a dense Qwen3 (``Qwen3ForCausalLM``, BF16), serves on one GPU as
-the model package ``packages/qwen3``: the deployment is a crate that depends
-on the interface crate and on the package, and whose ``main`` registers it.
-The package's ``forward`` runs in an instance of the deployment's wasm32
-module once per captured bucket and is replayed from then on.
+Qwen3-32B, a dense Qwen3 (``Qwen3ForCausalLM``, BF16), serves on one GPU as the
+model package ``packages/models/qwen3``: the deployment is a crate that depends
+on the interface crate and on the package, and whose ``main`` registers it. The
+package's ``forward`` runs in an instance of the deployment's wasm32 module once
+per captured bucket and is replayed from then on.
 
 - **The package computes the built-in package's logits.** Six prompts, each
   responded alone, greedily, with the twenty most likely tokens at every

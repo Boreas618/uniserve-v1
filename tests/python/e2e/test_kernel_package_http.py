@@ -1,23 +1,23 @@
 """A kernel package replaced under load, verified in a shadow sandbox.
 
 Qwen3-32B, a dense Qwen3, serves as a deployment crate of the model package
-``packages/qwen3``. While a closed loop of requests runs, the crate's `main`
-changes and the command runs again: a kernel generation. Before the engine
-loads any of it, its resident shadow sandbox, a process of its own that loads
-every rank of the engine over the serving weights, compiles the generation's
-modules, computes its fixed probe suite (prompts and decodes) with them, and
-judges the generation under the deployment's bounds (``worker_config.shadow``):
-its largest relative logit difference from the serving generation's within
-the strict bound passes it; one within the ceiling passes when the token
-distributions agree and every call of a changed function, computed by both
-sides over the same inputs of the step that differed most, lies within the
-operator bound. The reference of each call is the serving module's kernel at
-the call's key, or the base's where the serving module registers none, and
-the sandbox logs each pair with the side that computed it; a refusal names
+``packages/models/qwen3``. While a closed loop of requests runs, the crate's
+`main` changes and the command runs again: a kernel generation. Before the
+engine loads any of it, its resident shadow sandbox, a process of its own that
+loads every rank of the engine over the serving weights, compiles the
+generation's modules, computes its fixed probe suite (prompts and decodes) with
+them, and judges the generation under the deployment's bounds
+(``worker_config.shadow``): its largest relative logit difference from the
+serving generation's within the strict bound passes it; one within the ceiling
+passes when the token distributions agree and every call of a changed function,
+computed by both sides over the same inputs of the step that differed most, lies
+within the operator bound. The reference of each call is the serving module's
+kernel at the call's key, or the base's where the serving module registers none,
+and the sandbox logs each pair with the side that computed it; a refusal names
 the step and the operator that differed most.
 
 - **A kernel package within tolerance commits.** The deployment of the model
-  alone gains the kernel package ``packages/chunked-rms-norm``, whose
+  alone gains the kernel package ``tests/packages/chunked-rms-norm``, whose
   `add_rms_norm` (a Triton source in the package, compiled through the
   compile cache while the update prepares) traverses a row in chunks of 1024
   elements: the sandbox's difference lies within tolerance, the update
