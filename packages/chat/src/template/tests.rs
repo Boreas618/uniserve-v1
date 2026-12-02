@@ -7,9 +7,7 @@ use expect_test::expect;
 use serde_json::{Map, Value};
 
 use super::metadata::{NamedSpecialToken, SpecialTokens};
-use super::{
-    CHATML_TEMPLATE, ChatTemplateContentFormat, HfChatRenderer,
-};
+use super::{CHATML_TEMPLATE, ContentFormat, HfChatRenderer};
 use crate::testing::chat;
 
 type Result<T> = std::result::Result<T, Refusal>;
@@ -45,7 +43,7 @@ fn render_as(
 fn render_mm(
     template: &str,
     request: &Render,
-    content_format: Option<ChatTemplateContentFormat>,
+    content_format: Option<ContentFormat>,
 ) -> Result<String> {
     HfChatRenderer::new(Some(template.to_string()), Map::new(), content_format)
         .map_err(|error| Refusal::new(error.to_string()))?
@@ -66,7 +64,7 @@ fn string_content_format_replaces_image_with_placeholder_text() {
     let rendered = render_mm(
         "{{ messages[0].content }}",
         &image_request(),
-        Some(ChatTemplateContentFormat::String),
+        Some(ContentFormat::String),
     )
     .unwrap();
 
@@ -78,7 +76,7 @@ fn openai_content_format_normalizes_image_url_for_template() {
     let rendered = render_mm(
         "{% for item in messages[0].content %}{% if item.type == 'image' %}<|image_pad|>{% else %}{{ item.text }}{% endif %}{% endfor %}",
         &image_request(),
-        Some(ChatTemplateContentFormat::OpenAi),
+        Some(ContentFormat::OpenAi),
     )
     .unwrap();
 
@@ -280,7 +278,7 @@ fn chat_template_forces_string_content_format_when_configured() {
             "{%- if messages[0].content is string -%}{{ messages[0].content }}{%- else -%}{%- for item in messages[0].content %}{{ item.text }}|{%- endfor -%}{%- endif -%}".to_string(),
         ),
         Map::new(),
-        Some(ChatTemplateContentFormat::String),
+        Some(ContentFormat::String),
     )
     .unwrap()
     .render(&request, GenerationPromptMode::StartNewAssistant)
@@ -299,7 +297,7 @@ fn chat_template_forces_openai_content_format_when_configured() {
     let rendered = HfChatRenderer::new(
         Some("{{ messages[0].content[0].text }}{{ messages[0].content[1].text }}".to_string()),
         Map::new(),
-        Some(ChatTemplateContentFormat::OpenAi),
+        Some(ContentFormat::OpenAi),
     )
     .unwrap()
     .render(&request, GenerationPromptMode::StartNewAssistant)
@@ -442,7 +440,7 @@ fn chatml_template_respects_forced_openai_content_format() {
     let rendered = HfChatRenderer::new(
         Some(CHATML_TEMPLATE.to_string()),
         Map::new(),
-        Some(ChatTemplateContentFormat::OpenAi),
+        Some(ContentFormat::OpenAi),
     )
     .unwrap()
     .render(&request, GenerationPromptMode::StartNewAssistant)
@@ -616,11 +614,7 @@ fn chat_template_tool_call_argument_items_method_is_not_shadowed_by_field() {
 // key order and number spelling of tool arguments.
 
 /// Renders `request` for a new assistant turn.
-fn hf_render(
-    template: &str,
-    format: Option<ChatTemplateContentFormat>,
-    request: &Render,
-) -> String {
+fn hf_render(template: &str, format: Option<ContentFormat>, request: &Render) -> String {
     HfChatRenderer::new(Some(template.to_owned()), Map::new(), format)
         .expect("template should compile")
         .render(request, GenerationPromptMode::StartNewAssistant)
