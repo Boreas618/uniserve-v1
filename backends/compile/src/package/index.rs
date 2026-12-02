@@ -125,7 +125,7 @@ pub(super) struct Graph {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(super) struct Manifest {
     /// The length and SHA-256 of the manifest without the deployment's options
-    /// (`super::without_options`), which a module's digest covers.
+    /// (`super::bare_manifest`), which a module's digest covers.
     pub(super) bare: u64,
     #[serde(with = "hex_digest")]
     pub(super) bare_digest: [u8; 32],

@@ -1,8 +1,8 @@
 //! Serving replicas, standby lifecycle, failure recovery, and replica-set registry.
 //!
 //! Each independent replica owns its request hold, migrator, served arguments, standby
-//! failure-domain state, and recovery loop. [`Replicas`] owns the shared serving set,
-//! active request processor/processors, adapter table, routing schedule, and deployment
+//! failure-domain state, and recovery loop. [`super::replicas::Replicas`] owns the shared serving
+//! set, active request processor/processors, adapter table, routing schedule, and deployment
 //! replacement lock.
 
 use std::collections::BTreeMap;
