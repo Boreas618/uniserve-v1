@@ -576,7 +576,6 @@ fn arrival(request: RequestId, prompt: &[u32]) -> ServInput {
             ignore_eos: false,
         },
         home: 0,
-        params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
