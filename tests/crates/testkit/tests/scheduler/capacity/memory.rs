@@ -1,12 +1,11 @@
-//! Memory decisions (SD §8.1): what each request's contexts ask of the buffer pool as it runs
-//! (SD §4.4).
+//! Memory decisions: what each request's contexts ask of the buffer pool as it runs.
 //!
-//! A full-attention context holds every block before its request's end, so a prompt longer than
-//! its arena is refused its pages; a sliding window gives up the blocks behind its window as its
-//! request runs (`Release`), never one a later row reads, so that a prompt longer than the arena
-//! is computed in chunks within it. With a host tier, the write policy stores every block a
-//! commit publishes of a class with a host copy, each once, a sliding window's only where it
-//! still reads it at an aligned boundary of its prompt (SD §4.4 "The write policy").
+//! A full-attention context holds every block before its request's end, so a prompt longer than its
+//! arena is refused its pages; a sliding window gives up the blocks behind its window as its
+//! request runs (`Release`), never one a later row reads, so that a prompt longer than the arena is
+//! computed in chunks within it. With a host tier, the write policy stores every block a commit
+//! publishes of a class with a host copy, each once, a sliding window's only where it still reads
+//! it at an aligned boundary of its prompt.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -28,9 +27,8 @@ const WINDOW: ContextPolicy = ContextPolicy::windowed(8);
 const HYBRID: [(ContextPolicy, u32); 2] = [(ContextPolicy::append(), BLOCK), (WINDOW, BLOCK)];
 
 /// A prompt whose blocks outnumber the arena's units is rejected before it is scheduled when every
-/// block must be held at once (full attention), and is computed in chunks when a
-/// sliding window bounds the blocks that must coexist, giving up the blocks behind its window as
-/// it goes (SD §4.4 "The blocks a call needs").
+/// block must be held at once (full attention), and is computed in chunks when a sliding window
+/// bounds the blocks that must coexist, giving up the blocks behind its window as it goes.
 #[test]
 fn a_prompt_longer_than_the_region_is_computed_in_chunks_when_a_window_bounds_its_blocks() {
     // Ten blocks of prompt in a region of eight units, in chunks of eight tokens.
@@ -73,11 +71,10 @@ fn launched(harness: &Harness, group: GroupId) -> Vec<Batch> {
 }
 
 /// A sliding window gives up its blocks behind the window as the request runs, and never one a
-/// later call reads: while the request runs, `Release`s of the window's class name blocks that
-/// lie entirely before the window of every row launched after the workers stamped them
+/// later call reads: while the request runs, `Release`s of the window's class name blocks that lie
+/// entirely before the window of every row launched after the workers stamped them
 /// (`[position + 1 - window, position]`), following each other from the table's first block, and
-/// the full-attention class gives up nothing before the request's last batch (SD §4.4 "Giving up
-/// behind", §7.4).
+/// the full-attention class gives up nothing before the request's last batch.
 #[test]
 fn a_sliding_window_gives_up_its_blocks_behind_the_window_and_never_one_a_later_call_reads() {
     let mut harness = Deployment::tokens().cache(&HYBRID).build();
@@ -132,11 +129,10 @@ fn a_sliding_window_gives_up_its_blocks_behind_the_window_and_never_one_a_later_
 
 /// A model with a recurrent state holds, beside its appended blocks, the state's live page, the
 /// checkpoint its last commit took and the checkpoints its steps in flight write: a commit that
-/// snapshots gives up the checkpoints the request took before, which stay in the cache as blocks
-/// no request holds. A prompt whose blocks fit the arena is therefore admitted and computed in
-/// chunks whatever its length, though its chunks' checkpoints together outnumber the arena's
-/// spare units, and a later request that shares it continues from the checkpoint where the
-/// shared prefix ends (SD §3.4 "Recurrent-state checkpoints", §4.3 "Writing").
+/// snapshots gives up the checkpoints the request took before, which stay in the cache as blocks no
+/// request holds. A prompt whose blocks fit the arena is therefore admitted and computed in chunks
+/// whatever its length, though its chunks' checkpoints together outnumber the arena's spare units,
+/// and a later request that shares it continues from the checkpoint where the shared prefix ends.
 #[test]
 fn a_long_prompt_of_a_recurrent_model_runs_holding_one_checkpoint_and_its_prefix_is_reused() {
     let recurrent = [
@@ -252,9 +248,8 @@ fn on_the_host(harness: &Harness) -> Vec<Key> {
 /// With a host tier, every committed full-attention block is stored to the host, and a sliding
 /// window's block only when it lies in the window before an aligned boundary: here the last
 /// boundary a reissue of the prompt can reuse and the last of the prompt, both 20 tokens, so the
-/// window's blocks 3 and 4, and not block 5, which the request still holds in its window; no
-/// block is offered twice, and every block offered reaches the host (SD §4.4 "The write
-/// policy", §7.4).
+/// window's blocks 3 and 4, and not block 5, which the request still holds in its window; no block
+/// is offered twice, and every block offered reaches the host.
 #[test]
 fn full_attention_blocks_are_stored_and_windows_only_before_aligned_boundaries_each_once() {
     let mut harness = Deployment::tokens().cache(&HYBRID).host(64).build();
@@ -341,10 +336,10 @@ fn a_demotion_stores_the_cached_blocks_the_host_lacks_before_it_replies() {
     assert_eq!(replied.try_recv().ok(), Some(0));
 }
 
-/// A block the machine reclaims while its host-tier store still copies it gives its device
-/// pages back once the store ended (SD §4.4 "The write policy"): every prompt of a run of
-/// prompts that each push the last one's blocks out of a device of 32 blocks is computed, none
-/// refused for room the stored blocks kept, and the first prompt is found on the host.
+/// A block the machine reclaims while its host-tier store still copies it gives its device pages
+/// back once the store ended: every prompt of a run of prompts that each push the last one's blocks
+/// out of a device of 32 blocks is computed, none refused for room the stored blocks kept, and the
+/// first prompt is found on the host.
 #[test]
 fn a_block_reclaimed_while_it_is_stored_gives_its_pages_back_once_stored() {
     let mut harness = filled(32, 60, 6);
@@ -354,10 +349,10 @@ fn a_block_reclaimed_while_it_is_stored_gives_its_pages_back_once_stored() {
     assert_eq!(hits(&mut harness), (12, 12));
 }
 
-/// What the workers observed while they ran a batch reaches the reports from every batch, a
-/// batch that carries copies alone included: a request of one output token ends with the step
-/// that fills its blocks, so the copies its host-tier stores need run on a batch of their own,
-/// whose copy-stream time is reported beside the time of the batches that computed (SD §7.5).
+/// What the workers observed while they ran a batch reaches the reports from every batch, a batch
+/// that carries copies alone included: a request of one output token ends with the step that fills
+/// its blocks, so the copies its host-tier stores need run on a batch of their own, whose
+/// copy-stream time is reported beside the time of the batches that computed.
 #[test]
 fn the_copy_stream_time_of_a_batch_of_copies_alone_is_reported() {
     let mut harness = Deployment::tokens().host(64).build();
@@ -391,10 +386,9 @@ fn the_copy_stream_time_of_a_batch_of_copies_alone_is_reported() {
     assert_eq!(reported, batches.len() as u64);
 }
 
-/// A host-tier load the device has no room for waits for the room the group's relief frees,
-/// and loads every block the host holds (SD §4.4 "Pins, loads, clones and prefetches"): a
-/// prompt stored on the host, whose device fills with other prompts' cached blocks, is found
-/// as deep as the host holds it and computed from there.
+/// A host-tier load the device has no room for waits for the room the group's relief frees, and
+/// loads every block the host holds: a prompt stored on the host, whose device fills with other
+/// prompts' cached blocks, is found as deep as the host holds it and computed from there.
 #[test]
 fn a_host_load_short_of_room_loads_every_block_once_room_returns() {
     let mut harness = filled(24, 40, 10);
@@ -405,14 +399,13 @@ fn a_host_load_short_of_room_loads_every_block_once_room_returns() {
     assert_eq!(hits(&mut harness), (12, 12));
 }
 
-/// Requests whose host hits together take more units than the device has all end, each reading
-/// its prefix from the host once (SD §4.4 "Pins, loads, clones and prefetches"). A request
-/// waiting for its loads holds the pages placed for them: loads started side by side into room
-/// for one of them would each hold part of it and wait for the rest for ever, and a load that
-/// made a request already running on its loaded blocks give way would have that request load
-/// them again. A load starts once the room its group's running and loading requests leave holds
-/// its request's record, and a load short of room gives way to its group's shortage in the
-/// schedule's order, as a running request does.
+/// Requests whose host hits together take more units than the device has all end, each reading its
+/// prefix from the host once. A request waiting for its loads holds the pages placed for them:
+/// loads started side by side into room for one of them would each hold part of it and wait for the
+/// rest for ever, and a load that made a request already running on its loaded blocks give way
+/// would have that request load them again. A load starts once the room its group's running and
+/// loading requests leave holds its request's record, and a load short of room gives way to its
+/// group's shortage in the schedule's order, as a running request does.
 ///
 /// Four prompts of 31 full blocks each leave their blocks on the host and none on the device,
 /// then each is asked again with a tail of three more blocks, all four at once: the device's 64
@@ -516,10 +509,9 @@ fn filled(kv: u32, tokens: u32, fills: u64) -> Harness {
     harness
 }
 
-/// A prompt loaded from the host into every appended context counts its tokens once as host
-/// hits, not once per context (SD §7.5 "Hit statistics"): a deployment of two cache groups
-/// whose prompt of 13 tokens the host holds loads its 3 blocks of each group and counts 12
-/// tokens, as many as it counts hits.
+/// A prompt loaded from the host into every appended context counts its tokens once as host hits,
+/// not once per context: a deployment of two cache groups whose prompt of 13 tokens the host holds
+/// loads its 3 blocks of each group and counts 12 tokens, as many as it counts hits.
 #[test]
 fn a_host_hit_of_several_contexts_counts_its_tokens_once() {
     let mut harness = Deployment::tokens()
@@ -589,9 +581,8 @@ fn stored_on_the_host() -> (Harness, Vec<Key>) {
     (harness, keys)
 }
 
-/// A prefix the device no longer holds and the host does is loaded into the request's own pages
-/// at its positions, and the request computes from it; its hit is counted as a hit and a host
-/// hit (SD §4.4 "Pins, loads, clones and prefetches", "Hit statistics"; §7.5).
+/// A prefix the device no longer holds and the host does is loaded into the request's own pages at
+/// its positions, and the request computes from it; its hit is counted as a hit and a host hit.
 #[test]
 fn a_host_hit_is_loaded_and_counted_as_a_host_hit() {
     let (mut harness, keys) = stored_on_the_host();
@@ -623,9 +614,8 @@ fn a_host_hit_is_loaded_and_counted_as_a_host_hit() {
 }
 
 /// A `Load` the pool refuses for its class (the host copy was written by a layout whose encoding
-/// describes other tensors) is a miss, not a failure: the request computes the blocks it could
-/// not load, from its first position, and runs to its end (SD §3.5 `Refused`; §4.4 "Pins,
-/// loads, clones and prefetches").
+/// describes other tensors) is a miss, not a failure: the request computes the blocks it could not
+/// load, from its first position, and runs to its end.
 #[test]
 fn a_load_refused_for_its_class_is_a_miss_the_request_computes() {
     let (mut harness, _) = stored_on_the_host();
@@ -645,11 +635,10 @@ fn a_load_refused_for_its_class_is_a_miss_the_request_computes() {
     assert_eq!(harness.failure(), None);
 }
 
-/// A successor epoch learns the host copies of the blocks it finds cached on the device, not
-/// only the device copies (SD §4.4 "Learning the pool's catalogue"): a prompt the first epoch
-/// computed and stored on the host is found on the device by the successor's first request, and
-/// once the successor's flush evicted the device copies, a request of the same prompt loads it
-/// from the host, as deep as before.
+/// A successor epoch learns the host copies of the blocks it finds cached on the device, not only
+/// the device copies: a prompt the first epoch computed and stored on the host is found on the
+/// device by the successor's first request, and once the successor's flush evicted the device
+/// copies, a request of the same prompt loads it from the host, as deep as before.
 #[test]
 fn a_successor_finds_on_the_host_the_blocks_it_found_cached_once_they_leave_the_device() {
     let mut first = Deployment::tokens().host(64).build();
@@ -710,10 +699,10 @@ fn a_successor_of_other_weights_finds_none_of_the_blocks_of_the_first_weights() 
 }
 
 /// A map of blocks another session evicted since this scheduler learned them is a miss, not an
-/// error (SD §4.4 "Pins, loads, clones and prefetches"): an epoch that computed and stored a
-/// prompt is rolled back to after the epoch beside it, sharing its regions, evicted the prompt's
-/// device copies; its next request of the prompt, which it maps from what it knew, is admitted
-/// again without them, loads the prompt from the host and runs to its end.
+/// error: an epoch that computed and stored a prompt is rolled back to after the epoch beside it,
+/// sharing its regions, evicted the prompt's device copies; its next request of the prompt, which
+/// it maps from what it knew, is admitted again without them, loads the prompt from the host and
+/// runs to its end.
 #[test]
 fn a_map_of_blocks_another_session_evicted_loads_them_from_the_host_instead() {
     rolled_back_reader_loads_from_the_host(|| Deployment::tokens().host(64));
@@ -772,12 +761,12 @@ fn rolled_back_reader_loads_from_the_host(deployment: impl Fn() -> Deployment) {
     assert_eq!((hit - before.0, host - before.1), (12, 12));
 }
 
-/// A request whose commit finds its block already published, under a key whose device copy
-/// another session evicted since, keeps its own copy (SD §4.4 "Pins, loads, clones and
-/// prefetches"): the serving epoch's first request computed a prompt and the block its tokens
-/// fill past it; after the target beside it evicted every block and the deployment rolled back,
-/// a request of the same prompt that samples the same tokens loads the prompt from the host,
-/// computes that block again and commits it, and runs to its end with those tokens.
+/// A request whose commit finds its block already published, under a key whose device copy another
+/// session evicted since, keeps its own copy: the serving epoch's first request computed a prompt
+/// and the block its tokens fill past it; after the target beside it evicted every block and the
+/// deployment rolled back, a request of the same prompt that samples the same tokens loads the
+/// prompt from the host, computes that block again and commits it, and runs to its end with those
+/// tokens.
 #[test]
 fn a_commit_onto_a_block_another_session_evicted_keeps_the_request_s_own_copy() {
     let mut serving = Deployment::tokens().host(64).build();
@@ -846,11 +835,10 @@ fn rolled_back_after_eviction(serving: Harness, deployment: impl Fn() -> Deploym
     serving
 }
 
-/// A scheduler that serves again after a drain learns the pool's catalogue again before it
-/// admits anything, and forgets the blocks another session evicted while it was parked (SD
-/// §4.4 "Pins, loads, clones and prefetches"): after the rollback a request of the prompt the
-/// serving epoch computed asks for no block the pool no longer holds, computes the prompt and
-/// runs to its end.
+/// A scheduler that serves again after a drain learns the pool's catalogue again before it admits
+/// anything, and forgets the blocks another session evicted while it was parked: after the rollback
+/// a request of the prompt the serving epoch computed asks for no block the pool no longer holds,
+/// computes the prompt and runs to its end.
 #[test]
 fn a_scheduler_serving_again_after_a_drain_forgets_the_blocks_the_pool_no_longer_holds() {
     let mut serving = Deployment::tokens().build();
@@ -882,12 +870,12 @@ fn a_scheduler_serving_again_after_a_drain_forgets_the_blocks_the_pool_no_longer
 }
 
 /// A commit of a block whose key the machine knows, while the pool no longer holds that key
-/// (another session evicted it since), publishes the request's own copy under the key (SD §4.4
-/// "Pins, loads, clones and prefetches"): the serving epoch's request computed a prompt and the
-/// block its tokens fill, and the target beside it evicted the whole record; after the rollback,
-/// with no drain between that would list the catalogue again, a request of the same prompt that samples the same tokens computes that
-/// block again and commits it, and runs to its end; its commit is answered `Committed`, and a
-/// later request of its record finds that block on the device.
+/// (another session evicted it since), publishes the request's own copy under the key: the serving
+/// epoch's request computed a prompt and the block its tokens fill, and the target beside it
+/// evicted the whole record; after the rollback, with no drain between that would list the
+/// catalogue again, a request of the same prompt that samples the same tokens computes that block
+/// again and commits it, and runs to its end; its commit is answered `Committed`, and a later
+/// request of its record finds that block on the device.
 #[test]
 fn a_commit_of_a_block_the_pool_no_longer_holds_publishes_the_request_s_own_copy() {
     let mut serving = Deployment::tokens().build();
@@ -945,9 +933,8 @@ fn a_commit_of_a_block_the_pool_no_longer_holds_publishes_the_request_s_own_copy
 
 /// A block the host tier's load put in a waiting request's pages, which its admission's map does
 /// not reach, is a position the request computes: the blocks of the prefix before it left the
-/// device while the load waited, so the prefix ends short of it. The request writes only pages
-/// it holds writable (A4, checked at each step) and ends with its tokens (SD §4.4 "Pins, loads,
-/// clones and prefetches").
+/// device while the load waited, so the prefix ends short of it. The request writes only pages it
+/// holds writable (A4, checked at each step) and ends with its tokens.
 ///
 /// Request 1's prompt of three full blocks reaches the host, and a flush evicts its device
 /// copies; request 3, of its first two blocks, loads those two back to the device, where they

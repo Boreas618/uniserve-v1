@@ -1,8 +1,6 @@
-//! Status (SD §8.1): a request goes from waiting to running to finished, for every reason the
-//! scheduler ends one (SD §2.1 `RequestStatus`, §3.7, §7.2 "Stop conditions", "Stop strings", "A
-//! call's failure"); it is rejected at its arrival or at its admission (§3.2, §3.5, §7.2
-//! "Rejection messages"); and a cancel, an abort or a stop string the daemon matched ends it
-//! (§3.8, §7.6).
+//! Status: a request goes from waiting to running to finished, for every reason the scheduler ends
+//! one; it is rejected at its arrival or at its admission; and a cancel, an abort or a stop string
+//! the daemon matched ends it.
 //!
 //! What a request's status is reaches the daemon as its events: `Scheduled` when it leaves the
 //! waiting queue, its tokens while it runs (each with its scores when the request asks for
@@ -98,9 +96,9 @@ fn an_end_of_sequence_token_finishes_the_request_without_being_sent() {
 }
 
 /// Under `ignore_eos` an end-of-sequence token is a generated token like any other: it is sent,
-/// with its score when the request asks for scores, and the request runs to its limit; the one
-/// that reaches the limit is sent before the request finishes, so every token the usage counts
-/// is streamed (vLLM's `ignore_eos`; SD §7.2 "Stop conditions").
+/// with its score when the request asks for scores, and the request runs to its limit; the one that
+/// reaches the limit is sent before the request finishes, so every token the usage counts is
+/// streamed (vLLM's `ignore_eos`).
 #[test]
 fn an_end_of_sequence_token_is_sent_and_counted_under_ignore_eos() {
     let mut harness = Deployment::tokens().build();
@@ -131,7 +129,7 @@ fn an_end_of_sequence_token_is_sent_and_counted_under_ignore_eos() {
 /// A token's scores reach the request that asked for them: the token is sent with its own score,
 /// then its candidates, cut to the token itself and the most likely others the request asked for,
 /// each once. A request beside it that asks for no scores is sent its tokens alone, though the
-/// workers scored them (SD §7.2 "Logprobs"; vLLM's `logprobs`).
+/// workers scored them.
 #[test]
 fn a_token_carries_the_scores_its_request_asked_for_and_no_other() {
     let entry = |token_id, logprob| TokenLogprob {
@@ -214,9 +212,9 @@ fn a_token_carries_the_scores_its_request_asked_for_and_no_other() {
     assert!(unscored, "{:?}", harness.events(silent));
 }
 
-/// The events one batch's output produces reach the engine together, as one `Output::Events`
-/// (SD §2.5): each request's last token with its end, and the ends of every request the batch
-/// finished, so the engine writes the streams one step ends to their daemon at once.
+/// The events one batch's output produces reach the engine together, as one `Output::Events`: each
+/// request's last token with its end, and the ends of every request the batch finished, so the
+/// engine writes the streams one step ends to their daemon at once.
 #[test]
 fn the_events_of_one_batch_leave_together() {
     let mut harness = Deployment::tokens().build();
@@ -312,7 +310,7 @@ fn a_cancel_ends_a_waiting_request_at_once_with_no_tokens() {
 }
 
 /// A cancel ends a running request at once, while its call is still on the device: the call's
-/// output is dropped when it returns, and the request's owner is given up only then (SD §7.6).
+/// output is dropped when it returns, and the request's owner is given up only then.
 #[test]
 fn a_cancel_ends_a_running_request_at_once_and_drops_its_call_in_flight() {
     let mut harness = Deployment::tokens().build();
@@ -365,9 +363,8 @@ fn an_abort_ends_a_running_request_with_aborted() {
     );
 }
 
-/// A call that failed for a reason other than its input, a numerical fault or its rank's loss
-/// fails its request: an `Error` naming the batch, the row and the phase, then `Finished` with
-/// `Error` (SD §7.2 "A call's failure").
+/// A call that failed for a reason other than its input, a numerical fault or its rank's loss fails
+/// its request: an `Error` naming the batch, the row and the phase, then `Finished` with `Error`.
 #[test]
 fn a_failed_call_fails_its_request_with_an_error_naming_the_call() {
     let mut harness = Deployment::tokens().build();
@@ -420,7 +417,7 @@ fn a_request_failing_validation_is_rejected_at_arrival() {
 }
 
 /// A request that arrives while the waiting queue is at the policy's bound is rejected as
-/// overloaded at its arrival, and kept nowhere (SD §3.2, §7.2 "Rejection messages").
+/// overloaded at its arrival, and kept nowhere.
 #[test]
 fn a_request_beyond_the_queue_bound_is_rejected_at_arrival_as_overloaded() {
     let mut harness = Deployment::tokens().slots(1).max_queued(1).build();

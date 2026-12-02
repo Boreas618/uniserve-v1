@@ -5,12 +5,11 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-# Test support for the engine's scheduler and control thread and their callers: the fake
-# executor of the scheduler's worker groups and the Storage Server's buffer pool served in the
-# test's process, the fake engine that runs the engine's own control thread over them for the
-# daemon's tests, the policy module a test engine instantiates, the fake engine at the process
-# interface, and what the engine's own unit and integration tests serve from (a Storage Server on
-# a thread and the launch of a fixture checkpoint). Never a dependency of a serving build.
+# Test support for the engine's scheduler and its callers: the fake executor of the scheduler's
+# worker groups and the Storage Server's buffer pool served in the test's process, the built-in
+# packages a test engine instantiates, the fake engine at the process interface, and what the
+# engine's own unit and integration tests serve from (a Storage Server on a thread and the launch
+# of a fixture checkpoint). Never a dependency of a serving build.
 [features]
 default = ["engine-fakes"]
 engine-fakes = [
