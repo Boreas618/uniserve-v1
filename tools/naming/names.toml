@@ -1790,7 +1790,7 @@ id = "a-b-connections-untaken"
 area = "connections"
 from = "Untaken"
 to = "WouldBlock"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 在机器接受之前由后端报告的已取连接，正对应 io_uring IORING_OP_ACCEPT 的完成项。
 [[rename]]
@@ -1798,7 +1798,7 @@ id = "a-b-connections-accepting"
 area = "connections"
 from = "Accepting"
 to = "AcceptCompletion"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 套接字写失败即 write(2) 返回 -1，SendError 只对应 send(2)。
 [[rename]]
@@ -1806,7 +1806,7 @@ id = "a-b-connections-writefailed"
 area = "connections"
 from = "WriteFailed"
 to = "WriteError"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 新映像接管序列化状态与描述符，正是 systemd daemon-reexec 后的 deserialize 阶段，Adopted 只涵盖描述符。
 [[rename]]
@@ -1814,7 +1814,7 @@ id = "a-b-connections-finishing"
 area = "connections"
 from = "Finishing"
 to = "Deserialized"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 与输入 DaemonExecCancel 的选择保持一致。
 [[rename]]
@@ -1822,7 +1822,7 @@ id = "a-b-connections-output-execcancelled"
 area = "connections"
 from = "ExecCancelled"
 to = "ExecFailed"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 向外建立连接即 connect(2)，在 POSIX 系统中最通行，Plan 9 dial 知名度较低。
 [[rename]]
@@ -1830,7 +1830,7 @@ id = "a-b-connections-dial"
 area = "connections"
 from = "Dial"
 to = "Connect"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: Rust std 的 TcpListener 正是处于 listen 状态的套接字，名称与语义完全一致，listen_fd 只是其描述符形式。
 [[kept]]
@@ -1844,7 +1844,7 @@ area = "connections"
 from = "untaken"
 to = "would_block"
 when = "call"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: Rust std 的 TcpListener 正是处于 listen 状态的套接字，名称与语义完全一致，listen_fd 只是其描述符形式。
 [[kept]]
@@ -1861,7 +1861,7 @@ from = "connection"
 to = "fd"
 when = "call"
 impl = ["Accepted", "Dial", "Call", "Delivered", "Write", "Close", "Accepting", "NeedMore", "Commit", "Written", "WriteFailed", "Connect", "AcceptCompletion", "WriteError"]
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # Dial::connection → fd: the entry of a-b-connections-accepted-connection renames it.
 [[alias]]
@@ -1880,7 +1880,7 @@ area = "connections"
 from = "need_more"
 to = "need_bytes"
 when = "call"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # Delivered::connection → fd: the entry of a-b-connections-accepted-connection renames it.
 [[alias]]
@@ -1899,7 +1899,7 @@ area = "connections"
 from = "wrote"
 to = "written"
 when = "call"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # Close::connection → fd: the entry of a-b-connections-accepted-connection renames it.
 [[alias]]
@@ -1947,7 +1947,7 @@ id = "a-b-connections-untake"
 area = "connections"
 from = "untake"
 to = "would_block"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # need_more → need_bytes: the entry of a-b-connections-call-need-more renames it.
 [[alias]]
@@ -1965,7 +1965,7 @@ id = "a-b-connections-exec-finish"
 area = "connections"
 from = "exec_finish"
 to = "deserialized"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 与 ExecFailed 的选择一致。
 [[rename]]
@@ -1973,7 +1973,7 @@ id = "a-b-connections-exec-cancel"
 area = "connections"
 from = "exec_cancel"
 to = "exec_failed"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 与 Dial→Connect 的选择一致。
 [[rename]]
@@ -1982,7 +1982,7 @@ area = "connections"
 from = "dial"
 to = "connect"
 when = "call"
-paths = ["core/src/connections.rs", "core/tests/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**"]
 
 # source: RFC 9293 用 deliver 指 TCP 把数据交付给接收用户，与“字节已提交给处理器”一致，recv 是调用而非交付记录。
 [[kept]]
