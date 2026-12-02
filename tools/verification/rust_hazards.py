@@ -400,7 +400,7 @@ def build_and_run_case(
 
 
 # ===========================================================================
-# Model 1: Registry (`core/src/handles.rs`, `core/src/registry.rs`)
+# Model 1: Registry (`core/src/handles.rs`, `core/src/registry{.rs,/}`)
 # ===========================================================================
 
 REGISTRY_HARNESS_RS = (HERE / "registry" / "scripts" / "harness.rs").read_text()
@@ -565,7 +565,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R5_UnregisterFallback",
             mutations=(
                 Mutation(
-                    rel_path="core/src/registry.rs",
+                    rel_path="core/src/registry/unregister.rs",
                     old="let stack_empty = self.table[ii].paths[pi].stack.is_empty();",
                     new="self.table[ii].paths[pi].stack.clear(); let stack_empty = true;",
                 ),
