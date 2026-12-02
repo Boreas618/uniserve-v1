@@ -44,6 +44,14 @@ pub(crate) struct StatsLog {
 }
 
 impl StatsLog {
+    /// Adds a finished request's tokens: `prompt_tokens` of its prompt and `generation_tokens`
+    /// it generated.
+    pub(crate) fn usage(&self, prompt_tokens: u64, generation_tokens: u64) {
+        let mut interval = service::lock(&self.interval);
+        interval.prompt_tokens += prompt_tokens;
+        interval.generation_tokens += generation_tokens;
+    }
+
     /// Adds one scheduler's interval report.
     pub(crate) fn scheduler(&self, replica: u32, scheduler: u32, stats: &SchedulerStats) {
         let mut interval = service::lock(&self.interval);
@@ -62,6 +70,74 @@ impl StatsLog {
     /// Takes the interval's sums, starting the next interval from none.
     fn take(&self) -> Interval {
         std::mem::take(&mut *service::lock(&self.interval))
+    }
+
+    /// Takes the interval that lasted `seconds` and states its line, starting the next interval
+    /// from none.
+    pub(crate) fn take_line(&self, seconds: f64) -> Line {
+        Line::of(&self.take(), seconds)
+    }
+}
+
+/// What one line of the statistics log states of an interval.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Line {
+    /// Prompt tokens of the requests that finished in the interval.
+    pub(crate) prompt_tokens: u64,
+    /// Generated tokens of the requests that finished in the interval.
+    pub(crate) generation_tokens: u64,
+    /// `prompt_tokens` per second of the interval.
+    pub(crate) prompt_throughput: f64,
+    /// `generation_tokens` per second of the interval.
+    pub(crate) generation_throughput: f64,
+    /// Running requests over every scheduler's latest report.
+    pub(crate) running: u64,
+    /// Waiting requests over every scheduler's latest report.
+    pub(crate) waiting: u64,
+    /// Each scheduler's cache usage fraction, averaged over the schedulers.
+    pub(crate) cache_usage: f64,
+    /// Prefix-cache hit tokens over query tokens; 0 without a query.
+    pub(crate) prefix_cache_hit_rate: f64,
+}
+
+impl Line {
+    /// The line of `interval`, which lasted `seconds`.
+    fn of(interval: &Interval, seconds: f64) -> Self {
+        let (running, waiting, usage) = interval.occupancy.values().fold(
+            (0, 0, 0.0),
+            |(running, waiting, usage), &(more_running, more_waiting, more_usage)| {
+                (
+                    running + more_running,
+                    waiting + more_waiting,
+                    usage + more_usage,
+                )
+            },
+        );
+        let cache_usage = if interval.occupancy.is_empty() {
+            0.0
+        } else {
+            usage / interval.occupancy.len() as f64
+        };
+        let prefix_cache_hit_rate = if interval.prefix_cache_queries > 0 {
+            interval.prefix_cache_hits as f64 / interval.prefix_cache_queries as f64
+        } else {
+            0.0
+        };
+        Self {
+            prompt_tokens: interval.prompt_tokens,
+            generation_tokens: interval.generation_tokens,
+            prompt_throughput: interval.prompt_tokens as f64 / seconds,
+            generation_throughput: interval.generation_tokens as f64 / seconds,
+            running,
+            waiting,
+            cache_usage,
+            prefix_cache_hit_rate,
+        }
+    }
+
+    /// Whether no request finished in the interval.
+    fn idle(&self) -> bool {
+        self.prompt_tokens == 0 && self.generation_tokens == 0
     }
 }
 
@@ -95,40 +171,28 @@ async fn run(log: StatsLog, period: Duration) {
     let mut was_idle = true;
     loop {
         ticks.tick().await;
-        let interval = log.take();
         let now = Instant::now();
         let seconds = now.duration_since(started).as_secs_f64();
         started = now;
-
-        let prompt_throughput = interval.prompt_tokens as f64 / seconds;
-        let generation_throughput = interval.generation_tokens as f64 / seconds;
-        let idle = interval.prompt_tokens == 0 && interval.generation_tokens == 0;
-        let (running, waiting, usage) = interval.occupancy.values().fold(
-            (0, 0, 0.0),
-            |(running, waiting, usage), &(more_running, more_waiting, more_usage)| {
-                (
-                    running + more_running,
-                    waiting + more_waiting,
-                    usage + more_usage,
-                )
-            },
-        );
-        // Cache usage is each scheduler's fraction, averaged over the schedulers.
-        let cache_usage = if interval.occupancy.is_empty() {
-            0.0
-        } else {
-            usage / interval.occupancy.len() as f64
-        };
-        let prefix_cache_hit_rate = if interval.prefix_cache_queries > 0 {
-            interval.prefix_cache_hits as f64 / interval.prefix_cache_queries as f64
-        } else {
-            0.0
-        };
+        let line = log.take_line(seconds);
+        let Line {
+            prompt_tokens,
+            generation_tokens,
+            prompt_throughput,
+            generation_throughput,
+            running,
+            waiting,
+            cache_usage,
+            prefix_cache_hit_rate,
+        } = line;
+        let idle = line.idle();
 
         // An idle interval after an idle one logs at DEBUG; the first idle
         // interval after load still logs at INFO.
         if idle && was_idle {
             debug!(
+                prompt_tokens,
+                generation_tokens,
                 prompt_throughput,
                 generation_throughput,
                 running,
@@ -139,6 +203,8 @@ async fn run(log: StatsLog, period: Duration) {
             );
         } else {
             info!(
+                prompt_tokens,
+                generation_tokens,
                 prompt_throughput,
                 generation_throughput,
                 running,
