@@ -62,10 +62,15 @@ use qwen3_vl::VisionConfig;
 
 use crate::audio::{AudioDecoder, AudioVaeConfig};
 use crate::audio_encoder::AudioEncoder;
-use crate::config::{AUDIO_CHANNELS, DenoiserConfig, FRAMES, LATENT_COMPRESSION, VsaConfig};
+use crate::config::{DenoiserConfig, VsaConfig};
 use crate::encoder::{EncoderConfig, VideoEncoder};
 use crate::network::{Modulation, Refiner, Transformer, levels};
 use crate::packing::{Condition, Layout, Role, VideoRequest};
+use crate::request::video::frames::requested_frames;
+use crate::request::{
+    AUDIO_CHANNELS, FPS, FRAMES, LATENT_COMPRESSION, MAX_SECONDS, NAMED_ASPECT_RATIOS,
+    RESOLUTION_RULE,
+};
 use crate::text::{TextConfig, TextEncoder};
 use crate::vae::{VideoDecoder, VideoVaeConfig};
 
@@ -78,10 +83,10 @@ pub fn register() {
     evoserve::register::processor::<crate::request::H3Processor>(ARCHITECTURE);
 }
 
-/// The longest video, in seconds, and the largest resolution, in latent cells: the bound of a
-/// request's latents.
-const MAX_SECONDS: u32 = 15;
-const MAX_LATENT_CELLS: u32 = (768 / LATENT_COMPRESSION) * (1344 / LATENT_COMPRESSION);
+/// The largest resolution the resolution rule admits, in latent cells: with the longest video
+/// ([`MAX_SECONDS`]), the bound of a request's latents.
+const MAX_LATENT_CELLS: u32 =
+    RESOLUTION_RULE.max_pixels / (LATENT_COMPRESSION * LATENT_COMPRESSION);
 
 /// What one request keeps on the device.
 #[derive(Contexts)]
@@ -131,17 +136,6 @@ fn part<'a, T>(part: &'a Option<T>, name: &str) -> Result<&'a T> {
     part.as_ref()
         .ok_or_else(|| Error::new(format!("this rank computes with no {name}")))
 }
-
-/// The resolutions the network generates, `(width, height)`: the 768-pixel short edge at each named
-/// aspect ratio, 21:9 to 9:16.
-const RESOLUTIONS: [(u32, u32); 6] = [
-    (1536, 672),
-    (1344, 768),
-    (1024, 768),
-    (768, 768),
-    (768, 1024),
-    (768, 1344),
-];
 
 /// The capacities the deployment serves requests in, as the base states them with each request:
 /// the prompt rows of every layout, the condition rows of the request's rung, and the largest
@@ -237,19 +231,24 @@ impl MinimaxH3 {
         part(&self.network, "denoising network")
     }
 
-    /// The rows of the largest layout of `capacity` at any resolution the network generates and any
-    /// timeline of the frame rule up to the capacity's longest: the bound the attention's kernels
-    /// are compiled for, one for every layout of a deployment.
-    fn max_rows(&self, capacity: &Capacity) -> usize {
+    /// The rows of the largest layout of `capacity` at any resolution the network generates (the
+    /// resolution rule's resolution of each named aspect ratio) and any timeline of the frame rule
+    /// up to the capacity's longest: the bound the attention's kernels are compiled for, one for
+    /// every layout of a deployment.
+    fn max_rows(&self, capacity: &Capacity) -> Result<usize> {
         let mut bound = 0;
-        for (width, height) in RESOLUTIONS {
+        for &(across, down) in &NAMED_ASPECT_RATIOS {
+            let resolution = RESOLUTION_RULE
+                .resolution(f64::from(across), f64::from(down))
+                .map_err(|error| Error::new(error.to_string()))?;
+            let (width, height) = (resolution.width, resolution.height);
             let mut frames = FRAMES.min_frames;
             while frames <= capacity.frames {
                 let request = VideoRequest {
                     width,
                     height,
                     frames,
-                    fps: config::FPS,
+                    fps: FPS,
                     text_tokens: 1,
                     conditions: Vec::new(),
                     vision_spans: Vec::new(),
@@ -264,7 +263,7 @@ impl MinimaxH3 {
                 frames += FRAMES.clip_frames;
             }
         }
-        bound
+        Ok(bound)
     }
 
     /// The batch's one request, its media record and the call the batch computes of it: a
@@ -499,7 +498,7 @@ impl MinimaxH3 {
         };
         let (request, capacity) = video_request(media);
         let layout = self.layout(&request, &capacity);
-        let max_rows = self.max_rows(&capacity);
+        let max_rows = self.max_rows(&capacity)?;
         let transformer = &self.config.transformer;
         let schedule = &self.config.schedule;
         if step >= schedule.num_steps() {
@@ -812,7 +811,7 @@ fn plan(media: &Media, steps: u32) -> Vec<Call> {
     // keeps its tail too.
     let units = media.units as usize;
     let body = FRAMES.clip_frames as usize;
-    let tail = (FRAMES.min_frames - FRAMES.clip_frames) as usize;
+    let tail = FRAMES.tail_frames() as usize;
     for unit in 0..units {
         let keep = body + if unit + 1 == units { tail } else { 0 };
         calls.extend([
@@ -1083,7 +1082,7 @@ impl Model for MinimaxH3 {
         // The longest clip a deployment admits, its frames aligned up to the frame rule as a
         // request's are: its latents fill each page, the audio's over the aligned duration
         // (362 frames, 603 steps, at 15 seconds).
-        let aligned = FRAMES.align_up(MAX_SECONDS * config::FPS);
+        let aligned = FRAMES.align_up(requested_frames(MAX_SECONDS, FPS));
         let frames = FRAMES.latent_frames(aligned) as usize;
         let steps = packing::clip_audio_steps(aligned) as usize;
         // A request's latents of each modality: one F32 value a channel and a latent cell.

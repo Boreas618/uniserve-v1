@@ -16,9 +16,10 @@
 //! host arithmetic of integers and of FP64 coordinates rounded once to FP32, so it computes the
 //! same values on every host.
 
-use crate::config::{
+use crate::config::{TransformerConfig, VsaConfig};
+use crate::request::{
     AUDIO_CHANNELS, AUDIO_HOP, AUDIO_LATENTS_PER_SECOND, FPS, FRAMES, LATENT_COMPRESSION,
-    PATCH_PIXELS, PATCH_SIDE, TransformerConfig, VsaConfig,
+    PATCH_PIXELS, PATCH_SIDE,
 };
 
 /// The modality tag of a row, which picks its third of a block's modulation row.

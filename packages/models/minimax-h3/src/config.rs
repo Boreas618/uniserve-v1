@@ -1,30 +1,10 @@
 //! What the model reads of its checkpoint: the network's configuration, the schedule its
-//! schedulers and a student's contract state, and the pipeline's fixed rules.
+//! schedulers and a student's contract state. The family's fixed rules (its output clock, frame
+//! rule and latent compression) are the request module's ([`crate::request`]).
 
 use evoserve::prelude::*;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-
-/// Frames per second of every generated video.
-pub(crate) const FPS: u32 = 24;
-
-/// Audio latent steps per second.
-pub(crate) const AUDIO_LATENTS_PER_SECOND: u32 = 40;
-
-/// Samples one audio latent step covers at 32 kHz.
-pub(crate) const AUDIO_HOP: u32 = 32_000 / AUDIO_LATENTS_PER_SECOND;
-
-/// Channels of every audio track: stereo, packed channel-major.
-pub(crate) const AUDIO_CHANNELS: u32 = 2;
-
-/// The video VAE's spatial compression: one latent cell per `16 x 16` pixels.
-pub(crate) const LATENT_COMPRESSION: u32 = 16;
-
-/// The transformer's patch side in latent cells.
-pub(crate) const PATCH_SIDE: u32 = 2;
-
-/// Pixels along one side of a denoiser patch.
-pub(crate) const PATCH_PIXELS: u32 = LATENT_COMPRESSION * PATCH_SIDE;
 
 /// The training schedule a distilled student's rungs count in.
 const NUM_TRAIN_TIMESTEPS: f64 = 1000.0;
@@ -37,42 +17,6 @@ pub(crate) const CONTRACT: &str = "fastvideo_inference.json";
 
 /// The tile shapes `[frames, rows, columns]` of the sparse attention's tile sizes.
 const TILE_SHAPES: [(u32, [u32; 3]); 2] = [(64, [4, 4, 4]), (128, [4, 4, 8])];
-
-/// How the video VAE divides frames into clips: `17n + 5` frames, five latent frames a clip and
-/// two for the 5-frame tail.
-pub(crate) struct FrameClips {
-    pub(crate) min_frames: u32,
-    pub(crate) clip_frames: u32,
-    pub(crate) clip_latent_frames: u32,
-    pub(crate) tail_latent_frames: u32,
-}
-
-pub(crate) const FRAMES: FrameClips = FrameClips {
-    min_frames: 22,
-    clip_frames: 17,
-    clip_latent_frames: 5,
-    tail_latent_frames: 2,
-};
-
-impl FrameClips {
-    /// The fewest legal frames of at least `requested`.
-    pub(crate) const fn align_up(&self, requested: u32) -> u32 {
-        let beyond = requested.saturating_sub(self.min_frames);
-        self.min_frames + beyond.div_ceil(self.clip_frames) * self.clip_frames
-    }
-
-    /// The latent frames `frames` encode to: a clip's latents per clip, less what the tail drops.
-    pub(crate) const fn latent_frames(&self, frames: u32) -> u32 {
-        match frames {
-            0 => 0,
-            1 => 1,
-            _ => {
-                frames.div_ceil(self.clip_frames) * self.clip_latent_frames
-                    - (self.clip_latent_frames - self.tail_latent_frames)
-            }
-        }
-    }
-}
 
 /// The JSON file `name` of the checkpoint, read as its typed fields: a missing field, a value of
 /// another type, or a conversion's refusal names the file.

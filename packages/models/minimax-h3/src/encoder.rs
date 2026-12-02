@@ -17,7 +17,8 @@ use layers::ops::{
 use layers::prelude::*;
 use serde::Deserialize;
 
-use crate::config::{FRAMES, sidecar};
+use crate::config::sidecar;
+use crate::request::FRAMES;
 use crate::vae::tile_ranges;
 
 /// The frames a causal convolution pads in front of the first.
