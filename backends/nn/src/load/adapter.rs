@@ -243,6 +243,13 @@ impl Adapter {
         })
     }
 
+    /// The checkpoint parameters the adapter edits (low-rank pairs and deltas), by name, each
+    /// once: what a shard set has to hold for the adapter to fuse into it
+    /// ([`crate::Checkpoint::attach`]). Assigned parameters are not among them.
+    pub fn edited(&self) -> impl Iterator<Item = &str> {
+        self.edits.keys().map(String::as_str)
+    }
+
     /// Fuse this adapter into `checkpoint`, a flat shard set: the adapter's file joins the
     /// checkpoint's files, each assigned parameter becomes one of its tensors, and each edited one
     /// reads fused from then on.
