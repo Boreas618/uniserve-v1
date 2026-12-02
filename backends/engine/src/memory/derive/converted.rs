@@ -607,6 +607,8 @@ mod tests {
                 },
                 gpus: vec![gpu(1)],
                 links: links.clone(),
+                ends: Vec::new(),
+                task_ns: 0,
             };
             let manifest = Manifest::compute(&request).unwrap();
             assert!(!manifest.decodes.is_empty(), "the half converts");
@@ -686,6 +688,8 @@ mod tests {
             },
             gpus: vec![gpu(1)],
             links,
+            ends: Vec::new(),
+            task_ns: 0,
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
@@ -796,6 +800,8 @@ mod tests {
             },
             gpus: vec![gpu(target_gpu)],
             links: all_links(target_gpu + 1),
+            ends: Vec::new(),
+            task_ns: 0,
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert!(

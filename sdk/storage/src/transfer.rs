@@ -294,6 +294,28 @@ pub struct LinkBandwidth {
     pub bytes_per_second: u64,
 }
 
+/// What one end of a host sustains while it copies over all of its links at once, as its host's
+/// calibration states it: a GPU's egress while it copies into every other GPU of the host that
+/// it reaches, its ingress while every such GPU copies into it, and its duplex while both run
+/// together; host storage's egress while it copies into every GPU, its ingress while every GPU
+/// copies into it, and its duplex while both run together.
+///
+/// On a switched fabric (NVSwitch) the links of one GPU share its ports, so a GPU's egress and
+/// ingress are less than the sum of its links' bandwidths, each measured alone ([`LinkBandwidth`]).
+/// A copy manifest bounds the copies that leave an end by its egress and those that enter it by
+/// its ingress, besides each link's own bandwidth (`crate::manifest::Request::ends`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EndBandwidth {
+    pub end: LinkEnd,
+    /// Bytes per second leaving the end while it copies over all of its links at once.
+    pub egress: u64,
+    /// Bytes per second entering the end while all of its links copy into it at once.
+    pub ingress: u64,
+    /// Bytes per second leaving and entering the end together while it copies over all of its
+    /// links in both directions at once.
+    pub duplex: u64,
+}
+
 /// A range of storage a Transfer Server registered with its NIXL agent, as a
 /// peer's READ names it: NIXL finds the registration in the agent's
 /// metadata by the range's key, address and length.
@@ -622,6 +644,16 @@ pub struct TransferListing {
     /// The links its host's calibration states, and those from other hosts a task copied over;
     /// empty until it reported them.
     pub links: Vec<LinkBandwidth>,
+    /// What each end of its host sustains over all of its links at once, as its host's
+    /// calibration states it; empty until it reported them (from version 44).
+    #[serde(default)]
+    pub ends: Vec<EndBandwidth>,
+    /// The fixed cost of one task, in nanoseconds: the time from a task's hand-off to the
+    /// Transfer Server to the server's handling of its end, of a one-page copy between host
+    /// storages the server timed once this Transfer Server reported its links; `None` until
+    /// it did (from version 44). A task pays it once however many links it copies over.
+    #[serde(default)]
+    pub task_ns: Option<u64>,
     /// The device storage its CUDA context takes on each GPU it uses.
     pub contexts: Vec<ContextBytes>,
     /// The tasks it runs.

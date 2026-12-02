@@ -9,6 +9,11 @@
 //! - each link within the host ([`LinkCost`]): each GPU's own storage, each pair of GPUs whose
 //!   copy engines address each other, each GPU to and from host storage on its NUMA node, and host
 //!   storage to itself;
+//! - what each end of the host sustains over all of its links at once ([`EndBandwidth`]): a GPU's
+//!   egress while it copies into every other GPU that reaches it and its ingress while every such
+//!   GPU copies into it, and host storage's egress into every GPU and ingress from every GPU at
+//!   once. The links of a GPU on a switched fabric share its ports, so these are what bounds a
+//!   GPU's copies to or from several peers at once, which no link measured alone states;
 //! - the rate of copies from another host into each end here ([`RemoteCost`]): over the NVLink
 //!   fabric into a GPU, and NIXL READs through the host's RDMA ports, when the step was asked to
 //!   time them.
@@ -20,9 +25,13 @@
 //! bandwidth. A copy over a path the record does not state fails, naming the path: the Transfer
 //! Server never measures a path itself, and never assumes a rate.
 //!
-//! The Storage Server reads the record its settings name (`storage_config.transfer_calibration`)
-//! when it starts, refuses one that does not hold together ([`Calibration::check`]), and gives it
-//! to its Transfer Server; the Transfer Server refuses to start when the driver shows no GPU of
+//! The record states the version of its format ([`FORMAT`]). The Storage Server reads the record
+//! its settings name (`storage_config.transfer_calibration`) when it starts: a record of another
+//! format, or of none (records written before the format was versioned), was measured by an
+//! earlier calibration step and lacks what this one measures, so the server measures the host
+//! again with the paths the stale record timed and replaces it ([`Calibration::current`]); it
+//! refuses a current record that does not hold together ([`Calibration::check`]), and gives the
+//! record to its Transfer Server; the Transfer Server refuses to start when the driver shows no GPU of
 //! the record's.
 
 pub mod measure;
@@ -32,13 +41,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ::storage::protocol::{ContextBytes, Link, LinkBandwidth, LinkEnd};
+use ::storage::protocol::{ContextBytes, EndBandwidth, Link, LinkBandwidth, LinkEnd};
 use serde::{Deserialize, Serialize};
+
+/// The version of the record's format, which grows whenever the calibration step measures
+/// something earlier steps did not. Version 2 states each end's egress, ingress and duplex
+/// ([`Calibration::ends`]); version 3 times each link within the host with copies of the chunks
+/// the Transfer Server cuts (`Method::chunk_us`); records before version 2 state no version.
+pub const FORMAT: u32 = 3;
 
 /// What the calibration step measured of one host's copy paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Calibration {
+    /// The version of the record's format ([`FORMAT`]).
+    pub format: u32,
     /// How the step timed each path.
     pub method: Method,
     /// The GPUs calibrated, which the Transfer Server copies on, each with the device storage its
@@ -46,6 +63,9 @@ pub struct Calibration {
     pub gpus: Vec<ContextBytes>,
     /// Each link within the host.
     pub links: Vec<LinkCost>,
+    /// What each end of the host sustains over all of its links at once: host storage's, and
+    /// that of each GPU another GPU of the host reaches.
+    pub ends: Vec<EndBandwidth>,
     /// The rate of copies from another host into each end of this host the step timed.
     pub remote: Vec<RemoteCost>,
 }
@@ -55,6 +75,10 @@ pub struct Calibration {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Method {
+    /// The wire time of a chunk the links' copies were timed in, in microseconds: each link
+    /// within the host was timed with copies of the chunk the Transfer Server cuts its copies
+    /// over the link into at this chunk time; the paths from other hosts with the sample.
+    pub chunk_us: u64,
     pub sample_bytes: u64,
     pub samples: u32,
 }
@@ -107,12 +131,15 @@ impl Calibration {
     /// for timing nothing.
     pub fn untimed(gpus: Vec<ContextBytes>) -> Self {
         Self {
+            format: FORMAT,
             method: Method {
+                chunk_us: 0,
                 sample_bytes: 0,
                 samples: 0,
             },
             gpus,
             links: Vec::new(),
+            ends: Vec::new(),
             remote: Vec::new(),
         }
     }
@@ -136,6 +163,106 @@ impl Calibration {
             ))
         })?;
         Ok(calibration)
+    }
+
+    /// The calibration of the record at `path`, measured again first when the record is of
+    /// another format than [`FORMAT`]: `program`'s calibration step (`storage-server calibrate`)
+    /// times the same paths the stale record states (host storage alone when it states no GPU,
+    /// READs, Transfer Engine READs and fabric copies when it states their rates) with its
+    /// sample and copies, in chunks of the server's `chunk` time, and replaces the record. The measurement holds an exclusive lock of
+    /// `<path>.lock`, so servers starting together on one host measure it once and never time
+    /// each other's copies; one that waited reads the record the other wrote. The step needs
+    /// the host's GPUs idle to time them faithfully, as the calibration step always does.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the record cannot be read or is no JSON document, the step fails, or the
+    /// record does not hold together ([`Calibration::read`]).
+    pub fn current(
+        path: &Path,
+        program: &crate::Program,
+        chunk: Duration,
+    ) -> Result<Self, crate::Error> {
+        if Self::stale(path)?.is_none() {
+            return Self::read(path);
+        }
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open({
+                let mut lock = path.as_os_str().to_owned();
+                lock.push(".lock");
+                lock
+            })
+            .map_err(|error| {
+                crate::Error::Calibration(format!("locking {}: {error}", path.display()))
+            })?;
+        rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).map_err(|error| {
+            crate::Error::Calibration(format!("locking {}: {error}", path.display()))
+        })?;
+        // Another server may have measured the host while this one waited for the lock.
+        let Some(stale) = Self::stale(path)? else {
+            return Self::read(path);
+        };
+        tracing::warn!(
+            path = %path.display(),
+            format = ?stale.format,
+            current = FORMAT,
+            "the transfer calibration is of another format: measuring the host again"
+        );
+        let mut entry: Vec<std::ffi::OsString> = vec![
+            "calibrate".into(),
+            "--output".into(),
+            path.as_os_str().to_owned(),
+            "--sample-mib".into(),
+            (stale.method.sample_bytes >> 20).max(1).to_string().into(),
+            "--samples".into(),
+            stale.method.samples.max(1).to_string().into(),
+            "--chunk-us".into(),
+            chunk.as_micros().max(1).to_string().into(),
+        ];
+        let flags = [
+            (stale.gpus.is_empty(), "--host-only"),
+            (stale.paths.contains(&RemotePath::Read), "--reads"),
+            (
+                stale.paths.contains(&RemotePath::Mooncake),
+                "--mooncake-reads",
+            ),
+            (stale.paths.contains(&RemotePath::Fabric), "--fabric"),
+        ];
+        entry.extend(
+            flags
+                .into_iter()
+                .filter(|(stated, _)| *stated)
+                .map(|(_, flag)| flag.into()),
+        );
+        let failed = |reason: String| {
+            crate::Error::Calibration(format!(
+                "measuring {} again failed: {reason}",
+                path.display()
+            ))
+        };
+        let (mut child, _pidfd) = program
+            .spawn(&entry, &[], std::process::Stdio::null())
+            .map_err(|error| failed(error.to_string()))?;
+        let status = child.wait().map_err(|error| failed(error.to_string()))?;
+        if !status.success() {
+            return Err(failed(format!("the calibration step ended {status}")));
+        }
+        Self::read(path)
+    }
+
+    /// What a stale record at `path` states of how it was measured; `None` when the record is
+    /// of the current format.
+    fn stale(path: &Path) -> Result<Option<Stale>, crate::Error> {
+        let document = std::fs::read(path).map_err(|error| {
+            crate::Error::Calibration(format!("{} cannot be read: {error}", path.display()))
+        })?;
+        let stale: Stale = serde_json::from_slice(&document).map_err(|error| {
+            crate::Error::Calibration(format!("{} is no calibration: {error}", path.display()))
+        })?;
+        Ok((stale.format != Some(FORMAT)).then_some(stale))
     }
 
     /// Writes this calibration atomically as JSON to `path` after verifying it holds together
@@ -206,12 +333,21 @@ impl Calibration {
     /// Whether the record holds together: the method times something, every path has a
     /// nonzero bandwidth and is stated once, every GPU its links or remote paths name is a
     /// calibrated GPU, and every calibrated GPU has its own link and its links to and from host
-    /// storage, beside the link of host storage to itself.
+    /// storage, beside the link of host storage to itself; the record is of the current format
+    /// ([`FORMAT`]); every end's egress, ingress and duplex are
+    /// nonzero and stated once, for host storage when a GPU is calibrated and for every GPU
+    /// another GPU of the host reaches, and for no other end.
     ///
     /// # Errors
     ///
     /// The first reason it does not.
     pub fn check(&self) -> Result<(), String> {
+        if self.format != FORMAT {
+            return Err(format!(
+                "the record is of format {}, not {FORMAT}",
+                self.format
+            ));
+        }
         if self.method.sample_bytes == 0 || self.method.samples == 0 {
             return Err("the method times no copy".into());
         }
@@ -261,6 +397,62 @@ impl Calibration {
                     remote.path, remote.destination
                 ));
             }
+        }
+        for (index, measured) in self.ends.iter().enumerate() {
+            if !calibrated(&measured.end) {
+                return Err(format!(
+                    "{:?} is neither host storage nor a calibrated GPU",
+                    measured.end
+                ));
+            }
+            if measured.egress == 0 || measured.ingress == 0 || measured.duplex == 0 {
+                return Err(format!(
+                    "{:?} has no egress, ingress or duplex",
+                    measured.end
+                ));
+            }
+            if self.ends[..index]
+                .iter()
+                .any(|earlier| earlier.end == measured.end)
+            {
+                return Err(format!("{:?} is stated twice", measured.end));
+            }
+        }
+        // The ends with links between them: host storage once a GPU is calibrated, and each GPU
+        // a peer link reaches or leaves.
+        let mut joined: Vec<LinkEnd> = Vec::new();
+        if !self.gpus.is_empty() {
+            joined.push(LinkEnd::Host);
+        }
+        for measured in &self.links {
+            let link = &measured.link;
+            if link.source != link.destination
+                && link.source != LinkEnd::Host
+                && link.destination != LinkEnd::Host
+            {
+                for end in [&link.source, &link.destination] {
+                    if !joined.contains(end) {
+                        joined.push(end.clone());
+                    }
+                }
+            }
+        }
+        for end in &joined {
+            if !self.ends.iter().any(|measured| measured.end == *end) {
+                return Err(format!(
+                    "the egress and ingress of {end:?} are not calibrated"
+                ));
+            }
+        }
+        if let Some(stray) = self
+            .ends
+            .iter()
+            .find(|measured| !joined.contains(&measured.end))
+        {
+            return Err(format!(
+                "{:?} has no link to another end, so no egress or ingress",
+                stray.end
+            ));
         }
         let host = LinkEnd::Host;
         let mut required = vec![(host.clone(), host.clone())];
@@ -330,6 +522,36 @@ impl Calibration {
             });
         measured.chain(within).collect()
     }
+}
+
+/// What a record of any format states of how it was measured: its format, method, GPUs and the
+/// paths from other hosts it timed.
+#[derive(Deserialize)]
+struct Stale {
+    format: Option<u32>,
+    method: StaleMethod,
+    gpus: Vec<serde_json::Value>,
+    #[serde(default, rename = "remote", deserialize_with = "remote_paths")]
+    paths: Vec<RemotePath>,
+}
+
+/// The sample and copies of a record of any format's method.
+#[derive(Deserialize)]
+struct StaleMethod {
+    sample_bytes: u64,
+    samples: u32,
+}
+
+/// The paths of a record's `remote` entries.
+fn remote_paths<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<RemotePath>, D::Error> {
+    #[derive(Deserialize)]
+    struct Entry {
+        path: RemotePath,
+    }
+    let entries: Vec<Entry> = Deserialize::deserialize(deserializer)?;
+    Ok(entries.into_iter().map(|entry| entry.path).collect())
 }
 
 /// Maximum number of chunks an asynchronous copy thread keeps in flight so high-latency
@@ -403,11 +625,22 @@ mod tests {
         }
     }
 
+    fn end(end: LinkEnd, egress: u64, ingress: u64) -> EndBandwidth {
+        EndBandwidth {
+            end,
+            egress,
+            ingress,
+            duplex: egress + ingress,
+        }
+    }
+
     /// A calibration of host storage and one GPU, with READs into the GPU.
     fn calibration() -> Calibration {
         let gpu = LinkEnd::Device { gpu: GPU };
         Calibration {
+            format: FORMAT,
             method: Method {
+                chunk_us: 1000,
                 sample_bytes: 64 << 20,
                 samples: 8,
             },
@@ -421,6 +654,7 @@ mod tests {
                 link(LinkEnd::Host, gpu.clone(), 200e9 as u64),
                 link(gpu.clone(), LinkEnd::Host, 200e9 as u64),
             ],
+            ends: vec![end(LinkEnd::Host, 300e9 as u64, 300e9 as u64)],
             remote: vec![RemoteCost {
                 path: RemotePath::Read,
                 destination: gpu,
@@ -542,6 +776,66 @@ mod tests {
         });
         for refused in [missing, stranger, twice, idle, untimed, fabric_into_host] {
             assert!(refused.check().is_err(), "{refused:?} was not refused");
+        }
+    }
+
+    /// A calibration of host storage and two GPUs that reach each other: both GPUs and host
+    /// storage state their egress and ingress.
+    fn peers() -> Calibration {
+        let (one, two) = (
+            LinkEnd::Device { gpu: GPU },
+            LinkEnd::Device { gpu: [9; 16] },
+        );
+        let mut calibration = calibration();
+        calibration.gpus.push(ContextBytes {
+            gpu: [9; 16],
+            bytes: 500 << 20,
+        });
+        calibration.links.extend([
+            link(two.clone(), two.clone(), 2e12 as u64),
+            link(LinkEnd::Host, two.clone(), 200e9 as u64),
+            link(two.clone(), LinkEnd::Host, 200e9 as u64),
+            link(one.clone(), two.clone(), 700e9 as u64),
+            link(two.clone(), one.clone(), 700e9 as u64),
+        ]);
+        calibration.ends.extend([
+            end(one, 650e9 as u64, 640e9 as u64),
+            end(two, 650e9 as u64, 640e9 as u64),
+        ]);
+        calibration
+    }
+
+    /// The egress and ingress of each end with links to other ends read back as written; a
+    /// record that leaves out a GPU's, states one twice or without a rate, states one for an end
+    /// with no link to another end, or leaves out host storage's is refused.
+    #[test]
+    fn every_end_with_links_states_its_egress_and_ingress() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("transfer.json");
+        let written = peers();
+        written.write(&path).unwrap();
+        assert_eq!(Calibration::read(&path).unwrap().ends, written.ends);
+
+        let mut missing = peers();
+        missing.ends.pop();
+        let mut twice = peers();
+        twice.ends.push(twice.ends[1].clone());
+        let mut idle = peers();
+        idle.ends[1].ingress = 0;
+        let mut stray = calibration();
+        stray.ends.push(end(
+            LinkEnd::Device { gpu: GPU },
+            650e9 as u64,
+            640e9 as u64,
+        ));
+        let mut hostless = calibration();
+        hostless.ends.clear();
+        for refused in [missing, twice, idle, stray, hostless] {
+            assert!(
+                refused.check().is_err(),
+                "{:?} was not refused",
+                refused.ends
+            );
         }
     }
 

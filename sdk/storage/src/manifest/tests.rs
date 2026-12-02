@@ -5,7 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::records::{Location, Sharing};
-use crate::transfer::{Link, LinkEnd, Listing, Region, Retainer, TensorListing, TransferListing};
+use crate::transfer::{
+    EndBandwidth, Link, LinkEnd, Listing, Region, Retainer, TensorListing, TransferListing,
+};
 
 use super::*;
 
@@ -474,6 +476,8 @@ fn tensor_parallel_replicas_become_expert_parallel_ranks() {
     );
     let target = epoch((0..4).map(|rank| (None, moe_rank(1, 0, 4, rank))).collect());
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source,
         target,
         gpus: (0..4).map(gpu).collect(),
@@ -594,6 +598,8 @@ fn ranks_take_the_gpus_that_hold_their_experts() {
             .collect(),
     );
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source,
         target,
         gpus: (0..4).map(gpu).collect(),
@@ -633,6 +639,8 @@ fn running_target_ranks_keep_their_gpus() {
             .collect(),
     );
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source,
         target,
         gpus: (0..4).map(gpu).collect(),
@@ -682,6 +690,8 @@ fn a_tie_of_local_bytes_goes_to_the_gpu_the_sources_reach_fastest() {
     // Neither GPU 1 nor GPU 2 holds the weight; GPU 0 reaches GPU 2 four times faster.
     for (slow, fast) in [(1, 2), (2, 1)] {
         let request = Request {
+            task_ns: 0,
+            ends: Vec::new(),
             source: source.clone(),
             target: target.clone(),
             gpus: vec![gpu(1), gpu(2)],
@@ -738,6 +748,8 @@ fn ranks_on_another_host_receive_over_the_links_from_its_gpus() {
         measured.push(read(1, destination, 80_000_000_000));
     }
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source,
         target,
         gpus: (0..4).map(gpu).collect(),
@@ -884,6 +896,8 @@ fn position_mod_n_and_strided_indices_redistribute() {
         target_ranks.push((None, storages));
     }
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), contiguous(0)),
             (Some(gpu(1)), contiguous(1)),
@@ -922,6 +936,8 @@ fn column_views_with_gaps_between_rows_redistribute() {
     // Quarters of a matrix's columns, each a view into a storage of the
     // whole matrix, become halves; the gaps are no field's bytes.
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: epoch(
             (0..4)
                 .map(|rank| {
@@ -953,6 +969,8 @@ fn borrowed_regions_copy_between_offsets_of_the_same_allocation() {
     let mut target = source.clone();
     target.chunks[0].storage_offset = 512;
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), vec![source])]),
         target: epoch(vec![(Some(gpu(0)), vec![target])]),
         gpus: vec![gpu(0)],
@@ -983,6 +1001,8 @@ fn mixed_host_and_device_chunks_use_their_physical_links() {
         at: Location::Host { numa_node: Some(0) },
     };
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), vec![source])]),
         target: epoch(vec![(Some(gpu(1)), vec![target])]),
         gpus: vec![gpu(1)],
@@ -1055,6 +1075,8 @@ fn host_staging_round_trip_preserves_borrowed_region_offsets() {
         (host, device, LinkEnd::Host, LinkEnd::Device { gpu: gpu(0) }),
     ] {
         let request = Request {
+            task_ns: 0,
+            ends: Vec::new(),
             source: epoch(vec![(Some(gpu(0)), vec![source])]),
             target: epoch(vec![(Some(gpu(0)), vec![target])]),
             gpus: vec![gpu(0)],
@@ -1137,24 +1159,33 @@ fn remote_host_sources_use_the_measured_endpoint_bandwidth() {
         });
     }
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: epoch(sources),
         target: epoch(vec![(Some(gpu(0)), vec![page])]),
         gpus: vec![gpu(0)],
         links: measured,
     };
+    // Each host carries its share of the page at its bandwidth: 256 bytes over 128 + 256 bytes
+    // per second finish in 2/3 s, up to a row of four bytes on the slower READ.
     let manifest = Manifest::compute(&request).unwrap();
-    assert_eq!(
-        manifest.links,
-        vec![LinkLoad {
-            source: LinkEnd::Remote {
-                endpoint: "host-b:4100".into(),
-                gpu: None
-            },
-            target: LinkEnd::Device { gpu: gpu(0) },
-            bytes: 256,
-            seconds: 1.0
-        }]
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    let carried: BTreeMap<String, u64> = manifest
+        .links
+        .iter()
+        .map(|load| match &load.source {
+            LinkEnd::Remote { endpoint, .. } => (endpoint.clone(), load.bytes),
+            other => panic!("a READ from {other:?}"),
+        })
+        .collect();
+    assert_eq!(carried.values().sum::<u64>(), 256);
+    assert_eq!(carried.len(), 2, "{carried:?}");
+    assert!(
+        (manifest.makespan - 2.0 / 3.0).abs() <= 4.0 / 128.0,
+        "{}",
+        manifest.makespan
     );
+    let mut read = BTreeSet::new();
     for span in manifest.bind(&request, &request.source).spans() {
         let span = span.unwrap();
         let Region::Remote {
@@ -1163,7 +1194,7 @@ fn remote_host_sources_use_the_measured_endpoint_bandwidth() {
         else {
             panic!("remote host READ")
         };
-        assert_eq!(endpoint, "host-b:4100");
+        read.insert(endpoint);
         assert!(matches!(
             *region,
             Region::Tensor {
@@ -1172,6 +1203,10 @@ fn remote_host_sources_use_the_measured_endpoint_bandwidth() {
             }
         ));
     }
+    assert_eq!(
+        read,
+        BTreeSet::from(["host-a:4100".into(), "host-b:4100".into()])
+    );
 }
 
 /// Ranks on two hosts read the sources at other times and bind them from
@@ -1218,6 +1253,8 @@ fn ranks_on_two_hosts_compute_from_the_sources_both_read() {
 fn one_gpu_copy_manifest_binds_to_each_submitting_host() {
     let page = storage(vec![field("page", 0, &[64], vec![whole(64)], vec![0])]);
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: epoch(vec![(Some(gpu(0)), vec![page.clone()])]),
         target: epoch(vec![(Some(gpu(1)), vec![page])]),
         gpus: vec![gpu(1)],
@@ -1277,6 +1314,8 @@ fn one_gpu_copy_manifest_binds_to_each_submitting_host() {
     // The same physical GPU remains a zero-copy source even when another
     // computing host describes its transport as remote.
     let local_target = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: remote,
         target: request.source.clone(),
         gpus: vec![gpu(0)],
@@ -1319,6 +1358,8 @@ fn encoded_fields_move_in_canonical_form() {
         )
     };
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: epoch(vec![
             (Some(gpu(0)), vec![storage(vec![rows(0, 32)])]),
             (Some(gpu(1)), vec![storage(vec![rows(32, 32)])]),
@@ -1344,6 +1385,8 @@ fn encoded_fields_move_in_canonical_form() {
 
     // The same encoded region on another GPU moves as it is stored.
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source: epoch(vec![(Some(gpu(1)), vec![storage(vec![rows(0, 64)])])]),
         target: epoch(vec![(None, vec![storage(vec![rows(0, 64)])])]),
         gpus: vec![gpu(0)],
@@ -1386,6 +1429,8 @@ fn stacked_encoded_groups_sharing_a_tensor_name_convert_independently() {
             target: epoch(vec![(None, vec![stack(start, 32)])]),
             gpus: vec![gpu(1)],
             links: links(2),
+            ends: Vec::new(),
+            task_ns: 0,
         };
         let manifest = Manifest::compute(&request).unwrap();
         assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
@@ -1403,6 +1448,8 @@ fn stacked_encoded_groups_sharing_a_tensor_name_convert_independently() {
         target: epoch(vec![(None, vec![stack(0, 64)])]),
         gpus: vec![gpu(2)],
         links: links(3),
+        ends: Vec::new(),
+        task_ns: 0,
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
@@ -1506,6 +1553,8 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
         transfer: Some(TransferListing {
             pid: 1,
             links: links(2),
+            ends: Vec::new(),
+            task_ns: None,
             contexts: Vec::new(),
             tasks: Vec::new(),
         }),
@@ -1590,6 +1639,8 @@ fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
         transfer: Some(TransferListing {
             pid: 1,
             links: links(2),
+            ends: Vec::new(),
+            task_ns: None,
             contexts: Vec::new(),
             tasks: Vec::new(),
         }),
@@ -1606,6 +1657,8 @@ fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
     .unwrap()
     .epoch;
     let request = Request {
+        task_ns: 0,
+        ends: Vec::new(),
         source,
         target: epoch(vec![(
             None,
@@ -1752,6 +1805,8 @@ fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_link
         )]),
         gpus: vec![gpu(1)],
         links: measured,
+        ends: Vec::new(),
+        task_ns: 0,
     };
     let manifest = Manifest::compute(&request).unwrap();
     assert!(manifest.missing.is_empty(), "{:?}", manifest.missing);
@@ -1774,4 +1829,694 @@ fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_link
             }
         );
     }
+}
+/// A `u32` matrix `tensor` of `rows` rows of 4, held whole.
+fn matrix(tensor: &str, rows: u64) -> Field {
+    field(
+        tensor,
+        0,
+        &[rows, 4],
+        vec![whole(rows), whole(4)],
+        vec![1, 0],
+    )
+}
+
+/// The link from GPU `source` to GPU `target` at `bytes_per_second`.
+fn peer(source: usize, target: usize, bytes_per_second: u64) -> LinkBandwidth {
+    LinkBandwidth {
+        link: Link {
+            source: LinkEnd::Device { gpu: gpu(source) },
+            destination: LinkEnd::Device { gpu: gpu(target) },
+        },
+        bytes_per_second,
+    }
+}
+
+/// GPU `index`'s egress and ingress, and a duplex that never binds: both added.
+fn shared(index: usize, egress: u64, ingress: u64) -> EndBandwidth {
+    duplexed(index, egress, ingress, egress + ingress)
+}
+
+/// GPU `index`'s egress, ingress and duplex.
+fn duplexed(index: usize, egress: u64, ingress: u64, duplex: u64) -> EndBandwidth {
+    EndBandwidth {
+        end: LinkEnd::Device { gpu: gpu(index) },
+        egress,
+        ingress,
+        duplex,
+    }
+}
+
+/// A block two GPUs hold is divided between them so that both links finish together: 16,000
+/// bytes over links of 300 and 100 bytes per second take 40 s, where reading it whole from the
+/// faster source, as the earlier greedy choice of one source per block did, takes 53.3 s. With
+/// the receiver's ingress stated at 200 bytes per second, the ingress binds: 80 s.
+#[test]
+fn a_block_several_gpus_hold_is_divided_so_its_links_finish_together() {
+    let holder = || vec![storage(vec![matrix("w", 1000)])];
+    let mut request = Request {
+        task_ns: 0,
+        source: epoch(vec![(Some(gpu(0)), holder()), (Some(gpu(1)), holder())]),
+        target: epoch(vec![(Some(gpu(2)), holder())]),
+        gpus: vec![gpu(2)],
+        links: vec![peer(0, 2, 300), peer(1, 2, 100)],
+        ends: Vec::new(),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    // The lower bound: the block's bytes over the rates of every link that reaches the target.
+    assert!(
+        (manifest.makespan - 16_000.0 / 400.0).abs() < 1e-9,
+        "{}",
+        manifest.makespan
+    );
+    let carried: BTreeMap<LinkEnd, u64> = manifest
+        .links
+        .iter()
+        .map(|load| (load.source.clone(), load.bytes))
+        .collect();
+    assert_eq!(
+        carried,
+        BTreeMap::from([
+            (LinkEnd::Device { gpu: gpu(0) }, 12_000),
+            (LinkEnd::Device { gpu: gpu(1) }, 4_000)
+        ])
+    );
+
+    request.ends = vec![shared(2, 1_000, 200)];
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    assert!(
+        (manifest.makespan - 16_000.0 / 200.0).abs() < 1e-9,
+        "{}",
+        manifest.makespan
+    );
+}
+
+/// The links of one GPU share its egress. GPU 0 holds `a` and `b`, GPU 1 only `a`; GPU 2 needs
+/// `a` and GPU 3 needs `b`, 4,000 bytes each, over links of 100 bytes per second and an egress
+/// of 100 for each source GPU. `b` must leave GPU 0, which takes 40 s, the lower bound; the
+/// solve reads `a` from GPU 1 and meets it. Taking each link as independent, as the earlier
+/// greedy choice did, reads `a` from GPU 0 as well (its first source, finishing as early on its
+/// own link) and takes 80 s through GPU 0's egress.
+#[test]
+fn the_links_of_one_gpu_share_its_egress() {
+    let a = || matrix("a", 250);
+    let b = || matrix("b", 250);
+    let request = Request {
+        task_ns: 0,
+        source: epoch(vec![
+            (Some(gpu(0)), vec![storage(vec![a()]), storage(vec![b()])]),
+            (Some(gpu(1)), vec![storage(vec![a()])]),
+        ]),
+        target: epoch(vec![
+            (Some(gpu(2)), vec![storage(vec![a()])]),
+            (Some(gpu(3)), vec![storage(vec![b()])]),
+        ]),
+        gpus: (0..4).map(gpu).collect(),
+        links: vec![
+            peer(0, 2, 100),
+            peer(0, 3, 100),
+            peer(1, 2, 100),
+            peer(1, 3, 100),
+        ],
+        ends: vec![shared(0, 100, 1_000), shared(1, 100, 1_000)],
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    assert!(
+        (manifest.makespan - 40.0).abs() < 1e-9,
+        "{}",
+        manifest.makespan
+    );
+    let carried: BTreeMap<(LinkEnd, LinkEnd), u64> = manifest
+        .links
+        .iter()
+        .map(|load| ((load.source.clone(), load.target.clone()), load.bytes))
+        .collect();
+    let device = |index: usize| LinkEnd::Device { gpu: gpu(index) };
+    assert_eq!(
+        carried,
+        BTreeMap::from([
+            ((device(1), device(2)), 4_000),
+            ((device(0), device(3)), 4_000)
+        ])
+    );
+}
+
+/// A small deterministic generator (xorshift64*), so that the property cases are reproducible.
+struct Random(u64);
+
+impl Random {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next() % bound
+    }
+}
+
+/// The makespan of `loads` under `request`'s rates, as the manifest documentation defines it.
+fn makespan_of(request: &Request, loads: &BTreeMap<(LinkEnd, LinkEnd), u64>) -> f64 {
+    let rate = |pair: &(LinkEnd, LinkEnd)| {
+        request
+            .links
+            .iter()
+            .find(|measured| measured.link.source == pair.0 && measured.link.destination == pair.1)
+            .map(|measured| measured.bytes_per_second as f64)
+            .unwrap()
+    };
+    let mut longest = 0.0_f64;
+    for (pair, bytes) in loads {
+        longest = longest.max(*bytes as f64 / rate(pair));
+    }
+    for stated in &request.ends {
+        let leaving: u64 = loads
+            .iter()
+            .filter(|((from, into), _)| *from == stated.end && from != into)
+            .map(|(_, bytes)| bytes)
+            .sum();
+        let entering: u64 = loads
+            .iter()
+            .filter(|((from, into), _)| *into == stated.end && from != into)
+            .map(|(_, bytes)| bytes)
+            .sum();
+        longest = longest
+            .max(leaving as f64 / stated.egress as f64)
+            .max(entering as f64 / stated.ingress as f64)
+            .max((leaving + entering) as f64 / stated.duplex as f64);
+        // Both directions at once, each at half the duplex (or its own rate, if less) until
+        // the shorter ends, then the longer at its own rate.
+        let (egress, ingress, duplex) = (
+            stated.egress as f64,
+            stated.ingress as f64,
+            stated.duplex as f64,
+        );
+        let (inward, outward) = (ingress.min(duplex / 2.0), egress.min(duplex / 2.0));
+        let (into, out) = (entering as f64, leaving as f64);
+        let phases = if out / outward <= into / inward {
+            out / outward + (into - out * inward / outward) / ingress
+        } else {
+            into / inward + (out - into * outward / inward) / egress
+        };
+        longest = longest.max(phases);
+    }
+    longest
+}
+
+/// Over random redistributions of whole matrices among four GPUs, each held by a random set of
+/// GPUs, with random link rates and random egress and ingress: the manifest writes every target
+/// byte, its makespan is that of the loads it states, and no assignment of each block whole to
+/// one of its sources (what any choice of one source per block, greedy or not, can reach)
+/// finishes earlier, but by the rounding of the division to rows.
+#[test]
+fn the_division_is_feasible_and_no_whole_assignment_finishes_earlier() {
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    for case in 0..60 {
+        let tensors = 1 + random.below(3) as usize;
+        let rows: Vec<u64> = (0..tensors).map(|_| 20 + random.below(200)).collect();
+        // Each tensor's holders among GPUs 0..4, at least one.
+        let holders: Vec<Vec<usize>> = (0..tensors)
+            .map(|_| {
+                loop {
+                    let set: Vec<usize> = (0..4).filter(|_| random.below(2) == 0).collect();
+                    if !set.is_empty() {
+                        break set;
+                    }
+                }
+            })
+            .collect();
+        let sources = epoch(
+            (0..4)
+                .map(|index| {
+                    let held: Vec<Storage> = (0..tensors)
+                        .filter(|tensor| holders[*tensor].contains(&index))
+                        .map(|tensor| storage(vec![matrix(&format!("t{tensor}"), rows[tensor])]))
+                        .collect();
+                    (Some(gpu(index)), held)
+                })
+                .filter(|(_, held)| !held.is_empty())
+                .collect(),
+        );
+        // Two target ranks on random distinct GPUs, each packing the tensors it needs into one
+        // storage, so that no chunk maps and every block copies.
+        let first = random.below(4) as usize;
+        let second = (first + 1 + random.below(3) as usize) % 4;
+        let mut needs = Vec::new();
+        let mut targets = Vec::new();
+        for on in [first, second] {
+            let wanted: Vec<usize> = (0..tensors).filter(|_| random.below(3) > 0).collect();
+            let wanted = if wanted.is_empty() { vec![0] } else { wanted };
+            let fields: Vec<Field> = wanted
+                .iter()
+                .map(|tensor| matrix(&format!("t{tensor}"), rows[*tensor]))
+                .collect();
+            // A storage longer than its fields: no chunk of it has a source's key.
+            let mut layout = storage(fields).layout;
+            layout.bytes += GRANULARITY;
+            let packed =
+                Storage::chunked(layout, GRANULARITY, &[1, 2, 4], &|_| Some([3; 32])).unwrap();
+            needs.extend(wanted.iter().map(|tensor| (on, *tensor)));
+            targets.push((Some(gpu(on)), vec![packed]));
+        }
+        let mut links = Vec::new();
+        for from in 0..4 {
+            for into in 0..4 {
+                let bytes_per_second = if from == into {
+                    2_000
+                } else {
+                    50 + 50 * random.below(8)
+                };
+                links.push(peer(from, into, bytes_per_second));
+            }
+        }
+        // Half the GPUs state their ends, a duplex between the larger of egress and ingress
+        // and their sum.
+        let mut ends = Vec::new();
+        for index in 0..4 {
+            if random.below(2) == 0 {
+                let egress = 100 + 50 * random.below(8);
+                let ingress = 100 + 50 * random.below(8);
+                let duplex = egress.max(ingress) + random.below(egress.min(ingress) + 1);
+                ends.push(duplexed(index, egress, ingress, duplex));
+            }
+        }
+        let request = Request {
+            task_ns: 0,
+            source: sources,
+            target: epoch(targets),
+            gpus: (0..4).map(gpu).collect(),
+            links,
+            ends,
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        assert!(manifest.missing.is_empty());
+        assert_fields_equal(&request, &apply(&request, &manifest));
+
+        let loads: BTreeMap<(LinkEnd, LinkEnd), u64> = manifest
+            .links
+            .iter()
+            .map(|load| ((load.source.clone(), load.target.clone()), load.bytes))
+            .collect();
+        let stated = makespan_of(&request, &loads);
+        assert!(
+            (stated - manifest.makespan).abs() <= 1e-9 * stated,
+            "case {case}: {stated} != {}",
+            manifest.makespan
+        );
+
+        // Every whole assignment of the blocks: one holder per needed block.
+        let mut best = f64::INFINITY;
+        let mut choice = vec![0_usize; needs.len()];
+        loop {
+            let mut whole: BTreeMap<(LinkEnd, LinkEnd), u64> = BTreeMap::new();
+            for ((on, tensor), pick) in needs.iter().zip(&choice) {
+                let from = holders[*tensor][*pick];
+                *whole
+                    .entry((
+                        LinkEnd::Device { gpu: gpu(from) },
+                        LinkEnd::Device { gpu: gpu(*on) },
+                    ))
+                    .or_default() += rows[*tensor] * 16;
+            }
+            best = best.min(makespan_of(&request, &whole));
+            let mut position = 0;
+            loop {
+                if position == choice.len() {
+                    break;
+                }
+                choice[position] += 1;
+                if choice[position] < holders[needs[position].1].len() {
+                    break;
+                }
+                choice[position] = 0;
+                position += 1;
+            }
+            if position == choice.len() {
+                break;
+            }
+        }
+        // Each cut of a block at a row moves less than a row (16 bytes) from the solve's
+        // division, on links and ends of at least 50 bytes per second.
+        let rounding = needs.len() as f64 * 16.0 / 50.0;
+        assert!(
+            manifest.makespan <= best + rounding,
+            "case {case}: {} exceeds the best whole assignment's {best}",
+            manifest.makespan
+        );
+    }
+}
+
+/// A GPU that sends and receives at once moves both at its duplex, less than its egress and
+/// ingress added. GPU 1 needs `p`, which GPUs 0 and 2 hold; GPU 2 needs `q`, which GPUs 1 and 3
+/// hold; 4,000 bytes each, links and every egress, ingress and duplex at 100 bytes per second.
+/// Each receiver must take its 4,000 bytes through its ingress: 40 s, the lower bound, which
+/// leaves a receiver's duplex no room to send. Reading `p` from GPU 2 and `q` from GPU 1, an
+/// exchange, finishes as early by links, egress and ingress alone, but moves 8,000 bytes through
+/// each exchanging GPU's duplex: 80 s. The solve reads `p` from GPU 0 and `q` from GPU 3.
+#[test]
+fn a_gpu_sending_and_receiving_at_once_shares_its_duplex() {
+    let request = Request {
+        task_ns: 0,
+        source: epoch(vec![
+            (Some(gpu(0)), vec![storage(vec![matrix("p", 250)])]),
+            (Some(gpu(1)), vec![storage(vec![matrix("q", 250)])]),
+            (Some(gpu(2)), vec![storage(vec![matrix("p", 250)])]),
+            (Some(gpu(3)), vec![storage(vec![matrix("q", 250)])]),
+        ]),
+        target: epoch(vec![
+            (Some(gpu(1)), vec![storage(vec![matrix("p", 250)])]),
+            (Some(gpu(2)), vec![storage(vec![matrix("q", 250)])]),
+        ]),
+        gpus: (0..4).map(gpu).collect(),
+        links: vec![
+            peer(0, 1, 100),
+            peer(2, 1, 100),
+            peer(1, 2, 100),
+            peer(3, 2, 100),
+        ],
+        ends: (0..4).map(|index| duplexed(index, 100, 100, 100)).collect(),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    assert!(
+        (manifest.makespan - 40.0).abs() < 1e-9,
+        "{}",
+        manifest.makespan
+    );
+    let carried: BTreeMap<(LinkEnd, LinkEnd), u64> = manifest
+        .links
+        .iter()
+        .map(|load| ((load.source.clone(), load.target.clone()), load.bytes))
+        .collect();
+    let device = |index: usize| LinkEnd::Device { gpu: gpu(index) };
+    assert_eq!(
+        carried,
+        BTreeMap::from([
+            ((device(0), device(1)), 4_000),
+            ((device(3), device(2)), 4_000)
+        ])
+    );
+}
+
+/// Every GPU holds every tensor and every rate is equal: a program of many tied, degenerate
+/// vertices. The division is still exact: each target's bytes over its ingress, or over its
+/// links from the three other GPUs when no ingress is stated, the lower bound.
+#[test]
+fn ties_of_equal_rates_and_full_replicas_reach_the_lower_bound() {
+    for stated in [false, true] {
+        let all = || vec![storage(vec![matrix("a", 300), matrix("b", 300)])];
+        let mut layout = storage(vec![matrix("a", 300), matrix("b", 300)]).layout;
+        layout.bytes += GRANULARITY;
+        let packed = Storage::chunked(layout, GRANULARITY, &[1, 2, 4], &|_| Some([3; 32])).unwrap();
+        let mut links = Vec::new();
+        for from in 0..4 {
+            for into in 0..4 {
+                links.push(peer(from, into, if from == into { 1_000_000 } else { 100 }));
+            }
+        }
+        let ends = if stated {
+            (0..4).map(|index| duplexed(index, 150, 150, 200)).collect()
+        } else {
+            Vec::new()
+        };
+        let request = Request {
+            task_ns: 0,
+            source: epoch((0..4).map(|index| (Some(gpu(index)), all())).collect()),
+            target: epoch(vec![
+                (Some(gpu(0)), vec![packed.clone()]),
+                (Some(gpu(1)), vec![packed]),
+            ]),
+            gpus: (0..4).map(gpu).collect(),
+            links,
+            ends,
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        assert_fields_equal(&request, &apply(&request, &manifest));
+        // Each target holds both tensors on its own GPU: it copies them over its own link, at
+        // a million bytes per second, 9,600 bytes in under 10 ms.
+        assert!(manifest.makespan < 0.01, "{stated}: {}", manifest.makespan);
+    }
+}
+
+/// The program's size follows the sets of links blocks may take, not the blocks: 2,000
+/// tensors two GPUs both hold, laid out back to back, make one demand of two links. The solve
+/// gives the faster link three quarters of it and the slower one the rest, the share's blocks
+/// in order, so the copies merge into one run from each source.
+#[test]
+fn many_blocks_of_one_set_of_links_make_one_demand() {
+    let tensors: Vec<Field> = (0..2_000)
+        .map(|index| matrix(&format!("t{index}"), 4))
+        .collect();
+    let holder = || vec![storage(tensors.clone())];
+    let request = Request {
+        task_ns: 0,
+        source: epoch(vec![(Some(gpu(0)), holder()), (Some(gpu(1)), holder())]),
+        target: epoch(vec![(Some(gpu(2)), holder())]),
+        gpus: vec![gpu(2)],
+        links: vec![peer(0, 2, 300), peer(1, 2, 100)],
+        ends: Vec::new(),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    assert!(
+        (manifest.makespan - 2_000.0 * 64.0 / 400.0).abs() < 1e-6,
+        "{}",
+        manifest.makespan
+    );
+    let mut sources: Vec<u32> = manifest
+        .copies
+        .iter()
+        .map(|copy| copy.source.rank)
+        .collect();
+    sources.sort_unstable();
+    assert_eq!(sources, [0, 1]);
+}
+
+/// Halves held twice (GPUs 0 and 2 the first, GPUs 1 and 3 the second) become quarters on GPUs
+/// 0..4: GPUs 1 and 2 must each receive a quarter, which fixes the makespan, and GPUs 0 and 3
+/// hold their quarters themselves. Of the divisions that meet the makespan, the solve takes
+/// one that copies those two quarters within their GPUs and moves no more than the two
+/// quarters GPUs 1 and 2 need over the links between GPUs.
+#[test]
+fn bytes_a_gpu_holds_stay_on_it_when_the_makespan_allows() {
+    let half = |first: u64| {
+        let mut held = matrix("w", 64);
+        held.logical.shape = vec![128, 4];
+        held.logical.segments[0] = part(first, 64);
+        vec![storage(vec![held])]
+    };
+    let quarter = |index: u64| {
+        let mut held = matrix("w", 32);
+        held.logical.shape = vec![128, 4];
+        held.logical.segments[0] = part(32 * index, 32);
+        let mut layout = storage(vec![held]).layout;
+        layout.bytes += GRANULARITY;
+        vec![Storage::chunked(layout, GRANULARITY, &[1, 2, 4], &|_| Some([3; 32])).unwrap()]
+    };
+    let mut links = Vec::new();
+    for from in 0..4 {
+        for into in 0..4 {
+            links.push(peer(from, into, if from == into { 2_800 } else { 780 }));
+        }
+    }
+    let request = Request {
+        task_ns: 0,
+        source: epoch(vec![
+            (Some(gpu(0)), half(0)),
+            (Some(gpu(1)), half(64)),
+            (Some(gpu(2)), half(0)),
+            (Some(gpu(3)), half(64)),
+        ]),
+        target: epoch(
+            (0..4)
+                .map(|index| (Some(gpu(index as usize)), quarter(index)))
+                .collect(),
+        ),
+        gpus: (0..4).map(gpu).collect(),
+        links,
+        ends: (0..4)
+            .map(|index| duplexed(index, 810, 778, 1_410))
+            .collect(),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    // A quarter of 32 rows of 16 bytes into GPU 1, and one into GPU 2, through their ingress,
+    // up to a row of rounding on a resource the division fills.
+    let least = 512.0 / 778.0;
+    assert!(
+        manifest.makespan >= least - 1e-9 && manifest.makespan <= least + 16.0 / 778.0,
+        "{}",
+        manifest.makespan
+    );
+    let between: u64 = manifest
+        .links
+        .iter()
+        .filter(|load| load.source != load.target)
+        .map(|load| load.bytes)
+        .sum();
+    assert_eq!(between, 2 * 512, "{:?}", manifest.links);
+}
+
+/// Every rank computes the manifest itself and binds the same copies, so the division is a
+/// function of the request: computed again, from a copy of the request (whose hash maps
+/// iterate in another order), the manifest is the same, tied optima included.
+#[test]
+fn the_same_request_divides_the_same_way() {
+    let half = |first: u64| {
+        let mut held = matrix("w", 64);
+        held.logical.shape = vec![128, 4];
+        held.logical.segments[0] = part(first, 64);
+        vec![storage(vec![held])]
+    };
+    let whole_on = |index: usize| (Some(gpu(index)), vec![storage(vec![matrix("w", 128)])]);
+    let mut links = Vec::new();
+    for from in 0..4 {
+        for into in 0..4 {
+            links.push(peer(from, into, if from == into { 2_800 } else { 780 }));
+        }
+    }
+    let request = Request {
+        task_ns: 0,
+        source: epoch(vec![
+            (Some(gpu(0)), half(0)),
+            (Some(gpu(1)), half(64)),
+            (Some(gpu(2)), half(0)),
+            (Some(gpu(3)), half(64)),
+        ]),
+        target: epoch(vec![(None, whole_on(0).1), (None, whole_on(1).1)]),
+        gpus: (0..4).map(gpu).collect(),
+        links,
+        ends: (0..4)
+            .map(|index| duplexed(index, 810, 778, 1_410))
+            .collect(),
+    };
+    let first = Manifest::compute(&request).unwrap();
+    for _ in 0..8 {
+        assert_eq!(Manifest::compute(&request.clone()).unwrap(), first);
+    }
+}
+
+/// The copies run as one transfer task, which pays its fixed cost once whatever links it
+/// copies over: the makespan is that cost and the bandwidth's time, and a request that copies
+/// nothing takes no time.
+#[test]
+fn the_makespan_counts_one_tasks_fixed_cost() {
+    let holder = || vec![storage(vec![matrix("w", 1000)])];
+    let request = Request {
+        task_ns: 500_000_000,
+        source: epoch(vec![(Some(gpu(0)), holder()), (Some(gpu(1)), holder())]),
+        target: epoch(vec![(Some(gpu(2)), holder())]),
+        gpus: vec![gpu(2)],
+        links: vec![peer(0, 2, 300), peer(1, 2, 100)],
+        ends: Vec::new(),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert!(
+        (manifest.makespan - (0.5 + 40.0)).abs() < 1e-9,
+        "{}",
+        manifest.makespan
+    );
+
+    let mapped = Request {
+        source: request.target.clone(),
+        ..request
+    };
+    let manifest = Manifest::compute(&mapped).unwrap();
+    assert!(manifest.copies.is_empty());
+    assert_eq!(manifest.makespan, 0.0);
+}
+
+/// A GPU that sends and receives at once runs each direction at half its duplex until the
+/// shorter ends, then the longer at its own rate. GPU 1 receives 4,000 bytes from GPU 0 and
+/// sends 3,200 to GPU 2, egress and ingress 100 bytes per second, duplex 160: both directions
+/// at 80 until the sending ends at 40 s, then the last 800 bytes in at 100: 48 s, where the
+/// duplex alone states 45 and the ingress 40. When GPU 3 holds what GPU 2 needs too, the solve
+/// reads it from there and GPU 1 only receives: 40 s.
+#[test]
+fn a_gpu_sending_and_receiving_at_once_runs_in_phases() {
+    let held = |name: &str, rows: u64| vec![storage(vec![matrix(name, rows)])];
+    let mut links = Vec::new();
+    for from in 0..4 {
+        for into in 0..4 {
+            links.push(peer(from, into, 1_000));
+        }
+    }
+    let mut request = Request {
+        task_ns: 0,
+        source: epoch(vec![
+            (Some(gpu(0)), held("p", 250)),
+            (Some(gpu(1)), held("q", 200)),
+        ]),
+        target: epoch(vec![
+            (Some(gpu(1)), held("p", 250)),
+            (Some(gpu(2)), held("q", 200)),
+        ]),
+        gpus: (0..4).map(gpu).collect(),
+        links,
+        ends: (0..4).map(|index| duplexed(index, 100, 100, 160)).collect(),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    assert!(
+        (manifest.makespan - 48.0).abs() < 1e-9,
+        "{}",
+        manifest.makespan
+    );
+
+    request.source.ranks.push(Rank {
+        gpu: Some(gpu(3)),
+        storages: held("q", 200),
+    });
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    assert!(
+        (manifest.makespan - 40.0).abs() < 1e-9,
+        "{}",
+        manifest.makespan
+    );
+    let device = |index: usize| LinkEnd::Device { gpu: gpu(index) };
+    let carried: BTreeMap<(LinkEnd, LinkEnd), u64> = manifest
+        .links
+        .iter()
+        .map(|load| ((load.source.clone(), load.target.clone()), load.bytes))
+        .collect();
+    assert_eq!(
+        carried,
+        BTreeMap::from([
+            ((device(0), device(1)), 4_000),
+            ((device(3), device(2)), 3_200)
+        ])
+    );
+}
+
+/// Rounding the division to whole rows never opens a link the division barely uses. A block
+/// of 100 rows of 16 bytes two GPUs hold, over links of 1,000 and 6.036 bytes per second: the
+/// division gives the slow link 9.6 bytes, less than a row, so it takes none, and the fast
+/// link carries the block, within a row of the least makespan.
+#[test]
+fn rounding_opens_no_link_for_less_than_a_row() {
+    let holder = || vec![storage(vec![matrix("w", 100)])];
+    let request = Request {
+        task_ns: 0,
+        source: epoch(vec![(Some(gpu(0)), holder()), (Some(gpu(1)), holder())]),
+        target: epoch(vec![(Some(gpu(2)), holder())]),
+        gpus: vec![gpu(2)],
+        links: vec![peer(0, 2, 1_000_000), peer(1, 2, 6_036)],
+        ends: Vec::new(),
+    };
+    let manifest = Manifest::compute(&request).unwrap();
+    assert_fields_equal(&request, &apply(&request, &manifest));
+    let sources: Vec<&LinkEnd> = manifest.links.iter().map(|load| &load.source).collect();
+    assert_eq!(sources, [&LinkEnd::Device { gpu: gpu(0) }]);
+    let least = 1_600.0 / 1_006_036.0;
+    assert!(
+        manifest.makespan <= least + 16.0 / 1_000_000.0,
+        "{} against {least}",
+        manifest.makespan
+    );
 }

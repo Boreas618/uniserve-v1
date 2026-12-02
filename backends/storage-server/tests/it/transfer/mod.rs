@@ -243,6 +243,71 @@ pub(crate) fn read(file: &std::fs::File, offset: u64, bytes: usize) -> Vec<u8> {
     buffer
 }
 
+/// Once its Transfer Server reported its links, the server times one task through it, which a
+/// listing states as a task's fixed cost; the task has ended.
+#[test]
+fn the_server_times_a_tasks_fixed_cost() {
+    let server = serving(Gpus::Hidden);
+    let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let cost = loop {
+        let listing = operator.list().unwrap();
+        if let Some(cost) = listing.transfer.and_then(|transfer| transfer.task_ns) {
+            break cost;
+        }
+        assert!(Instant::now() < deadline, "the server timed no task");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(cost > 0 && cost < 1_000_000_000, "{cost} ns");
+    assert!(operator.list().unwrap().transfer.unwrap().tasks.is_empty());
+}
+
+/// A calibration record of an earlier format, which states no format and no end, is measured
+/// again when a server's children are made from settings that name it, as `serve` makes them:
+/// the record is then of the current format and was measured with the paths and method the
+/// stale record states (host storage alone, two samples of one MiB). A record of the current
+/// format is read as it is.
+#[test]
+fn a_calibration_of_an_earlier_format_is_measured_again() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("transfer.json");
+    let stale = serde_json::json!({
+        "method": { "sample_bytes": 1 << 20, "samples": 2 },
+        "gpus": [],
+        "links": [{
+            "link": { "source": "host", "destination": "host" },
+            "cost": { "bytes_per_second": 1000, "overhead_ns": 1 },
+        }],
+        "remote": [],
+    });
+    std::fs::write(&path, stale.to_string()).unwrap();
+    assert!(Calibration::read(&path).is_err());
+
+    let mut settings = ::storage::Settings::default();
+    settings.server.transfer_calibration = Some(path.clone());
+    storage_server::Children::of(crate::server::helper(), crate::server::NODE, &settings).unwrap();
+    let measured = Calibration::read(&path).unwrap();
+    assert_eq!(
+        measured.format,
+        storage_server::transfer::calibration::FORMAT
+    );
+    assert!(measured.gpus.is_empty() && measured.ends.is_empty());
+    assert_eq!(
+        (measured.method.sample_bytes, measured.method.samples),
+        (1 << 20, 2)
+    );
+    let host = Link {
+        source: LinkEnd::Host,
+        destination: LinkEnd::Host,
+    };
+    assert_ne!(measured.link(&host).unwrap().bytes_per_second, 1000);
+
+    // The current record stands: making the children again leaves it as it is.
+    let written = std::fs::read(&path).unwrap();
+    storage_server::Children::of(crate::server::helper(), crate::server::NODE, &settings).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), written);
+}
+
 #[test]
 fn a_transfer_copies_host_regions_and_ends_complete() {
     let server = serving(Gpus::Hidden);

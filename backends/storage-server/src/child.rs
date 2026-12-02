@@ -383,7 +383,8 @@ impl Children {
     ///
     /// # Errors
     ///
-    /// Fails when the calibration the settings name cannot be read or does not hold together.
+    /// Fails when the calibration the settings name cannot be read or does not hold together,
+    /// or is of an earlier format and cannot be measured again ([`crate::transfer::Calibration::current`]).
     pub fn of(
         program: Program,
         node: &str,
@@ -393,7 +394,13 @@ impl Children {
             .server
             .transfer_calibration
             .as_deref()
-            .map(crate::transfer::Calibration::read)
+            .map(|path| {
+                crate::transfer::Calibration::current(
+                    path,
+                    &program,
+                    settings.server.transfer_chunk(),
+                )
+            })
             .transpose()?;
         Ok(Self {
             program,
