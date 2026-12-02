@@ -111,28 +111,78 @@ __device__ __forceinline__ float dsv41_fast_exp2(float x) {
   return r;
 }
 
-// Coherent non-`.nc` global loads for upstream-produced tensors (`x_ptr`, `partial_ptr`) so `ptxas`
-// never emits `LDG.E.CONSTANT` or hoists dynamic reads above `DSV41_PDL_WAIT()`.
+// Pin pre-`ACQBULK` immutable weight loads strictly above `griddepcontrol.wait` via a never-taken
+// predicated trap (`non_null_ptr == 0 && dep == 1`) so `ptxas` cannot sink weight LDGs past wait.
+__device__ __forceinline__ void dsv41_pin_before_wait(uint32_t dep, const void* non_null_ptr) {
+  const uint64_t never = reinterpret_cast<uint64_t>(non_null_ptr);
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      :
+      : "r"(dep), "l"(never)
+      : "memory");
+}
+
+// Launder a step-written pointer strictly after `griddepcontrol.wait` so downstream non-volatile
+// `ld.global.*` instructions stay below `ACQBULK` without per-load `"memory"` serialization.
+template <typename T>
+__device__ __forceinline__ const T* dsv41_launder_after_wait(const T* ptr) {
+  asm volatile("" : "+l"(ptr) : : "memory");
+  return ptr;
+}
+
+__device__ __forceinline__ float4 dsv41_ld_nc_noalloc_f4(const void* ptr) {
+  float4 v;
+  asm("ld.global.nc.L1::no_allocate.L2::256B.v4.f32 {%0, %1, %2, %3}, [%4];"
+      : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+      : "l"(ptr));
+  return v;
+}
+
+// Coherent weak non-`.nc` global loads for laundered upstream-produced tensors (`x_ptr`,
+// `partial_ptr`): emits weak `LDG.E` (never `.CONSTANT` or `.STRONG.SM`) with full LDG MLP.
 __device__ __forceinline__ uint4 dsv41_ld_u4(const void* ptr) {
   uint4 v;
-  asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(ptr)
-               : "memory");
+  asm("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(ptr));
   return v;
 }
 
 __device__ __forceinline__ float dsv41_ld_f32(const float* ptr) {
   float v;
-  asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr) : "memory");
+  asm("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(ptr));
   return v;
 }
 
+// 16 B global -> shared copy that bypasses L1 (`cp.async.cg`), for the activation ring.
+__device__ __forceinline__ void dsv41_cp_async_16(void* smem, const void* gmem) {
+  const uint32_t dst = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+  asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" : : "r"(dst), "l"(gmem) : "memory");
+}
 
+__device__ __forceinline__ void dsv41_cp_async_commit() {
+  asm volatile("cp.async.commit_group;" : : : "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void dsv41_cp_async_wait() {
+  asm volatile("cp.async.wait_group %0;" : : "n"(N) : "memory");
+}
+
+// Output channels of the mix projection: `(2 + hc) * hc` for hc = 4.
+constexpr int kMixChannels = 24;
 
 constexpr int kPartialColumns = 33;
 
+// Depth of the mix projection's raw activation ring: slabs in flight per CTA.
+constexpr int kRawStages = 6;
+
 constexpr int kMixThreads = 256;
+
+// `hc_mix_bt16_sm100`: 2 token halves x 6 groups of 4 output channels.
+constexpr int kMix16TokenGroups = 2;
+constexpr int kMix16Threads = (kMixChannels / 4) * kMix16TokenGroups * 32;
 
 // Select token tile size BT matching `narrow_spread_split` in `src/kernels/hyper.rs`:
 // amortizes FP32 weight `[24, 20480]` reads across 8–16 tokens for larger batches while
@@ -148,7 +198,14 @@ inline int select_block_tokens(int tokens) {
   return 16;
 }
 
-template <int BT, int CH_PER_WARP>
+// Work split of one CTA: warp `w` owns output channels `[(w % CG) * CH_PER_WARP, +CH_PER_WARP)`
+// for tokens `[(w / CG) * (BT / TOKEN_GROUPS), +BT / TOKEN_GROUPS)` of the tile, where
+// `CG = kMixChannels / CH_PER_WARP`. Lane `l` always accumulates columns `l * 4 .. l * 4 + 3` of
+// every 128-column slab, so the split only decides which warp holds a `(token, channel)` sum, not
+// the order of its terms. More tokens per warp means fewer shared-memory reads of the activations
+// per weight vector, fewer channels means fewer weight registers. `WEIGHT_STAGES` slabs of weights
+// sit in registers per warp. The CTA has `kChannelGroups * TOKEN_GROUPS` warps.
+template <int BT, int CH_PER_WARP, int TOKEN_GROUPS, int WEIGHT_STAGES>
 __device__ __forceinline__ void hc_mix_body(
     const __nv_bfloat16* __restrict__ x_ptr,
     const float* __restrict__ fn_ptr,
@@ -157,7 +214,12 @@ __device__ __forceinline__ void hc_mix_body(
     int64_t width,
     int64_t chunk) {
   static_assert(BT == 4 || BT == 8 || BT == 16, "BT must be 4, 8, or 16");
-  static_assert(CH_PER_WARP == 2 || CH_PER_WARP == 3, "CH_PER_WARP must divide 24 (2 or 3)");
+  static_assert(kMixChannels % CH_PER_WARP == 0, "CH_PER_WARP must divide the 24 mix channels");
+  static_assert(BT % TOKEN_GROUPS == 0, "TOKEN_GROUPS must divide BT");
+  constexpr int kChannelGroups = kMixChannels / CH_PER_WARP;
+  constexpr int TPW = BT / TOKEN_GROUPS;
+  static_assert(TPW % 2 == 0, "token pairs feed the packed FP32 FMA");
+  constexpr int PPW = TPW / 2;
   const int tile_t = blockIdx.x;
   const int run = blockIdx.y;
   const int tid = threadIdx.x;
@@ -168,94 +230,198 @@ __device__ __forceinline__ void hc_mix_body(
   const int64_t k_start = static_cast<int64_t>(run) * chunk;
   const int64_t k_end = min(k_start + chunk, width);
 
-  // Double-buffered FP32 activation staging cuts `__syncthreads()` in half (1 per 128-K slab).
-  __shared__ float s_x[2][BT][128];
+  // Double-buffered FP32 activation staging (1 `__syncthreads()` per 128-K slab). Tokens are
+  // staged in pairs so one `FFMA2` updates the same channel of two tokens: slab column `c` of
+  // tokens `(2p, 2p + 1)` sits at `s_x[buf][p][(c >> 1) & 1][c >> 2][(c & 1) * 2 + (token & 1)]`,
+  // which gives lane `l` its columns `l * 4 .. l * 4 + 3` as two conflict-free 16 B reads.
+  __shared__ __align__(16) float s_x[2][BT / 2][2][32][4];
+  // Raw BF16 activation slabs in flight (`kRawStages` deep ring of `cp.async` copies): a loader
+  // thread copies and later converts its own 16 B of each slab, so the ring needs no barrier.
+  __shared__ __align__(16) __nv_bfloat16 s_raw[kRawStages][BT][128];
 
-  float acc[CH_PER_WARP][BT];
+  // `acc[m][p]` holds channel `m0 + m` of tokens `(tt0 + 2p, tt0 + 2p + 1)`.
+  float2 acc[CH_PER_WARP][PPW];
 #pragma unroll
   for (int m = 0; m < CH_PER_WARP; ++m) {
 #pragma unroll
-    for (int t = 0; t < BT; ++t) {
-      acc[m][t] = 0.0f;
+    for (int p = 0; p < PPW; ++p) {
+      acc[m][p] = make_float2(0.0f, 0.0f);
     }
   }
   // Each loader thread (`tid < BT * 16`) permanently owns one `(tt, c8)` slice across all slabs,
   // reducing `sq_local` from `BT` registers per thread to a single scalar register.
   float sq_local = 0.0f;
 
-  const int m0 = warp * CH_PER_WARP;
+  const int m0 = (warp % kChannelGroups) * CH_PER_WARP;
+  const int tt0 = (warp / kChannelGroups) * TPW;
   const float* fn_base = fn_ptr + static_cast<int64_t>(m0) * width;
 
-  // `fn` is a static weight; preload slab-0 weights before waiting on upstream `x`.
-  float4 w[CH_PER_WARP];
-#pragma unroll
-  for (int m = 0; m < CH_PER_WARP; ++m) {
-    w[m] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-  }
-  if (k_start < k_end) {
-    const int64_t kl0 = k_start + lane * 4;
+  // This lane's 4 weight columns of every owned channel for one slab, zero past `k_end`.
+  auto load_weights = [&](int64_t k, float4 (&dst)[CH_PER_WARP]) {
 #pragma unroll
     for (int m = 0; m < CH_PER_WARP; ++m) {
-      w[m] = __ldg(reinterpret_cast<const float4*>(fn_base + static_cast<int64_t>(m) * width + kl0));
+      dst[m] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     }
+    if (k < k_end) {
+      const int64_t kl = k + lane * 4;
+#pragma unroll
+      for (int m = 0; m < CH_PER_WARP; ++m) {
+        dst[m] = dsv41_ld_nc_noalloc_f4(fn_base + static_cast<int64_t>(m) * width + kl);
+      }
+    }
+  };
+
+  // `w[st]` holds the weights of the slabs `st (mod WEIGHT_STAGES)`: the L2 latency of a weight
+  // load is hidden behind `WEIGHT_STAGES - 1` slabs of FMAs. `fn` is a static weight, so the first
+  // stages load before waiting on upstream `x`; slab 0 is pinned there.
+  float4 w[WEIGHT_STAGES][CH_PER_WARP];
+#pragma unroll
+  for (int st = 0; st < WEIGHT_STAGES; ++st) {
+    load_weights(k_start + st * 128, w[st]);
+  }
+  if (k_start < k_end) {
+    uint32_t w_dep = 0u;
+#pragma unroll
+    for (int m = 0; m < CH_PER_WARP; ++m) {
+      w_dep ^= __float_as_uint(w[0][m].x) ^ __float_as_uint(w[0][m].y) ^
+               __float_as_uint(w[0][m].z) ^ __float_as_uint(w[0][m].w);
+    }
+    dsv41_pin_before_wait(w_dep, fn_ptr);
   }
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
+  x_ptr = dsv41_launder_after_wait(x_ptr);
 
-  int buf = 0;
-  for (int64_t k = k_start; k < k_end; k += 128) {
-    if (tid < BT * 16) {
-      const int tt = tid >> 4;
-      const int c8 = tid & 15;
-      const int tok = t0 + tt;
-      if (tok < tokens) {
-        const uint4 raw = dsv41_ld_u4(x_ptr + static_cast<int64_t>(tok) * width + k + c8 * 8);
+  // Software pipeline: the activations stream through a `kRawStages`-deep `cp.async` ring of raw
+  // BF16 slabs, the loaders stage slab `i + 1` into FP32 while every warp multiplies slab `i`, and
+  // each warp holds `WEIGHT_STAGES` slabs of weights in registers, so one barrier per slab
+  // separates the stages. Every accumulator (`acc`, `sq_local`) still sums its terms in increasing
+  // column order through the same FMA chains, and each loader stages the same 8 columns of the
+  // same token in every slab: the partials do not depend on the pipeline.
+  const bool loader = tid < BT * 16;
+  const int tt_l = tid >> 4;
+  const int c8 = tid & 15;
+  const bool loads_x = loader && (t0 + tt_l) < tokens;
+  const __nv_bfloat16* x_row = x_ptr + static_cast<int64_t>(t0 + tt_l) * width + k_start + c8 * 8;
+  const int slabs = k_start < k_end ? static_cast<int>((k_end - k_start + 127) / 128) : 0;
+
+  // Commits one `cp.async` group per slab on every thread (empty for non-loaders and past the
+  // chunk) so `cp.async.wait_group` counts slabs uniformly.
+  auto issue_raw = [&](int slab) {
+    if (loads_x && slab < slabs) {
+      dsv41_cp_async_16(
+          &s_raw[slab % kRawStages][tt_l][c8 * 8], x_row + static_cast<int64_t>(slab) * 128);
+    }
+    dsv41_cp_async_commit();
+  };
+
+  // Converts this loader's 16 B of `slab` into `s_x[dst]`, folds its squares into `sq_local`, and
+  // refills the ring slot. The caller has committed exactly `kRawStages + slab - 1` groups, so
+  // waiting until `kRawStages - 2` are pending lands `slab`; the slot refilled here held
+  // `slab - 1`, which this thread converted before.
+  auto stage_x = [&](int slab, int dst) {
+    dsv41_cp_async_wait<kRawStages - 2>();
+    if (loader) {
+      // `f[j]` is column `c8 * 8 + j` of token `tt_l` (zero past `tokens`).
+      float f[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        f[j] = 0.0f;
+      }
+      if (loads_x) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(&s_raw[slab % kRawStages][tt_l][c8 * 8]);
         const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
-        {
-          const float2 f0 = __bfloat1622float2(b2[0]);
-          const float2 f1 = __bfloat1622float2(b2[1]);
-          *reinterpret_cast<float4*>(&s_x[buf][tt][c8 * 8 + 0]) =
-              make_float4(f0.x, f0.y, f1.x, f1.y);
-          sq_local = fmaf(f0.x, f0.x, fmaf(f0.y, f0.y, fmaf(f1.x, f1.x, fmaf(f1.y, f1.y, sq_local))));
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+          const float2 v = __bfloat1622float2(b2[j]);
+          f[2 * j] = v.x;
+          f[2 * j + 1] = v.y;
         }
-        {
-          const float2 f2 = __bfloat1622float2(b2[2]);
-          const float2 f3 = __bfloat1622float2(b2[3]);
-          *reinterpret_cast<float4*>(&s_x[buf][tt][c8 * 8 + 4]) =
-              make_float4(f2.x, f2.y, f3.x, f3.y);
-          sq_local = fmaf(f2.x, f2.x, fmaf(f2.y, f2.y, fmaf(f3.x, f3.x, fmaf(f3.y, f3.y, sq_local))));
-        }
+        sq_local = fmaf(f[0], f[0], fmaf(f[1], f[1], fmaf(f[2], f[2], fmaf(f[3], f[3], sq_local))));
+        sq_local = fmaf(f[4], f[4], fmaf(f[5], f[5], fmaf(f[6], f[6], fmaf(f[7], f[7], sq_local))));
+      }
+
+      // Lanes `l` and `l ^ 16` hold the same 8 columns of the token pair `(2 * warp, 2 * warp + 1)`:
+      // the even token's lane stores the pair's columns 0..3, the odd token's lane columns 4..7.
+      const bool odd = (tt_l & 1) != 0;
+      float r[4];
+#pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        r[j] = __shfl_xor_sync(0xFFFFFFFFu, odd ? f[j] : f[4 + j], 16);
+      }
+      float* pair_x = &s_x[dst][tt_l >> 1][0][c8 * 2 + (odd ? 1 : 0)][0];
+      float4 lo;
+      float4 hi;
+      if (odd) {
+        lo = make_float4(r[0], f[4], r[1], f[5]);
+        hi = make_float4(r[2], f[6], r[3], f[7]);
       } else {
-        *reinterpret_cast<float4*>(&s_x[buf][tt][c8 * 8 + 0]) =
-            make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        *reinterpret_cast<float4*>(&s_x[buf][tt][c8 * 8 + 4]) =
-            make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        lo = make_float4(f[0], r[0], f[1], r[1]);
+        hi = make_float4(f[2], r[2], f[3], r[3]);
       }
+      *reinterpret_cast<float4*>(pair_x) = lo;
+      *reinterpret_cast<float4*>(pair_x + 32 * 4) = hi;
     }
-
-    // Issue weight loads before `__syncthreads()` so L2/HBM latency overlaps `s_x` staging.
-    if (k > k_start) {
-      const int64_t kl = k + lane * 4;
-#pragma unroll
-      for (int m = 0; m < CH_PER_WARP; ++m) {
-        w[m] = __ldg(reinterpret_cast<const float4*>(fn_base + static_cast<int64_t>(m) * width + kl));
-      }
-    }
-    __syncthreads();
+    issue_raw(slab + kRawStages - 1);
+  };
 
 #pragma unroll
-    for (int tt = 0; tt < BT; ++tt) {
-      const float4 xv = *reinterpret_cast<const float4*>(&s_x[buf][tt][lane * 4]);
-#pragma unroll
-      for (int m = 0; m < CH_PER_WARP; ++m) {
-        acc[m][tt] = fmaf(
-            xv.x, w[m].x,
-            fmaf(xv.y, w[m].y, fmaf(xv.z, w[m].z, fmaf(xv.w, w[m].w, acc[m][tt]))));
-      }
-    }
-    buf ^= 1;
+  for (int slab = 0; slab < kRawStages - 1; ++slab) {
+    issue_raw(slab);
   }
+  if (slabs > 0) {
+    stage_x(0, 0);
+  }
+  __syncthreads();
+
+  // The loop is unrolled by `WEIGHT_STAGES` so `w[st]` is a fixed register set: its refill for
+  // slab `slab + WEIGHT_STAGES` issues right after its last use and lands without a register copy
+  // that would wait on the load.
+  int buf = 0;
+  for (int base = 0; base < slabs; base += WEIGHT_STAGES) {
+#pragma unroll
+    for (int st = 0; st < WEIGHT_STAGES; ++st) {
+      const int slab = base + st;
+      if (slab >= slabs) {
+        break;
+      }
+
+      // `s_x[buf ^ 1]` was last read before the previous barrier.
+      if (slab + 1 < slabs) {
+        stage_x(slab + 1, buf ^ 1);
+      }
+
+      // Per channel and token the chain is
+      // `fma(x0, w0, fma(x1, w1, fma(x2, w2, fma(x3, w3, acc))))` over this lane's 4 columns;
+      // `__ffma2_rn` is two independent round-to-nearest FP32 FMAs.
+#pragma unroll
+      for (int p = 0; p < PPW; ++p) {
+        const float4 x01 = *reinterpret_cast<const float4*>(&s_x[buf][(tt0 >> 1) + p][0][lane][0]);
+        const float4 x23 = *reinterpret_cast<const float4*>(&s_x[buf][(tt0 >> 1) + p][1][lane][0]);
+        const float2 x0 = make_float2(x01.x, x01.y);
+        const float2 x1 = make_float2(x01.z, x01.w);
+        const float2 x2 = make_float2(x23.x, x23.y);
+        const float2 x3 = make_float2(x23.z, x23.w);
+#pragma unroll
+        for (int m = 0; m < CH_PER_WARP; ++m) {
+          const float4 wm = w[st][m];
+          acc[m][p] = __ffma2_rn(
+              x0, make_float2(wm.x, wm.x),
+              __ffma2_rn(
+                  x1, make_float2(wm.y, wm.y),
+                  __ffma2_rn(
+                      x2, make_float2(wm.z, wm.z),
+                      __ffma2_rn(x3, make_float2(wm.w, wm.w), acc[m][p]))));
+        }
+      }
+
+      load_weights(k_start + static_cast<int64_t>(slab + WEIGHT_STAGES) * 128, w[st]);
+      buf ^= 1;
+      __syncthreads();
+    }
+  }
+  dsv41_cp_async_wait<0>();
 
   // Reduce per-token `sq_local` across its 16 contiguous half-warp lanes (`tid < BT * 16` is
   // warp-uniform for BT in {4, 8, 16}).
@@ -273,14 +439,14 @@ __device__ __forceinline__ void hc_mix_body(
   }
 
 #pragma unroll
-  for (int tt = 0; tt < BT; ++tt) {
-    const int tok = t0 + tt;
+  for (int tt = 0; tt < TPW; ++tt) {
+    const int tok = t0 + tt0 + tt;
     if (tok < tokens) {
       float* out_row =
           partial_ptr + (static_cast<int64_t>(run) * tokens + tok) * kPartialColumns;
 #pragma unroll
       for (int m = 0; m < CH_PER_WARP; ++m) {
-        float v = acc[m][tt];
+        float v = (tt & 1) ? acc[m][tt >> 1].y : acc[m][tt >> 1].x;
 #pragma unroll
         for (int d = 16; d >= 1; d >>= 1) {
           v += __shfl_xor_sync(0xFFFFFFFFu, v, d);
@@ -293,14 +459,15 @@ __device__ __forceinline__ void hc_mix_body(
   DSV41_PDL_RELEASE();
 }
 
-extern "C" __global__ void __launch_bounds__(kMixThreads, 4) hc_mix_bt4_sm100(
+// 2 weight stages of 3 channels take up to 80 registers (3 CTAs/SM).
+extern "C" __global__ void __launch_bounds__(kMixThreads, 3) hc_mix_bt4_sm100(
     const __nv_bfloat16* __restrict__ x_ptr,
     const float* __restrict__ fn_ptr,
     float* __restrict__ partial_ptr,
     int64_t tokens,
     int64_t width,
     int64_t chunk) {
-  hc_mix_body<4, 3>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
+  hc_mix_body<4, 3, 1, 2>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
 extern "C" __global__ void __launch_bounds__(kMixThreads, 3) hc_mix_bt8_sm100(
@@ -310,19 +477,19 @@ extern "C" __global__ void __launch_bounds__(kMixThreads, 3) hc_mix_bt8_sm100(
     int64_t tokens,
     int64_t width,
     int64_t chunk) {
-  hc_mix_body<8, 3>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
+  hc_mix_body<8, 3, 1, 1>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
-// 12 warps (384 threads, 2 output channels/warp) keeps `acc[2][16]` at 32 regs/thread so
-// `hc_mix_bt16_sm100` compiles at 80 regs/thread with 0 spills and 2 CTAs/SM co-residency.
-extern "C" __global__ void __launch_bounds__(384, 2) hc_mix_bt16_sm100(
+// One CTA per SM: `narrow_spread_split` launches at most half the SMs' worth of tiles x runs, and
+// 2 weight stages of 4 channels (32 registers) plus `acc[4][4]` pairs need more than 80 registers.
+extern "C" __global__ void __launch_bounds__(kMix16Threads, 1) hc_mix_bt16_sm100(
     const __nv_bfloat16* __restrict__ x_ptr,
     const float* __restrict__ fn_ptr,
     float* __restrict__ partial_ptr,
     int64_t tokens,
     int64_t width,
     int64_t chunk) {
-  hc_mix_body<16, 2>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
+  hc_mix_body<16, 4, kMix16TokenGroups, 2>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
 __device__ __forceinline__ void hc_sinkhorn_warp(
@@ -417,10 +584,14 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_sm100(
     s1 = __ldg(scale_ptr + 1);
     s2 = __ldg(scale_ptr + 2);
     b = (lane < 24) ? __ldg(base_ptr + lane) : 0.0f;
+    dsv41_pin_before_wait(
+        __float_as_uint(s0) ^ __float_as_uint(s1) ^ __float_as_uint(s2) ^ __float_as_uint(b),
+        scale_ptr);
   }
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
+  partial_ptr = dsv41_launder_after_wait(partial_ptr);
 
   float acc = 0.0f;
   if (col >= 0) {
@@ -466,9 +637,13 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
   const float s1 = __ldg(scale_ptr + 1);
   const float s2 = __ldg(scale_ptr + 2);
   const float b = (lane < 24) ? __ldg(base_ptr + lane) : 0.0f;
+  dsv41_pin_before_wait(
+      __float_as_uint(s0) ^ __float_as_uint(s1) ^ __float_as_uint(s2) ^ __float_as_uint(b),
+      scale_ptr);
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   DSV41_PDL_WAIT();
+  partial_ptr = dsv41_launder_after_wait(partial_ptr);
 
   if (tok < tokens) {
     const int col = (lane < 24) ? lane : ((lane == 24) ? 32 : -1);
@@ -562,7 +737,7 @@ cudaError_t launch_mix(evoserve_hc_spread_overlap_call* call, cudaStream_t strea
   const int tiles = (tokens + bt - 1) / bt;
   const int runs = static_cast<int>(call->runs);
   const dim3 grid(static_cast<unsigned>(tiles), static_cast<unsigned>(runs), 1);
-  const int threads = (bt == 16) ? 384 : kMixThreads;
+  const int threads = (bt == 16) ? kMix16Threads : kMixThreads;
   auto kernel = (bt == 4) ? hc_mix_bt4_sm100 : ((bt == 8) ? hc_mix_bt8_sm100 : hc_mix_bt16_sm100);
   return evoserve_overlap::launch_pdl(
       kernel,

@@ -86,13 +86,20 @@ cudaError_t ensure_smem(DeviceState& state, int kid, KernelFn kernel, size_t sme
     return cudaSuccess;
   }
   // `cudaFuncSetAttribute` can run on first graph capture; swap to `Relaxed` and restore.
-  // Keep default L1 carveout (no `MaxShared`) so L1-sensitive `a_sc`/`w_sc` loads retain >=156 KiB.
+  // Align `MaxShared` (`228 KiB` SMEM) with `router_gate_tcgen05`, concurrent `route_align_sk_16w`,
+  // `SharedDown`, and `ExpertUp` to eliminate per-layer SMEM/L1 carveout drains (`84`/step at BS=64).
   cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  const cudaError_t err = cudaFuncSetAttribute(
+  cudaError_t err = cudaFuncSetAttribute(
       reinterpret_cast<const void*>(kernel),
       cudaFuncAttributeMaxDynamicSharedMemorySize,
       static_cast<int>(smem));
+  if (err == cudaSuccess) {
+    err = cudaFuncSetAttribute(
+        reinterpret_cast<const void*>(kernel),
+        cudaFuncAttributePreferredSharedMemoryCarveout,
+        cudaSharedmemCarveoutMaxShared);
+  }
   if (swapped) {
     cudaStreamCaptureMode restore_mode = prev_mode;
     (void)cudaThreadExchangeStreamCaptureMode(&restore_mode);
@@ -276,6 +283,37 @@ __device__ __forceinline__ void dsv41_store_sf_swizzled(
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
 static constexpr uint64_t L2_EVICT_FIRST = 0x12F0000000000000ULL;
 static constexpr uint64_t L2_EVICT_LAST = 0x14F0000000000000ULL;
+
+// Pin pre-`ACQBULK` immutable weight/scale loads strictly above `griddepcontrol.wait` via a
+// never-taken predicated trap so `ptxas` cannot sink them below `ACQBULK`.
+__device__ __forceinline__ void pin_before_wait(uint32_t dep, const void* non_null_ptr) {
+  const uint64_t never = reinterpret_cast<uint64_t>(non_null_ptr);
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      :
+      : "r"(dep), "l"(never)
+      : "memory");
+}
+
+template <typename T>
+__device__ __forceinline__ const T* launder_after_wait(const T* ptr) {
+  asm volatile("" : "+l"(ptr) : : "memory");
+  return ptr;
+}
+
+__device__ __forceinline__ uint32_t ld_nc_noalloc_256b_u32(const void* ptr) {
+  uint32_t v;
+  asm("ld.global.nc.L1::no_allocate.L2::256B.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return v;
+}
+
+// Weak coherent non-`.nc` global load for laundered step-written tensors (`a_sc_ptr`, `part_ptr`).
+__device__ __forceinline__ uint32_t ld_global_weak_u32(const void* ptr) {
+  uint32_t v;
+  asm("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
+  return v;
+}
 
 __device__ __forceinline__ uint4 ld_global_u4(const void* ptr) {
   uint4 v;
@@ -1376,7 +1414,7 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
   static_assert(
       BM == 32 || BM == 64 || BM == 128,
       "shared_up_c4_dsmem_kernel supports BM in {32, 64, 128}");
-  static constexpr int STAGES = (BM == 128) ? 2 : 3;
+  static constexpr int STAGES = 3;
   static constexpr int ACC_COLS = BM;
   static constexpr int TMEM_COLS = (BM == 128) ? 256 : 128;
   static constexpr uint32_t N_BITS = static_cast<uint32_t>(BM / 8) << 17;
@@ -1429,6 +1467,9 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
 
   // Pre-wait prologue: initialize uniform 33-arrival `mb_full` barriers, TMA-stream initial
   // static weight slabs `0..pre_w-1` into `s_w`, and preload the first 4096-K block of `w_sc`.
+  // When `rows <= BM` (`tiles_m == 1`, BS=1..8), weights have no cross-M-tile reuse so use
+  // `L2_EVICT_FIRST` to avoid evicting hot activations/KV from L2.
+  const uint64_t w_hint = (rows > BM) ? L2_EVICT_LAST : L2_EVICT_FIRST;
   const int pre_w = min(STAGES, n_slabs);
   uint32_t wg0_pre = 0u;
   uint32_t wg1_pre = 0u;
@@ -1448,8 +1489,8 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
         const uint32_t fb = mb_full + static_cast<uint32_t>(s) * 8u;
         const int ks_slab = k_start + s * 128;
         mbar_expect_tx_only(fb, static_cast<uint32_t>(W_BYTES));
-        tma_load_2d_hint(smem_u32(s_w[s]) + 0, &w_tmap, ks_slab, gate_r0, fb, L2_EVICT_LAST);
-        tma_load_2d_hint(smem_u32(s_w[s]) + 8192, &w_tmap, ks_slab, up_r0, fb, L2_EVICT_LAST);
+        tma_load_2d_hint(smem_u32(s_w[s]) + 0, &w_tmap, ks_slab, gate_r0, fb, w_hint);
+        tma_load_2d_hint(smem_u32(s_w[s]) + 8192, &w_tmap, ks_slab, up_r0, fb, w_hint);
       }
     }
   } else if (warp == 6) {
@@ -1457,14 +1498,16 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
     const uint8_t* w_scu = w_sc_ptr + static_cast<int64_t>(inter_s + nt * 2) * ks_w;
     const int ks_l = (k_start >> 5) + lane * 4;
     if (ks_l < k_end_s) {
-      wg0_pre = __ldg(reinterpret_cast<const uint32_t*>(w_scg + 0 * ks_w + ks_l));
-      wg1_pre = __ldg(reinterpret_cast<const uint32_t*>(w_scg + 1 * ks_w + ks_l));
-      wu0_pre = __ldg(reinterpret_cast<const uint32_t*>(w_scu + 0 * ks_w + ks_l));
-      wu1_pre = __ldg(reinterpret_cast<const uint32_t*>(w_scu + 1 * ks_w + ks_l));
+      wg0_pre = ld_nc_noalloc_256b_u32(w_scg + 0 * ks_w + ks_l);
+      wg1_pre = ld_nc_noalloc_256b_u32(w_scg + 1 * ks_w + ks_l);
+      wu0_pre = ld_nc_noalloc_256b_u32(w_scu + 0 * ks_w + ks_l);
+      wu1_pre = ld_nc_noalloc_256b_u32(w_scu + 1 * ks_w + ks_l);
+      pin_before_wait(wg0_pre ^ wg1_pre ^ wu0_pre ^ wu1_pre, w_sc_ptr);
     }
   }
 
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  a_sc_ptr = launder_after_wait(a_sc_ptr);
   if (warp == 0) {
     const uint32_t a = smem_u32(s_tmem_ptr);
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
@@ -1491,8 +1534,8 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
           tma_load_2d_hint(smem_u32(s_a[stage]), &a_tmap, k, m0, fb, L2_EVICT_LAST);
         } else {
           mbar_expect_tx(fb, static_cast<uint32_t>(W_BYTES + A_BYTES));
-          tma_load_2d_hint(smem_u32(s_w[stage]) + 0, &w_tmap, k, gate_r0, fb, L2_EVICT_LAST);
-          tma_load_2d_hint(smem_u32(s_w[stage]) + 8192, &w_tmap, k, up_r0, fb, L2_EVICT_LAST);
+          tma_load_2d_hint(smem_u32(s_w[stage]) + 0, &w_tmap, k, gate_r0, fb, w_hint);
+          tma_load_2d_hint(smem_u32(s_w[stage]) + 8192, &w_tmap, k, up_r0, fb, w_hint);
           tma_load_2d_hint(smem_u32(s_a[stage]), &a_tmap, k, m0, fb, L2_EVICT_LAST);
         }
         if (++stage == STAGES) {
@@ -1542,19 +1585,19 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
         const int ks = k >> 5;
         const uint32_t as0 =
             (m0 + lane < rows)
-                ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + lane) * ks_w + ks)
+                ? ld_global_weak_u32(a_sc_ptr + static_cast<int64_t>(m0 + lane) * ks_w + ks)
                 : 0x7F7F7F7Fu;
         const uint32_t as1 =
             (BM >= 64 && m0 + 32 + lane < rows)
-                ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + 32 + lane) * ks_w + ks)
+                ? ld_global_weak_u32(a_sc_ptr + static_cast<int64_t>(m0 + 32 + lane) * ks_w + ks)
                 : 0x7F7F7F7Fu;
         const uint32_t as2 =
             (BM >= 128 && m0 + 64 + lane < rows)
-                ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + 64 + lane) * ks_w + ks)
+                ? ld_global_weak_u32(a_sc_ptr + static_cast<int64_t>(m0 + 64 + lane) * ks_w + ks)
                 : 0x7F7F7F7Fu;
         const uint32_t as3 =
             (BM >= 128 && m0 + 96 + lane < rows)
-                ? ld_global_u32(a_sc_ptr + static_cast<int64_t>(m0 + 96 + lane) * ks_w + ks)
+                ? ld_global_weak_u32(a_sc_ptr + static_cast<int64_t>(m0 + 96 + lane) * ks_w + ks)
                 : 0x7F7F7F7Fu;
         reinterpret_cast<uint4*>(s_sfb[stage])[lane] = make_uint4(as0, as1, as2, as3);
         asm volatile("fence.proxy.async.shared::cta;" : : : "memory");
@@ -1885,7 +1928,7 @@ static_assert(
 
 template <int BM>
 constexpr size_t shared_up_c4_dsmem_smem_bytes() {
-  constexpr int STAGES = (BM == 128) ? 2 : 3;
+  constexpr int STAGES = 3;
   const size_t raw = static_cast<size_t>(STAGES) *
                          (16384u + static_cast<size_t>(BM) * 128u + 1024u) +
                      static_cast<size_t>(2 * STAGES + 2) * 8u + 16u;
@@ -1893,10 +1936,10 @@ constexpr size_t shared_up_c4_dsmem_smem_bytes() {
 }
 
 static_assert(
-    shared_up_c4_dsmem_smem_bytes<32>() <= 101376u &&
-        shared_up_c4_dsmem_smem_bytes<64>() <= 101376u &&
-        shared_up_c4_dsmem_smem_bytes<128>() <= 101376u,
-    "shared_up_c4_dsmem_kernel dynamic SMEM must stay <= 101,376 B (default 100 KiB SMEM / 156 KiB L1D carveout)");
+    shared_up_c4_dsmem_smem_bytes<32>() <= 106496u &&
+        shared_up_c4_dsmem_smem_bytes<64>() <= 106496u &&
+        shared_up_c4_dsmem_smem_bytes<128>() <= 106496u,
+    "shared_up_c4_dsmem_kernel dynamic SMEM must stay <= 104 KiB (228 KiB MaxShared carveout)");
 
 template <int BM, bool SWIZZLE>
 cudaError_t launch_shared_up_c4_dsmem(
@@ -2131,13 +2174,14 @@ extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stre
   const bool swizzle = call->swizzle_scales != 0;
   const int64_t n_tiles = call->inter >> 6;
   const int64_t tiles_m = (call->rows + call->bm - 1) / call->bm;
-  // Cap cluster=(1,1,4) count at <= 28 clusters (112 CTAs across 8 GPCs on GB200) so 1-CTA/SM
-  // clusters never spill into a 2nd GPC wave or contend with concurrent `router_aux` (`rows=256`
-  // with `bm=128` uses 18 clusters = 72 CTAs with 2x less weight TMA and 10 K-slabs/CTA).
+  // Allow up to `36` `cluster=(1,1,4)` groups (`144` CTAs <= `148` SMs single wave on GB200) so
+  // BS=64 (`rows=256`, `bm=64`, `n_tiles=9`, `tiles_m=4`) runs `144` triple-buffered `STAGES=3`
+  // CTAs (`CHUNK=16`, `75 KiB` SMEM, `128` TMEM cols, `MaxShared`) and co-schedules concurrently
+  // with `16`-CTA `MaxShared` `route_align_sk_16w` with zero carveout drains.
   const bool use_c4_dsmem =
       is_split && (call->bm == 32 || call->bm == 64 || call->bm == 128) && (call->rows >= 17) &&
       (call->rows <= 256) && (call->depth >= 512) && ((call->depth & 511) == 0) && (n_tiles > 0) &&
-      (tiles_m > 0) && (n_tiles * tiles_m <= 28);
+      (tiles_m > 0) && (n_tiles * tiles_m <= 36);
   const bool use_c2_dsmem = !use_c4_dsmem && is_split && (call->bm == 64) && (call->rows >= 129) &&
                             (call->rows <= 256) && (call->depth >= 256) &&
                             ((call->depth & 255) == 0) && (n_tiles > 0) && (tiles_m > 0) &&
