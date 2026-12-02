@@ -5,9 +5,18 @@
 
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use crate::collections::{lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push};
 use crate::key::Key;
 
 use super::{BlockId, BufferPool, Memories};
+#[cfg(verus_keep_ghost)]
+use super::{
+    bid_seq_count, block_roles_ok_fields, f_bid_count, f_entry_host_refs, f_entry_refs, held_at,
+    held_eq, lemma_bid_seq_count_suffix_step,
+};
+#[cfg(verus_keep_ghost)]
+use crate::collections::seq_sum;
 
 verus! {
 
@@ -21,6 +30,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -30,6 +40,9 @@ impl BufferPool {
         while i < keys.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -37,9 +50,36 @@ impl BufferPool {
             decreases keys@.len() - i,
         {
             let key = keys[i];
-            let host_id: Option<BlockId> = match self.cache_get(&key) {
-                Some(entry) => match entry.host {
-                    Some((block_id, None, _)) => Some(block_id),
+            let cidx_opt = self.cache_find(&key);
+            let host_id: Option<BlockId> = match cidx_opt {
+                Some(cidx) => match self.cache.val_at(cidx).host {
+                    Some((block_id, None, _)) => {
+                        proof {
+                            lemma_seq_sum_at(
+                                self.cache.vals_spec(),
+                                cidx as int,
+                                f_entry_refs(block_id),
+                            );
+                            lemma_seq_sum_at(
+                                self.cache.vals_spec(),
+                                cidx as int,
+                                f_entry_host_refs(block_id),
+                            );
+                            assert(block_roles_ok_fields(
+                                self.cache.vals_spec(),
+                                self.owners.vals_spec(),
+                                self.groups.vals_spec(),
+                                self.holds.vals_spec(),
+                                self.copies.vals_spec(),
+                                self.ghost_held@,
+                                self.ghost_priv@,
+                                self.ghost_commit@,
+                                block_id,
+                            ));
+                            self.lemma_held_is_live(block_id);
+                        }
+                        Some(block_id)
+                    }
                     _ => None,
                 },
                 None => None,
@@ -99,6 +139,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -107,18 +148,81 @@ impl BufferPool {
             Some(blocks) => blocks,
             None => return false,
         };
+        let ghost after_rm = self.ghost_held@;
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+        }
         let mut i: usize = 0;
         while i < blocks.len()
             invariant
                 self.inv(),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= i <= blocks@.len(),
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(after_rm, b)
+                    == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
+                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    + bid_seq_count(blocks@.subrange(0, i as int), b)
+                    == held_at(after_rm, b),
             decreases blocks@.len() - i,
         {
+            proof {
+                assert(blocks@ =~= blocks@.subrange(0, i as int) + blocks@.subrange(i as int, blocks@.len() as int));
+                lemma_seq_sum_concat(
+                    blocks@.subrange(0, i as int),
+                    blocks@.subrange(i as int, blocks@.len() as int),
+                    f_bid_count(blocks@[i as int]),
+                );
+                lemma_bid_seq_count_suffix_step(blocks@, i as int);
+                assert(held_at(self.ghost_held@, blocks@[i as int]) >= 1);
+            }
             self.reclaim(blocks[i]);
+            proof {
+                assert(blocks@.subrange(0, i + 1).drop_last() =~= blocks@.subrange(0, i as int));
+                assert(blocks@.subrange(0, i + 1).last() == blocks@[i as int]);
+                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    + bid_seq_count(blocks@.subrange(0, i + 1), b)
+                    == held_at(after_rm, b)
+                by {
+                    lemma_seq_sum_push(blocks@.subrange(0, i as int), blocks@[i as int], f_bid_count(b));
+                };
+            }
             i = i + 1;
+        }
+        proof {
+            assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
         }
         self.return_due();
         true
