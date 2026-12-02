@@ -1576,3 +1576,82 @@ fn a_closed_region_drains_once_the_holders_of_its_blocks_let_go() {
         "no unit stays free in a closed region"
     );
 }
+
+/// Re-admitting a client id while a background task from its closed session still runs must not
+/// let a reused request number overwrite the live task in `copies` and leak its blocks.
+#[test]
+fn re_admitting_a_client_while_a_previous_task_runs_does_not_overwrite_its_copies() {
+    let mut fixture = Fixture::new();
+    let req1 = RequestId(1);
+    fixture.pool.take(
+        QUEUE,
+        req1,
+        Request::Prefetch {
+            group: PREFILL,
+            class: KV,
+            units: 0,
+            keys: vec![key(7)],
+            deadline: 500,
+        },
+    );
+    assert_eq!(fixture.pool.next_started(), Some((QUEUE, req1)));
+    fixture.checked();
+
+    // Closing the session keeps the running tier task in `copies` (R9) while clearing `numbers`.
+    fixture.pool.close(SERVING);
+    assert_eq!(fixture.pool.next_stopped(), Some((QUEUE, req1)));
+    fixture.checked();
+
+    // Re-opening the same client id and reusing `RequestId(1)` must refuse cleanly instead of
+    // overwriting `(QUEUE, req1)` in `copies` and leaking the previous task's host block.
+    fixture.pool.open(
+        SERVING,
+        2,
+        false,
+        classes(),
+        vec![(
+            PREFILL,
+            group(0, 1, vec![vec![UNITS], Vec::new(), vec![5, 6], vec![5]], PART),
+        )],
+    );
+    fixture.pool.take(
+        QUEUE,
+        req1,
+        Request::Prefetch {
+            group: PREFILL,
+            class: KV,
+            units: 0,
+            keys: vec![key(8)],
+            deadline: 500,
+        },
+    );
+    assert_eq!(
+        fixture.pool.next_completion(),
+        Some((QUEUE, req1, Completion::Refused { cause: Cause::Request }))
+    );
+    fixture.checked();
+
+    // Ending the surviving task reclaims its host block cleanly.
+    fixture.pool.ended((QUEUE, req1), false);
+    fixture.checked();
+}
+
+/// Restoring an image that holds a live block with zero holders across all holder tables must fail
+/// instead of fabricating a synthetic reference count and violating `safe_inv`.
+#[test]
+fn from_image_rejects_an_image_with_an_unheld_block() {
+    let mut fixture = Fixture::new();
+    fixture.cached(1, 7);
+    let mut image = fixture.pool.to_image().expect("pool produces a valid image");
+    assert!(!image.blocks.is_empty());
+    // Clear the cache entry holding the cached device block so block 0 has zero holders.
+    image.cache.clear();
+    let err = match BufferPool::from_image(image) {
+        Ok(_) => panic!("unheld block must be rejected"),
+        Err(msg) => msg,
+    };
+    assert!(
+        err.contains("no holder"),
+        "expected unheld-block rejection, got: {err}"
+    );
+}

@@ -149,8 +149,8 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 ),
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/mod.rs",
-                    old="        self.owners.remove(&(client, owner))",
-                    new="        let _ = client;\n        self.owners_find(client, owner).and_then(|i| { let k = *self.owners.key_at(i); self.owners.remove(&k) })",
+                    old="        let res = self.owners.remove(&(client, owner));",
+                    new="        let _ = client;\n        let res = self.owners_find(client, owner).and_then(|i| { let k = *self.owners.key_at(i); self.owners.remove(&k) });",
                 ),
             ),
         ),

@@ -4,11 +4,20 @@
 
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use crate::collections::{
+    lemma_seq_sum_concat, lemma_seq_sum_ext, lemma_seq_sum_push, lemma_seq_sum_update, seq_sum,
+};
 use crate::key::Key;
 use crate::storage::{GROUPS, GroupId, Medium, Open, Segment, Segments};
 
 #[cfg(verus_keep_ghost)]
-use super::QueueId;
+use super::{
+    BlockId, QueueId, bid_seq_count, block_refs_ok_fields, entry_refs, f_bid_count,
+    f_deferred_pair_refs, f_device_refs, f_entry_refs, f_placing_block_refs, group_refs, held_at,
+    held_eq, lemma_bid_seq_count_suffix_step, lemma_deferred_refs_reverse,
+    lemma_placing_blocks_suffix_step, placing_refs,
+};
 use super::region::Region;
 #[cfg(verus_keep_ghost)]
 use super::region::{lemma_full_outside_covers_span, runs_wf};
@@ -17,7 +26,7 @@ use super::util::{
     medium_eq, memory_desc_eq, push_u64, remove_range, sat_add_u32, sat_sub_u32, sat_sub_usize,
     segment_eq, sort_task_keys, str_eq, versions_agree,
 };
-use super::{BufferPool, Class, ClientId, Deferred, Group, Memories, Validity};
+use super::{BufferPool, Class, ClientId, Group, Memories, Validity};
 
 verus! {
 
@@ -137,6 +146,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -154,12 +164,14 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
             super::keeps_outputs(*old(self), *final(self)),
             (space as usize) < final(self).quota@.len(),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).blocks@ == old(self).blocks@,
             final(self).cache == old(self).cache,
+            final(self).owners == old(self).owners,
             final(self).memories@ == old(self).memories@,
             final(self).groups == old(self).groups,
             final(self).copies == old(self).copies,
@@ -167,11 +179,13 @@ impl BufferPool {
         while self.quota.len() <= space as usize
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@ == old(self).regions@,
                 self.blocks@ == old(self).blocks@,
                 self.cache == old(self).cache,
+                self.owners == old(self).owners,
                 self.memories@ == old(self).memories@,
                 self.groups == old(self).groups,
                 self.copies == old(self).copies,
@@ -190,11 +204,13 @@ impl BufferPool {
             offset as int + bytes as int <= u64::MAX as int,
         ensures
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).blocks@ == old(self).blocks@,
             final(self).cache == old(self).cache,
+            final(self).owners == old(self).owners,
             final(self).memories@ == old(self).memories@,
             final(self).groups == old(self).groups,
             final(self).copies == old(self).copies,
@@ -212,6 +228,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -372,6 +389,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -384,6 +402,7 @@ impl BufferPool {
         while self.segments.len() <= space as usize
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -429,6 +448,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -456,6 +476,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -597,6 +618,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() >= old(self).num_regions_spec(),
@@ -620,6 +642,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() >= old(self).regions@.len(),
@@ -632,6 +655,7 @@ impl BufferPool {
                 reused.is_none(),
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= idx <= self.regions@.len(),
             ensures
@@ -784,6 +808,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -796,6 +821,7 @@ impl BufferPool {
         while i < self.cache.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.cache.keys_spec().len(),
             decreases self.cache.keys_spec().len() - i,
@@ -809,6 +835,7 @@ impl BufferPool {
         while ci < cached.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -837,6 +864,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -871,6 +899,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() >= old(self).num_regions_spec(),
@@ -890,6 +919,7 @@ impl BufferPool {
         while ri < open.regions.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() >= old(self).regions@.len(),
@@ -909,6 +939,7 @@ impl BufferPool {
         while rj < open.regions.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() >= old(self).regions@.len(),
@@ -929,6 +960,7 @@ impl BufferPool {
             while si < stated.segments.len()
                 invariant
                     self.inv(),
+                    held_eq(self.ghost_held@, old(self).ghost_held@),
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() >= r_len,
@@ -995,10 +1027,12 @@ impl BufferPool {
         while gi < open.groups.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() >= old(self).regions@.len(),
                 0 <= gi <= open.groups@.len(),
+                forall|k: int| 0 <= k < groups@.len() ==> (#[trigger] groups@[k]).1.deferred@.len() == 0,
             decreases open.groups@.len() - gi,
         {
             let group = &open.groups[gi];
@@ -1009,6 +1043,7 @@ impl BufferPool {
             while pi < group.parts.len()
                 invariant
                     self.inv(),
+                    held_eq(self.ghost_held@, old(self).ghost_held@),
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() >= old(self).regions@.len(),
@@ -1021,6 +1056,7 @@ impl BufferPool {
                 while pj < plist.len()
                     invariant
                         self.inv(),
+                        held_eq(self.ghost_held@, old(self).ghost_held@),
                         super::keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() >= old(self).regions@.len(),
@@ -1058,6 +1094,7 @@ impl BufferPool {
         while oi < numbers.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 0 <= oi <= numbers@.len(),
             decreases numbers@.len() - oi,
@@ -1107,6 +1144,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -1115,6 +1153,7 @@ impl BufferPool {
         while i < self.spaces.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.spaces@.len(),
             decreases self.spaces@.len() - i,
@@ -1158,6 +1197,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -1169,6 +1209,7 @@ impl BufferPool {
                 found.is_none(),
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.memories@.len(),
             ensures
@@ -1194,6 +1235,7 @@ impl BufferPool {
                         free_idx.is_none(),
                     invariant
                         self.inv(),
+                        self.ghost_held@ == old(self).ghost_held@,
                         super::keeps_outputs(*old(self), *self),
                         0 <= j <= self.memories@.len(),
                     ensures
@@ -1678,6 +1720,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -1690,6 +1733,7 @@ impl BufferPool {
         while s < open.schedulers.len() && s < 65536
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -1700,6 +1744,7 @@ impl BufferPool {
             while a < arenas.len()
                 invariant
                     self.inv(),
+                    held_eq(self.ghost_held@, old(self).ghost_held@),
                     0 <= a <= arenas@.len(),
                 decreases arenas@.len() - a,
             {
@@ -1751,6 +1796,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -1760,6 +1806,7 @@ impl BufferPool {
         while i < self.placing.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 0 <= i,
             decreases self.placing.keys_spec().len() - i,
         {
@@ -1772,13 +1819,15 @@ impl BufferPool {
         while k < sets.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= k <= sets@.len(),
             decreases sets@.len() - k,
         {
-            if let Some(placing) = self.placing.remove(&sets[k]) {
+            if let Some(placing) = self.placing_remove(sets[k]) {
+                let ghost after_rm = self.ghost_held@;
                 let mut b: usize = 0;
                 while b < placing.blocks.len()
                     invariant
@@ -1787,10 +1836,45 @@ impl BufferPool {
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
                         0 <= b <= placing.blocks@.len(),
+                        forall|bid: BlockId| #[trigger] held_at(after_rm, bid)
+                            == held_at(old(self).ghost_held@, bid) + placing_refs(placing, bid),
+                        forall|bid: BlockId| #[trigger] held_at(self.ghost_held@, bid)
+                            + seq_sum(placing.blocks@.subrange(0, b as int), f_placing_block_refs(bid))
+                            == held_at(after_rm, bid),
                     decreases placing.blocks@.len() - b,
                 {
-                    self.reclaim(placing.blocks[b].0);
+                    let bid = placing.blocks[b].0;
+                    proof {
+                        assert(placing.blocks@ =~= placing.blocks@.subrange(0, b as int)
+                            + placing.blocks@.subrange(b as int, placing.blocks@.len() as int));
+                        lemma_seq_sum_concat(
+                            placing.blocks@.subrange(0, b as int),
+                            placing.blocks@.subrange(b as int, placing.blocks@.len() as int),
+                            f_placing_block_refs(bid),
+                        );
+                        lemma_placing_blocks_suffix_step(placing.blocks@, b as int);
+                        assert(held_at(self.ghost_held@, bid) >= 1);
+                    }
+                    self.reclaim(bid);
+                    proof {
+                        assert(placing.blocks@.subrange(0, b + 1).drop_last()
+                            =~= placing.blocks@.subrange(0, b as int));
+                        assert(placing.blocks@.subrange(0, b + 1).last() == placing.blocks@[b as int]);
+                        assert forall|x: BlockId| #[trigger] held_at(self.ghost_held@, x)
+                            + seq_sum(placing.blocks@.subrange(0, b + 1), f_placing_block_refs(x))
+                            == held_at(after_rm, x)
+                        by {
+                            lemma_seq_sum_push(
+                                placing.blocks@.subrange(0, b as int),
+                                placing.blocks@[b as int],
+                                f_placing_block_refs(x),
+                            );
+                        };
+                    }
                     b = b + 1;
+                }
+                proof {
+                    assert(placing.blocks@.subrange(0, placing.blocks@.len() as int) =~= placing.blocks@);
                 }
             }
             k = k + 1;
@@ -1799,6 +1883,7 @@ impl BufferPool {
         while g < groups.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -2298,8 +2383,10 @@ impl BufferPool {
     )
         requires
             old(self).inv(),
+            forall|k: int| 0 <= k < groups@.len() ==> (#[trigger] groups@[k]).1.deferred@.len() == 0,
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -2309,13 +2396,22 @@ impl BufferPool {
         if self.trial_find(epoch).is_none() {
             let _ = self.trial.insert(epoch, trial);
         }
+        let ghost orig_groups = groups@;
         super::util::vec_reverse(&mut groups);
+        proof {
+            assert forall|k: int| 0 <= k < groups@.len() implies (#[trigger] groups@[k]).1.deferred@.len() == 0 by {
+                let idx = orig_groups.len() - 1 - k;
+                assert(groups@[k] == orig_groups[idx]);
+            };
+        }
         while groups.len() > 0
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                forall|k: int| 0 <= k < groups@.len() ==> (#[trigger] groups@[k]).1.deferred@.len() == 0,
             decreases groups@.len(),
         {
             if let Some((group_id, found)) = groups.pop() {
@@ -2330,6 +2426,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs_of_others(*old(self), *final(self), client),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -2342,6 +2439,7 @@ impl BufferPool {
         while i < named.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs_of_others(*old(self), closed, client),
                 super::keeps_outputs(closed, *self),
                 self.now == old(self).now,
@@ -2368,6 +2466,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs_of_others(*old(self), *final(self), client),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -2377,6 +2476,7 @@ impl BufferPool {
         while ci < self.copies.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= ci <= self.copies.keys_spec().len(),
             decreases self.copies.keys_spec().len() - ci,
@@ -2392,6 +2492,7 @@ impl BufferPool {
         while mi < mine.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -2437,6 +2538,7 @@ impl BufferPool {
         while gi < self.groups.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 0 <= gi <= self.groups.keys_spec().len(),
             decreases self.groups.keys_spec().len() - gi,
@@ -2450,6 +2552,7 @@ impl BufferPool {
         while gj < group_ids.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -2457,47 +2560,29 @@ impl BufferPool {
             decreases group_ids@.len() - gj,
         {
             if let Some(mut found) = self.groups_remove(client, group_ids[gj]) {
+                let ghost orig_def = found.deferred@;
                 super::util::vec_reverse(&mut found.deferred);
+                proof {
+                    lemma_deferred_refs_reverse(orig_def, found.deferred@);
+                }
                 while found.deferred.len() > 0
                     invariant
                         self.inv(),
                         super::keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
+                        forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            == held_at(old(self).ghost_held@, b)
+                                + seq_sum(found.deferred@, f_deferred_pair_refs(b)),
                     decreases found.deferred@.len(),
                 {
+                    let ghost pre_def = found.deferred@;
                     if let Some((_, work)) = found.deferred.pop() {
-                        match work {
-                            Deferred::Release { blocks } => {
-                                let mut bi: usize = 0;
-                                while bi < blocks.len()
-                                    invariant
-                                        self.inv(),
-                                        super::keeps_outputs(*old(self), *self),
-                                        self.now == old(self).now,
-                                        self.regions@.len() == old(self).regions@.len(),
-                                        0 <= bi <= blocks@.len(),
-                                    decreases blocks@.len() - bi,
-                                {
-                                    self.reclaim(blocks[bi]);
-                                    bi = bi + 1;
-                                }
-                            }
-                            Deferred::Commit { block, .. } => {
-                                self.disown_block(block);
-                                self.reclaim(block);
-                            }
-                            Deferred::Replicate {
-                                queue,
-                                request,
-                                block,
-                                ..
-                            } => {
-                                let _ = self.responses_remove((queue, request));
-                                self.reclaim(block);
-                            }
-                            Deferred::Lend { .. } | Deferred::Finish { .. } => {}
+                        proof {
+                            assert(pre_def.drop_last() =~= found.deferred@);
+                            assert(pre_def.last().1 == work);
                         }
+                        self.drop_deferred(work);
                     }
                 }
             }
@@ -2509,6 +2594,7 @@ impl BufferPool {
         while oi < self.owners.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 0 <= oi <= self.owners.keys_spec().len(),
             decreases self.owners.keys_spec().len() - oi,
@@ -2522,6 +2608,7 @@ impl BufferPool {
         while oj < owner_ids.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -2532,6 +2619,7 @@ impl BufferPool {
             self.orphan(client, owner_id);
             if let Some(found) = self.owners_remove(client, owner_id) {
                 let blocks = self.disown_owner(found);
+                let ghost after_rm = self.ghost_held@;
                 let mut bi: usize = 0;
                 while bi < blocks.len()
                     invariant
@@ -2540,10 +2628,38 @@ impl BufferPool {
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
                         0 <= bi <= blocks@.len(),
+                        forall|b: BlockId| #[trigger] held_at(after_rm, b)
+                            == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
+                        forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            + bid_seq_count(blocks@.subrange(0, bi as int), b)
+                            == held_at(after_rm, b),
                     decreases blocks@.len() - bi,
                 {
+                    proof {
+                        assert(blocks@ =~= blocks@.subrange(0, bi as int) + blocks@.subrange(bi as int, blocks@.len() as int));
+                        lemma_seq_sum_concat(
+                            blocks@.subrange(0, bi as int),
+                            blocks@.subrange(bi as int, blocks@.len() as int),
+                            f_bid_count(blocks@[bi as int]),
+                        );
+                        lemma_bid_seq_count_suffix_step(blocks@, bi as int);
+                        assert(held_at(self.ghost_held@, blocks@[bi as int]) >= 1);
+                    }
                     self.reclaim(blocks[bi]);
+                    proof {
+                        assert(blocks@.subrange(0, bi + 1).drop_last() =~= blocks@.subrange(0, bi as int));
+                        assert(blocks@.subrange(0, bi + 1).last() == blocks@[bi as int]);
+                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            + bid_seq_count(blocks@.subrange(0, bi + 1), b)
+                            == held_at(after_rm, b)
+                        by {
+                            lemma_seq_sum_push(blocks@.subrange(0, bi as int), blocks@[bi as int], f_bid_count(b));
+                        };
+                    }
                     bi = bi + 1;
+                }
+                proof {
+                    assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
                 }
             }
             oj = oj + 1;
@@ -2577,6 +2693,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -2590,6 +2707,7 @@ impl BufferPool {
         while i < self.cache.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -2608,6 +2726,8 @@ impl BufferPool {
                     },
             decreases self.cache.keys_spec().len() - i,
         {
+            let ghost pre_cache = self.cache.vals_spec();
+            let ghost pre_entry = pre_cache[i as int];
             let mut entry = super::Entry {
                 class: 0,
                 device: Vec::new(),
@@ -2616,12 +2736,15 @@ impl BufferPool {
                 remote: false,
             };
             self.cache.swap_val(i, &mut entry);
+            let ghost orig_dev = entry.device@;
             let dlen = entry.device.len();
             let mut d: usize = 0;
             while d < dlen
                 invariant
                     dlen == entry.device@.len(),
+                    dlen == orig_dev.len(),
                     0 <= d <= dlen,
+                    forall|q: int| 0 <= q < dlen ==> (#[trigger] entry.device@[q]).0 == orig_dev[q].0,
                     forall|q: int| 0 <= q < d ==> (#[trigger] entry.device@[q]).1 != Some(epoch),
                 decreases dlen - d,
             {
@@ -2636,7 +2759,42 @@ impl BufferPool {
                     entry.host = Some((hid, None, enc));
                 }
             }
+            let ghost new_entry = entry;
             self.cache.swap_val(i, &mut entry);
+            proof {
+                assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
+                    self.blocks@,
+                    self.ghost_held@,
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    b,
+                ) by {
+                    assert(block_refs_ok_fields(
+                        self.blocks@,
+                        self.ghost_held@,
+                        pre_cache,
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        self.holds.vals_spec(),
+                        self.borrows.vals_spec(),
+                        self.placing.vals_spec(),
+                        self.copies.vals_spec(),
+                        b,
+                    ));
+                    assert forall|q: int| 0 <= q < orig_dev.len() implies
+                        f_device_refs(b)(new_entry.device@[q]) == f_device_refs(b)(orig_dev[q])
+                    by {};
+                    crate::collections::lemma_seq_sum_eq(new_entry.device@, orig_dev, f_device_refs(b));
+                    assert(entry_refs(new_entry, b) == entry_refs(pre_entry, b));
+                    assert(self.cache.vals_spec() =~= pre_cache.update(i as int, new_entry));
+                    lemma_seq_sum_update(pre_cache, i as int, new_entry, f_entry_refs(b));
+                };
+            }
             i = i + 1;
         }
         proof {
@@ -2664,6 +2822,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
