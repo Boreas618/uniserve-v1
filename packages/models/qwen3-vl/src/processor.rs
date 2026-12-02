@@ -16,11 +16,11 @@
 //! operation for operation, in `f64` where they compute in Python floats, so that every rounding
 //! lands on the same side.
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use evoserve::checkpoint::Checkpoint;
 use evoserve::processor::{Input, Refusal};
 use evoserve::{Error, Result as SdkResult};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The context block an image occupies: its merged rows, one context position each, and the
 /// rotary positions the text after it skips past its start ([`position_span`]).
@@ -143,7 +143,7 @@ impl ProcessorConfig {
     /// # Errors
     ///
     /// As [`Self::parse`].
-    pub fn from_values(image: &Value, video: &Value) -> Result<Self, String> {
+    fn from_values(image: &Value, video: &Value) -> Result<Self, String> {
         let [image_file, video_file] = Self::FILES;
         let patching = |file: &str, config: &Value| -> Result<(u32, u32, u32), String> {
             Ok((

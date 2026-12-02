@@ -12,8 +12,8 @@
 //!
 //! - [`rules`] resolves a request into what it generates and how every condition is prepared;
 //! - [`prompt`] lists and tokenizes what the conditioner reads;
-//! - [`processor`] is the deployment's [`crate::VideoProcessor`], bound from the description the
-//!   denoiser's workers report ([`DenoiserInfo`]).
+//! - [`processor`] is the deployment's [`H3Processor`], bound to what its checkpoint's denoiser
+//!   serves ([`DenoiserInfo`]).
 
 pub mod processor;
 pub mod prompt;
@@ -132,6 +132,23 @@ pub const PROCESSOR_FILES: [(&str, &str); 2] = [
     (PROCESSOR_STAGE, ProcessorConfig::FILES[1]),
 ];
 
+/// The texts of the conditioner's processor files ([`PROCESSOR_FILES`]) in `checkpoint`, in their
+/// order: what both the model's image rules and the processor's configuration are parsed from.
+///
+/// # Errors
+///
+/// A file the checkpoint lacks, or one that is not UTF-8, named by its path.
+pub(crate) fn processor_texts(
+    checkpoint: &evoserve::checkpoint::Checkpoint,
+) -> evoserve::Result<[String; 2]> {
+    let text = |(stage, file): (&str, &str)| {
+        let path = format!("{stage}/{file}");
+        String::from_utf8(checkpoint.file(&path)?)
+            .map_err(|error| evoserve::Error::new(format!("{path}: {error}")))
+    };
+    Ok([text(PROCESSOR_FILES[0])?, text(PROCESSOR_FILES[1])?])
+}
+
 /// The resolutions every H3 checkpoint generates: the resolution rule's resolution of each named aspect ratio,
 /// named by the rule's short edge and the ratio, in [`NAMED_ASPECT_RATIOS`]' order (1536x672 for
 /// 21:9 to 768x1344 for 9:16). A deployment serves a subset of them.
@@ -227,11 +244,6 @@ impl VideoTask {
         } else {
             Self::TextToVideoAudio
         }
-    }
-
-    /// Whether the task's requests carry conditions.
-    pub const fn conditioned(self) -> bool {
-        !matches!(self, Self::TextToVideoAudio)
     }
 }
 
@@ -573,10 +585,6 @@ impl DenoiserInfo {
         Ok(())
     }
 }
-
-/// The pipeline class a MiniMax-H3 checkpoint declares (`modular_model_index.json`'s
-/// `_class_name`).
-pub const PIPELINE_CLASS: &str = "MiniMaxH3ModularPipeline";
 
 /// The vectors the request rules are tested against, generated from the diffusers MiniMax-H3
 /// pipeline and the checkpoint's Qwen3-VL processor and tokenizer (`vectors.json`, whose

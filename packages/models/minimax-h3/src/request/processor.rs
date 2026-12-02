@@ -8,8 +8,6 @@
 //! aligns up to the `17n + 5` frame rule, and a frame count must already be one of it. Every
 //! refusal names the public request parameter at fault.
 
-use qwen3_vl::ProcessorConfig;
-use serde_json::{Map, Value, json};
 use evoserve::checkpoint::Checkpoint;
 use evoserve::processor::{
     Completion, Decoded, Messages, Muxing, Processor, Prompt as SdkPrompt, Refusal, Served, Video,
@@ -18,8 +16,9 @@ use evoserve::request::{
     AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
 };
 use evoserve::{Error as SdkError, Result as SdkResult};
+use qwen3_vl::ProcessorConfig;
+use serde_json::{Map, Value, json};
 
-use super::{Vocabulary, VocabularyError};
 use super::prompt::present;
 use super::rules::{
     Generation, KEYFRAME_ANCHORS, PROMPT, Preparation, PreparedCondition, REFERENCES,
@@ -36,6 +35,7 @@ use super::{
     AUDIO_SAMPLE_RATE, ConditionPacking, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS,
     PROCESSOR_FILES, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions, patch_rows,
 };
+use super::{Vocabulary, VocabularyError};
 
 /// A deployment's MiniMax-H3 processor: what its placed denoiser serves and how it sizes
 /// references.
@@ -574,7 +574,8 @@ impl H3Processor {
             .filter(|capacity| *capacity >= prompt)
             .min()
             .unwrap_or(prompt);
-        let max_frames = frame_count(self.max_seconds, self.max_seconds).unwrap_or(input.num_frames);
+        let max_frames =
+            frame_count(self.max_seconds, self.max_seconds).unwrap_or(input.num_frames);
 
         Media {
             width: input.size.width,
@@ -681,7 +682,9 @@ fn spec_of(video: &Video) -> VideoSpec {
     VideoSpec {
         prompt: video.prompt.clone(),
         negative_prompt: video.negative_prompt.clone(),
-        size: video.size.map(|(width, height)| Resolution { width, height }),
+        size: video
+            .size
+            .map(|(width, height)| Resolution { width, height }),
         length,
         fps: video.fps,
         seed: video.seed,
@@ -716,10 +719,12 @@ fn probed(
         evoserve::processor::ReferenceKind::Video => "video",
         evoserve::processor::ReferenceKind::Audio => "audio",
     };
-    let unreadable = |error: String| reference(index, format!("the {kind} cannot be read: {error}"));
+    let unreadable =
+        |error: String| reference(index, format!("the {kind} cannot be read: {error}"));
     let bytes = evoserve::media::probe(kind, &reference_.bytes)
         .map_err(|error| unreadable(error.to_string()))?;
-    let facts: Value = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+    let facts: Value =
+        serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
     media_facts(&facts).map_err(unreadable)
 }
 
@@ -1322,10 +1327,9 @@ impl Processor for H3Processor {
         // Each network the checkpoint presents serves its own tasks: the base network
         // text-to-video and keyframes, the reference-conditioned one references. A student
         // presents the one network it distils; a release presents both.
-        let networks = crate::config::networks(checkpoint)?;
         let tasks: Vec<VideoTask> = VideoTask::ALL
             .into_iter()
-            .filter(|task| networks.iter().any(|network| *network == task.network()))
+            .filter(|task| config.networks.contains(&task.network()))
             .collect();
         let denoiser = DenoiserInfo {
             tasks,
@@ -1335,20 +1339,15 @@ impl Processor for H3Processor {
             resolutions,
             references: REFERENCE_LIMITS,
             condition_packing: match &config.vsa {
-                Some(vsa) => ConditionPacking::tiled(0, vsa.tile_rows, vsa.tile_shape())
-                    .unwrap_or_else(|| ConditionPacking::dense(0)),
+                // A student's tile is never empty ([`crate::config::VsaConfig`]).
+                Some(vsa) => ConditionPacking::tiled(0, vsa.tile_rows, vsa.tile_shape)
+                    .ok_or_else(|| SdkError::new("a sparse denoiser of an empty tile"))?,
                 None => ConditionPacking::dense(0),
             },
         };
-        let mut files = Vec::with_capacity(PROCESSOR_FILES.len());
-        for (stage, file) in PROCESSOR_FILES {
-            let path = format!("{stage}/{file}");
-            let bytes = checkpoint.file(&path)?;
-            let text = String::from_utf8(bytes)
-                .map_err(|err| SdkError::new(format!("{path}: {err}")))?;
-            files.push(text);
-        }
-        let vision = ProcessorConfig::parse(&files[0], &files[1]).map_err(SdkError::new)?;
+        let [preprocessor, video_preprocessor] = super::processor_texts(checkpoint)?;
+        let vision =
+            ProcessorConfig::parse(&preprocessor, &video_preprocessor).map_err(SdkError::new)?;
         let sizing = ReferenceSizing::from_options(&Map::new(), &denoiser.references)
             .map_err(SdkError::new)?;
         Ok(Self {

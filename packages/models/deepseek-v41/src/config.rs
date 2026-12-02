@@ -72,21 +72,42 @@ pub struct Config {
     /// The token that stands for a position before the sequence in an n-gram.
     pub engram_pad_token_id: usize,
 
-    /// DSpark speculative drafter configuration (weights under `mtp.*`).
+    /// The DSpark drafter's blocks (weights under `mtp.*`): none for a checkpoint without it.
     #[serde(default)]
-    pub num_nextn_predict_layers: Option<usize>,
-    #[serde(default)]
-    pub dspark_block_size: Option<usize>,
-    #[serde(default)]
-    pub dspark_noise_token_id: Option<u32>,
+    pub num_nextn_predict_layers: usize,
+    /// The token that fills a draft block's positions after its anchor (`[anchor, noise, noise]`).
+    #[serde(default = "dspark::noise_token_id")]
+    pub dspark_noise_token_id: u32,
+    /// The target layers whose input streams the drafter reads.
     #[serde(default)]
     pub dspark_target_layer_ids: Vec<usize>,
-    #[serde(default)]
-    pub dspark_markov_rank: Option<usize>,
-    #[serde(default)]
-    pub dspark_n_routed_experts: Option<usize>,
-    #[serde(default)]
-    pub dspark_num_experts_per_tok: Option<usize>,
+    /// The rank of the drafter's Markov head.
+    #[serde(default = "dspark::markov_rank")]
+    pub dspark_markov_rank: usize,
+    /// The routed experts of a draft block, and the routes of each token over them.
+    #[serde(default = "dspark::routed_experts")]
+    pub dspark_n_routed_experts: usize,
+    #[serde(default = "dspark::experts_per_token")]
+    pub dspark_num_experts_per_tok: usize,
+}
+
+/// The DSpark fields' values where the checkpoint states none: the released drafter's.
+mod dspark {
+    pub(super) fn noise_token_id() -> u32 {
+        128_799
+    }
+
+    pub(super) fn markov_rank() -> usize {
+        256
+    }
+
+    pub(super) fn routed_experts() -> usize {
+        128
+    }
+
+    pub(super) fn experts_per_token() -> usize {
+        3
+    }
 }
 
 /// YaRN's frequency interpolation (`rope_scaling`), applied in the layers with entries.
@@ -122,7 +143,7 @@ impl Config {
 
     /// Whether the checkpoint carries a DSpark drafter (`mtp.*`).
     pub fn has_dspark(&self) -> bool {
-        self.num_nextn_predict_layers.unwrap_or(0) > 0 && !self.dspark_target_layer_ids.is_empty()
+        self.num_nextn_predict_layers > 0 && !self.dspark_target_layer_ids.is_empty()
     }
 
     /// YaRN's interpolation of a compressing layer's frequencies, `(factor, low, high)`: the

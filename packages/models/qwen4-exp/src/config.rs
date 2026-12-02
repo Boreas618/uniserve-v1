@@ -183,11 +183,6 @@ impl TextConfig {
         self.ngram_size - 1
     }
 
-    /// Hash heads of one token, and the elements of one head's row.
-    pub fn ngram_heads(&self) -> (usize, usize) {
-        self.ngram_config().heads()
-    }
-
     /// Shared [`NgramConfig`] for this model's PLE n-gram embedding tables.
     pub fn ngram_config(&self) -> NgramConfig {
         NgramConfig {
@@ -225,11 +220,10 @@ impl TextConfig {
         self.indexer_budget + self.indexer_compress_ratio - 1
     }
 
-    /// Raw index keys a request's ring keeps: the group open at the last committed token,
-    /// rounded up to whole groups.
+    /// Raw index keys a request's ring keeps: one group of `indexer_compress_ratio` positions,
+    /// the group open at the last committed token.
     pub fn ring_capacity(&self) -> usize {
         self.indexer_compress_ratio
-            .next_multiple_of(self.indexer_compress_ratio)
     }
 
     /// The appended context of every attention layer on a rank that holds `kv_heads` key/value
