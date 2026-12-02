@@ -79,7 +79,19 @@ fn tactic(tokens: usize, top: usize, held: usize, (width, hidden): (usize, usize
         true => &TILE_TOKENS[..],
         false => &TILE_TOKENS[..3],
     };
-    let tile = token_tile(routes, held, tiles);
+    // For BF16 routed GEMMs at `routes >= held`, raise the token-tile floor to reduce redundant
+    // BF16 weight reads on hot experts under Zipfian routing skew:
+    // - `even < 4` (BS=8/16 on Qwen3.6): 16-row `tcgen05` tiles (with `s4` min-SMEM FC2 PDL).
+    // - `even >= 4` (BS=32/64 on Qwen3.6): 32-row `tcgen05` tiles (cuts working tiles ~35-42%
+    //   under Zipfian skew, saving ~140-168 us/step at BS=32 and BS=64 on GB200).
+    let mut tile = token_tile(routes, held, tiles);
+    if routes >= held && routes >= 128 {
+        let even = routes / held.max(1);
+        let floor = if even >= 4 { 32 } else { 16 };
+        if tile < floor {
+            tile = floor;
+        }
+    }
     let cluster = cluster(tile, (width, hidden));
 
     Tactic::Tiles { tile, cluster }
@@ -1208,10 +1220,17 @@ fn tiles_combine_shared(
     )?;
     drop(permuted_to_token);
 
-    // Keep `topk_sort -> gate_up (FC1) -> down (FC2)` as an unbroken Blackwell PDL chain so
-    // `down` (`mGridWaitForPrimaryA = 0, B = 1`) preloads its TMA weight tiles during `gate_up`'s
-    // epilogue; the side-stream shared expert finishes concurrently across all three stages and is
-    // joined right before `combine` reads `shared_out`.
+    // For under-saturated batches (`tokens <= 128`), the shared expert finishes during `topk_sort`
+    // + `gate_up` (FC1), so joining here incurs zero wait and leaves `down` (FC2) as the direct
+    // PDL predecessor of `combine`. For saturated batches (`tokens > 128`, e.g. BS=64), joining
+    // after `down` avoids stalling FC2 while `shared_expert_write_f32_64` finishes concurrently.
+    let started = if tokens <= 128 {
+        started.map(compute::Started::wait).transpose()?;
+        None
+    } else {
+        started
+    };
+
     let mut products = Tensor::temporary(&[rows, hidden], DType::Bf16);
     let down = compute::module(DOWN, &constants(width))?;
     compute::launch(

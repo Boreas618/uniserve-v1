@@ -216,6 +216,13 @@ impl GatedDeltaNet {
     /// The layer's output over `x`: this rank's addend of the output projection's sum over the
     /// tensor axis.
     pub fn forward(&self, x: &Tensor, context: &mut Context, layer: usize) -> Result<Partial> {
+        let flat = self.core_forward(x, context, layer)?;
+        self.out_proj.forward(&flat)
+    }
+
+    /// Runs the gated delta recurrence up to its flattened `[tokens, value_heads * value_dim]`
+    /// pre-`out_proj` activations, allowing callers to fuse `out_proj` with downstream projections.
+    pub fn core_forward(&self, x: &Tensor, context: &mut Context, layer: usize) -> Result<Tensor> {
         let tokens = x.len();
         let (key_heads, value_heads) = self.heads;
         let (key_dim, value_dim) = (self.config.key_dim, self.config.value_dim);
@@ -255,7 +262,11 @@ impl GatedDeltaNet {
         })?;
         drop((qkv, a, b, z, fused));
 
-        self.out_proj
-            .forward(&normed.reshape(&[tokens, value_heads * value_dim])?)
+        normed.reshape(&[tokens, value_heads * value_dim])
+    }
+
+    /// The dense `[hidden, local_value_width]` output projection weight, when dense.
+    pub fn out_proj_weight(&self) -> Option<&Tensor> {
+        self.out_proj.dense_weight()
     }
 }
