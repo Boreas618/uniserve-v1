@@ -576,7 +576,7 @@ REGISTRY_MODEL = ModelSpec(
 
 
 # ===========================================================================
-# Model 2: Requests (`core/src/requests.rs`)
+# Model 2: Requests (`core/src/requests.rs`, `core/src/requests/`)
 # ===========================================================================
 
 REQUESTS_HARNESS_RS = (HERE / "requests" / "scripts" / "harness.rs").read_text()
@@ -592,7 +592,7 @@ LOSE_ENGINE_CLEAR = """            self.records.entries[i].1.mounted = false;
 
 
 def _requests(old: str, new: str, count: int = 1) -> Mutation:
-    return Mutation(rel_path="core/src/requests.rs", old=old, new=new, count=count)
+    return Mutation(rel_path="core/src/requests/handlers.rs", old=old, new=new, count=count)
 
 
 REQUESTS_MODEL = ModelSpec(
