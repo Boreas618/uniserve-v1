@@ -1006,10 +1006,12 @@ fn engine_command_json(launch: u64, command: &core::EngineCommand) -> Value {
         core::EngineCommand::Drain {
             epoch,
             shrink,
+            lend,
             complete,
             ..
         } => json!({
-            "k": "drain", "to": launch, "epoch": epoch, "shrink": shrink, "complete": complete,
+            "k": "drain", "to": launch, "epoch": epoch, "shrink": shrink, "lend": lend,
+            "complete": complete,
         }),
         core::EngineCommand::Grow { update } => json!({"k": "grow", "to": launch, "n": update}),
         core::EngineCommand::Room { id, refused } => json!({

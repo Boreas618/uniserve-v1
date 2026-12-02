@@ -136,9 +136,12 @@ Cmd(w, node, kind) == Send(w, [k |-> kind, to |-> node.launch, n |-> U(w).n])
 SwitchCmd(w, node, g) == Send(w, [k |-> "switch", to |-> node.launch, g |-> g, n |-> U(w).n])
 PromoteCmd(w, node, recompute, grow) ==
     Send(w, [k |-> "promote", to |-> node.launch, recompute |-> recompute, grow |-> grow])
+\* A drain gives memory back (`shrink`) when the engines that serve next hold their pages in
+\* regions of their own; it then lends the requests still running at its deadline (`lend`) for
+\* their continuations to import, unless the update recomputes their state (`recompute`).
 DrainCmd(w, node, epoch, shrink) ==
     Send(w, [k |-> "drain", to |-> node.launch, epoch |-> epoch, shrink |-> shrink,
-             complete |-> U(w).complete])
+             lend |-> shrink /\ ~U(w).recompute, complete |-> U(w).complete])
 Stop(w, launch) == Ask(w, [k |-> "stop", ticket |-> Ticket(w), launch |-> launch])
 \* `Output::Route`: `share` thousandths of the new requests of the replicas the update moves go to
 \* `epoch`, the rest to the epoch each serves.

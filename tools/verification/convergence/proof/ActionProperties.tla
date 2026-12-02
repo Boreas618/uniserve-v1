@@ -100,8 +100,8 @@ LEMMA Frame ==
       BY <2>4 DEF SwitchBucket, Batch, blockVars, RoutesKept
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4
-  <1>11. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
-    BY <1>11 DEF Decode, Finish, Migrate, Arrive, ArriveAt, RoutesKept
+  <1>11. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q) \/ \E r \in Replicas : Arrive(q, r)
+    BY <1>11 DEF Decode, Finish, Migrate, LendEnds, Arrive, ArriveAt, RoutesKept
   <1>12. CASE \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>12
   <1> QED

@@ -549,7 +549,7 @@ mod device {
         let settings = ::storage::Settings::default();
         assert_eq!(settings.server.transfer_calibration, None);
         let destination_host = Running::with_children(Some(
-            storage_server::Children::of(helper(), crate::server::NODE, &settings).unwrap(),
+            storage_server::Children::of(helper(), crate::server::NODE, &settings, None).unwrap(),
         ));
         let [gpu] = gpus::<1>();
         let uuid = gpu.uuid().unwrap().0;

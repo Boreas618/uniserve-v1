@@ -157,6 +157,8 @@ pub(crate) fn derive(
         },
         gpus: vec![gpu],
         links: sources.links,
+        ends: sources.ends,
+        task_ns: sources.task_ns,
     };
     let plan = Manifest::compute(&request).map_err(|error| {
         Error::Invalid(format!("computing the weights' copy manifest: {error}"))

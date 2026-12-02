@@ -41,12 +41,13 @@ file = "ConvergenceSafety.tla"
 name = "Faithful blocks"
 kind = "safety"
 statement = """Every block a request reads holds what its key names, the data plane's D1, through \
-epoch switches per replica, role switches, drains that migrate and give memory back, and the \
-retirement of an epoch's storage; a request under way holds its page in its epoch's storage, \
-and no claim or retention reclaims the storage of an engine whose stop ended without proof."""
+epoch switches per replica, role switches, drains that migrate, lend and give memory back, and \
+the retirement of an epoch's storage; a request under way, or lent by a drain until its \
+continuation imported it or the lend's lease ended, holds its page in its epoch's storage, and \
+no claim or retention reclaims the storage of an engine whose stop ended without proof."""
 formulas = ["Faithful", "Holding"]
 configurations = ["MC_Epoch", "MC_EpochFaults", "MC_Shared", "MC_Replicas", "MC_ReplicasUnproven", "MC_Unproven", "MC_UnprovenTarget", "MC_Recovery", "MC_Handover"]
-violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush", "ReclaimUnproven", "RetainUnproven"]
+violated_by = ["RetireEarly", "ShrinkHeld", "KeepPublishes", "Rebind", "RoleFlush", "ReclaimUnproven", "RetainUnproven", "LendReleased"]
 status = "checked"
 
 [[property]]

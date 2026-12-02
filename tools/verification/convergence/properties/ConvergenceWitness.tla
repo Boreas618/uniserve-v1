@@ -18,6 +18,8 @@ NoRunAfterRollback == ~\E x \in ran : rolledAt[x[1]] # 0 /\ x[2] > rolledAt[x[1]
 NoGrow == ~\E k \in DOMAIN pages[1] : 2 \in pages[1][k].owners
 \* A request the drain migrated continues on the target with the state it reached.
 NoKeepRead == ~\E q \in Requests : req[q].keep
+\* A drain lends a request it still runs at its deadline to its continuation on the target.
+NoLend == ~\E q \in Requests : req[q].st = "lent"
 \* A request computes on the target.
 NoTargetRequest == ~\E q \in Requests : req[q].st \in {"running", "done"} /\ req[q].epoch = 2
 \* The target maps the serving epoch's segments.

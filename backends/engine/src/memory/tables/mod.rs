@@ -120,8 +120,9 @@ pub struct BlockCopy {
     /// counts as run by this rank once it is started.
     pub pages: Vec<(Page, Page)>,
     /// The encoding the pages read were written in and the encoding of the class they write,
-    /// when they differ (`storage::runtime::Completion::Copy`): the copies then lay the bytes
-    /// out through the copy manifest of the two, which a copy of bytes as they are does not.
+    /// when they differ (`storage::runtime::Completion::Copy`). The arena copies a page's bytes
+    /// as they are and converts no encoding, so the runner refuses such copies and the worker
+    /// reports them failed.
     pub encodings: Option<([u8; 32], [u8; 32])>,
 }
 
