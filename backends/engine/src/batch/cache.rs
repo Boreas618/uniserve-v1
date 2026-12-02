@@ -1,8 +1,8 @@
-//! Declaration-driven context retention policies reported by workers.
+//! Declaration-driven context retention policies.
 //!
-//! Replaces the fixed `CacheGroupKind` enum with [`ContextPolicy`], parameterized solely by the
-//! properties a model's `Model::state` declares (`Kind::{Append, Overwrite}`, `window`,
-//! `by_content`, `after`). Every context group draws its pages from the same unified unit pool.
+//! A context group's [`ContextPolicy`] is parameterized solely by the properties a model's
+//! `Model::state` declares (`Kind::{Append, Overwrite}`, `window`, `by_content`, `after`). Every
+//! context group draws its pages from the same unified unit pool.
 
 use serde::{Deserialize, Serialize};
 use evoserve_core::contexts::Kind;
@@ -59,7 +59,7 @@ impl ContextPolicy {
         }
     }
 
-    /// Overwritten context kept live in place at [`LIVE`] with checkpoints at block boundaries.
+    /// Overwritten context kept live in place with checkpoints at block boundaries.
     pub const fn overwrite() -> Self {
         Self {
             kind: Kind::Overwrite,
@@ -113,36 +113,11 @@ impl ContextPolicy {
     }
 }
 
-/// The position of a request's live block in its table of an overwritten context: the block that
-/// holds its state after its last computed position, which every step reads and writes in place.
-pub const LIVE: u32 = 1 << 30;
-
-/// The blocks of an overwritten context a running request holds from [`LIVE`] on, beside its
-/// checkpoints, in a deployment whose function proposes `proposed` tokens after a row's next
-/// one, so that a row continued from the device takes a stride of `proposed + 1` tokens: its
-/// live block, and for a stride above one a block per token beside it, which keeps the state
-/// after that token (`runner::step::columns`, state blocks).
+/// The blocks of an overwritten context a running request holds beside its checkpoints, in a
+/// deployment whose function proposes `proposed` tokens after a row's next one, so that a row
+/// continued from the device takes a stride of `proposed + 1` tokens: its live block, and for a
+/// stride above one a block per token beside it, which keeps the state after that token
+/// (`runner::step::columns`, state blocks).
 pub const fn state_blocks(proposed: u32) -> u32 {
     if proposed > 0 { 1 + proposed + 1 } else { 1 }
-}
-
-/// One context group of a worker's unit pool, reported at handshake.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CacheGroup {
-    /// Declaration-driven retention and keying policy of the group.
-    pub policy: ContextPolicy,
-    /// Tokens stored per logical page; a power of two.
-    pub block_size: u32,
-    /// Physical units one logical page occupies.
-    pub units_per_page: u32,
-    /// Global layer ids of this rank's layers in the group, in the column order the worker stores.
-    pub layer_ids: Vec<u32>,
-    /// KV heads this rank stores per layer (or state partition count for overwritten contexts).
-    pub num_kv_heads: u32,
-    /// Logical KV heads of each layer across all tensor-parallel members.
-    pub total_kv_heads: u32,
-    /// First logical KV head stored by this rank.
-    pub kv_head_offset: u32,
-    /// Elements stored per KV head (`1` for overwritten byte blocks).
-    pub head_dim: u32,
 }

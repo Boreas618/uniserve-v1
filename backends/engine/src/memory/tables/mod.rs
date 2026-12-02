@@ -22,9 +22,9 @@
 //! A block of a class the model's contexts declare is one page of every shape of the class
 //! (`crate::memory::pool::layout`): an appended context's page of each layer, an overwritten
 //! context's page of each layer field, in the order the placement states them. A block of any
-//! other class (a media product, a stored trajectory) is one page of units
-//! of a region: its offset is its first unit times the region's part bytes, the bytes of one
-//! rank's part of a unit, so the table states it as a run of units ([`Run`], [`BlockTables::runs`]).
+//! other class (a media product, a stored trajectory) is one page of units of a region: its
+//! offset is its first unit times the region's part bytes, the bytes of one rank's part of a
+//! unit, so the table states it as a run of units.
 //! A page lies in an arena by the number the response to `Open` gave its region; the table keeps,
 //! of each block, the pages that lie in memory the process maps and gives a block with none there
 //! no entry.
@@ -73,7 +73,7 @@
 //! | --- | --- |
 //! | [`BlockTables::map`] | 1: an entry exists only as pages a completion gave, at the position its request named. 4: an entry is writable only when it came from `Place`, from a `Clone` responded to with `Cloned` or from `Imported`; the destination of a load or a clone is no entry until the `Finish` of its copy is responded to, so only the copy writes it |
 //! | [`BlockTables::apply`] | 2, the part before the stamp: the entries of a `Release`, a `Detach` or a `Lend` leave, the entry of a `Commit` or a `Replicate` becomes read-only, a given-up copy that no batch has started is dropped |
-//! | [`BlockTables::pages`], [`BlockTables::runs`] | 1: the only source of a kernel's addresses and of a copy's |
+//! | [`BlockTables::pages`] | 1: the only source of a kernel's addresses and of a copy's |
 //! | [`BlockTables::writable`] | 4: whether a batch may write a position |
 //! | [`BlockTables::changes`], [`BlockTables::written`] | 1: what the runner writes into the device tables, each change until every runner wrote it. A page is stated for reset only while its entry is in the table and a batch may write it, so a page a `Commit` marked before the next batch is never reset |
 //! | [`BlockTables::queued_copies`], [`BlockTables::start_copy`] | 2 and 4: a copy is started once, by the batch that takes it, and only that copy writes its destination |
@@ -85,10 +85,6 @@ use std::ops::RangeInclusive;
 use storage::runtime::{Completion, GroupId, Location, OwnerId, Page, Request, RequestId, Stamps};
 
 use crate::error::{Error, Result};
-
-/// A block's place in a region of units, as a runner's copies address it: the region, the first
-/// unit and the units it spans.
-pub type Run = (u8, u32, u32);
 
 /// One position whose entry changed since the changes were last taken: what the rank's device
 /// tables must hold there now.

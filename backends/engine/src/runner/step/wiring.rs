@@ -307,7 +307,7 @@ impl State {
 }
 
 /// The hook that issues a batch's page work for a runner over `cache`
-/// ([`StepRunner::set_page_work`]), on `stream`, the runner's; `None` for an arena that holds
+/// ([`PageWorkHook`]), on `stream`, the runner's; `None` for an arena that holds
 /// no device, whose work is checked, kept in the arena's host tables and not issued.
 ///
 /// - [`PageWork::Tables`]: the arena applies the tables' changes: the per-page state of the pages
