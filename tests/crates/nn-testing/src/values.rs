@@ -9,13 +9,6 @@ pub fn encode(dtype: DType, values: &[f32]) -> Vec<u8> {
         .unwrap_or_else(|error| panic!("{values:?} as {dtype:?}: {error}"))
 }
 
-/// The values the little-endian bytes `bytes` of `dtype`, a floating-point type, hold, widened
-/// to FP32: the inverse of [`encode`].
-pub fn decode(dtype: DType, bytes: &[u8]) -> Vec<f32> {
-    ops::values::decode(dtype, bytes)
-        .unwrap_or_else(|error| panic!("{} bytes as {dtype:?}: {error}", bytes.len()))
-}
-
 /// The CPU tensor of `values` in `shape`, rounded into `dtype`.
 pub fn tensor(values: &[f32], shape: impl Into<Shape>, dtype: DType) -> Tensor {
     let shape = shape.into();
