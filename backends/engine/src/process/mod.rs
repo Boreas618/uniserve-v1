@@ -3036,7 +3036,10 @@ impl MainProcess {
             command::Kind::Dialed(_)
             | command::Kind::Sent(_)
             | command::Kind::Received(_)
-            | command::Kind::HungUp(_) => {
+            | command::Kind::HungUp(_)
+            | command::Kind::Listened(_)
+            | command::Kind::Accepted(_)
+            | command::Kind::Unlistened(_) => {
                 tracing::debug!("an outbound connection answer no ask waits for");
             }
         }

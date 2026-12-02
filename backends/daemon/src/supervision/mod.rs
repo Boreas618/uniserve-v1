@@ -301,7 +301,8 @@ impl ProcessCommands {
 /// engine sends on its process link (`Report::dial`, `send`, `receive`, `hangup`), with the engine
 /// that sent it, and where each answer goes (`Command::dialed`, `sent`, `received`, `hung_up`),
 /// carried to that engine's process link. The leader's node carries the asks out over its
-/// connections (`crate::node::egress`).
+/// connections (`crate::node::egress`). A report of no kind states that the engine's process link
+/// closed: the node releases the listeners its packages held.
 pub(crate) struct EgressLink {
     pub(crate) asks: std::sync::mpsc::Receiver<(u64, proto::process::Report)>,
     pub(crate) answers: ToService<(u64, proto::process::Command)>,

@@ -514,6 +514,16 @@ impl ConnectionObject for Connection {
             .map(drop)
             .ok_or_else(|| Error::new(format!("connection {} is not open", self.handle)))
     }
+
+    /// The test base serves no inbound connection: a listen is refused, as the daemon refuses
+    /// a bind it cannot make.
+    fn listen(&mut self, address: &str) -> Result<u32> {
+        Err(Error::new(format!("the test base listens on no address: {address}")))
+    }
+
+    fn accept(&mut self) -> Result<Option<u32>> {
+        Err(Error::new(format!("handle {} is no listener", self.handle)))
+    }
 }
 
 struct SeriesReader(Option<f64>);

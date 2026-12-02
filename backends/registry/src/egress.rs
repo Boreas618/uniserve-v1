@@ -1,9 +1,10 @@
-//! The outbound connections every host lends its packages (`evoserve::base::connect`,
-//! `connection_write`, `connection_read`, `connection_close`): a `Connection` service whose
-//! `connect` lends the calling instance a handle of the connection it dialed, until the instance
-//! ends ([`Term::Mount`]).
+//! The connections every host lends its packages (`evoserve::base::connect`,
+//! `connection_write`, `connection_read`, `connection_close`, `listen`, `listener_accept`,
+//! `listener_close`): a `Connection` service whose `connect` lends the calling instance a handle
+//! of the connection it dialed, and whose `listen` lends a handle of a listener whose `accept`
+//! lends a handle of each connection it takes, each until the instance ends ([`Term::Mount`]).
 //!
-//! The base dials nothing itself: a host's [`Egress`] carries each call to the daemon that holds
+//! The base dials and listens on nothing itself: a host's [`Egress`] carries each call to the daemon that holds
 //! the deployment's connections (the engine's process link) and waits for its answer. Every call
 //! is charged to the calling instance ([`InterfaceBackend::charged`]): the time a call waits for
 //! the daemon counts against the deadline of the base's call into the instance, and each wait is
@@ -62,6 +63,14 @@ pub trait Egress: Send + Sync + 'static {
     /// Closes `connection` once the bytes sent before are written. A zero `timeout` asks without
     /// waiting for the answer.
     fn hangup(&self, connection: u64, timeout: Duration) -> Result<(), String>;
+    /// Listens on `address` and returns the daemon's identity of the listener.
+    fn listen(&self, address: &str, timeout: Duration) -> Result<u64, String>;
+    /// Takes one connection waiting on `listener`, without waiting for one: its identity, or
+    /// `None` when none waits.
+    fn accept(&self, listener: u64, timeout: Duration) -> Result<Option<u64>, String>;
+    /// Releases this host's hold of `listener`. A zero `timeout` asks without waiting for the
+    /// answer.
+    fn unlisten(&self, listener: u64, timeout: Duration) -> Result<(), String>;
 }
 
 // NAME-PENDING: `Unreachable`.
@@ -93,6 +102,18 @@ impl Egress for Unreachable {
             "connection {connection} is no connection of this host"
         ))
     }
+
+    fn listen(&self, address: &str, _timeout: Duration) -> Result<u64, String> {
+        Err(format!("this host listens on no address: {address}"))
+    }
+
+    fn accept(&self, listener: u64, _timeout: Duration) -> Result<Option<u64>, String> {
+        Err(format!("listener {listener} is no listener of this host"))
+    }
+
+    fn unlisten(&self, listener: u64, _timeout: Duration) -> Result<(), String> {
+        Err(format!("listener {listener} is no listener of this host"))
+    }
 }
 
 /// One connection an instance dialed, under its handle: the instance's end hangs it up when the
@@ -111,7 +132,38 @@ impl Drop for Dialed {
     }
 }
 
-/// The `Connection` service and the connection handles its `connect` lends, carried by the
+/// One listener an instance listens on, under its handle: the instance's end releases it when
+/// the package did not, so no listener outlives the instance that listens on it.
+struct Listening {
+    listener: u64,
+    egress: Arc<dyn Egress>,
+    open: bool,
+}
+
+impl Drop for Listening {
+    fn drop(&mut self) {
+        if self.open {
+            let _ = self.egress.unlisten(self.listener, Duration::ZERO);
+        }
+    }
+}
+
+/// Lends the calling instance `entry` under a handle of the `Connection` interface, until the
+/// instance ends.
+fn lend(handles: &mut Handles<ObjectEntry>, entry: ObjectEntry) -> evoserve::Result<Vec<u8>> {
+    let lent = handles
+        .lend(
+            <dyn ConnectionObject as Interface>::NAME,
+            entry,
+            Extent::whole(),
+            Access::Write,
+            Term::Mount,
+        )
+        .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+    ok_reply(&lent)
+}
+
+/// The `Connection` service and the connection and listener handles it lends, carried by the
 /// host's [`Egress`].
 pub(crate) struct ConnectionBackend(pub(crate) Arc<dyn Egress>);
 
@@ -152,16 +204,61 @@ impl InterfaceBackend for ConnectionBackend {
                 egress: Arc::clone(&self.0),
                 open: true,
             };
-            let lent = handles
-                .lend(
-                    self.interface(),
-                    ObjectEntry::Payload(Box::new(dialed)),
-                    Extent::whole(),
-                    Access::Write,
-                    Term::Mount,
-                )
-                .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
-            return ok_reply(&lent);
+            return lend(handles, ObjectEntry::Payload(Box::new(dialed)));
+        }
+        // listen(&mut self, address: &str) -> Result<u32>, on the service's handle.
+        if method == 4 {
+            let (address,): (&str,) = decode_borrowed(input)?;
+            let listener = self.0.listen(address, remaining()).map_err(refused)?;
+            let listening = Listening {
+                listener,
+                egress: Arc::clone(&self.0),
+                open: true,
+            };
+            return lend(handles, ObjectEntry::Payload(Box::new(listening)));
+        }
+
+        // A listener's handle: `accept` lends each connection it takes as a dialed one, and
+        // `close` releases the listener.
+        if let Some(listening) = handles
+            .check_mut(handle, self.interface(), Access::Write)
+            .ok()
+            .and_then(ObjectEntry::downcast_mut::<Listening>)
+        {
+            let listener = listening.listener;
+            return match method {
+                // accept(&mut self) -> Result<Option<u32>>
+                5 => {
+                    let Some(connection) =
+                        self.0.accept(listener, remaining()).map_err(refused)?
+                    else {
+                        return ok_reply(&None::<u32>);
+                    };
+                    let accepted = Dialed {
+                        connection,
+                        egress: Arc::clone(&self.0),
+                        open: true,
+                    };
+                    let lent = handles
+                        .lend(
+                            self.interface(),
+                            ObjectEntry::Payload(Box::new(accepted)),
+                            Extent::whole(),
+                            Access::Write,
+                            Term::Mount,
+                        )
+                        .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+                    ok_reply(&Some(lent))
+                }
+                // close(&mut self) -> Result<()>
+                3 => {
+                    listening.open = false;
+                    reply(self.0.unlisten(listener, remaining()))
+                }
+                other => Err(evoserve::Error::new(format!(
+                    "handle {handle} names a listener, which method {other} does not take"
+                ))),
+            };
         }
 
         let dialed = handles

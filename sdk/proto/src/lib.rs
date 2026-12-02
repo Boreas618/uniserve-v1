@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, HANDOVER);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, LISTENERS);
 
 // NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
@@ -269,6 +269,13 @@ pub const DRAFTER_CHECKPOINTS: u32 = 38;
 /// `process::Hello::handover_query`, `process::Welcome::handover_status`) and an engine re-attaches
 /// its process interface alongside its request interface (`request::wire::Attach::process`).
 pub const HANDOVER: u32 = 39;
+
+/// The version of the engine interface in which an engine's packages listen for inbound
+/// connections on the leader's node (`process::Report::listen`, `accept`, `unlisten`, answered by
+/// `process::Command::listened`, `accepted`, `unlistened`): a publisher that binds its socket, as
+/// a ZMQ PUB or ROUTER that subscribers dial does. An engine whose process link agreed on an
+/// earlier version asks for none, and its packages' listens fail.
+pub const LISTENERS: u32 = 40;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

@@ -611,6 +611,12 @@ message Command {
     Sent sent = 12;
     Received received = 13;
     HungUp hung_up = 14;
+    // The responses to a package's listener asks of the same `id` (`Listen`,
+    // `Accept`, `Unlisten`), each sent on a link whose agreed version is
+    // `proto::LISTENERS` or later.
+    Listened listened = 15;
+    Accepted accepted = 16;
+    Unlistened unlistened = 17;
   }
 }
 
@@ -775,6 +781,55 @@ message HungUp {
   string error = 2;
 }
 
+// Listen on `address` (`<host>:<port>`) on
+// the leader's node for connections the asking engine's packages accept:
+// answered by `Listened`. A listener another engine of the deployment holds
+// at the same address is shared with it, so an epoch's engines take turns
+// on one port; it closes once no engine holds it.
+message Listen {
+  uint64 id = 1;
+  string address = 2;
+}
+
+message Listened {
+  uint64 id = 1;
+  // The daemon's identity of the listener, which `Accept` and `Unlisten`
+  // name; meaningful when `error` is empty.
+  uint64 listener = 2;
+  // Why no listener serves the address (it does not parse, or the system
+  // refused the bind). Empty when it listens.
+  string error = 3;
+}
+
+// Take one connection from `listener`'s backlog, waiting for none: answered
+// by `Accepted`. The connection is the package's as a dialed one is
+// (`Send`, `Receive`, `Hangup`).
+message Accept {
+  uint64 id = 1;
+  uint64 listener = 2;
+}
+
+message Accepted {
+  uint64 id = 1;
+  // The daemon's identity of the connection taken; 0 when none waits.
+  uint64 connection = 2;
+  // Why none could be taken: the listener is no longer held (closed, or
+  // the daemon executed another image since it listened), or the daemon's
+  // exec holds the intake. Empty otherwise.
+  string error = 3;
+}
+
+// Release the asking engine's hold of `listener`: answered by `Unlistened`.
+message Unlisten {
+  uint64 id = 1;
+  uint64 listener = 2;
+}
+
+message Unlistened {
+  uint64 id = 1;
+  string error = 2;
+}
+
 // What an engine tells its daemon, unasked: the acknowledgement of a command,
 // the lifecycle state it reached, or a failure it observed.
 message Report {
@@ -834,6 +889,13 @@ message Report {
     Send send = 17;
     Receive receive = 18;
     Hangup hangup = 19;
+    // A package's listener asks (`evoserve::base::listen`,
+    // `listener_accept`, `listener_close`), carried out by the leader daemon
+    // and answered with the command of the same `id`. Sent on a link whose
+    // agreed version is `proto::LISTENERS` or later.
+    Listen listen = 20;
+    Accept accept = 21;
+    Unlisten unlisten = 22;
   }
 }
 
