@@ -19,7 +19,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crossbeam_channel::Sender;
-use proto::process::{Dial, Hangup, Receive, Report, Send, Upstream, command, report, upstream};
+use proto::process::{
+    Accept, Dial, Hangup, Listen, Receive, Report, Send, Unlisten, Upstream, command, report,
+    upstream,
+};
 use service::{Connection, lock};
 
 /// The write half of the process interface, shared by the control thread's reports and the
@@ -44,6 +47,9 @@ pub(crate) struct Relay {
     link: ProcessLink,
     /// Whether the interface agreed on `proto::CONNECTIONS` or later.
     speaks: bool,
+    /// Whether the interface agreed on `proto::LISTENERS` or later: whether it carries listener
+    /// asks.
+    listens: bool,
     waiting: Mutex<Waiting>,
 }
 
@@ -53,6 +59,7 @@ impl Relay {
         Self {
             link,
             speaks: agreed.0 >= proto::CONNECTIONS,
+            listens: agreed.0 >= proto::LISTENERS,
             waiting: Mutex::new(Waiting::default()),
         }
     }
@@ -65,6 +72,9 @@ impl Relay {
             command::Kind::Sent(sent) => sent.id,
             command::Kind::Received(received) => received.id,
             command::Kind::HungUp(hung_up) => hung_up.id,
+            command::Kind::Listened(listened) => listened.id,
+            command::Kind::Accepted(accepted) => accepted.id,
+            command::Kind::Unlistened(unlistened) => unlistened.id,
             _ => return Some(kind),
         };
         let Some(waiter) = lock(&self.waiting).answers.remove(&id) else {
@@ -200,6 +210,57 @@ impl registry::Egress for Relay {
             // A hangup the instance's end asks waits for nothing: its ask is written.
             Err(_) if timeout.is_zero() => Ok(()),
             Err(error) => Err(error),
+        }
+    }
+
+    fn listen(&self, address: &str, timeout: Duration) -> Result<u64, String> {
+        self.listening()?;
+        let address = address.to_owned();
+        match self.ask(|id| report::Kind::Listen(Listen { id, address }), timeout)? {
+            command::Kind::Listened(listened) => {
+                outcome(listened.error).map(|()| listened.listener)
+            }
+            other => Err(format!("the daemon answered a listen with {other:?}")),
+        }
+    }
+
+    fn accept(&self, listener: u64, timeout: Duration) -> Result<Option<u64>, String> {
+        self.listening()?;
+        match self.ask(|id| report::Kind::Accept(Accept { id, listener }), timeout)? {
+            // Connection identities start at 1: 0 states that none waits.
+            command::Kind::Accepted(accepted) => outcome(accepted.error)
+                .map(|()| (accepted.connection != 0).then_some(accepted.connection)),
+            other => Err(format!("the daemon answered an accept with {other:?}")),
+        }
+    }
+
+    fn unlisten(&self, listener: u64, timeout: Duration) -> Result<(), String> {
+        self.listening()?;
+        match self.ask(
+            |id| report::Kind::Unlisten(Unlisten { id, listener }),
+            timeout,
+        ) {
+            Ok(command::Kind::Unlistened(unlistened)) => outcome(unlistened.error),
+            Ok(other) => Err(format!("the daemon answered an unlisten with {other:?}")),
+            // A release the instance's end asks waits for nothing: its ask is written.
+            Err(_) if timeout.is_zero() => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+impl Relay {
+    /// Refuses a listener ask on an interface that agreed on a version before
+    /// `proto::LISTENERS`, whose daemon would not read it.
+    fn listening(&self) -> Result<(), String> {
+        if self.listens {
+            Ok(())
+        } else {
+            Err(format!(
+                "the daemon's process interface agreed on a version before {}, which carries no \
+                 listener",
+                proto::LISTENERS
+            ))
         }
     }
 }

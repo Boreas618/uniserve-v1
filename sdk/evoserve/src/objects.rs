@@ -274,9 +274,10 @@ pub trait ClockObject: Send {
     fn now(&self) -> u64;
 }
 
-/// Outbound connection handle backed by the daemon's `Connections` OS socket backend:
-/// used by protocol packages (etcd, OTLP collector, Dynamo response
-/// streams, ZMQ PUB/SUB) without linking networking stacks into the base.
+/// Connection handle backed by the daemon's `Connections` OS socket backend: used by protocol
+/// packages (etcd, OTLP collector, Dynamo response streams, ZMQ PUB/SUB and replay sockets)
+/// without linking networking stacks into the base. A handle names a connection (dialed, or
+/// accepted from a listener) or a listener.
 #[interface(name = "Connection")]
 pub trait ConnectionObject: Send {
     /// Opens an outbound TCP/Unix connection to `address` and returns its handle.
@@ -285,8 +286,14 @@ pub trait ConnectionObject: Send {
     fn write(&mut self, bytes: &[u8]) -> Result<()>;
     /// Reads up to `max_bytes` currently buffered inbound bytes from this connection.
     fn read(&mut self, max_bytes: u32) -> Result<Vec<u8>>;
-    /// Closes this connection.
+    /// Closes this connection, or releases this listener.
     fn close(&mut self) -> Result<()>;
+    /// Listens on `address` (`<host>:<port>`) on the leader's node and returns the listener's
+    /// handle.
+    fn listen(&mut self, address: &str) -> Result<u32>;
+    /// Takes one connection waiting on this listener, without waiting: its handle, or `None`
+    /// when none waits.
+    fn accept(&mut self) -> Result<Option<u32>>;
 }
 
 /// Read-only access to the daemon's two observation tables (`stats` and `events`), serialized as
