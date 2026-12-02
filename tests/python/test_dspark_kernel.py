@@ -37,6 +37,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+from evoserve_testing.devices import check_cuda as checked
 
 torch = pytest.importorskip("torch")
 
@@ -208,13 +209,6 @@ def compiled(
         check=True,
     )
     return out
-
-
-def checked(result: tuple) -> object:
-    """The values of a driver call, which must succeed."""
-    error, *values = result
-    assert int(error) == 0, error
-    return values[0] if len(values) == 1 else values
 
 
 class Cubin:

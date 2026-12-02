@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 F = pytest.importorskip("torch.nn.functional")
@@ -278,14 +279,6 @@ def module(tmp_path_factory) -> Module:
 
 # --- The symmetric buffer
 # -------------------------------------------------------------------
-
-
-def _checked(result):
-    from cuda.bindings import driver as cu
-
-    error, *values = result
-    assert error == cu.CUresult.CUDA_SUCCESS, error
-    return values[0] if len(values) == 1 else values
 
 
 @dataclass

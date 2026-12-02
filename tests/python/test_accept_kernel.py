@@ -32,6 +32,7 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 
@@ -73,18 +74,6 @@ def load(path: Path) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def _checked(result):
-    from cuda.bindings import driver
-
-    err = result[0] if isinstance(result, tuple) else result
-    assert err == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {err}"
-    return (
-        result[1]
-        if isinstance(result, tuple) and len(result) == 2
-        else result[1:]
-    )
 
 
 @pytest.fixture(scope="module")
