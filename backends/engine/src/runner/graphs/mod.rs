@@ -1308,9 +1308,9 @@ impl Graphs {
         next: &Generation,
     ) -> Result<()> {
         for (operator, key, _) in profiled {
-            let launched = self.device.is_some()
-                || serving.is_some_and(|serving| serving.contains(operator, key));
-            if operator.as_ref() != BREAK && launched && !next.contains(operator, key) {
+            let launched =
+                self.device.is_some() || serving.is_some_and(|serving| serving.contains(key));
+            if operator.as_ref() != BREAK && launched && !next.contains(key) {
                 return Err(Error::Interface(format!(
                     "generation {} holds no kernel of `{operator}` for `{key}`, which bucket \
                      {bucket} launches",

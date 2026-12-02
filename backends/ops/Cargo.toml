@@ -1,6 +1,6 @@
 [package]
 name = "ops"
-description = "The device side of the tensor library: operators, the registry that resolves their kernels, generations, the CUDA and meta backends, the allocator of tensor memory, collectives"
+description = "The device side of the tensor library: operators, the dispatch of their calls to package kernels, generations, the CUDA and meta backends, the allocator of tensor memory, collectives"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
