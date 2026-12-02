@@ -207,9 +207,10 @@ pub enum ReferenceKind {
 }
 
 /// What the deployment serves media requests in, from its options (`video_config`): the sizes
-/// it prepared (the first is a request's that names none), its longest output, the prompt
-/// capacities it captured, and the most condition rows a request may take; `None` where the
-/// deployment states nothing and the model's own bound applies. `blocks` names the blocks its
+/// it prepared (the first is a request's that names none; empty where it states none, and the
+/// model's default sizes apply), its longest output, the prompt capacities it captured, and the
+/// most condition rows a request may take; `None` where the deployment states nothing and the
+/// model's own bound applies. `blocks` names the blocks its
 /// worker groups place: a model serves the requests of the networks these blocks compute, which
 /// may be fewer than its checkpoint presents. `options` are the options the deployment states
 /// for the processor (`mm_processor_kwargs`), a JSON object, empty when it states none, as a

@@ -8,7 +8,6 @@ description = "MiniMax-H3 and its FastH3 students (`MiniMaxH3ModularPipeline`) a
 
 [dependencies]
 layers.workspace = true
-prost.workspace = true
 qwen3-vl = { path = "../qwen3-vl" }
 serde.workspace = true
 serde_json.workspace = true

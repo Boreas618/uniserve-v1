@@ -2,9 +2,7 @@ use serde_json::Map;
 
 use super::super::prompt::tests::CharacterTokenizer;
 use super::super::video::{ImageMetadata, Length, Reference, ReferenceKind};
-use super::super::{
-    ConditionPacking, DescriptionError, ReferenceLimits, ServedResolution, vectors,
-};
+use super::super::{ConditionPacking, ReferenceLimits, ServedResolution, vectors};
 use super::*;
 
 /// A base denoiser serving `tasks` at 768p 16:9 and 9:16, on a 9-point schedule.
@@ -43,9 +41,9 @@ fn placed() -> Vec<String> {
 }
 
 /// The processor of a deployment of [`description`] serving `tasks` for at most
-/// `max_seconds`.
+/// `max_seconds`, sizing references by the denoiser's limits alone (no processor options).
 fn processor(tasks: &[VideoTask], max_seconds: f64) -> Result<H3Processor, String> {
-    let description = description(tasks).encode();
+    let description = description(tasks);
     // The conditioner's two processor files, as the checkpoint publishes them.
     let vectors = vectors();
     let vision = &vectors["vision"];
@@ -61,12 +59,14 @@ fn processor(tasks: &[VideoTask], max_seconds: f64) -> Result<H3Processor, Strin
         })
         .to_string()
     };
-    H3Processor::bind_parts(
-        &description,
+    let sizing = ReferenceSizing::from_options(&Map::new(), &description.references)?;
+    let vision = ProcessorConfig::parse(&file("image"), &file("video"))?;
+    Ok(H3Processor::from_parts(
+        description,
         max_seconds,
-        &Map::new(),
-        &[file("image"), file("video")],
-    )
+        sizing,
+        vision,
+    ))
 }
 
 fn spec(size: Option<(u32, u32)>, length: Option<Length>) -> VideoSpec {
@@ -179,6 +179,37 @@ fn conditions_beyond_the_capacity_are_refused_as_such() {
             capacity: 0,
         }
     );
+}
+
+/// A deployment that names no size prepares the family's default sizes, the landscape one first,
+/// even where the checkpoint generates more resolutions; one that names sizes serves those.
+#[test]
+fn a_deployment_that_names_no_size_serves_the_default_sizes() {
+    let mut processor = processor(&VideoTask::ALL, 5.0).unwrap();
+    processor.denoiser.resolutions.insert(
+        0,
+        ServedResolution {
+            short_edge: 768,
+            aspect_ratio: "1:1".to_owned(),
+            resolution: Resolution {
+                width: 768,
+                height: 768,
+            },
+        },
+    );
+    let sizes = |sizes: Vec<(u32, u32)>| -> Vec<String> {
+        let served = Served {
+            sizes,
+            blocks: placed(),
+            ..Served::default()
+        };
+        let stated = Processor::capabilities(&processor, &served).unwrap();
+        let stated: Value = serde_json::from_slice(&stated).unwrap();
+        serde_json::from_value(stated["sizes"].clone()).unwrap()
+    };
+
+    assert_eq!(sizes(Vec::new()), ["1344x768", "768x1344"]);
+    assert_eq!(sizes(vec![(768, 768)]), ["768x768"]);
 }
 
 /// A deployment states and serves the tasks of the networks it places: of a checkpoint
@@ -546,39 +577,24 @@ fn the_profile_records_each_kinds_largest_single_condition() {
     );
 }
 
+/// A deployment whose longest output lies outside the durations MiniMax-H3 generates is
+/// refused when it binds the processor; one at the model's bound binds.
 #[test]
 fn a_deployment_beyond_the_models_duration_is_refused() {
-    assert!(processor(&[VideoTask::TextToVideoAudio], MAX_SECONDS + 1.0).is_err());
-    assert!(processor(&[VideoTask::TextToVideoAudio], MIN_SECONDS - 1.0).is_err());
-}
-
-/// A description round-trips through its encoding; one that names a task the family does
-/// not have, or prepared no resolution, is refused.
-#[test]
-fn a_denoiser_description_round_trips_and_is_validated() {
-    let described = description(&[VideoTask::TextToVideoAudio]);
-    assert_eq!(
-        DenoiserInfo::decode(&described.encode()),
-        Ok(described.clone())
-    );
-    assert_eq!(described.denoise_steps(), 8);
-
-    let mut message: super::super::wire::VideoDenoiser =
-        prost::Message::decode(described.encode().as_slice()).unwrap();
-    message.tasks = vec!["t3va".to_owned()];
-    assert_eq!(
-        DenoiserInfo::decode(&prost::Message::encode_to_vec(&message)),
-        Err(DescriptionError::Task("t3va".to_owned()))
-    );
-
-    let bare = DenoiserInfo {
-        resolutions: Vec::new(),
-        ..described
+    let processor = processor(&[VideoTask::TextToVideoAudio], MAX_SECONDS).unwrap();
+    let binds = |max_seconds: f64| {
+        let served = Served {
+            sizes: vec![(1344, 768)],
+            max_seconds: Some(max_seconds),
+            blocks: placed(),
+            ..Served::default()
+        };
+        processor.deployed(&served).is_ok()
     };
-    assert!(matches!(
-        DenoiserInfo::decode(&bare.encode()),
-        Err(DescriptionError::Invalid(_))
-    ));
+
+    assert!(binds(MAX_SECONDS));
+    assert!(!binds(MAX_SECONDS + 1.0));
+    assert!(!binds(MIN_SECONDS - 1.0));
 }
 
 /// A generated video's container is an MP4 of its frames at 24 fps and its stereo

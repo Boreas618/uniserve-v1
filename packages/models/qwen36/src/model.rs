@@ -109,7 +109,7 @@ impl Model for Qwen36 {
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
         let text = &config.text_config;
-        let dtype = text.dtype();
+        let dtype = text.dtype;
         let weights = checkpoint.weights(dtype).at("model").at("language_model");
         text.validate()?;
 
@@ -172,7 +172,7 @@ impl Model for Qwen36 {
         let rope = Rope::new(text)?;
         let drafts = checkpoint.drafts();
         let draft_kv = (text.mtp_num_hidden_layers > 0)
-            .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype()));
+            .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype));
         let mtp = if drafts > 0 {
             Some(Mtp::open(&config, checkpoint, mesh, drafts)?)
         } else {
@@ -230,16 +230,11 @@ impl Model for Qwen36 {
         }
     }
 
-    /// The prompt positions no step was issued for, as one prompt step; once every prompt
-    /// position is issued, a verification of the token the request continues from and the
-    /// drafter's proposals after it, or a decode of that token alone without a drafter. The
-    /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
+    /// The prompt positions no step was issued for, then a verification of the MTP drafter's
+    /// proposals, or a decode without a drafter ([`layers::step::next_step`]).
     fn next(&self, request: &Request) -> Option<Forward> {
-        match (request.unissued(), &self.mtp) {
-            (0, Some(mtp)) => Some(Forward::new("verify", mtp.chain().drafts() as u32 + 1)),
-            (0, None) => Some(Forward::new("forward", 1)),
-            (left, _) => Some(Forward::new("forward", left)),
-        }
+        let drafts = self.mtp.as_ref().map(|mtp| mtp.chain().drafts());
+        Some(layers::step::next_step(request, drafts))
     }
 
     /// A step of the language model (prefill, decode, or speculative verification with embedded
@@ -260,7 +255,7 @@ impl Model for Qwen36 {
         let (cos, sin) = self.rope.forward(&positions)?;
         let normalized = self.decode(hidden, (&cos, &sin), batch.contexts)?;
 
-        let chosen = if batch.sampling.shape().len() == 2 && batch.sampling.width() == 0 {
+        let chosen = if layers::step::greedy(batch.sampling) {
             self.lm_head.greedy_argmax(&normalized, batch.logits)?
         } else {
             let logits = self.lm_head.forward(&normalized, batch.logits)?;
@@ -271,7 +266,7 @@ impl Model for Qwen36 {
             drop((cos, sin));
             return Ok(Outputs::tokens(chosen).hidden(normalized));
         };
-        let is_verify = batch.function() == "verify";
+        let is_verify = batch.function() == layers::step::VERIFY;
         let ids = batch.ids;
         let following = batch.following;
         let logits = batch.logits;

@@ -73,11 +73,11 @@ pub const DEFAULT_LATENT_PAGE_BYTES: u32 = 1 << 20;
 #[serde(default, deny_unknown_fields)]
 pub struct VideoConfig {
     /// Longest admitted output, in seconds, within the model's own bounds; the model family's
-    /// default when unset, which the leader states once it reads the checkpoint.
+    /// default when unset, which the model's processor applies.
     pub max_seconds: Option<f64>,
     /// Output sizes startup prepares, each `WxH` in pixels (`1344x768`); the model refuses a
-    /// size it does not generate. The model family's default sizes when unset, which the leader
-    /// states once it reads the checkpoint; none for a model that generates no video.
+    /// size it does not generate. The model family's default sizes when unset, which the model's
+    /// processor applies; none for a model that generates no video.
     pub sizes: Option<Vec<String>>,
     /// Prompt capacities startup captures, strictly increasing and none above
     /// `max_model_len`, which completes them as the largest;

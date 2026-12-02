@@ -206,8 +206,8 @@ impl ModelRunner {
     ///
     /// # Errors
     ///
-    /// A deployment that states no size, one the model's processor refuses, or one none of whose
-    /// prompt capacities holds a request the processor admits.
+    /// A size the deployment states that is not `WxH`, a deployment the model's processor
+    /// refuses, or one none of whose prompt capacities holds a request the processor admits.
     pub(crate) fn media_records(
         &self,
         processors: &Processors,
@@ -216,9 +216,6 @@ impl ModelRunner {
         let config = self.engine_config();
         let served = crate::process::video::served(config, config.model.max_model_len)
             .map_err(|error| anyhow::anyhow!("reading the deployment's video sizes: {error}"))?;
-        if served.sizes.is_empty() {
-            bail!("the deployment serves no video size (`video_config.sizes`)");
-        }
         let largest = processors
             .dummy_requests(modules, &served)
             .map_err(|error| anyhow::anyhow!("the model's processor: {error}"))?;

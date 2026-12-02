@@ -17,9 +17,6 @@ use layers::quantization::Quantization;
 
 use crate::config::Config;
 
-/// The function of a step that verifies a request's drafts and drafts its next ones.
-const VERIFY: &str = "verify";
-
 /// The drafter's configuration in the checkpoint the deployment composes it into
 /// (`speculative_config.model`, the drafter component).
 const DRAFTER_CONFIG: &str = "drafter/config.json";
@@ -463,19 +460,14 @@ impl Model for Ergo {
         }
     }
 
-    /// The prompt positions no step was issued for, as one prompt step; once every prompt
-    /// position is issued, a verification of the token the request continues from and the
-    /// drafter's proposals after it, or a decode of that token alone without a drafter. The
-    /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
+    /// The prompt positions no step was issued for, then a verification of the drafter's
+    /// proposals, or a decode without a drafter ([`layers::step::next_step`]).
     fn next(&self, request: &Request) -> Option<Forward> {
-        match (request.unissued(), &self.speculation) {
-            (0, Some(speculation)) => Some(Forward::new(
-                VERIFY,
-                speculation.drafter.drafts() as u32 + 1,
-            )),
-            (0, None) => Some(Forward::new("forward", 1)),
-            (left, _) => Some(Forward::new("forward", left)),
-        }
+        let drafts = self
+            .speculation
+            .as_ref()
+            .map(|speculation| speculation.drafter.drafts());
+        Some(layers::step::next_step(request, drafts))
     }
 
     fn forward(&self, batch: &mut Batch<ErgoState>) -> Result<Outputs> {
@@ -663,10 +655,10 @@ impl Model for Ergo {
         }
         drop((cos, sin, residual));
 
-        let verify = batch.function() == VERIFY;
+        // A verification checks a request's drafts and drafts its next ones.
+        let verify = batch.function() == layers::step::VERIFY;
         let reads_logits = verify && self.speculation.as_ref().is_some_and(|spec| spec.reads);
-        let greedy =
-            !reads_logits && batch.sampling.shape().len() == 2 && batch.sampling.width() == 0;
+        let greedy = !reads_logits && layers::step::greedy(batch.sampling);
         let (chosen, logits) = if greedy {
             (self.lm_head.greedy_argmax(&input, batch.logits)?, None)
         } else {
