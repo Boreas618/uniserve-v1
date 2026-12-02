@@ -354,28 +354,6 @@ impl Experts {
         self.reduces
     }
 
-    /// The block over BF16 `x` `[tokens, hidden]` and its pre-quantized MXFP8 `(x_codes, x_scales)`.
-    pub fn forward_quantized(
-        &self,
-        x: &Tensor,
-        x_codes: &Tensor,
-        x_scales: &Tensor,
-    ) -> Result<Tensor> {
-        let mut out = self
-            .forward_quantized_local(x, x_codes, x_scales, || Ok(()))?
-            .into_rows()?;
-        if out.dtype() != x.dtype() {
-            out = out.to_dtype(x.dtype())?;
-        }
-        if self.reduces {
-            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
-                axis: Axis::Tensor.code() as usize,
-                x: &mut out,
-            })?;
-        }
-        Ok(out)
-    }
-
     /// The block over BF16 `x` and pre-quantized MXFP8 `(x_codes, x_scales)`, returning this TP
     /// rank's pre-allreduce output so the caller can fuse `AllReduce` into hyper-connection
     /// post+reduce+norm+quant: BF16 rows, or, on TP > 1 with `hidden == 5120` where the down
