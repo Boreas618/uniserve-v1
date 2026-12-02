@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use nn::checkpoint::Library;
 use nn::DType;
+use nn::checkpoint::Library;
 use safetensors::Dtype as FormatDtype;
 use safetensors::tensor::TensorView;
 

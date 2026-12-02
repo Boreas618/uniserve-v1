@@ -139,7 +139,10 @@ pub fn ulysses8_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
 /// ranks four-way tensor parallel (none of `host-1`'s loads it); the leader is `engine_host`.
 pub fn ulysses8_reference_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     parsed(
-        &ulysses8("transformer_ref", "ranks = [0, 1, 2, 3]\ntensor_parallel_size = 4"),
+        &ulysses8(
+            "transformer_ref",
+            "ranks = [0, 1, 2, 3]\ntensor_parallel_size = 4",
+        ),
         engine_host,
     )
 }
