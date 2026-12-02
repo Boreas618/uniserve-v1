@@ -8,6 +8,9 @@ source "$(dirname "$0")/../../scripts/env.sh"
 verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/device-storage}/verus-device-storage.log" \
     --verify-module device_storage::types \
     --verify-module device_storage::spec \
+    --verify-module device_storage::spec::actions \
+    --verify-module device_storage::spec::proofs \
+    --verify-module device_storage::spec::steps \
     --verify-module device_storage::ops \
     --verify-module device_storage::actions \
     --verify-module device_storage::claims \
