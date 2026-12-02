@@ -8,7 +8,7 @@
 //!   [`Messages`] and validated against the OpenAI protocol;
 //! - [`template`]: the Hugging Face Jinja chat template a checkpoint publishes, rendered with
 //!   Python Jinja's semantics;
-//! - [`json`]: JSON as Python's `json.dumps` writes it, as reference servings write the JSON of
+//! - [`json`](mod@json): JSON as Python's `json.dumps` writes it, as reference servings write the JSON of
 //!   their prompts and messages;
 //! - [`output`]: the reasoning and tool-call formats a model writes, each named for what is
 //!   written and not for a model ([`ReasoningFormat`], [`ToolCallFormat`]), and the streaming
@@ -38,7 +38,7 @@ use conversation::{Conversation, Tool};
 use output::{Event, Options, Parser};
 pub use output::{ReasoningFormat, ToolCallFormat};
 use template::metadata::{self, TokenizerConfig};
-use template::{HfChatRenderer, MultimodalRenderInfo};
+use template::HfChatRenderer;
 
 /// The file a checkpoint keeps its chat template in, as Jinja source, since `transformers` saves
 /// templates as files of their own.
@@ -164,9 +164,7 @@ impl Chat {
                 .map(|renderer| {
                     renderer
                         .with_special_tokens(special_tokens)
-                        .with_multimodal(formats.images.map(|images| MultimodalRenderInfo {
-                            placeholder_token: images.markup.to_owned(),
-                        }))
+                        .with_image_markup(formats.images.map(|images| images.markup.to_owned()))
                 })
                 .map_err(|error| format!("invalid checkpoint chat template: {error}")),
         };

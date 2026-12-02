@@ -12,9 +12,10 @@ use minijinja::syntax::SyntaxConfig;
 use serde::Serialize;
 use thiserror::Error as ThisError;
 
-use super::format::{ChatTemplateContentFormat, detect_chat_template_content_format};
+use super::format::detect_content_format;
 use super::metadata::SpecialTokens;
 use super::{TemplateMessage, TemplateTool};
+use crate::conversation::ContentFormat;
 
 /// Why a chat template cannot be compiled or rendered.
 #[derive(Debug, ThisError)]
@@ -157,7 +158,7 @@ impl RequestVariables<'_> {
 pub(super) struct CompiledChatTemplate {
     /// Fully configured environment holding the template under the name `"chat"`.
     env: Environment<'static>,
-    content_format: ChatTemplateContentFormat,
+    content_format: ContentFormat,
 }
 
 impl CompiledChatTemplate {
@@ -171,17 +172,14 @@ impl CompiledChatTemplate {
     ///
     /// [`TemplateError::Empty`] for an empty source, and [`TemplateError::Jinja`] when the
     /// template does not tokenize, parse or compile.
-    pub(super) fn new(
-        source: String,
-        content_format: Option<ChatTemplateContentFormat>,
-    ) -> Result<Self> {
+    pub(super) fn new(source: String, content_format: Option<ContentFormat>) -> Result<Self> {
         if source.is_empty() {
             return Err(TemplateError::Empty);
         }
         let source = generation_blocks(&source)?;
         let content_format = match content_format {
             Some(format) => format,
-            None => detect_chat_template_content_format(&source, WHITESPACE)?,
+            None => detect_content_format(&source, WHITESPACE)?,
         };
         let env = build_environment(source)?;
         Ok(Self {
@@ -197,7 +195,7 @@ impl CompiledChatTemplate {
     }
 
     /// Returns the resolved message-content shape expected by the template.
-    pub(super) fn content_format(&self) -> ChatTemplateContentFormat {
+    pub(super) fn content_format(&self) -> ContentFormat {
         self.content_format
     }
 }
@@ -239,7 +237,7 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(template.content_format(), ChatTemplateContentFormat::OpenAi);
+        assert_eq!(template.content_format(), ContentFormat::OpenAi);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 //! Hugging Face templates expect message `content` either as a plain string or
 //! as an OpenAI-style list of typed parts. When the configuration states no
 //! shape (`chat_config.template_content_format = "auto"`),
-//! `detect_chat_template_content_format` inspects the parsed template AST:
+//! `detect_content_format` inspects the parsed template AST:
 //!
 //! - no loop over a message's `content` selects `String`;
 //! - such a loop selects `OpenAi`;
@@ -20,7 +20,7 @@ use minijinja::machinery::ast::{Expr, ForLoop, Set, Stmt};
 use minijinja::machinery::{WhitespaceConfig, parse};
 use minijinja::syntax::SyntaxConfig;
 
-pub(super) use crate::conversation::ContentFormat as ChatTemplateContentFormat;
+use crate::conversation::ContentFormat;
 
 /// Returns whether an expression references the named variable.
 fn is_var_access(expr: &Expr, varname: &str) -> bool {
@@ -230,21 +230,21 @@ fn has_content_string_test(statements: &[&Stmt<'_>], message_varnames: &[String]
 ///
 /// MiniJinja's parse error when the template does not parse: the format of a template that
 /// cannot compile is not guessed.
-pub(super) fn detect_chat_template_content_format(
+pub(super) fn detect_content_format(
     template: &str,
     whitespace: WhitespaceConfig,
-) -> Result<ChatTemplateContentFormat, minijinja::Error> {
+) -> Result<ContentFormat, minijinja::Error> {
     let ast = parse(template, "chat", SyntaxConfig {}, whitespace)?;
     let statements = statements(&ast);
     let message_varnames = message_items(&statements);
 
     Ok(if has_content_item_loop(&statements, &message_varnames) {
         if has_content_string_test(&statements, &message_varnames) {
-            ChatTemplateContentFormat::Preserve
+            ContentFormat::Preserve
         } else {
-            ChatTemplateContentFormat::OpenAi
+            ContentFormat::OpenAi
         }
     } else {
-        ChatTemplateContentFormat::String
+        ContentFormat::String
     })
 }

@@ -95,7 +95,7 @@ impl Videos {
     }
 
     /// Formats `outputs` for a `/v1/videos*` request as an HTTP response.
-    pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
+    fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
         if let Some(failed) = outputs.iter().find_map(|output| match output {
             Output::Failed(failed) => Some(failed),
             _ => None,

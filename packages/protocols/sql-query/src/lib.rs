@@ -161,7 +161,7 @@ pub fn subscribe(req: &http::Request) -> Result<Request, http::Response> {
 /// events it reads, `snapshot.events`: one server-sent event whose `data:` is the statement's
 /// rows over the batch, as a JSON array, and whose `id:` is the identity of the batch's last
 /// event, as one chunk of the response's body; nothing when the rows are none. A statement that
-/// fails over the batch ends the response with its error ([`notify_failed`]).
+/// fails over the batch ends the response with its error (`notify_failed`).
 pub fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Response {
     let Some(last) = snapshot.events.iter().map(|event| event.id).max() else {
         return evoserve::handler::Response::more(Vec::new());
