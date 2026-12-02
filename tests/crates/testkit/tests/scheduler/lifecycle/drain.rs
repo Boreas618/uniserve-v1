@@ -998,7 +998,10 @@ fn an_import_waiting_for_room_lands_once_the_arena_grew() {
     // The arena keeps little more than the lent blocks, and grows later.
     let kv = harness.region("kv-0");
     let reached = harness.resize("kv-0", 12);
-    assert!(reached < 2 * 10, "the arena keeps less than two records: {reached}");
+    assert!(
+        reached < 2 * 10,
+        "the arena keeps less than two records: {reached}"
+    );
     harness.apply(Message::Growing(kv, Some(256)));
 
     let mut continuation = request;
@@ -1196,9 +1199,7 @@ fn lent(harness: &mut Harness, deadline: Instant) -> (Lend, crossbeam_channel::R
 #[test]
 fn a_drain_s_reply_waits_until_the_importer_returns_its_lend() {
     // A lease longer than the case: only the importer's return ends the lend.
-    let mut harness = Deployment::tokens()
-        .lease(Duration::from_secs(600))
-        .build();
+    let mut harness = Deployment::tokens().lease(Duration::from_secs(600)).build();
     let (lend, replied) = lent(&mut harness, Instant::now());
     assert!(
         !replied_within(&mut harness, &replied, 20),

@@ -774,9 +774,15 @@ fn a_commit_onto_a_block_another_session_evicted_keeps_the_request_s_own_copy() 
     serving.settle(100);
     let generated = serving.tokens(computed);
     let keys = keys_of(&commits(&serving, serving.owner(computed, A).unwrap()), 0);
-    assert_eq!(keys.len(), 4, "the prompt's three blocks and the one its tokens fill");
+    assert_eq!(
+        keys.len(),
+        4,
+        "the prompt's three blocks and the one its tokens fill"
+    );
     // Its stores to the host end before it is parked, as a drain waits for them.
-    serving.run_until(50, |harness| keys.iter().all(|key| on_the_host(harness).contains(key)));
+    serving.run_until(50, |harness| {
+        keys.iter().all(|key| on_the_host(harness).contains(key))
+    });
     serving.run(10);
 
     let mut target = serving.beside(Deployment::tokens().host(64));
@@ -883,7 +889,11 @@ fn a_commit_of_a_block_the_pool_no_longer_holds_publishes_the_request_s_own_copy
     serving.settle(100);
     let generated = serving.tokens(computed);
     let keys = keys_of(&commits(&serving, serving.owner(computed, A).unwrap()), 0);
-    assert_eq!(keys.len(), 4, "the prompt's three blocks and the one its tokens fill");
+    assert_eq!(
+        keys.len(),
+        4,
+        "the prompt's three blocks and the one its tokens fill"
+    );
 
     // The target maps the whole record, the block past the prompt included, and evicts it.
     let mut record: Vec<u32> = crate::harness::prompt(1, 13);
@@ -916,7 +926,10 @@ fn a_commit_of_a_block_the_pool_no_longer_holds_publishes_the_request_s_own_copy
             (Request::Commit { owner: of, key, .. }, Completion::Committed) if of == owner && key == keys[3]
         )
     });
-    assert!(republished, "the block past the prompt is committed under its key again");
+    assert!(
+        republished,
+        "the block past the prompt is committed under its key again"
+    );
     serving.settle(50);
 
     // A request whose prompt is that record maps its four blocks, the last the one republished.
@@ -929,7 +942,6 @@ fn a_commit_of_a_block_the_pool_no_longer_holds_publishes_the_request_s_own_copy
     let (hit, _) = hits(&mut serving);
     assert_eq!(hit - before.0, 16, "{}", serving.summary());
 }
-
 
 /// A block the host tier's load put in a waiting request's pages, which its admission's map does
 /// not reach, is a position the request computes: the blocks of the prefix before it left the
@@ -973,7 +985,11 @@ fn a_loaded_block_past_where_the_prefix_ends_is_given_back_before_it_is_computed
         .filter(|request| matches!(request, Request::Load { at: 2, .. }))
         .count();
     assert!(loads > 0, "the third block was loaded from the host");
-    assert_eq!(first_written(&harness, reader), Some(0), "the prefix ended short");
+    assert_eq!(
+        first_written(&harness, reader),
+        Some(0),
+        "the prefix ended short"
+    );
 }
 
 /// Host-tier stores for a long prompt are batched into `copy_budget`-sized waves instead of
