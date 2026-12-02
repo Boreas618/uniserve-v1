@@ -1327,10 +1327,9 @@ impl Processor for H3Processor {
         // Each network the checkpoint presents serves its own tasks: the base network
         // text-to-video and keyframes, the reference-conditioned one references. A student
         // presents the one network it distils; a release presents both.
-        let networks = crate::config::networks(checkpoint)?;
         let tasks: Vec<VideoTask> = VideoTask::ALL
             .into_iter()
-            .filter(|task| networks.iter().any(|network| *network == task.network()))
+            .filter(|task| config.networks.contains(&task.network()))
             .collect();
         let denoiser = DenoiserInfo {
             tasks,
@@ -1340,20 +1339,15 @@ impl Processor for H3Processor {
             resolutions,
             references: REFERENCE_LIMITS,
             condition_packing: match &config.vsa {
-                Some(vsa) => ConditionPacking::tiled(0, vsa.tile_rows, vsa.tile_shape())
-                    .unwrap_or_else(|| ConditionPacking::dense(0)),
+                // A student's tile is never empty ([`crate::config::VsaConfig`]).
+                Some(vsa) => ConditionPacking::tiled(0, vsa.tile_rows, vsa.tile_shape)
+                    .ok_or_else(|| SdkError::new("a sparse denoiser of an empty tile"))?,
                 None => ConditionPacking::dense(0),
             },
         };
-        let mut files = Vec::with_capacity(PROCESSOR_FILES.len());
-        for (stage, file) in PROCESSOR_FILES {
-            let path = format!("{stage}/{file}");
-            let bytes = checkpoint.file(&path)?;
-            let text =
-                String::from_utf8(bytes).map_err(|err| SdkError::new(format!("{path}: {err}")))?;
-            files.push(text);
-        }
-        let vision = ProcessorConfig::parse(&files[0], &files[1]).map_err(SdkError::new)?;
+        let [preprocessor, video_preprocessor] = super::processor_texts(checkpoint)?;
+        let vision =
+            ProcessorConfig::parse(&preprocessor, &video_preprocessor).map_err(SdkError::new)?;
         let sizing = ReferenceSizing::from_options(&Map::new(), &denoiser.references)
             .map_err(SdkError::new)?;
         Ok(Self {

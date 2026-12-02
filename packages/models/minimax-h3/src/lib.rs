@@ -177,7 +177,6 @@ fn video_request(media: &Media) -> (VideoRequest, Capacity) {
             width: media.width,
             height: media.height,
             frames: media.frames,
-            fps: media.fps,
             text_tokens: u32::try_from(media.prompt.len()).unwrap_or(u32::MAX),
             conditions,
             vision_spans,
@@ -248,7 +247,6 @@ impl MinimaxH3 {
                     width,
                     height,
                     frames,
-                    fps: FPS,
                     text_tokens: 1,
                     conditions: Vec::new(),
                     vision_spans: Vec::new(),
@@ -714,7 +712,6 @@ fn latent_view(lent: &Tensor, extents: packing::Latent) -> Result<Tensor> {
         .reshape(&shape)
 }
 
-// NAME-PENDING: `Call`, `plan`.
 /// One call of a request: a function of the model and what it computes of the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
@@ -899,14 +896,8 @@ fn decoded_samples(decode: &Decode) -> Option<usize> {
 /// The conditioner's image processor, which prepares the frames of a condition the prompt
 /// presents: the checkpoint's processor files ([`request::PROCESSOR_FILES`]).
 fn image_rules(checkpoint: &Checkpoint) -> Result<qwen3_vl::ImageRules> {
-    let mut texts = Vec::with_capacity(request::PROCESSOR_FILES.len());
-    for (stage, file) in request::PROCESSOR_FILES {
-        let path = format!("{stage}/{file}");
-        let text = String::from_utf8(checkpoint.file(&path)?)
-            .map_err(|error| Error::new(format!("{path}: {error}")))?;
-        texts.push(text);
-    }
-    qwen3_vl::ImageRules::parse(&texts[0], &texts[1]).map_err(Error::new)
+    let [preprocessor, video_preprocessor] = request::processor_texts(checkpoint)?;
+    qwen3_vl::ImageRules::parse(&preprocessor, &video_preprocessor).map_err(Error::new)
 }
 
 /// The checkpoint components of the video and audio VAEs.
@@ -1001,9 +992,7 @@ impl Model for MinimaxH3 {
             None => None,
             Some(mesh) => {
                 let weights = checkpoint.weights(DType::Bf16).at(config.network);
-                // The released network and the students serve keyframes beside the prompt:
-                // their modulation holds the conditions' levels.
-                let levels = levels(&config.schedule, true);
+                let levels = levels(&config.schedule);
                 Some(Network {
                     transformer: Transformer::new(
                         &config,
@@ -1053,16 +1042,25 @@ impl Model for MinimaxH3 {
         let video_encoder = denoises
             .map(|_| VideoEncoder::new(EncoderConfig::read(checkpoint)?, &vae))
             .transpose()?;
-        let audio = checkpoint.weights(DType::F32).at(AUDIO_VAE);
-        let audio_decoder = placed(AUDIO_DECODER)
-            .map(|_| AudioDecoder::new(AudioVaeConfig::read(checkpoint)?, &audio))
-            .transpose()?;
-        let audio_encoder = denoises
-            .map(|_| AudioEncoder::new(&AudioVaeConfig::read(checkpoint)?, &audio))
-            .transpose()?;
-        let track = (video_decoder.is_some() || audio_decoder.is_some())
+        // The audio VAE's configuration, read once on a rank that computes with any part of it:
+        // its decoder, its encoder, or the soundtrack a clip's splice muxes.
+        let decodes_audio = placed(AUDIO_DECODER).is_some();
+        let muxes = video_decoder.is_some() || decodes_audio;
+        let audio_vae = (muxes || denoises.is_some())
             .then(|| AudioVaeConfig::read(checkpoint))
             .transpose()?;
+        let audio = checkpoint.weights(DType::F32).at(AUDIO_VAE);
+        let audio_decoder = audio_vae
+            .as_ref()
+            .filter(|_| decodes_audio)
+            .map(|config| AudioDecoder::new(config, &audio))
+            .transpose()?;
+        let audio_encoder = audio_vae
+            .as_ref()
+            .filter(|_| denoises.is_some())
+            .map(|config| AudioEncoder::new(config, &audio))
+            .transpose()?;
+        let track = audio_vae.filter(|_| muxes);
 
         Ok(Self {
             text_encoder,
@@ -1431,7 +1429,6 @@ mod tests {
             width: 1344,
             height: 768,
             frames: 56,
-            fps: 24,
             seed: 7,
             steps: 8,
             units: 3,
