@@ -518,51 +518,6 @@ pub fn key_form_eq(a: KeyForm, b: KeyForm) -> (res: bool)
     }
 }
 
-pub fn clone_tokens(src: &Vec<Token>) -> (res: Vec<Token>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<Token> = Vec::new();
-    let n = src.len();
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            0 <= i <= n,
-            n == src@.len(),
-            out@.len() == i as int,
-            forall|j: int| 0 <= j < i as int ==> out@[j] == src@[j],
-        decreases n - i,
-    {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    out
-}
-
-pub fn slice_tokens(src: &[Token], start: usize, end: usize) -> (res: Vec<Token>)
-    requires
-        start <= end <= src@.len(),
-    ensures
-        res@ =~= src@.subrange(start as int, end as int),
-{
-    let mut out: Vec<Token> = Vec::new();
-    let mut i: usize = start;
-    while i < end
-        invariant
-            start <= i <= end <= src@.len(),
-            out@.len() == (i - start) as int,
-            forall|j: int| 0 <= j < out@.len() ==> out@[j] == src@[start as int + j],
-        decreases end - i,
-    {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    proof {
-        assert(out@ =~= src@.subrange(start as int, end as int));
-    }
-    out
-}
-
 pub fn cell_eq(a: &Cell, b: &Cell) -> (res: bool)
     ensures
         res <==> (*a == *b),

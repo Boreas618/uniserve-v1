@@ -1122,11 +1122,6 @@ impl Scheduler {
         }
     }
 
-    /// Whether some request is ready for a step: a question is worth asking.
-    pub open spec fn spec_any_ready(&self) -> bool {
-        exists|r: RequestId| self.spec_ready(r)
-    }
-
     /// The form of every answer made of picks of the step's decision ([`Scheduler::candidates`]),
     /// which the scheduler therefore never checks (`Scheduler.tla`'s `Formed`):
     /// - every batch names a group with room for a batch (`running[g] < queue_depth`), each group
@@ -4053,36 +4048,6 @@ proof fn lemma_finish_entry_inv(
                 };
             }
         }
-    }
-}
-
-/// Readiness is a function of the request table, the groups' counts and the budget alone.
-proof fn lemma_ready_same(a: Scheduler, b: Scheduler)
-    requires
-        a.spec_requests_map() == b.spec_requests_map(),
-        a.spec_running() == b.spec_running(),
-        a.spec_budget() == b.spec_budget(),
-    ensures
-        a.spec_any_group_free() == b.spec_any_group_free(),
-        forall|r: RequestId| a.spec_ready(r) == b.spec_ready(r),
-        a.spec_any_ready() == b.spec_any_ready(),
-{
-    if a.spec_any_group_free() {
-        let g = choose|g: int| 0 <= g < a.spec_running().len() && a.spec_running()[g] < a.spec_budget().queue_depth;
-        assert(0 <= g < b.spec_running().len() && b.spec_running()[g] < b.spec_budget().queue_depth);
-    }
-    if b.spec_any_group_free() {
-        let g = choose|g: int| 0 <= g < b.spec_running().len() && b.spec_running()[g] < b.spec_budget().queue_depth;
-        assert(0 <= g < a.spec_running().len() && a.spec_running()[g] < a.spec_budget().queue_depth);
-    }
-    assert forall|r: RequestId| a.spec_ready(r) == b.spec_ready(r) by {};
-    if a.spec_any_ready() {
-        let r = choose|r: RequestId| a.spec_ready(r);
-        assert(b.spec_ready(r));
-    }
-    if b.spec_any_ready() {
-        let r = choose|r: RequestId| b.spec_ready(r);
-        assert(a.spec_ready(r));
     }
 }
 

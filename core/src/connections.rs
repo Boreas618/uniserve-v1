@@ -2272,29 +2272,6 @@ fn vec_replace<T>(v: &mut Vec<T>, idx: usize, val: T) -> (old_val: T)
     slot
 }
 
-/// Helper: pushing an element onto a sequence inserts it into `to_set()`.
-proof fn lemma_seq_to_set_push<T>(s: Seq<T>, x: T)
-    ensures
-        s.push(x).to_set() =~= s.to_set().insert(x),
-{
-    let sp = s.push(x);
-    assert forall|v: T| sp.to_set().contains(v) <==> s.to_set().insert(x).contains(v) by {
-        if sp.to_set().contains(v) {
-            let i = choose|i: int| 0 <= i < sp.len() && sp[i] == v;
-            if i < s.len() {
-                assert(s[i] == v);
-            }
-        }
-        if s.to_set().contains(v) {
-            let i = choose|i: int| 0 <= i < s.len() && s[i] == v;
-            assert(sp[i] == v);
-        }
-        if v == x {
-            assert(sp[s.len() as int] == x);
-        }
-    };
-}
-
 /// Appends an owned byte vector into `dst` without byte-by-byte looping:
 /// O(1) swap when `dst` is empty, otherwise `Vec::append` (`memcpy`).
 fn append_vec(dst: &mut Vec<u8>, src: Vec<u8>)
