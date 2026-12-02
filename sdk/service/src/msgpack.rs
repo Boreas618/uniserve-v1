@@ -28,6 +28,18 @@ pub fn decode<T: DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+/// The message `payload` encodes, which another build may have written: a field `T` does not
+/// name is skipped instead of refused ([`crate::lenient`]).
+///
+/// # Errors
+///
+/// Fails with `InvalidData` when the payload is no encoding of a `T` with possibly more fields.
+pub fn decode_lenient<T: DeserializeOwned>(payload: &[u8]) -> io::Result<T> {
+    let mut deserializer = rmp_serde::Deserializer::from_read_ref(payload);
+    crate::lenient::deserialize(&mut deserializer)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

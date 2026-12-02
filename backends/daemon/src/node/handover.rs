@@ -399,8 +399,11 @@ pub(super) fn replica_options(printed: &str, daemon: &Config) -> anyhow::Result<
     Ok(options)
 }
 
+/// The configuration another image printed for this one to serve with
+/// ([`crate::config::parse_printed`]), naming its model by its directory alone when it states
+/// both.
 pub(super) fn read_config(printed: &str) -> anyhow::Result<Config> {
-    let (mut options, _) = crate::config::parse(printed)?;
+    let mut options = crate::config::parse_printed(printed)?;
     let directory = options
         .model_dir
         .as_deref()
