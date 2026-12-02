@@ -3730,7 +3730,7 @@ area = "core"
 from = "outputs_spec"
 to = "spec_outputs"
 when = "call"
-paths = ["core/src/requests.rs", "core/tests/**"]
+paths = ["core/src/requests.rs", "core/src/requests/**", "core/tests/**"]
 
 # source: Verus: inv / *_inv invariant naming (state_machine! #[invariant])
 [[rename]]
@@ -3739,7 +3739,7 @@ area = "core"
 from = "q5_ends_once"
 to = "inv_ends_once"
 when = "call"
-paths = ["core/src/requests.rs", "core/tests/**"]
+paths = ["core/src/requests.rs", "core/src/requests/**", "core/tests/**"]
 
 # source: Verus: invariant naming
 [[rename]]
@@ -3748,7 +3748,7 @@ area = "core"
 from = "q5_running_meets_no_stop"
 to = "inv_running_meets_no_stop"
 when = "call"
-paths = ["core/src/requests.rs", "core/tests/**"]
+paths = ["core/src/requests.rs", "core/src/requests/**", "core/tests/**"]
 
 # source: Linux mm / CUDA: an allocation reserved but not yet populated (MAP_POPULATE /
 # cuMemCreate before cuMemMap)

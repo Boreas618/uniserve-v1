@@ -25,10 +25,10 @@
 (* a running request is discarded (`Discard`); an ended record leaves, so  *)
 (* its id may be admitted again (`Forget`).                                *)
 (*                                                                         *)
-(* Each action is one `spec fn` of `core/src/requests.rs` (`spec_admit`,   *)
-(* ..., `spec_record_commit_tokens`, `spec_record_stop`, ...). The model   *)
-(* counts positions in `Nat`; the implementation's `usize` and `u64`       *)
-(* overflow refusals are not modelled.                                     *)
+(* Each action is one `spec fn` of `core/src/requests/spec.rs`             *)
+(* (`spec_admit`, ..., `spec_record_commit_tokens`, `spec_record_stop`,    *)
+(* ...). The model counts positions in `Nat`; the implementation's         *)
+(* `usize` and `u64` overflow refusals are not modelled.                   *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 

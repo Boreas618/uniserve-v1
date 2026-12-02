@@ -10,7 +10,7 @@ The formal model of the daemon's request records ([The request interface](../../
 | `properties/` | `RequestsSafety.tla`: Q1 (`Q1_TokenFromCompletedStep`), Q2 (`Q2_TokensAppendOnly`), Q3 (`Q3_PositionCommitted`), Q4 (`Q4_ResumableAfterLoss`) and Q5 (`Q5_RunningMeetsNoStop`, `Q5_EndsOnce`); `RequestsLiveness.tla`: `RequestsFinish` and `EngineRecovers` under `FairSpec`; `RequestsWitness.tla`: 23 reachability witnesses; `properties.toml` |
 | `proof/` | `RequestsInductive.tla` (`IndInv`, `Design`, `Sizes`), `RequestsSums.tla` (the sums of the positions steps in flight committed: `PrefixSums`, `CommittedSum` over a launch, a context commit, a record commit), `RequestsProof.tla` (initiation, sequence lemmas, safety implication), `RequestsStep.tla` (inductive step for every action, `Spec => []Safety`, `Spec => Q2_TokensAppendOnly`, `Spec => Q5_EndsOnce`) |
 | `configs/` | `MC_Decode`, `MC_Loss`, `MC_MultiReq` and `MC_Preempt` (`.tla` and `.cfg`), each checking `IndInv`, Q1–Q5, and `ASSUME Sizes`, with three stop-fact choices symmetric in the tokens |
-| `scripts/` | `tlc.sh`, `prove.sh`, `verus.sh` (verifies shipped `core/src/requests.rs` in place), `suite.sh` (`design`, `hazards`, `witnesses`, `liveness`, `verus`, `trace`, `bidirectional`, `rust-hazards`), `trace.py` |
+| `scripts/` | `tlc.sh`, `prove.sh`, `verus.sh` (verifies shipped `core/src/requests.rs` and `core/src/requests/` in place), `suite.sh` (`design`, `hazards`, `witnesses`, `liveness`, `verus`, `trace`, `bidirectional`, `rust-hazards`), `trace.py` |
 | `log.md` | Every run with its prediction written beforehand and its recorded outcome |
 
 | Property | States | Established |
@@ -33,7 +33,7 @@ The stop-fact choices of `MC_Decode`, `MC_Loss` and `MC_Preempt` let a record ge
 ## Running the checks
 
 ```bash
-tools/verification/requests/scripts/verus.sh                     # in-place Verus proof of core/src/requests.rs
+tools/verification/requests/scripts/verus.sh                     # in-place Verus proof of core/src/requests.rs and core/src/requests/
 tools/verification/requests/scripts/suite.sh                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
 tools/verification/requests/scripts/prove.sh                     # TLAPS proof (RequestsSums, RequestsProof, RequestsStep)
 tools/verification/requests/scripts/tlc.sh MC_Loss               # one configuration
