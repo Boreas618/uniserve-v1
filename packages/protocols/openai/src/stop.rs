@@ -58,19 +58,6 @@ fn format_http<F: GenerationFields>(
     http::Response::new(200).body(fields.render_sse(outputs))
 }
 
-/// Formats `outputs` for a generation `request` as an HTTP response (head/chunk for SSE, or full
-/// JSON document otherwise).
-pub(crate) fn respond_http<F: GenerationFields>(
-    request: &Request,
-    outputs: &[Output],
-) -> http::Response {
-    let fields = match F::read(request) {
-        Ok(fields) => fields,
-        Err(refused) => return failure(&refused),
-    };
-    format_http(&fields, request, outputs)
-}
-
 /// Dispatches one generation [`evoserve::handler::Handler::respond`] step: immediate
 /// [`Action::Reply`] passthrough, protocol-side stop filtering when active, or standard HTTP/SSE
 /// wire framing.

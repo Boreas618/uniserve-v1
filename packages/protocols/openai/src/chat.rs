@@ -184,12 +184,6 @@ impl ChatCompletions {
         let generate = generate::chat(&body).map_err(|refused| failure(&refused))?;
         build_generate_request(generate, FIELDS, &fields, incremental)
     }
-
-    /// Formats `outputs` for `request` as an HTTP response (head/chunk for streamed, full document
-    /// otherwise).
-    pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
-        stop::respond_http::<Fields>(request, outputs)
-    }
 }
 
 impl Handler for ChatCompletions {
