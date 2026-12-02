@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use layers::nn::{GatedDeltaConfig, Rotary, kv_split};
+use layers::nn::{GatedDeltaConfig, kv_split};
 use layers::quantization::Quantization;
 use layers::ops::axes;
 use serde::Deserialize;
@@ -130,16 +130,6 @@ impl TextConfig {
     /// The channels of a head the rotary embedding turns.
     pub fn rotary_dim(&self) -> usize {
         (self.head_dim as f32 * self.rope_parameters.partial_rotary_factor) as usize
-    }
-
-    /// The default and interleaved M-RoPE rotary tables for this configuration.
-    pub fn rotaries(&self) -> Result<(Rotary, Rotary)> {
-        let rope = &self.rope_parameters;
-        let dim = self.rotary_dim();
-        Ok((
-            Rotary::new(rope.rope_theta, dim)?,
-            Rotary::interleaved(rope.rope_theta, dim, &rope.mrope_section)?,
-        ))
     }
 
     /// The decoder layers of `kind` among `layers`.
