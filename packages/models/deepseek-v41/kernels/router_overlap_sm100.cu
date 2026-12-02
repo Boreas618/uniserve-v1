@@ -137,6 +137,34 @@ cudaError_t launch_pdl(void (*kernel)(Args...),
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
+template <typename... Args>
+cudaError_t launch_pdl_cluster(void (*kernel)(Args...),
+                               dim3 grid,
+                               int threads,
+                               int cluster,
+                               cudaStream_t stream,
+                               Args... args) {
+  cudaLaunchConfig_t config = {};
+  config.gridDim = grid;
+  config.blockDim = dim3(static_cast<unsigned>(threads), 1, 1);
+  config.dynamicSmemBytes = 0;
+  config.stream = stream;
+  cudaLaunchAttribute attrs[2] = {};
+  attrs[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+  attrs[0].val.programmaticStreamSerializationAllowed = 1;
+  int num_attrs = 1;
+  if (cluster > 1) {
+    attrs[1].id = cudaLaunchAttributeClusterDimension;
+    attrs[1].val.clusterDim.x = static_cast<unsigned>(cluster);
+    attrs[1].val.clusterDim.y = 1;
+    attrs[1].val.clusterDim.z = 1;
+    num_attrs = 2;
+  }
+  config.attrs = attrs;
+  config.numAttrs = num_attrs;
+  return cudaLaunchKernelEx(&config, kernel, args...);
+}
+
 // ============================================================================
 // Low-level PTX primitives (non-TMEM: cp.async, ldmatrix, mma.sync.m16n8k16)
 // ============================================================================
@@ -2040,9 +2068,9 @@ __device__ __forceinline__ void router_gate_route_align_m16n64_impl(
   ROUTER_PDL_RELEASE();
 }
 
-// Cooperative XOR-swizzled Split-K BF16->FP32 `mma.sync.m16n8k16` gate GEMM for `17 <= M <= 256`
-// (`K % 64 == 0`). Eliminates redundant HBM weight loads by matching `kBM` to `M` (`32` or `64`)
-// and splitting `K` across `blockIdx.z` to fill one SM wave (`~96-120` CTAs).
+// Cooperative XOR-swizzled Split-K BF16->FP32 `mma.sync.m16n8k16` gate GEMM for `1 <= M <= 256`
+// (`K % 64 == 0`). Eliminates redundant HBM weight loads by matching `kBM` to `M` (`16`, `32`, or
+// `64`) and splitting `K` across `blockIdx.z` to fill one SM wave (`~96-120` CTAs).
 template <int kBM, int kBN>
 __device__ __forceinline__ void router_gate_mma_sk_impl(
     const __nv_bfloat16* __restrict__ input,
@@ -2054,12 +2082,14 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
-  static_assert((kBM == 32 && kBN == 32) || (kBM == 64 && (kBN == 32 || kBN == 64)),
-                "supported tiles: 32x32, 64x32, 64x64");
+  static_assert((kBM == 16 && kBN == 32) || (kBM == 32 && kBN == 32) ||
+                    (kBM == 64 && (kBN == 32 || kBN == 64)),
+                "supported tiles: 16x32, 32x32, 64x32, 64x64");
   constexpr int kBK = 64;
   constexpr int kStages = 3;
-  constexpr int kThreads = (kBM == 32) ? 128 : 256;
-  constexpr int kMmaN = (kBN / 2) / 8;  // 2 for BN=32, 4 for BN=64
+  constexpr int kThreads = (kBM <= 32) ? 128 : 256;
+  constexpr int kWarpN = (kBM == 16) ? (kBN / 4) : (kBN / 2);
+  constexpr int kMmaN = kWarpN / 8;  // 1 for 16x32, 2 for 32x32/64x32, 4 for 64x64
 
   __shared__ __align__(16) __nv_bfloat16 s_x[kStages][kBM][kBK];
   __shared__ __align__(16) __nv_bfloat16 s_w[kStages][kBN][kBK];
@@ -2067,8 +2097,8 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
   const int32_t tid = threadIdx.x;
   const int32_t warp = tid >> 5;
   const int32_t lane = tid & 31;
-  const int32_t wm = warp >> 1;  // 0..1 (BM=32) or 0..3 (BM=64)
-  const int32_t wn = warp & 1;   // 0..1
+  const int32_t wm = (kBM == 16) ? 0 : (warp >> 1);  // 0 (BM=16), 0..1 (BM=32), 0..3 (BM=64)
+  const int32_t wn = (kBM == 16) ? warp : (warp & 1);  // 0..3 (BM=16), 0..1 (BM>=32)
   const int32_t n_base = static_cast<int32_t>(blockIdx.x) * kBN;
   const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
   const int32_t sp = static_cast<int32_t>(blockIdx.z);
@@ -2135,9 +2165,27 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
     d[ni][3] = 0.0f;
   }
 
+  // Pre-wait prologue: preload the first two static weight slabs into SMEM (`s_w[0..1]`) and warm
+  // the remaining static weight slabs (`2..n_slabs-1`) into L2 behind upstream `AllReduceHc`.
   if (n_slabs > 0) {
     load_w(0, k_start);
+    if (n_slabs > 1) {
+      load_w(1, k_start + kBK);
+    }
     cp_async_commit();
+    if (ld_c8 == 0) {
+      for (int32_t pf = 2; pf < n_slabs; ++pf) {
+        const int32_t k_pf = k_start + pf * kBK;
+#pragma unroll
+        for (int r_off = 0; r_off < kBN; r_off += kRowsPerPass) {
+          const int32_t r = r_off + ld_r;
+          if (n_base + r < n) {
+            const void* addr = weight + static_cast<int64_t>(n_base + r) * k + k_pf;
+            asm volatile("prefetch.global.L2 [%0];" : : "l"(addr));
+          }
+        }
+      }
+    }
   }
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
@@ -2152,7 +2200,6 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
     load_x(0, k_start);
     cp_async_commit();
     if (n_slabs > 1) {
-      load_w(1, k_start + kBK);
       load_x(1, k_start + kBK);
       cp_async_commit();
     }
@@ -2187,7 +2234,7 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
 
 #pragma unroll
         for (int ni = 0; ni < kMmaN; ++ni) {
-          const int32_t b_row = wn * (kBN / 2) + ni * 8 + (lane & 7);
+          const int32_t b_row = wn * kWarpN + ni * 8 + (lane & 7);
           const int32_t b_sc = (c_base + b_c_off) ^ (b_row & 7);
           uint32_t b0, b1;
           ldmatrix_x2(b0, b1, &s_w[cur][b_row][b_sc * 8]);
@@ -2205,7 +2252,7 @@ __device__ __forceinline__ void router_gate_mma_sk_impl(
 
 #pragma unroll
   for (int ni = 0; ni < kMmaN; ++ni) {
-    const int32_t c = n_base + wn * (kBN / 2) + ni * 8 + tid4 * 2;
+    const int32_t c = n_base + wn * kWarpN + ni * 8 + tid4 * 2;
     if (r0 < m) {
       st_relaxed_gpu_f2(partials + sp_base + static_cast<int64_t>(r0) * n_pad + c,
                         d[ni][0], d[ni][1]);
@@ -3887,6 +3934,19 @@ DEFINE_GATE_ROUTE_ALIGN_M16N64(router_gate_route_align_m16n64_t3_e384, 3, 3)
 DEFINE_GATE_ROUTE_ALIGN_M16N64(router_gate_route_align_m16n64_t3_e512, 3, 4)
 #undef DEFINE_GATE_ROUTE_ALIGN_M16N64
 
+extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m16n32_sk_f32(
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ weight,
+    float* __restrict__ partials,
+    uint32_t* __restrict__ counters,
+    int32_t m,
+    int32_t n,
+    int32_t k,
+    int32_t n_pad,
+    int32_t slabs_per_split) {
+  router_gate_mma_sk_impl<16, 32>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
+}
+
 extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m32n32_sk_f32(
     const __nv_bfloat16* __restrict__ input,
     const __nv_bfloat16* __restrict__ weight,
@@ -4120,6 +4180,529 @@ DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_4t_t3_mw8, 
 DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t6_mw8, 6, 16, 8)
 DEFINE_ROUTE_ALIGN_REDUX_1W_E128(router_route_align_sk_redux_1w_e128_16t_t3_mw8, 3, 16, 8)
 #undef DEFINE_ROUTE_ALIGN_REDUX_1W_E128
+
+// ============================================================================
+// 7b. Low-Batch (`1 <= M <= 8`) Early-Release Cluster Split-K Router MMA +
+//     One-Cluster Fused Gate-Route (`sgl-nvidia-mega` `gate_route` + `gate_route_early`)
+// ============================================================================
+//
+// Zero TMEM and tiny SMEM (`2.6 KiB` MMA, `0.8-2.6 KiB` route), safe on both the main stream
+// (`phase = 2` alongside started `SharedOverlap`) and the branch stream (`phase = 0`):
+// 1. `router_mma_cluster_early_impl`: `TILE_N=16 x TILE_M=8`, `m16n8k16` directly from
+//    register-resident weights preloaded before `griddepcontrol.wait`, early PDL release right
+//    after issuing static weight loads, per-chunk FP32 accumulation (exact `m=1..8` slice
+//    invariance), DSMEM `st.async` cluster reduce-scatter into final `[M, N]` logits (no global
+//    split-K partials), and in-kernel zeroing of `counters[0..kCounters)` (no `cudaMemsetAsync`).
+// 2. `router_gate_route_cluster_impl`: `grid = cluster = M` (`1-8` CTAs), `block = kExperts`
+//    (`1` expert/thread), preloads static `bias` and initializes CTA 0's `mbarrier` + split
+//    relaxed `barrier.cluster.arrive` before `griddepcontrol.wait`; selects top-k via hardware
+//    `redux.sync.max/min.u32` (exact `router_softplus_sqrt` + lowest-index tie-break), releases
+//    downstream `ExpertUp` right after row top-k (avoiding SM contention ahead of `SharedOverlap`
+//    while still hiding `aligned` build latency), sends remote row IDs to CTA 0 via DSMEM
+//    `st.async`, overlaps `order`/`blocks` `-1` fills on warps `1..`, and emits exact `Grouping`
+//    (`tile = 16`) via presence/row bitmasks with zero prefix-sum scans.
+
+struct RouterWords8 {
+  uint32_t w[8];
+};
+
+__device__ __forceinline__ uint32_t router_smem_addr(const void* p) {
+  return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+}
+
+__device__ __forceinline__ uint32_t router_mapa_cluster(uint32_t addr, uint32_t rank) {
+  uint32_t r;
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;" : "=r"(r) : "r"(addr), "r"(rank));
+  return r;
+}
+
+__device__ __forceinline__ uint32_t router_cluster_rank() {
+  uint32_t r;
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(r));
+  return r;
+}
+
+__device__ __forceinline__ void router_load_weight_k64_direct(
+    RouterWords8& r, const __nv_bfloat16* ptr) {
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    asm volatile("ld.global.L1::no_allocate.L2::256B.u32 %0, [%1];"
+                 : "=r"(r.w[2 * s + 0])
+                 : "l"(ptr + s * 16));
+    asm volatile("ld.global.L1::no_allocate.L2::256B.u32 %0, [%1];"
+                 : "=r"(r.w[2 * s + 1])
+                 : "l"(ptr + s * 16 + 8));
+  }
+}
+
+__device__ __forceinline__ void router_load_input_k64_direct(
+    RouterWords8& r, const __nv_bfloat16* ptr) {
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(r.w[2 * s + 0]) : "l"(ptr + s * 16));
+    asm volatile("ld.global.u32 %0, [%1];" : "=r"(r.w[2 * s + 1]) : "l"(ptr + s * 16 + 8));
+  }
+}
+
+__device__ __forceinline__ void router_mma_slab_accum(
+    float (&acc)[4], const RouterWords8 (&w)[2], const RouterWords8& x) {
+#pragma unroll
+  for (int s = 0; s < 4; ++s) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(acc[0]), "+f"(acc[1]), "+f"(acc[2]), "+f"(acc[3])
+        : "r"(w[0].w[2 * s]),
+          "r"(w[1].w[2 * s]),
+          "r"(w[0].w[2 * s + 1]),
+          "r"(w[1].w[2 * s + 1]),
+          "r"(x.w[2 * s]),
+          "r"(x.w[2 * s + 1]));
+  }
+}
+
+// 0-bit exact match to `router_gate_mma_m16n32_sk_f32` (`splits = 10`, `slabs = 8`, 4-way
+// `router_reduce_splits_f4` reduction order) for `N = 384` and `router_gate_route_align_m16n64`
+// (`splits = 20`, `slabs = 4`, sequential `0..19` reduction order) for `N = 128`.
+template <int kN, int kK, int kWarps, int kCluster, int kPreload, bool kFourWaySum>
+__device__ __forceinline__ void router_mma_cluster_early_impl(
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ weight,
+    float* __restrict__ logits,
+    uint32_t* __restrict__ counters,
+    int32_t num_tokens) {
+  constexpr int kTileN = 16;
+  constexpr int kTileM = 8;
+  constexpr int kNumOutputs = kTileM * kTileN;      // 128
+  constexpr int kNumSplits = kWarps * kCluster;     // 10 (target) or 20 (draft)
+  constexpr int kSlabs = (kK / 64) / kNumSplits;    // 8 (target) or 4 (draft)
+  constexpr int kBlockSize = kWarps * 32;
+  constexpr int kSlice = (kNumOutputs + kCluster - 1) / kCluster;
+
+  __shared__ __align__(16) float s_inbox[kCluster][kWarps][kSlice];
+  __shared__ __align__(16) float s_local[kWarps][kNumOutputs];
+  __shared__ __align__(8) uint64_t s_bar;
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t warp_id = tid >> 5;
+  const uint32_t lane_id = tid & 31u;
+  const uint32_t g = lane_id >> 2;
+  const uint32_t t = lane_id & 3u;
+  const uint32_t rank = blockIdx.x % kCluster;
+  const uint32_t tile = blockIdx.x / kCluster;
+  const uint32_t split = rank * kWarps + warp_id;
+  const uint32_t k_begin = split * kSlabs * 64u;
+
+  // Preload static weights directly into registers before `griddepcontrol.wait` and warm any
+  // remaining slabs into L2.
+  const __nv_bfloat16* w_row =
+      weight + static_cast<int64_t>(tile * kTileN + g) * kK + k_begin + t * 2u;
+  RouterWords8 w_reg[kPreload][2];
+#pragma unroll
+  for (int c = 0; c < kPreload; ++c) {
+    router_load_weight_k64_direct(w_reg[c][0], w_row + c * 64u);
+    router_load_weight_k64_direct(w_reg[c][1], w_row + 8 * kK + c * 64u);
+  }
+  if constexpr (kSlabs > kPreload) {
+    if (t == 0u) {
+#pragma unroll
+      for (int c = kPreload; c < kSlabs; ++c) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(w_row + c * 64u));
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(w_row + 8 * kK + c * 64u));
+      }
+    }
+  }
+
+  // Early PDL release: launch `gate_route` immediately so its pre-wait prologue overlaps this GEMM.
+  ROUTER_PDL_RELEASE();
+
+  if (tid == 0u) {
+    const uint32_t bar = router_smem_addr(&s_bar);
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(bar) : "memory");
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    const uint32_t slice =
+        min(static_cast<uint32_t>(kSlice), static_cast<uint32_t>(kNumOutputs) - rank * kSlice);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                 :: "r"(bar), "r"(static_cast<uint32_t>(kCluster * kWarps) * slice * 4u)
+                 : "memory");
+  }
+  asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+
+  ROUTER_PDL_WAIT();
+
+  if (counters != nullptr && blockIdx.x == 0 && tid < static_cast<uint32_t>(kCounters)) {
+    st_relaxed_gpu_u32(counters + tid, 0u);
+  }
+
+  const uint32_t tok_idx = min(g, static_cast<uint32_t>(num_tokens - 1));
+  const __nv_bfloat16* x_row = input + static_cast<int64_t>(tok_idx) * kK + k_begin + t * 2u;
+
+  float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  RouterWords8 x_cur;
+  router_load_input_k64_direct(x_cur, x_row);
+#pragma unroll
+  for (int c = 0; c < kPreload; ++c) {
+    RouterWords8 x_nxt;
+    if (c + 1 < kSlabs) {
+      router_load_input_k64_direct(x_nxt, x_row + (c + 1) * 64u);
+    }
+    router_mma_slab_accum(acc, w_reg[c], x_cur);
+    x_cur = x_nxt;
+  }
+  if constexpr (kSlabs > kPreload) {
+    RouterWords8 w_cur[2];
+    router_load_weight_k64_direct(w_cur[0], w_row + kPreload * 64u);
+    router_load_weight_k64_direct(w_cur[1], w_row + 8 * kK + kPreload * 64u);
+#pragma unroll
+    for (int c = kPreload; c < kSlabs; ++c) {
+      RouterWords8 w_nxt[2];
+      RouterWords8 x_nxt;
+      if (c + 1 < kSlabs) {
+        router_load_weight_k64_direct(w_nxt[0], w_row + (c + 1) * 64u);
+        router_load_weight_k64_direct(w_nxt[1], w_row + 8 * kK + (c + 1) * 64u);
+        router_load_input_k64_direct(x_nxt, x_row + (c + 1) * 64u);
+      }
+      router_mma_slab_accum(acc, w_cur, x_cur);
+      w_cur[0] = w_nxt[0];
+      w_cur[1] = w_nxt[1];
+      x_cur = x_nxt;
+    }
+  }
+
+  *reinterpret_cast<float4*>(&s_local[warp_id][lane_id * 4u]) =
+      make_float4(acc[0], acc[1], acc[2], acc[3]);
+  __syncthreads();
+  asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+
+  const uint32_t bar = router_smem_addr(&s_bar);
+  for (uint32_t o = tid; o < kNumOutputs; o += kBlockSize) {
+    const uint32_t dst = o / kSlice;
+    const uint32_t off = o % kSlice;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+      const uint32_t addr = router_smem_addr(&s_inbox[rank][w][off]);
+      asm volatile(
+          "st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];"
+          :: "r"(router_mapa_cluster(addr, dst)),
+             "f"(s_local[w][o]),
+             "r"(router_mapa_cluster(bar, dst))
+          : "memory");
+    }
+  }
+  asm volatile(
+      "{\n\t.reg .pred p;\n\t"
+      "WAIT_%=: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n\t"
+      "@!p bra WAIT_%=;\n\t}\n" :: "r"(bar)
+      : "memory");
+
+  float* const out_tile = logits + tile * kTileN;
+  const uint32_t slice =
+      min(static_cast<uint32_t>(kSlice), static_cast<uint32_t>(kNumOutputs) - rank * kSlice);
+  for (uint32_t o = tid; o < slice; o += kBlockSize) {
+    float p[kNumSplits];
+#pragma unroll
+    for (int r = 0; r < kCluster; ++r) {
+#pragma unroll
+      for (int w = 0; w < kWarps; ++w) {
+        p[r * kWarps + w] = s_inbox[r][w][o];
+      }
+    }
+    float sum = 0.0f;
+    if constexpr (kFourWaySum) {
+      // Exact 4-way split reduction order of `router_reduce_splits_f4` (`splits = 10`).
+      float s0 = 0.0f;
+      float s1 = 0.0f;
+      float s2 = 0.0f;
+      float s3 = 0.0f;
+      s0 += p[0];
+      s1 += p[1];
+      s2 += p[2];
+      s3 += p[3];
+      s0 += p[4];
+      s1 += p[5];
+      s2 += p[6];
+      s3 += p[7];
+      sum = (s0 + s1) + (s2 + s3);
+      sum += p[8];
+      sum += p[9];
+    } else {
+      // Exact sequential split reduction order of `router_gate_route_align_m16n64` (`splits = 20`).
+#pragma unroll
+      for (int sp = 0; sp < kNumSplits; ++sp) {
+        sum += p[sp];
+      }
+    }
+    const uint32_t go = rank * kSlice + o;
+    const uint32_t lane = (go >> 2) & 31u;
+    const uint32_t token = (lane & 3u) * 2u + (go & 1u);
+    const uint32_t row = (lane >> 2) + ((go & 2u) << 2);
+    if (static_cast<int32_t>(token) < num_tokens) {
+      out_tile[token * kN + row] = sum;
+    }
+  }
+}
+
+template <int kExperts, int kTop>
+__device__ __forceinline__ void router_gate_route_cluster_impl(
+    const float* __restrict__ logits,
+    const float* __restrict__ bias,
+    int32_t* __restrict__ routes,
+    int32_t* __restrict__ aligned,
+    int32_t tokens,
+    int32_t first,
+    int32_t held,
+    int32_t capacity,
+    int32_t block_count,
+    float scale) {
+  constexpr int kWarps = kExperts / 32;
+  constexpr int kWords = kExperts / 32;
+  constexpr int kCand = kWarps * kTop;
+  constexpr int kSlots = (kCand + 31) / 32;
+
+  __shared__ uint32_t s_cand_key[kCand];
+  __shared__ int32_t s_cand_e[kCand];
+  __shared__ float s_cand_sc[kCand];
+  __shared__ uint32_t s_present[kWords];
+  __shared__ uint32_t s_rows_of[kExperts];
+  __shared__ int32_t s_row_ids[8 * kTop];
+  __shared__ __align__(8) uint64_t s_received;
+
+  const int e = static_cast<int>(threadIdx.x);
+  const int lane = e & 31;
+  const int warp = e >> 5;
+  const int row = static_cast<int>(blockIdx.x);
+  const uint32_t rank = (tokens > 1) ? router_cluster_rank() : 0u;
+  const uint32_t recv_addr = router_smem_addr(&s_received);
+
+  // Pre-wait setup overlapped with `router_mma` via early PDL release.
+  if (rank == 0u) {
+    s_rows_of[e] = 0u;
+    if (e < kWords) {
+      s_present[e] = 0u;
+    }
+    if (tokens > 1 && e == 0) {
+      const uint32_t bytes = static_cast<uint32_t>((tokens - 1) * kTop * 4);
+      asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(recv_addr) : "memory");
+      asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
+                   :: "r"(recv_addr), "r"(bytes)
+                   : "memory");
+      asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+    }
+  }
+  if (tokens > 1) {
+    asm volatile("barrier.cluster.arrive.relaxed.aligned;" ::: "memory");
+  }
+
+  const float b = __ldg(bias + e);
+  ROUTER_PDL_WAIT();
+
+  const float lg = load_coherent_f32(logits + static_cast<int64_t>(row) * kExperts + e);
+  const float sc = router_softplus_sqrt(lg);
+  uint32_t key = f32_to_ordered_u32_nz(sc + b);
+
+#pragma unroll
+  for (int s = 0; s < kTop; ++s) {
+    const uint32_t best = router_redux_max_u32(key);
+    const uint32_t wmask = __ballot_sync(0xFFFFFFFFu, key == best);
+    const int wl = __ffs(static_cast<int>(wmask)) - 1;
+    if (lane == wl) {
+      s_cand_key[warp * kTop + s] = best;
+      s_cand_e[warp * kTop + s] = e;
+      s_cand_sc[warp * kTop + s] = sc;
+      key = 0u;
+    }
+  }
+  __syncthreads();
+
+  int32_t my_chosen = 0;
+  if (warp == 0) {
+    uint32_t ck[kSlots];
+    int32_t ce[kSlots];
+    float csc[kSlots];
+#pragma unroll
+    for (int j = 0; j < kSlots; ++j) {
+      const int idx = lane + 32 * j;
+      ck[j] = (idx < kCand) ? s_cand_key[idx] : 0u;
+      ce[j] = (idx < kCand) ? s_cand_e[idx] : kExperts;
+      csc[j] = (idx < kCand) ? s_cand_sc[idx] : 0.0f;
+    }
+    float my_sc = 0.0f;
+    float wsum = 0.0f;
+#pragma unroll
+    for (int s = 0; s < kTop; ++s) {
+      uint32_t best_l = ck[0];
+#pragma unroll
+      for (int j = 1; j < kSlots; ++j) {
+        best_l = max(best_l, ck[j]);
+      }
+      const uint32_t best = router_redux_max_u32(best_l);
+      uint32_t mine = 0xFFFFFFFFu;
+#pragma unroll
+      for (int j = 0; j < kSlots; ++j) {
+        if (ck[j] == best) {
+          mine = min(mine, static_cast<uint32_t>(ce[j]));
+        }
+      }
+      uint32_t win_e;
+      asm volatile("redux.sync.min.u32 %0, %1, 0xffffffff;" : "=r"(win_e) : "r"(mine));
+      float win_sc = 0.0f;
+      uint32_t owner_flag = 0u;
+#pragma unroll
+      for (int j = 0; j < kSlots; ++j) {
+        if (ck[j] == best && static_cast<uint32_t>(ce[j]) == win_e) {
+          win_sc = csc[j];
+          ck[j] = 0u;
+          owner_flag = 1u;
+        }
+      }
+      const int owner_lane = __ffs(static_cast<int>(__ballot_sync(0xFFFFFFFFu, owner_flag))) - 1;
+      win_sc = __shfl_sync(0xFFFFFFFFu, win_sc, owner_lane);
+      if (lane == s) {
+        my_chosen = static_cast<int32_t>(win_e);
+        my_sc = win_sc;
+      }
+      wsum += win_sc;
+    }
+    if (lane < kTop) {
+      const float inv_scale = scale / (wsum + 1e-20f);
+      st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * (2 * kTop) + lane, my_chosen);
+      st_relaxed_gpu_i32(routes + static_cast<int64_t>(row) * (2 * kTop) + kTop + lane,
+                         __float_as_int(my_sc * inv_scale));
+      if (rank == 0u) {
+        s_row_ids[lane] = my_chosen;
+      }
+    }
+  } else if (rank == 0u) {
+    // Warps `1..` overlap `-1` initialization of `order` and `blocks` with warp 0's merge.
+    int32_t* order_ptr = aligned + held;
+    int32_t* blocks_ptr = aligned + held + capacity;
+    const int aux_tid = e - 32;
+    const int aux_threads = kExperts - 32;
+    if ((reinterpret_cast<uintptr_t>(order_ptr) & 15u) == 0u && (capacity & 3) == 0) {
+      int4* order4 = reinterpret_cast<int4*>(order_ptr);
+      const int cap4 = capacity >> 2;
+      const int4 neg1 = make_int4(-1, -1, -1, -1);
+      for (int i = aux_tid; i < cap4; i += aux_threads) {
+        st_relaxed_gpu_i4(order4 + i, neg1);
+      }
+    } else {
+      for (int i = aux_tid; i < capacity; i += aux_threads) {
+        st_relaxed_gpu_i32(order_ptr + i, -1);
+      }
+    }
+    for (int b_idx = aux_tid; b_idx < block_count; b_idx += aux_threads) {
+      st_relaxed_gpu_i32(blocks_ptr + b_idx, -1);
+    }
+  }
+
+  // Release `ExpertUp` right after row top-k (`GATE_ROUTE_RELEASE = 3`): hides `aligned` build
+  // latency while keeping `ExpertUp` from preempting `SharedOverlap` during the router GEMM.
+  ROUTER_PDL_RELEASE();
+
+  if (rank != 0u) {
+    asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+    if (warp == 0 && lane < kTop) {
+      const uint32_t remote = router_mapa_cluster(router_smem_addr(&s_row_ids[row * kTop + lane]), 0u);
+      const uint32_t remote_bar = router_mapa_cluster(recv_addr, 0u);
+      asm volatile("st.async.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];"
+                   :: "r"(remote), "r"(my_chosen), "r"(remote_bar)
+                   : "memory");
+    }
+    return;
+  }
+
+  if (tokens > 1) {
+    asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
+    if (e == 0) {
+      asm volatile(
+          "{\n\t.reg .pred p;\n\t"
+          "WAIT_%=: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 p, [%0], 0;\n\t"
+          "@!p bra WAIT_%=;\n\t}\n" :: "r"(recv_addr)
+          : "memory");
+    }
+  }
+  __syncthreads();
+
+  // At `tokens <= 8` and `block_m == 16`, every active expert has `count <= 8 <= 16` and owns
+  // exactly one 16-row block: popcounts over `s_present` and `s_rows_of` replace prefix scans.
+  const int slots = tokens * kTop;
+  int local = -1;
+  if (e < slots) {
+    const int id = s_row_ids[e];
+    const int l = id - first;
+    if (static_cast<unsigned>(l) < static_cast<unsigned>(held)) {
+      local = l;
+      const int tok = e / kTop;
+      atomicOr(&s_present[l >> 5], 1u << (l & 31));
+      atomicOr(&s_rows_of[l], 1u << tok);
+    }
+  }
+  __syncthreads();
+
+  if (e < held) {
+    st_relaxed_gpu_i32(aligned + e, __popc(s_rows_of[e]));
+  }
+  if (local >= 0) {
+    int base_cta = 0;
+    const int w_idx = local >> 5;
+#pragma unroll
+    for (int w = 0; w < kWords; ++w) {
+      if (w < w_idx) {
+        base_cta += __popc(s_present[w]);
+      }
+    }
+    base_cta += __popc(s_present[w_idx] & ((1u << (local & 31)) - 1u));
+    const int tok = e / kTop;
+    const int rank_in_exp = __popc(s_rows_of[local] & ((1u << tok) - 1u));
+    int32_t* order_ptr = aligned + held;
+    int32_t* blocks_ptr = aligned + held + capacity;
+    st_relaxed_gpu_i32(order_ptr + base_cta * 16 + rank_in_exp, e);
+    if (rank_in_exp == 0) {
+      st_relaxed_gpu_i32(blocks_ptr + base_cta, local);
+    }
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(64, 4) router_mma_cluster_e384_k5120_w2_c5(
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ weight,
+    float* __restrict__ logits,
+    uint32_t* __restrict__ counters,
+    int32_t num_tokens) {
+  router_mma_cluster_early_impl<384, 5120, 2, 5, 4, true>(
+      input, weight, logits, counters, num_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 4) router_mma_cluster_e128_k5120_w4_c5(
+    const __nv_bfloat16* __restrict__ input,
+    const __nv_bfloat16* __restrict__ weight,
+    float* __restrict__ logits,
+    uint32_t* __restrict__ counters,
+    int32_t num_tokens) {
+  router_mma_cluster_early_impl<128, 5120, 4, 5, 4, false>(
+      input, weight, logits, counters, num_tokens);
+}
+
+#define DEFINE_GATE_ROUTE_CLUSTER(NAME, KEXP, KTOP)                                      \
+  extern "C" __global__ void __launch_bounds__((KEXP), 1) NAME(                          \
+      const float* __restrict__ logits,                                                  \
+      const float* __restrict__ bias,                                                    \
+      int32_t* __restrict__ routes,                                                      \
+      int32_t* __restrict__ aligned,                                                     \
+      int32_t tokens,                                                                    \
+      int32_t first,                                                                     \
+      int32_t held,                                                                      \
+      int32_t capacity,                                                                  \
+      int32_t block_count,                                                               \
+      float scale) {                                                                     \
+    router_gate_route_cluster_impl<KEXP, KTOP>(                                          \
+        logits, bias, routes, aligned, tokens, first, held, capacity, block_count, scale); \
+  }
+
+DEFINE_GATE_ROUTE_CLUSTER(router_gate_route_cluster_e384_t6, 384, 6)
+DEFINE_GATE_ROUTE_CLUSTER(router_gate_route_cluster_e384_t3, 384, 3)
+DEFINE_GATE_ROUTE_CLUSTER(router_gate_route_cluster_e128_t6, 128, 6)
+DEFINE_GATE_ROUTE_CLUSTER(router_gate_route_cluster_e128_t3, 128, 3)
+#undef DEFINE_GATE_ROUTE_CLUSTER
 
 // ============================================================================
 // 8. Main-Stream 2D-TMA `tcgen05` BF16->FP32 Split-K Gate (`65 <= M <= 256`)
@@ -5039,6 +5622,46 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
   const int32_t block_count = static_cast<int32_t>(call->block_count);
   const float scale = call->scale;
 
+  // 0) Low-batch (`1 <= m <= 8`, `k == 5120`, `n == 384` target or `n == 128` DSpark draft)
+  //    early-release cluster split-K `router_mma` (`2.6 KiB` SMEM, zero TMEM, zero global
+  //    split-K partials, zero `cudaMemsetAsync`) + one-cluster fused `gate_route` (`1` CTA/token,
+  //    `st.async` DSMEM gather, bitmap `aligned` build, post-top-k PDL release).
+  if (m <= 8 && k == 5120 && (n == 384 || n == 128) && (top == 6 || top == 3)) {
+    float* logit_buf = (call->logits != nullptr) ? call->logits : scratch->partials;
+    if (logit_buf != nullptr) {
+      cudaError_t err = cudaSuccess;
+      if (n == 384) {
+        err = launch_pdl_cluster(
+            router_mma_cluster_e384_k5120_w2_c5,
+            dim3(24u * 5u, 1u, 1u), 64, 5, stream,
+            x, w, logit_buf, scratch->done_cnt, m);
+        if (err != cudaSuccess) {
+          return err;
+        }
+        auto route_fn = (top == 6) ? router_gate_route_cluster_e384_t6
+                                   : router_gate_route_cluster_e384_t3;
+        return launch_pdl_cluster(
+            route_fn, dim3(static_cast<unsigned>(m), 1u, 1u), 384, m, stream,
+            static_cast<const float*>(logit_buf), bias, routes, aligned,
+            m, first, held, capacity, block_count, scale);
+      } else {
+        err = launch_pdl_cluster(
+            router_mma_cluster_e128_k5120_w4_c5,
+            dim3(8u * 5u, 1u, 1u), 128, 5, stream,
+            x, w, logit_buf, scratch->done_cnt, m);
+        if (err != cudaSuccess) {
+          return err;
+        }
+        auto route_fn = (top == 6) ? router_gate_route_cluster_e128_t6
+                                   : router_gate_route_cluster_e128_t3;
+        return launch_pdl_cluster(
+            route_fn, dim3(static_cast<unsigned>(m), 1u, 1u), 128, m, stream,
+            static_cast<const float*>(logit_buf), bias, routes, aligned,
+            m, first, held, capacity, block_count, scale);
+      }
+    }
+  }
+
   // Fast split-K cooperative MMA / main-stream `tcgen05` + deterministic route/align path
   // (`K % 64 == 0`, `E % 8 == 0`, L2-resident device scratch available). Zero TMEM and low SMEM
   // (`24-36 KiB`) at `m <= 64` avoid SMEM contention with the started shared expert.
@@ -5130,7 +5753,14 @@ cudaError_t launch_router_pipeline(const evoserve_router_overlap_call* call,
     int32_t target_ctas = 120;
     int32_t max_splits_cap = 16;
 
-    if (m <= 32) {
+    if (m <= 16) {
+      gate_fn = router_gate_mma_m16n32_sk_f32;
+      bm = 16;
+      bn = 32;
+      threads = 128;
+      target_ctas = 120;
+      max_splits_cap = 16;
+    } else if (m <= 32) {
       gate_fn = router_gate_mma_m32n32_sk_f32;
       bm = 32;
       bn = 32;
