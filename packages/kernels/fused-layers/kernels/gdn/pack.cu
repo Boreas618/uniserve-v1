@@ -105,20 +105,33 @@ __global__ void pack_small(Small s, WeightLayout L, uint8_t* __restrict__ packed
     out(L.scales)[1] = a2;
   }
   if (i < NE) {
-    out(L.alpha1)[2 * i] = s.up_gate_scale[i] * a13;
-    out(L.alpha1)[2 * i + 1] = s.up_gate_scale[NE + i] * a13;
+    // up_gate_scale follows Nvfp4FusedMoe's [up_proj, gate_proj] order: row 0 is up, row 1 is gate.
+    out(L.alpha1)[2 * i] = s.up_gate_scale[NE + i] * a13;
+    out(L.alpha1)[2 * i + 1] = s.up_gate_scale[i] * a13;
     out(L.alpha2)[i] = s.down_scale[i] * a2;
   }
 }
 
-// The routed experts' gate and up rows (`up_gate` [512][320][1280] E2M1 pairs, gate rows 0..159, up rows 160..319;
-// `scales` [512][320][160] E4M3) into W13_E bytes an expert: per part j (intermediate channels [64 j, 64 j + 64),
-// 128, 128 and 64 rows) and K step of 64 elements, the tile's data [2 columns][row groups][8 rows][16 B] and then its
-// 512-byte block-scale chunk [32][4][4] (entry (m32, m4, q): row 32 m4 + m32, scale column 4 K step + q). The packed
-// rows go in 32-row groups of 16 gate rows and the 16 matching up rows, so the epilogue pairs gate and up with one
-// shuffle. A piece is 16 bytes of one (expert, part, K step).
+// Row permutation of Nvfp4FusedMoe (`Rows::Shuffled`): within each 32-row block,
+// row r lies at (r % 4) * 8 + (r / 4).
+__device__ __forceinline__ int shuffled_row(int interleaved) {
+  return (interleaved / 32) * 32 + (interleaved & 3) * 8 + ((interleaved & 31) >> 2);
+}
+
+// 128x4 swizzled block-scale offset (`Tiles::Swizzled`) for one expert matrix.
+__device__ __forceinline__ size_t swizzled_pos(int row, int col, int padded_cols) {
+  return (size_t)(row / 128) * (128 * padded_cols) + (size_t)(row & 31) * 16 +
+         (size_t)((row & 127) >> 5) * 4 + (size_t)(col >> 2) * 512 + (size_t)(col & 3);
+}
+
+// The routed experts' gate and up rows from Nvfp4FusedMoe's already-loaded stacks (`up_gate` [512][384][1280]
+// E2M1 pairs in Nvfp4FusedMoe::UP_GATE, `scales` [512][384][160] E4M3 in Nvfp4FusedMoe::UP_GATE_SCALES) into
+// W13_E bytes an expert: per part j (intermediate channels [64 j, 64 j + 64), 128, 128 and 64 rows) and K step
+// of 64 elements, the tile's data [2 columns][row groups][8 rows][16 B] and then its 512-byte block-scale chunk
+// [32][4][4] (entry (m32, m4, q): row 32 m4 + m32, scale column 4 K step + q). The packed rows go in 32-row
+// groups of 16 gate rows and the 16 matching up rows, so the epilogue pairs gate and up with one shuffle.
 __global__ void pack_w13(const uint8_t* __restrict__ values, const uint8_t* __restrict__ scales, uint8_t* __restrict__ dst) {
-  constexpr int KS = HIDDEN / 64, ROW = HIDDEN / 2, SROW = HIDDEN / 16;
+  constexpr int KS = HIDDEN / 64, ROW = HIDDEN / 2, SROW = HIDDEN / 16, HROWS = 384;
   // pieces of one expert: per part KS x (groups x 16 + 32)
   constexpr int P0 = KS * (16 * 16 + 32), P2 = KS * (8 * 16 + 32), PE = 2 * P0 + P2;
   const int64_t pieces = (int64_t)NE * PE;
@@ -130,13 +143,19 @@ __global__ void pack_w13(const uint8_t* __restrict__ values, const uint8_t* __re
     const int groups = j < 2 ? 16 : 8, per = groups * 16 + 32, t0 = 128 * j;
     const int ks = q / per;
     q -= ks * per;
-    // the packed row's checkpoint row: groups of 16 gate rows then their 16 up rows
-    auto source_row = [](int p) { const int grp = p / 32, w = p % 32; return w < 16 ? grp * 16 + w : ED + grp * 16 + (w - 16); };
+    // Packed row p in [0, 320): groups of 16 gate rows then 16 matching up rows.
+    // Nvfp4FusedMoe::UP_GATE interleaves up at 2 * idx and gate at 2 * idx + 1, then shuffles 32-row blocks.
+    auto held_row_of = [](int p) {
+      const int grp = p / 32, w = p % 32;
+      const bool is_up = w >= 16;
+      const int idx = grp * 16 + (is_up ? w - 16 : w);
+      return shuffled_row(2 * idx + (is_up ? 0 : 1));
+    };
     uint4 v;
     if (q < groups * 16) {
       const int c = q / (groups * 8), g = (q % (groups * 8)) / 8, r = q % 8;
-      const int row = source_row(t0 + g * 8 + r);
-      v = *reinterpret_cast<const uint4*>(values + ((size_t)e * 2 * ED + row) * ROW + ks * 32 + c * 16);
+      const int hrow = held_row_of(t0 + g * 8 + r);
+      v = *reinterpret_cast<const uint4*>(values + ((size_t)e * HROWS + hrow) * ROW + ks * 32 + c * 16);
     } else {
       uint8_t b[16];
       const int q2 = q - groups * 16;
@@ -144,7 +163,9 @@ __global__ void pack_w13(const uint8_t* __restrict__ values, const uint8_t* __re
       for (int x = 0; x < 16; x++) {
         const int byte = q2 * 16 + x, m32 = byte / 16, m4 = (byte / 4) % 4, col = ks * 4 + byte % 4;
         const int pr = m4 * 32 + m32;
-        b[x] = pr < groups * 8 ? scales[((size_t)e * 2 * ED + source_row(t0 + pr)) * SROW + col] : 0;
+        b[x] = pr < groups * 8
+                   ? scales[(size_t)e * (HROWS * SROW) + swizzled_pos(held_row_of(t0 + pr), col, SROW)]
+                   : 0;
       }
       v = *reinterpret_cast<const uint4*>(b);
     }
@@ -153,12 +174,13 @@ __global__ void pack_w13(const uint8_t* __restrict__ values, const uint8_t* __re
   }
 }
 
-// The routed experts' down projection (`down` [512][2560][80] E2M1 pairs, `scales` [512][2560][10] E4M3) into W2_E
-// bytes an expert: per part j (K = channels [64 j, 64 j + 64): 2, 2 and 1 columns of 32 channels) and 128-row tile,
-// the tile's data [columns][16 row groups][8 rows][16 B] and then its 512-byte block-scale chunk [32][4][4] (entry
-// (m32, m4, q): row 128 tile + 32 m4 + m32, scale column 4 j + q, zero past the 10 columns).
+// The routed experts' down projection from Nvfp4FusedMoe's already-loaded stacks (`down` [512][2560][96] E2M1
+// pairs in Nvfp4FusedMoe::DOWN, `scales` [512][2560][12] E4M3 in Nvfp4FusedMoe::DOWN_SCALES) into W2_E bytes
+// an expert: per part j (K = channels [64 j, 64 j + 64): 2, 2 and 1 columns of 32 channels) and 128-row tile,
+// the tile's data [columns][16 row groups][8 rows][16 B] and then its 512-byte block-scale chunk [32][4][4]
+// (entry (m32, m4, q): row 128 tile + 32 m4 + m32, scale column 4 j + q, zero past the 10 columns).
 __global__ void pack_w2(const uint8_t* __restrict__ values, const uint8_t* __restrict__ scales, uint8_t* __restrict__ dst) {
-  constexpr int TILES = HIDDEN / 128, ROW = ED / 2, SROW = ED / 16;
+  constexpr int TILES = HIDDEN / 128, HROW = 96, SROW = ED / 16, HSROW = 12;
   constexpr int P0 = TILES * (2 * 128 + 32), P2 = TILES * (128 + 32), PE = 2 * P0 + P2;
   const int64_t pieces = (int64_t)NE * PE;
   for (int64_t i = (int64_t)blockIdx.x * blockDim.x + threadIdx.x; i < pieces; i += (int64_t)gridDim.x * blockDim.x) {
@@ -172,16 +194,16 @@ __global__ void pack_w2(const uint8_t* __restrict__ values, const uint8_t* __res
     uint4 v;
     if (q < columns * 128) {
       const int c = q / 128, g = (q % 128) / 8, r = q % 8;
-      const int row = tile * 128 + g * 8 + r;
-      v = *reinterpret_cast<const uint4*>(values + ((size_t)e * HIDDEN + row) * ROW + (c0 + c) * 16);
+      const int hrow = shuffled_row(tile * 128 + g * 8 + r);
+      v = *reinterpret_cast<const uint4*>(values + ((size_t)e * HIDDEN + hrow) * HROW + (c0 + c) * 16);
     } else {
       uint8_t b[16];
       const int q2 = q - columns * 128;
 #pragma unroll
       for (int x = 0; x < 16; x++) {
         const int byte = q2 * 16 + x, m32 = byte / 16, m4 = (byte / 4) % 4, col = j * 4 + byte % 4;
-        const int row = tile * 128 + m4 * 32 + m32;
-        b[x] = col < SROW ? scales[((size_t)e * HIDDEN + row) * SROW + col] : 0;
+        const int hrow = shuffled_row(tile * 128 + m4 * 32 + m32);
+        b[x] = col < SROW ? scales[(size_t)e * (HIDDEN * HSROW) + swizzled_pos(hrow, col, HSROW)] : 0;
       }
       v = *reinterpret_cast<const uint4*>(b);
     }

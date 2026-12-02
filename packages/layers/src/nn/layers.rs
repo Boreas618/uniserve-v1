@@ -1776,6 +1776,18 @@ impl Mlp {
         let over = self.forward_into(x, &mut out)?;
         Ok(Partial::new(out, over))
     }
+
+    pub(crate) fn gate_up_forward(&self, x: &Tensor) -> Result<Tensor> {
+        self.gate_up.forward(x)
+    }
+
+    pub(crate) fn local_intermediate(&self) -> usize {
+        self.local_intermediate
+    }
+
+    pub(crate) fn down_dense_weight(&self) -> Option<&Tensor> {
+        self.down.dense_weight()
+    }
 }
 
 /// A feed-forward network without a gate: `down(act(up(x)))`, its intermediate features split

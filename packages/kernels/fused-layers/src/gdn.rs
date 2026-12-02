@@ -42,10 +42,12 @@ const COLUMNS: usize = 160;
 const TOKENS: usize = 256;
 const SPAN: usize = 4;
 
-/// Bytes of one layer's packed weights (`weights.cuh`'s `kW.total`) and of one call's scratch
-/// (`common.cuh`'s `kL.total`); the modules refuse any other.
+/// Bytes of one layer's packed weights (`weights.cuh`'s `kW.total`), main-chain scratch
+/// (`common.cuh`'s `kL.total`), and snapshot handoff scratch (`common.cuh`'s `kS.total`); the
+/// modules refuse any other.
 const WEIGHT_BYTES: usize = 454_136_064;
-const SCRATCH_BYTES: usize = 72_667_136;
+const SCRATCH_BYTES: usize = 55_754_752;
+const SNAP_SCRATCH_BYTES: usize = 16_912_384;
 
 /// The layer's symmetric buffer: the chain's two all-reduces, each `[4 ranks][256 tokens][2560]`
 /// BF16, and one MiB, every 16-bit word armed with `-0.0`.
@@ -53,8 +55,11 @@ const SYMMETRIC: &str = "fused-layers/gdn";
 const SYMMETRIC_BYTES: usize = 2 * 4 * TOKENS * HIDDEN * 2 + (1 << 20);
 const SENTINEL: u16 = 0x8000;
 
-/// The chain's launch of the whole layer (`gdn_layer.h`'s `part`).
-const WHOLE: usize = 0;
+/// The chain's launch parts (`gdn_layer.h`'s `part`).
+const PART_WHOLE: usize = 0;
+const PART_HEAD: usize = 1;
+const PART_SNAP: usize = 2;
+const PART_TAIL: usize = 3;
 
 const CHAIN: Source = Source::Cuda {
     files: &[
@@ -247,50 +252,193 @@ impl Kernel<GatedDeltaMoe> for ChainLayer {
 
         let program = compute::module(CHAIN, &[])?;
         let mut scratch = Tensor::temporary(&[SCRATCH_BYTES], DType::U8);
+        let mut snap_scratch = Tensor::temporary(&[SNAP_SCRATCH_BYTES], DType::U8);
         let (region, local) = (buffer.unicast.len(), buffer.local.len());
         let sms = properties.multiprocessors as usize;
         let (rank, ranks) = (buffer.rank, buffer.ranks);
-        let mut arguments = [
-            Arg::Read(a.streams),
-            Arg::Read(a.output),
-            Arg::Read(a.logits),
-            Arg::Read(a.weights),
-            // the persistent kernel's plan, which the chain does not read
-            Arg::Read(a.weights),
-            Arg::Write(&mut window.arena),
-            Arg::Write(&mut matrices.arena),
-            Arg::Read(&window.pages),
-            Arg::Read(&window.checkpoint_pages),
-            Arg::Read(&window_tokens),
-            Arg::Read(&matrices.pages),
-            Arg::Read(&matrices.checkpoint_pages),
-            Arg::Read(&matrix_tokens),
-            Arg::Read(&window.lengths),
-            Arg::Read(&window.queries),
-            Arg::Read(&window.checkpoints),
-            Arg::Write(&mut buffer.unicast),
-            Arg::Write(&mut buffer.multicast),
-            Arg::Write(&mut buffer.peers),
-            Arg::Write(&mut buffer.local),
-            Arg::Write(&mut scratch),
-            Arg::Write(a.streams_out),
-            Arg::Write(a.output_out),
-            Arg::Write(a.logits_out),
-            Arg::from(WEIGHT_BYTES),
-            Arg::from(0_usize),
-            Arg::from(region),
-            Arg::from(local),
-            Arg::from(SCRATCH_BYTES),
-            Arg::from(rank),
-            Arg::from(ranks),
-            Arg::from(tokens),
-            Arg::from(requests),
-            Arg::from(span),
-            Arg::from(per_token),
-            Arg::from(sms),
-            Arg::from(WHOLE),
-        ];
-        collective::launch(axis, &program, Grid::linear(1), &mut arguments)
+
+        if span == 1 {
+            // At span 1 `k_gdn` writes matrices in place and `k_snap` only writes the small conv
+            // windows, so one launch avoids side-stream fork/join overhead.
+            let mut arguments = [
+                Arg::Read(a.streams),
+                Arg::Read(a.output),
+                Arg::Read(a.logits),
+                Arg::Read(a.weights),
+                Arg::Write(&mut snap_scratch),
+                Arg::Write(&mut window.arena),
+                Arg::Write(&mut matrices.arena),
+                Arg::Read(&window.pages),
+                Arg::Read(&window.checkpoint_pages),
+                Arg::Read(&window_tokens),
+                Arg::Read(&matrices.pages),
+                Arg::Read(&matrices.checkpoint_pages),
+                Arg::Read(&matrix_tokens),
+                Arg::Read(&window.lengths),
+                Arg::Read(&window.queries),
+                Arg::Read(&window.checkpoints),
+                Arg::Write(&mut buffer.unicast),
+                Arg::Write(&mut buffer.multicast),
+                Arg::Write(&mut buffer.peers),
+                Arg::Write(&mut buffer.local),
+                Arg::Write(&mut scratch),
+                Arg::Write(a.streams_out),
+                Arg::Write(a.output_out),
+                Arg::Write(a.logits_out),
+                Arg::from(WEIGHT_BYTES),
+                Arg::from(SNAP_SCRATCH_BYTES),
+                Arg::from(region),
+                Arg::from(local),
+                Arg::from(SCRATCH_BYTES),
+                Arg::from(rank),
+                Arg::from(ranks),
+                Arg::from(tokens),
+                Arg::from(requests),
+                Arg::from(span),
+                Arg::from(per_token),
+                Arg::from(sms),
+                Arg::from(PART_WHOLE),
+            ];
+            return collective::launch(axis, &program, Grid::linear(1), &mut arguments);
+        }
+
+        // Verification (`span > 1`): `head` (part 1) computes up through `combine(1)` (writing
+        // `streams_out` and `snap_scratch`, reading arenas only); `snap` (part 2) runs on the
+        // branch stream via `compute::start` writing `window`/`matrices` from `snap_scratch`;
+        // `tail` (part 3) runs the routed MoE block and second all-reduce on the main stream with
+        // completely disjoint tensor borrows (`scratch`, `buffer`, `output_out`, `logits_out`).
+        {
+            let mut head_args = [
+                Arg::Read(a.streams),
+                Arg::Read(a.output),
+                Arg::Read(a.logits),
+                Arg::Read(a.weights),
+                Arg::Write(&mut snap_scratch),
+                Arg::Read(&window.arena),
+                Arg::Read(&matrices.arena),
+                Arg::Read(&window.pages),
+                Arg::Read(&window.checkpoint_pages),
+                Arg::Read(&window_tokens),
+                Arg::Read(&matrices.pages),
+                Arg::Read(&matrices.checkpoint_pages),
+                Arg::Read(&matrix_tokens),
+                Arg::Read(&window.lengths),
+                Arg::Read(&window.queries),
+                Arg::Read(&window.checkpoints),
+                Arg::Write(&mut buffer.unicast),
+                Arg::Write(&mut buffer.multicast),
+                Arg::Write(&mut buffer.peers),
+                Arg::Write(&mut buffer.local),
+                Arg::Write(&mut scratch),
+                Arg::Write(a.streams_out),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::from(WEIGHT_BYTES),
+                Arg::from(SNAP_SCRATCH_BYTES),
+                Arg::from(region),
+                Arg::from(local),
+                Arg::from(SCRATCH_BYTES),
+                Arg::from(rank),
+                Arg::from(ranks),
+                Arg::from(tokens),
+                Arg::from(requests),
+                Arg::from(span),
+                Arg::from(per_token),
+                Arg::from(sms),
+                Arg::from(PART_HEAD),
+            ];
+            collective::launch(axis, &program, Grid::linear(1), &mut head_args)?;
+        }
+
+        let snap = compute::start(
+            &program,
+            Grid::linear(1),
+            vec![
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Write(&mut snap_scratch),
+                Arg::Write(&mut window.arena),
+                Arg::Write(&mut matrices.arena),
+                Arg::Read(&window.pages),
+                Arg::Read(&window.checkpoint_pages),
+                Arg::Read(&window_tokens),
+                Arg::Read(&matrices.pages),
+                Arg::Read(&matrices.checkpoint_pages),
+                Arg::Read(&matrix_tokens),
+                Arg::Read(&window.lengths),
+                Arg::Read(&window.queries),
+                Arg::Read(&window.checkpoints),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::from(WEIGHT_BYTES),
+                Arg::from(SNAP_SCRATCH_BYTES),
+                Arg::from(0_usize),
+                Arg::from(0_usize),
+                Arg::from(0_usize),
+                Arg::from(rank),
+                Arg::from(ranks),
+                Arg::from(tokens),
+                Arg::from(requests),
+                Arg::from(span),
+                Arg::from(per_token),
+                Arg::from(sms),
+                Arg::from(PART_SNAP),
+            ],
+        )?;
+
+        let tail_result = {
+            let mut tail_args = [
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Read(a.weights),
+                Arg::Write(&mut buffer.unicast),
+                Arg::Write(&mut buffer.multicast),
+                Arg::Write(&mut buffer.peers),
+                Arg::Write(&mut buffer.local),
+                Arg::Write(&mut scratch),
+                Arg::Read(a.weights),
+                Arg::Write(a.output_out),
+                Arg::Write(a.logits_out),
+                Arg::from(WEIGHT_BYTES),
+                Arg::from(0_usize),
+                Arg::from(region),
+                Arg::from(local),
+                Arg::from(SCRATCH_BYTES),
+                Arg::from(rank),
+                Arg::from(ranks),
+                Arg::from(tokens),
+                Arg::from(requests),
+                Arg::from(span),
+                Arg::from(per_token),
+                Arg::from(sms),
+                Arg::from(PART_TAIL),
+            ];
+            collective::launch(axis, &program, Grid::linear(1), &mut tail_args)
+        };
+        let snap_result = snap.wait();
+        tail_result?;
+        snap_result
     }
 }
 
@@ -323,20 +471,29 @@ impl Kernel<GatedDeltaMoePack> for PackLayer {
             (
                 "up_gate",
                 a.up_gate,
-                vec![EXPERTS, 2 * COLUMNS, HIDDEN / 2],
+                vec![EXPERTS, (2 * COLUMNS).next_multiple_of(128), HIDDEN / 2],
                 u8,
             ),
             (
                 "up_gate_scales",
                 a.up_gate_scales,
-                vec![EXPERTS, 2 * COLUMNS, HIDDEN / 16],
+                vec![
+                    EXPERTS,
+                    (2 * COLUMNS).next_multiple_of(128),
+                    (HIDDEN / 16).next_multiple_of(4),
+                ],
                 fp8,
             ),
-            ("down", a.down, vec![EXPERTS, HIDDEN, COLUMNS / 2], u8),
+            (
+                "down",
+                a.down,
+                vec![EXPERTS, HIDDEN, (COLUMNS / 2).next_multiple_of(32)],
+                u8,
+            ),
             (
                 "down_scales",
                 a.down_scales,
-                vec![EXPERTS, HIDDEN, COLUMNS / 16],
+                vec![EXPERTS, HIDDEN, (COLUMNS / 16).next_multiple_of(4)],
                 fp8,
             ),
             ("up_gate_scale", a.up_gate_scale, vec![2, EXPERTS], f32),
