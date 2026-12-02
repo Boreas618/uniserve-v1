@@ -1,4 +1,4 @@
-"""Build module for DeepSeek-V4.1's low-batch routed experts on Blackwell `sm_100a`.
+"""Build module for DeepSeek-V4.1's low-batch routed experts on `sm_100a`.
 
 The route kernels, GEMM1 and the pipelined GEMM2 adapted from sgl-nvidia-mega
 (`routed_route.cu`, `routed_route_wide.cu`, `routed_gemm1.cu`,
