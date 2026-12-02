@@ -645,13 +645,13 @@ pub struct TransferListing {
     /// empty until it reported them.
     pub links: Vec<LinkBandwidth>,
     /// What each end of its host sustains over all of its links at once, as its host's
-    /// calibration states it; empty until it reported them (from version 44).
+    /// calibration states it; empty until it reported them (from version 46).
     #[serde(default)]
     pub ends: Vec<EndBandwidth>,
     /// The fixed cost of one task, in nanoseconds: the time from a task's hand-off to the
     /// Transfer Server to the server's handling of its end, of a one-page copy between host
     /// storages the server timed once this Transfer Server reported its links; `None` until
-    /// it did (from version 44). A task pays it once however many links it copies over.
+    /// it did (from version 46). A task pays it once however many links it copies over.
     #[serde(default)]
     pub task_ns: Option<u64>,
     /// The device storage its CUDA context takes on each GPU it uses.
