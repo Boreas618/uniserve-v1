@@ -933,16 +933,21 @@ fn deployment_checkpoint_with(root: &str, drafter: Option<&Path>) -> nn::Checkpo
         .unwrap_or_else(|error| panic!("{directory}: {error}"))
 }
 
-/// The DeepSeek-V4.1 package loads and profiles on every rank of the tensor split of four its
-/// deployment serves: its target context, one layer of every plane of its compact layout, is
-/// kept in the arena's pages.
+/// The DeepSeek-V4.1 package loads and profiles on every rank of the tensor splits of four and
+/// eight it is served in: its target context, one layer of every plane of its compact layout, is
+/// kept in the arena's pages. At four each rank holds every routed expert's quarter width; at
+/// eight, whose eighth of the 2,304-wide experts is no whole tile, each rank holds 48 of the 384
+/// experts whole.
 #[test]
 #[ignore = "reads the checkpoint the deployment tests/deployments/deepseek-v41 names and builds a \
             package for wasm32"]
 fn the_deepseek_v41_package_profiles_every_tensor_rank() {
-    for rank in 0..4 {
-        let what = format!("DeepSeek-V4.1, tensor rank {rank} of 4");
-        let split = tensor_rank(4, rank);
+    let ranks = [4, 8]
+        .into_iter()
+        .flat_map(|ranks| (0..ranks).map(move |rank| (ranks, rank)));
+    for (ranks, rank) in ranks {
+        let what = format!("DeepSeek-V4.1, tensor rank {rank} of {ranks}");
+        let split = tensor_rank(ranks, rank);
         let package = loaded_from(
             deployment_checkpoint("deepseek-v41"),
             Some("deepseek-v41"),
