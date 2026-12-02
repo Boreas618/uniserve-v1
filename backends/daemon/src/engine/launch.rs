@@ -142,7 +142,7 @@ mod tests {
         assert!(value["engine_config"].is_object());
 
         // The engine reads back what the writer wrote, empty `weight_peers` is omitted on the
-        // wire (for Stage 1 rollback compatibility), and non-empty `weight_peers` round-trips.
+        // wire, and non-empty `weight_peers` round-trips.
         let read: EngineArgs = serde_json::from_str(&text).expect("the launch reads back");
         assert_eq!(read, launch());
         let mut with_peers = launch();

@@ -352,7 +352,6 @@ pub(crate) struct Point {
 
 /// One row of the `stats` table, borrowed from the storage.
 pub(crate) struct Row<'a> {
-    pub(crate) name: &'a str,
     pub(crate) labels: &'a Labels,
     pub(crate) revision: u64,
     pub(crate) bucket: &'a Bucket,
@@ -604,12 +603,11 @@ impl Table {
         mut visit: impl FnMut(Row<'a>),
     ) {
         let limits = &self.limits;
-        let mut each = |name: &'a str, metric: &'a Metric| {
+        let mut each = |metric: &'a Metric| {
             for (labels, revisions) in &metric.series {
                 for (&revision, data) in revisions {
                     for bucket in data.rows(now, limits) {
                         visit(Row {
-                            name,
                             labels,
                             revision,
                             bucket,
@@ -622,14 +620,14 @@ impl Table {
         match names {
             Some(names) => {
                 for name in names {
-                    if let Some((name, entry)) = self.metrics.get_key_value(name.as_str()) {
-                        each(name, entry);
+                    if let Some(entry) = self.metrics.get(name.as_str()) {
+                        each(entry);
                     }
                 }
             }
             None => {
-                for (name, entry) in &self.metrics {
-                    each(name, entry);
+                for entry in self.metrics.values() {
+                    each(entry);
                 }
             }
         }
@@ -641,7 +639,7 @@ impl Table {
     ///
     /// Omits `evoserve_expert_tokens_total`: on MoE models (e.g. 40 layers x 256 experts =
     /// 10,240 series) that per-expert routing counter is a high-cardinality SQL profiling
-    /// series (`docs/profiling.md`, queried via `/admin/query` -> `stats_snapshot_json`),
+    /// series (`docs/profiling.md`, queried through `/admin/query` over the `stats` table),
     /// not a low-cardinality Prometheus scrape metric.
     pub(crate) fn prometheus_rows<'a>(
         &'a self,

@@ -999,15 +999,7 @@ impl Leader {
                 options.trial,
             )
         } else {
-            Update::generation(
-                number,
-                next.clone(),
-                Arc::clone(&self.epochs),
-                serving,
-                group,
-                nodes,
-                options.trial,
-            )
+            Update::generation(number, next.clone(), serving, group, nodes, options.trial)
         };
         let report = self.updates.apply(update)?;
         self.replicas.retain_observer_span(observe_span(options));
@@ -1352,7 +1344,6 @@ impl Leader {
         let update = Update::epoch(
             number,
             next.clone(),
-            Arc::clone(&self.epochs),
             serving,
             crate::engine::control::ENGINE_GROUP.to_owned(),
             nodes,

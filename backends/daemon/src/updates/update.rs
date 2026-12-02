@@ -8,18 +8,17 @@
 //! convergence trace (`tools/verification/convergence`, `Updater.tla`).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::Duration;
 
+use evoserve_core::updater as core;
 use proto::admin::{
     ChangeForm, EngineCounts, EpochState, EpochSwitchReport, Failure, FailureKind, Phase,
     PreviousEpoch, UpdateReport,
 };
 use proto::process::{self, Report, command, report};
 use serde_json::{Value, json};
-use evoserve_core::updater as core;
 
-use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
+use crate::epoch::{Epoch, EpochId, EpochRecord};
 use crate::package::trace::{config_name, name_of, scopes as trace_scopes};
 use crate::supervision::processes::{Event, scope_from_core};
 
@@ -143,7 +142,6 @@ impl Update {
     pub(crate) fn generation(
         number: u64,
         target: Epoch,
-        _epochs: Arc<Epochs>,
         serving: EpochId,
         group: String,
         nodes: Vec<Node>,
@@ -217,11 +215,9 @@ impl Update {
 
     /// An epoch update: `switch`'s target engines start beside the serving engines `nodes`, and
     /// service moves to them.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn epoch(
         number: u64,
         target: Epoch,
-        _epochs: Arc<Epochs>,
         serving: EpochId,
         group: String,
         nodes: Vec<Node>,
@@ -288,10 +284,8 @@ impl Update {
                     .launches
                     .iter()
                     .map(|(args, _)| {
-                        let scopes = crate::engine::control::host_scopes(
-                            &args.engine_config,
-                            &args.host,
-                        );
+                        let scopes =
+                            crate::engine::control::host_scopes(&args.engine_config, &args.host);
                         core::TargetLaunch {
                             host: args.host.clone(),
                             rank: args.rank,
@@ -592,11 +586,7 @@ pub(crate) fn snapshot_to_report(
         })
         .collect();
     let epoch_form = snap.is_epoch.then(|| EpochSwitchReport {
-        build: snap
-            .build
-            .clone()
-            .or(build_fallback)
-            .unwrap_or_default(),
+        build: snap.build.clone().or(build_fallback).unwrap_or_default(),
         engines: EngineCounts {
             serving: snap.serving_count,
             target: snap.target_launch_count,
@@ -610,10 +600,7 @@ pub(crate) fn snapshot_to_report(
     let deadline_s = (snap.stage == core::Stage::Trial)
         .then(|| {
             snap.trial_began_ns.map(|began| {
-                began
-                    .saturating_add(snap.trial_ns)
-                    .saturating_sub(now_ns) as f64
-                    / 1_000_000_000.0
+                began.saturating_add(snap.trial_ns).saturating_sub(now_ns) as f64 / 1_000_000_000.0
             })
         })
         .flatten();
@@ -648,7 +635,6 @@ pub(crate) fn snapshot_to_report(
         transfers: None,
     }
 }
-
 
 // =============================================================================
 // The updater in the terms of the convergence model (`Updater.tla`). Hosts are named as the
@@ -780,7 +766,12 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
                 ("tmods", json!(plan.modules)),
                 (
                     "launches",
-                    json!(plan.launches.iter().map(target_launch_json).collect::<Vec<_>>()),
+                    json!(
+                        plan.launches
+                            .iter()
+                            .map(target_launch_json)
+                            .collect::<Vec<_>>()
+                    ),
                 ),
                 ("keeps", json!(plan.keeps.name())),
                 ("recompute", json!(plan.recompute)),
@@ -790,7 +781,12 @@ pub(crate) fn spec_model_json(spec: &core::UpdateSpec, queued_retire: &[u64]) ->
                 ("tlayouts", json!(sorted(&plan.target_layouts))),
                 (
                     "bystanders",
-                    json!(plan.bystanders.iter().map(core_node_json).collect::<Vec<_>>()),
+                    json!(
+                        plan.bystanders
+                            .iter()
+                            .map(core_node_json)
+                            .collect::<Vec<_>>()
+                    ),
                 ),
             ];
             for (field, value) in entries {
@@ -871,7 +867,12 @@ pub(crate) fn active_model_json(m: &core::ActiveModel) -> Value {
             ("tmods", json!(ep.modules)),
             (
                 "launches",
-                json!(ep.launches.iter().map(target_launch_json).collect::<Vec<_>>()),
+                json!(
+                    ep.launches
+                        .iter()
+                        .map(target_launch_json)
+                        .collect::<Vec<_>>()
+                ),
             ),
             (
                 "targets",

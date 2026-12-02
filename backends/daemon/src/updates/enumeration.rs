@@ -356,7 +356,6 @@ impl Deployment {
             Form::Generation => Some(Update::generation(
                 1,
                 target,
-                Arc::clone(&epochs),
                 recorded,
                 "engine".to_owned(),
                 nodes,
@@ -420,7 +419,6 @@ impl Deployment {
                 Some(Update::epoch(
                     1,
                     target,
-                    Arc::clone(&epochs),
                     recorded,
                     "engine".to_owned(),
                     nodes,
@@ -502,9 +500,11 @@ impl Deployment {
             }
             Input::Threshold => {
                 let _ = self.updater.sample_trial(1, (10, 10));
-                let _ = self
-                    .updater
-                    .controller_rollback(1, "trial", "failure_rate breached".to_owned());
+                let _ = self.updater.controller_rollback(
+                    1,
+                    "trial",
+                    "failure_rate breached".to_owned(),
+                );
             }
             Input::Steer => {
                 self.updater.steer(
