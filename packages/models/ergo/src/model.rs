@@ -289,6 +289,7 @@ fn boundary(
 /// `[branch; shared]` when `shared_weight` is `Some`), fusing the TP all-reduce into
 /// [`AllReduceGatedResidualNorm`] whenever `partial` spans a distributed axis. When `captured`
 /// is `Some`, writes `bf16_rn(residual)` into that strided slice in the same kernel.
+#[allow(clippy::too_many_arguments)]
 fn boundary_partial(
     mut partial: Partial,
     shared_weight: Option<&Tensor>,
@@ -297,6 +298,7 @@ fn boundary_partial(
     next: &Tensor,
     eps: f32,
     captured: Option<&mut Tensor>,
+    skip_publish: usize,
 ) -> Result<Tensor> {
     let unbound = Tensor::unbound();
     if let Some(axis) = partial.over() {
@@ -312,6 +314,7 @@ fn boundary_partial(
             eps,
             next: &mut input,
             captured,
+            skip_publish,
         })?;
         return Ok(input);
     }
@@ -541,6 +544,7 @@ impl Model for Ergo {
                 &layer.ffn_norm,
                 self.eps,
                 None,
+                0,
             )?;
 
             let mut capture_slot = match (
@@ -575,6 +579,7 @@ impl Model for Ergo {
                         next_norm,
                         self.eps,
                         capture_slot.as_mut(),
+                        0,
                     )?
                 }
                 FeedForward::Routed(routed) => {
@@ -584,9 +589,10 @@ impl Model for Ergo {
                         combined.narrow(1, routed.num_experts, routed.shared_local)?;
                     match (routed.experts.over(), routed.shared_down.over()) {
                         (Some(axis), Some(shared_axis)) if axis == shared_axis => {
-                            // Write the shared and routed partial sums directly into the fused
-                            // all-reduce's two-shot unicast window (when `1 MiB < bytes <= 24 MiB`)
-                            // while overlapping `relu2 + shared_down` with `topk + sort_mxfp8`.
+                            // Publish `shared_slot` and `fed_slot` directly from `combine_normed`
+                            // into `AllReduceGatedResidualNorm`'s symmetric buffer when eligible
+                            // (eliminating local HBM round-trips and overlapping 2-tray NVSwitch
+                            // flight with `combine_normed` compute).
                             let tokens = input.len();
                             let both = symmetric_staging_or_temp(
                                 axis,
@@ -595,10 +601,10 @@ impl Model for Ergo {
                                 hidden,
                                 input.dtype(),
                             )?;
-                            {
+                            let publish_mode = {
                                 let mut fed_slot = both.narrow(0, 0, tokens)?;
                                 let mut shared_slot = both.narrow(0, tokens, tokens)?;
-                                routed.experts.forward_with_shared_into(
+                                let (_, mode) = routed.experts.forward_with_shared_for_grn(
                                     &input,
                                     &scores,
                                     &shared_mid,
@@ -606,8 +612,10 @@ impl Model for Ergo {
                                     activation::RELU2,
                                     &mut fed_slot,
                                     &mut shared_slot,
+                                    Some(axis),
                                 )?;
-                            }
+                                mode
+                            };
                             drop((scores, shared_mid, combined));
                             boundary_partial(
                                 Partial::new(both, Some(axis)),
@@ -617,6 +625,7 @@ impl Model for Ergo {
                                 next_norm,
                                 self.eps,
                                 capture_slot.as_mut(),
+                                publish_mode,
                             )?
                         }
                         _ => {
