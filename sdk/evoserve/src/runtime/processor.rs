@@ -251,7 +251,7 @@ pub struct Muxing {
     pub sample_rate: u32,
 }
 
-pub use crate::boundary::Messages;
+pub use crate::boundary::{ChatOptions, ContentFormat, Messages, ReasoningParser};
 
 /// A conversation lowered into the model's prompt.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
