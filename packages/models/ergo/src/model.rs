@@ -194,7 +194,7 @@ impl DecoderLayer {
                 .window(config.local_attention_window),
             false => attention
                 .rotation(Rotation::None)
-                .scaled(config.global_attention_scale.unwrap_or(1.0)),
+                .scaled(config.global_attention_scale),
         };
 
         let ffn = weights.at("feed_forward");
