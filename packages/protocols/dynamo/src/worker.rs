@@ -76,6 +76,12 @@ pub struct Settings {
     pub files: Map<String, Value>,
     /// Whether the worker applies the decisions of Dynamo's planner.
     pub planner: bool,
+    /// The first port of the worker's event plane, or none to publish no KV events: the
+    /// publisher of the deployment's scheduler `n` (Dynamo's data-parallel rank `n`) binds a
+    /// ZMQ PUB socket on every interface of the leader's node at this port plus `n`, which
+    /// routers dial at the host of [`Self::address`]. The schedulers state their pages while
+    /// the deployment states `kv_events_config.endpoint`.
+    pub events: Option<u16>,
 }
 
 impl Settings {
@@ -93,6 +99,7 @@ impl Settings {
             served_model_name: None,
             files: Map::new(),
             planner: true,
+            events: None,
         }
     }
 }
@@ -169,39 +176,10 @@ impl Worker {
         )
     }
 
-    /// The `tcp` transport of the worker's instance `instance`.
-    fn transport(&self, instance: u64) -> String {
-        let path = wire::endpoint_path(
-            instance,
-            &self.settings.namespace,
-            Kind::Aggregated.component(),
-        );
-        format!("{}/{path}", self.settings.address)
-    }
-
     /// The lease of the instance registered at this worker's address that is still alive, if
     /// one is: a registration an earlier controller of the deployment made.
     fn adopt(&self) -> Result<Option<Lease>> {
-        let prefix = format!(
-            "v1/instances/{}/{}/{}/",
-            self.settings.namespace,
-            Kind::Aggregated.component(),
-            wire::ENDPOINT
-        );
-        for (_, value) in self.etcd.range(&prefix)? {
-            let Ok(record) = serde_json::from_slice::<Value>(&value) else {
-                continue;
-            };
-            let Some(instance) = record.get("instance_id").and_then(Value::as_u64) else {
-                continue;
-            };
-            let at_address = record
-                .pointer("/transport/tcp")
-                .and_then(Value::as_str)
-                .is_some_and(|tcp| tcp == self.transport(instance));
-            if !at_address {
-                continue;
-            }
+        for instance in registered(&self.etcd, &self.settings)? {
             let id = i64::try_from(instance)
                 .map_err(|_| Error::new(format!("instance {instance:x} is no etcd lease id")))?;
             if self.etcd.keep_alive(id)? > 0 {
@@ -282,6 +260,7 @@ impl Worker {
             ranks: options.data_parallel_size,
             bootstrap: None,
             files: self.settings.files.clone(),
+            events: self.settings.events.is_some(),
         }
         .record()
     }
@@ -483,6 +462,35 @@ impl Worker {
             ..options.clone()
         }))
     }
+}
+
+/// The instances registered at the address of `settings` in the etcd `etcd` reaches: the
+/// registrations of the deployment's worker, the live one among them.
+pub(crate) fn registered(etcd: &Etcd, settings: &Settings) -> Result<Vec<u64>> {
+    let component = Kind::Aggregated.component();
+    let prefix = format!(
+        "v1/instances/{}/{component}/{}/",
+        settings.namespace,
+        wire::ENDPOINT
+    );
+    let mut instances = Vec::new();
+    for (_, value) in etcd.range(&prefix)? {
+        let Ok(record) = serde_json::from_slice::<Value>(&value) else {
+            continue;
+        };
+        let Some(instance) = record.get("instance_id").and_then(Value::as_u64) else {
+            continue;
+        };
+        let path = wire::endpoint_path(instance, &settings.namespace, component);
+        let at_address = record
+            .pointer("/transport/tcp")
+            .and_then(Value::as_str)
+            .is_some_and(|tcp| tcp == format!("{}/{path}", settings.address));
+        if at_address {
+            instances.push(instance);
+        }
+    }
+    Ok(instances)
 }
 
 /// `count` as a bound the card states: `None` for 0, which the options read for an unset count.

@@ -64,6 +64,93 @@ pub fn card_key(namespace: &str, component: &str, instance: u64) -> String {
     format!("v1/mdc/{namespace}/{component}/{ENDPOINT}/{instance:x}")
 }
 
+/// A segment of an event record's key: ASCII letters, digits, `-` and `_` as they are, every
+/// other byte `%XX` (Dynamo's `encode_event_segment`).
+fn event_segment(segment: &str) -> String {
+    segment
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+/// The prefix of the event-plane records of `bucket` (`v1/event_channels`, `v1/event_sources`)
+/// at the `generate` endpoint of `component`, of every topic.
+pub fn event_prefix(bucket: &str, namespace: &str, component: &str) -> String {
+    format!(
+        "{bucket}/namespace/{}/component/{}/endpoint/{}/topic/",
+        event_segment(namespace),
+        event_segment(component),
+        event_segment(ENDPOINT),
+    )
+}
+
+/// The key of the event-plane record of `bucket` of the publisher `publisher` of `topic` at the
+/// `generate` endpoint of `component`.
+pub fn event_key(
+    bucket: &str,
+    namespace: &str,
+    component: &str,
+    topic: &str,
+    publisher: u64,
+) -> String {
+    format!(
+        "{}{}/{publisher:x}",
+        event_prefix(bucket, namespace, component),
+        event_segment(topic),
+    )
+}
+
+/// The `generate` endpoint of `component`, as a record's scope names it.
+fn endpoint_id(namespace: &str, component: &str) -> Value {
+    json!({"namespace": namespace, "component": component, "name": ENDPOINT})
+}
+
+/// The record of the channel publisher `publisher` publishes `topic` on: its ZMQ PUB socket at
+/// `endpoint` (`tcp://<host>:<port>`).
+pub fn event_channel(
+    namespace: &str,
+    component: &str,
+    topic: &str,
+    publisher: u64,
+    endpoint: &str,
+) -> Value {
+    json!({
+        "type": "EventChannel",
+        "scope": {"kind": "endpoint", "endpoint": endpoint_id(namespace, component)},
+        "topic": topic,
+        "instance_id": publisher,
+        "transport": {"kind": "Zmq", "config": {"endpoint": endpoint}},
+    })
+}
+
+/// The record naming publisher `publisher` of [`KV_EVENTS`] the source of the KV state of rank
+/// `rank` of worker `worker`, with no recovery endpoint.
+pub fn event_source(
+    namespace: &str,
+    component: &str,
+    publisher: u64,
+    worker: u64,
+    rank: u32,
+) -> Value {
+    json!({
+        "type": "EventSource",
+        "scope": {"kind": "endpoint", "endpoint": endpoint_id(namespace, component)},
+        "topic": KV_EVENTS,
+        "publisher_id": publisher,
+        "metadata": {
+            "kv_state_endpoint": endpoint_id(namespace, component),
+            "worker": {"worker_id": worker, "dp_rank": rank},
+            "publisher_id": publisher,
+        },
+    })
+}
+
 pub fn planner_prefix(namespace: &str) -> String {
     format!("v1/{namespace}/planner/")
 }
@@ -95,6 +182,8 @@ pub struct Card<'a> {
     pub ranks: u32,
     pub bootstrap: Option<(&'a str, u16)>,
     pub files: serde_json::Map<String, Value>,
+    /// Whether the worker publishes its ranks' KV events on Dynamo's event plane.
+    pub events: bool,
 }
 
 impl Card<'_> {
@@ -111,9 +200,13 @@ impl Card<'_> {
             "max_num_batched_tokens": self.max_num_batched_tokens,
             "data_parallel_start_rank": 0,
             "data_parallel_size": self.ranks,
-            "enable_local_indexer": true,
-            "kv_event_publishing_enabled": true,
+            // The worker serves no `worker_kv_query` endpoint for a router to recover its
+            // index from: Dynamo reads an unstated flag as one it does.
+            "enable_local_indexer": false,
         });
+        if self.events {
+            runtime["kv_event_publishing_enabled"] = json!(true);
+        }
         if let Some((host, port)) = self.bootstrap {
             runtime["disaggregated_endpoint"] =
                 json!({"bootstrap_host": host, "bootstrap_port": port});
@@ -299,11 +392,14 @@ pub fn tokens_hash(tokens: &[u32]) -> u64 {
     xxh3_64_with_seed(&bytes, BLOCK_SEED)
 }
 
+/// One KV event of a worker's rank as Dynamo's router reads it (`RouterEvent` of
+/// `lib/kv-router`): `worker_id` is the worker's instance id, `storage_tier` the medium in
+/// snake case (`device`, `host_pinned`, `external`). Its residency domain is left out, which
+/// Dynamo reads as the worker's own; a stated null is refused.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RouterEvent {
     pub worker_id: u64,
     pub storage_tier: &'static str,
-    pub residency_domain: &'static str,
     pub event: KvEvent,
 }
 
@@ -322,6 +418,7 @@ pub enum KvData {
     Cleared,
 }
 
+/// Blocks stored after the block whose `block_hash` is `parent_hash` (none: at the root).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Stored {
     pub parent_hash: Option<u64>,
@@ -329,6 +426,8 @@ pub struct Stored {
     pub blocks: Vec<Block>,
 }
 
+/// A stored block: `block_hash` the worker's own identity of it, `tokens_hash` the router's hash
+/// of its tokens ([`tokens_hash`]), which a request's blocks are matched by.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Block {
     pub block_hash: u64,
@@ -341,6 +440,7 @@ pub struct Removed {
     pub block_hashes: Vec<u64>,
 }
 
+/// A rank's load (Dynamo's `ActiveLoad`), published alone on [`KV_METRICS`].
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Load {
     pub worker_id: u64,
@@ -360,6 +460,9 @@ pub struct Envelope<'a> {
     pub payload: Vec<u8>,
 }
 
+/// The four ZMQ frames of a message on Dynamo's direct ZMQ event plane: the topic, the
+/// publisher's id and the message's sequence (each big-endian), and the envelope as MessagePack
+/// with named fields behind a version byte (1) and its length (big-endian `u32`).
 pub fn frames(envelope: &Envelope<'_>) -> Result<[Vec<u8>; 4], rmp_serde::encode::Error> {
     let encoded = rmp_serde::to_vec_named(envelope)?;
     let mut frame = Vec::with_capacity(5 + encoded.len());
