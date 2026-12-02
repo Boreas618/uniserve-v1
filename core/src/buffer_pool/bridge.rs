@@ -12,8 +12,10 @@
 //! - Every such state's projection satisfies P1 isolation ([`spec::spec_p1_isolation`]) and P2
 //!   integrity apart from its pin clause ([`spec_p2_integrity_except_pins`])
 //!   (`lemma_inv_refines_spec_isolation`), also invoked by every [`crate::Machine::take`].
+//! - The memory the code places a run in, [`BufferPool::lies_in_spec`], is the one the model
+//!   names, [`spec::spec_lies_in`] (`lemma_lies_in_refines`).
 //!
-//! The projection states the regions, owners, slots, host copies, trial, `completed` words,
+//! The projection states the regions and the memory of each region that lies in one, owners, slots, host copies, trial, `completed` words,
 //! epochs, and capacity words; it does not project owner tables, device copies, validity,
 //! deferred work, copies, or tasks (they project to empty), and its unit roles are only `Free`
 //! and `Retired`. `KvCore`'s inductive invariant [`spec::spec_inv`] therefore does not hold of
@@ -39,7 +41,7 @@ use super::spec::{
     SpecTableEntry, SpecTask, SpecTrial, SpecUnit,
 };
 #[cfg(verus_keep_ghost)]
-use super::{Block, BlockId, ClientId, Held, Memories, Owner, Validity};
+use super::{Block, BlockId, ClientId, Held, Memories, Owner, Validity, memories_indices_wf};
 #[cfg(verus_keep_ghost)]
 use crate::collections::{DenseMap, TableKey, lemma_seq_sum_at, lemma_seq_sum_two_at, seq_sum};
 
@@ -1071,6 +1073,12 @@ impl BufferPool {
                 self.groups.dom_spec(),
                 |g: SpecGroup| self.groups.map_view()[g].memory,
             ),
+            // The regions whose units exist once lie in their own memory; every other region's
+            // runs lie in the memory of the group that holds them, so it has no entry.
+            region_memory: Map::new(
+                reg_dom.filter(|r: u8| self.regions@[r as int].memory_spec().is_some()),
+                |r: u8| self.regions@[r as int].memory_spec().unwrap(),
+            ),
             group_parts: Map::new(
                 self.groups.dom_spec(),
                 |g: SpecGroup| spec_group_parts_union(self.groups.map_view()[g].parts@),
@@ -1357,7 +1365,7 @@ impl BufferPool {
 // private block has no cache or pin holder, `cr <= 1`) then give the spec's exclusivity clauses.
 
 /// P2 (Integrity) of `s` apart from its pin clause (every `Shared` owner-table entry names a
-/// cached unit valid in its owner's group memory): each device- and host-cache unit belongs to one
+/// cached unit valid in the memory the pinned run lies in, [`spec::spec_lies_in`]): each device- and host-cache unit belongs to one
 /// key (and one region), is held and not free, is neither private nor a copy target, and is valid
 /// (a device-cache unit in at least one memory); deferred work holds its units until due.
 pub open spec fn spec_p2_integrity_except_pins(s: SpecPoolState) -> bool {
@@ -1592,6 +1600,30 @@ proof fn lemma_bits_member(mask: u64, n: nat) -> (m: u8)
             ;
             lemma_bits_member(mask, (n - 1) as nat)
         }
+    }
+}
+
+/// The memory set of the single memory `m` holds exactly `m` among the memories below `n`.
+proof fn lemma_one_bits_below(m: u8, n: nat)
+    requires
+        m < 64,
+        n <= 64,
+    ensures
+        Memories::bits_set_below(1u64 << (m as u64), n)
+            =~= (if (m as nat) < n { set![m] } else { Set::empty() }),
+    decreases n,
+{
+    if n > 0 {
+        lemma_one_bits_below(m, (n - 1) as nat);
+        let j = (n - 1) as u8;
+        let mm = m as u64;
+        let jj = j as u64;
+        // The single bit `m` is the only bit set in the mask.
+        assert(((1u64 << mm) & (1u64 << jj)) != 0u64 <==> mm == jj) by (bit_vector)
+            requires
+                mm < 64,
+                jj < 64,
+        ;
     }
 }
 
@@ -2205,6 +2237,34 @@ impl BufferPool {
         } by {
             self.lemma_spec_hcache_entry_integrity(k);
         };
+    }
+
+    /// [`BufferPool::lies_in_spec`] refines [`spec::spec_lies_in`]: for a group whose memory is
+    /// `g`, the code places a run of `region` in exactly the one memory the model names, the
+    /// region's own memory when its units exist once and `g` otherwise.
+    pub(crate) proof fn lemma_lies_in_refines(&self, region: u8, g: u8)
+        requires
+            g < 64,
+            self.regions@.len() <= 255,
+            memories_indices_wf(self.groups.vals_spec(), self.regions@),
+        ensures
+            self.lies_in_spec(region, Memories::one_spec(g)).to_set_spec()
+                == set![spec::spec_lies_in(self.spec_view(), region, g)],
+    {
+        let s = self.spec_view();
+        let m = spec::spec_lies_in(s, region, g);
+        lemma_region_id_set_membership(self.regions@.len());
+        if (region as int) < self.regions@.len() && self.regions@[region as int].memory_spec().is_some() {
+            assert(s.region_memory.dom().contains(region));
+            assert(m == self.regions@[region as int].memory_spec().unwrap());
+            // `memories_indices_wf` bounds a region's own memory like a group's.
+            assert(m < 64);
+        } else {
+            assert(!s.region_memory.dom().contains(region));
+            assert(m == g);
+        }
+        assert(self.lies_in_spec(region, Memories::one_spec(g)) == Memories::one_spec(m));
+        lemma_one_bits_below(m, 64);
     }
 
     /// Concrete-to-abstract isolation bridge: the projection of every pool satisfying
