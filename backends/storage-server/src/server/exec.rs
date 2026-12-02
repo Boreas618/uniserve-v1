@@ -1156,6 +1156,7 @@ mod tests {
             .call(
                 &::storage::protocol::Request::Measured {
                     links: Vec::new(),
+                    ends: Vec::new(),
                     contexts: vec![::storage::protocol::ContextBytes { gpu, bytes: 500 }],
                 },
                 &[],

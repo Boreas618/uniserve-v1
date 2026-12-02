@@ -454,6 +454,7 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
         (device_source, host_staging.clone()),
         (host_staging, device_target),
     ] {
+        let transfer = head.list().unwrap().transfer.unwrap();
         let request = Request {
             source: Epoch {
                 ranks: vec![Rank {
@@ -468,7 +469,9 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
                 }],
             },
             gpus: vec![gpu],
-            links: head.list().unwrap().transfer.unwrap().links,
+            links: transfer.links.clone(),
+            ends: transfer.ends.clone(),
+            task_ns: transfer.task_ns.unwrap_or(0),
         };
         let manifest = Manifest::compute(&request).unwrap();
         let spans = manifest
@@ -489,6 +492,318 @@ fn a_manifest_stages_borrowed_device_regions_through_host_storage() {
             .all(|byte| *byte == 0)
     );
     assert_eq!(device_bytes(source), contents);
+}
+
+/// A redistribution over four GPUs through the Transfer Server, by a manifest computed from
+/// the links and ends the server's calibration states: a matrix of 16 GiB whole on GPU 0
+/// becomes four row quarters, one on each GPU (GPU 0's egress carries three quarters), and
+/// the same matrix as halves held twice over (GPUs 0 and 2 the first, GPUs 1 and 3 the
+/// second) becomes the same quarters (GPUs 1 and 2 each receive a quarter from two sources).
+/// Each completes; its measured time is reported beside the manifest's makespan, after one
+/// unmeasured run, with sessions holding the GPUs' contexts throughout, beside the fixed
+/// cost of one task (a 4 KiB copy from its submission to its reported end).
+#[test]
+#[ignore = "requires four CUDA devices"]
+fn a_four_gpu_redistribution_runs_against_its_planned_makespan() {
+    use ::storage::manifest::Span as LogicalSpan;
+    use ::storage::manifest::{
+        Binding, Chunk, Encoding, Epoch, Field, Logical, Manifest, Rank, Request, Segment,
+        Storage, StorageLayout,
+    };
+
+    // Rows of one MiB: the manifest cuts blocks at rows.
+    const COLUMNS: u64 = 1 << 20;
+    const ROWS: u64 = 16 << 10;
+    let server = serving(Gpus::Visible);
+    let devices = gpus::<4>();
+    let uuids: Vec<[u8; 16]> = devices
+        .iter()
+        .map(|device| device.uuid().unwrap().0)
+        .collect();
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    // The server times a task's fixed cost once its Transfer Server reported its links.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let transfer = loop {
+        let transfer = head.list().unwrap().transfer.unwrap();
+        if transfer.task_ns.is_some() {
+            break transfer;
+        }
+        assert!(Instant::now() < deadline, "the server timed no task");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    eprintln!(
+        "the server timed a task's fixed cost: {:.3} ms",
+        transfer.task_ns.unwrap() as f64 / 1e6
+    );
+    for uuid in &uuids {
+        let end = LinkEnd::Device { gpu: *uuid };
+        let stated = transfer.ends.iter().find(|measured| measured.end == end);
+        eprintln!("calibrated end {}: {stated:?}", platform::DeviceUuid(*uuid));
+        assert!(stated.is_some(), "the calibration states each GPU's ends");
+    }
+
+    // A storage of rows `first..first + count` of the matrix, retained under `key`: the
+    // sources read-only, the targets written.
+    let rows = |key: ::storage::Key, first: u64, count: u64| Storage {
+        layout: StorageLayout {
+            bytes: count * COLUMNS,
+            fields: vec![Field {
+                tensor: "w".into(),
+                source: "model".into(),
+                dtype: "uint8".into(),
+                element: 1,
+                offset: 0,
+                shape: vec![count, COLUMNS],
+                strides: vec![COLUMNS, 1],
+                encoding: Encoding::Affine,
+                logical: Logical {
+                    shape: vec![ROWS, COLUMNS],
+                    dims: vec!["row".into(), "column".into()],
+                    units: vec![1, 0],
+                    segments: vec![
+                        vec![Segment {
+                            span: LogicalSpan::range(first, count),
+                            local: 0,
+                        }],
+                        vec![Segment {
+                            span: LogicalSpan::range(0, COLUMNS),
+                            local: 0,
+                        }],
+                    ],
+                },
+            }],
+        },
+        chunks: vec![Chunk {
+            offset: 0,
+            length: count * COLUMNS,
+            key,
+            storage_offset: 0,
+            binding: Binding::Rank,
+        }],
+    };
+    let quarter = ROWS / 4;
+    let mut next_key = 10_u8;
+    let mut retain =
+        |worker: &mut ::storage::Client, device: usize, first: u64, count: u64, access: Sharing| {
+            next_key += 1;
+            let id = key(next_key);
+            publish_device_whole(
+                worker,
+                vec![tensor(id, &format!("w{next_key}"), 0, 0, access)],
+                &[(record(devices[device], (count * COLUMNS) as usize), &[])],
+            );
+            (Some(uuids[device]), vec![rows(id, first, count)])
+        };
+    let session = worker.open_session(uuids.clone()).unwrap();
+    let fan_out = vec![retain(&mut worker, 0, 0, ROWS, Sharing::Shared)];
+    let replicas = vec![
+        retain(&mut worker, 0, 0, ROWS / 2, Sharing::Shared),
+        retain(&mut worker, 1, ROWS / 2, ROWS / 2, Sharing::Shared),
+        retain(&mut worker, 2, 0, ROWS / 2, Sharing::Shared),
+        retain(&mut worker, 3, ROWS / 2, ROWS / 2, Sharing::Shared),
+    ];
+    let targets: Vec<(Option<[u8; 16]>, Vec<Storage>)> = (0..4)
+        .map(|index| {
+            retain(
+                &mut worker,
+                index,
+                index as u64 * quarter,
+                quarter,
+                Sharing::Private,
+            )
+        })
+        .collect();
+    let epoch = |ranks: Vec<(Option<[u8; 16]>, Vec<Storage>)>| Epoch {
+        ranks: ranks
+            .into_iter()
+            .map(|(gpu, storages)| Rank { gpu, storages })
+            .collect(),
+    };
+
+    // The fixed cost of one task, from its submission to the end the server reports: a
+    // task of one 4 KiB span from GPU 0 into GPU 1, whose copy itself takes nanoseconds.
+    let tiny = ::storage::protocol::Span {
+        source: Region::Tensor {
+            key: fan_out[0].1[0].chunks[0].key,
+            at: Some(Location::Device { gpu: uuids[0] }),
+        },
+        source_offset: 0,
+        destination: Region::Tensor {
+            key: targets[1].1[0].chunks[0].key,
+            at: Some(Location::Device { gpu: uuids[1] }),
+        },
+        destination_offset: 0,
+        bytes: 4096,
+        rows: 1,
+        source_pitch: 0,
+        destination_pitch: 0,
+    };
+    let mut fixed = Vec::new();
+    for run in 0..21 {
+        let started = Instant::now();
+        let task = worker
+            .copy(vec![tiny.clone()], Priority::Background, 1)
+            .unwrap();
+        assert_eq!(end_of(&mut worker, task), (4096, TaskStatus::Complete));
+        if run > 0 {
+            fixed.push(started.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    fixed.sort_by(f64::total_cmp);
+    eprintln!(
+        "one task's fixed cost: least {:.3} ms, median {:.3} ms, most {:.3} ms",
+        fixed[0],
+        fixed[fixed.len() / 2],
+        fixed[fixed.len() - 1]
+    );
+
+    // A task's time against its bytes, through the Transfer Server: one link (GPU 0 into
+    // GPU 1), and two disjoint links in one task (GPU 0 into GPU 1, GPU 2 into GPU 3, each
+    // moving the size), so that a fixed cost per task shows as the line's intercept and a
+    // fixed cost per link as the two-link task's excess over the one-link task's.
+    let span =
+        |from: usize, key: ::storage::Key, into: usize, bytes: u64| ::storage::protocol::Span {
+            source: Region::Tensor {
+                key,
+                at: Some(Location::Device { gpu: uuids[from] }),
+            },
+            source_offset: 0,
+            destination: Region::Tensor {
+                key: targets[into].1[0].chunks[0].key,
+                at: Some(Location::Device { gpu: uuids[into] }),
+            },
+            destination_offset: 0,
+            bytes,
+            rows: 1,
+            source_pitch: 0,
+            destination_pitch: 0,
+        };
+    let (on_zero, on_two) = (
+        fan_out[0].1[0].chunks[0].key,
+        replicas[2].1[0].chunks[0].key,
+    );
+    for mib in [16_u64, 64, 256, 1024, 4096] {
+        let bytes = mib << 20;
+        for (links, spans) in [
+            (1, vec![span(0, on_zero, 1, bytes)]),
+            (
+                2,
+                vec![span(0, on_zero, 1, bytes), span(2, on_two, 3, bytes)],
+            ),
+        ] {
+            let mut least = f64::INFINITY;
+            for _ in 0..5 {
+                let started = Instant::now();
+                let task = worker.copy(spans.clone(), Priority::Background, 1).unwrap();
+                assert_eq!(
+                    end_of(&mut worker, task),
+                    (bytes * links, TaskStatus::Complete)
+                );
+                least = least.min(started.elapsed().as_secs_f64());
+            }
+            eprintln!(
+                "sweep: {links} link(s), {mib} MiB each: {:.3} ms",
+                least * 1e3
+            );
+        }
+    }
+
+    for (name, source) in [
+        ("fan-out from GPU 0", fan_out),
+        ("two replicas of halves", replicas),
+    ] {
+        let request = Request {
+            source: epoch(source),
+            target: epoch(targets.clone()),
+            gpus: uuids.clone(),
+            links: transfer.links.clone(),
+            ends: transfer.ends.clone(),
+            task_ns: transfer.task_ns.unwrap_or(0),
+        };
+        let manifest = Manifest::compute(&request).unwrap();
+        assert!(manifest.missing.is_empty());
+        let spans = manifest
+            .bind(&request, &request.source)
+            .spans()
+            .collect::<::storage::manifest::Result<Vec<_>>>()
+            .unwrap();
+        let bytes = manifest.copied_bytes();
+        for load in &manifest.links {
+            eprintln!(
+                "{name}: link {:?} -> {:?}: {} bytes, {:.3} ms at its bandwidth",
+                load.source,
+                load.target,
+                load.bytes,
+                load.seconds * 1e3
+            );
+        }
+        let mut measured = Vec::new();
+        for run in 0..4 {
+            let started = Instant::now();
+            let task = worker.copy(spans.clone(), Priority::Background, 1).unwrap();
+            assert_eq!(end_of(&mut worker, task), (bytes, TaskStatus::Complete));
+            // The first run is unmeasured.
+            if run > 0 {
+                measured.push(started.elapsed().as_secs_f64());
+            }
+        }
+        eprintln!(
+            "{name}: {} spans, {bytes} bytes, planned makespan {:.3} ms, measured {:?} ms",
+            spans.len(),
+            manifest.makespan * 1e3,
+            measured
+                .iter()
+                .map(|seconds| seconds * 1e3)
+                .collect::<Vec<_>>()
+        );
+        // Each link's spans alone, so that a run slower than its plan shows whether a link
+        // falls short of its calibrated rate by itself or only beside the others.
+        let gpu_of = |region: &Region| match region {
+            Region::Tensor {
+                at: Some(Location::Device { gpu }),
+                ..
+            } => *gpu,
+            other => panic!("a span names device storage, not {other:?}"),
+        };
+        let mut by_link: std::collections::BTreeMap<([u8; 16], [u8; 16]), Vec<_>> =
+            std::collections::BTreeMap::new();
+        for span in &spans {
+            by_link
+                .entry((gpu_of(&span.source), gpu_of(&span.destination)))
+                .or_default()
+                .push(span.clone());
+        }
+        for ((from, into), alone) in by_link {
+            let bytes: u64 = alone.iter().map(::storage::protocol::Span::copied).sum();
+            let mut least = f64::INFINITY;
+            for _ in 0..3 {
+                let started = Instant::now();
+                let task = worker.copy(alone.clone(), Priority::Background, 1).unwrap();
+                assert_eq!(end_of(&mut worker, task), (bytes, TaskStatus::Complete));
+                least = least.min(started.elapsed().as_secs_f64());
+            }
+            let rate = transfer
+                .links
+                .iter()
+                .find(|measured| {
+                    measured.link.source == LinkEnd::Device { gpu: from }
+                        && measured.link.destination == LinkEnd::Device { gpu: into }
+                })
+                .map_or(0, |measured| measured.bytes_per_second);
+            eprintln!(
+                "{name}: alone {} -> {}: {bytes} bytes in {:.3} ms, {:.3} ms at its bandwidth",
+                platform::DeviceUuid(from),
+                platform::DeviceUuid(into),
+                least * 1e3,
+                bytes as f64 / rate as f64 * 1e3
+            );
+        }
+    }
+    worker.close_session(session).unwrap();
 }
 
 /// The context bytes the Transfer Server of the server on `socket`

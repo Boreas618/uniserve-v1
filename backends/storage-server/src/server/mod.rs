@@ -1418,10 +1418,14 @@ impl Server {
                 let pid = self.transfers.process.pid();
                 self.sessions.transfer_ended(number, &status, pid);
             }
+            (transfers::Owner::Timing { started, storages }, Some(status)) => {
+                self.task_timed(started, storages, &status);
+            }
             (
                 transfers::Owner::Move { .. }
                 | transfers::Owner::Derive { .. }
-                | transfers::Owner::Pool { .. },
+                | transfers::Owner::Pool { .. }
+                | transfers::Owner::Timing { .. },
                 None,
             ) => {}
         }
@@ -1453,6 +1457,9 @@ impl Server {
             transfers::Owner::Move { number, index } => self.moved(number, index, &failed),
             transfers::Owner::Derive { number } => self.derived(number, &failed),
             transfers::Owner::Pool { number } => self.sessions.end_pool_task(number, false),
+            transfers::Owner::Timing { started, storages } => {
+                self.task_timed(started, storages, &failed);
+            }
         }
     }
 

@@ -23,10 +23,12 @@
 //!    mapped read-only ([`Mapping`]): same key, same bytes, granularity
 //!    bounds on both sides.
 //! 3. Every other region a target chunk holds is divided into blocks that
-//!    lie wholly inside or outside each source's region. Each block goes,
-//!    largest first, to the source whose link then finishes earliest given
-//!    the bytes already assigned to every link (bytes over bandwidth), a
-//!    source on the same GPU being a link of its own.
+//!    lie wholly inside or outside each source's region, and the blocks are
+//!    divided among the sources that hold them, at row granularity, so that
+//!    the copies finish earliest: the least time in which every link carries
+//!    its bytes at its bandwidth and every end its outgoing and incoming
+//!    bytes at its egress and ingress ([`Request::ends`]), a source on the
+//!    same GPU being a link of its own ([`sources`]).
 //! 4. Each block becomes byte copies through both sides' encodings
 //!    ([`Copy`], strided rows where a dimension repeats with a constant
 //!    pitch, merged where adjacent). A field whose encoding is not affine
@@ -46,7 +48,9 @@
 pub mod cache;
 mod compute;
 pub mod layout;
+mod program;
 pub mod region;
+mod sources;
 mod tasks;
 #[cfg(test)]
 mod tests;
@@ -60,7 +64,7 @@ pub use tasks::{BoundManifest, Spans};
 
 use crate::Key;
 use crate::records::Location;
-use crate::transfer::{LinkBandwidth, LinkEnd};
+use crate::transfer::{EndBandwidth, LinkBandwidth, LinkEnd};
 
 pub use crate::error::{Error, Result};
 
@@ -329,6 +333,15 @@ pub struct Request {
     /// reaches over one is [`Missing`], and a chunk the target's GPU retains
     /// already is mapped whatever is measured.
     pub links: Vec<LinkBandwidth>,
+    /// What each end sustains over all of its links at once, as the host's Transfer Server
+    /// reports it (the listing's `transfer.ends`): the copies leaving an end share its egress,
+    /// and those entering it, from any other storage, its ingress. An end none is stated for is
+    /// bounded by its links alone, as another host's ends are.
+    pub ends: Vec<EndBandwidth>,
+    /// The fixed cost of one transfer task, in nanoseconds, as the host's Storage Server timed
+    /// it (the listing's `transfer.task_ns`): the manifest's copies run as one task on each
+    /// host, which pays it once however many links it copies over.
+    pub task_ns: u64,
 }
 
 impl Request {
@@ -492,7 +505,14 @@ pub struct Manifest {
     pub fills: Vec<Fill>,
     pub missing: Vec<Missing>,
     pub links: Vec<LinkLoad>,
-    /// The digest of everything above.
+    /// The seconds the copies take: a task's fixed cost ([`Request::task_ns`]) and the time in
+    /// which every link and end carries its bytes at its measured rate, the largest of each
+    /// link's bytes over its bandwidth and each end's outgoing, incoming, and outgoing and
+    /// incoming bytes together over its egress, ingress and duplex ([`Request::ends`]); zero
+    /// when nothing is copied. No division of the blocks among their sources finishes earlier,
+    /// but by the rounding of the division to whole rows ([`sources`]).
+    pub makespan: f64,
+    /// The digest of everything above but the links and the makespan.
     pub digest: [u8; 32],
 }
 

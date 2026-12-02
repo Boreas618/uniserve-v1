@@ -372,6 +372,19 @@ pub fn list(socket: &Path, rendering: Rendering, out: &mut impl Write) -> anyhow
                 measured.bytes_per_second as f64 / 1e9
             )?;
         }
+        if let Some(cost) = transfer.task_ns {
+            writeln!(out, "task fixed cost: {:.3} ms", cost as f64 / 1e6)?;
+        }
+        for measured in &transfer.ends {
+            writeln!(
+                out,
+                "end {}: egress {:.1} GB/s, ingress {:.1} GB/s, duplex {:.1} GB/s",
+                storage_name(&measured.end),
+                measured.egress as f64 / 1e9,
+                measured.ingress as f64 / 1e9,
+                measured.duplex as f64 / 1e9
+            )?;
+        }
         for task in &transfer.tasks {
             writeln!(
                 out,

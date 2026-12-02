@@ -11,6 +11,21 @@
 //! around each READ from its post to its completion. A path's fixed cost is the least time, as
 //! the host observes it, of one copy of one page, over as many copies as the method times.
 //!
+//! Each link within the host is timed twice: first with the method's sample, which sizes the
+//! chunk the Transfer Server cuts the link's copies into at its chunk time (`--chunk-us`,
+//! `storage_config.transfer_chunk_us`), then with copies of that chunk, so that a link's rate is
+//! the rate its chunks copy at, which the Transfer Server paces the link to.
+//!
+//! What each end sustains over all of its links at once is timed the same way, with every copy
+//! of the end's links running together, each on the stream its copies take (the destination
+//! GPU's): a GPU's egress copies its storage into every other GPU that reaches it at once, its
+//! ingress has every such GPU copy into it at once (each on a stream and into storage of its own
+//! on the GPU, as the Transfer Server keeps a copy thread per link), and host storage's egress
+//! and ingress copy into and out of every GPU at once, each between the GPU and host storage on
+//! its NUMA node. The copies are timed on the host from the first submission until every stream
+//! drained, after one untimed round, and the rate is their bytes over that time. An end's duplex
+//! runs its egress copies and its ingress copies together, and counts the bytes of both.
+//!
 //! The device storage the Transfer Server's context takes on each GPU is what NVML attributes to
 //! this process once the measurement's storage is released: the contexts, their streams and the
 //! copy paths the measurement brought up. The storage the Transfer Server maps later belongs to
@@ -30,17 +45,18 @@
 //!   the RDMA transport each engine installs, as the Transfer Server's engine READs another host's
 //!   storage.
 
+use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ::storage::protocol::{ContextBytes, Link, LinkEnd};
+use ::storage::protocol::{ContextBytes, EndBandwidth, Link, LinkEnd};
 use anyhow::Context as _;
 use evoserve::kv::Transport;
 use platform::{
-    DeviceAllocation, DevicePtr, DeviceRange, Event, EventFlags, HostRegistration, Lease, Nvml,
-    PeerMapping, PrimaryContext, ShareableHandle, Stream,
+    DeviceAllocation, DevicePtr, DeviceRange, Event, EventFlags, HostRegistration, Issued, Lease,
+    Nvml, PeerMapping, PrimaryContext, ShareableHandle, Stream,
 };
 
 use super::{Calibration, Cost, LinkCost, Method, RemoteCost, RemotePath};
@@ -64,6 +80,11 @@ pub struct Arguments {
     /// The timed copies of each path, after one untimed copy.
     #[arg(long, default_value_t = 8)]
     pub samples: u32,
+    /// The wire time of one chunk the Transfer Server cuts a link's copies into, in
+    /// microseconds (`storage_config.transfer_chunk_us`): each link within the host is timed
+    /// again with copies of the chunk its first timing sizes, as the Transfer Server copies.
+    #[arg(long, default_value_t = ::storage::ServerSettings::default().transfer_chunk_us)]
+    pub chunk_us: u64,
     /// Calibrate host storage alone, without loading the CUDA driver: the Transfer Server then
     /// copies on no GPU.
     #[arg(long)]
@@ -103,6 +124,15 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
             "calibrated a link"
         );
     }
+    for measured in &calibration.ends {
+        tracing::info!(
+            end = %crate::transfer::storage_name(&measured.end),
+            egress_gigabytes_per_second = measured.egress as f64 / 1e9,
+            ingress_gigabytes_per_second = measured.ingress as f64 / 1e9,
+            duplex_gigabytes_per_second = measured.duplex as f64 / 1e9,
+            "calibrated an end over all of its links at once"
+        );
+    }
     for remote in &calibration.remote {
         tracing::info!(
             path = ?remote.path,
@@ -124,6 +154,7 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
 /// record does not hold together.
 pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
     let method = Method {
+        chunk_us: arguments.chunk_us,
         sample_bytes: arguments.sample_mib << 20,
         samples: arguments.samples,
     };
@@ -146,50 +177,24 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
         .iter()
         .map(|gpu| PrimaryContext::retain(gpu.device))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut links = vec![LinkCost {
-        link: Link {
-            source: LinkEnd::Host,
-            destination: LinkEnd::Host,
-        },
-        cost: timing.host_to_host()?,
-    }];
+
+    // First each link with the method's sample, which sizes the chunks the Transfer Server cuts
+    // its copies over the link into; then every path again with copies of those chunks, so a
+    // link's rate is the rate its chunks copy at, which the Transfer Server paces the link to.
+    let probe = {
+        let scratch = Scratch::of(&gpus, &timing)?;
+        timing.links(&gpus, &scratch)?
+    };
+    let chunk = Duration::from_micros(arguments.chunk_us);
+    let timing = timing.chunked(&probe, chunk);
+    let links;
+    let ends;
     let mut remote = Vec::new();
     {
-        let scratch: Vec<Scratch> = gpus
-            .iter()
-            .map(|gpu| Scratch::new(gpu, timing.sample))
-            .collect::<Result<_, _>>()?;
+        let scratch = Scratch::of(&gpus, &timing)?;
+        links = timing.links(&gpus, &scratch)?;
+        ends = timing.ends(&gpus, &scratch)?;
         let device = |gpu: &Gpu| LinkEnd::Device { gpu: gpu.uuid };
-        for (gpu, own) in gpus.iter().zip(&scratch) {
-            let mut timed = |source: LinkEnd, destination: LinkEnd, from: &Lease| {
-                let cost = timing.copies(&own.stream, &own.destination.lease(), from)?;
-                links.push(LinkCost {
-                    link: Link {
-                        source,
-                        destination,
-                    },
-                    cost,
-                });
-                Ok::<(), Error>(())
-            };
-            timed(device(gpu), device(gpu), &own.source.lease())?;
-            timed(LinkEnd::Host, device(gpu), &own.host.lease())?;
-            // Peer links into this GPU, on its stream: the destination's copy engine reads the
-            // source's storage over the GPUs' link.
-            for (peer, theirs) in gpus.iter().zip(&scratch) {
-                if peer.device != gpu.device && peer.readers.contains(&gpu.device) {
-                    timed(device(peer), device(gpu), &theirs.source.lease())?;
-                }
-            }
-            let outward = timing.copies(&own.stream, &own.host.lease(), &own.source.lease())?;
-            links.push(LinkCost {
-                link: Link {
-                    source: device(gpu),
-                    destination: LinkEnd::Host,
-                },
-                cost: outward,
-            });
-        }
         if arguments.fabric {
             for (gpu, own) in gpus.iter().zip(&scratch) {
                 remote.push(RemoteCost {
@@ -213,9 +218,11 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
     platform::reclaim::flush()?;
 
     let calibration = Calibration {
+        format: super::FORMAT,
         method,
         gpus: contexts,
         links,
+        ends,
         remote,
     };
     calibration.check().map_err(Error::Calibration)?;
@@ -309,7 +316,34 @@ impl Registered {
 }
 
 impl Scratch {
-    fn new(gpu: &Gpu, bytes: usize) -> Result<Self, Error> {
+    /// Each of `gpus`' scratch, large enough for every copy `timing` makes of the GPU's storage
+    /// and of host storage on its NUMA node.
+    fn of(gpus: &Gpus, timing: &Timing) -> Result<Vec<Self>, Error> {
+        gpus.iter()
+            .map(|gpu| {
+                let device = LinkEnd::Device { gpu: gpu.uuid };
+                let largest = |touches: &dyn Fn(&Link) -> bool| {
+                    timing
+                        .sizes
+                        .iter()
+                        .filter(|(link, _)| touches(link))
+                        .map(|(_, bytes)| *bytes)
+                        .max()
+                        .unwrap_or(0)
+                        .max(timing.sample)
+                };
+                let bytes = largest(&|link| link.source == device || link.destination == device);
+                let host = largest(&|link| {
+                    (link.source == LinkEnd::Host && link.destination == device)
+                        || (link.source == device && link.destination == LinkEnd::Host)
+                });
+                Self::new(gpu, bytes, host)
+            })
+            .collect()
+    }
+
+    /// `gpu`'s scratch: two device allocations of `bytes` and a host buffer of `host_bytes`.
+    fn new(gpu: &Gpu, bytes: usize, host_bytes: usize) -> Result<Self, Error> {
         let stream = Stream::new(gpu.device)?;
         let source = Arc::new(DeviceAllocation::exportable(
             gpu.device,
@@ -321,10 +355,10 @@ impl Scratch {
             bytes,
             &gpu.readers,
         )?);
-        let map = HostMap::new(&host_buffer(gpu.numa_node, bytes)?, bytes, true)?;
+        let map = HostMap::new(&host_buffer(gpu.numa_node, host_bytes)?, host_bytes, true)?;
         // SAFETY: `map` maps the range until after the registration drops.
         let registration =
-            unsafe { HostRegistration::new(gpu.device, map.address() as *mut u8, bytes) }?;
+            unsafe { HostRegistration::new(gpu.device, map.address() as *mut u8, host_bytes) }?;
         Ok(Self {
             stream,
             source,
@@ -332,19 +366,23 @@ impl Scratch {
             host: Arc::new(Registered {
                 registration,
                 _map: map,
-                bytes,
+                bytes: host_bytes,
             }),
         })
     }
 }
 
-/// How each path is timed: the method's sample and copies, and the host's page.
+/// How each path is timed: the method's sample and copies, the host's page, and the bytes of
+/// the copies of each link within the host once its chunks are sized.
 struct Timing {
     method: Method,
-    /// The bytes of one timed copy.
+    /// The bytes of one timed copy of a path no chunk size states.
     sample: usize,
     /// The bytes of the copy a fixed cost is timed by.
     page: usize,
+    /// The bytes of one timed copy over each link within the host: the chunk the Transfer
+    /// Server cuts the link's copies into; empty before the links' first timing.
+    sizes: BTreeMap<Link, usize>,
 }
 
 impl Timing {
@@ -364,7 +402,86 @@ impl Timing {
             method,
             sample,
             page,
+            sizes: BTreeMap::new(),
         })
+    }
+
+    /// This timing with each link of `probe` timed by copies of the chunk the Transfer Server
+    /// cuts its copies over the link into, at `chunk` wire time ([`super::Sizing`]).
+    fn chunked(&self, probe: &[LinkCost], chunk: Duration) -> Self {
+        let page = self.page as u64;
+        let sizes = probe
+            .iter()
+            .map(|measured| {
+                let asynchronous = measured.link.source != LinkEnd::Host
+                    || measured.link.destination != LinkEnd::Host;
+                let bytes = super::Sizing::of(measured.cost, chunk, page, asynchronous).bytes;
+                (
+                    measured.link.clone(),
+                    usize::try_from(bytes).unwrap_or(usize::MAX),
+                )
+            })
+            .collect();
+        Self {
+            method: self.method,
+            sample: self.sample,
+            page: self.page,
+            sizes,
+        }
+    }
+
+    /// The bytes of one timed copy from `source` to `destination`.
+    fn bytes(&self, source: &LinkEnd, destination: &LinkEnd) -> usize {
+        let link = Link {
+            source: source.clone(),
+            destination: destination.clone(),
+        };
+        self.sizes.get(&link).copied().unwrap_or(self.sample)
+    }
+
+    /// Each link within the host and its cost: host storage to itself, and for each GPU its
+    /// own storage, host storage into it, every GPU whose copy engines it reaches into it, and
+    /// it into host storage.
+    fn links(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<LinkCost>, Error> {
+        let mut links = vec![LinkCost {
+            link: Link {
+                source: LinkEnd::Host,
+                destination: LinkEnd::Host,
+            },
+            cost: self.host_to_host(self.bytes(&LinkEnd::Host, &LinkEnd::Host))?,
+        }];
+        let device = |gpu: &Gpu| LinkEnd::Device { gpu: gpu.uuid };
+        for (gpu, own) in gpus.iter().zip(scratch) {
+            let mut timed = |source: LinkEnd, destination: LinkEnd, to: &Lease, from: &Lease| {
+                let bytes = self.bytes(&source, &destination);
+                let cost = self.copies(&own.stream, to, from, bytes)?;
+                links.push(LinkCost {
+                    link: Link {
+                        source,
+                        destination,
+                    },
+                    cost,
+                });
+                Ok::<(), Error>(())
+            };
+            let into = own.destination.lease();
+            timed(device(gpu), device(gpu), &into, &own.source.lease())?;
+            timed(LinkEnd::Host, device(gpu), &into, &own.host.lease())?;
+            // Peer links into this GPU, on its stream: the destination's copy engine reads the
+            // source's storage over the GPUs' link.
+            for (peer, theirs) in gpus.iter().zip(scratch) {
+                if peer.device != gpu.device && peer.readers.contains(&gpu.device) {
+                    timed(device(peer), device(gpu), &into, &theirs.source.lease())?;
+                }
+            }
+            timed(
+                device(gpu),
+                LinkEnd::Host,
+                &own.host.lease(),
+                &own.source.lease(),
+            )?;
+        }
+        Ok(links)
     }
 
     /// The least of `samples` timings of `copy`, which returns how long it took.
@@ -376,20 +493,25 @@ impl Timing {
         Ok(least)
     }
 
-    /// The cost of copies from `source` to `destination` on `stream`: the sample copied once,
-    /// then its timed copies between two timing events; and the least time of one page's copy,
-    /// from its submission until a blocking event recorded after it completed.
+    /// The cost of copies of `bytes` from `source` to `destination` on `stream`: one copied
+    /// once, then the method's timed copies between two timing events; and the least time of
+    /// one page's copy, from its submission until a blocking event recorded after it completed.
     ///
-    /// Both leases lend at least the sample's bytes. The copies' leases are gathered in one
-    /// [`Issued`] and returned after the timings, so no point is recorded between the timing
-    /// events.
-    fn copies(&self, stream: &Stream, destination: &Lease, source: &Lease) -> Result<Cost, Error> {
+    /// Both leases lend at least `bytes`. The copies' leases are gathered in one [`Issued`] and
+    /// returned after the timings, so no point is recorded between the timing events.
+    fn copies(
+        &self,
+        stream: &Stream,
+        destination: &Lease,
+        source: &Lease,
+        bytes: usize,
+    ) -> Result<Cost, Error> {
         let timing = EventFlags {
             timing: true,
             ..EventFlags::default()
         };
         let (start, end) = (Event::new(timing), Event::new(timing));
-        let sample = self.sample as u64;
+        let sample = bytes as u64;
         let (to, from) = (destination.slice(0, sample)?, source.slice(0, sample)?);
         let mut issued = platform::copy(&to, &from, stream)?;
         start.record(stream)?;
@@ -399,7 +521,7 @@ impl Timing {
         end.record(stream)?;
         end.synchronize()?;
         let seconds = f64::from(start.elapsed_ms(&end)?) / 1e3;
-        let bytes_per_second = self.rate(seconds)?;
+        let bytes_per_second = self.rate(seconds, bytes)?;
 
         let completion = Event::new(EventFlags {
             blocking: true,
@@ -419,10 +541,171 @@ impl Timing {
         Ok(cost(bytes_per_second, overhead))
     }
 
-    /// The cost of the CPU's copies between two host buffers.
-    fn host_to_host(&self) -> Result<Cost, Error> {
-        let source = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
-        let destination = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
+    /// What each end of the host sustains over all of its links at once ([`EndBandwidth`]): host
+    /// storage's egress into and ingress from every GPU of `gpus`, and each GPU's egress into
+    /// every other GPU that reaches it and ingress from every GPU it reaches; and each end's
+    /// duplex, both sets of copies at once; none without GPUs.
+    fn ends(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<EndBandwidth>, Error> {
+        let mut ends = Vec::new();
+        if gpus.is_empty() {
+            return Ok(ends);
+        }
+        // Host storage: each GPU's copies on its own stream, from and into the host buffer on
+        // its NUMA node.
+        let device = |gpu: &Gpu| LinkEnd::Device { gpu: gpu.uuid };
+        let into: Vec<Concurrent<'_>> = gpus
+            .iter()
+            .zip(scratch)
+            .map(|(gpu, own)| Concurrent {
+                stream: &own.stream,
+                destination: own.destination.lease(),
+                source: own.host.lease(),
+                bytes: self.bytes(&LinkEnd::Host, &device(gpu)),
+            })
+            .collect();
+        // The copies out of each GPU run on a second stream of it, so that both directions
+        // run at once in the duplex timing.
+        let backs = gpus
+            .iter()
+            .map(|gpu| Stream::new(gpu.device))
+            .collect::<Result<Vec<_>, _>>()?;
+        let out: Vec<Concurrent<'_>> = gpus
+            .iter()
+            .zip(scratch)
+            .zip(&backs)
+            .map(|((gpu, own), back)| Concurrent {
+                stream: back,
+                destination: own.host.lease(),
+                source: own.source.lease(),
+                bytes: self.bytes(&device(gpu), &LinkEnd::Host),
+            })
+            .collect();
+        let both: Vec<Concurrent<'_>> = into.iter().chain(&out).cloned().collect();
+        ends.push(EndBandwidth {
+            end: LinkEnd::Host,
+            egress: self.concurrent(&into)?,
+            ingress: self.concurrent(&out)?,
+            duplex: self.concurrent(&both)?,
+        });
+
+        for (gpu, own) in gpus.iter().zip(scratch) {
+            // The GPUs whose copy engines read this GPU's storage, and those whose storage
+            // this GPU's copy engines read: the peer links leaving and entering it.
+            let receivers: Vec<(&Gpu, &Scratch)> = gpus
+                .iter()
+                .zip(scratch)
+                .filter(|(peer, _)| peer.device != gpu.device && gpu.readers.contains(&peer.device))
+                .collect();
+            let senders: Vec<(&Gpu, &Scratch)> = gpus
+                .iter()
+                .zip(scratch)
+                .filter(|(peer, _)| peer.device != gpu.device && peer.readers.contains(&gpu.device))
+                .collect();
+            if receivers.is_empty() && senders.is_empty() {
+                continue;
+            }
+            if receivers.is_empty() || senders.is_empty() {
+                return Err(Error::Calibration(format!(
+                    "{} reaches its peers in one direction only",
+                    platform::DeviceUuid(gpu.uuid)
+                )));
+            }
+            let leaving: Vec<Concurrent<'_>> = receivers
+                .iter()
+                .map(|(peer, theirs)| Concurrent {
+                    stream: &theirs.stream,
+                    destination: theirs.destination.lease(),
+                    source: own.source.lease(),
+                    bytes: self.bytes(&device(gpu), &device(peer)),
+                })
+                .collect();
+            // Each sender copies on a stream and into storage of its own on this GPU.
+            let mut lanes = Vec::with_capacity(senders.len());
+            for (peer, _) in &senders {
+                let bytes = self.bytes(&device(peer), &device(gpu));
+                lanes.push((
+                    Stream::new(gpu.device)?,
+                    Arc::new(DeviceAllocation::exportable(
+                        gpu.device,
+                        bytes,
+                        &gpu.readers,
+                    )?),
+                    bytes,
+                ));
+            }
+            let entering: Vec<Concurrent<'_>> = senders
+                .iter()
+                .zip(&lanes)
+                .map(|((_, theirs), (stream, destination, bytes))| Concurrent {
+                    stream,
+                    destination: destination.lease(),
+                    source: theirs.source.lease(),
+                    bytes: *bytes,
+                })
+                .collect();
+            let both: Vec<Concurrent<'_>> = leaving.iter().chain(&entering).cloned().collect();
+            ends.push(EndBandwidth {
+                end: LinkEnd::Device { gpu: gpu.uuid },
+                egress: self.concurrent(&leaving)?,
+                ingress: self.concurrent(&entering)?,
+                duplex: self.concurrent(&both)?,
+            });
+        }
+        Ok(ends)
+    }
+
+    /// The rate of `copies` run at once, each copying its bytes on its stream: one untimed
+    /// round, then the method's timed copies of every stream submitted in turn, timed on the
+    /// host until every stream drained, their bytes over that time.
+    ///
+    /// Each copy's leases are gathered per stream in one [`Issued`], which the drain waits for,
+    /// so the timed stretch records no point between submissions.
+    fn concurrent(&self, copies: &[Concurrent<'_>]) -> Result<u64, Error> {
+        let slices = copies
+            .iter()
+            .map(|copy| {
+                let bytes = copy.bytes as u64;
+                Ok((
+                    copy.stream,
+                    copy.destination.slice(0, bytes)?,
+                    copy.source.slice(0, bytes)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Error>>()?;
+        // One round of every copy, each joined into its stream's issued work, and the drain of
+        // every stream that work was issued on.
+        let round = |rounds: u32| -> Result<(), Error> {
+            let mut issued: Vec<Issued> = Vec::new();
+            for _ in 0..rounds {
+                for (stream, to, from) in &slices {
+                    let copy = platform::copy(to, from, stream)?;
+                    match issued
+                        .iter_mut()
+                        .find(|work| work.stream().raw() == stream.raw())
+                    {
+                        Some(work) => work.join(copy)?,
+                        None => issued.push(copy),
+                    }
+                }
+            }
+            for work in issued {
+                work.wait()?;
+            }
+            Ok(())
+        };
+        round(1)?;
+        let started = Instant::now();
+        round(self.method.samples)?;
+        let seconds = started.elapsed().as_secs_f64();
+        let bytes: usize = copies.iter().map(|copy| copy.bytes).sum();
+        self.rate(seconds, bytes)
+    }
+
+    /// The cost of the CPU's copies of `bytes` between two host buffers.
+    fn host_to_host(&self, bytes: usize) -> Result<Cost, Error> {
+        let sample = bytes.max(self.page);
+        let source = HostMap::new(&host_buffer(None, sample)?, sample, true)?;
+        let destination = HostMap::new(&host_buffer(None, sample)?, sample, true)?;
         let copy = |bytes: usize| {
             let started = Instant::now();
             // SAFETY: two distinct mappings of the sample's bytes this function holds.
@@ -436,12 +719,12 @@ impl Timing {
             started.elapsed()
         };
         // The untimed copy faults both buffers' pages in.
-        copy(self.sample);
+        copy(sample);
         let started = Instant::now();
         for _ in 0..self.method.samples {
-            copy(self.sample);
+            copy(sample);
         }
-        let bytes_per_second = self.rate(started.elapsed().as_secs_f64())?;
+        let bytes_per_second = self.rate(started.elapsed().as_secs_f64(), sample)?;
         let overhead = self.least(|| Ok(copy(self.page)))?;
         Ok(cost(bytes_per_second, overhead))
     }
@@ -477,7 +760,12 @@ impl Timing {
             // SAFETY: the import maps its bytes until its last handle drops, which the lease
             // shares.
             let imported = unsafe { Lease::new(Arc::clone(&import), range) };
-            let cost = self.copies(&own.stream, &own.destination.lease(), &imported)?;
+            let cost = self.copies(
+                &own.stream,
+                &own.destination.lease(),
+                &imported,
+                self.sample,
+            )?;
             slowest = Some(match slowest {
                 Some(slowest) => Cost {
                     bytes_per_second: slowest.bytes_per_second.min(cost.bytes_per_second),
@@ -556,7 +844,7 @@ impl Timing {
             for _ in 0..self.method.samples {
                 elapsed += read(self.sample)?;
             }
-            let bytes_per_second = self.rate(elapsed.as_secs_f64())?;
+            let bytes_per_second = self.rate(elapsed.as_secs_f64(), self.sample)?;
             let overhead = self.least(|| read(self.page))?;
             costs.push(RemoteCost {
                 path,
@@ -567,15 +855,26 @@ impl Timing {
         Ok(costs)
     }
 
-    fn rate(&self, seconds: f64) -> Result<u64, Error> {
+    /// The rate of the method's timed copies of `bytes` each, which took `seconds`.
+    fn rate(&self, seconds: f64, bytes: usize) -> Result<u64, Error> {
         if seconds <= 0.0 {
             return Err(Error::Calibration(
                 "step timed copies that took no measurable time: time larger samples".into(),
             ));
         }
-        let bytes = self.method.sample_bytes as f64 * f64::from(self.method.samples);
+        let bytes = bytes as f64 * f64::from(self.method.samples);
         Ok((bytes / seconds) as u64)
     }
+}
+
+/// One copy of a concurrent timing: the stream it runs on, the leases of its destination and
+/// source, each lending at least its bytes, and its bytes.
+#[derive(Clone)]
+struct Concurrent<'a> {
+    stream: &'a Stream,
+    destination: Lease,
+    source: Lease,
+    bytes: usize,
 }
 
 /// A cost of `bytes_per_second` and a fixed cost of `overhead`.

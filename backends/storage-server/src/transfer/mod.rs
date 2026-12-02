@@ -118,8 +118,8 @@ use platform::{DeviceId, PhysicalAllocation};
 use rustix::event::{PollFd, PollFlags, poll};
 
 pub use calibration::Calibration;
-pub use contexts::{IDLE_GRACE, RDMA_IDLE_GRACE};
 use contexts::{Contexts, GpuContext, Hold, Reservation, Reservations};
+pub use contexts::{IDLE_GRACE, RDMA_IDLE_GRACE};
 use devices::Gpus;
 use network::{Direction, Exposure, Inbound, Leases, Network};
 use staging::Staging;
@@ -298,6 +298,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
     };
     let measured = Request::Measured {
         links: calibration.bandwidths(),
+        ends: calibration.ends.clone(),
         contexts: calibration.gpus.clone(),
     };
     server.send(&mut client, &measured)?;
@@ -346,6 +347,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
         if !links.is_empty() {
             let measured = Request::Measured {
                 links,
+                ends: Vec::new(),
                 contexts: Vec::new(),
             };
             server.send(&mut client, &measured)?;

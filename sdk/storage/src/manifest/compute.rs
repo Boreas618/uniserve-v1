@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use super::layout::{Encoding, Field, Logical, Piece, Segment};
 use super::region::{Span, atoms, volume};
+use super::sources::{Demand, Pair, Rates};
 use super::{
     Binding, Conversion, ConversionField, Copy, Endpoint, Error, Fill, Gpu, LinkLoad, Manifest,
     Mapping, Missing, Reason, Request, Result, Side, Space, Staging,
@@ -76,6 +77,7 @@ enum Form {
 }
 
 /// A block of a target field's region and the sources that hold it.
+#[derive(Clone)]
 struct Cell {
     target: FieldRef,
     form: Form,
@@ -87,6 +89,7 @@ struct Cell {
     chosen: Option<(FieldRef, Form)>,
 }
 
+#[derive(Clone)]
 enum Block {
     /// The logical box `logical` of the field's tensor.
     Region(Vec<Span>),
@@ -104,8 +107,8 @@ struct Context<'r> {
     groups: HashMap<(Side, u32), HashMap<&'r str, Vec<FieldRef>>>,
     /// Source regions by GPU, retained allocation, byte offset and length.
     chunks: HashMap<(LinkEnd, Key, u64, u64), SourceChunk>,
-    /// Each measured link's bandwidth in bytes per second.
-    bandwidth: HashMap<(LinkEnd, LinkEnd), f64>,
+    /// The measured links and ends.
+    rates: Rates,
 }
 
 impl<'r> Context<'r> {
@@ -182,22 +185,42 @@ impl<'r> Context<'r> {
         // Host links retain their exact endpoint. GPU UUIDs name one
         // physical allocation across hosts, whether reached by fabric or
         // READ; the Transfer Server uses fabric when available.
-        let mut bandwidth: HashMap<(LinkEnd, LinkEnd), f64> = HashMap::new();
+        let physical = |end: &LinkEnd| match end {
+            LinkEnd::Remote { gpu: Some(gpu), .. } => LinkEnd::Device { gpu: *gpu },
+            end => end.clone(),
+        };
+        let mut rates = Rates {
+            links: HashMap::new(),
+            egress: HashMap::new(),
+            ingress: HashMap::new(),
+            duplex: HashMap::new(),
+        };
         for measured in &request.links {
-            let source = match &measured.link.source {
-                LinkEnd::Remote { gpu: Some(gpu), .. } => LinkEnd::Device { gpu: *gpu },
-                source => source.clone(),
-            };
-            let pair = (source, measured.link.destination.clone());
-            let entry = bandwidth.entry(pair).or_default();
+            let pair = (
+                physical(&measured.link.source),
+                measured.link.destination.clone(),
+            );
+            let entry = rates.links.entry(pair).or_default();
             *entry = entry.max(measured.bytes_per_second as f64);
+        }
+        for measured in &request.ends {
+            let end = physical(&measured.end);
+            if measured.egress > 0 {
+                rates.egress.insert(end.clone(), measured.egress as f64);
+            }
+            if measured.ingress > 0 {
+                rates.ingress.insert(end.clone(), measured.ingress as f64);
+            }
+            if measured.duplex > 0 {
+                rates.duplex.insert(end, measured.duplex as f64);
+            }
         }
         Ok(Self {
             request,
             sources,
             groups,
             chunks,
-            bandwidth,
+            rates,
         })
     }
 
@@ -306,28 +329,6 @@ impl<'r> Context<'r> {
         }
     }
 
-    /// The bandwidth of the link `pair` when one is measured: the links a manifest copies over.
-    fn measured(&self, pair: &(LinkEnd, LinkEnd)) -> Option<f64> {
-        self.bandwidth
-            .get(pair)
-            .copied()
-            .filter(|bandwidth| *bandwidth > 0.0)
-    }
-
-    /// The available route follows the Transfer Server: a remote GPU can
-    /// use the fabric or READ, while remote host storage requires READ.
-    fn bandwidth(&self, pair: &(LinkEnd, LinkEnd)) -> Result<f64> {
-        let bandwidth = self.bandwidth.get(pair).copied().unwrap_or(0.0);
-        if bandwidth > 0.0 {
-            Ok(bandwidth)
-        } else {
-            Err(Error::Manifest(format!(
-                "no bandwidth is measured from {:?} to {:?}",
-                pair.0, pair.1
-            )))
-        }
-    }
-
     /// The bytes of target rank `rank`'s regions that the source ranks on
     /// GPU `gpu` hold.
     fn local_bytes(&self, rank: usize, gpu: Gpu) -> u64 {
@@ -391,7 +392,8 @@ impl<'r> Context<'r> {
                             continue;
                         }
                         let Some(bandwidth) = self
-                            .bandwidth
+                            .rates
+                            .links
                             .get(&(end.clone(), receiver.clone()))
                             .filter(|bandwidth| **bandwidth > 0.0)
                         else {
@@ -623,7 +625,13 @@ impl<'c, 'r> Draft<'c, 'r> {
         for rank in 0..self.context.target_rank_count() {
             self.rank(rank as u32)?;
         }
-        let links = self.choose_sources()?;
+        let (links, transfer) = self.choose_sources()?;
+        // The copies run as one task, whose fixed cost precedes its bandwidth's time.
+        let makespan = if links.is_empty() {
+            0.0
+        } else {
+            self.context.request.task_ns as f64 / 1e9 + transfer
+        };
         let copies = self.copies()?;
         let stagings = std::mem::take(&mut self.stagings);
         Ok(Manifest {
@@ -637,6 +645,7 @@ impl<'c, 'r> Draft<'c, 'r> {
             fills: merge_fills(self.fills),
             missing: self.missing,
             links,
+            makespan,
             digest: [0; 32],
         })
     }
@@ -1108,54 +1117,103 @@ impl<'c, 'r> Draft<'c, 'r> {
         }
     }
 
-    /// Choose every block's source, largest first, minimizing the latest
-    /// link completion; returns the links' loads.
-    fn choose_sources(&mut self) -> Result<Vec<LinkLoad>> {
-        let context = self.context;
-        let mut order: Vec<usize> = (0..self.cells.len()).collect();
-        order.sort_by_key(|&index| std::cmp::Reverse(self.cells[index].bytes));
-        let mut loads = BTreeMap::new();
-        let mut gathered = BTreeSet::new();
-        let mut busiest = 0.0_f64;
-        for index in order {
-            let cell = &self.cells[index];
-            let mut best = None;
-            'candidates: for &(source, form) in &cell.candidates {
-                let traffic = self.traffic(cell, source, form, &gathered)?;
-                let mut finish = 0.0_f64;
-                for (pair, bytes) in &traffic {
-                    // A source over a link no one measured is one the Transfer Server cannot
-                    // copy from: it copies by its calibration alone.
-                    let Some(bandwidth) = context.measured(pair) else {
-                        continue 'candidates;
-                    };
-                    let load = loads.get(pair).copied().unwrap_or(0);
-                    finish = finish.max((load + bytes) as f64 / bandwidth);
-                }
-                let score = (busiest.max(finish), finish);
-                if best.as_ref().is_none_or(|(current, _, _)| score < *current) {
-                    best = Some((score, (source, form), traffic));
-                }
+    /// Choose every block's source so that the copies finish earliest, and return the links'
+    /// loads and the makespan ([`super::sources`]).
+    ///
+    /// The encoded groups that blocks no affine source holds need are gathered first
+    /// ([`Draft::gather`]): a gather moves its whole group, a cost no division shares. Every
+    /// block that several sources hold over distinct links is then divided among them: blocks of
+    /// one set of links merge into one demand, the solve divides each demand among its links,
+    /// and each link's share takes the demand's blocks in order, cutting a block at the row where
+    /// the share ends ([`Draft::apportion`]). A block one source holds, or one whose reading
+    /// would cross several links even cut to one element, takes its first source.
+    fn choose_sources(&mut self) -> Result<(Vec<LinkLoad>, f64)> {
+        self.reachable()?;
+        let gathers = self.gather();
+        self.refine()?;
+
+        // The bytes no division moves: gathers and blocks read whole.
+        let mut fixed: BTreeMap<Pair, u64> = BTreeMap::new();
+        for gather in &gathers {
+            for (pair, bytes) in self.gather_traffic(gather)? {
+                *fixed.entry(pair).or_default() += bytes;
             }
-            let Some(((latest, _), chosen, traffic)) = best else {
-                // No source the target reaches over a measured link holds the block: the
-                // target loads it.
-                self.unreached(index);
+        }
+        // The link each candidate of a divisible block reads over, by block; `None` for a
+        // block read whole from its first source.
+        let mut routes: Vec<Option<Vec<Pair>>> = Vec::with_capacity(self.cells.len());
+        let mut classes: BTreeMap<Vec<Pair>, Vec<usize>> = BTreeMap::new();
+        for index in 0..self.cells.len() {
+            let cell = &self.cells[index];
+            let traffic = cell
+                .candidates
+                .iter()
+                .map(|&(source, form)| self.traffic(cell, source, form))
+                .collect::<Result<Vec<_>>>()?;
+            let single: Option<Vec<Pair>> = traffic
+                .iter()
+                .map(
+                    |traffic| match traffic.keys().collect::<Vec<_>>().as_slice() {
+                        [pair] => Some((*pair).clone()),
+                        _ => None,
+                    },
+                )
+                .collect();
+            let mut set = single.clone().unwrap_or_default();
+            set.sort();
+            set.dedup();
+            if set.len() > 1 {
+                classes.entry(set).or_default().push(index);
+                routes.push(single);
+            } else {
+                for (pair, bytes) in traffic.into_iter().next().unwrap_or_default() {
+                    *fixed.entry(pair).or_default() += bytes;
+                }
+                self.cells[index].chosen = self.cells[index].candidates.first().copied();
+                routes.push(None);
+            }
+        }
+
+        // The fixed loads, each a demand of one link, then the divisible classes.
+        let mut demands: Vec<Demand> = fixed
+            .iter()
+            .map(|(pair, &bytes)| Demand {
+                bytes: bytes as f64,
+                pairs: vec![pair.clone()],
+            })
+            .collect();
+        for (pairs, members) in &classes {
+            demands.push(Demand {
+                bytes: members
+                    .iter()
+                    .map(|&index| self.cells[index].bytes as f64)
+                    .sum(),
+                pairs: pairs.clone(),
+            });
+        }
+        let division = self.context.rates.divide(&demands)?;
+        for ((pairs, members), shares) in classes.iter().zip(&division[fixed.len()..]) {
+            let quotas: Vec<(Pair, f64)> =
+                pairs.iter().cloned().zip(shares.iter().copied()).collect();
+            self.apportion(members, quotas, &mut routes)?;
+        }
+
+        // The loads of the blocks as cut and chosen.
+        let mut loads = fixed;
+        for (index, route) in routes.iter().enumerate() {
+            let cell = &self.cells[index];
+            let (Some(_), Some((source, form))) = (route, cell.chosen) else {
                 continue;
             };
-            busiest = latest;
-            for (pair, bytes) in traffic {
-                *loads.entry(pair).or_insert(0) += bytes;
+            for (pair, bytes) in self.traffic(cell, source, form)? {
+                *loads.entry(pair).or_default() += bytes;
             }
-            if let Some(group) = self.gathering(cell, chosen.0, chosen.1) {
-                gathered.insert(group);
-            }
-            self.cells[index].chosen = Some(chosen);
         }
-        loads
+        let makespan = self.context.rates.makespan(&loads)?;
+        let links = loads
             .into_iter()
             .map(|(pair, bytes)| {
-                let bandwidth = context.bandwidth(&pair)?;
+                let bandwidth = self.context.rates.link(&pair)?;
                 let (source, target) = pair;
                 Ok(LinkLoad {
                     seconds: bytes as f64 / bandwidth,
@@ -1164,39 +1222,316 @@ impl<'c, 'r> Draft<'c, 'r> {
                     bytes,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?;
+        Ok((links, makespan))
     }
 
-    /// Report the block of cell `index` as missing, no source being reachable: its logical box,
-    /// or the whole field of an encoded block copied as its bytes.
-    fn unreached(&mut self, index: usize) {
-        let cell = &self.cells[index];
-        let field = self.context.field(Side::Target, cell.target);
-        let boxes = match &cell.what {
-            Block::Region(logical) => vec![logical.clone()],
-            Block::Bytes(_) => product_spans(&field.logical),
+    /// Drop every candidate whose reading of its block, or the gather it needs, crosses a link
+    /// the request states no bandwidth for: the Transfer Server cannot copy over it. A block
+    /// left with no candidate is [`Missing`] as [`Reason::Unreachable`], its logical box (an
+    /// encoded block copied as its bytes, its field's boxes).
+    fn reachable(&mut self) -> Result<()> {
+        let stated = |traffic: &BTreeMap<Pair, u64>| {
+            traffic.keys().all(|pair| {
+                self.context
+                    .rates
+                    .links
+                    .get(pair)
+                    .is_some_and(|rate| *rate > 0.0)
+            })
         };
-        for logical in boxes {
-            self.missing.push(Missing {
-                rank: cell.target.rank,
-                storage: cell.target.storage,
-                tensor: field.tensor.clone(),
-                logical,
-                reason: Reason::Unreachable,
-            });
+        let mut kept = Vec::with_capacity(self.cells.len());
+        let mut unreached = Vec::new();
+        for cell in &self.cells {
+            let mut candidates = Candidates::new();
+            for &(source, form) in &cell.candidates {
+                let gather = match self.gathering(cell, source, form) {
+                    Some(gather) => self.gather_traffic(&gather)?,
+                    None => BTreeMap::new(),
+                };
+                if stated(&self.traffic(cell, source, form)?) && stated(&gather) {
+                    candidates.push((source, form));
+                }
+            }
+            if candidates.is_empty() {
+                unreached.push(cell.clone());
+            } else {
+                let mut cell = cell.clone();
+                cell.candidates = candidates;
+                kept.push(cell);
+            }
+        }
+        for cell in unreached {
+            let field = self.context.field(Side::Target, cell.target);
+            let boxes = match &cell.what {
+                Block::Region(logical) => vec![logical.clone()],
+                Block::Bytes(_) => product_spans(&field.logical),
+            };
+            for logical in boxes {
+                self.missing.push(Missing {
+                    rank: cell.target.rank,
+                    storage: cell.target.storage,
+                    tensor: field.tensor.clone(),
+                    logical,
+                    reason: Reason::Unreachable,
+                });
+            }
+        }
+        self.cells = kept;
+        Ok(())
+    }
+
+    /// Give the blocks `members` of one class (indices of cells) to its links by `quotas`, each
+    /// link's bytes: the blocks fill one link's quota after another, smallest quota first, a
+    /// block cut at the row nearest where a quota ends, so each cut moves less than a row from
+    /// the solve's division. A link whose quota holds less than one row of the class's blocks
+    /// takes none: copying that row would open a link the division barely uses, and its bytes
+    /// go to the links that carry the division. The last, largest, link takes what rounding
+    /// leaves, so rounding never opens a link. `routes` states each block's candidates' links,
+    /// and grows by the pieces cut off.
+    fn apportion(
+        &mut self,
+        members: &[usize],
+        quotas: Vec<(Pair, f64)>,
+        routes: &mut Vec<Option<Vec<Pair>>>,
+    ) -> Result<()> {
+        let row = members
+            .iter()
+            .map(|&member| self.rows(&self.cells[member]).1)
+            .min()
+            .unwrap_or(1) as f64;
+        let mut quotas: Vec<(Pair, f64)> = quotas
+            .into_iter()
+            .filter(|(_, bytes)| *bytes > 0.0)
+            .collect();
+        quotas.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let Some(largest) = quotas.last().cloned() else {
+            return Err(Error::Manifest(
+                "the solve gave a class's blocks no link".into(),
+            ));
+        };
+        quotas.retain(|(_, bytes)| *bytes >= row);
+        if quotas.is_empty() {
+            quotas.push(largest);
+        }
+        let mut current = 0;
+        for &member in members {
+            let mut index = member;
+            loop {
+                let last = current + 1 == quotas.len();
+                let (count, row) = self.rows(&self.cells[index]);
+                // The rows of this block the current link's quota still holds.
+                let rows = if last {
+                    count
+                } else {
+                    ((quotas[current].1 / row as f64).round().max(0.0) as u64).min(count)
+                };
+                if rows == 0 {
+                    current += 1;
+                    continue;
+                }
+                let route = routes[index].clone();
+                let pair = &quotas[current].0;
+                let candidate = route
+                    .as_ref()
+                    .and_then(|pairs| pairs.iter().position(|route| route == pair))
+                    .map(|position| self.cells[index].candidates[position])
+                    .ok_or_else(|| Error::Manifest("a block's share has no source".into()))?;
+                if rows == count {
+                    self.cells[index].chosen = Some(candidate);
+                    quotas[current].1 -= self.cells[index].bytes as f64;
+                    break;
+                }
+                let (mut head, tail) = self.cut(&self.cells[index], rows);
+                head.chosen = Some(candidate);
+                quotas[current].1 -= head.bytes as f64;
+                self.cells[index] = head;
+                self.cells.push(tail);
+                routes.push(route);
+                index = self.cells.len() - 1;
+                current += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// The rows a block is cut at: the count and bytes of the indices of its outermost
+    /// dimension that holds more than one, or of the elements of an encoded field's bytes. A
+    /// block of one element is one row.
+    fn rows(&self, cell: &Cell) -> (u64, u64) {
+        match &cell.what {
+            Block::Region(logical) => logical
+                .iter()
+                .find(|span| span.count > 1)
+                .map_or((1, cell.bytes), |span| {
+                    (span.count, cell.bytes / span.count)
+                }),
+            Block::Bytes(range) => {
+                let element = self.context.field(Side::Target, cell.target).element;
+                let length = range.end - range.start;
+                if element > 0 && length.is_multiple_of(element) {
+                    (length / element, element)
+                } else {
+                    (length, 1)
+                }
+            }
         }
     }
 
-    /// Charge each retained chunk's actual storage link. A logical field
-    /// may span device pages, offloaded host pages, and remote pages; its
-    /// rank's execution GPU does not determine where those bytes reside.
-    fn traffic(
-        &self,
-        cell: &Cell,
-        source: FieldRef,
-        form: Form,
-        gathered: &BTreeSet<Gather>,
-    ) -> Result<BTreeMap<(LinkEnd, LinkEnd), u64>> {
+    /// `cell` cut after its first `rows` rows ([`Draft::rows`]): the block of those rows and
+    /// the block of the rest, with the same sources.
+    fn cut(&self, cell: &Cell, rows: u64) -> (Cell, Cell) {
+        let (count, row) = self.rows(cell);
+        let (mut head, mut tail) = (cell.clone(), cell.clone());
+        match &cell.what {
+            Block::Region(logical) => {
+                if let Some(dim) = logical.iter().position(|span| span.count > 1) {
+                    let mut first = logical.clone();
+                    let mut rest = logical.clone();
+                    first[dim] = logical[dim].narrow(0, rows);
+                    rest[dim] = logical[dim].narrow(rows, count - rows);
+                    head.what = Block::Region(first);
+                    tail.what = Block::Region(rest);
+                }
+            }
+            Block::Bytes(range) => {
+                let middle = range.start + rows * row;
+                head.what = Block::Bytes(range.start..middle);
+                tail.what = Block::Bytes(middle..range.end);
+            }
+        }
+        head.bytes = rows * row;
+        tail.bytes = cell.bytes - head.bytes;
+        (head, tail)
+    }
+
+    /// Cut every block that several sources hold until reading it from each of them crosses
+    /// one link: a source or target storage whose chunks lie at several places (some on a GPU,
+    /// some in host storage) reads a block over as many links, which no one share of the solve
+    /// states. Halving at rows finds the places' bounds; a block of one element stays whole.
+    fn refine(&mut self) -> Result<()> {
+        let cells = std::mem::take(&mut self.cells);
+        for cell in cells {
+            self.refine_cell(cell)?;
+        }
+        Ok(())
+    }
+
+    fn refine_cell(&mut self, cell: Cell) -> Result<()> {
+        if cell.candidates.len() > 1 {
+            let mut crossing = false;
+            for &(source, form) in &cell.candidates {
+                crossing |= self.traffic(&cell, source, form)?.len() > 1;
+            }
+            let (count, _) = self.rows(&cell);
+            if crossing && count > 1 {
+                let (head, tail) = self.cut(&cell, count / 2);
+                self.refine_cell(head)?;
+                return self.refine_cell(tail);
+            }
+        }
+        self.cells.push(cell);
+        Ok(())
+    }
+
+    /// Choose the encoded source groups to gather to their receivers, and drop every candidate
+    /// that reads a group not chosen. A block no affine source holds needs one of its sources'
+    /// groups gathered: such blocks are taken largest first, and one whose groups are none of
+    /// those chosen chooses the group that serves the most bytes of such blocks. A gather moves
+    /// its whole group, a fixed cost, so a block an affine source holds never causes one; a
+    /// group gathered is a source of every block it holds.
+    fn gather(&mut self) -> BTreeSet<Gather> {
+        let groups = |cell: &Cell| -> Vec<Gather> {
+            let mut groups: Vec<Gather> = cell
+                .candidates
+                .iter()
+                .filter_map(|&(source, form)| self.gathering(cell, source, form))
+                .collect();
+            groups.dedup();
+            groups
+        };
+        let mut forced: Vec<usize> = (0..self.cells.len())
+            .filter(|&index| {
+                let cell = &self.cells[index];
+                !cell.candidates.is_empty()
+                    && cell
+                        .candidates
+                        .iter()
+                        .all(|&(source, form)| self.gathering(cell, source, form).is_some())
+            })
+            .collect();
+        forced.sort_by_key(|&index| std::cmp::Reverse(self.cells[index].bytes));
+        let mut serves: BTreeMap<Gather, u64> = BTreeMap::new();
+        for &index in &forced {
+            for group in groups(&self.cells[index]) {
+                *serves.entry(group).or_default() += self.cells[index].bytes;
+            }
+        }
+        let mut chosen = BTreeSet::new();
+        for &index in &forced {
+            let candidates = groups(&self.cells[index]);
+            if candidates.iter().any(|group| chosen.contains(group)) {
+                continue;
+            }
+            // The first of those serving the most.
+            let best = candidates
+                .into_iter()
+                .rev()
+                .max_by_key(|group| serves.get(group).copied().unwrap_or(0));
+            if let Some(best) = best {
+                chosen.insert(best);
+            }
+        }
+        for index in 0..self.cells.len() {
+            let cell = &self.cells[index];
+            let kept: Candidates = cell
+                .candidates
+                .iter()
+                .copied()
+                .filter(|&(source, form)| {
+                    self.gathering(cell, source, form)
+                        .is_none_or(|group| chosen.contains(&group))
+                })
+                .collect();
+            self.cells[index].candidates = kept;
+        }
+        chosen
+    }
+
+    /// The bytes gathering `gather` moves: every field of the source group on the source rank,
+    /// from where its chunks lie to the receiver's GPU.
+    fn gather_traffic(&self, gather: &Gather) -> Result<BTreeMap<Pair, u64>> {
+        let (receiver_rank, _, source_rank, group) = gather;
+        let receiver = Binding::Rank.end(Some(self.gpus[*receiver_rank as usize]))?;
+        let rank = self.context.rank(Side::Source, *source_rank);
+        let mut traffic = BTreeMap::new();
+        for storage in &rank.storages {
+            for field in &storage.layout.fields {
+                if !matches!(&field.encoding, Encoding::Encoded { group: name, .. } if name == group)
+                {
+                    continue;
+                }
+                let extent = field.bytes();
+                for chunk in &storage.chunks {
+                    let start = extent.start.max(chunk.offset);
+                    let end = extent.end.min(chunk.offset + chunk.length);
+                    if end > start {
+                        *traffic
+                            .entry((chunk.binding.end(rank.gpu)?, receiver.clone()))
+                            .or_insert(0) += end - start;
+                    }
+                }
+            }
+        }
+        Ok(traffic)
+    }
+
+    /// The bytes reading `cell` from `source` in `form` moves over each link: each retained
+    /// chunk's actual storage link. A logical field may span device pages, offloaded host
+    /// pages, and remote pages; its rank's execution GPU does not determine where those bytes
+    /// reside. A source read in canonical form is read on the receiver, where its group was
+    /// gathered ([`Draft::gather_traffic`]).
+    fn traffic(&self, cell: &Cell, source: FieldRef, form: Form) -> Result<BTreeMap<Pair, u64>> {
         let runs = match &cell.what {
             Block::Bytes(range) => vec![(
                 (
@@ -1215,29 +1550,6 @@ impl<'c, 'r> Draft<'c, 'r> {
         };
         let mut traffic = BTreeMap::new();
         let receiver = Binding::Rank.end(Some(self.gpus[cell.target.rank as usize]))?;
-        if let Some(group) = self.gathering(cell, source, form)
-            && !gathered.contains(&group)
-        {
-            let rank = self.context.rank(Side::Source, source.rank);
-            for storage in &rank.storages {
-                for field in &storage.layout.fields {
-                    if !matches!(&field.encoding, Encoding::Encoded { group: name, .. } if name == &group.3)
-                    {
-                        continue;
-                    }
-                    let extent = field.bytes();
-                    for chunk in &storage.chunks {
-                        let start = extent.start.max(chunk.offset);
-                        let end = extent.end.min(chunk.offset + chunk.length);
-                        if end > start {
-                            *traffic
-                                .entry((chunk.binding.end(rank.gpu)?, receiver.clone()))
-                                .or_insert(0) += end - start;
-                        }
-                    }
-                }
-            }
-        }
         for ((from, into), length, rows, (source_pitch, target_pitch)) in runs {
             let mut row = 0;
             let mut done = 0;
