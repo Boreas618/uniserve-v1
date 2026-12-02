@@ -16,6 +16,8 @@
 //! host working on its behalf beyond its deadline by calling repeatedly.
 
 use std::io::Write;
+use std::num::NonZeroUsize;
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use media::codec::{Rgb24Frames, encode_audio_track, encode_video_unit};
@@ -28,8 +30,76 @@ use evoserve::objects::MediaObject;
 use evoserve::{Error, Result};
 use service::span::{self, Stage};
 
-/// Default timeout for container probes executed through `evoserve-media`.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// The bound the deployment puts on media probes (`media_config.probe_timeout`,
+/// `media_config.max_concurrent_probes`): how long a demuxer may read the streams of one audio or
+/// video medium, and how many media are probed at once.
+///
+/// One bound holds for every probe of the process, whichever processor or handler of whichever
+/// request asks for it ([`configure_probes`]): a probe waits for a free place before it starts
+/// and frees it when it ends, so the probes of concurrent requests share the places.
+#[derive(Debug)]
+pub(crate) struct Probes {
+    timeout: Duration,
+    /// The probes that may start now; a probe waits on `freed` while none may.
+    free: Mutex<usize>,
+    freed: Condvar,
+}
+
+impl Probes {
+    /// The bound `media` states: its `probe_timeout`, and `max_concurrent_probes` places, or as
+    /// many as the process's available parallelism (its CPU set and quota) when it states none.
+    pub(crate) fn new(media: &proto::config::MediaConfig) -> Self {
+        let places = media.max_concurrent_probes.map_or_else(
+            || std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            NonZeroUsize::get,
+        );
+        Self {
+            timeout: media.probe_timeout,
+            free: Mutex::new(places),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// A place to probe one medium in, waiting until one is free; the place frees when the
+    /// returned guard drops.
+    pub(crate) fn place(&self) -> Place<'_> {
+        let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
+        while *free == 0 {
+            free = self
+                .freed
+                .wait(free)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        *free -= 1;
+        Place(self)
+    }
+}
+
+/// A probe's place among the [`Probes`] places, held until it drops.
+pub(crate) struct Place<'a>(&'a Probes);
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        self.0.freed.notify_one();
+    }
+}
+
+/// The probe bound of this process: the one [`configure_probes`] stated, else the bound of a
+/// deployment that states no media options.
+static PROBES: OnceLock<Probes> = OnceLock::new();
+
+/// States the probe bound of this process from its deployment's `media`. An engine process
+/// serves the one deployment its launch states, so the bound is stated once, when the process
+/// starts and before any package probes; a later statement changes nothing.
+pub(crate) fn configure_probes(media: &proto::config::MediaConfig) {
+    let _ = PROBES.set(Probes::new(media));
+}
+
+/// The probe bound of this process ([`PROBES`]).
+fn probes() -> &'static Probes {
+    PROBES.get_or_init(|| Probes::new(&proto::config::MediaConfig::default()))
+}
 
 /// The most bytes one media call returns to a package: the result is copied into the package's
 /// linear memory, which its budget bounds (`registry::Budget::DAEMON`, the budget of the
@@ -88,6 +158,8 @@ impl MediaObject for HostMedia {
 
     fn probe(&self, kind: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         let _fetch = stage(Stage::Fetch);
+        let probes = probes();
+        let _place = probes.place();
         match kind {
             "image" => {
                 // An image the decoder would refuse (its format, its pixel bound) is refused when
@@ -102,6 +174,14 @@ impl MediaObject for HostMedia {
                 .map_err(Error::from)
             }
             "audio" => {
+                // The demuxer reads the track's streams within the deployment's probe time,
+                // through the demuxers the audio reader reads (an audio file's, or a video's
+                // soundtrack); decoding the track for its extent then runs under the media
+                // child's own call deadline.
+                let demuxers =
+                    [&readable::AUDIO_DEMUXERS[..], &readable::VIDEO_DEMUXERS[..]].concat();
+                probe_container(bytes, &demuxers, probes.timeout)
+                    .map_err(|err| Error::new(err.to_string()))?;
                 let track = decoded_track(bytes).map_err(|err| Error::new(err.to_string()))?;
                 serde_json::to_vec(&json!({
                     "kind": "audio",
@@ -112,7 +192,7 @@ impl MediaObject for HostMedia {
                 .map_err(Error::from)
             }
             "video" => {
-                let container = probe_container(bytes, &readable::VIDEO_DEMUXERS, PROBE_TIMEOUT)
+                let container = probe_container(bytes, &readable::VIDEO_DEMUXERS, probes.timeout)
                     .map_err(|err| Error::new(err.to_string()))?;
                 let video = container
                     .video
@@ -437,6 +517,37 @@ pub(crate) fn condition_decoding(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With every place of `max_concurrent_probes` held, a further probe waits, and starts once
+    /// a place frees.
+    #[test]
+    fn a_probe_waits_while_every_place_is_held() {
+        let media = proto::config::MediaConfig {
+            max_concurrent_probes: NonZeroUsize::new(1),
+            ..proto::config::MediaConfig::default()
+        };
+        let probes = std::sync::Arc::new(Probes::new(&media));
+        let held = probes.place();
+
+        let (started, start) = std::sync::mpsc::channel();
+        let waiting = {
+            let probes = std::sync::Arc::clone(&probes);
+            std::thread::spawn(move || {
+                let _place = probes.place();
+                started.send(()).unwrap();
+            })
+        };
+        assert!(
+            start.recv_timeout(Duration::from_millis(200)).is_err(),
+            "a second probe started while the only place was held"
+        );
+
+        drop(held);
+        start
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the waiting probe starts once the place frees");
+        waiting.join().unwrap();
+    }
 
     /// A result a package could not receive is refused before the host does its work: a resize
     /// or a decoded clip or track beyond the package's memory, and extents whose byte count

@@ -139,8 +139,8 @@ pub struct MediaSources<D: MediaDefaults> {
     /// file. An image's probe reads its header alone.
     #[serde(default = "media_defaults::probe_timeout", with = "values::duration")]
     pub probe_timeout: Duration,
-    /// Media probed at once across requests; the daemon's available parallelism (its CPU set
-    /// and quota) when unset.
+    /// Media probed at once across requests; the available parallelism (its CPU set and quota)
+    /// of the engine process that probes them when unset.
     #[serde(default)]
     pub max_concurrent_probes: Option<NonZeroUsize>,
     /// The table's defaults.
