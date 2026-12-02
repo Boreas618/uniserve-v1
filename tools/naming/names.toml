@@ -2400,7 +2400,7 @@ when = "call"
 impl = ["Revoke"]
 receivers = ["revoke", "revoking", "revoking\\.remove\\([^()]*\\)"]
 owners = ["Revoke"]
-paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
+paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "core/src/storage/**", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
 
 # source: 后端确认远端再也无法读取，正对应 ibv_dereg_mr 使 MR 失效，LOCAL_INV 只是使一个 key 失效。
 [[rename]]
@@ -2412,7 +2412,7 @@ when = "call"
 impl = ["Revoke"]
 receivers = ["revoke", "revoking", "revoking\\.remove\\([^()]*\\)"]
 owners = ["Revoke"]
-paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
+paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "core/src/storage/**", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
 
 # source: 与根词 Revocation（seL4）一致，seL4_CNode_Revoke 返回即表示所有派生权限已消失，与此回答语义相同。
 [[kept]]
