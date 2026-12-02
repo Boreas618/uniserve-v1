@@ -357,13 +357,6 @@ def _held_requests(server: Server) -> int:
     )
 
 
-def _failed_requests(server: Server) -> float:
-    """The requests that ended in an error so far."""
-    return admin.counter(
-        server, "evoserve_requests_total", finish_reason="error"
-    )
-
-
 def _flush(server: Server) -> None:
     """Evict the device copies of every cached block."""
     admin.flush(server)
@@ -1695,11 +1688,11 @@ def test_requests_that_outgrow_the_cache_in_decode_all_finish(
     """A cache that fills while its requests decode gives one of them up.
 
     Admission holds what a request's prompt takes and not what it generates, so
-    eight counts on a cache of 8192 tokens (768 MiB of 96 KiB tokens) outgrow it as they decode. The one
-    admitted last gives its units back and continues from the tokens it
-    generated, so every count ends whole and none starves. A count alone that
-    fills the whole cache ends at the length the cache holds, with the finish
-    reason ``cache_capacity``.
+    eight counts on a cache of 8192 tokens (768 MiB of 96 KiB tokens) outgrow
+    it as they decode. The one admitted last gives its units back and
+    continues from the tokens it generated, so every count ends whole and none
+    starves. A count alone that fills the whole cache ends at the length the
+    cache holds, with the finish reason ``cache_capacity``.
     """
     name = "qwen3-live-decode-growth"
     options = merged(
