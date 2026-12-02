@@ -12,8 +12,8 @@
 //!
 //! - [`rules`] resolves a request into what it generates and how every condition is prepared;
 //! - [`prompt`] lists and tokenizes what the conditioner reads;
-//! - [`processor`] is the deployment's [`crate::VideoProcessor`], bound from the description the
-//!   denoiser's workers report ([`DenoiserInfo`]).
+//! - [`processor`] is the deployment's [`H3Processor`], bound to what its checkpoint's denoiser
+//!   serves ([`DenoiserInfo`]).
 
 pub mod processor;
 pub mod prompt;
@@ -227,11 +227,6 @@ impl VideoTask {
         } else {
             Self::TextToVideoAudio
         }
-    }
-
-    /// Whether the task's requests carry conditions.
-    pub const fn conditioned(self) -> bool {
-        !matches!(self, Self::TextToVideoAudio)
     }
 }
 
@@ -573,10 +568,6 @@ impl DenoiserInfo {
         Ok(())
     }
 }
-
-/// The pipeline class a MiniMax-H3 checkpoint declares (`modular_model_index.json`'s
-/// `_class_name`).
-pub const PIPELINE_CLASS: &str = "MiniMaxH3ModularPipeline";
 
 /// The vectors the request rules are tested against, generated from the diffusers MiniMax-H3
 /// pipeline and the checkpoint's Qwen3-VL processor and tokenizer (`vectors.json`, whose
