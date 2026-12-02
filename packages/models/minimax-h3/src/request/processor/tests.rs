@@ -181,6 +181,37 @@ fn conditions_beyond_the_capacity_are_refused_as_such() {
     );
 }
 
+/// A deployment that names no size prepares the family's default sizes, the landscape one first,
+/// even where the checkpoint generates more resolutions; one that names sizes serves those.
+#[test]
+fn a_deployment_that_names_no_size_serves_the_default_sizes() {
+    let mut processor = processor(&VideoTask::ALL, 5.0).unwrap();
+    processor.denoiser.resolutions.insert(
+        0,
+        ServedResolution {
+            short_edge: 768,
+            aspect_ratio: "1:1".to_owned(),
+            resolution: Resolution {
+                width: 768,
+                height: 768,
+            },
+        },
+    );
+    let sizes = |sizes: Vec<(u32, u32)>| -> Vec<String> {
+        let served = Served {
+            sizes,
+            blocks: placed(),
+            ..Served::default()
+        };
+        let stated = Processor::capabilities(&processor, &served).unwrap();
+        let stated: Value = serde_json::from_slice(&stated).unwrap();
+        serde_json::from_value(stated["sizes"].clone()).unwrap()
+    };
+
+    assert_eq!(sizes(Vec::new()), ["1344x768", "768x1344"]);
+    assert_eq!(sizes(vec![(768, 768)]), ["768x768"]);
+}
+
 /// A deployment states and serves the tasks of the networks it places: of a checkpoint
 /// that presents both networks, `t2va` and `fl2va` where the base `transformer` is placed,
 /// `ref2va` where `transformer_ref` is, all three where both are.
