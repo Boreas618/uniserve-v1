@@ -294,14 +294,8 @@ impl Connections {
 
 /// Durable daemon state serialized across in-place `exec` handovers (C3).
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    all(not(verus_keep_ghost), feature = "serde"),
-    derive(serde::Serialize)
-)]
-#[cfg_attr(
-    all(not(verus_keep_ghost), feature = "serde"),
-    derive(serde::Deserialize)
-)]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
+#[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 pub struct HandoffSnapshot {
     pub listeners: Vec<ListenerId>,
     pub connections: BTreeMap<ConnId, ConnectionRecord>,
