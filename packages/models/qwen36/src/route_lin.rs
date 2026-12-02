@@ -1,9 +1,10 @@
 //! Algebraic `out_proj` + `route_lin` + `shared_gu` fusion with direct 3-ring zero-barrier
-//! Lamport NVSwitch publish & RMSNorm epilogue for Qwen3.6-35B-A3B TP4 (`tokens <= 16`).
+//! Lamport NVSwitch publish & RMSNorm epilogue for Qwen3.6-35B-A3B TP4 (`tokens <=`
+//! [`MAX_TOKENS`]).
 //!
-//! Eliminates all 43 `fused_in` (`[T, 2048] -> [T, 520]`) GEMM launches per decode step at low
-//! batch sizes (`tokens <= 16`) by pre-folding the post-attention centred RMSNorm gain `(1 + w)`
-//! and `out_proj` weight into a per-rank `[1288, 1536]` BF16 matrix at model open:
+//! Replaces each layer's `fused_in` GEMM (`[T, 2048] -> [T, 520]`) of a step of at most
+//! [`MAX_TOKENS`] tokens by pre-folding the post-attention centred RMSNorm gain `(1 + w)` and
+//! the `out_proj` weight into a per-rank `[1288, 1536]` BF16 matrix at model open:
 //!
 //! ```text
 //! W_lin    = [router (256) | sg_pad (8) | shared_gu_r0..r3 (4 * 256)]   [1288, 2048]
@@ -13,11 +14,11 @@
 //! W_rlin_r = [B_r | C_r]                                                [1288, 1536]
 //! ```
 //!
-//! At step time (`1 <= tokens <= 16`), a single Tensor-Core (`mma.m16n8k16`) launch reads `W_out`
+//! At step time (`1 <= tokens <=` [`MAX_TOKENS`]), a single Tensor-Core (`mma.m16n8k16`) launch reads `W_out`
 //! and `W_rlin` once across all `tokens` rows (`m=1..16` 0-ULP bit-exact invariance) and directly
 //! publishes `out_r` + `router+sg` via `multimem.st` and each peer's `shared_gu` via peer-unicast
-//! `st` into a dedicated `1.5 MiB` (`2 MiB` multicast-aligned) symmetric buffer
-//! (`"qwen36/route_lin_ar_norm"`). A single-phase 12-warp Lamport consumer then polls all 4 ranks
+//! `st` into a dedicated symmetric buffer of three `1.5 MiB` ring slots ([`SYMMETRIC_NAME`],
+//! [`SYMMETRIC_BYTES`]). A single-phase 12-warp Lamport consumer then polls all 4 ranks
 //! concurrently, updates `residual`, and emits both `out_norm [T, 2048]` and `combined [T, 520]`.
 
 use std::ops::Range;
@@ -42,7 +43,8 @@ const GATE_STRIDE: usize = 8;
 const SHARED_INTERMEDIATE: usize = 512;
 const LOCAL_SHARED: usize = 128;
 
-/// Maximum token count served by the fused Tensor-Core `route_lin` path (covers BS=1..16 MTP3).
+/// Maximum token count served by the fused Tensor-Core `route_lin` path: a verification of
+/// three drafts (four tokens a row) over 16 rows.
 pub(crate) const MAX_TOKENS: usize = 64;
 
 /// Dedicated symmetric Lamport buffer name (strictly isolated from `all_reduce_add_rms_norm`).
