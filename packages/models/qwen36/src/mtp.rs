@@ -47,7 +47,7 @@ impl Mtp {
                 text.mtp_num_hidden_layers
             )));
         }
-        let dtype = text.dtype();
+        let dtype = text.dtype;
         let mtp = checkpoint.weights(dtype).at("mtp");
         let eps = text.rms_norm_eps;
 
