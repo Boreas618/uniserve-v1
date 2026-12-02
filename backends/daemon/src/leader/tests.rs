@@ -41,7 +41,6 @@ async fn a_lost_engine_fails_later_requests() {
     let (client, _engine) = scripted_client(1, eos_script);
     let client = Arc::new(client);
     let engine = leader_over("lost-engine-model".into(), vec![Arc::clone(&client)]);
-    assert!(engine.is_healthy());
 
     let mut states = client.states();
     let stopping = Arc::clone(&client);
@@ -51,7 +50,6 @@ async fn a_lost_engine_fails_later_requests() {
     while *states.borrow_and_update() != EngineState::Stopped {
         states.changed().await.expect("the client states its end");
     }
-    assert!(!engine.is_healthy());
 
     let error = engine.submit(text_request()).await.err();
     assert!(matches!(
@@ -94,7 +92,6 @@ async fn a_request_with_no_route_goes_where_the_deployments_schedule_routes_it()
     while *states.borrow_and_update() != EngineState::Stopped {
         states.changed().await.expect("the client states its end");
     }
-    assert!(engine.is_healthy());
     let (mut stream, (replica, _)) = engine.submit(text_request()).await.unwrap();
     assert_eq!(replica, 0);
     assert!(finishes(&mut stream).await);

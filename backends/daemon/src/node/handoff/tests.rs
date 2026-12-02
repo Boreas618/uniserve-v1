@@ -284,7 +284,7 @@ async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() 
     // No consumer is set, so the payload stays unread for the handover.
     let manager = ConnectionManager::new(128 * 1024);
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(crate::connections::CLIENT_LISTENER, Either::Right(server_sock), shutdown.clone())
         .unwrap();
 
     let payload = vec![b'A'; 16 * 1024];

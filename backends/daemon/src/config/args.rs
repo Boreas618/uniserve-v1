@@ -52,14 +52,6 @@ impl Stated {
     pub fn contains(&self, path: &str) -> bool {
         self.0.contains(path)
     }
-
-    /// Whether `path` or anything inside it was stated.
-    pub fn contains_within(&self, path: &str) -> bool {
-        let prefix = format!("{path}.");
-        self.0
-            .iter()
-            .any(|stated| stated == path || stated.starts_with(&prefix))
-    }
 }
 
 /// A TOML tree of options as `T`; a key no option takes is refused by the option types, by its
@@ -287,9 +279,7 @@ mod tests {
         ] {
             assert!(stated.contains(path), "{path} was stated");
         }
-        assert!(stated.contains_within("video_config"));
         assert!(!stated.contains("admin_config.host"));
-        assert!(!stated.contains_within("cuda_graph_config"));
     }
 
     /// A printed configuration reads back as the same configuration, and stays valid for the
