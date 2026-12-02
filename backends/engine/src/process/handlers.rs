@@ -445,6 +445,11 @@ pub struct RequestPolicy {
     pub max_video_body: usize,
     /// Maximum permitted HTTP request header block size in bytes (`0` uses 64 KiB default).
     pub max_request_head: usize,
+    /// Longest client `X-Request-Id`, in bytes, a handler reads as the request's ID
+    /// (`server_config.max_request_id`): a longer one is removed from the request before its
+    /// handler reads it, so the handler names the request by an ID it generates, as it names a
+    /// request that states none. `0` takes no client ID.
+    pub max_request_id: usize,
 }
 
 impl RequestPolicy {
@@ -479,6 +484,7 @@ impl Default for RequestPolicy {
             max_request_body: 0,
             max_video_body: 0,
             max_request_head: 0,
+            max_request_id: proto::config::REQUEST_ID_BYTES,
         }
     }
 }
@@ -509,6 +515,69 @@ pub enum AcceptedFrame {
         key: String,
         request: Request,
     },
+}
+
+impl AcceptedFrame {
+    /// The frame, consuming `more` bytes beyond what its handler consumed: the bytes removed
+    /// from the request before its handler read it ([`without_long_request_ids`]).
+    fn consuming(self, more: usize) -> Self {
+        match self {
+            Self::NeedMore => Self::NeedMore,
+            Self::Reply { consumed, bytes } => Self::Reply {
+                consumed: consumed + more,
+                bytes,
+            },
+            Self::Close { consumed, bytes } => Self::Close {
+                consumed: consumed + more,
+                bytes,
+            },
+            Self::Compute {
+                consumed,
+                key,
+                request,
+            } => Self::Compute {
+                consumed: consumed + more,
+                key,
+                request,
+            },
+            Self::Subscribe {
+                consumed,
+                key,
+                request,
+            } => Self::Subscribe {
+                consumed: consumed + more,
+                key,
+                request,
+            },
+        }
+    }
+}
+
+/// The request `frame`, whose head (request line and headers, UTF-8) is its first `head_len`
+/// bytes, without its `X-Request-Id` headers whose value (without surrounding whitespace) is
+/// longer than `limit` bytes; `None` when it states no such header, so the frame stands as it
+/// is.
+fn without_long_request_ids(frame: &[u8], head_len: usize, limit: usize) -> Option<Vec<u8>> {
+    let head = std::str::from_utf8(&frame[..head_len]).ok()?;
+    let too_long = |line: &str| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.trim().eq_ignore_ascii_case("x-request-id") && value.trim().len() > limit
+        })
+    };
+    if !head.split("\r\n").skip(1).any(too_long) {
+        return None;
+    }
+
+    // The request line, then every header but the removed ones; the head's terminating blank
+    // line and the body follow unchanged.
+    let mut lines = head.split("\r\n");
+    let mut kept = lines.next().unwrap_or_default().as_bytes().to_vec();
+    for line in lines.filter(|line| !too_long(line)) {
+        kept.extend_from_slice(b"\r\n");
+        kept.extend_from_slice(line.as_bytes());
+    }
+    kept.extend_from_slice(&frame[head_len..]);
+    Some(kept)
 }
 
 /// A subscription as the engine hands it to the daemon and back with each batch of its events
@@ -1089,7 +1158,16 @@ impl HandlerHost {
         }
 
         let key = self.resolve_key_for(path, policy.is_admin);
-        self.dispatch_accept(&key, &bytes[..consumed], client_close)
+        match without_long_request_ids(&bytes[..consumed], head_len, policy.max_request_id) {
+            None => self.dispatch_accept(&key, &bytes[..consumed], client_close),
+            Some(frame) => {
+                // The handler consumed the frame without the removed header lines; the
+                // connection's bytes still hold them, so the frame's consumption counts them.
+                let removed = consumed - frame.len();
+                let accepted = self.dispatch_accept(&key, &frame, client_close)?;
+                Ok(accepted.consuming(removed))
+            }
+        }
     }
 
     fn dispatch_accept(
@@ -1387,6 +1465,76 @@ mod tests {
         }
     }
 
+    /// A chat completion is named by the client's `X-Request-Id` when it is at most
+    /// `server_config.max_request_id` bytes, and by an ID the handler generates when it is
+    /// longer; either way the whole request is consumed.
+    #[test]
+    fn a_request_id_longer_than_the_deployment_takes_is_replaced_by_a_generated_one() {
+        let mut host = HandlerHost::new(
+            registry::tree_builtins().expect("the built-in packages build"),
+            None,
+            "/",
+            HandlerContext {
+                models: vec!["qwen3-test".to_owned()],
+                ..HandlerContext::default()
+            },
+        )
+        .expect("instantiate HandlerHost");
+        let policy = RequestPolicy {
+            max_request_id: 8,
+            ..RequestPolicy::default()
+        };
+
+        // The `id` of the response document a chat completion stating `request_id` is answered
+        // with.
+        let mut answered = |request_id: &str| {
+            let body = br#"{"model":"qwen3-test","messages":[{"role":"user","content":"hi"}]}"#;
+            let request = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\nX-Request-Id: {request_id}\r\n\
+                 Content-Length: {}\r\n\r\n{}",
+                body.len(),
+                std::str::from_utf8(body).unwrap()
+            );
+            let AcceptedFrame::Compute {
+                consumed,
+                key,
+                request: accepted,
+            } = host.accept_with(request.as_bytes(), &policy).unwrap()
+            else {
+                panic!("a chat completion is computed");
+            };
+            assert_eq!(consumed, request.len());
+
+            let usage = evoserve::handler::Usage {
+                prompt_tokens: 1,
+                completion_tokens: 1,
+                cached_tokens: 0,
+            };
+            let outputs = [
+                Output::Text("hello".to_owned()),
+                Output::Finished {
+                    reason: "stop".to_owned(),
+                    stop: None,
+                    tool_calls: 0,
+                    usage: usage.clone(),
+                },
+                Output::Done(usage),
+            ];
+            let response = host.respond(&key, &accepted, &outputs).unwrap();
+            let text = String::from_utf8(response.bytes).unwrap();
+            let body = &text[text.find("\r\n\r\n").expect("a response head") + 4..];
+            let document: serde_json::Value = serde_json::from_str(body).unwrap();
+            document["id"].as_str().unwrap().to_owned()
+        };
+
+        // Eight bytes: the client's ID names the completion.
+        assert_eq!(answered("req-0042"), "chatcmpl-req-0042");
+        // Nine bytes: the handler names the completion by an ID of its own.
+        let generated = answered("req-00420");
+        assert!(generated.starts_with("chatcmpl-"), "{generated}");
+        assert_ne!(generated, "chatcmpl-req-00420");
+    }
+
     #[test]
     fn request_policy_isolates_admin_enforces_api_key_limits_and_rejects_malformed_http() {
         let stats = br#"[{"time":1,"end_ns":1000000001,"name":"request_success_total","instrument":"counter","labels":{},"value":7.0,"histogram":null,"revision":1}]"#;
@@ -1418,6 +1566,7 @@ mod tests {
             max_request_body: 128,
             max_video_body: 4096,
             max_request_head: 1024,
+            max_request_id: proto::config::REQUEST_ID_BYTES,
         };
         let admin_policy = RequestPolicy {
             is_admin: true,
@@ -1425,6 +1574,7 @@ mod tests {
             max_request_body: 128,
             max_video_body: 4096,
             max_request_head: 1024,
+            max_request_id: proto::config::REQUEST_ID_BYTES,
         };
 
         // 1. Listener isolation: `/admin/query` is 404 on public listener, 200 on admin listener.
@@ -1795,6 +1945,7 @@ mod tests {
             max_request_body: 1 << 20,
             max_video_body: 1 << 20,
             max_request_head: 1024,
+            max_request_id: proto::config::REQUEST_ID_BYTES,
         };
 
         let chat_body = br#"{"model":"qwen3-test","messages":[{"role":"user","content":"hi"}]}"#;
