@@ -498,10 +498,10 @@ impl VisionTower {
 
         Ok(Self {
             patch_embed: Linear::from_weight(patch_weight).with_bias(patch_bias),
-            pos_embed: weights.at("pos_embed").at("weight").tensor(
-                &[config.side * config.side, hidden],
-                Parallel::None,
-            )?,
+            pos_embed: weights
+                .at("pos_embed")
+                .at("weight")
+                .tensor(&[config.side * config.side, hidden], Parallel::None)?,
             rotary: Rotary::repeated(ROPE_THETA, head_dim, 2)?,
             blocks,
             merger: merger(weights.at("merger"), false)?,
@@ -795,9 +795,10 @@ impl VisionTower {
     /// A tower whose checkpoint states no image processor, or a count of frames that is neither
     /// one image's nor the grid's ([`temporal_steps`]).
     pub fn patches(&self, frames: &[Tensor], grid: [usize; 3]) -> Result<Tensor> {
-        let rules = self.images.as_ref().ok_or_else(|| {
-            Error::new("patches of a checkpoint that states no image processor")
-        })?;
+        let rules = self
+            .images
+            .as_ref()
+            .ok_or_else(|| Error::new("patches of a checkpoint that states no image processor"))?;
         let temporal = self.config.temporal_patch_size;
         if let ([frame], 1) = (frames, grid[0]) {
             return self.pixels(rules, frame, grid);
@@ -901,7 +902,9 @@ pub fn place(
 
     let hidden = marks.where_cond(features, &embedded)?;
     let tokens = positions.len();
-    let text = positions.reshape(&[1, tokens])?.broadcast_as(&[3, tokens])?;
+    let text = positions
+        .reshape(&[1, tokens])?
+        .broadcast_as(&[3, tokens])?;
     let image = coordinates.transpose(0, 1)?.broadcast_add(&text)?;
     let mask = marks.transpose(0, 1)?.broadcast_as(&[3, tokens])?;
     let rope_positions = mask.where_cond(&image, &text)?;

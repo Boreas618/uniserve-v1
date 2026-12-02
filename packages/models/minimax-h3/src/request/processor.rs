@@ -8,8 +8,6 @@
 //! aligns up to the `17n + 5` frame rule, and a frame count must already be one of it. Every
 //! refusal names the public request parameter at fault.
 
-use qwen3_vl::ProcessorConfig;
-use serde_json::{Map, Value, json};
 use evoserve::checkpoint::Checkpoint;
 use evoserve::processor::{
     Completion, Decoded, Messages, Muxing, Processor, Prompt as SdkPrompt, Refusal, Served, Video,
@@ -18,8 +16,9 @@ use evoserve::request::{
     AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
 };
 use evoserve::{Error as SdkError, Result as SdkResult};
+use qwen3_vl::ProcessorConfig;
+use serde_json::{Map, Value, json};
 
-use super::{Vocabulary, VocabularyError};
 use super::prompt::present;
 use super::rules::{
     Generation, KEYFRAME_ANCHORS, PROMPT, Preparation, PreparedCondition, REFERENCES,
@@ -36,6 +35,7 @@ use super::{
     AUDIO_SAMPLE_RATE, ConditionPacking, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS,
     PROCESSOR_FILES, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions, patch_rows,
 };
+use super::{Vocabulary, VocabularyError};
 
 /// A deployment's MiniMax-H3 processor: what its placed denoiser serves and how it sizes
 /// references.
@@ -574,7 +574,8 @@ impl H3Processor {
             .filter(|capacity| *capacity >= prompt)
             .min()
             .unwrap_or(prompt);
-        let max_frames = frame_count(self.max_seconds, self.max_seconds).unwrap_or(input.num_frames);
+        let max_frames =
+            frame_count(self.max_seconds, self.max_seconds).unwrap_or(input.num_frames);
 
         Media {
             width: input.size.width,
@@ -681,7 +682,9 @@ fn spec_of(video: &Video) -> VideoSpec {
     VideoSpec {
         prompt: video.prompt.clone(),
         negative_prompt: video.negative_prompt.clone(),
-        size: video.size.map(|(width, height)| Resolution { width, height }),
+        size: video
+            .size
+            .map(|(width, height)| Resolution { width, height }),
         length,
         fps: video.fps,
         seed: video.seed,
@@ -716,10 +719,12 @@ fn probed(
         evoserve::processor::ReferenceKind::Video => "video",
         evoserve::processor::ReferenceKind::Audio => "audio",
     };
-    let unreadable = |error: String| reference(index, format!("the {kind} cannot be read: {error}"));
+    let unreadable =
+        |error: String| reference(index, format!("the {kind} cannot be read: {error}"));
     let bytes = evoserve::media::probe(kind, &reference_.bytes)
         .map_err(|error| unreadable(error.to_string()))?;
-    let facts: Value = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+    let facts: Value =
+        serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
     media_facts(&facts).map_err(unreadable)
 }
 
@@ -1344,8 +1349,8 @@ impl Processor for H3Processor {
         for (stage, file) in PROCESSOR_FILES {
             let path = format!("{stage}/{file}");
             let bytes = checkpoint.file(&path)?;
-            let text = String::from_utf8(bytes)
-                .map_err(|err| SdkError::new(format!("{path}: {err}")))?;
+            let text =
+                String::from_utf8(bytes).map_err(|err| SdkError::new(format!("{path}: {err}")))?;
             files.push(text);
         }
         let vision = ProcessorConfig::parse(&files[0], &files[1]).map_err(SdkError::new)?;
