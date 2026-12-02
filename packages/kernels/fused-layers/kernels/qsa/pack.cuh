@@ -17,27 +17,41 @@ __device__ __forceinline__ int swizzled_scale(int row, int k, int columns) {
            + (row % 32) * 16 + (row % 128 / 32) * 4 + (k / 16) % 4;
 }
 
+__device__ __forceinline__ int shuffled_row(int interleaved) {
+    return (interleaved / 32) * 32 + (interleaved & 3) * 8 + ((interleaved & 31) >> 2);
+}
+
+// Held row in Nvfp4FusedMoe::{UP_GATE, DOWN} corresponding to repacked row `r`.
+// For `n == 320` (first product), repacked tiles hold 64 gate + 64 up rows (32 + 32 in the last tile),
+// while Nvfp4FusedMoe::UP_GATE interleaves up at 2*idx and gate at 2*idx + 1 before shuffling 32-row blocks.
+__device__ __forceinline__ int held_row_for(int r, int n) {
+    if (n == 320) {
+        bool is_up = r < 256 ? ((r & 127) >= 64) : (r >= 288);
+        int idx = r < 256 ? ((r >> 7) * 64 + (r & 63)) : (128 + ((r - 256) & 31));
+        return shuffled_row(2 * idx + (is_up ? 0 : 1));
+    }
+    return shuffled_row(r);
+}
+
 __global__ void repack_weights_kernel(const uint8_t* in, const uint8_t* sf,
     uint8_t* out, uint8_t* osf, int n, int k, int kp) {
     int e = blockIdx.y;
     int i = blockIdx.x * blockDim.x + threadIdx.x;
+    int np = (n + 127) / 128 * 128;
     if (i < n * kp / 2) {
         int r = i / (kp / 2), d = i % (kp / 2);
-        int source_row = r;
-        if (n == 320)
-            source_row = r < 256 ? (r / 128) * 64 + r % 64 + ((r % 128) >= 64 ? 160 : 0)
-                                 : 128 + (r - 256) % 32 + (r >= 288 ? 160 : 0);
-        out[int64_t(e) * n * kp / 2 + i] = d < k / 2 ? in[(int64_t(e) * n + source_row) * k / 2 + d] : 0;
+        int hrow = held_row_for(r, n);
+        out[int64_t(e) * n * kp / 2 + i] =
+            d < k / 2 ? in[(int64_t(e) * np + hrow) * (kp / 2) + d] : 0;
     }
-    int np = (n + 127) / 128 * 128;
     if (i < np * kp / 16) {
         int r = i / (kp / 16), d = i % (kp / 16);
-        int source_row = r;
-        if (n == 320)
-            source_row = r < 256 ? (r / 128) * 64 + r % 64 + ((r % 128) >= 64 ? 160 : 0)
-                                 : 128 + (r - 256) % 32 + (r >= 288 ? 160 : 0);
-        osf[int64_t(e) * np * kp / 16 + swizzled_scale(r, d * 16, kp)] =
-            r < n && d < k / 16 ? sf[(int64_t(e) * n + source_row) * k / 16 + d] : 0;
+        uint8_t val = 0;
+        if (r < n && d < k / 16) {
+            int hrow = held_row_for(r, n);
+            val = sf[int64_t(e) * np * (kp / 16) + swizzled_scale(hrow, d * 16, kp)];
+        }
+        osf[int64_t(e) * np * kp / 16 + swizzled_scale(r, d * 16, kp)] = val;
     }
 }
 
@@ -63,7 +77,8 @@ __global__ void expert_scales_kernel(const float* first_global, const float* sec
     int e = blockIdx.x * blockDim.x + threadIdx.x;
     float a = *input, b = *intermediate;
     if (e < EXPERTS) {
-        first[e] = first_global[e] * a;
+        // first_global follows Nvfp4FusedMoe's [up_proj, gate_proj] order: row 1 is gate_proj.
+        first[e] = first_global[EXPERTS + e] * a;
         second[e] = second_global[e] * b;
     }
     if (e == 0) {

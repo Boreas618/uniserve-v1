@@ -14,8 +14,12 @@ using namespace tc;
 
 constexpr float RMS_EPS = 1e-6f;
 
-// Token-major accumulator row: every split-K stage adds into acc[token * ACC_STRIDE + offset + row].
-constexpr int A_DOWN1 = 0, A_INPROJ = 352, A_OUT = 4480, A_DOWN2 = 7040, A_ROUTER = 7392, A_EXP = 8256, ACC_STRIDE = 10816;
+// Token-major accumulator row for main-chain stages: acc[token * ACC_STRIDE + offset + row].
+// `inproj` writes into its own contiguous region of `snap_scratch` (`INPROJ_STRIDE = 4128`,
+// 128-byte aligned for `bulk_g2s` in `k_gdn`) so `k_snap` (part 2) and `tail` (part 3) touch
+// completely disjoint scratch buffers.
+constexpr int A_DOWN1 = 0, A_OUT = 352, A_DOWN2 = 2912, A_ROUTER = 3264, A_EXP = 4128, ACC_STRIDE = 6688;
+constexpr int INPROJ_STRIDE = 4128;
 
 // The MoE input of a token quantized to NVFP4: [1280 B of E2M1 codes][160 block scales].
 constexpr int EXP_N = 16;              // tokens per expert job
@@ -28,19 +32,17 @@ constexpr int XQ_ROW = HIDDEN / 2 + HIDDEN / 16;
 //   T > 64 -> <= 256 * 10 * 2560 * 4 B (25.0 MiB).
 constexpr uint64_t PART_BYTES = (uint64_t)T_MAX * TOPK * HIDDEN * 4;
 
-// The scratch of one call: what one stage leaves for a later one, laid out for the most tokens a step
-// holds. A delta-rule unit is one (request, value head); a step of T tokens in spans of `span` holds
-// T / span requests, at most T_MAX (spans of one position).
+// The main-chain scratch of one call (`call->scratch`), used by parts 0, 1, and 3.
 struct Layout {
   uint64_t h1, x1op, x2op, inj1, lowop, bin1op, bin2op, oop, attn, shop, gsh;
   uint64_t list_tok, list_w, list_slot, sel, selw, sela, xq;
-  uint64_t dscal, ddl, snk, cnt, flags, acc, part, total;
+  uint64_t cnt, acc, part, total;
 };
 constexpr Layout make_layout() {
   Layout L{};
   uint64_t at = 0;
   auto take = [&](uint64_t bytes) constexpr { uint64_t r = at; at += (bytes + 4095) / 4096 * 4096; return r; };
-  const uint64_t T = T_MAX, U = (uint64_t)T_MAX * VH;   // tokens, and delta-rule units at one position a request
+  const uint64_t T = T_MAX;
   L.h1 = take(T * HC * HIDDEN * 2);
   L.x1op = take(T * HC * HIDDEN * 2);
   L.x2op = take(T * HC * HIDDEN * 2);
@@ -59,17 +61,35 @@ constexpr Layout make_layout() {
   L.selw = take(T * TOPK * 4);                     // their routing weights times the experts' output scales
   L.sela = take(T * TOPK * 8);                     // the experts' GEMM1 output scales (gate, up)
   L.xq = take(T * XQ_ROW);
-  L.dscal = take(U * 8 * 4);                       // per unit: decay[4 positions], beta[4 positions]
-  L.ddl = take(U * HD * 16);                       // per unit and state row: the delta-rule update of each position
-  L.snk = take(U * SPAN_MAX * HD * 4);             // per unit: its positions' normalized keys
   L.cnt = take(NE * 4);                            // tokens per expert; cleared with what follows it
-  L.flags = take(64);                              // [2]: the snapshot kernel's claim counter
   L.acc = take(T * ACC_STRIDE * 4);
   L.part = take(PART_BYTES);                       // deterministic split-K partials / routed-expert outputs
   L.total = at;
   return L;
 }
 constexpr Layout kL = make_layout();
+static_assert(kL.total == 55754752, "sync SCRATCH_BYTES in gdn.rs and test_fused_gdn_layer_kernel.py");
+
+// The snapshot handoff scratch (`call->snap_scratch`), written by part 1 (`inproj`, `k_gdn`) and
+// consumed by part 2 (`k_snap`) concurrently with part 3 (`tail`).
+struct SnapLayout {
+  uint64_t inproj, dscal, ddl, snk, flags, total;
+};
+constexpr SnapLayout make_snap_layout() {
+  SnapLayout S{};
+  uint64_t at = 0;
+  auto take = [&](uint64_t bytes) constexpr { uint64_t r = at; at += (bytes + 4095) / 4096 * 4096; return r; };
+  const uint64_t T = T_MAX, U = (uint64_t)T_MAX * VH;
+  S.inproj = take(T * INPROJ_STRIDE * 4);          // in-projection sums [T][INPROJ_STRIDE] fp32
+  S.dscal = take(U * 8 * 4);                       // per unit: decay[4 positions], beta[4 positions]
+  S.ddl = take(U * HD * 16);                       // per unit and state row: the delta-rule update of each position
+  S.snk = take(U * SPAN_MAX * HD * 4);             // per unit: its positions' normalized keys
+  S.flags = take(64);                              // [2]: the snapshot kernel's claim counter
+  S.total = at;
+  return S;
+}
+constexpr SnapLayout kS = make_snap_layout();
+static_assert(kS.total == 16912384, "sync SNAP_SCRATCH_BYTES in gdn.rs and test_fused_gdn_layer_kernel.py");
 
 // ---------------------------------------------------------------------------------------------
 // Tensor-memory allocation without giving up the allocation permit (warp-wide).
@@ -158,13 +178,13 @@ __device__ __forceinline__ uint32_t e2m1_ref(float x) {
   const uint32_t m = (a > 0.25f) + (a > 0.75f) + (a > 1.25f) + (a > 1.75f) + (a > 2.5f) + (a > 3.5f) + (a > 5.0f);
   return m | ((x < 0.f) ? 8u : 0u);
 }
-#ifndef GDN_FAST_Q   // default: quantize exactly as the reference does (true division, ties toward zero)
+// Exact reference E2M1 quantization (true IEEE division, ties toward zero) for bit-exact parity
+// with the reference and prior live generation across both k_route and k_expert epilogue 1.
 __device__ __forceinline__ float q_inv(float denom) { return denom; }
+__device__ __forceinline__ uint32_t q_code1(float lo, float d) { return e2m1_ref(lo / d); }
 __device__ __forceinline__ uint32_t q_code2(float lo, float hi, float d) { return e2m1_ref(lo / d) | (e2m1_ref(hi / d) << 4); }
-#else
-__device__ __forceinline__ float q_inv(float denom) { return rcp_approx(denom); }
-__device__ __forceinline__ uint32_t q_code2(float lo, float hi, float inv) { return e2m1x2(lo * inv, hi * inv); }
-#endif
+__device__ __forceinline__ float q_inv_fast(float denom) { return denom; }
+__device__ __forceinline__ uint32_t q_code2_fast(float lo, float hi, float d) { return e2m1_ref(lo / d) | (e2m1_ref(hi / d) << 4); }
 // saturating round-to-nearest-even float -> E4M3 (x >= 0)
 __device__ __forceinline__ uint8_t e4m3_byte(float x) {
   uint16_t r;

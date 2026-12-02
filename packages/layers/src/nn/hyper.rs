@@ -8,17 +8,33 @@
 //!   RMSNorm, low-rank gated mixing, and deferred per-stream injection);
 //! - [`centred_rms_norm`]: zero-centred RMS normalization (`(1 + weight)`) over contiguous rows.
 
-use evoserve::Result;
 use evoserve::checkpoint::Weights;
+use evoserve::compute::{self, Arg, Grid, Source, Value};
 use evoserve::kernel::call;
 use evoserve::mesh::Parallel;
 use evoserve::tensor::{DType, Tensor};
+use evoserve::{Error, Result};
 
 use super::layers::{Linear, RmsNorm};
-use evoserve::primitives::Unary;
-
+use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
 use crate::quantization::Quantization;
-use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt, concat};
+
+const HYPER_CUDA: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("hyper_build.py", "hyper/hyper_build.py"),
+        evoserve::kernel_file!("hyper.cu", "hyper/hyper.cu"),
+    ],
+    module: "hyper_build",
+};
+
+const HYPER_MIXER_CUDA: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("build.py", "hyper/hyper_mixer_build.py"),
+        evoserve::kernel_file!("hyper_mixer.cu", "hyper/hyper_mixer.cu"),
+        evoserve::kernel_file!("hyper_mixer.h", "hyper/hyper_mixer.h"),
+    ],
+    module: "build",
+};
 
 /// Normalizes each row of `x` (`[rows, width]`) by zero-centred `gain` (`1 + gain`).
 pub fn centred_rms_norm(x: &Tensor, gain: &Tensor, eps: f32) -> Result<Tensor> {
@@ -66,9 +82,50 @@ impl HyperStreams {
     }
 
     /// Expands `[tokens, hidden]` into `[tokens, streams * hidden]` by repeating `x` across
-    /// every stream.
+    /// every stream in a single strided copy instead of `streams` per-slice copies.
     pub fn expand_flat(self, x: &Tensor) -> Result<Tensor> {
-        concat(&vec![x; self.streams], 1)
+        let tokens = x.len();
+        x.reshape(&[tokens, 1, self.hidden])?
+            .broadcast_as(&[tokens, self.streams, self.hidden])?
+            .contiguous()?
+            .reshape(&[tokens, self.width()])
+    }
+
+    /// Adds `addend` (`[tokens, hidden]`) to every stream of `streams` (`[tokens, C * hidden]`)
+    /// in FP32 and rounds once into `streams`'s element type.
+    pub fn add_broadcast(self, streams: &Tensor, addend: &Tensor) -> Result<Tensor> {
+        let tokens = addend.len();
+        let dtype = streams.dtype();
+        let kernel = match dtype {
+            DType::Bf16 => "evoserve_hyper_add_broadcast_bf16",
+            DType::F32 => "evoserve_hyper_add_broadcast_f32",
+            other => {
+                return Err(Error::new(format!(
+                    "hyper_streams: unsupported stream dtype {other:?}, BF16 or FP32 expected"
+                )));
+            }
+        };
+        let streams = streams.contiguous()?;
+        let addend = addend.contiguous()?;
+        let width = self.width();
+        let mut out = Tensor::temporary(&[tokens, width], dtype);
+        let total = tokens * width;
+        if total > 0 {
+            let module = compute::module(HYPER_CUDA, &[("KERNEL", Value::Text(kernel))])?;
+            compute::launch(
+                &module,
+                Grid::linear(total.div_ceil(256)),
+                &mut [
+                    Arg::Read(&streams),
+                    Arg::Read(&addend),
+                    Arg::Write(&mut out),
+                    Arg::from(tokens),
+                    Arg::from(self.streams),
+                    Arg::from(self.hidden),
+                ],
+            )?;
+        }
+        Ok(out)
     }
 }
 
@@ -169,23 +226,37 @@ impl HyperConnection {
         let (tokens, width) = (streams.len(), streams.width());
         let hidden = width / count;
         let dtype = streams.dtype();
+        let kernel = match dtype {
+            DType::Bf16 => "evoserve_hyper_combine_bf16",
+            DType::F32 => "evoserve_hyper_combine_f32",
+            other => {
+                return Err(Error::new(format!(
+                    "hyper_connection: unsupported stream dtype {other:?}, BF16 or FP32 expected"
+                )));
+            }
+        };
 
-        let wide = streams
-            .to_dtype(DType::F32)?
-            .reshape(&[tokens, count, hidden])?;
-        let update = output.to_dtype(DType::F32)?.reshape(&[tokens, 1, hidden])?;
-
-        // The gain of stream `c` is twice the sigmoid of its logit over the stream count.
-        let gain = logits
-            .to_dtype(DType::F32)?
-            .affine(1.0 / count as f32, 0.0)?
-            .unary(Unary::Sigmoid)?
-            .affine(2.0, 0.0)?;
-        let update = update.broadcast_mul(&gain.reshape(&[tokens, count, 1])?)?;
-
-        wide.broadcast_add(&update)?
-            .to_dtype(dtype)?
-            .reshape(&[tokens, width])
+        let streams = streams.contiguous()?;
+        let output = output.contiguous()?;
+        let logits = logits.contiguous()?;
+        let mut out = Tensor::temporary(&[tokens, width], dtype);
+        if tokens > 0 {
+            let module = compute::module(HYPER_CUDA, &[("KERNEL", Value::Text(kernel))])?;
+            compute::launch(
+                &module,
+                Grid::linear(tokens * count),
+                &mut [
+                    Arg::Read(&streams),
+                    Arg::Read(&output),
+                    Arg::Read(&logits),
+                    Arg::Write(&mut out),
+                    Arg::from(tokens),
+                    Arg::from(count),
+                    Arg::from(hidden),
+                ],
+            )?;
+        }
+        Ok(out)
     }
 
     /// The streams normalized, each with its own gain: `[tokens, C · H]`.
@@ -203,35 +274,132 @@ impl HyperConnection {
         let tokens = normalized.len();
         let dtype = normalized.dtype();
         let (streams, hidden) = (self.streams.streams, self.streams.hidden);
-
-        // One product gives the gate's low-rank input and, beside it, the combine logits.
-        let both = self.input_mix_weight_down.forward(normalized)?;
-        let (low, logits) = match self.injects {
-            true => (
-                both.narrow(1, 0, self.rank)?,
-                Some(both.narrow(1, self.rank, streams)?.contiguous()?),
+        let (low_kernel, mix_kernel) = match dtype {
+            DType::Bf16 => (
+                "evoserve_hyper_low_act_bf16",
+                "evoserve_hyper_mix_gate_bf16",
             ),
-            false => (both, None),
+            DType::F32 => ("evoserve_hyper_low_act_f32", "evoserve_hyper_mix_gate_f32"),
+            other => {
+                return Err(Error::new(format!(
+                    "hyper_connection: unsupported stream dtype {other:?}, BF16 or FP32 expected"
+                )));
+            }
         };
 
-        let low = low
-            .to_dtype(DType::F32)?
-            .affine(1.0 / streams as f32, 0.0)?
-            .unary(Unary::Silu)?
-            .to_dtype(dtype)?;
-        let gate = self.input_mix_weight_up.forward(&low)?;
-        drop(low);
+        // One product gives the gate's low-rank input and, beside it, the combine logits.
+        let both = self
+            .input_mix_weight_down
+            .forward(normalized)?
+            .contiguous()?;
+        let mut low = Tensor::temporary(&[tokens, self.rank], dtype);
+        let mut logits_buf = Tensor::temporary(&[tokens, streams], dtype);
+        if tokens > 0 {
+            let module = compute::module(HYPER_CUDA, &[("KERNEL", Value::Text(low_kernel))])?;
+            compute::launch(
+                &module,
+                Grid::linear(tokens),
+                &mut [
+                    Arg::Read(&both),
+                    Arg::Write(&mut low),
+                    Arg::Write(&mut logits_buf),
+                    Arg::from(tokens),
+                    Arg::from(self.rank),
+                    Arg::from(streams),
+                    Arg::from(usize::from(self.injects)),
+                ],
+            )?;
+        }
+        drop(both);
+        let logits = self.injects.then_some(logits_buf);
 
-        // The gated mean of the streams, accumulated in FP32.
-        let opened = gate
-            .to_dtype(DType::F32)?
-            .unary(Unary::Sigmoid)?
-            .reshape(&[tokens, streams, hidden])?;
-        let wide = normalized
-            .to_dtype(DType::F32)?
-            .reshape(&[tokens, streams, hidden])?;
-        let mixed = opened.broadcast_mul(&wide)?.mean(1)?.to_dtype(dtype)?;
+        let gate = self.input_mix_weight_up.forward(&low)?.contiguous()?;
+        drop(low);
+        let normalized = normalized.contiguous()?;
+
+        let mut mixed = Tensor::temporary(&[tokens, hidden], dtype);
+        let total = tokens * hidden;
+        if total > 0 {
+            let module = compute::module(HYPER_CUDA, &[("KERNEL", Value::Text(mix_kernel))])?;
+            compute::launch(
+                &module,
+                Grid::linear(total.div_ceil(256)),
+                &mut [
+                    Arg::Read(&normalized),
+                    Arg::Read(&gate),
+                    Arg::Write(&mut mixed),
+                    Arg::from(tokens),
+                    Arg::from(streams),
+                    Arg::from(hidden),
+                ],
+            )?;
+        }
         Ok((mixed, logits))
+    }
+
+    /// Normalizes and mixes `streams` (`[tokens, C · H]`) into the read-out representation
+    /// `[tokens, H]` for a terminal mixer (`injects == false`).
+    ///
+    /// On Blackwell GPUs for the `C = 4, H = 2560, rank = 320` BF16 read-out shape (`tokens <= 128`),
+    /// fuses all five steps (`hc_norm`, `down`, `low_act`, `up`, `mix_gate`) into one cooperative
+    /// PDL kernel over raw weights without materializing `[tokens, C · H]` gate activations.
+    pub fn norm_mix(&self, streams: &Tensor) -> Result<Tensor> {
+        const FUSED_STREAMS: usize = 4;
+        const FUSED_HIDDEN: usize = 2560;
+        const FUSED_RANK: usize = 320;
+        const FUSED_MAX_TOKENS: usize = 128;
+        const FUSED_SPLITS: usize = 8;
+
+        let tokens = streams.len();
+        if tokens == 0 {
+            return Ok(Tensor::temporary(
+                &[0, self.streams.hidden],
+                streams.dtype(),
+            ));
+        }
+
+        if !self.injects
+            && tokens <= FUSED_MAX_TOKENS
+            && streams.dtype() == DType::Bf16
+            && self.streams.streams == FUSED_STREAMS
+            && self.streams.hidden == FUSED_HIDDEN
+            && self.rank == FUSED_RANK
+            && self.hc_norm.weight().dtype() == DType::Bf16
+            && compute::properties()?.capability >= (10, 0)
+            && let Some(down_w) = self.input_mix_weight_down.dense_weight()
+            && let Some(up_w) = self.input_mix_weight_up.dense_weight()
+            && down_w.dtype() == DType::Bf16
+            && up_w.dtype() == DType::Bf16
+        {
+            let streams = streams.contiguous()?;
+            let width = self.streams.width();
+            let mut norm_buf = Tensor::temporary(&[tokens, width], DType::Bf16);
+            let mut partial_buf =
+                Tensor::temporary(&[tokens, FUSED_SPLITS, FUSED_RANK], DType::F32);
+            let mut low_buf = Tensor::temporary(&[tokens, FUSED_RANK], DType::Bf16);
+            let mut out = Tensor::temporary(&[tokens, FUSED_HIDDEN], DType::Bf16);
+            let module = compute::module(HYPER_MIXER_CUDA, &[])?;
+            compute::launch(
+                &module,
+                Grid::linear(1),
+                &mut [
+                    Arg::Read(&streams),
+                    Arg::Read(self.hc_norm.weight()),
+                    Arg::Read(down_w),
+                    Arg::Read(up_w),
+                    Arg::Write(&mut norm_buf),
+                    Arg::Write(&mut partial_buf),
+                    Arg::Write(&mut low_buf),
+                    Arg::Write(&mut out),
+                    Arg::from(self.hc_norm.eps()),
+                    Arg::from(tokens),
+                ],
+            )?;
+            return Ok(out);
+        }
+
+        let (mixed, _) = self.mix(&self.norm(streams)?)?;
+        Ok(mixed)
     }
 
     /// One read of the streams with the block before it folded in: `(streams, input, logits)`.

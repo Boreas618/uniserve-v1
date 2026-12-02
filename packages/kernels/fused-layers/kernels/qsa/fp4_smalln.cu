@@ -271,6 +271,7 @@ __global__ __launch_bounds__(128,2) void first_split_kernel(
     const int* counts, const int* active, const float* gs,
     const int* route_rows, const int* route_slots, int rows,
     float* partial, uint8_t* activation, uint8_t* activation_sf) {
+    cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
     projection_body<1280,false,true,true>(x,xs,nullptr,nullptr,counts,active,partial,
         128,320,gs,nullptr,nullptr,tiled,route_rows,rows,route_slots);
@@ -326,7 +327,10 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
     // A bulk launch is a programmatic dependent of the first projection. The routing metadata
     // (`counts`, `active`, `route_slots`) is the step's, read only after the dependency wait like
     // the routed activations, and the expert's weights, which it names, are copied after it.
-    if constexpr (Bulk) cudaGridDependencySynchronize();
+    if constexpr (Bulk) {
+        cudaGridDependencySynchronize();
+        cudaTriggerProgrammaticLaunchCompletion();
+    }
     int group = blockIdx.y;
     if (group >= counts[512]) return;
     int e = active[group], count = counts[e], m0 = blockIdx.x * (128 * Parts);
@@ -612,17 +616,6 @@ cudaError_t qsa_pack_down_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* ti
     return cudaGetLastError();
 }
 
-cudaError_t qsa_down_bulk(const uint8_t* a, const uint8_t* sfa, const uint8_t* tiled,
-    const int* counts, const int* active, int groups, const int* route_slots, int rows, float* out,
-    cudaStream_t stream) {
-    int rp = (rows + 127) / 128 * 128;
-    auto kernel = rows <= 32 ? smalln::down_wide_kernel<2, true, true>
-                             : smalln::down_wide_kernel<2, true, false>;
-    return launch_dependent(kernel, dim3(10, groups), dim3(128), 0, stream,
-        a, sfa, nullptr, nullptr, counts, active, out, rp, 2560, tiled, route_slots, rows,
-        nullptr, nullptr);
-}
-
 cudaError_t qsa_down_from_partials(const float* partials, const uint8_t* tiled, const int* counts,
     const int* active, const float* first_scales, int groups, const int* route_slots, int rows,
     float* out, cudaStream_t stream) {
@@ -640,7 +633,10 @@ cudaError_t qsa_first_split_partials(const uint8_t* a, const uint8_t* sfa, const
     cudaError_t status = cudaFuncSetAttribute(smalln::first_split_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize, shared);
     if (status != cudaSuccess) return status;
-    smalln::first_split_kernel<<<dim3(6, groups), 128, shared, stream>>>(a, sfa, full13, counts,
-        active, first_scales, route_rows, route_slots, rows, partial, nullptr, nullptr);
-    return cudaGetLastError();
+    status = cudaFuncSetAttribute(smalln::first_split_kernel,
+        cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+    if (status != cudaSuccess) return status;
+    return launch_dependent(smalln::first_split_kernel, dim3(6, groups), dim3(128), shared, stream,
+        a, sfa, full13, counts, active, first_scales, route_rows, route_slots, rows, partial,
+        nullptr, nullptr);
 }

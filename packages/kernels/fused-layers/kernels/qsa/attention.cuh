@@ -484,13 +484,13 @@ using LP = decltype(UMMA::tile_to_mma_shape(UMMA::Layout_K_SW64_Atom<E>{},
     partition_shape_B(PV{}, Shape<_8, _128>{})));
 static_assert(cosize_v<LK> == cosize_v<LV>, "keys and values share the operand buffer");
 
-/// Positions a tile holds, and the tiles a split holds at most (2052 positions over 4 splits).
-constexpr int TILE = 128, TILES = 5, SPLITS = 4;
-/// The rows from which an E4M3 cache's attention runs this kernel (the reference's rule).
-constexpr int ROWS = 256;
+/// Positions a tile holds. `Tiles` is `ceil(SELECTION / (splits * TILE))`: 3 for 8 splits
+/// (rows 5..64) and 5 for 4 splits (rows 65..256).
+constexpr int TILE = 128;
 
 /// The kernel's dynamic shared memory. The operand buffer leads, at the storage's 1024-byte
 /// alignment, which the 128-byte swizzle's atoms require.
+template<int Tiles>
 struct Shared {
     alignas(128) ArrayEngine<E, cosize_v<LK>> operand;
     alignas(128) ArrayEngine<E, cosize_v<LQ>> queries;
@@ -498,11 +498,11 @@ struct Shared {
     alignas(16) float scores[8 * TILE];
     float maximum[8], denominator[8], rescale[8];
     /// Each tile's largest value scale (1 where it has none).
-    float tile_scale[TILES];
+    float tile_scale[Tiles];
     /// Each group of four positions of the split's tiles: its first row in the fields' maps (−1
     /// for none) and its block's scales.
-    int rows[TILES * 32];
-    float key_scale[TILES * 32], value_scale[TILES * 32];
+    int rows[Tiles * 32];
+    float key_scale[Tiles * 32], value_scale[Tiles * 32];
     alignas(16) uint64_t done;
     alignas(16) uint64_t key_ready, value_ready;
     alignas(16) uint32_t tmem;
@@ -526,7 +526,8 @@ __device__ __forceinline__ void copy16(void* destination, const uint8_t* source,
 /// every fourth group (two 128-byte halves of four rows a gather) and arms `ready` with its 8192
 /// bytes. A row past the tile's `valid` positions, or of no group, is read at `cache_rows`, past
 /// the map's extent, as zeros.
-__device__ __forceinline__ void gather_rows(Shared& sm, const CUtensorMap* map, uint64_t& ready,
+template<int Tiles>
+__device__ __forceinline__ void gather_rows(Shared<Tiles>& sm, const CUtensorMap* map, uint64_t& ready,
     const int* rows, int valid, int cache_rows) {
     int producer = int(threadIdx.x) / 32;
     if (elect_one_sync()) {
@@ -559,6 +560,7 @@ __device__ __forceinline__ void gather_rows(Shared& sm, const CUtensorMap* map, 
 
 // Four blocks a multiprocessor: the register bound that keeps the kernel unspilled at four
 // resident blocks (five, which the shared memory would also admit, measured slower).
+template<int Tiles>
 __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const Attend a,
     const __grid_constant__ CUtensorMap key_map, const __grid_constant__ CUtensorMap value_map) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -566,7 +568,7 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
     // Its own name: the 128-byte swizzle needs a 1024-byte alignment the other kernels' dynamic
     // shared memory does not declare.
     extern __shared__ __align__(1024) uint8_t tcgen05_storage[];
-    auto& sm = *reinterpret_cast<Shared*>(tcgen05_storage);
+    auto& sm = *reinterpret_cast<Shared<Tiles>*>(tcgen05_storage);
     // Tensor memory and the barriers are the block's own: set up while the selection finishes.
     TMEM::Allocator1Sm allocator;
     if (threadIdx.x < 32) {
@@ -586,17 +588,21 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
     int row = blockIdx.x, split = blockIdx.y;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     int end = row < a.tokens ? a.chosen[int64_t(row) * SELECTION + SELECTION - 1] : 0;
     int begin = split * TILE, step = a.splits * TILE;
-    // Each thread's groups of the split's tiles (two at most): their first rows now, their
-    // blocks' scales once the first keys' gathers are issued (the scales are first read after
-    // those land, so their loads leave the transfer's critical path).
+    // Each thread's groups of the split's tiles: their first rows now, their blocks' scales once
+    // the first keys' gathers are issued (the scales are first read after those land, so their
+    // loads leave the transfer's critical path).
     int rows_per_block = int(a.stride / HD);
-    int blocks[2] = {-1, -1};
+    constexpr int GroupIters = (Tiles * 32 + 127) / 128;
+    int blocks[GroupIters];
     #pragma unroll
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < GroupIters; ++k) blocks[k] = -1;
+    #pragma unroll
+    for (int k = 0; k < GroupIters; ++k) {
         int i = threadIdx.x + k * 128;
-        if (i >= TILES * 32) break;
+        if (i >= Tiles * 32) break;
         int index = begin + i / 32 * step + i % 32 * 4;
         int first_row = -1;
         if (index < end) {
@@ -632,16 +638,16 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
     __syncthreads();
     if (begin < end) gather_rows(sm, &key_map, sm.key_ready, sm.rows, end - begin, a.cache_rows);
     #pragma unroll
-    for (int k = 0; k < 2; ++k) {
+    for (int k = 0; k < GroupIters; ++k) {
         int i = threadIdx.x + k * 128;
-        if (i >= TILES * 32) break;
+        if (i >= Tiles * 32) break;
         sm.key_scale[i] = blocks[k] >= 0 ? a.key_scales[blocks[k]] : 0.f;
         sm.value_scale[i] = blocks[k] >= 0 ? a.value_scales[blocks[k]] : 0.f;
     }
     __syncthreads();
     // Each tile's largest value scale; the first tile's barrier wait and block barrier publish
     // them before its softmax.
-    for (int t = warp; t < TILES; t += 4) {
+    for (int t = warp; t < Tiles; t += 4) {
         float scale = warp_max(fmaxf(sm.value_scale[t * 32 + lane], 0.f));
         if (lane == 0) sm.tile_scale[t] = scale > 0.f ? scale : 1.f;
     }
@@ -794,6 +800,7 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
 /// The merge of 33 splits (a step of at most four tokens): 32 channels a block.
 __global__ void attention_merge_tiled_kernel(const float* partial, const float* lse,
     const bf16* projected, bf16* out) {
+    cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
     constexpr int Splits = 33;
     int row = blockIdx.x / 6, head = blockIdx.x % 6;
@@ -840,6 +847,8 @@ __global__ void attention_merge_tiled_kernel(const float* partial, const float* 
 template<int Splits>
 __global__ void attention_merge_pairs_kernel(const float* partial, const float* lse,
     const bf16* projected, bf16* out) {
+    cudaGridDependencySynchronize();
+    cudaTriggerProgrammaticLaunchCompletion();
     int row = blockIdx.x / 6, head = blockIdx.x % 6, pair = threadIdx.x;
     int base = (row * 6 + head) * Splits;
     unsigned int gate_bits;
