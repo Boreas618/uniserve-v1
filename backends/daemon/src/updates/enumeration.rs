@@ -500,9 +500,11 @@ impl Deployment {
             }
             Input::Threshold => {
                 let _ = self.updater.sample_trial(1, (10, 10));
-                let _ = self
-                    .updater
-                    .controller_rollback(1, "trial", "failure_rate breached".to_owned());
+                let _ = self.updater.controller_rollback(
+                    1,
+                    "trial",
+                    "failure_rate breached".to_owned(),
+                );
             }
             Input::Steer => {
                 self.updater.steer(

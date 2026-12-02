@@ -13,9 +13,7 @@ async fn a_job_survives_the_daemons_exec() {
     use proto::request::{Event, FinishReason};
 
     use crate::leader::jobs::{resume, unix_now};
-    use crate::test_support::{
-        Arrival, SERVED_MODEL, leader_over, scripted_client, video_jobs,
-    };
+    use crate::test_support::{Arrival, SERVED_MODEL, leader_over, scripted_client, video_jobs};
 
     let finished = || Event::Finished {
         reason: FinishReason::Completed,
@@ -284,7 +282,11 @@ async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() 
     // No consumer is set, so the payload stays unread for the handover.
     let manager = ConnectionManager::new(128 * 1024);
     manager
-        .accept_stream_on(crate::connections::CLIENT_LISTENER, Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            crate::connections::CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
 
     let payload = vec![b'A'; 16 * 1024];
@@ -299,8 +301,8 @@ async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() 
     // The exec replaces this image: nothing it held is given back.
     let _replaced = std::mem::ManuallyDrop::new((held, driving, stopped));
 
-    let encoded = service::msgpack::encode(&connections_handoff)
-        .expect("ConnectionsHandoff encodes cleanly");
+    let encoded =
+        service::msgpack::encode(&connections_handoff).expect("ConnectionsHandoff encodes cleanly");
     assert!(
         encoded.len() < payload.len(),
         "encoded ConnectionsHandoff ({} B) must not duplicate {} B of rx_memfd payload",
@@ -367,8 +369,7 @@ fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
         engine_host: Some("10.0.0.2".to_owned()),
         ..Config::default()
     };
-    let served =
-        proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
+    let served = proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
 
     // Serialized member host is preserved.
     assert_eq!(
