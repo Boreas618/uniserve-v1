@@ -32,6 +32,11 @@ time.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+# The CPU cost of one span record (`cargo bench -p service --bench span`).
+[[bench]]
+name = "span"
+harness = false
+
 # A backend crate (`unsafe` allowed): the workspace lints without the workspace's `unsafe_code`
 # ban, which every other crate inherits.
 [lints.rust]
