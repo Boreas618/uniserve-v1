@@ -8,7 +8,7 @@
 //! - its arena holds the classes of the model's overwritten contexts alone, a checkpoint after
 //!   every position since no appended class sets a block size (`super::memory::block_positions`),
 //!   no attention workspace and no step pages; it is sized for its request slots' live states and
-//!   no more ([`ModelRunner::media_arena_units`]): a media request maps no snapshot (it computes
+//!   no more (`super::memory::slot_states`): a media request maps no snapshot (it computes
 //!   its calls again from its first after a preemption), and the rest of a request's memory is
 //!   its buffers in the media region;
 //! - its runner is a media runner (`crate::runner::media`) computing the calls of the functions
@@ -16,7 +16,7 @@
 //!   bucket of one row, which warm-up captures none of, a block of units dealing a request's
 //!   units over its ranks ([`Placement`]);
 //! - its region of the graph pool is the media region: what its profile run measured of one
-//!   call's activations beside every slot's buffers ([`ModelRunner::media_region`]), over
+//!   call's activations beside every slot's buffers ([`media_region`]), over
 //!   requests of the largest extents the deployment admits ([`ModelRunner::media_records`]).
 
 use std::collections::BTreeMap;

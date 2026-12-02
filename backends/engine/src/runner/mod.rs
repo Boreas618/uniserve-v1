@@ -1,5 +1,5 @@
 //! The runners: what serves one stage a rank holds, with what they share: [`graphs`],
-//! [`buckets`] and the [`sampler`].
+//! [`buckets`] and the views a step lends the sampler ([`Sampling`](model::Sampling)).
 //!
 //! A runner calls its model's functions by name, with its input tensors and its [`Graphs`], which
 //! hold the execution context its forwards compute under. It is called only on its device's worker
@@ -56,8 +56,8 @@
 //!
 //! - Every address a forward reads or writes in a request's memory comes from the tables: a
 //!   token's cache position, a recurrent-state checkpoint's position or a media product's
-//!   position, each turned into units by [`BlockTables::units`] under the row's
-//!   slot. A position without an entry is refused before anything is launched.
+//!   position, each turned into pages by [`BlockTables::pages`] under the
+//!   row's slot. A position without an entry is refused before anything is launched.
 //! - A batch writes only entries [`BlockTables::writable`] states writable; a row that would write
 //!   a read-only entry, or a position without an entry, is refused before anything is launched.
 //! - [`Runner::copy`] issues each copy from its first run to its second on the rank's copy stream,

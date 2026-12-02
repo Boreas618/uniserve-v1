@@ -267,7 +267,7 @@ pub(crate) fn loader<'a>(
     Ok(WeightLoader::new(checkpoint, weights, None))
 }
 
-/// Maximum number of open checkpoints kept in [`CHECKPOINT_CACHE`] to bound open file descriptors.
+/// Maximum number of open checkpoints kept in [`checkpoint_cache`] to bound open file descriptors.
 const MAX_CACHED_CHECKPOINTS: usize = 8;
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -848,7 +848,7 @@ pub struct Proposed {
 pub struct PackageModel {
     /// The model's registry, whose calls run one at a time, and the opened model's handle in it.
     /// The model that replaces it in an update computes its compared calls' references in it
-    /// ([`replaces`]).
+    /// ([`PackageModel::replaces`]).
     instance: Arc<Loaded>,
     /// The kernels of the model's modules as the base calls them: what every computation with the
     /// model, and its loading, resolves the base's calls of operators in ([`dispatch::Kernels`]).

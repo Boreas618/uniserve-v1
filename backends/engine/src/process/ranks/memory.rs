@@ -301,7 +301,7 @@ impl ModelRunner {
     /// quota holds now leaves once the weights are mapped and those regions and the cache's
     /// fewest units are taken out, when fewer fit ([`division::request_slots`]), each slot's
     /// storages as [`Self::slot_storage`] states them and, for a model that keeps a recurrent
-    /// state, its state blocks in the pool ([`Self::slot_state_units`]); agreed over `host` as
+    /// state, its state blocks in the pool ([`slot_states`]); agreed over `host` as
     /// the fewest any of its ranks holds, since the ranks of a group serve the same requests. The
     /// pool's fewest units hold every slot's state blocks beside the cache's.
     ///

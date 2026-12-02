@@ -5,7 +5,7 @@
 //! on the stream, right behind the step's last work and before anything of a later step is
 //! issued, and an event is recorded behind the copy. The host reads the step's outputs once that
 //! event has completed, whether or not later steps were issued on the stream meanwhile: this is
-//! what lets a step land after the next one was launched ([`Runner::start`](crate::Runner::start)).
+//! what lets a step land after the next one was launched ([`Runner::start`](crate::runner::Runner::start)).
 //!
 //! The memory is a set of turns, one per step whose outputs are issued and not yet read. A turn is
 //! taken when a step issues its copy and given back when the host has read it; a step that finds
