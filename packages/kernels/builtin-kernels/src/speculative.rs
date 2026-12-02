@@ -100,9 +100,9 @@ const MARKOV_CHAIN_BUFFER: Buffer = Buffer {
 /// The ranks the fused chain reduces over (its epoch-tagged lanes are built for 2, 4 or 8).
 const CHAIN_RANKS: [usize; 3] = [2, 4, 8];
 
-/// The maximum depths and vocabulary size supported by the 15-bit-epoch / 17-bit-index packed key.
+/// The maximum depths and vocabulary size supported by the 14-bit-epoch / 18-bit-index packed key.
 const CHAIN_MAX_DEPTHS: usize = 8;
-const CHAIN_MAX_VOCAB: usize = 1 << 17;
+const CHAIN_MAX_VOCAB: usize = 1 << 18;
 
 /// The 128-column head tiles one CTA of the fused chain keeps resident: a shard of up to twice
 /// the multiprocessors' tiles runs in one co-resident wave.
