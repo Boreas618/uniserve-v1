@@ -669,6 +669,44 @@ fn the_reserve_evicts_the_blocks_released_longest_ago_first() {
     );
 }
 
+/// A block the reserve finds held stays in the eviction order, as last used: two requests that
+/// fill the cache together make the reserve read the order while every block in it is held by
+/// one of them, and once both ended, the blocks they published give way to a later request's
+/// decode, which runs to its end without falling short.
+#[test]
+fn blocks_held_when_the_reserve_reads_them_give_way_once_their_requests_end() {
+    // 40 blocks of four positions; each of the two requests reaches 20 + 58 positions, twenty
+    // blocks, so together they leave the reserve no room while holding every published block.
+    let mut harness = Deployment::tokens().kv_units(40).build();
+    let filling: Vec<_> = (0..2u64)
+        .map(|index| harness.submit(token(index + 1, 20, 58)))
+        .collect();
+    harness.run_until(2000, |harness| {
+        filling.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    for id in &filling {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    let short = shortages(&harness);
+
+    // The later request reaches 4 + 56 positions, fifteen blocks, of which the free room holds
+    // two: the rest is the room of the blocks the two ended requests published.
+    let decoding = harness.submit(token(9, 4, 56));
+    harness.run_until(2000, |harness| harness.terminal(decoding).is_some());
+
+    assert!(
+        harness.finished_with(decoding, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(decoding).len(), 56);
+    assert_eq!(shortages(&harness), short, "{}", harness.summary());
+}
+
 /// The reserve frees only cached blocks no request holds; a true overload, room that the cached
 /// blocks cannot make, is still decided by the schedule's configured shortage policy: requests
 /// of priorities 0, 9 and 0 that the cache, full of unheld cached blocks, holds together but not
