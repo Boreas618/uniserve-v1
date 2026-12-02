@@ -107,7 +107,7 @@ const ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER: Buffer = Buffer {
 /// (`Fill::Bits16(0x8000)`): three 36 MiB slots (`18 MiB` Stage-1 peer mailboxes + `18 MiB`
 /// Stage-2 multicast sums, covering full BS=64 FFN without chunking) and 256 B local sequence
 /// state.
-const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
+pub(crate) const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
     name: "builtin-kernels/all_reduce_gated_residual_norm_bt",
     bytes: 108 * MIB,
     local_bytes: 256,
@@ -1738,10 +1738,17 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
                         bt_local,
                         bt_region,
                         bt_local_bytes,
+                        Arg::from(a.skip_publish),
                     ],
                 )
             }
             None => {
+                if a.skip_publish != 0 {
+                    return Err(Error::new(format!(
+                        "all_reduce_gated_residual_norm: skip_publish={} requires an eligible multicast symmetric buffer",
+                        a.skip_publish
+                    )));
+                }
                 collective::all_reduce(axis, a.partial)?;
                 let unbound = Tensor::unbound();
                 if has_shared {

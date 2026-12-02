@@ -277,6 +277,36 @@ impl Moe {
         out: &mut Tensor,
         shared_out: &mut Tensor,
     ) -> Result<Option<Axis>> {
+        let (over, _) = self.forward_with_shared_for_grn(
+            x,
+            scores,
+            shared_mid,
+            shared_down,
+            shared_activation,
+            out,
+            shared_out,
+            None,
+        )?;
+        Ok(over)
+    }
+
+    /// Like [`Self::forward_with_shared_into`], and when `publish_axis` is `Some(axis)` and the
+    /// CUDA `combine_normed` fast path is eligible for direct epilogue publish into
+    /// [`crate::ops::AllReduceGatedResidualNorm`]'s symmetric buffer along `axis`, publishes
+    /// directly from `combine_normed` and returns `(over, publish_mode)` (`1` = Lamport 1-shot,
+    /// `2` = BT 2-shot, `0` = not pre-published) to pass as `skip_publish`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_shared_for_grn(
+        &self,
+        x: &Tensor,
+        scores: &Tensor,
+        shared_mid: &Tensor,
+        shared_down: &RowLinear,
+        shared_activation: usize,
+        out: &mut Tensor,
+        shared_out: &mut Tensor,
+        publish_axis: Option<Axis>,
+    ) -> Result<(Option<Axis>, usize)> {
         if !self.exchanges
             && let Stacks::Mxfp4 { up, down } = &self.stacks
             && let Scoring::Sigmoid {
@@ -286,6 +316,27 @@ impl Moe {
             } = &self.scoring
             && let Some(down_w) = shared_down.transposed_weight()
         {
+            let tokens = x.len();
+            let hidden = x.width();
+            let can_publish = publish_axis.is_some()
+                && tokens > 0
+                && self.routing.top > 0
+                && self.routing.top <= 32
+                && x.dtype() == DType::Bf16
+                && out.dtype() == DType::Bf16
+                && shared_out.dtype() == DType::Bf16
+                && out.strides() == [hidden, 1]
+                && shared_out.strides() == [hidden, 1]
+                && self.norm.0.is_bound()
+                && self.norm.0.dtype() == DType::F32
+                && self.norm.0.strides() == [hidden, 1];
+            let (publish_axis_code, publish_mode) = match (publish_axis, can_publish) {
+                (Some(axis), true) => (
+                    axis.code() as usize,
+                    super::ar_grn_direct_publish_mode(axis, tokens, hidden)?,
+                ),
+                _ => (0, 0),
+            };
             let live = compute::live_rows()?;
             call::<Mxfp4SparseExperts>(Mxfp4SparseExpertsArgs {
                 hidden: x,
@@ -313,8 +364,10 @@ impl Moe {
                 block: &self.routing.block,
                 out,
                 shared_out,
+                publish_axis: publish_axis_code,
+                publish_mode,
             })?;
-            return Ok(self.over);
+            return Ok((self.over, publish_mode));
         }
         if let Some(down_w) = shared_down.transposed_weight() {
             call::<ActLinear>(ActLinearArgs {
@@ -328,7 +381,7 @@ impl Moe {
             let shared_bf16 = shared_mid.to_dtype(x.dtype())?;
             shared_down.forward_into(&shared_bf16, shared_out)?;
         }
-        self.forward_into(x, scores, out)
+        Ok((self.forward_into(x, scores, out)?, 0))
     }
 
     /// The block's output over `x`, `[tokens, hidden]`, from the router's `scores`
