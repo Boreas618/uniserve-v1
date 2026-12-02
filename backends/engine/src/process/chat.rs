@@ -1580,6 +1580,20 @@ impl ChatEngine {
         ) -> Result<evoserve::handler::Response, String>,
     {
         let mut batch = FormattedBatch::default();
+
+        // No event for a streamed response: it waited `server_config.stream_keep_alive` since
+        // its last bytes, and its handler keeps the connection alive ([`Output::Idle`]).
+        if events.is_empty() && session.streamed {
+            let reply = respond_fn(
+                &session.handler_key,
+                &session.handler_request,
+                &[Output::Idle],
+            )?;
+            session.handler_request.keep(reply.state);
+            batch.response = reply.bytes;
+            return Ok(batch);
+        }
+
         let mut others = std::mem::take(&mut session.others);
         let several = !others.is_empty();
 

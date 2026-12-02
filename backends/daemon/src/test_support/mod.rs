@@ -43,6 +43,11 @@ pub(crate) const REPLY: &[u8] = b"REPLY ";
 /// connection, as one document: `COMPUTE\n` ([`scripted_client`]).
 pub(crate) const COMPUTE: &[u8] = b"COMPUTE\n";
 
+/// The line a scripted engine's handler takes for a compute request whose response streams on
+/// its own connection: `STREAM\n` ([`scripted_client`]). Its handler formats each event as
+/// `EVENT\n`, and keeps the stream alive with `IDLE\n` when it is asked to format no event.
+pub(crate) const STREAM: &[u8] = b"STREAM\n";
+
 /// The prefix of the bytes a scripted engine's handler takes for a video request naming its
 /// references by URL, one per line after it: `MEDIA\n<url>\n...` ([`scripted_client`]). The
 /// handler asks the daemon for them (`FetchMedia`) and responds with the media that came with
@@ -452,15 +457,18 @@ pub(crate) fn scripted_client_with(
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
                     // A line `COMPUTE`: a compute request whose whole response the handler formats
-                    // on its connection once its request ended.
+                    // on its connection once its request ended; a line `STREAM`, one whose
+                    // response streams there.
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::HandleBytes(handle)),
-                    })) if handle.input.starts_with(COMPUTE) => {
+                    })) if handle.input.starts_with(COMPUTE) || handle.input.starts_with(STREAM) => {
+                        let streamed = handle.input.starts_with(STREAM);
                         let handled = wire::HandledBytes {
-                            consumed: COMPUTE.len() as u64,
+                            consumed: if streamed { STREAM } else { COMPUTE }.len() as u64,
                             compute: Some(wire::ComputeTask {
                                 request: lowered(handle.trace).encode_wire(),
                                 session: b"compute".to_vec(),
+                                streamed,
                                 ..Default::default()
                             }),
                             ..Default::default()
@@ -494,7 +502,8 @@ pub(crate) fn scripted_client_with(
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
                     // A batch of a compute response's events, which the handler formats as one
-                    // line `EVENT` each, and `DONE` after a terminal one, which finishes it.
+                    // line `EVENT` each, and `DONE` after a terminal one, which finishes it; a
+                    // batch of none, a streamed response's keep-alive, as `IDLE`.
                     Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
                         kind: Some(wire::engine_command::Kind::FormatEvents(format)),
                     })) => {
@@ -505,6 +514,9 @@ pub(crate) fn scripted_client_with(
                             })
                         });
                         let mut response = b"EVENT\n".repeat(format.events.len());
+                        if format.events.is_empty() {
+                            response.extend_from_slice(b"IDLE\n");
+                        }
                         if finished {
                             response.extend_from_slice(b"DONE\n");
                         }

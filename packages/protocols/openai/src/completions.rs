@@ -377,7 +377,8 @@ impl<'a> Gathered<'a> {
             | Output::ToolCall { .. }
             | Output::Arguments { .. }
             | Output::Job(_)
-            | Output::Media { .. } => {}
+            | Output::Media { .. }
+            | Output::Idle => {}
         }
     }
 
