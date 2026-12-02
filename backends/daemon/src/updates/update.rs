@@ -8,7 +8,6 @@
 //! convergence trace (`tools/verification/convergence`, `Updater.tla`).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::time::Duration;
 
 use proto::admin::{
@@ -19,7 +18,7 @@ use proto::process::{self, Report, command, report};
 use serde_json::{Value, json};
 use evoserve_core::updater as core;
 
-use crate::epoch::{Epoch, EpochId, EpochRecord, Epochs};
+use crate::epoch::{Epoch, EpochId, EpochRecord};
 use crate::package::trace::{config_name, name_of, scopes as trace_scopes};
 use crate::supervision::processes::{Event, scope_from_core};
 
@@ -143,7 +142,6 @@ impl Update {
     pub(crate) fn generation(
         number: u64,
         target: Epoch,
-        _epochs: Arc<Epochs>,
         serving: EpochId,
         group: String,
         nodes: Vec<Node>,
@@ -217,11 +215,9 @@ impl Update {
 
     /// An epoch update: `switch`'s target engines start beside the serving engines `nodes`, and
     /// service moves to them.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn epoch(
         number: u64,
         target: Epoch,
-        _epochs: Arc<Epochs>,
         serving: EpochId,
         group: String,
         nodes: Vec<Node>,

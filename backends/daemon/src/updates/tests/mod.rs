@@ -157,7 +157,6 @@ impl Deployment {
         Update::generation(
             number,
             self.target.clone(),
-            Arc::clone(&self.epochs),
             self.recorded,
             "engine".to_owned(),
             nodes,
@@ -237,7 +236,6 @@ impl Deployment {
         Update::epoch(
             number,
             self.target.clone(),
-            Arc::clone(&self.epochs),
             self.recorded,
             "engine".to_owned(),
             nodes,
