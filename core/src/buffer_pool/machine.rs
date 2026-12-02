@@ -288,6 +288,8 @@ impl BufferPool {
         ensures
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).completions.view() == old(self).completions.view(),
@@ -314,6 +316,8 @@ impl BufferPool {
         ensures
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).completions.view() == old(self).completions.view(),
@@ -336,6 +340,8 @@ impl BufferPool {
             invariant
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 self.spec_view() == old(self).spec_view(),
                 self.num_regions_spec() == old(self).num_regions_spec(),
                 self.completions.view() == old(self).completions.view(),
@@ -472,6 +478,7 @@ impl Machine for BufferPool {
         }
     }
 
+    #[verifier::rlimit(25)]
     fn next(&mut self) -> Option<Output> {
         if let Some((queue, id, completion)) = self.next_completion() {
             return Some(Output::Completion {

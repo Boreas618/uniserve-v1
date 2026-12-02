@@ -12,8 +12,11 @@ use crate::key::Key;
 use super::{BlockId, BufferPool, Memories};
 #[cfg(verus_keep_ghost)]
 use super::{
-    bid_seq_count, f_bid_count, f_entry_refs, held_at, held_eq, lemma_bid_seq_count_suffix_step,
+    bid_seq_count, block_roles_ok_fields, f_bid_count, f_entry_host_refs, f_entry_refs, held_at,
+    held_eq, lemma_bid_seq_count_suffix_step,
 };
+#[cfg(verus_keep_ghost)]
+use crate::collections::seq_sum;
 
 verus! {
 
@@ -38,6 +41,8 @@ impl BufferPool {
             invariant
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -55,6 +60,22 @@ impl BufferPool {
                                 cidx as int,
                                 f_entry_refs(block_id),
                             );
+                            lemma_seq_sum_at(
+                                self.cache.vals_spec(),
+                                cidx as int,
+                                f_entry_host_refs(block_id),
+                            );
+                            assert(block_roles_ok_fields(
+                                self.cache.vals_spec(),
+                                self.owners.vals_spec(),
+                                self.groups.vals_spec(),
+                                self.holds.vals_spec(),
+                                self.copies.vals_spec(),
+                                self.ghost_held@,
+                                self.ghost_priv@,
+                                self.ghost_commit@,
+                                block_id,
+                            ));
                             self.lemma_held_is_live(block_id);
                         }
                         Some(block_id)
@@ -128,14 +149,48 @@ impl BufferPool {
             None => return false,
         };
         let ghost after_rm = self.ghost_held@;
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+        }
         let mut i: usize = 0;
         while i < blocks.len()
             invariant
                 self.inv(),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= i <= blocks@.len(),
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
                 forall|b: BlockId| #[trigger] held_at(after_rm, b)
                     == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
                 forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)

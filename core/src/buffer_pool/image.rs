@@ -3307,6 +3307,8 @@ impl BufferPool {
             responses_out: FifoQueue::new(),
             traces: DenseMap::new(),
             ghost_held: Ghost(super::held_empty()),
+            ghost_priv: Ghost(super::held_empty()),
+            ghost_commit: Ghost(super::held_empty()),
         };
         proof {
             assert(image.blocks_states().subrange(0, num_blocks as int) =~= image.blocks_states());
@@ -3321,9 +3323,13 @@ impl BufferPool {
             assert(pool.state() == image.state());
             assert(pool.struct_inv());
             assert(super::ghost_held_empty_map(pool.ghost_held@));
+            assert(super::ghost_held_empty_map(pool.ghost_priv@));
+            assert(super::ghost_held_empty_map(pool.ghost_commit@));
         }
         let ghost restored = pool;
         pool.recount()?;
+        pool.verify_regions_covered()?;
+        pool.validate_roles()?;
         proof {
             lemma_same_state(pool, restored);
         }

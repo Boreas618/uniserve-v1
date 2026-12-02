@@ -39,8 +39,10 @@ use super::{
 };
 #[cfg(verus_keep_ghost)]
 use super::{
-    bid_seq_count, copy_list_refs, f_bid_count, f_copy_refs, f_held_refs, f_owner_refs,
-    f_owner_table_refs, f_vec_bid_refs, held_at, held_eq, lemma_bid_seq_count_suffix_step,
+    bid_seq_count, block_roles_ok_fields, copy_is_priv_write, copy_list_priv_write_refs,
+    copy_list_refs, copy_priv_write_refs, f_bid_count, f_copy_priv_write_refs, f_copy_refs,
+    f_held_refs, f_owner_refs, f_owner_table_refs, f_vec_bid_refs, held_at, held_eq,
+    keeps_pending_commits, lemma_bid_seq_count_suffix_step,
 };
 
 verus! {
@@ -190,6 +192,8 @@ impl BufferPool {
         ensures
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            held_eq(final(self).ghost_commit@, old(self).ghost_commit@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -207,6 +211,36 @@ impl BufferPool {
         }
         if let Some(idx) = self.owners_find(client, owner) {
             self.owner_set_moving(idx, true);
+        }
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) <= held_at(self.ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b) <= held_at(self.ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.copies.vals_spec(),
+                    self.ghost_held@,
+                    self.ghost_priv@,
+                    self.ghost_commit@,
+                    b,
+                ));
+            };
         }
         self.defer(
             client,
@@ -229,6 +263,9 @@ impl BufferPool {
         ensures
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_pending_commits(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -264,6 +301,24 @@ impl BufferPool {
         if let Some(found) = self.owners_remove(client, owner) {
             let blocks = self.disown_owner(found);
             let ghost after_rm = self.ghost_held@;
+            proof {
+                assert forall|b: BlockId|
+                    #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+                    && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+                by {
+                    assert(block_roles_ok_fields(
+                        old(self).cache.vals_spec(),
+                        old(self).owners.vals_spec(),
+                        old(self).groups.vals_spec(),
+                        old(self).holds.vals_spec(),
+                        old(self).copies.vals_spec(),
+                        old(self).ghost_held@,
+                        old(self).ghost_priv@,
+                        old(self).ghost_commit@,
+                        b,
+                    ));
+                };
+            }
             let mut i: usize = 0;
             while i < blocks.len()
                 invariant
@@ -271,7 +326,11 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
+                    self.ghost_priv@ == old(self).ghost_priv@,
+                    self.ghost_commit@ == old(self).ghost_commit@,
                     0 <= i <= blocks@.len(),
+                    forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+                        && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
                     forall|b: BlockId| #[trigger] held_at(after_rm, b)
                         == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
                     forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
@@ -320,6 +379,8 @@ impl BufferPool {
         ensures
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            held_eq(final(self).ghost_commit@, old(self).ghost_commit@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -330,6 +391,8 @@ impl BufferPool {
             invariant
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.lends.keys_spec().len(),
             decreases self.lends.keys_spec().len() - i,
@@ -372,6 +435,8 @@ impl BufferPool {
             invariant
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
+                held_eq(self.ghost_priv@, old(self).ghost_priv@),
+                held_eq(self.ghost_commit@, old(self).ghost_commit@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -504,6 +569,38 @@ impl BufferPool {
             None => return None,
         };
         let mut held: Vec<BlockId> = Vec::with_capacity(blocks.len());
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+        }
         let mut i: usize = 0;
         while i < blocks.len()
             invariant
@@ -511,6 +608,10 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+                    && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
                 self.blocks@.len() == old(self).blocks@.len(),
                 forall|b: int| 0 <= b < self.blocks@.len() ==>
                     self.blocks@[b].is_some() == old(self).blocks@[b].is_some(),
@@ -541,6 +642,38 @@ impl BufferPool {
             }
             i = i + 1;
         }
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) + bid_seq_count(held@, b)
+                <= held_at(self.ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b) + bid_seq_count(held@, b)
+                <= held_at(self.ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+        }
         // If this `(peer, client, owner)` already stood, release its prior refs cleanly.
         if let Some(prev) = self.borrows_insert((peer, client, owner), held) {
             let ghost after_ins = self.ghost_held@;
@@ -551,6 +684,10 @@ impl BufferPool {
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
+                    self.ghost_priv@ == old(self).ghost_priv@,
+                    self.ghost_commit@ == old(self).ghost_commit@,
+                    forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+                        && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
                     0 <= p <= prev@.len(),
                     forall|b: BlockId| #[trigger] held_at(after_ins, b)
                         == held_at(old(self).ghost_held@, b) + bid_seq_count(prev@, b),
@@ -592,6 +729,8 @@ impl BufferPool {
             invariant
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= j <= blocks@.len(),
             decreases blocks@.len() - j,
@@ -652,11 +791,45 @@ impl BufferPool {
             return asked;
         }
         let mut gone: Vec<(u64, ClientId, OwnerId)> = Vec::new();
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+        }
         let mut i: usize = 0;
         while i < self.borrows.len()
             invariant
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.borrows.keys_spec().len(),
             decreases self.borrows.keys_spec().len() - i,
@@ -667,11 +840,45 @@ impl BufferPool {
             }
             i = i + 1;
         }
+        proof {
+            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+        }
         let mut j: usize = 0;
         while j < gone.len()
             invariant
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -723,6 +930,14 @@ impl BufferPool {
                     }
                 }
                 let (memories, pages) = self.held_extent(held.as_slice());
+                proof {
+                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b) + bid_seq_count(held@, b)
+                        <= held_at(self.ghost_held@, b)
+                    by {};
+                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b) + bid_seq_count(held@, b)
+                        <= held_at(self.ghost_held@, b)
+                    by {};
+                }
                 let _ = self.borrows_insert(held_by, held);
                 asked.push(Revoke {
                     peer,
@@ -765,6 +980,8 @@ impl BufferPool {
         ensures
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -774,6 +991,38 @@ impl BufferPool {
             None => return false,
         };
         let ghost after_rm = self.ghost_held@;
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+        }
         let mut k: usize = 0;
         while k < blocks.len()
             invariant
@@ -781,6 +1030,10 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+                    && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
                 0 <= k <= blocks@.len(),
                 forall|b: BlockId| #[trigger] held_at(after_rm, b)
                     == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
@@ -925,6 +1178,8 @@ impl BufferPool {
         ensures
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -935,6 +1190,38 @@ impl BufferPool {
             Err(c) => return Err(c),
         };
         let memory = self.memory(client, group);
+        proof {
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+            assert forall|b: BlockId|
+                #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b)
+            by {
+                assert(block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
+        }
 
         // Each table's blocks: its class's size and its one region, with room for them all.
         let mut wanted: Vec<(u8, u32, u32, u8, u32)> = Vec::with_capacity(tables.len());
@@ -943,10 +1230,16 @@ impl BufferPool {
             invariant
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 self.copies == old(self).copies,
+                self.groups == old(self).groups,
                 self.blocks@ == old(self).blocks@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= ti <= tables@.len(),
+                wanted@.len() == ti,
+                self.groups.dom_spec().contains((client, group)) ==> memory.0 != 0,
+                ti > 0 ==> memory.0 != 0,
             decreases tables@.len() - ti,
         {
             let (class, at, count) = tables[ti];
@@ -964,6 +1257,10 @@ impl BufferPool {
                 Ok(r) => r,
                 Err(cause) => return Err(cause),
             };
+            proof {
+                assert(self.groups.dom_spec().contains((client, group)));
+                assert(memory.0 != 0);
+            }
             wanted.push((class, at, count, region, size));
             ti = ti + 1;
         }
@@ -981,6 +1278,8 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     self.ghost_held@ == old(self).ghost_held@,
+                    self.ghost_priv@ == old(self).ghost_priv@,
+                    self.ghost_commit@ == old(self).ghost_commit@,
                     self.copies == old(self).copies,
                     self.blocks@ == old(self).blocks@,
                     super::keeps_outputs(*old(self), *self),
@@ -995,6 +1294,8 @@ impl BufferPool {
                     invariant
                         self.inv(),
                         self.ghost_held@ == old(self).ghost_held@,
+                        self.ghost_priv@ == old(self).ghost_priv@,
+                        self.ghost_commit@ == old(self).ghost_commit@,
                         self.copies == old(self).copies,
                         self.blocks@ == old(self).blocks@,
                         super::keeps_outputs(*old(self), *self),
@@ -1024,6 +1325,10 @@ impl BufferPool {
             invariant
                 self.inv(),
                 self.copies == old(self).copies,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b),
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
+                wanted@.len() > 0 ==> memory.0 != 0,
                 self.blocks@.len() >= old(self).blocks@.len(),
                 forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                     ==> self.blocks@[b].is_some(),
@@ -1035,8 +1340,16 @@ impl BufferPool {
                 forall|x: int| 0 <= x < wi ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
                 forall|x: int| 0 <= x < wi && self.paged_class_spec(client, wanted@[x].0) ==>
                     (#[trigger] taken@[x])@.len() == 0,
+                forall|x: int, j: int| 0 <= x < wi && 0 <= j < (#[trigger] taken@[x])@.len() ==> {
+                    let bid = (#[trigger] taken@[x]@[j]);
+                    &&& (bid as int) < self.blocks@.len()
+                    &&& self.blocks@[bid as int].is_some()
+                    &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                },
                 forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                     == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
+                forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                    == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
                 self.classes == old(self).classes,
             decreases wanted@.len() - wi,
         {
@@ -1056,6 +1369,11 @@ impl BufferPool {
                         by {
                             lemma_seq_sum_push(pre_taken, alloc_v, f_vec_bid_refs(b));
                         };
+                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                            == held_at(old(self).ghost_priv@, b) + seq_sum(gone@, f_vec_bid_refs(b))
+                        by {
+                            lemma_seq_sum_push(pre_taken, alloc_v, f_vec_bid_refs(b));
+                        };
                     }
                     self.reclaim_all(gone);
                     return Ok(Some(Completion::Shortage { owner: Some(owner) }));
@@ -1066,6 +1384,11 @@ impl BufferPool {
             proof {
                 assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                     == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b))
+                by {
+                    lemma_seq_sum_push(pre_taken, alloc_v, f_vec_bid_refs(b));
+                };
+                assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                    == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b))
                 by {
                     lemma_seq_sum_push(pre_taken, alloc_v, f_vec_bid_refs(b));
                 };
@@ -1080,6 +1403,9 @@ impl BufferPool {
                 self.inv(),
                 self.copies == old(self).copies,
                 self.classes == old(self).classes,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+                    && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
                 self.blocks@.len() >= old(self).blocks@.len(),
                 forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                     ==> self.blocks@[b].is_some(),
@@ -1091,8 +1417,16 @@ impl BufferPool {
                 forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
                 forall|x: int| wp <= x < taken@.len() && self.paged_class_spec(client, wanted@[x].0) ==>
                     (#[trigger] taken@[x])@.len() == 0,
+                forall|x: int, j: int| 0 <= x < taken@.len() && 0 <= j < (#[trigger] taken@[x])@.len() ==> {
+                    let bid = (#[trigger] taken@[x]@[j]);
+                    &&& (bid as int) < self.blocks@.len()
+                    &&& self.blocks@[bid as int].is_some()
+                    &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                },
                 forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                     == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
+                forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                    == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
             decreases wanted@.len() - wp,
         {
             let (class, at, count, _, _) = wanted[wp];
@@ -1122,6 +1456,12 @@ impl BufferPool {
                             assert(bid_seq_count(pre_taken[wp as int]@, b) == 0);
                             lemma_seq_sum_update(pre_taken, wp as int, blk_v, f_vec_bid_refs(b));
                         };
+                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                            == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b))
+                        by {
+                            assert(bid_seq_count(pre_taken[wp as int]@, b) == 0);
+                            lemma_seq_sum_update(pre_taken, wp as int, blk_v, f_vec_bid_refs(b));
+                        };
                     }
                     let mut rest = asked;
                     while rest.len() > 0
@@ -1146,6 +1486,9 @@ impl BufferPool {
             invariant
                 self.inv(),
                 self.copies == old(self).copies,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b) <= held_at(old(self).ghost_held@, b)
+                    && held_at(old(self).ghost_commit@, b) <= held_at(old(self).ghost_held@, b),
                 self.blocks@.len() >= old(self).blocks@.len(),
                 forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                     ==> self.blocks@[b].is_some(),
@@ -1158,12 +1501,29 @@ impl BufferPool {
                 taken@.len() == wanted@.len(),
                 0 <= wi2 <= wanted@.len(),
                 forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
+                forall|x: int, j: int| 0 <= x < taken@.len() && 0 <= j < (#[trigger] taken@[x])@.len() ==> {
+                    let bid = (#[trigger] taken@[x]@[j]);
+                    &&& (bid as int) < self.blocks@.len()
+                    &&& self.blocks@[bid as int].is_some()
+                    &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                },
                 forall|b: BlockId| #[trigger] held_at(after_alloc, b)
                     == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
+                forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                    == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
                 forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                     + seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
                     == held_at(after_alloc, b) + copy_list_refs(copies@, b),
-                forall|c: int| 0 <= c < copies@.len() ==> !(#[trigger] copies@[c]).fill,
+                forall|b: BlockId| copy_list_priv_write_refs(copies@, b)
+                    == seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b)),
+                forall|c: int| 0 <= c < copies@.len() ==> {
+                    let cp = #[trigger] copies@[c];
+                    &&& !cp.fill
+                    &&& cp.to is Import
+                    &&& (cp.write as int) < self.blocks@.len()
+                    &&& self.blocks@[cp.write as int].is_some()
+                    &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                },
             decreases wanted@.len() - wi2,
         {
             let (class, at, count, _, _) = wanted[wi2];
@@ -1173,6 +1533,7 @@ impl BufferPool {
                 invariant
                     self.inv(),
                     self.copies == old(self).copies,
+                    self.ghost_commit@ == old(self).ghost_commit@,
                     self.blocks@.len() >= old(self).blocks@.len(),
                     forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                         ==> self.blocks@[b].is_some(),
@@ -1187,11 +1548,29 @@ impl BufferPool {
                     blk_list_len == taken@[wi2 as int]@.len(),
                     blk_list_len <= count as nat,
                     0 <= bi <= blk_list_len,
+                    forall|x: int, j: int| 0 <= x < taken@.len() && 0 <= j < (#[trigger] taken@[x])@.len() ==> {
+                        let bid = (#[trigger] taken@[x]@[j]);
+                        &&& (bid as int) < self.blocks@.len()
+                        &&& self.blocks@[bid as int].is_some()
+                        &&& self.blocks@[bid as int].unwrap().valid.nonempty_spec()
+                    },
+                    forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
+                        == held_at(old(self).ghost_priv@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
                     forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                         + seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
                         + bid_seq_count(taken@[wi2 as int]@.subrange(0, bi as int), b)
                         == held_at(after_alloc, b) + copy_list_refs(copies@, b),
-                    forall|c: int| 0 <= c < copies@.len() ==> !(#[trigger] copies@[c]).fill,
+                    forall|b: BlockId| copy_list_priv_write_refs(copies@, b)
+                        == seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
+                            + bid_seq_count(taken@[wi2 as int]@.subrange(0, bi as int), b),
+                    forall|c: int| 0 <= c < copies@.len() ==> {
+                        let cp = #[trigger] copies@[c];
+                        &&& !cp.fill
+                        &&& cp.to is Import
+                        &&& (cp.write as int) < self.blocks@.len()
+                        &&& self.blocks@[cp.write as int].is_some()
+                        &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                    },
                 decreases blk_list_len - bi,
             {
                 let ghost pre_copies = copies@;
@@ -1249,6 +1628,20 @@ impl BufferPool {
                         lemma_seq_sum_push(pre_copies, pushed_cp, f_copy_refs(b));
                         lemma_seq_sum_push(taken@[wi2 as int]@.subrange(0, bi as int), write_id, f_bid_count(b));
                     };
+                    assert forall|b: BlockId| copy_list_priv_write_refs(copies@, b)
+                        == seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
+                            + bid_seq_count(taken@[wi2 as int]@.subrange(0, bi + 1), b)
+                    by {
+                        assert(copy_list_priv_write_refs(pre_copies, b)
+                            == seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
+                                + bid_seq_count(taken@[wi2 as int]@.subrange(0, bi as int), b));
+                        assert(copies@ =~= pre_copies.push(pushed_cp));
+                        assert(pushed_cp.to is Import && !pushed_cp.fill && pushed_cp.write == write_id);
+                        assert(copy_is_priv_write(pushed_cp));
+                        assert(copy_priv_write_refs(pushed_cp, b) == (if write_id == b { 1nat } else { 0nat }));
+                        lemma_seq_sum_push(pre_copies, pushed_cp, f_copy_priv_write_refs(b));
+                        lemma_seq_sum_push(taken@[wi2 as int]@.subrange(0, bi as int), write_id, f_bid_count(b));
+                    };
                 }
                 bi = bi + 1;
             }
@@ -1263,11 +1656,36 @@ impl BufferPool {
                 by {
                     lemma_seq_sum_push(taken@.subrange(0, wi2 as int), taken@[wi2 as int], f_vec_bid_refs(b));
                 };
+                assert forall|b: BlockId| copy_list_priv_write_refs(copies@, b)
+                    == seq_sum(taken@.subrange(0, wi2 + 1), f_vec_bid_refs(b))
+                by {
+                    lemma_seq_sum_push(taken@.subrange(0, wi2 as int), taken@[wi2 as int], f_vec_bid_refs(b));
+                };
             }
             wi2 = wi2 + 1;
         }
         proof {
             assert(taken@.subrange(0, taken@.len() as int) =~= taken@);
+            assert forall|b: BlockId| super::copy_list_slot_write_refs(copies@, b) == 0 by {
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_slot_write_refs(b));
+            };
+            assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b) + copy_list_refs(copies@, b)
+                <= held_at(self.ghost_held@, b)
+                && (held_at(self.ghost_priv@, b) - copy_list_priv_write_refs(copies@, b)) + copy_list_refs(copies@, b)
+                    <= held_at(self.ghost_held@, b)
+            by {
+                assert(super::block_roles_ok_fields(
+                    old(self).cache.vals_spec(),
+                    old(self).owners.vals_spec(),
+                    old(self).groups.vals_spec(),
+                    old(self).holds.vals_spec(),
+                    old(self).copies.vals_spec(),
+                    old(self).ghost_held@,
+                    old(self).ghost_priv@,
+                    old(self).ghost_commit@,
+                    b,
+                ));
+            };
         }
 
         let task = (queue, request);
@@ -1373,6 +1791,7 @@ impl BufferPool {
     /// An import's task ended: the owner takes requests again, and with every page copied its
     /// blocks enter its table, private, responded to with `Imported` with their runs; otherwise they
     /// are released when the copies are dropped, responded to with `Failed`.
+    #[verifier::rlimit(25)]
     pub(crate) fn imported(
         &mut self,
         task: (QueueId, RequestId),
@@ -1381,11 +1800,26 @@ impl BufferPool {
     ) -> (res: Option<Completion>)
         requires
             old(self).inv(),
-            forall|ci: int| 0 <= ci < copies@.len() ==>
-                held_at(old(self).ghost_held@, (#[trigger] copies@[ci]).write) >= 1,
+            forall|ci: int| 0 <= ci < copies@.len() ==> {
+                let cp = #[trigger] copies@[ci];
+                &&& held_at(old(self).ghost_held@, cp.write) >= 1
+                &&& (cp.to is Import ==> {
+                    &&& !cp.fill
+                    &&& (cp.write as int) < old(self).blocks@.len()
+                    &&& old(self).blocks@[cp.write as int].is_some()
+                    &&& old(self).blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                })
+            },
+            forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b)
+                >= copy_list_priv_write_refs(copies@, b),
         ensures
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            forall|b: BlockId|
+                (copy_list_priv_write_refs(copies@, b) == 0
+                    ==> held_at(final(self).ghost_priv@, b) == held_at(old(self).ghost_priv@, b))
+                && held_at(final(self).ghost_priv@, b) <= held_at(old(self).ghost_priv@, b),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -1408,9 +1842,25 @@ impl BufferPool {
         while ci < copies.len()
             invariant
                 self.inv(),
+                old(self).inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
-                forall|j: int| 0 <= j < copies@.len() ==>
-                    held_at(old(self).ghost_held@, (#[trigger] copies@[j]).write) >= 1,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                forall|j: int| 0 <= j < copies@.len() ==> {
+                    let cp = #[trigger] copies@[j];
+                    &&& held_at(old(self).ghost_held@, cp.write) >= 1
+                    &&& (cp.to is Import ==> {
+                        &&& !cp.fill
+                        &&& (cp.write as int) < self.blocks@.len()
+                        &&& self.blocks@[cp.write as int].is_some()
+                        &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                    })
+                },
+                forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b)
+                    >= copy_list_priv_write_refs(copies@, b),
+                forall|b: BlockId|
+                    (copy_list_priv_write_refs(copies@.subrange(0, ci as int), b) == 0
+                        ==> held_at(self.ghost_priv@, b) == held_at(old(self).ghost_priv@, b))
+                    && held_at(self.ghost_priv@, b) <= held_at(old(self).ghost_priv@, b),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -1424,6 +1874,33 @@ impl BufferPool {
                     assert(held_at(old(self).ghost_held@, write_id) >= 1);
                     assert(held_at(self.ghost_held@, write_id) >= 1);
                     self.lemma_held_is_live(write_id);
+                    assert(block_roles_ok_fields(
+                        old(self).cache.vals_spec(),
+                        old(self).owners.vals_spec(),
+                        old(self).groups.vals_spec(),
+                        old(self).holds.vals_spec(),
+                        old(self).copies.vals_spec(),
+                        old(self).ghost_held@,
+                        old(self).ghost_priv@,
+                        old(self).ghost_commit@,
+                        write_id,
+                    ));
+                    assert(copies@ =~= copies@.subrange(0, ci as int)
+                        + copies@.subrange(ci as int, copies@.len() as int));
+                    lemma_seq_sum_concat(
+                        copies@.subrange(0, ci as int),
+                        copies@.subrange(ci as int, copies@.len() as int),
+                        f_copy_priv_write_refs(write_id),
+                    );
+                    assert(copies@.subrange(ci as int, copies@.len() as int)[0] == copies@[ci as int]);
+                    assert(copy_is_priv_write(copies@[ci as int]));
+                    lemma_seq_sum_at(
+                        copies@.subrange(ci as int, copies@.len() as int),
+                        0,
+                        f_copy_priv_write_refs(write_id),
+                    );
+                    assert(copy_list_priv_write_refs(copies@.subrange(0, ci as int), write_id) == 0);
+                    assert(held_at(self.ghost_priv@, write_id) >= 1);
                 }
                 let stated = self.block_stated(write_id);
                 let mut si: usize = 0;
@@ -1438,6 +1915,7 @@ impl BufferPool {
                 if let Some(oi) = self.owners_find(client, importing.owner) {
                     if (class as usize) < self.owners.val_at(oi).tables.len() {
                         let ghost pre_owners = self.owners;
+                        let ghost pre_blocks = self.blocks@;
                         self.own_block(write_id);
                         self.retain_block(write_id);
                         proof {
@@ -1446,15 +1924,78 @@ impl BufferPool {
                         if let Some(prev) =
                             self.owner_table_insert(oi, class, at, Held::Private(write_id))
                         {
+                            let ghost mid_blocks = self.blocks@;
                             if prev.is_private() {
                                 self.disown_block(prev.block_id());
                             }
+                            let ghost pre_rec_blocks = self.blocks@;
                             self.reclaim(prev.block_id());
+                            proof {
+                                assert forall|j: int| 0 <= j < copies@.len() implies {
+                                    let cp = #[trigger] copies@[j];
+                                    cp.to is Import ==> {
+                                        &&& !cp.fill
+                                        &&& (cp.write as int) < self.blocks@.len()
+                                        &&& self.blocks@[cp.write as int].is_some()
+                                        &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                                    }
+                                } by {
+                                    let cp = copies@[j];
+                                    if cp.to is Import {
+                                        assert(held_at(old(self).ghost_held@, cp.write) >= 1);
+                                        assert(held_at(self.ghost_held@, cp.write) >= 1);
+                                        assert(pre_blocks[cp.write as int].is_some());
+                                        assert(mid_blocks[cp.write as int].unwrap().valid
+                                            == pre_blocks[cp.write as int].unwrap().valid);
+                                        assert(pre_rec_blocks[cp.write as int].unwrap().valid
+                                            == mid_blocks[cp.write as int].unwrap().valid);
+                                        assert(self.blocks@[cp.write as int].unwrap().valid
+                                            == pre_rec_blocks[cp.write as int].unwrap().valid);
+                                    }
+                                };
+                            }
+                        } else {
+                            proof {
+                                assert forall|j: int| 0 <= j < copies@.len() implies {
+                                    let cp = #[trigger] copies@[j];
+                                    cp.to is Import ==> {
+                                        &&& !cp.fill
+                                        &&& (cp.write as int) < self.blocks@.len()
+                                        &&& self.blocks@[cp.write as int].is_some()
+                                        &&& self.blocks@[cp.write as int].unwrap().valid.nonempty_spec()
+                                    }
+                                } by {
+                                    let cp = copies@[j];
+                                    if cp.to is Import {
+                                        assert(pre_blocks[cp.write as int].is_some());
+                                        assert(self.blocks@[cp.write as int].unwrap().valid
+                                            == pre_blocks[cp.write as int].unwrap().valid);
+                                    }
+                                };
+                            }
                         }
                     }
                 }
             }
+            proof {
+                assert(copies@.subrange(0, ci as int).push(copies@[ci as int])
+                    =~= copies@.subrange(0, ci + 1));
+                assert forall|b: BlockId|
+                    copy_list_priv_write_refs(copies@.subrange(0, ci + 1), b)
+                        == copy_list_priv_write_refs(copies@.subrange(0, ci as int), b)
+                            + copy_priv_write_refs(copies@[ci as int], b)
+                by {
+                    lemma_seq_sum_push(
+                        copies@.subrange(0, ci as int),
+                        copies@[ci as int],
+                        f_copy_priv_write_refs(b),
+                    );
+                };
+            }
             ci = ci + 1;
+        }
+        proof {
+            assert(copies@.subrange(0, copies@.len() as int) =~= copies@);
         }
         Some(Completion::Imported { pages: runs })
     }

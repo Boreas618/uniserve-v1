@@ -1184,14 +1184,17 @@ impl BufferPool {
     }
 
     /// Concrete-to-abstract invariant bridge: for every reachable [`BufferPool`] satisfying
-    /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys [`spec_kv_conserved`], plus
-    /// concrete P8 fill-copy disjointness and sorted owner tables. Invoked by every
-    /// [`crate::Machine::take`], so every step of the machine states it of its result.
+    /// [`BufferPool::inv`], its [`BufferPool::spec_view`] obeys [`spec_kv_conserved`], full P3
+    /// conservation ([`spec::spec_p3_conservation`]), exact P7 capacity identity
+    /// ([`spec::spec_p7_capacity_identity`]), plus concrete P8 fill-copy disjointness and sorted
+    /// owner tables. Invoked by every [`crate::Machine::take`].
     pub proof fn lemma_inv_refines_spec_conservation(&self)
         requires
             self.inv(),
         ensures
             spec_kv_conserved(self.spec_view()),
+            spec::spec_p3_conservation(self.spec_view()),
+            spec::spec_p7_capacity_identity(self.spec_view()),
             self.fill_copies_disjoint_spec(),
             self.owner_tables_sorted_spec(),
             self.spec_view().now == self.now_spec(),
@@ -1201,11 +1204,45 @@ impl BufferPool {
         lemma_pool_regions_sets(self.regions@);
         lemma_blocks_units_contained_and_disjoint(self.blocks@, self.regions@);
 
+        // Full P3 coverage (`free ∪ held == member`) from `regions_covered`.
+        assert(s.free.union(s.held) =~= s.member) by {
+            assert forall|u: SpecUnit| s.member.contains(u) implies s.free.contains(u) || s.held.contains(u) by {
+                assert((u.0 as int) < self.regions@.len());
+                assert(self.regions@[u.0 as int].member_set().contains(u.1 as int));
+                if !s.free.contains(u) {
+                    assert(!self.regions@[u.0 as int].free_set().contains(u.1 as int));
+                    assert(!super::runs_hold_unit(Seq::empty(), u.0, u.1 as int));
+                    let bid = choose|bid: int|
+                        0 <= bid < self.blocks@.len()
+                            && (#[trigger] self.blocks@[bid]).is_some()
+                            && super::runs_hold_unit(self.blocks@[bid].unwrap().runs@, u.0, u.1 as int);
+                    let b = self.blocks@[bid].unwrap();
+                    let k = choose|k: int|
+                        0 <= k < b.runs@.len()
+                            && (#[trigger] b.runs@[k]).region == u.0
+                            && b.runs@[k].unit_set().contains(u.1 as int);
+                    assert forall|m: int| 0 <= m < b.runs@.len() implies
+                        (#[trigger] b.runs@[m]).end_spec() <= u32::MAX as int + 1
+                    by {
+                        let rm = b.runs@[m];
+                        assert(rm.wf(
+                            rm.region,
+                            self.regions@[rm.region as int].span_spec().0,
+                            self.regions@[rm.region as int].span_spec().1,
+                        ));
+                    };
+                    lemma_runs_units_membership(b.runs@);
+                    assert(spec_runs_units(b.runs@).contains(u));
+                    Self::lemma_blocks_units_contains_block(self.blocks@, bid, u);
+                }
+            };
+        };
+
         assert forall|r: u8| #[trigger] s.region_cap.dom().contains(r) implies {
             &&& spec::spec_region_units(s.member, r).len() == s.region_cap[r]
             &&& spec::spec_free_in(s, r).len() == s.cap_free[r]
             &&& spec::spec_free_in(s, r).len() + spec::spec_held_in(s, r).len()
-                <= s.region_cap[r]
+                == s.region_cap[r]
         } by {
             let reg = self.regions@[r as int];
             lemma_region_units_props(reg, r);
@@ -1215,9 +1252,8 @@ impl BufferPool {
             assert(ff =~= spec_region_free_units(reg));
             assert(fm =~= spec_region_member_units(reg));
             assert(ff.disjoint(fh));
-            assert(ff.union(fh).subset_of(fm));
+            assert(ff.union(fh) =~= fm);
             vstd::set_lib::lemma_set_disjoint_lens(ff, fh);
-            vstd::set_lib::lemma_len_subset(ff.union(fh), fm);
         };
 
         assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
