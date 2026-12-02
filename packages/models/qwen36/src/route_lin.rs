@@ -14,10 +14,11 @@
 //! W_rlin_r = [B_r | C_r]                                                [1288, 1536]
 //! ```
 //!
-//! At step time (`1 <= tokens <=` [`MAX_TOKENS`]), a single Tensor-Core (`mma.m16n8k16`) launch reads `W_out`
-//! and `W_rlin` once across all `tokens` rows (`m=1..16` 0-ULP bit-exact invariance) and directly
-//! publishes `out_r` + `router+sg` via `multimem.st` and each peer's `shared_gu` via peer-unicast
-//! `st` into a dedicated symmetric buffer of three `1.5 MiB` ring slots ([`SYMMETRIC_NAME`],
+//! At step time (`1 <= tokens <=` [`MAX_TOKENS`]), one Tensor-Core (`mma.m16n8k16`) launch per
+//! 64 tokens reads `W_out` and `W_rlin` once across its rows (`m=1..16` 0-ULP bit-exact
+//! invariance) and directly publishes `out_r` + `router+sg` via `multimem.st` and each peer's
+//! `shared_gu` via peer-unicast `st` into a dedicated symmetric buffer of three ring slots of
+//! four rank lanes, each lane holding [`MAX_TOKENS`] tokens ([`SYMMETRIC_NAME`],
 //! [`SYMMETRIC_BYTES`]). A single-phase 12-warp Lamport consumer then polls all 4 ranks
 //! concurrently, updates `residual`, and emits both `out_norm [T, 2048]` and `combined [T, 520]`.
 
@@ -44,13 +45,13 @@ const SHARED_INTERMEDIATE: usize = 512;
 const LOCAL_SHARED: usize = 128;
 
 /// Maximum token count served by the fused Tensor-Core `route_lin` path: a verification of
-/// three drafts (four tokens a row) over 16 rows.
-pub(crate) const MAX_TOKENS: usize = 64;
+/// three drafts (four tokens a row) over 32 rows.
+pub(crate) const MAX_TOKENS: usize = 128;
 
 /// Dedicated symmetric Lamport buffer name (strictly isolated from `all_reduce_add_rms_norm`).
-const SYMMETRIC_NAME: &str = "qwen36/route_lin_ar_norm_t64";
-/// 3 ring slots x 4 rank lanes x 384 KiB/lane = 4.5 MiB (rounds to 6 MiB multicast granularity).
-const SYMMETRIC_BYTES: usize = 3 * 1536 * 1024;
+const SYMMETRIC_NAME: &str = "qwen36/route_lin_ar_norm_t128";
+/// 3 ring slots x 4 rank lanes x 41216 uint4 per lane (`MAX_TOKENS` tokens of 322 uint4 each).
+const SYMMETRIC_BYTES: usize = 3 * 4 * 41216 * 16;
 /// `lstate[0]` = seq, `lstate[1]` = arrive, `lstate[2..4]` = `slot_clear_tokens[3]`.
 const SYMMETRIC_LOCAL_BYTES: usize = 256;
 /// Pre-filled `-0.0bf16` sentinel (`0x8000` in every 16-bit halfword) -> zero init barrier needed.
@@ -191,41 +192,75 @@ impl RouteLin {
         let tokens = z_r.len();
         let region_bytes = sym.unicast.len() as i64;
 
-        let (publish_kernel, publish_grid) = if tokens <= 16 {
+        // The publish kernel by token count. The 64-token kernel also takes the ring position of
+        // its first token: a step of 65..=128 tokens launches it twice, rows `64..` second.
+        const PASS: usize = 64;
+        let (publish_kernel, publish_grid, passes) = if tokens <= 16 {
             (
                 "evoserve_oproj_rlin_publish_bf16",
                 Grid::linear(256 + 33 + 128),
+                None,
             )
         } else if tokens <= 32 {
             (
                 "evoserve_oproj_rlin_publish_32_bf16",
                 Grid::linear(17 + 64 + 128),
+                None,
             )
         } else {
             (
                 "evoserve_oproj_rlin_publish_64_bf16",
                 Grid::linear(17 + 64 + 128),
+                Some(tokens.div_ceil(PASS)),
             )
         };
         let publish =
             compute::module(ROUTE_LIN_SOURCE, &[("KERNEL", Value::Text(publish_kernel))])?;
-        collective::launch(
-            Axis::Tensor,
-            &publish,
-            publish_grid,
-            &mut [
-                Arg::Read(z_r),
-                Arg::Read(residual),
-                Arg::Read(w_out),
-                Arg::Read(&self.w_rlin),
-                Arg::Write(&mut sym.multicast),
-                Arg::Write(&mut sym.peers),
-                Arg::Write(&mut sym.local),
-                Arg::from(region_bytes),
-                Arg::from(tokens as i32),
-                Arg::from(self.rank),
-            ],
-        )?;
+        match passes {
+            None => collective::launch(
+                Axis::Tensor,
+                &publish,
+                publish_grid,
+                &mut [
+                    Arg::Read(z_r),
+                    Arg::Read(residual),
+                    Arg::Read(w_out),
+                    Arg::Read(&self.w_rlin),
+                    Arg::Write(&mut sym.multicast),
+                    Arg::Write(&mut sym.peers),
+                    Arg::Write(&mut sym.local),
+                    Arg::from(region_bytes),
+                    Arg::from(tokens as i32),
+                    Arg::from(self.rank),
+                ],
+            )?,
+            Some(passes) => {
+                for pass in 0..passes {
+                    let first = pass * PASS;
+                    let count = PASS.min(tokens - first);
+                    let z_pass = z_r.narrow(0, first, count)?;
+                    let h0_pass = residual.narrow(0, first, count)?;
+                    collective::launch(
+                        Axis::Tensor,
+                        &publish,
+                        publish_grid,
+                        &mut [
+                            Arg::Read(&z_pass),
+                            Arg::Read(&h0_pass),
+                            Arg::Read(w_out),
+                            Arg::Read(&self.w_rlin),
+                            Arg::Write(&mut sym.multicast),
+                            Arg::Write(&mut sym.peers),
+                            Arg::Write(&mut sym.local),
+                            Arg::from(region_bytes),
+                            Arg::from(count as i32),
+                            Arg::from(self.rank),
+                            Arg::from(first as i32),
+                        ],
+                    )?;
+                }
+            }
+        }
 
         let mut out_norm = Tensor::temporary(&[tokens, HIDDEN], DType::Bf16);
         let mut combined = Tensor::temporary(&[tokens, COMBINED_COLS], DType::Bf16);
