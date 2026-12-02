@@ -29,7 +29,7 @@ pub use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use args::{Stated, parse, parse_table, printed};
+pub use args::{Stated, parse, parse_printed, parse_table, printed};
 use proto::admin::{InFlight, PreviousEpoch};
 pub use proto::config::{
     ChatConfig, ChatTemplateContentFormat, CudaGraphConfig, DeviceConfig, KvCacheConfig,

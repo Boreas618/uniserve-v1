@@ -1114,8 +1114,10 @@ fn c_strings<'a>(
         .collect()
 }
 
-/// Reads the handoff at `descriptor`, validates compatibility (re-executing the previous image
-/// on refusal), and rebuilds the live leader, daemon, listeners, and adopted connections.
+/// Reads the handoff at `descriptor`, validates compatibility, and rebuilds the live leader,
+/// daemon, listeners, and adopted connections. A handoff this image cannot read whole or does
+/// not accept is refused: the previous image is executed again with its own handoff, the refusal
+/// stated in it ([`refusal`]), and goes on serving.
 pub(crate) async fn resume_handoff(
     descriptor: RawFd,
     shutdown: &CancellationToken,
@@ -1141,9 +1143,47 @@ pub(crate) async fn resume_handoff(
         return resume_member_handoff(member_payload, began)
             .map(|resumed| ResumedNode::Member(Box::new(resumed)));
     }
-    let handoff: Handoff = service::msgpack::decode(&encoded).context("decoding the handoff")?;
-    let taken: Vec<Option<OwnedFd>> = handoff
-        .descriptors
+    let envelope: refusal::Envelope =
+        service::msgpack::decode_lenient(&encoded).context("decoding the handoff's descriptors")?;
+    let taken = take_descriptors(&envelope.descriptors);
+    if let Some(reason) = envelope.refused.clone() {
+        warn!(%reason, "the next image refused the handoff; this image goes on as it was");
+        let handoff: Handoff =
+            service::msgpack::decode_lenient(&encoded).context("decoding the handoff")?;
+        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began, None))
+            .await
+            .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
+    }
+    // A handoff this image cannot read whole is refused as one it reads and does not accept, so
+    // the previous image goes on serving in either case.
+    let admitted = service::msgpack::decode_lenient::<Handoff>(&encoded)
+        .context("decoding the handoff")
+        .and_then(|handoff| {
+            accepts(&handoff)?;
+            let network = bind_network(&handoff)?;
+            Ok((handoff, network))
+        });
+    match admitted {
+        Ok((handoff, network)) => {
+            info!(
+                elapsed_ms = began.elapsed().as_millis() as u64,
+                "this image accepts the handoff"
+            );
+            Box::pin(restore(handoff, taken, shutdown, None, began, network))
+                .await
+                .map(|resumed| ResumedNode::Leader(Box::new(resumed)))
+        }
+        Err(reason) => {
+            warn!("this image refuses the handoff: {reason:#}");
+            Err(refuse(&encoded, b"", &envelope, taken, reason))
+        }
+    }
+}
+
+/// The descriptors a handoff names, at the numbers the exec kept them at, closed on a later exec
+/// unless one keeps them again.
+fn take_descriptors(numbers: &[RawFd]) -> Vec<Option<OwnedFd>> {
+    numbers
         .iter()
         .map(|&number| {
             // SAFETY: the previous image kept these descriptors open across the exec exclusively.
@@ -1151,46 +1191,52 @@ pub(crate) async fn resume_handoff(
             let _ = rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC);
             Some(descriptor)
         })
-        .collect();
-    if let Some(reason) = handoff.refused.clone() {
-        warn!(%reason, "the next image refused the handoff; this image goes on as it was");
-        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began, None))
-            .await
-            .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
-    }
-    let reason = match accepts(&handoff).and_then(|()| bind_network(&handoff)) {
-        Ok(network) => {
-            info!(
-                elapsed_ms = began.elapsed().as_millis() as u64,
-                "this image accepts the handoff"
-            );
-            return Box::pin(restore(handoff, taken, shutdown, None, began, network))
-                .await
-                .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
-        }
-        Err(reason) => reason,
-    };
-    warn!("this image refuses the handoff: {reason:#}");
-    let previous = handoff
+        .collect()
+}
+
+/// Hands the handoff `payload` back to the previous image its `envelope` names, after the
+/// `prefix` that tells its kind and refused for `reason`, with every descriptor the exec kept;
+/// returns why that image did not replace this process.
+fn refuse(
+    payload: &[u8],
+    prefix: &[u8],
+    envelope: &refusal::Envelope,
+    taken: Vec<Option<OwnedFd>>,
+    reason: anyhow::Error,
+) -> anyhow::Error {
+    let previous = envelope
         .previous
-        .and_then(|at| taken.get(at).and_then(Option::as_ref))
-        .map(OwnedFd::try_clone)
-        .transpose()
-        .context("duplicating the previous image's descriptor")?;
+        .and_then(|at| taken.get(at).and_then(Option::as_ref));
     let Some(previous) = previous else {
-        return Err(reason.context("the handoff names no image to go back to"));
+        return reason.context("the handoff names no image to go back to");
     };
-    let mut handoff = handoff;
-    handoff.refused = Some(format!("{reason:#}"));
-    handoff.previous = None;
+    let previous = match previous.try_clone() {
+        Ok(previous) => previous,
+        Err(error) => {
+            return reason.context(format!(
+                "duplicating the previous image's descriptor failed: {error}"
+            ));
+        }
+    };
+    let payload = match refusal::refused(payload, &format!("{reason:#}")) {
+        Ok(payload) => payload,
+        Err(error) => {
+            return reason.context(format!(
+                "stating the refusal in the handoff failed: {error:#}"
+            ));
+        }
+    };
+    let given_back = [prefix, &payload].concat();
     let descriptors = Descriptors(taken);
-    let sysroot = handoff.sysroot.clone();
-    Err(execute(
-        &mut handoff,
+    match exec_bytes(
+        &given_back,
         &descriptors,
         &previous,
-        sysroot.as_ref(),
-    ))
+        envelope.sysroot.as_ref(),
+    ) {
+        Ok(never) => match never {},
+        Err(error) => reason.context(format!("executing the previous image failed: {error:#}")),
+    }
 }
 
 fn accepts_member(handoff: &MemberHandoff) -> anyhow::Result<()> {
@@ -1221,6 +1267,7 @@ fn accepts_member(handoff: &MemberHandoff) -> anyhow::Result<()> {
     if let Some(state) = handoff.service.storage_state() {
         storage_server::Handoff::speaks(state).map_err(anyhow::Error::msg)?;
     }
+    read_config(&handoff.config).context("reading the member's configuration")?;
     Ok(())
 }
 
@@ -1228,43 +1275,30 @@ fn resume_member_handoff(
     encoded: &[u8],
     began: std::time::Instant,
 ) -> anyhow::Result<ResumedMember> {
-    let handoff: MemberHandoff =
-        service::msgpack::decode(encoded).context("decoding the member handoff")?;
-    let mut taken: Vec<Option<OwnedFd>> = handoff
-        .descriptors
-        .iter()
-        .map(|&number| {
-            // SAFETY: the previous image kept these descriptors open across the exec exclusively.
-            let descriptor = unsafe { OwnedFd::from_raw_fd(number) };
-            let _ = rustix::io::fcntl_setfd(&descriptor, rustix::io::FdFlags::CLOEXEC);
-            Some(descriptor)
-        })
-        .collect();
-    if handoff.refused.is_none()
-        && let Err(reason) = accepts_member(&handoff)
-    {
-        warn!("this image refuses the member handoff: {reason:#}");
-        let previous = handoff
-            .previous
-            .and_then(|at| taken.get(at).and_then(Option::as_ref))
-            .map(OwnedFd::try_clone)
-            .transpose()
-            .context("duplicating the previous member image's descriptor")?;
-        let Some(previous) = previous else {
-            return Err(reason.context("the member handoff names no image to go back to"));
-        };
-        let mut handoff = handoff;
-        handoff.refused = Some(format!("{reason:#}"));
-        handoff.previous = None;
-        let descriptors = Descriptors(taken);
-        let sysroot = handoff.sysroot.clone();
-        return Err(execute_member(
-            &mut handoff,
-            &descriptors,
-            &previous,
-            sysroot.as_ref(),
-        ));
-    }
+    let envelope: refusal::Envelope = service::msgpack::decode_lenient(encoded)
+        .context("decoding the member handoff's descriptors")?;
+    let mut taken = take_descriptors(&envelope.descriptors);
+    let decoded = service::msgpack::decode_lenient::<MemberHandoff>(encoded)
+        .context("decoding the member handoff");
+    let handoff = if envelope.refused.is_some() {
+        // The previous image reads back the handoff it wrote.
+        decoded?
+    } else {
+        // A handoff this image cannot read whole is refused as one it reads and does not accept.
+        match decoded.and_then(|handoff| accepts_member(&handoff).map(|()| handoff)) {
+            Ok(handoff) => handoff,
+            Err(reason) => {
+                warn!("this image refuses the member handoff: {reason:#}");
+                return Err(refuse(
+                    encoded,
+                    MEMBER_HANDOFF_MAGIC,
+                    &envelope,
+                    taken,
+                    reason,
+                ));
+            }
+        }
+    };
     let MemberHandoff {
         refused,
         deployment,
@@ -1767,5 +1801,6 @@ fn resume_listener(
 }
 
 
+mod refusal;
 #[cfg(test)]
 mod tests;
