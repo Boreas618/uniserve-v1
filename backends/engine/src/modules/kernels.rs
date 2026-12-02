@@ -6,9 +6,9 @@
 //! backend, and each call's entry of the launch table names the keys of the modules it reached
 //! ([`module_keys`]). The engine compiles those keys the cache's roots lack in compile jobs, which
 //! are processes of the compile environment bounded by the host's job slots and memory
-//! ([`compile::Jobs`]), loads every module into the device's context ([`Compiler::load`]), and
-//! serves a generation that holds them. Nothing compiles while it serves: a module a launching
-//! context lacks is an error.
+//! ([`compile::Jobs`]), loads every module into the device's context
+//! ([`Compiler::prepare_load`], [`Compiler::finish_load`]), and serves a generation that holds
+//! them. Nothing compiles while it serves: a module a launching context lacks is an error.
 //!
 //! The deployment's revision records the key of every module its engines loaded
 //! (`EngineArgs::module_keys`, the architecture documentation), so a restart of the revision finds its

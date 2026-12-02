@@ -13,9 +13,9 @@ use tokenizers::{AddedToken, Model as _, Tokenizer};
 pub(super) struct LoadedTokenizer {
     inner: Tokenizer,
     /// `inner` with its special tokens left unmatched (`encode_special_tokens`), which tokenizes
-    /// ordinary text ([`Piece::Text`]): the text of a special token in it is text, while the
-    /// added tokens that are not special still match, as a SentencePiece model's user-defined
-    /// pieces do. Made at the first ordinary text, so a deployment whose processor states none
+    /// ordinary text ([`Piece::Text`](evoserve::processor::Piece::Text)): the text of a special
+    /// token in it is text, while the added tokens that are not special still match, as a
+    /// SentencePiece model's user-defined pieces do. Made at the first ordinary text, so a deployment whose processor states none
     /// holds one tokenizer.
     plain: OnceLock<Tokenizer>,
     /// The identifiers a decode that skips special tokens drops: every identifier whose token

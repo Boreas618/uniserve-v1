@@ -383,7 +383,7 @@ impl Graph {
 
 /// The modules `graph`, the graph `bucket` serves from, launches that `next` compiles under the
 /// keys `replaced` maps them to, each with its image in `next`, the kept one first: what a copy of
-/// the graph launches in their place ([`Graph::retargeted`]). `None` when the call of such a
+/// the graph launches in their place. `None` when the call of such a
 /// module may launch the new one otherwise ([`ops::Replacement::Capture`]).
 ///
 /// # Errors
@@ -614,7 +614,7 @@ impl Graphs {
     /// of the serving modules compiled from a changed source to the keys `next` compiles them
     /// under ([`ops::Generation::replaced`]): a graph that launches none of them serves `next` as
     /// it is, one that launches them as their calls launch the new modules is copied
-    /// ([`Graphs::retarget`]), and one that launches any otherwise ([`ops::Replacement::Capture`])
+    /// ([`Graphs::retargets`]), and one that launches any otherwise ([`ops::Replacement::Capture`])
     /// is captured again. Nothing is changed.
     ///
     /// # Errors

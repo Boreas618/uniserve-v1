@@ -18,8 +18,8 @@
 //! | Work | job beside the batches | the job's waits | its `Done` |
 //! | Scheduler | DP rank | its inbox | `Output`s; batches to its executor |
 //!
-//! A job is a closure that runs elsewhere and returns the [`Input`] the control thread applies
-//! when it ends ([`Input::Done`]). The operations thread runs, one at a time and in order, every
+//! A job is a closure that runs elsewhere and returns the [`Completed`] the control thread
+//! applies when it ends (`MainProcess::apply_completed`). The operations thread runs, one at a time and in order, every
 //! job that pauses the schedulers or changes the ranks' device memory (a switch, a commit, a
 //! rollback, sleep and wake, a flush, an expert commit, making room, growing, the release after
 //! a `Shrunk`, the start and the end of a drain), so two pause sequences never

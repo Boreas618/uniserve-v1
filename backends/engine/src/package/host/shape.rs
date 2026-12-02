@@ -427,7 +427,7 @@ impl ShapeHost {
     ///
     /// The device is a service every module instance of the store is lent when it starts; the
     /// checkpoint is lent to a model for the call that opens it, as it is on the rank
-    /// ([`super::TensorHost::into_objects`]).
+    /// ([`super::backends::tensor_objects`]).
     pub(crate) fn into_objects(self) -> (Objects, Arc<Mutex<Self>>) {
         let host = Arc::new(Mutex::new(self));
         let mut objects = crate::stats::objects();
