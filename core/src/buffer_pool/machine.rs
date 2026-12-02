@@ -24,9 +24,11 @@ use crate::machine::Machine;
 use crate::storage::{Completion, GroupId, Open, OwnerId, Page, Request, RequestId, Segment};
 
 #[cfg(verus_keep_ghost)]
-use super::bridge::spec_kv_conserved;
+use super::bridge::{spec_kv_conserved, spec_p2_integrity_except_pins};
 use super::pages::{Allocate, Answer, Migrate, Move};
 use super::spec::SpecPoolState;
+#[cfg(verus_keep_ghost)]
+use super::spec::spec_p1_isolation;
 use super::{BufferPool, ClientId, LentBlocks, QueueId, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
 use super::{completions_of_others, seq_extends};
@@ -234,11 +236,17 @@ pub open spec fn spec_revokes(pre: Seq<Output>, post: Seq<Output>) -> bool {
 /// - **Capacity.** After every step the design model's conservation holds of the pool: free and
 ///   held units lie in their regions and are disjoint, each region's free word counts its free
 ///   units, its capacity counts its member units, and its free and held units fit in it.
+/// - **Isolation and integrity.** After every step the design model's P1 holds of the pool: a
+///   free unit has no holder, a private unit has one private holder and is neither cached nor
+///   pinned, and no two owners share a slot. So does its P2 apart from the pin clause: a cached
+///   unit belongs to one key, is held, never private, and valid (a device unit in some memory).
 /// - **Clock and regions.** `Tick(now)` sets the clock to `now`; every other input leaves it.
 ///   Only `Admit` numbers new regions.
 #[verifier::opaque]
 pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool {
     &&& spec_kv_conserved(post.kv)
+    &&& spec_p1_isolation(post.kv)
+    &&& spec_p2_integrity_except_pins(post.kv)
     &&& spec_tasks_kept(pre, post)
     &&& match input {
         Input::Close(client) => seq_extends(
@@ -472,8 +480,10 @@ impl Machine for BufferPool {
             }
         }
         proof {
-            // The design model's capacity conservation, from the representation invariant.
+            // The design model's capacity conservation, isolation (P1) and integrity apart from
+            // pins (P2), from the representation invariant.
             self.lemma_inv_refines_spec_conservation();
+            self.lemma_inv_refines_spec_isolation();
             reveal(spec_take);
         }
     }
