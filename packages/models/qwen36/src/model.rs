@@ -109,7 +109,7 @@ impl Model for Qwen36 {
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
         let text = &config.text_config;
-        let dtype = text.dtype();
+        let dtype = text.dtype;
         let weights = checkpoint.weights(dtype).at("model").at("language_model");
         text.validate()?;
 
@@ -172,7 +172,7 @@ impl Model for Qwen36 {
         let rope = Rope::new(text)?;
         let drafts = checkpoint.drafts();
         let draft_kv = (text.mtp_num_hidden_layers > 0)
-            .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype()));
+            .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype));
         let mtp = if drafts > 0 {
             Some(Mtp::open(&config, checkpoint, mesh, drafts)?)
         } else {
