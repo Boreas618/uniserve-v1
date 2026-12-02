@@ -31,8 +31,8 @@ def main() -> None:
     # The bytes to hold are not one allocation's: the allocator's granularity
     # and the device's fragmentation leave room a single request of all of
     # them does not take. Each request that fails is halved, and each that
-    # succeeds is made again for what is still to hold, until one allocation granularity fails
-    # or nothing is left to hold.
+    # succeeds is made again for what is still to hold, until one allocation
+    # granularity fails or nothing is left to hold.
     left = max(0, free - leave)
     request = left
     while request >= GRANULARITY and left >= GRANULARITY:
