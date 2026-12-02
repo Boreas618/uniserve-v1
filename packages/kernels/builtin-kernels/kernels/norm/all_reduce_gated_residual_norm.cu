@@ -420,6 +420,26 @@ __device__ __forceinline__ void add_bf16x8_to_f32(uint4 packed, float acc[8]) {
   }
 }
 
+__device__ __forceinline__ uint32_t ld_const_u32_volatile(const void* p) {
+  uint32_t a;
+  asm volatile("ld.global.nc.u32 %0, [%1];" : "=r"(a) : "l"(p));
+  return a;
+}
+
+// Pins a pre-wait immutable-weight `LDG.E.CONSTANT` load strictly above `griddepcontrol.wait`
+// (`ACQBULK`) via a never-taken side-effecting dependency on `never_zero` (`weight_ptr != nullptr`),
+// using only 1 temporary register so all 1024-thread paths stay at 0 B spills.
+__device__ __forceinline__ void pdl_wait_pin_u32(uint32_t v, const void* never_zero) {
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      ::"r"(v), "l"(reinterpret_cast<uint64_t>(never_zero))
+      : "memory");
+#if __CUDA_ARCH__ >= 900
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+#endif
+}
+
 __device__ __forceinline__ uint4 poll_stage2_u4(const uint4* p) {
   uint4 v = ld_relaxed_sys_u4(p);
   while (has_neg_zero_u4(v)) {
@@ -429,7 +449,8 @@ __device__ __forceinline__ uint4 poll_stage2_u4(const uint4* p) {
 }
 
 // Canonical rank-order `0..NRanks-1` peer poll & FP32 sum (bit-identical across ranks, 0 spills
-// at 1024 threads for NRanks=2, 4, 8).
+// at 1024 threads for NRanks=2, 4, 8). For `NRanks == 8`, prefetches all 7 peer lines into L2
+// then polls each peer once in canonical order (halving `ld.relaxed.sys` traffic vs 2-pass).
 template <int NRanks>
 __device__ __forceinline__ uint4 bt_poll_reduce_canonical(
     uint4 x_self,
@@ -533,14 +554,6 @@ __device__ __forceinline__ void eval_gate_pair(float g, float& ci, float& ki) {
   ci = (g >= 0.0f) ? inv : (e * inv);
   const float rad = (g >= 0.0f) ? fmaf(e, e, 2.0f * e) : fmaf(2.0f, e, 1.0f);
   ki = inv * sqrtf(rad);
-}
-
-__device__ __forceinline__ void eval_gate_coeffs_8(
-    const float g[8], float coeff[8], float kept[8]) {
-#pragma unroll
-  for (int i = 0; i < 8; ++i) {
-    eval_gate_pair(g[i], coeff[i], kept[i]);
-  }
 }
 
 // Vectorized 256-bit (`v4.u64` on sm_100+) or 128-bit (`uint4`) staging copy `dst[0..n_u4) = src`.
@@ -935,7 +948,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
     int64_t rows,
     int64_t hidden,
     float eps,
-    int32_t arrival_stride) {
+    int32_t arrival_stride,
+    int32_t skip_publish) {
   constexpr int64_t kLaneU4 = (kLamportSlotBytes / NRanks) >> 4;
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -955,10 +969,9 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
       asm volatile("prefetch.global.L2 [%0];" ::"l"(shared_weight + col));
     }
   }
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;" ::: "memory");
-#endif
+  const int32_t pin_col = valid_col ? col : 0;
+  const uint32_t pw_pin = ld_const_u32_volatile(post_weight + pin_col);
+  pdl_wait_pin_u32(pw_pin, post_weight);
 
   const int64_t br_idx = static_cast<int64_t>(bid) * row_u4 + tid;
   const int64_t sh_lane_idx = (rows + static_cast<int64_t>(bid)) * row_u4 + tid;
@@ -973,6 +986,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
   asm volatile("ld.relaxed.gpu.global.v2.u64 {%0, %1}, [%2];"
                : "=l"(init_done), "=l"(seq)
                : "l"(lstate + 0));
+  const bool need_publish = (skip_publish == 0) || (init_done == 0ULL);
   if (init_done == 0ULL) {
     const int64_t fill_u4 = (3LL * kLamportSlotBytes) >> 4;
     const int64_t fstride = static_cast<int64_t>(gridDim.x) * kWideThreads;
@@ -1011,16 +1025,20 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
   uint4 sh_self = make_uint4(0u, 0u, 0u, 0u);
   if (active) {
     br_self = scrub_neg_zero_u4(br_src[br_idx]);
-    uint4* dst_mc = mc_slot + rank * kLaneU4 + br_idx;
-    asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                 ::"l"(dst_mc), "r"(br_self.x), "r"(br_self.y), "r"(br_self.z), "r"(br_self.w)
-                 : "memory");
+    if (need_publish) {
+      uint4* dst_mc = mc_slot + rank * kLaneU4 + br_idx;
+      asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                   ::"l"(dst_mc), "r"(br_self.x), "r"(br_self.y), "r"(br_self.z), "r"(br_self.w)
+                   : "memory");
+    }
     if constexpr (kShared) {
       sh_self = scrub_neg_zero_u4(sh_src[br_idx]);
-      uint4* dst_sh = mc_slot + rank * kLaneU4 + sh_lane_idx;
-      asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
-                   ::"l"(dst_sh), "r"(sh_self.x), "r"(sh_self.y), "r"(sh_self.z), "r"(sh_self.w)
-                   : "memory");
+      if (need_publish) {
+        uint4* dst_sh = mc_slot + rank * kLaneU4 + sh_lane_idx;
+        asm volatile("multimem.st.relaxed.sys.global.v4.bf16x2 [%0], {%1,%2,%3,%4};"
+                     ::"l"(dst_sh), "r"(sh_self.x), "r"(sh_self.y), "r"(sh_self.z), "r"(sh_self.w)
+                     : "memory");
+      }
     }
   }
 
@@ -1055,27 +1073,33 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
   float br[8];
   float br_ss = 0.0f;
   if constexpr (kShared) {
-    float sh[8];
     float sh_ss = 0.0f;
     if (active) {
-      unpack_bf16x8(sh_u4, sh);
+      unpack_bf16x8(sh_u4, br);
 #pragma unroll
       for (int i = 0; i < 8; ++i) {
-        sh_ss = fmaf(sh[i], sh[i], sh_ss);
+        sh_ss = fmaf(br[i], br[i], sh_ss);
       }
     }
     const float sh_inv =
         rsqrtf(block_reduce_sum<kWideWarps>(sh_ss, s_warp[0], warp, lane) * inv_hidden + eps);
     if (active) {
-      float sw[8];
-      unpack_bf16x8(br_u4, br);
-      ldg_f32x8(shared_weight + col, sw);
+      const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&br_u4);
+      const float2* sw2 = reinterpret_cast<const float2*>(shared_weight + col);
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const float sh_norm =
-            __bfloat162float(__float2bfloat16_rn((sh[i] * sh_inv) * sw[i]));
-        br[i] = __bfloat162float(__float2bfloat16_rn(br[i] + sh_norm));
-        br_ss = fmaf(br[i], br[i], br_ss);
+      for (int i = 0; i < 4; ++i) {
+        const float2 bf = __bfloat1622float2(b2[i]);
+        const float2 sw = __ldg(sw2 + i);
+        const float sh_n0 =
+            __bfloat162float(__float2bfloat16_rn((br[2 * i + 0] * sh_inv) * sw.x));
+        const float sh_n1 =
+            __bfloat162float(__float2bfloat16_rn((br[2 * i + 1] * sh_inv) * sw.y));
+        const float b0 = __bfloat162float(__float2bfloat16_rn(bf.x + sh_n0));
+        const float b1 = __bfloat162float(__float2bfloat16_rn(bf.y + sh_n1));
+        br[2 * i + 0] = b0;
+        br[2 * i + 1] = b1;
+        br_ss = fmaf(b0, b0, br_ss);
+        br_ss = fmaf(b1, b1, br_ss);
       }
     }
   } else {
@@ -1094,17 +1118,18 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
   float res[8];
   float res_ss = 0.0f;
   if (active) {
-    float pw[8];
-    float g[8];
-    float coeff[8];
-    float kept[8];
-    ldg_f32x8(post_weight + col, pw);
-    ldg_f32x8(gate + col, g);
-    eval_gate_coeffs_8(g, coeff, kept);
     load_f32x8(residual_ptr + row_off, res);
+    const float4 pw0 = __ldg(reinterpret_cast<const float4*>(post_weight + col));
+    const float4 pw1 = __ldg(reinterpret_cast<const float4*>(post_weight + col + 4));
+    const float4 g0 = __ldg(reinterpret_cast<const float4*>(gate + col));
+    const float4 g1 = __ldg(reinterpret_cast<const float4*>(gate + col + 4));
+    const float pw[8] = {pw0.x, pw0.y, pw0.z, pw0.w, pw1.x, pw1.y, pw1.z, pw1.w};
+    const float g[8] = {g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w};
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      res[i] = fmaf(coeff[i], br[i] * br_inv * pw[i], kept[i] * res[i]);
+      float ci, ki;
+      eval_gate_pair(g[i], ci, ki);
+      res[i] = fmaf(br[i] * br_inv, pw[i] * ci, ki * res[i]);
       res_ss = fmaf(res[i], res[i], res_ss);
     }
     store_f32x8(residual_ptr + row_off, res);
@@ -1151,10 +1176,11 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
 
 // Path 2: Zero-barrier 3-ring Peer-Unicast BT Two-Shot All-Reduce + GatedResidualNorm.
 // Eliminates both global NVSwitch barriers of Path 4, emits early `launch_dependents`, uses
-// 256-bit `v4.u64` Stage-1 peer-unicast pushes into `bt_peers` (with push-all-first across
-// `owned_rows` for full NVLink TX saturation), owner canonical `0..NRanks-1` FP32 reduce +
-// `multimem.st` Stage-2 broadcast, and pipelined zero-barrier GRN with inline L1/L2-hot clears.
-template <int NRanks, bool kShared>
+// 256-bit `v4.u64` Stage-1 peer-unicast pushes into `bt_peers` (skipped completely when
+// `skip_publish != 0` because the preceding `combine_normed_bt` pushed peer rows directly from
+// registers), owner canonical `0..NRanks-1` FP32 reduce + `multimem.st` Stage-2 broadcast, and
+// pipelined zero-barrier GRN with inline L1/L2-hot clears.
+template <int NRanks, bool kShared, bool kSkipPublish>
 __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf16(
     const void* partial_ptr,
     const float* __restrict__ shared_weight,
@@ -1191,7 +1217,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
   const bool valid_col = tid < row_u4;
   const int32_t col = tid << 3;
 
-  // Address-only L2 prefetches before `griddepcontrol.wait` (0 live regs, coherent L2).
+  // Address-only L2 prefetches + pinned `LDG.E.CONSTANT.128` on `post_weight` before
+  // `griddepcontrol.wait` (0 live regs across Stage 1+2, coherent L2).
   if (valid_col && (tid & 3) == 0) {
     if (bid < 8) {
       asm volatile("prefetch.global.L2 [%0];" ::"l"(gate + col));
@@ -1206,9 +1233,9 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
           residual_ptr + static_cast<int64_t>(bid) * hidden + col));
     }
   }
-
+  const uint32_t pw_pin = ld_const_u32_volatile(post_weight);
+  pdl_wait_pin_u32(pw_pin, post_weight);
 #if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.wait;" ::: "memory");
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
@@ -1216,61 +1243,66 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
   asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(bt_lstate + 0));
   const int slot = static_cast<int>(seq % 3ULL);
   const int64_t slot_off = static_cast<int64_t>(slot) * kBtSlotBytes;
-  uint4* uc_slot = reinterpret_cast<uint4*>(static_cast<char*>(bt_unicast) + slot_off);
-  uint4* mc_stage2 =
-      reinterpret_cast<uint4*>(static_cast<char*>(bt_multicast) + slot_off) + kBtOutOffsetU4;
-  uint4* uc_stage2 = uc_slot + kBtOutOffsetU4;
-  char* peers_slot = static_cast<char*>(bt_peers) + slot_off;
-  const uint4* src_u4 = reinterpret_cast<const uint4*>(partial_ptr);
 
   // Stage 1 + Stage 2 in a lexical block so their registers are dead before Stage 3 GRN.
   {
+    uint4* uc_slot = reinterpret_cast<uint4*>(static_cast<char*>(bt_unicast) + slot_off);
+    uint4* mc_stage2 =
+        reinterpret_cast<uint4*>(static_cast<char*>(bt_multicast) + slot_off) + kBtOutOffsetU4;
+    const uint4* src_u4 = reinterpret_cast<const uint4*>(partial_ptr);
     const int64_t bt_ctas = owned_rows << split_shift;
     const int32_t sx = bid & (split_x - 1);
     const int32_t col_base = sx << chunk_shift;
-    const int64_t lr_step = static_cast<int64_t>(gridDim.x) >> split_shift;
-    const int64_t lr_start = static_cast<int64_t>(bid) >> split_shift;
-    const bool aligned_32 =
-        ((reinterpret_cast<uintptr_t>(src_u4) & 31u) == 0u) && ((row_u4 & 1) == 0);
+    const int32_t lr_step = static_cast<int32_t>(gridDim.x) >> split_shift;
+    const int32_t lr_start = bid >> split_shift;
+    const int32_t owned_rows32 = static_cast<int32_t>(owned_rows);
     if (bid < bt_ctas) {
-      // Phase 1: Push all `lr` iterations first via 256-bit `v4.u64` peer-unicast stores.
-      if (aligned_32 && chunk_shift >= 1) {
-        const int32_t chunk_u8_shift = chunk_shift - 1;
-        const int32_t chunk_u8 = 1 << chunk_u8_shift;
-        const int32_t total_pushes_u8 = (NRanks - 1) << chunk_u8_shift;
-        for (int64_t lr = lr_start; lr < owned_rows; lr += lr_step) {
-          for (int idx = tid; idx < total_pushes_u8; idx += kWideThreads) {
-            const int p_i = idx >> chunk_u8_shift;
-            const int col_u4 = col_base + ((idx & (chunk_u8 - 1)) << 1);
-            if (col_u4 + 1 < row_u4) {
-              const int pr = (rank32 + 1 + p_i) & (NRanks - 1);
-              const int64_t tok_p = (lr << kRankShift) | static_cast<int64_t>(pr);
-              if (tok_p < total_rows) {
-                const uint4* sp = src_u4 + tok_p * row_u4 + col_u4;
-                uint4* dst =
-                    reinterpret_cast<uint4*>(peers_slot + static_cast<int64_t>(pr) * bt_region_bytes)
-                    + rank * kBtInLaneU4 + lr * row_u4 + col_u4;
-                push_256b_scrubbed(sp, dst);
+      // Phase 1: Push all `lr` iterations first via 256-bit `v4.u64` peer-unicast stores
+      // (compiled out completely when `kSkipPublish` because the producer already pushed peers).
+      if constexpr (!kSkipPublish) {
+        char* peers_slot = static_cast<char*>(bt_peers) + slot_off;
+        const bool aligned_32 =
+            ((reinterpret_cast<uintptr_t>(src_u4) & 31u) == 0u) && ((row_u4 & 1) == 0);
+        if (aligned_32 && chunk_shift >= 1) {
+          const int32_t chunk_u8_shift = chunk_shift - 1;
+          const int32_t chunk_u8 = 1 << chunk_u8_shift;
+          const int32_t total_pushes_u8 = (NRanks - 1) << chunk_u8_shift;
+          for (int32_t lr = lr_start; lr < owned_rows32; lr += lr_step) {
+            for (int idx = tid; idx < total_pushes_u8; idx += kWideThreads) {
+              const int p_i = idx >> chunk_u8_shift;
+              const int col_u4 = col_base + ((idx & (chunk_u8 - 1)) << 1);
+              if (col_u4 + 1 < row_u4) {
+                const int pr = (rank32 + 1 + p_i) & (NRanks - 1);
+                const int64_t tok_p = (static_cast<int64_t>(lr) << kRankShift) |
+                                      static_cast<int64_t>(pr);
+                if (tok_p < total_rows) {
+                  const uint4* sp = src_u4 + tok_p * row_u4 + col_u4;
+                  uint4* dst = reinterpret_cast<uint4*>(
+                                   peers_slot + static_cast<int64_t>(pr) * bt_region_bytes) +
+                               rank * kBtInLaneU4 + static_cast<int64_t>(lr) * row_u4 + col_u4;
+                  push_256b_scrubbed(sp, dst);
+                }
               }
             }
           }
-        }
-      } else {
-        const int32_t total_pushes = (NRanks - 1) << chunk_shift;
-        for (int64_t lr = lr_start; lr < owned_rows; lr += lr_step) {
-          for (int idx = tid; idx < total_pushes; idx += kWideThreads) {
-            const int p_i = idx >> chunk_shift;
-            const int col_u4 = col_base + (idx & (chunk_u4 - 1));
-            if (col_u4 < row_u4) {
-              const int pr = (rank32 + 1 + p_i) & (NRanks - 1);
-              const int64_t tok_p = (lr << kRankShift) | static_cast<int64_t>(pr);
-              if (tok_p < total_rows) {
-                const uint4 vp =
-                    scrub_neg_zero_u4(ld_global_cs_u4(src_u4 + tok_p * row_u4 + col_u4));
-                uint4* dst =
-                    reinterpret_cast<uint4*>(peers_slot + static_cast<int64_t>(pr) * bt_region_bytes)
-                    + rank * kBtInLaneU4 + lr * row_u4 + col_u4;
-                st_relaxed_sys_u4(dst, vp);
+        } else {
+          const int32_t total_pushes = (NRanks - 1) << chunk_shift;
+          for (int32_t lr = lr_start; lr < owned_rows32; lr += lr_step) {
+            for (int idx = tid; idx < total_pushes; idx += kWideThreads) {
+              const int p_i = idx >> chunk_shift;
+              const int col_u4 = col_base + (idx & (chunk_u4 - 1));
+              if (col_u4 < row_u4) {
+                const int pr = (rank32 + 1 + p_i) & (NRanks - 1);
+                const int64_t tok_p = (static_cast<int64_t>(lr) << kRankShift) |
+                                      static_cast<int64_t>(pr);
+                if (tok_p < total_rows) {
+                  const uint4 vp =
+                      scrub_neg_zero_u4(ld_global_cs_u4(src_u4 + tok_p * row_u4 + col_u4));
+                  uint4* dst = reinterpret_cast<uint4*>(
+                                   peers_slot + static_cast<int64_t>(pr) * bt_region_bytes) +
+                               rank * kBtInLaneU4 + static_cast<int64_t>(lr) * row_u4 + col_u4;
+                  st_relaxed_sys_u4(dst, vp);
+                }
               }
             }
           }
@@ -1279,28 +1311,47 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
 
       // Phase 2: Poll incoming peer lanes, canonical FP32 reduce, `multimem.st` Stage-2 broadcast,
       // and clear consumed Stage-1 slots inline while hot in L1/L2 (zero `__syncthreads()` needed
-      // because only `tid` reads and clears this `(lr, col_u4)`).
+      // because only `tid` reads and clears this `(lr, col_u4)`). When `kShared && kSkipPublish`,
+      // iterate `lr` from high to low so shared rows (pre-pushed before routed combine) broadcast
+      // first, matching `grn_row_bt_1024<true>` polling `sh_stage2` first.
       const int32_t col_u4 = col_base + tid;
-      if (tid < chunk_u4 && col_u4 < row_u4) {
-        for (int64_t lr = lr_start; lr < owned_rows; lr += lr_step) {
-          const int64_t tok_self = (lr << kRankShift) | rank;
+      if (tid < chunk_u4 && col_u4 < row_u4 && lr_start < owned_rows32) {
+        auto reduce_one_lr = [&](int32_t lr) {
+          const int64_t tok_self = (static_cast<int64_t>(lr) << kRankShift) | rank;
           if (tok_self < total_rows) {
             const uint4 x_self =
                 scrub_neg_zero_u4(ld_global_cs_u4(src_u4 + tok_self * row_u4 + col_u4));
             const uint4 rf = bt_poll_reduce_canonical<NRanks>(
-                x_self, uc_slot, rank32, kBtInLaneU4, lr * row_u4 + col_u4);
+                x_self, uc_slot, rank32, kBtInLaneU4, static_cast<int64_t>(lr) * row_u4 + col_u4);
             multimem_st_u4(mc_stage2 + tok_self * row_u4 + col_u4, rf);
 #pragma unroll
             for (int i = 0; i < NRanks - 1; ++i) {
               const int pr = (rank32 + 1 + i) & (NRanks - 1);
               st_relaxed_gpu_nz_u4(
-                  uc_slot + static_cast<int64_t>(pr) * kBtInLaneU4 + lr * row_u4 + col_u4);
+                  uc_slot + static_cast<int64_t>(pr) * kBtInLaneU4 +
+                  static_cast<int64_t>(lr) * row_u4 + col_u4);
             }
+          }
+        };
+        if constexpr (kShared && kSkipPublish) {
+          int32_t lr_last = lr_start;
+          while (lr_last + lr_step < owned_rows32) {
+            lr_last += lr_step;
+          }
+          for (int32_t lr = lr_last; lr >= lr_start; lr -= lr_step) {
+            reduce_one_lr(lr);
+          }
+        } else {
+          for (int32_t lr = lr_start; lr < owned_rows32; lr += lr_step) {
+            reduce_one_lr(lr);
           }
         }
       }
     }
   }
+
+  uint4* uc_stage2 =
+      reinterpret_cast<uint4*>(static_cast<char*>(bt_unicast) + slot_off) + kBtOutOffsetU4;
 
   // Stage 3: Zero-barrier GRN consuming Stage-2 rows as they arrive (with inline Stage-2 clears).
   if (bid < rows) {
@@ -1737,10 +1788,22 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
   const char* branch_base = static_cast<const char*>(call->partial);
   const char* shared_base = has_shared ? (branch_base + call->rows * row_bytes_bf16) : nullptr;
 
+  if (call->skip_publish < 0 || call->skip_publish > 2) {
+    return refuse(
+        call, "all_reduce_gated_residual_norm requires skip_publish in {0, 1, 2}");
+  }
+  const int32_t skip_publish = static_cast<int32_t>(call->skip_publish);
+
   // Path 1: Zero-barrier 3-ring Multimem Lamport (covers BS=1 attn & routed FFN on 8 ranks).
-  if ((call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
-      call->rows <= sms &&
-      total_bytes * call->ranks <= kLamportSlotBytes) {
+  const bool lamport_eligible = (call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
+                                call->rows <= sms &&
+                                total_bytes * call->ranks <= kLamportSlotBytes;
+  if (skip_publish == 1 && !lamport_eligible) {
+    return refuse(
+        call,
+        "all_reduce_gated_residual_norm skip_publish=1 requires an eligible Lamport 1-shot shape");
+  }
+  if ((skip_publish == 0 || skip_publish == 1) && lamport_eligible) {
     const int lamport_grid = static_cast<int>(call->rows);
     void* uc_lamport = static_cast<void*>(uc + kLamportOffset);
     void* mc_lamport = static_cast<void*>(mc + kLamportOffset);
@@ -1761,55 +1824,75 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
         static_cast<const void*>(branch_base), static_cast<const void*>(shared_base), shared_w,
         post_w, gate_w, res_f32, next_w, next_bf16, cap_bf16, cap_stride, uc_lamport, mc_lamport,
         mc_init_flag, uc_init_flag, lstate, call->rank, call->rows, call->hidden, call->eps,
-        static_cast<int32_t>(sms));
+        static_cast<int32_t>(sms), skip_publish == 1 ? 1 : 0);
     return status == cudaSuccess ? 0 : refuse(call, cudaGetErrorString(status));
   }
 
   // Path 2: Zero-barrier 3-ring Peer-Unicast BT Two-Shot (covers BS=8..64 Attn & FFN up to 18 MiB).
-  if ((call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
-      call->bt_unicast != nullptr &&
-      call->bt_multicast != nullptr &&
-      call->bt_peers != nullptr &&
-      call->bt_local != nullptr &&
-      call->bt_region_bytes >= kBtRegionBytes &&
-      call->bt_local_bytes >= kBtLocalBytes &&
-      total_bytes <= kBtOutBytes) {
-    const int64_t owned_rows = (total_rows + call->ranks - 1) / call->ranks;
-    if (owned_rows * row_bytes_bf16 <= (kBtInBytes / call->ranks)) {
-      const int32_t row_u4 = static_cast<int32_t>(call->hidden >> 3);
-      int32_t split_shift = 0;
-      while (split_shift < 3 && (owned_rows << (split_shift + 1)) <= sms &&
-             (row_u4 >> (split_shift + 1)) >= 64) {
-        ++split_shift;
-      }
-      const int32_t split_x = 1 << split_shift;
-      const int32_t min_chunk = (row_u4 + split_x - 1) / split_x;
-      int32_t chunk_shift = 0;
-      while ((1 << chunk_shift) < min_chunk) {
-        ++chunk_shift;
-      }
-      int64_t grid_need = owned_rows << split_shift;
-      if (call->rows > grid_need) {
-        grid_need = call->rows;
-      }
-      const int bt_grid = grid_need < sms ? static_cast<int>(grid_need) : sms;
-      auto kernel = has_shared
-                        ? (call->ranks == 2
-                               ? evoserve_ar_grn_bt_twoshot_bf16<2, true>
-                               : (call->ranks == 4 ? evoserve_ar_grn_bt_twoshot_bf16<4, true>
-                                                   : evoserve_ar_grn_bt_twoshot_bf16<8, true>))
-                        : (call->ranks == 2
-                               ? evoserve_ar_grn_bt_twoshot_bf16<2, false>
-                               : (call->ranks == 4 ? evoserve_ar_grn_bt_twoshot_bf16<4, false>
-                                                   : evoserve_ar_grn_bt_twoshot_bf16<8, false>));
-      cudaError_t status = launch_pdl(
-          kernel, bt_grid, kWideThreads, stream,
-          static_cast<const void*>(branch_base), shared_w, post_w, gate_w, res_f32, next_w,
-          next_bf16, cap_bf16, cap_stride, call->bt_unicast, call->bt_multicast, call->bt_peers,
-          static_cast<uint64_t*>(call->bt_local), call->bt_region_bytes, call->rank, call->rows,
-          call->hidden, call->eps, split_shift, chunk_shift);
-      return status == cudaSuccess ? 0 : refuse(call, cudaGetErrorString(status));
+  const int64_t owned_rows = (total_rows + call->ranks - 1) / call->ranks;
+  const bool bt_eligible = (call->ranks == 2 || call->ranks == 4 || call->ranks == 8) &&
+                           call->bt_unicast != nullptr &&
+                           call->bt_multicast != nullptr &&
+                           call->bt_peers != nullptr &&
+                           call->bt_local != nullptr &&
+                           call->bt_region_bytes >= kBtRegionBytes &&
+                           call->bt_local_bytes >= kBtLocalBytes &&
+                           total_bytes <= kBtOutBytes &&
+                           owned_rows * row_bytes_bf16 <= (kBtInBytes / call->ranks);
+  if (skip_publish == 2 && !bt_eligible) {
+    return refuse(
+        call,
+        "all_reduce_gated_residual_norm skip_publish=2 requires an eligible BT two-shot shape and buffer");
+  }
+  if (bt_eligible) {
+    const int32_t row_u4 = static_cast<int32_t>(call->hidden >> 3);
+    int32_t split_shift = 0;
+    while (split_shift < 3 && (owned_rows << (split_shift + 1)) <= sms &&
+           (row_u4 >> (split_shift + 1)) >= 64) {
+      ++split_shift;
     }
+    const int32_t split_x = 1 << split_shift;
+    const int32_t min_chunk = (row_u4 + split_x - 1) / split_x;
+    int32_t chunk_shift = 0;
+    while ((1 << chunk_shift) < min_chunk) {
+      ++chunk_shift;
+    }
+    int64_t grid_need = owned_rows << split_shift;
+    if (call->rows > grid_need) {
+      grid_need = call->rows;
+    }
+    const int bt_grid = grid_need < sms ? static_cast<int>(grid_need) : sms;
+    const bool bt_skip = (skip_publish == 2);
+    auto kernel = bt_skip
+                      ? (has_shared
+                             ? (call->ranks == 2
+                                    ? evoserve_ar_grn_bt_twoshot_bf16<2, true, true>
+                                    : (call->ranks == 4
+                                           ? evoserve_ar_grn_bt_twoshot_bf16<4, true, true>
+                                           : evoserve_ar_grn_bt_twoshot_bf16<8, true, true>))
+                             : (call->ranks == 2
+                                    ? evoserve_ar_grn_bt_twoshot_bf16<2, false, true>
+                                    : (call->ranks == 4
+                                           ? evoserve_ar_grn_bt_twoshot_bf16<4, false, true>
+                                           : evoserve_ar_grn_bt_twoshot_bf16<8, false, true>)))
+                      : (has_shared
+                             ? (call->ranks == 2
+                                    ? evoserve_ar_grn_bt_twoshot_bf16<2, true, false>
+                                    : (call->ranks == 4
+                                           ? evoserve_ar_grn_bt_twoshot_bf16<4, true, false>
+                                           : evoserve_ar_grn_bt_twoshot_bf16<8, true, false>))
+                             : (call->ranks == 2
+                                    ? evoserve_ar_grn_bt_twoshot_bf16<2, false, false>
+                                    : (call->ranks == 4
+                                           ? evoserve_ar_grn_bt_twoshot_bf16<4, false, false>
+                                           : evoserve_ar_grn_bt_twoshot_bf16<8, false, false>)));
+    cudaError_t status = launch_pdl(
+        kernel, bt_grid, kWideThreads, stream,
+        static_cast<const void*>(branch_base), shared_w, post_w, gate_w, res_f32, next_w,
+        next_bf16, cap_bf16, cap_stride, call->bt_unicast, call->bt_multicast, call->bt_peers,
+        static_cast<uint64_t*>(call->bt_local), call->bt_region_bytes, call->rank, call->rows,
+        call->hidden, call->eps, split_shift, chunk_shift);
+    return status == cudaSuccess ? 0 : refuse(call, cudaGetErrorString(status));
   }
 
   // Path 3: One-shot NVSwitch `multimem.ld_reduce` fallback (`total_bytes <= 1 MiB`).
