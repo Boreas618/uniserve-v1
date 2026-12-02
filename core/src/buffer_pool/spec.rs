@@ -189,6 +189,10 @@ pub struct SpecPoolState {
     pub group_epoch: Map<SpecGroup, u64>,
     /// Group -> device memory bit (`GroupMemory`).
     pub group_memory: Map<SpecGroup, u8>,
+    /// Region -> the one memory bit its units lie in, for the regions whose units exist once
+    /// (`Region::memory`). A run of any other region lies in the memory of the group that holds
+    /// it ([`spec_lies_in`]).
+    pub region_memory: Map<u8, u8>,
     /// Group -> host parts (`GroupParts`).
     pub group_parts: Map<SpecGroup, Set<u8>>,
     /// Owner -> epoch mapping (`OwnerEpoch`).
@@ -228,6 +232,17 @@ pub open spec fn spec_visible(vis: Option<u64>, epoch: u64) -> bool {
 /// Region units belonging to `r`.
 pub open spec fn spec_region_units(s: Set<SpecUnit>, r: u8) -> Set<SpecUnit> {
     s.filter(|u: SpecUnit| u.0 == r)
+}
+
+/// The memory in which a run in `region` lies for a group whose memory is `own`
+/// (`BufferPool::lies_in`): the region's own memory when its units exist once, the group's
+/// memory otherwise. A block's content is valid and read where its run lies.
+pub open spec fn spec_lies_in(s: SpecPoolState, region: u8, own: u8) -> u8 {
+    if s.region_memory.dom().contains(region) {
+        s.region_memory[region]
+    } else {
+        own
+    }
 }
 
 /// Whether a unit is cached (device or host).
@@ -350,7 +365,8 @@ pub open spec fn spec_p1_isolation(s: SpecPoolState) -> bool {
 }
 
 /// P2 (Integrity): A committed/cached block is valid & immutable (never private, unique key,
-/// pins always point to cached blocks); deferred work holds its units until due.
+/// pins always point to cached blocks valid in the memory the pinned run lies in); deferred
+/// work holds its units until due.
 pub open spec fn spec_p2_integrity(s: SpecPoolState) -> bool {
     &&& forall|k1: Key, r1: u8, k2: Key, r2: u8|
         #![trigger s.cache[(k1, r1)], s.cache[(k2, r2)]]
@@ -387,8 +403,10 @@ pub open spec fn spec_p2_integrity(s: SpecPoolState) -> bool {
                 &&& spec_is_cached(s, u)
                 &&& s.ogroup.dom().contains(o)
                 &&& s.group_memory.dom().contains(s.ogroup[o])
+                // The unit's region is `u.0`: a run of a region that lies in one memory is
+                // valid there, whichever group pins it.
                 &&& s.valid.dom().contains(u)
-                &&& s.valid[u].contains(s.group_memory[s.ogroup[o]])
+                &&& s.valid[u].contains(spec_lies_in(s, u.0, s.group_memory[s.ogroup[o]]))
             }
             _ => true,
         }
@@ -574,7 +592,8 @@ pub open spec fn spec_inv(s: SpecPoolState) -> bool {
                 &&& s.held.contains(u)
                 &&& s.ogroup.dom().contains(o)
                 &&& s.group_memory.dom().contains(s.ogroup[o])
-                &&& s.valid.dom().contains(u) && s.valid[u].contains(s.group_memory[s.ogroup[o]])
+                &&& s.valid.dom().contains(u)
+                &&& s.valid[u].contains(spec_lies_in(s, u.0, s.group_memory[s.ogroup[o]]))
                 &&& exists|k: Key, r: u8|
                     #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u
                     && s.role.dom().contains(u) && s.role[u] == SpecRole::Shared(k)
@@ -613,6 +632,8 @@ pub open spec fn spec_inv(s: SpecPoolState) -> bool {
 }
 
 /// Initial state (`Init` of `KvCore.tla`): all initial region units are free, nothing held/cached.
+/// Group and region memories are constants of the configuration, which `Init` leaves free and
+/// every action keeps ([`spec_metadata_unchanged`]).
 pub open spec fn spec_init(s: SpecPoolState) -> bool {
     &&& s.free =~= s.member
     &&& s.held =~= Set::empty()
@@ -648,6 +669,7 @@ pub open spec fn spec_init(s: SpecPoolState) -> bool {
 pub open spec fn spec_metadata_unchanged(pre: SpecPoolState, post: SpecPoolState) -> bool {
     &&& post.group_epoch == pre.group_epoch
     &&& post.group_memory == pre.group_memory
+    &&& post.region_memory == pre.region_memory
     &&& post.group_parts == pre.group_parts
     &&& post.owner_epoch == pre.owner_epoch
 }
@@ -734,7 +756,8 @@ pub open spec fn spec_allocate(
     &&& spec_metadata_unchanged(pre, post)
 }
 
-/// `Pin(o, class, pos, k, r)`: pins a visible, valid cached device copy in owner `o`'s table.
+/// `Pin(o, class, pos, k, r)`: pins a visible cached device copy in owner `o`'s table, valid in
+/// the memory its run lies in for `o`'s group.
 pub open spec fn spec_pin(
     pre: SpecPoolState,
     post: SpecPoolState,
@@ -752,7 +775,7 @@ pub open spec fn spec_pin(
     &&& {
         let u = pre.cache[(k, r)];
         &&& pre.valid.dom().contains(u)
-        &&& pre.valid[u].contains(pre.group_memory[pre.ogroup[o]])
+        &&& pre.valid[u].contains(spec_lies_in(pre, u.0, pre.group_memory[pre.ogroup[o]]))
         &&& (!pre.vis_d.dom().contains((k, r)) || spec_visible(pre.vis_d[(k, r)], pre.owner_epoch[o]))
         &&& post.table =~= pre.table.insert((o, class, pos), SpecTableEntry::Shared(u))
     }
