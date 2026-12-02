@@ -1,5 +1,6 @@
 //! The fields of `config.json` the model reads.
 
+use evoserve::tensor::DType;
 use layers::quantization::Quantization;
 use serde::Deserialize;
 
@@ -42,9 +43,14 @@ pub struct Config {
     pub decoder_sparse_step: usize,
     #[serde(default)]
     pub mlp_only_layers: Vec<usize>,
-    /// Model compute dtype declared in `config.json` (`torch_dtype` or `dtype`, default BF16).
-    #[serde(default, alias = "dtype")]
-    pub torch_dtype: Option<String>,
+    /// The element type the model computes in (`torch_dtype`, or `dtype`; BF16 when unstated).
+    #[serde(
+        rename = "torch_dtype",
+        alias = "dtype",
+        default = "layers::precision::unstated",
+        deserialize_with = "layers::precision::dtype"
+    )]
+    pub dtype: DType,
 }
 
 fn every_layer() -> usize {
@@ -71,14 +77,5 @@ impl Config {
         self.num_experts > 0
             && !self.mlp_only_layers.contains(&layer)
             && (layer + 1).is_multiple_of(self.decoder_sparse_step.max(1))
-    }
-
-    /// The model's default compute element type from `config.json` (`bfloat16` when omitted).
-    pub fn dtype(&self) -> evoserve::tensor::DType {
-        match self.torch_dtype.as_deref() {
-            Some("float16" | "f16") => evoserve::tensor::DType::F16,
-            Some("float32" | "f32") => evoserve::tensor::DType::F32,
-            _ => evoserve::tensor::DType::Bf16,
-        }
     }
 }
