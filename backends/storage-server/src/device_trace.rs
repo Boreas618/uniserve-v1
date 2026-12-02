@@ -139,9 +139,6 @@ pub struct Checked {
     pub unwritten: usize,
     /// Every refusal, in the order of the records.
     pub refusals: Vec<Refusal>,
-    /// Entries written and table-reading steps issued.
-    pub entries: usize,
-    pub readers: usize,
     /// Each rank's reports, `(time, batch)`, by rank.
     pub reports_by_rank: BTreeMap<String, Vec<(u64, u64)>>,
 }
@@ -470,7 +467,6 @@ impl Replay<'_> {
                     Some(id)
                 }
             };
-            self.checked.entries += 1;
             return self.apply(record, DeviceInput::SetEntry { entry, unit });
         }
         let input = match record.kind.as_str() {
@@ -507,7 +503,6 @@ impl Replay<'_> {
                 }
                 self.checked.uses += 1;
                 self.checked.moves += usize::from(moved);
-                self.checked.readers += usize::from(tables);
                 DeviceInput::Issue {
                     stream,
                     rank,
