@@ -62,6 +62,20 @@ constexpr int butterfly(int top) {
 constexpr int kIterations = (EVOSERVE_EXPERTS + kWarp - 1) / kWarp;
 constexpr int kTop = butterfly(EVOSERVE_TOP);
 
+/// The 512-byte warp reads (32 lanes x 16 bytes) of a row's scores that the
+/// vectorized paths take: one for 256 experts, two for 512, and none for any
+/// other expert count, whose rows are read lane by lane.
+constexpr int kVecChunks = (EVOSERVE_EXPERTS == 256 && kIterations == 8)
+                               ? 1
+                               : ((EVOSERVE_EXPERTS == 512 && kIterations == 16) ? 2 : 0);
+
+/// The extent of a vectorized path's register array of `count` entries. The
+/// kernel is no template, so `if constexpr` discards neither of its branches:
+/// a vectorized path compiles for every expert count, also where it never
+/// runs (`kVecChunks == 0`, `count == 0`), and an array of no entries is
+/// ill-formed in device code.
+__host__ __device__ constexpr int extent(int count) { return count > 0 ? count : 1; }
+
 // Storage kinds of the scores.
 constexpr int kFloat = 0;
 constexpr int kBFloat16 = 1;
@@ -144,10 +158,6 @@ extern "C" __global__ void evoserve_topk_softmax(const void* scores, int score_k
     int my_expert = 0;
 
     const int64_t row_off = static_cast<int64_t>(row) * row_stride;
-    constexpr int kVecChunks =
-        (EVOSERVE_EXPERTS == 256 && kIterations == 8)
-            ? 1
-            : ((EVOSERVE_EXPERTS == 512 && kIterations == 16) ? 2 : 0);
     const bool vec_bf16 = (kVecChunks > 0) && (score_kind == kBFloat16) && ((row_stride & 7) == 0) &&
                           ((reinterpret_cast<uintptr_t>(scores) & 15) == 0);
     const bool vec_f32 = (kVecChunks > 0) && (score_kind == kFloat) && ((row_stride & 3) == 0) &&
@@ -161,7 +171,7 @@ extern "C" __global__ void evoserve_topk_softmax(const void* scores, int score_k
         constexpr int kF4Count = kF4Chunks * 4;
         const float4* row_f4 =
             reinterpret_cast<const float4*>(static_cast<const float*>(scores) + row_off);
-        uint32_t ord[kF4Count];
+        uint32_t ord[extent(kF4Count)];
 #pragma unroll
         for (int chunk = 0; chunk < kF4Chunks; ++chunk) {
           const float4 raw = row_f4[chunk * kWarp + lane];
@@ -241,7 +251,7 @@ extern "C" __global__ void evoserve_topk_softmax(const void* scores, int score_k
         constexpr int kVecCount = kVecChunks * 8;
         const uint4* row_u4 =
             reinterpret_cast<const uint4*>(static_cast<const __nv_bfloat16*>(scores) + row_off);
-        uint32_t packed[kVecCount];
+        uint32_t packed[extent(kVecCount)];
 #pragma unroll
         for (int chunk = 0; chunk < kVecChunks; ++chunk) {
           const uint4 raw = row_u4[chunk * kWarp + lane];
