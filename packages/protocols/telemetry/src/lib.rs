@@ -24,9 +24,7 @@ impl Prometheus {
     /// Builds the Prometheus 0.0.4 HTTP response from `points`.
     pub fn handle_http(&self, req: &http::Request, points: &[StatRow]) -> http::Response {
         if req.method() != "GET" {
-            return http::Response::new(405)
-                .header("content-type", "text/plain")
-                .body(format!("{} {} is not served\n", req.method(), req.path_only()).into_bytes());
+            return not_served(req);
         }
         let body = exposition(points).into_bytes();
         http::Response::new(200)
@@ -39,11 +37,7 @@ impl Prometheus {
     /// metrics.
     pub fn handle_http_raw(&self, req: &http::Request, raw: &[u8]) -> http::Response {
         if req.method() != "GET" {
-            return http::Response::new(405)
-                .header("content-type", "text/plain")
-                .body(
-                    format!("{} {} is not served\n", req.method(), req.path_only()).into_bytes(),
-                );
+            return not_served(req);
         }
         match serde_json::from_slice::<Vec<StatRow>>(raw) {
             Ok(points) => self.handle_http(req, &points),
@@ -54,13 +48,20 @@ impl Prometheus {
     }
 }
 
+/// The `405` answer to a request of any method but `GET`.
+fn not_served(req: &http::Request) -> http::Response {
+    http::Response::new(405)
+        .header("content-type", "text/plain")
+        .body(format!("{} {} is not served\n", req.method(), req.path_only()).into_bytes())
+}
+
 impl Handler for Prometheus {
     fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
         let resp = if req.method() != "GET" {
-            self.handle_http(&req, &[])
+            not_served(&req)
         } else {
             match evoserve::base::observation_stats(&[]) {
                 Ok(raw) => self.handle_http_raw(&req, &raw),
@@ -167,46 +168,42 @@ impl Probe for OtlpProbe {
     }
 
     fn on_close(&mut self, span: &Span) {
-        let points: Vec<StatRow> = match evoserve::base::observation_stats(&[]) {
-            Ok(raw) => match serde_json::from_slice(&raw) {
-                Ok(points) => points,
-                Err(error) => {
-                    evoserve::base::log(
-                        evoserve::abi::Level::Warn,
-                        &format!("telemetry.otlp failed to decode observation stats: {error}"),
-                    );
-                    return;
-                }
-            },
-            Err(error) => {
-                evoserve::base::log(
-                    evoserve::abi::Level::Warn,
-                    &format!("telemetry.otlp failed to read observation stats: {error}"),
-                );
-                return;
-            }
+        let Some(points) = rows::<StatRow>(evoserve::base::observation_stats(&[]), "stats") else {
+            return;
         };
-        let events: Vec<EventRow> =
-            match evoserve::base::observation_events(&[], self.cursor.after_event_id, 65_536) {
-                Ok(raw) => match serde_json::from_slice(&raw) {
-                    Ok(events) => events,
-                    Err(error) => {
-                        evoserve::base::log(
-                            evoserve::abi::Level::Warn,
-                            &format!("telemetry.otlp failed to decode observation events: {error}"),
-                        );
-                        return;
-                    }
-                },
-                Err(error) => {
-                    evoserve::base::log(
-                        evoserve::abi::Level::Warn,
-                        &format!("telemetry.otlp failed to read observation events: {error}"),
-                    );
-                    return;
-                }
-            };
+        let read = evoserve::base::observation_events(&[], self.cursor.after_event_id, 65_536);
+        let Some(events) = rows::<EventRow>(read, "events") else {
+            return;
+        };
         self.push_if_due(span.end().as_nanos(), &points, &events);
+    }
+}
+
+/// The rows of an observation store `read` of `what` (`stats` or `events`), JSON as the base
+/// lends them; a failed read or a decode error is logged and states no rows, so the push waits
+/// for the next pass.
+fn rows<T: serde::de::DeserializeOwned>(
+    read: evoserve::Result<Vec<u8>>,
+    what: &str,
+) -> Option<Vec<T>> {
+    let failed = |verb: &str, error: &dyn std::fmt::Display| {
+        evoserve::base::log(
+            evoserve::abi::Level::Warn,
+            &format!("telemetry.otlp failed to {verb} observation {what}: {error}"),
+        );
+    };
+    match read {
+        Ok(raw) => match serde_json::from_slice(&raw) {
+            Ok(rows) => Some(rows),
+            Err(error) => {
+                failed("decode", &error);
+                None
+            }
+        },
+        Err(error) => {
+            failed("read", &error);
+            None
+        }
     }
 }
 
