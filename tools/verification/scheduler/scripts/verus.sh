@@ -8,4 +8,6 @@ source "$(dirname "$0")/../../scripts/env.sh"
 verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/scheduler}/verus-scheduler.log" \
     --verify-only-module scheduler \
     --verify-module scheduler::executor \
+    --verify-module scheduler::executor::table \
+    --verify-module scheduler::executor::safety \
     "$@"
