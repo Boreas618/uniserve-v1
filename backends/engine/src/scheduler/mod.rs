@@ -343,6 +343,8 @@ pub struct Scheduler {
     publishing: Vec<Publishing>,
     /// The identities of the published blocks.
     blocks: Blocks,
+    /// The page reserve's evictions on their way back (`serving::reserve`).
+    reserve: serving::Reserve,
     /// The reclaims the machine granted so far.
     granted: u64,
     /// The keys of granted reclaims waiting to be submitted together as ring-sized `Evict`
@@ -750,6 +752,7 @@ impl Scheduler {
             batches: HashMap::new(),
             publishing: Vec::new(),
             blocks: Blocks::default(),
+            reserve: serving::Reserve::default(),
             granted: 0,
             pending_evicts: Vec::new(),
             kept: Vec::new(),
@@ -1203,6 +1206,9 @@ impl Scheduler {
         for group in carry_groups {
             self.carry(group);
         }
+        // The room the next steps place their pages in is made now, while the steps in flight
+        // run, and its evictions leave with this step's requests.
+        self.refill();
         self.flush_stores();
         self.flush_evicts();
         self.pair.flush(self.executor.as_ref());

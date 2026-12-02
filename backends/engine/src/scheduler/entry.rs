@@ -32,6 +32,17 @@ pub(super) struct Blocks {
     ids: HashMap<Key, usize>,
     keys: BTreeMap<usize, (Key, u8, Instant)>,
     next: usize,
+    /// The eviction order of the blocks no running request holds, per context class: each
+    /// block by the sequence of its last release, oldest first. Entries go stale (the block was
+    /// reclaimed, held again, or released again later) and are dropped as a read meets them, so
+    /// a release and a read of the oldest cost O(1) amortised instead of a walk of every
+    /// published block ([`Blocks::oldest_unheld`]).
+    unheld: HashMap<u8, VecDeque<(u64, usize)>>,
+    /// The sequence and time of each block's last entry in [`Blocks::unheld`].
+    released: HashMap<usize, (u64, Instant)>,
+    sequence: u64,
+    /// Whether the blocks published before the index kept order have entered it.
+    seeded: bool,
 }
 
 impl Blocks {
@@ -45,6 +56,10 @@ impl Blocks {
         self.next += 1;
         self.ids.insert(key, id);
         self.keys.insert(id, (key, class, Instant::now()));
+        // A block enters the eviction order at its publication, which may come after the request
+        // that computed it left; a read drops it while a request holds it, and it enters again
+        // at that holder's release.
+        self.release(id);
         id
     }
 
@@ -61,13 +76,6 @@ impl Blocks {
     /// The number of published blocks currently tracked.
     pub(super) fn len(&self) -> usize {
         self.keys.len()
-    }
-
-    /// Iterates `(id, key, published_at)` for every published block currently tracked.
-    pub(super) fn iter(&self) -> impl Iterator<Item = (usize, Key, Instant)> + '_ {
-        self.keys
-            .iter()
-            .map(|(&id, &(key, _, published))| (id, key, published))
     }
 
     /// The context class recorded for block `id`, if still published.
@@ -92,7 +100,82 @@ impl Blocks {
     pub(super) fn forget(&mut self, id: usize) -> Option<Key> {
         let (key, ..) = self.keys.remove(&id)?;
         self.ids.remove(&key);
+        self.released.remove(&id);
         Some(key)
+    }
+
+    /// Block `id` may have lost its last holder (a release of its cell, or of the request
+    /// holding it): it enters the eviction order as its newest entry. A block still held by
+    /// another request is dropped when a read meets it and enters again at that holder's release.
+    pub(super) fn release(&mut self, id: usize) {
+        let Some(&(_, class, _)) = self.keys.get(&id) else {
+            return;
+        };
+        self.sequence += 1;
+        self.released.insert(id, (self.sequence, Instant::now()));
+        self.unheld
+            .entry(class)
+            .or_default()
+            .push_back((self.sequence, id));
+    }
+
+    /// Enters every published block in the eviction order once, by publication: the blocks a
+    /// scheduler published before the order was first read, or imported from the epoch it took
+    /// over, whose releases it never saw.
+    pub(super) fn seed(&mut self) {
+        if std::mem::replace(&mut self.seeded, true) {
+            return;
+        }
+        let mut published: Vec<(Instant, usize)> = self
+            .keys
+            .iter()
+            .filter(|(id, _)| !self.released.contains_key(id))
+            .map(|(&id, &(_, _, at))| (at, id))
+            .collect();
+        published.sort_unstable();
+        for (_, id) in published {
+            self.release(id);
+        }
+    }
+
+    /// Up to `limit` blocks of context class `class` that `holders` counts no holder of, oldest
+    /// release first, each with the time it was released: the eviction order a reserve refill
+    /// or a shortage's relief reads. Stale entries and blocks held again leave the order as the
+    /// read passes them; a block held again re-enters at its next release.
+    pub(super) fn oldest_unheld(
+        &mut self,
+        class: u8,
+        limit: usize,
+        holders: impl Fn(&Key) -> usize,
+    ) -> Vec<(usize, Instant)> {
+        let mut oldest = Vec::new();
+        let Some(order) = self.unheld.get_mut(&class) else {
+            return oldest;
+        };
+        let mut at = 0;
+        while at < order.len() && oldest.len() < limit {
+            let (sequence, id) = order[at];
+            let current = self
+                .released
+                .get(&id)
+                .filter(|(last, _)| *last == sequence)
+                .map(|&(_, released)| released);
+            let key = self.keys.get(&id).map(|(key, ..)| *key);
+            match (current, key) {
+                (Some(released), Some(key)) if holders(&key) == 0 => {
+                    oldest.push((id, released));
+                    at += 1;
+                }
+                (Some(_), Some(_)) => {
+                    self.released.remove(&id);
+                    order.remove(at);
+                }
+                _ => {
+                    order.remove(at);
+                }
+            }
+        }
+        oldest
     }
 }
 

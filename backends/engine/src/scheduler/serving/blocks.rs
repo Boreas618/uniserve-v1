@@ -711,7 +711,13 @@ impl Scheduler {
         cells.sort_unstable();
         if let Some(entry) = self.cache.get_mut(&id) {
             for cell in &cells {
-                entry.shared.remove(cell);
+                // A shared block whose cell leaves may have lost its last holder: it enters the
+                // eviction order the reserve and the relief read.
+                if let Some(key) = entry.shared.remove(cell)
+                    && let Some(block) = self.blocks.id_of(&key)
+                {
+                    self.blocks.release(block);
+                }
             }
         }
         // The checkpoints the machine releases leave the request's own; a preempted request

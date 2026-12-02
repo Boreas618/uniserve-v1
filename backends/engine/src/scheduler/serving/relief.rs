@@ -16,6 +16,9 @@ use super::super::Scheduler;
 /// request takes beyond its next step, which the relief frees ahead for it (SD §4.4).
 const LOW_WATERMARK: usize = 1;
 
+/// The fewest unheld blocks a shortage's relief lends the schedule's `preempt`.
+const RELIEF_WINDOW: usize = 64;
+
 impl Scheduler {
     /// The positions group `index`'s device memory still holds for a request's first context:
     /// the bytes its arena does not hold, in blocks of the class, at the class's positions.
@@ -161,7 +164,8 @@ impl Scheduler {
     /// to while no growth is outstanding (with growth outstanding it waits for the room).
     /// Otherwise the
     /// schedule's `preempt`, lent the group's requests that can give way
-    /// (`Serving::preemptible`) and the published blocks, names what gives way, in its order.
+    /// (`Serving::preemptible`) and the oldest released blocks no request holds (a window
+    /// bounded by the relief's need, `Blocks::oldest_unheld`), names what gives way, in its order.
     /// What gives way is counted in the bytes it frees per arena: a block its class's pages, a
     /// request the pages it holds. A block is offered to the machine (`Input::Reclaim`, granted
     /// when no request of the group holds it) until the freed bytes cover the step's lack
@@ -300,27 +304,41 @@ impl Scheduler {
                 .map(|(request, (placed, _))| (*request, placed.clone())),
         );
         lent.sort_unstable_by_key(|(request, _)| request.0);
+        // The blocks lent to the schedule: a bounded window of those no request of the group
+        // holds, oldest release first, of each class whose arena the relief targets. A block a
+        // request holds is never granted, so the window holds only blocks that can give way; it
+        // spans twice the blocks the target needs and at least [`RELIEF_WINDOW`], so the
+        // schedule's order chooses among more than it takes while its work stays independent
+        // of the published blocks' count. Each block's time is when it was released.
+        self.blocks.seed();
+        let mut classes: Vec<u8> = self.contexts.clone();
+        classes.sort_unstable();
+        classes.dedup();
         let contexts = self.serving.contexts();
-        let blocks: Vec<(usize, Block)> = self
-            .blocks
-            .iter()
-            .filter_map(|(id, key, published)| {
-                let at = evoserve::time::Instant::from_nanos(registry::clock::at(published));
-                let holders =
-                    u32::try_from(contexts.holder_count(index, &evoserve_core::key::Key(key.0)))
-                        .unwrap_or(u32::MAX);
-                if growing && holders > 0 {
-                    return None;
-                }
+        let mut blocks: Vec<(usize, Block)> = Vec::new();
+        for class in classes {
+            let Some((arena, each)) = self.class_pages(index, class) else {
+                continue;
+            };
+            let Some(&bytes) = target.get(&arena) else {
+                continue;
+            };
+            let needed = usize::try_from(bytes.div_ceil(each.max(1))).unwrap_or(usize::MAX);
+            let window = needed.saturating_mul(2).max(RELIEF_WINDOW);
+            let oldest = self.blocks.oldest_unheld(class, window, |key| {
+                contexts.holder_count(index, &evoserve_core::key::Key(key.0))
+            });
+            blocks.extend(oldest.into_iter().map(|(id, released)| {
+                let at = evoserve::time::Instant::from_nanos(registry::clock::at(released));
                 let lent = Block::new(
                     BlockId(id as u64),
-                    holders,
+                    0,
                     at,
                     u32::try_from(self.block_size).unwrap_or(u32::MAX),
                 );
-                Some((id, lent))
-            })
-            .collect();
+                (id, lent)
+            }));
+        }
         // Nothing gives way. With growth outstanding the request waits for the room it brings.
         // Otherwise a request alone on its group has the whole cache, and what it lacks is held
         // outside it (another epoch's memory, which no growth is coming from): a decoding one
@@ -350,16 +368,13 @@ impl Scheduler {
             return;
         }
 
-        // Each published block's pages: its class's page bytes in the arena the class's pages
-        // of the group lie in.
-        let block_pages: HashMap<usize, (u32, u64)> = self
-            .serving
-            .contexts()
-            .shared_blocks(index)
-            .into_iter()
-            .filter_map(|(_, shared)| {
-                let class = *self.contexts.get(shared.ctx)?;
-                Some((shared.id?, self.class_pages(index, class)?))
+        // Each lent block's pages: its class's page bytes in the arena the class's pages of the
+        // group lie in.
+        let block_pages: HashMap<usize, (u32, u64)> = blocks
+            .iter()
+            .filter_map(|(id, _)| {
+                let class = self.blocks.class_of(*id)?;
+                Some((*id, self.class_pages(index, class)?))
             })
             .collect();
         let views = lent
@@ -482,7 +497,7 @@ impl Scheduler {
 
     /// The arena class `class`'s pages lie in on group `index`, and the bytes of one block of
     /// it: the sum of its page shapes. `None` for a class the group places nowhere.
-    fn class_pages(&self, index: usize, class: u8) -> Option<(u32, u64)> {
+    pub(super) fn class_pages(&self, index: usize, class: u8) -> Option<(u32, u64)> {
         let group = self.groups.get(index)?;
         let region = *group.regions(class).first()?;
         let shape = self.layout_classes.get(usize::from(class))?;
@@ -544,27 +559,34 @@ impl Scheduler {
     /// [`LOW_WATERMARK`] blocks per running request of an appended context, and a checkpoint
     /// page per running request of an overwritten one.
     fn step_reserve(&self, index: usize) -> HashMap<u32, u64> {
+        let mut reserve: HashMap<u32, u64> = HashMap::new();
+        for &class in &self.contexts {
+            let Some((arena, each)) = self.class_pages(index, class) else {
+                continue;
+            };
+            let blocks = self.step_blocks(index, class);
+            *reserve.entry(arena).or_default() += each.saturating_mul(blocks as u64);
+        }
+        reserve
+    }
+
+    /// The blocks of context class `class` one step of group `index` may place: the blocks of
+    /// the step's tokens and [`LOW_WATERMARK`] blocks per running request of an appended class,
+    /// a checkpoint page per running request of an overwritten one.
+    pub(super) fn step_blocks(&self, index: usize, class: u8) -> usize {
         let block = self.block_size.max(1);
         let running = self
             .groups
             .get(index)
             .map_or(0, |group| usize::try_from(group.held).unwrap_or(usize::MAX));
         let tokens = usize::try_from(self.budget.tokens).unwrap_or(usize::MAX);
-        let mut reserve: HashMap<u32, u64> = HashMap::new();
-        for &class in &self.contexts {
-            let Some((arena, each)) = self.class_pages(index, class) else {
-                continue;
-            };
-            let blocks = if self.overwritten.contains(&class) {
-                running
-            } else {
-                tokens
-                    .div_ceil(block)
-                    .saturating_add(LOW_WATERMARK.saturating_mul(running))
-            };
-            *reserve.entry(arena).or_default() += each.saturating_mul(blocks as u64);
+        if self.overwritten.contains(&class) {
+            running
+        } else {
+            tokens
+                .div_ceil(block)
+                .saturating_add(LOW_WATERMARK.saturating_mul(running))
         }
-        reserve
     }
 
     /// `bytes` per arena, `count` times.
@@ -595,18 +617,23 @@ impl Scheduler {
     /// request's blocks give way too, so that its resumption finds the room the shortage took
     /// rather than its own blocks.
     fn reclaim_unheld(&mut self, index: usize) {
+        self.blocks.seed();
+        let mut classes: Vec<u8> = self.contexts.clone();
+        classes.sort_unstable();
+        classes.dedup();
         let contexts = self.serving.contexts();
-        let unheld: Vec<usize> = self
-            .blocks
-            .iter()
-            .filter(|&(_, key, _)| {
-                contexts.holder_count(index, &evoserve_core::key::Key(key.0)) == 0
-            })
-            .map(|(id, ..)| id)
-            .collect();
-        for block in unheld {
-            self.reclaim(block);
+        let mut unheld: Vec<usize> = Vec::new();
+        for class in classes {
+            let oldest = self.blocks.oldest_unheld(class, usize::MAX, |key| {
+                contexts.holder_count(index, &evoserve_core::key::Key(key.0))
+            });
+            unheld.extend(oldest.into_iter().map(|(block, _)| block));
         }
+        // One machine pass for every block: nothing holds them, so each is granted.
+        for &block in &unheld {
+            self.take(Input::Reclaim { block });
+        }
+        self.perform();
     }
 
     /// Preempts each request giving way ([`Scheduler::yielding`]) whose steps in flight ended,
@@ -718,12 +745,12 @@ impl Scheduler {
                 (arena, need, held, bytes)
             })
             .collect();
+        // The machine counts the named blocks no running request holds per context.
         let contexts = self.serving.contexts();
-        let held_blocks = self
-            .blocks
-            .iter()
-            .filter(|&(_, key, _)| contexts.holder_count(index, &evoserve_core::key::Key(key.0)) > 0)
-            .count();
+        let unheld: usize = (0..self.contexts.len())
+            .map(|context| contexts.unheld_named_count(index, context))
+            .sum();
+        let held_blocks = self.blocks.len().saturating_sub(unheld);
         tracing::warn!(
             request = id.0,
             group = index,

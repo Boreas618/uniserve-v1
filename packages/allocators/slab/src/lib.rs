@@ -61,7 +61,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Range;
 
-use evoserve::allocator::{self, Allocator, Arena, Demand, Location, Move, Page};
+use evoserve::allocator::{self, Allocator, Arena, Demand, Location, Move, Page, Room};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes, and the
@@ -588,6 +588,49 @@ impl Mirror {
         self.classes
             .iter()
             .find(|class| class.size == size && class.bytes == bytes)
+    }
+
+    /// The pages of `size`-byte slots holding `bytes` that [`Self::slot`] would place now, at
+    /// most `enough`: the vacant slots of the size's runs, and a run's slots for every window of
+    /// its span that the free slabs side by side hold apart from one another. One walk of the
+    /// free bitset, a word at a time where a word is all free or all taken, which stops once
+    /// `enough` is counted.
+    fn room(&self, size: u64, bytes: u64, enough: u64) -> u64 {
+        let mut room = self.class_of(size, bytes).map_or(0, |class| class.vacant);
+        let span = span_of(size);
+        if room >= enough || span == 0 || span >= self.short {
+            return room.min(enough);
+        }
+        let slots = span as u64 * SLAB / size;
+
+        // `carried`: the free slabs side by side that end where the walk is; each run of them
+        // holds `carried / span` windows that do not overlap.
+        let mut carried = 0usize;
+        for &word in &self.free {
+            match word {
+                u64::MAX => carried += 64,
+                0 => {
+                    room += (carried / span) as u64 * slots;
+                    carried = 0;
+                }
+                _ => {
+                    for bit in 0..64 {
+                        if word >> bit & 1 == 1 {
+                            carried += 1;
+                        } else {
+                            room += (carried / span) as u64 * slots;
+                            carried = 0;
+                        }
+                    }
+                }
+            }
+            if room >= enough {
+                return enough;
+            }
+        }
+        room += (carried / span) as u64 * slots;
+
+        room.min(enough)
     }
 
     /// Makes a run of `size`-byte slots holding pages of `bytes` over the free slabs
@@ -1211,6 +1254,21 @@ impl Allocator for Slabs {
         }
 
         moves
+    }
+
+    fn room(&mut self, sizes: &[Room]) -> Vec<u64> {
+        self.begin(sizes.iter().map(|size| size.arena));
+        sizes
+            .iter()
+            .map(|asked| {
+                let size = size_of(asked.bytes, asked.align);
+                if size == 0 {
+                    return asked.enough;
+                }
+                self.mirror(asked.arena)
+                    .room(size, asked.bytes, asked.enough)
+            })
+            .collect()
     }
 }
 

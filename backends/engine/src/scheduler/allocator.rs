@@ -61,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use evoserve::allocator::{
-    Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page,
+    Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page, Room,
 };
 use evoserve::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
 use evoserve::request::{Request as View, RequestId as ViewId};
@@ -534,6 +534,44 @@ impl Allocator {
                 Err(fault)
             }
         }
+    }
+
+    /// The serving instance's room for each of `sizes` ([`evoserve::allocator::Allocator::room`]):
+    /// how many pages of it `allocate` would place now without a move, at most its `enough`.
+    /// `None` when the instance does not count room (a reply of another length), which leaves
+    /// the caller to count free bytes; a fault of the deployment's allocator makes the built-in
+    /// one answer from now on, and returns `Instance` for the pool.
+    ///
+    /// # Errors
+    ///
+    /// The built-in allocator's fault.
+    pub(super) fn room(
+        &mut self,
+        sizes: &[Room],
+    ) -> Result<(Option<Vec<u64>>, Vec<runtime::Request>), Fault> {
+        let items = sizes.len();
+        let named: BTreeSet<u32> = sizes.iter().map(|size| size.arena).collect();
+        let counted = self.call::<_, Vec<u64>>(
+            evoserve::abi::allocator::ROOM,
+            &(sizes.to_vec(),),
+            items,
+            (&named, false),
+        );
+        let (counted, answers) = match counted {
+            Ok(counted) => (counted, Vec::new()),
+            Err(fault) if !self.fell_back => {
+                tracing::warn!(%fault, method = "room", items, "the deployment's allocator faulted: the built-in one answers");
+                self.fall_back()?;
+                (Vec::new(), vec![runtime::Request::Instance])
+            }
+            Err(fault) => {
+                tracing::warn!(%fault, method = "room", items, "the built-in allocator faulted");
+                return Err(fault);
+            }
+        };
+        let counted = (counted.len() == sizes.len()).then_some(counted);
+
+        Ok((counted, answers))
     }
 
     /// A move's destination is held from the pool's `Move` on; its source until it is freed.
