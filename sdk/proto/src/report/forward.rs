@@ -39,14 +39,10 @@ pub struct BlockingCall {
 ///
 /// In a worker batch result (`BatchOutput::forward_stats` in the worker
 /// protocol) the values cover the work reported in that result, and the engine
-/// scheduler adds them into its cumulative `WorkerStats` counters. Values are
-/// per-update deltas when carried in the engine's scheduler statistics
-/// report.
-///
-/// The same counters are mirrored elsewhere, including the worker's forward
-/// statistics, the engine's `WorkerStats` and `SchedulerStatsReporter`, and
-/// the server's `record_scheduler_stats`. A field added here also needs an entry in
-/// [`ForwardStats::merge`] and [`ForwardStats::is_empty`].
+/// scheduler adds them into its cumulative counters. Values are per-update
+/// deltas when carried in the engine's scheduler statistics report. A field
+/// added here also needs an entry in [`ForwardStats::merge`] and
+/// [`ForwardStats::is_empty`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ForwardStats {
     /// Forward executions grouped by runtime mode.
