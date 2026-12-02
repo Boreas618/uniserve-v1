@@ -33,8 +33,7 @@ use super::video::{
 };
 use super::{
     AUDIO_SAMPLE_RATE, ConditionPacking, DEFAULT_SIZES, DenoiserInfo, FPS, FRAMES, MAX_SECONDS,
-    MIN_SECONDS, PROCESSOR_FILES, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions,
-    patch_rows,
+    MIN_SECONDS, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions, patch_rows,
 };
 use super::{Vocabulary, VocabularyError};
 
@@ -42,7 +41,8 @@ use super::{Vocabulary, VocabularyError};
 /// references.
 #[derive(Clone)]
 pub struct H3Processor {
-    /// What the placed denoiser serves, as its workers described it.
+    /// What the denoiser serves: the checkpoint's description ([`Processor::open`]), narrowed to
+    /// what the deployment serves once it binds ([`H3Processor::deployed`]).
     denoiser: DenoiserInfo,
     /// The resolution of a request that states no size: the first the deployment serves.
     default_resolution: Resolution,
@@ -59,50 +59,6 @@ pub struct H3Processor {
 }
 
 impl H3Processor {
-    /// Binds the processor of a deployment whose workers described its denoiser in
-    /// `description`.
-    pub fn bind_parts(
-        description: &[u8],
-        max_seconds: f64,
-        processor_options: &Map<String, Value>,
-        files: &[String],
-    ) -> Result<Self, String> {
-        if !(MIN_SECONDS..=MAX_SECONDS).contains(&max_seconds) {
-            return Err(format!(
-                "`video_config.max_seconds` must lie in [{MIN_SECONDS}, {MAX_SECONDS}] for \
-                 MiniMax-H3, got {max_seconds}"
-            ));
-        }
-        let denoiser = DenoiserInfo::decode(description)
-            .map_err(|error| format!("the video worker's denoiser: {error}"))?;
-        let default_resolution = denoiser
-            .resolutions
-            .first()
-            .map(|served| served.resolution)
-            .ok_or_else(|| "the video worker's denoiser serves no resolution".to_owned())?;
-
-        let sizing = ReferenceSizing::from_options(processor_options, &denoiser.references)
-            .map_err(|message| format!("invalid mm_processor_kwargs: {message}"))?;
-
-        let [image, video] = files else {
-            return Err(format!(
-                "the conditioner's processor is {} files, not {}",
-                PROCESSOR_FILES.len(),
-                files.len()
-            ));
-        };
-        let vision = ProcessorConfig::parse(image, video)?;
-
-        Ok(Self {
-            denoiser,
-            default_resolution,
-            max_seconds,
-            sizing,
-            vision,
-            prompt_capacity: None,
-        })
-    }
-
     /// Refuses the request options MiniMax-H3 does not take or that this deployment's denoiser
     /// fixes: guidance, extra parameters, another frame rate or schedule length.
     fn check_options(&self, request: &VideoSpec) -> Result<(), InputError> {
