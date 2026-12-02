@@ -18,7 +18,7 @@ unmutated source it must report none.
   `Unstamped`, checked on the executor's own scenarios.
 - The serving/KV view and host tier, whose executable guards live in
   `backends/engine/src/scheduler/serving/` and whose laws S3 and S5 are Verus lemmas of
-  `core/src/scheduler.rs`: `NoResync` and `StoreLoop` mutate the lemma's statement and Verus must
+  `core/src/scheduler/safety.rs`: `NoResync` and `StoreLoop` mutate the lemma's statement and Verus must
   reject it; the engine guards are checked verbatim.
 
 Usage:
@@ -48,7 +48,13 @@ import rust_hazards as shared_hazards  # noqa: E402
 import tool_paths as _tool_paths  # noqa: E402
 
 VERUS_BIN = _tool_paths.find_verus()
-SCHEDULER_RS = "core/src/scheduler.rs"
+# The scheduler machine's parts whose guards the hazards mutate.
+OBSERVERS_RS = "core/src/scheduler/observers.rs"
+CHECK_RS = "core/src/scheduler/check.rs"
+LAUNCH_RS = "core/src/scheduler/launch.rs"
+HANDLERS_RS = "core/src/scheduler/handlers.rs"
+PROPOSAL_RS = "core/src/scheduler/proposal.rs"
+SAFETY_RS = "core/src/scheduler/safety.rs"
 EXECUTOR_RS = "core/src/scheduler/executor.rs"
 
 # Engine guards of the hazards whose code lives in the engine, checked verbatim so that a change
@@ -99,7 +105,7 @@ def guard(
     prop: str,
     old: str,
     new: str,
-    path: str = SCHEDULER_RS,
+    path: str,
 ) -> shared_hazards.HazardSpec:
     """A hazard replacing the guard `old` of the source `path` with `new`."""
     return shared_hazards.HazardSpec(
@@ -120,45 +126,56 @@ MODEL = shared_hazards.ModelSpec(
             "Depth|FromCandidates",
             "if self.running[g] < self.budget.queue_depth {\n                groups.push(g as GroupId);",
             "if true {\n                groups.push(g as GroupId);",
+            OBSERVERS_RS,
         ),
         guard(
             "NoWindow",
             "Window|FromCandidates",
             "if r.pending > 0 && r.in_flight < self.budget.call_window && room {",
             "if r.pending > 0 && room {",
+            OBSERVERS_RS,
         ),
         guard(
-            "AnyFinish", "InOrder", "|| self.group_steps[g_idx][0] != step", ""
+            "AnyFinish",
+            "InOrder",
+            "|| self.group_steps[g_idx][0] != step",
+            "",
+            HANDLERS_RS,
         ),
         guard(
             "KeepPending",
             "Stated|FromCandidates",
             "pending: 0,\n                            group: Some(batch.group),",
             "pending: self.requests[idx].1.pending,\n                            group: Some(batch.group),",
+            LAUNCH_RS,
         ),
         guard(
             "NoWatchdog",
             "Watchdog",
             "if next_idle > self.stall && stalled.is_none() {",
             "if false && next_idle > self.stall && stalled.is_none() {",
+            CHECK_RS,
         ),
         guard(
             "NoCheck",
             "Isolation",
             "Some(rg) => rg != batch.group,",
             "Some(rg) => false,",
+            CHECK_RS,
         ),
         guard(
             "PastEnd",
             "Reads",
             "if work.tokens > req_pending {",
             "if false && work.tokens > req_pending {",
+            CHECK_RS,
         ),
         guard(
             "Twice",
             "Incremental",
             "if !self.is_ready(request) || named {",
             "if !self.is_ready(request) {",
+            PROPOSAL_RS,
         ),
         # The executor (`KvExecutor.tla`'s hazards, and `KvScheduler`'s `Unstamped` at its stamp).
         guard(
@@ -191,7 +208,9 @@ MODEL = shared_hazards.ModelSpec(
 
 @dataclasses.dataclass(frozen=True)
 class VerusLawHazard:
-    """KV-view/host-tier hazard verified by Verus S3/S5 laws in `scheduler.rs`.
+    """KV-view/host-tier hazard verified by Verus S3/S5 laws.
+
+    The laws are lemmas of `core/src/scheduler/safety.rs`.
 
     The executable engine guards live in `backends/engine/src/scheduler/kv/`.
     """
@@ -213,7 +232,7 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
         ),
         mutations=(
             shared_hazards.Mutation(
-                rel_path="core/src/scheduler.rs",
+                rel_path=SAFETY_RS,
                 old="let stale1 = pre.stale || got_full;",
                 new="let stale1 = pre.stale;",
             ),
@@ -228,7 +247,7 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
         ),
         mutations=(
             shared_hazards.Mutation(
-                rel_path="core/src/scheduler.rs",
+                rel_path=SAFETY_RS,
                 old="&& (v.host_stores > v.refused[key].0 || v.word_host_free > v.refused[key].1)",
                 new="&& true",
             ),
@@ -276,7 +295,7 @@ def run_verus_law_case(
                 "--triggers-mode",
                 "silent",
                 "--verify-only-module",
-                "scheduler",
+                "scheduler::safety",
                 "--verify-function",
                 haz.verus_fn,
                 str(src_dir / "lib.rs"),
