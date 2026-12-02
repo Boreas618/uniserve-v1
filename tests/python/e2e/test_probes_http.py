@@ -1,8 +1,8 @@
 """Probes: any function a probe point, a probe a package attached by an update.
 
 Qwen3-32B, a dense Qwen3, serves on one GPU as a deployment crate whose one
-dependency is the model package ``packages/qwen3``, under a closed loop of
-greedy requests. One run shows the probes' whole life:
+dependency is the model package ``packages/models/qwen3``, under a closed loop
+of greedy requests. One run shows the probes' whole life:
 
 1. **Built in.** The request and step probes are always attached, to interface
    functions alone: ``/metrics`` responds vLLM's metric names
