@@ -93,8 +93,14 @@ pub struct TextConfig {
     /// The multi-token-prediction layers the checkpoint carries: its drafter.
     #[serde(default)]
     pub mtp_num_hidden_layers: usize,
-    #[serde(default, alias = "dtype")]
-    pub torch_dtype: Option<String>,
+    /// The element type the model computes in (`torch_dtype`, or `dtype`; BF16 when unstated).
+    #[serde(
+        rename = "torch_dtype",
+        alias = "dtype",
+        default = "layers::precision::unstated",
+        deserialize_with = "layers::precision::dtype"
+    )]
+    pub dtype: DType,
     /// The element type the checkpoint keeps its gated delta rules' state matrices in
     /// (`mamba_ssm_dtype`, `float32` in the released checkpoints); `None` where it states none.
     #[serde(default, deserialize_with = "layers::nn::state_dtype")]
@@ -301,13 +307,5 @@ impl TextConfig {
                 (RING_POSITIONS, DType::I32, &[capacity, lanes]),
             ],
         )
-    }
-
-    pub fn dtype(&self) -> DType {
-        match self.torch_dtype.as_deref() {
-            Some("float16" | "f16") => DType::F16,
-            Some("float32" | "f32") => DType::F32,
-            _ => DType::Bf16,
-        }
     }
 }
