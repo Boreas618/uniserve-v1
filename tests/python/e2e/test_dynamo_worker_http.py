@@ -180,7 +180,7 @@ ROUTER = """
 import asyncio, json, sys, time
 from dynamo._core import DistributedRuntime, KvRouter, KvRouterConfig
 
-async def main(namespace, block_size, model, tokens, wait_s):
+async def main(namespace, block_size, model, tokens, wait_s, joined_s):
     runtime = DistributedRuntime(
         asyncio.get_running_loop(), "etcd", "tcp", event_plane="zmq"
     )
@@ -190,6 +190,10 @@ async def main(namespace, block_size, model, tokens, wait_s):
         )
         router = KvRouter(endpoint, block_size, KvRouterConfig())
         before = await router.get_overlap_scores(tokens)
+        # The router's subscriber is admitted at the worker's next flush, at
+        # most a report period (1 s) after it dials; ZMQ delivers a
+        # subscriber only what is published after it joined.
+        await asyncio.sleep(joined_s)
         stream = await router.generate(
             tokens,
             model,
@@ -213,6 +217,7 @@ async def main(namespace, block_size, model, tokens, wait_s):
 asyncio.run(main(
     sys.argv[1], int(sys.argv[2]), sys.argv[3],
     [int(t) for t in sys.argv[4].split(",")], float(sys.argv[5]),
+    float(sys.argv[6]),
 ))
 """
 
@@ -224,6 +229,10 @@ ROUTED_TOKENS = list(range(1000, 1000 + ROUTED_PAGES * BLOCK_SIZE + 5))
 #: How long the router may take to score the worker once the request ended,
 #: in seconds.
 SCORED_S = 60
+
+#: How long the router waits for its subscriber to join the worker's KV
+#: events publisher before it routes, in seconds: two report periods.
+JOINED_S = 2
 
 
 class Etcd:
@@ -866,6 +875,7 @@ def test_dynamos_kv_router_scores_the_worker_by_its_kv_events(
                 NAME,
                 ",".join(str(token) for token in ROUTED_TOKENS),
                 str(wait_s),
+                str(server.scaled(JOINED_S)),
             ],
             env={
                 "PATH": os.environ["PATH"],

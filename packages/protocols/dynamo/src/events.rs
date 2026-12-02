@@ -296,6 +296,7 @@ impl EventPlane {
         let Some(socket) = &mut rank.socket else {
             return;
         };
+        socket.admit();
         for message in rank
             .publishers
             .messages(worker, scheduler, events, held, now / MILLISECOND)

@@ -7,12 +7,18 @@ ROUTER socket, as ``sgl-router`` and Dynamo's SGLang adapter do:
 
 - **Published.** A completion's prompt pages reach the subscriber as
   ``BlockStored`` events of the device (``GPU``), in batches under the stated
-  topic numbered from 0, each ``[ts, events, rank]`` in MessagePack: every
+  topic numbered without gaps, each ``[ts, events, rank]`` in MessagePack: every
   page's hash is the SHA-256 chain of its tokens from its parent's, as SGLang
   hashes it, and its parent is the page before it.
-- **Replayed.** A replay request from sequence 0 is answered with every
-  batch the subscriber received, under their sequence numbers, then the end
-  marker; the answer comes at the scheduler's next pass that states events.
+- **Replayed.** A replay request from sequence 0 is answered with the kept
+  batches in order, every batch the subscriber received among them under
+  its sequence number, then the end marker, at the scheduler's next flush:
+  the deployment serves no request meanwhile, so the flush is the one each
+  report period closes.
+
+The subscriber dials with libzmq's defaults and the case completes once its
+handshake succeeded, which needs no event: the publisher greets a subscriber
+at each flush, at least once a report period.
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ import zmq
 from evoserve_testing import chat, packages
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments, free_port
+from zmq.utils.monitor import recv_monitor_message
 
 pytestmark = [
     pytest.mark.e2e,
@@ -47,13 +54,12 @@ TOPIC = b"kv"
 #: The batches each publisher keeps for replay.
 BUFFER_STEPS = 64
 
-#: The prompts the case completes: long enough for several full pages each.
-PROMPTS = [
-    "Describe, in a paragraph, how a lighthouse keeper spends a winter night "
-    "on a remote island, from dusk until the first ferry arrives.",
-    "List the planets of the solar system in order from the sun, with one "
-    "fact about each, and say which of them have rings.",
-]
+#: The prompt the case completes: ten records of about 19 tokens, several
+#: full pages.
+PROMPT = chat.long_prompt(10)
+
+#: The full pages the prompt fills at least.
+PAGES = 8
 
 #: How long a batch may take to reach the subscriber, in milliseconds.
 RECEIVED_MS = 60_000
@@ -90,14 +96,26 @@ def received(socket: zmq.Socket, timeout_ms: int) -> list[bytes] | None:
     return socket.recv_multipart()
 
 
-def subscriber(context: zmq.Context, endpoint: str) -> zmq.Socket:
-    """A SUB socket of :data:`TOPIC` dialing `endpoint`; it waits for its
-    peer's greeting however long the deployment takes to send it.
+def subscriber(
+    context: zmq.Context, endpoint: str, timeout_ms: int
+) -> zmq.Socket:
+    """A SUB socket of :data:`TOPIC` dialing `endpoint` with libzmq's
+    defaults, once its handshake with the publisher succeeded within
+    `timeout_ms`: a batch published from then on reaches it.
     """  # noqa: D205
     socket = context.socket(zmq.SUB)
-    socket.setsockopt(zmq.HANDSHAKE_IVL, 0)
     socket.setsockopt(zmq.SUBSCRIBE, TOPIC)
-    socket.connect(endpoint)
+    monitor = socket.get_monitor_socket(zmq.EVENT_HANDSHAKE_SUCCEEDED)
+    try:
+        socket.connect(endpoint)
+        assert monitor.poll(timeout_ms), "the publisher greeted no subscriber"
+        assert (
+            recv_monitor_message(monitor)["event"]
+            == zmq.EVENT_HANDSHAKE_SUCCEEDED
+        )
+    finally:
+        socket.disable_monitor()
+        monitor.close(linger=0)
     return socket
 
 
@@ -133,10 +151,14 @@ def test_the_scheduler_publishes_and_replays_its_pages_as_sglang_does(
             },
             main=MAIN,
         ) as server:
-            sub = subscriber(context, f"tcp://127.0.0.1:{publish}")
+            sub = subscriber(
+                context,
+                f"tcp://127.0.0.1:{publish}",
+                round(server.scaled(RECEIVED_MS)),
+            )
             chat.complete(
                 server.base_url,
-                chat.body(NAME, PROMPTS[0], 8, temperature=0),
+                chat.body(NAME, PROMPT, 8, temperature=0),
             )
 
             # Every batch of the completion's steps, until none arrives for
@@ -148,10 +170,13 @@ def test_the_scheduler_publishes_and_replays_its_pages_as_sglang_does(
                 message = received(sub, 2_000)
             assert batches, "the subscriber received no batch"
 
+            # The batches are numbered on from those the publisher sent
+            # before the subscriber joined, if any.
+            first = struct.unpack(">Q", batches[0][1])[0]
             stored: list[dict[str, Any]] = []
-            for sequence, (topic, number, payload) in enumerate(batches):
+            for index, (topic, number, payload) in enumerate(batches):
                 assert topic == TOPIC
-                assert struct.unpack(">Q", number)[0] == sequence
+                assert struct.unpack(">Q", number)[0] == first + index
                 stamp, events, rank = msgpack.unpackb(payload)
                 assert isinstance(stamp, float) and rank == 0
                 stored += [e for e in events if e["type"] == "BlockStored"]
@@ -171,19 +196,14 @@ def test_the_scheduler_publishes_and_replays_its_pages_as_sglang_does(
                 assert block_hash(digest) == hash_, event
                 digests[hash_] = digest
             assert stored[0]["parent_block_hash"] is None
-            assert len(stored) >= 3, stored
+            assert len(stored) >= PAGES, stored
 
-            # A replay request from 0 is answered with the batches the
-            # subscriber received, at the scheduler's next pass that states
-            # events, then the end marker.
+            # A replay request from 0 is answered with the kept batches, those
+            # the subscriber received among them, at the scheduler's next
+            # flush, then the end marker.
             dealer = context.socket(zmq.DEALER)
-            dealer.setsockopt(zmq.HANDSHAKE_IVL, 0)
             dealer.connect(f"tcp://127.0.0.1:{replay}")
             dealer.send_multipart([b"", struct.pack(">Q", 0)])
-            chat.complete(
-                server.base_url,
-                chat.body(NAME, PROMPTS[1], 8, temperature=0),
-            )
             replayed: list[tuple[int, bytes]] = []
             while True:
                 answer = received(dealer, round(server.scaled(RECEIVED_MS)))
@@ -195,9 +215,12 @@ def test_the_scheduler_publishes_and_replays_its_pages_as_sglang_does(
                     assert payload == b""
                     break
                 replayed.append((sequence, payload))
-            assert replayed[: len(batches)] == [
-                (sequence, payload)
-                for sequence, (_, _, payload) in enumerate(batches)
+            numbers = [sequence for sequence, _ in replayed]
+            assert numbers == list(range(numbers[0], numbers[0] + len(numbers)))
+            assert numbers[0] <= first, numbers
+            assert replayed[first - numbers[0] :][: len(batches)] == [
+                (first + index, payload)
+                for index, (_, _, payload) in enumerate(batches)
             ]
     finally:
         context.destroy(linger=0)

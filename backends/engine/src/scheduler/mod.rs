@@ -69,6 +69,7 @@ pub use package::{Preparation, Prepared};
 /// A schedule's object table, which the process's tests read beside every other host's.
 #[cfg(test)]
 pub(crate) use package::{Records, objects};
+use probes::BlockEvent;
 use queue::{ClassShape, Pair};
 use serving::{Bound, Moving, Pinning, Publishing};
 pub(crate) use types::Budget;
@@ -1220,7 +1221,14 @@ impl Scheduler {
         }
         self.reply_at_boundary();
         self.report_idle();
-        self.publish_stats(Instant::now());
+        let now = Instant::now();
+        // A step that reports closes a flush when the scheduler states its blocks' changes, so
+        // its KV events publisher binds, admits subscribers and answers replays at least once a
+        // report period while no block changes; the passes that change blocks flush as they do.
+        if now >= self.stats_due() && self.block_events_observed() {
+            self.close_block_event(&BlockEvent::Flush);
+        }
+        self.publish_stats(now);
         formed
     }
 
