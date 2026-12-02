@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 
 use super::metadata::{NamedSpecialToken, SpecialTokens};
 use super::{
-    CHATML_TEMPLATE, ChatTemplateContentFormat, HfChatRenderer, MultimodalRenderInfo,
+    CHATML_TEMPLATE, ChatTemplateContentFormat, HfChatRenderer,
 };
 use crate::testing::chat;
 
@@ -49,9 +49,7 @@ fn render_mm(
 ) -> Result<String> {
     HfChatRenderer::new(Some(template.to_string()), Map::new(), content_format)
         .map_err(|error| Refusal::new(error.to_string()))?
-        .with_multimodal(Some(MultimodalRenderInfo {
-            placeholder_token: "<image>".to_string(),
-        }))
+        .with_image_markup(Some("<image>".to_owned()))
         .render(request, GenerationPromptMode::StartNewAssistant)
 }
 
