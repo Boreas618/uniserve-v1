@@ -14,7 +14,7 @@ use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, BLOCK, Deployment, Harness, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, row_positions, token};
 
 /// The keys of every `Evict` the buffer pool took, in order.
 fn evicted(harness: &Harness) -> Vec<Key> {
@@ -705,6 +705,60 @@ fn blocks_held_when_the_reserve_reads_them_give_way_once_their_requests_end() {
     );
     assert_eq!(harness.tokens(decoding).len(), 56);
     assert_eq!(shortages(&harness), short, "{}", harness.summary());
+}
+
+/// A prompt's checkpoint outlives the checkpoints a later decode leaves behind: a recurrent
+/// state's decode writes a checkpoint at every block it crosses, and each one it replaces is
+/// evicted before the blocks older requests left, so a request continuing the earlier prompt
+/// resumes from that prompt's checkpoint and computes its own positions alone.
+#[test]
+fn a_prompt_s_checkpoint_outlives_the_checkpoints_a_later_decode_leaves_behind() {
+    let recurrent = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    // 32 units: two ended requests leave twelve appended blocks and two checkpoints, the
+    // prompt four blocks and its checkpoint; the decode's blocks and checkpoints outgrow the rest.
+    let mut harness = Deployment::tokens().cache(&recurrent).kv_units(32).build();
+    fill_with_unheld_blocks(&mut harness, 2);
+
+    // A prompt of four blocks, which ends at a block boundary: its checkpoint closes them.
+    let prefix = crate::harness::prompt(50, 16);
+    let mut first = token(30, 16, 1);
+    first.prompt_token_ids = prefix.clone();
+    let first = harness.submit(first);
+    harness.run_until(400, |harness| harness.terminal(first).is_some());
+
+    // A decode of 40 tokens crosses ten blocks, a checkpoint at each, past the room the cache
+    // has free.
+    let decoding = harness.submit(token(31, 4, 40));
+    harness.run_until(800, |harness| harness.terminal(decoding).is_some());
+    assert!(
+        harness.finished_with(decoding, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert!(!evicted(&harness).is_empty(), "{}", harness.summary());
+
+    let mut later = token(32, 20, 1);
+    later.prompt_token_ids = prefix
+        .into_iter()
+        .chain(crate::harness::prompt(70, 4))
+        .collect();
+    let later = harness.submit(later);
+    harness.run_until(400, |harness| harness.terminal(later).is_some());
+    assert!(
+        harness.finished_with(later, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    // Its computation starts past the four blocks of the earlier prompt.
+    let first_written = harness
+        .batches()
+        .into_iter()
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&later))
+        .and_then(|batch| row_positions(&batch, later).first().copied());
+    assert_eq!(first_written, Some(16), "{}", harness.summary());
 }
 
 /// The reserve frees only cached blocks no request holds; a true overload, room that the cached

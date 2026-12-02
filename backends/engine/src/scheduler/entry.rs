@@ -9,7 +9,7 @@
 //! machine's ([`evoserve_core::serving::Serving::view`], `Requests`' record), and nothing here
 //! decides what a request computes next.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -42,6 +42,10 @@ pub(super) struct Blocks {
     /// The sequence and time of each block's last entry in [`Blocks::unheld`].
     released: HashMap<usize, (u64, Instant)>,
     sequence: u64,
+    /// The decode checkpoints a later checkpoint of the same request's decode replaced
+    /// ([`Blocks::supersede`]): each enters the eviction order at its oldest end, whenever it is
+    /// used, until another request maps it ([`Blocks::reused`]).
+    superseded: HashSet<usize>,
     /// Whether the blocks published before the index kept order have entered it.
     seeded: bool,
 }
@@ -101,21 +105,50 @@ impl Blocks {
         let (key, ..) = self.keys.remove(&id)?;
         self.ids.remove(&key);
         self.released.remove(&id);
+        self.superseded.remove(&id);
         Some(key)
     }
 
     /// Block `id` was used now: a cell holding it was released (it may have lost its last
-    /// holder), or a read found it held. It moves to the newest end of the eviction order.
+    /// holder), or a read found it held. It moves to the newest end of the eviction order, or to
+    /// its oldest end while it is a superseded decode checkpoint ([`Blocks::supersede`]).
     pub(super) fn release(&mut self, id: usize) {
-        let Some(&(_, class, _)) = self.keys.get(&id) else {
+        let Some(&(_, class, published)) = self.keys.get(&id) else {
             return;
         };
         self.sequence += 1;
-        self.released.insert(id, (self.sequence, Instant::now()));
-        self.unheld
-            .entry(class)
-            .or_default()
-            .push_back((self.sequence, id));
+        let order = self.unheld.entry(class).or_default();
+        if self.superseded.contains(&id) {
+            // Its last use is stated as its publication, so a relief lending the block to the
+            // schedule's shortage policy orders it as old as it is placed here.
+            self.released.insert(id, (self.sequence, published));
+            order.push_front((self.sequence, id));
+        } else {
+            self.released.insert(id, (self.sequence, Instant::now()));
+            order.push_back((self.sequence, id));
+        }
+    }
+
+    /// The checkpoint block `id` a request's decode published was replaced by a later checkpoint
+    /// of the same decode: it moves to the oldest end of the eviction order and stays there
+    /// whenever its holders release it, until another request maps it ([`Blocks::reused`]).
+    ///
+    /// A recurrent state's checkpoint is written at every block boundary a decode crosses, and
+    /// is many times the size of the appended blocks it closes, so a decode publishes most of
+    /// the cache's checkpoints. A prefix match resumes from the checkpoint its prefix ends at:
+    /// one of a prompt (each prefill chunk's, kept by last use) or a request's latest. The
+    /// checkpoints a decode left behind are the ones a later prompt rarely ends at, and
+    /// evicting them first keeps the checkpoints prefix matches resume from.
+    pub(super) fn supersede(&mut self, id: usize) {
+        if self.keys.contains_key(&id) && self.superseded.insert(id) {
+            self.release(id);
+        }
+    }
+
+    /// Another request mapped block `id`: a superseded decode checkpoint is in use again, and
+    /// its next release enters it at the newest end of the eviction order.
+    pub(super) fn reused(&mut self, id: usize) {
+        self.superseded.remove(&id);
     }
 
     /// Enters every published block in the eviction order once, by publication: the blocks a
@@ -142,7 +175,8 @@ impl Blocks {
     /// refill or a shortage's relief reads. Stale entries leave the order as the read passes
     /// them. A block the read finds held is in use now: it moves to the newest end, so it stays
     /// in the order whether or not its holders' releases are seen (a request's last cells may be
-    /// released after the scheduler forgot it), and the next read does not pass it again.
+    /// released after the scheduler forgot it), and the next read does not pass it again. A held
+    /// superseded decode checkpoint keeps its place at the oldest end.
     pub(super) fn oldest_unheld(
         &mut self,
         class: u8,
@@ -169,6 +203,9 @@ impl Blocks {
             match (current, key) {
                 (Some(released), Some(key)) if holders(&key) == 0 => {
                     oldest.push((id, released));
+                    at += 1;
+                }
+                (Some(_), Some(_)) if self.superseded.contains(&id) => {
                     at += 1;
                 }
                 (Some(_), Some(_)) => {
@@ -544,6 +581,9 @@ pub(super) struct Entry {
     /// checkpoint names leaves one the machine has no cell for. A later commit that crosses that
     /// end snapshots into it; a preemption releases it ([`super::Scheduler::release`]).
     pub(super) checkpoints: std::collections::BTreeSet<(u8, u32)>,
+    /// The checkpoint block its decode published last, past its prompt: the one its next
+    /// decode checkpoint supersedes (`Blocks::supersede`).
+    pub(super) decode_checkpoint: Option<usize>,
     /// A media request's record and calls (`MediaWork`); `None` for a token request, whose
     /// `input` is what the daemon submitted. A media request's `input` is the record the machine
     /// keeps of it: a generation of nothing whose prompt is its calls.
@@ -607,6 +647,7 @@ impl Entry {
             hosted: 0,
             unanswered: 0,
             checkpoints: std::collections::BTreeSet::new(),
+            decode_checkpoint: None,
             media: None,
         }
     }
