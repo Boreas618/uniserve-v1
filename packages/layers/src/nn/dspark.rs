@@ -945,8 +945,7 @@ impl Drafter {
         let reduce = |best: &Tensor| reduce_best(best, target.head.ranks(), vocabulary);
         // A step that lends no sampling parameters (`[_, 0]`) has temperature 0 on every row,
         // so without kept distributions the sampled draw equals the fused greedy argmax.
-        let all_greedy =
-            step.parameters.shape().len() == 2 && step.parameters.width() == 0;
+        let all_greedy = crate::step::greedy(step.parameters);
         // A chain of `[rows]` drafts a depth, as the sampled chains return them, as the
         // `[rows, width]` proposal; the greedy chain returns that layout itself.
         let by_row = |drafts: Vec<Tensor>| -> Result<Tensor> {
