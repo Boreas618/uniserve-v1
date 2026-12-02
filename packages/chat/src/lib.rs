@@ -8,7 +8,7 @@
 //!   [`Messages`] and validated against the OpenAI protocol;
 //! - [`template`]: the Hugging Face Jinja chat template a checkpoint publishes, rendered with
 //!   Python Jinja's semantics;
-//! - [`json`]: JSON as Python's `json.dumps` writes it, as reference servings write the JSON of
+//! - [`json`](mod@json): JSON as Python's `json.dumps` writes it, as reference servings write the JSON of
 //!   their prompts and messages;
 //! - [`output`]: the reasoning and tool-call formats a model writes, each named for what is
 //!   written and not for a model ([`ReasoningFormat`], [`ToolCallFormat`]), and the streaming
