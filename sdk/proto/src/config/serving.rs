@@ -135,8 +135,10 @@ pub struct ServerConfig {
     /// Longest drain of in-flight requests at shutdown; zero stops at once.
     #[serde(with = "values::duration")]
     pub shutdown_timeout: Duration,
-    /// Add an `X-Request-Id` response header with the ID the request ran
-    /// under.
+    /// Add an `X-Request-Id` header to every HTTP response with the ID the
+    /// request ran under: the client's `X-Request-Id` that `max_request_id`
+    /// admits, else one the server generates, which the request then runs
+    /// under (and is named by, in place of an ID its body states).
     pub request_id_headers: bool,
     /// Largest request head (request line and headers), and largest trailer
     /// section of a chunked request body; a larger head is responded to with 431.

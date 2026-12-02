@@ -450,6 +450,11 @@ pub struct RequestPolicy {
     /// handler reads it, so the handler names the request by an ID it generates, as it names a
     /// request that states none. `0` takes no client ID.
     pub max_request_id: usize,
+    /// Whether every HTTP response states the ID its request ran under in an `X-Request-Id`
+    /// header (`server_config.request_id_headers`): the client's `X-Request-Id` that
+    /// [`Self::max_request_id`] admits, else one the engine generates and states to the handler
+    /// in the request's own `X-Request-Id`, so the handler names the request by it.
+    pub request_id_headers: bool,
 }
 
 impl RequestPolicy {
@@ -485,6 +490,7 @@ impl Default for RequestPolicy {
             max_video_body: 0,
             max_request_head: 0,
             max_request_id: proto::config::REQUEST_ID_BYTES,
+            request_id_headers: false,
         }
     }
 }
@@ -506,6 +512,10 @@ pub enum AcceptedFrame {
         consumed: usize,
         key: String,
         request: Request,
+        /// The ID the request runs under, which every response head of it states
+        /// ([`with_request_id`]); `None` unless the listener's policy states
+        /// [`RequestPolicy::request_id_headers`].
+        request_id: Option<String>,
     },
     /// A subscription to the observation store's events parsed from `bytes[..consumed]`
     /// ([`Action::Subscribe`]): the caller writes its head and passes each batch of events to
@@ -514,43 +524,152 @@ pub enum AcceptedFrame {
         consumed: usize,
         key: String,
         request: Request,
+        /// The ID the subscription runs under, as [`AcceptedFrame::Compute`] states it.
+        request_id: Option<String>,
     },
 }
 
 impl AcceptedFrame {
-    /// The frame, consuming `more` bytes beyond what its handler consumed: the bytes removed
-    /// from the request before its handler read it ([`without_long_request_ids`]).
-    fn consuming(self, more: usize) -> Self {
+    /// The frame as the connection consumes it: its handler read `frame_len` bytes, the request
+    /// as the guard rewrote it ([`without_long_request_ids`], [`with_generated_request_id`]),
+    /// in place of the `original` bytes the connection holds of it.
+    fn rebased(self, frame_len: usize, original: usize) -> Self {
+        // A handler consumes at most its frame; what it left unread stays unread.
+        let rebase = |consumed: usize| original - (frame_len - consumed.min(frame_len));
         match self {
             Self::NeedMore => Self::NeedMore,
             Self::Reply { consumed, bytes } => Self::Reply {
-                consumed: consumed + more,
+                consumed: rebase(consumed),
                 bytes,
             },
             Self::Close { consumed, bytes } => Self::Close {
-                consumed: consumed + more,
+                consumed: rebase(consumed),
                 bytes,
             },
             Self::Compute {
                 consumed,
                 key,
                 request,
+                request_id,
             } => Self::Compute {
-                consumed: consumed + more,
+                consumed: rebase(consumed),
                 key,
                 request,
+                request_id,
             },
             Self::Subscribe {
                 consumed,
                 key,
                 request,
+                request_id,
             } => Self::Subscribe {
-                consumed: consumed + more,
+                consumed: rebase(consumed),
                 key,
                 request,
+                request_id,
             },
         }
     }
+
+    /// The frame of a request that runs under `request_id`: a reply's head states it at once,
+    /// and a computed request or a subscription carries it to the heads its later responses
+    /// write.
+    fn running_under(self, request_id: Option<String>) -> Self {
+        match self {
+            Self::Reply { consumed, bytes } => Self::Reply {
+                consumed,
+                bytes: with_request_id(bytes, request_id.as_deref()),
+            },
+            Self::Close { consumed, bytes } => Self::Close {
+                consumed,
+                bytes: with_request_id(bytes, request_id.as_deref()),
+            },
+            Self::Compute {
+                consumed,
+                key,
+                request,
+                ..
+            } => Self::Compute {
+                consumed,
+                key,
+                request,
+                request_id,
+            },
+            Self::Subscribe {
+                consumed,
+                key,
+                request,
+                ..
+            } => Self::Subscribe {
+                consumed,
+                key,
+                request,
+                request_id,
+            },
+            Self::NeedMore => Self::NeedMore,
+        }
+    }
+}
+
+/// `response`, the bytes of an HTTP/1.1 response, with an `X-Request-Id: request_id` header
+/// after its status line when they begin with its head (a body chunk or an event, which follow
+/// a head already written, is left as it is); unchanged for no `request_id`.
+pub(crate) fn with_request_id(mut response: Vec<u8>, request_id: Option<&str>) -> Vec<u8> {
+    let Some(request_id) = request_id else {
+        return response;
+    };
+    if !response.starts_with(b"HTTP/1.") {
+        return response;
+    }
+    let Some(status_end) = response.windows(2).position(|pair| pair == b"\r\n") else {
+        return response;
+    };
+
+    let header = format!("X-Request-Id: {request_id}\r\n");
+    let at = status_end + 2;
+    response.splice(at..at, header.into_bytes());
+    response
+}
+
+/// The ID a request whose head states `headers` runs under when the listener states
+/// [`RequestPolicy::request_id_headers`]: its first `X-Request-Id` that is not blank and at most
+/// `limit` bytes (the one its handler reads once [`without_long_request_ids`] removed the
+/// longer ones), else `None`, for one the engine generates.
+fn stated_request_id(headers: &[(String, String)], limit: usize) -> Option<String> {
+    headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("x-request-id"))
+        .map(|(_, value)| value.trim())
+        .find(|value| !value.is_empty() && value.len() <= limit)
+        .map(str::to_owned)
+}
+
+/// A request ID unique to this engine process: the process, the time and a sequence.
+fn generated_request_id() -> String {
+    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64);
+    let sequence = SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{:08x}{nanos:016x}{sequence:08x}", std::process::id())
+}
+
+/// The request `frame` with `X-Request-Id: request_id` as its first header, so its handler
+/// names the request by the ID the engine generated for it (a blank `X-Request-Id` the client
+/// stated follows it, unread).
+fn with_generated_request_id(frame: &[u8], request_id: &str) -> Vec<u8> {
+    let line_end = frame
+        .windows(2)
+        .position(|pair| pair == b"\r\n")
+        .unwrap_or(frame.len());
+    let header = format!("\r\nX-Request-Id: {request_id}");
+
+    let mut rewritten = Vec::with_capacity(frame.len() + header.len());
+    rewritten.extend_from_slice(&frame[..line_end]);
+    rewritten.extend_from_slice(header.as_bytes());
+    rewritten.extend_from_slice(&frame[line_end..]);
+    rewritten
 }
 
 /// The request `frame`, whose head (request line and headers, UTF-8) is its first `head_len`
@@ -587,6 +706,10 @@ fn without_long_request_ids(frame: &[u8], head_len: usize, limit: usize) -> Opti
 pub(crate) struct Subscription {
     pub(crate) key: String,
     pub(crate) request: Request,
+    /// The ID the request runs under, which a response head of it states
+    /// ([`with_request_id`]); `None` when the listener states none.
+    #[serde(default)]
+    pub(crate) request_id: Option<String>,
 }
 
 /// The session of a synchronous video request (`POST /v1/videos/sync`), which the daemon hands
@@ -1100,8 +1223,14 @@ impl HandlerHost {
                 });
             }
         };
+        // The ID the request runs under: the client's, when the listener states one in every
+        // response; one the engine generates is decided once the request is to be dispatched.
+        let mut request_id = policy
+            .request_id_headers
+            .then(|| stated_request_id(req.headers(), policy.max_request_id))
+            .flatten();
         if body_limit > 0 && req.body().len() > body_limit {
-            return Ok(too_large());
+            return Ok(too_large().running_under(request_id));
         }
 
         let client_close = req.header("connection").is_some_and(|value| {
@@ -1119,7 +1248,7 @@ impl HandlerHost {
                 &format!("no route serves {} {path}", req.method()),
                 client_close,
             );
-            return Ok(if client_close {
+            let replied = if client_close {
                 AcceptedFrame::Close {
                     consumed,
                     bytes: reply,
@@ -1129,7 +1258,8 @@ impl HandlerHost {
                     consumed,
                     bytes: reply,
                 }
-            });
+            };
+            return Ok(replied.running_under(request_id));
         }
 
         // Bearer authentication on `/v1/*` routes runs before path-key dispatch so neither direct
@@ -1144,7 +1274,7 @@ impl HandlerHost {
                 "Incorrect or missing API key",
                 client_close,
             );
-            return Ok(if client_close {
+            let replied = if client_close {
                 AcceptedFrame::Close {
                     consumed,
                     bytes: reply,
@@ -1154,20 +1284,30 @@ impl HandlerHost {
                     consumed,
                     bytes: reply,
                 }
-            });
+            };
+            return Ok(replied.running_under(request_id));
         }
 
         let key = self.resolve_key_for(path, policy.is_admin);
-        match without_long_request_ids(&bytes[..consumed], head_len, policy.max_request_id) {
-            None => self.dispatch_accept(&key, &bytes[..consumed], client_close),
-            Some(frame) => {
-                // The handler consumed the frame without the removed header lines; the
-                // connection's bytes still hold them, so the frame's consumption counts them.
-                let removed = consumed - frame.len();
-                let accepted = self.dispatch_accept(&key, &frame, client_close)?;
-                Ok(accepted.consuming(removed))
-            }
+        let mut frame = std::borrow::Cow::Borrowed(&bytes[..consumed]);
+        if let Some(stripped) = without_long_request_ids(&frame, head_len, policy.max_request_id) {
+            frame = std::borrow::Cow::Owned(stripped);
         }
+        let generated = request_id.is_none() && policy.request_id_headers;
+        if generated {
+            let id = generated_request_id();
+            frame = std::borrow::Cow::Owned(with_generated_request_id(&frame, &id));
+            request_id = Some(id);
+        }
+
+        // The handler consumes the frame as the guard rewrote it; the connection's bytes hold
+        // the request as the client sent it, so the frame's consumption counts those.
+        let accepted = self.dispatch_accept(&key, &frame, client_close)?;
+        let accepted = match frame {
+            std::borrow::Cow::Borrowed(_) => accepted,
+            std::borrow::Cow::Owned(rewritten) => accepted.rebased(rewritten.len(), consumed),
+        };
+        Ok(accepted.running_under(request_id))
     }
 
     fn dispatch_accept(
@@ -1214,6 +1354,7 @@ impl HandlerHost {
                 consumed,
                 key: key.to_owned(),
                 request,
+                request_id: None,
             });
         }
 
@@ -1221,6 +1362,7 @@ impl HandlerHost {
             consumed,
             key: key.to_owned(),
             request,
+            request_id: None,
         })
     }
 
@@ -1423,6 +1565,7 @@ mod tests {
             consumed,
             key,
             request,
+            ..
         } = host.accept(wire_request.as_bytes()).unwrap()
         else {
             panic!("an event stream query is a subscription");
@@ -1499,6 +1642,7 @@ mod tests {
                 consumed,
                 key,
                 request: accepted,
+                ..
             } = host.accept_with(request.as_bytes(), &policy).unwrap()
             else {
                 panic!("a chat completion is computed");
@@ -1535,6 +1679,136 @@ mod tests {
         assert_ne!(generated, "chatcmpl-req-00420");
     }
 
+    /// Under `server_config.request_id_headers` every response head states the ID its request
+    /// ran under: the client's `X-Request-Id` that `max_request_id` admits, else one the engine
+    /// generates, which the handler names the request by; a body chunk after a streamed head
+    /// states none, and a listener that states no such headers writes none.
+    #[test]
+    fn every_response_head_states_the_id_its_request_ran_under() {
+        let mut host = HandlerHost::new(
+            registry::tree_builtins().expect("the built-in packages build"),
+            None,
+            "/",
+            HandlerContext {
+                models: vec!["qwen3-test".to_owned()],
+                ..HandlerContext::default()
+            },
+        )
+        .expect("instantiate HandlerHost");
+        let policy = RequestPolicy {
+            max_request_id: 8,
+            request_id_headers: true,
+            ..RequestPolicy::default()
+        };
+        let usage = evoserve::handler::Usage {
+            prompt_tokens: 1,
+            completion_tokens: 1,
+            cached_tokens: 0,
+        };
+        let ended = [
+            Output::Text("hello".to_owned()),
+            Output::Finished {
+                reason: "stop".to_owned(),
+                stop: None,
+                tool_calls: 0,
+                usage: usage.clone(),
+            },
+            Output::Done(usage),
+        ];
+        // The value of the `X-Request-Id` header of the response head `bytes`, if it states one.
+        let stated = |bytes: &[u8]| -> Option<String> {
+            let text = String::from_utf8_lossy(bytes);
+            let head = &text[..text.find("\r\n\r\n").expect("a response head")];
+            head.split("\r\n").skip(1).find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("x-request-id")
+                    .then(|| value.trim().to_owned())
+            })
+        };
+        let chat = |request_id: Option<&str>, stream: bool| {
+            let body = format!(
+                r#"{{"model":"qwen3-test","stream":{stream},"messages":[{{"role":"user","content":"hi"}}]}}"#
+            );
+            let header = request_id.map_or(String::new(), |id| format!("X-Request-Id: {id}\r\n"));
+            format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: local\r\n{header}\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        };
+
+        // A document: the client's ID, as the completion is named.
+        let wire = chat(Some("req-0042"), false);
+        let AcceptedFrame::Compute {
+            consumed,
+            key,
+            request,
+            request_id,
+        } = host.accept_with(wire.as_bytes(), &policy).unwrap()
+        else {
+            panic!("a chat completion is computed");
+        };
+        assert_eq!(consumed, wire.len());
+        let response = host.respond(&key, &request.accepted(), &ended).unwrap();
+        let response = with_request_id(response.bytes, request_id.as_deref());
+        assert_eq!(stated(&response).as_deref(), Some("req-0042"));
+        let text = String::from_utf8(response).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_str(&text[text.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(document["id"], "chatcmpl-req-0042");
+
+        // A stream whose client ID is longer than the deployment takes: its head states the ID
+        // the engine generated, which its chunks name the completion by; a chunk states no head.
+        let wire = chat(Some("req-00420"), true);
+        let AcceptedFrame::Compute {
+            consumed,
+            key,
+            request,
+            request_id,
+        } = host.accept_with(wire.as_bytes(), &policy).unwrap()
+        else {
+            panic!("a streamed chat completion is computed");
+        };
+        assert_eq!(consumed, wire.len());
+        let generated = request_id.clone().expect("the engine generates an ID");
+        assert_ne!(generated, "req-00420");
+        let mut request = request.accepted();
+        let head = host.respond(&key, &request, &[]).unwrap();
+        request.keep(head.state);
+        let head = with_request_id(head.bytes, request_id.as_deref());
+        assert_eq!(stated(&head), Some(generated.clone()));
+        let chunks = host.respond(&key, &request, &ended).unwrap().bytes;
+        assert_eq!(
+            with_request_id(chunks.clone(), request_id.as_deref()),
+            chunks
+        );
+        let chunks = String::from_utf8(chunks).unwrap();
+        assert!(
+            chunks.contains(&format!("chatcmpl-{generated}")),
+            "{chunks}"
+        );
+
+        // A reply the handler writes at once states the ID too.
+        let wire = "GET /v1/models HTTP/1.1\r\nHost: local\r\nX-Request-Id: models-1\r\n\r\n";
+        let AcceptedFrame::Reply { bytes, .. } =
+            host.accept_with(wire.as_bytes(), &policy).unwrap()
+        else {
+            panic!("the model list is a reply");
+        };
+        assert_eq!(stated(&bytes).as_deref(), Some("models-1"));
+
+        // A listener that states no such headers.
+        let quiet = RequestPolicy {
+            request_id_headers: false,
+            ..policy
+        };
+        let AcceptedFrame::Reply { bytes, .. } = host.accept_with(wire.as_bytes(), &quiet).unwrap()
+        else {
+            panic!("the model list is a reply");
+        };
+        assert_eq!(stated(&bytes), None);
+    }
+
     #[test]
     fn request_policy_isolates_admin_enforces_api_key_limits_and_rejects_malformed_http() {
         let stats = br#"[{"time":1,"end_ns":1000000001,"name":"request_success_total","instrument":"counter","labels":{},"value":7.0,"histogram":null,"revision":1}]"#;
@@ -1567,6 +1841,7 @@ mod tests {
             max_video_body: 4096,
             max_request_head: 1024,
             max_request_id: proto::config::REQUEST_ID_BYTES,
+            request_id_headers: false,
         };
         let admin_policy = RequestPolicy {
             is_admin: true,
@@ -1575,6 +1850,7 @@ mod tests {
             max_video_body: 4096,
             max_request_head: 1024,
             max_request_id: proto::config::REQUEST_ID_BYTES,
+            request_id_headers: false,
         };
 
         // 1. Listener isolation: `/admin/query` is 404 on public listener, 200 on admin listener.
@@ -1901,6 +2177,7 @@ mod tests {
                 consumed,
                 key,
                 request,
+                ..
             } => {
                 assert_eq!(consumed, frame.len());
                 assert_eq!(key, "/dynamo");
@@ -1946,6 +2223,7 @@ mod tests {
             max_video_body: 1 << 20,
             max_request_head: 1024,
             max_request_id: proto::config::REQUEST_ID_BYTES,
+            request_id_headers: false,
         };
 
         let chat_body = br#"{"model":"qwen3-test","messages":[{"role":"user","content":"hi"}]}"#;
