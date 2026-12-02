@@ -1,17 +1,16 @@
 """A model package that traps is loaded again, and its requests go on.
 
 Qwen3-32B, a dense Qwen3, serves on one GPU as the model package
-``packages/qwen3``: the deployment is a crate that depends on the interface
-crate and on the package, and whose ``main`` registers it. While a closed
-loop of greedy requests runs, the deployment is updated to the same crate
-with the ``main`` of ``tests/deployments/qwen3-trap``, whose model is the
-same package wrapped so that an instance of its module panics in its first
-forward of a decode batch of eight rows after its first four forwards,
-before it launches anything. The update's kernel generation opens the model
-in the new module and captures its graphs; the capture's forward traps once,
-the base loads the package again in a new instance over the tensors the first
-one read, runs the forward again there, captures the rest and switches at a
-step boundary.
+``packages/models/qwen3``: the deployment is a crate that depends on the
+interface crate and on the package, and whose ``main`` registers it. While a
+closed loop of greedy requests runs, the deployment is updated to the same crate
+with the ``main`` of ``tests/deployments/qwen3-trap``, whose model is the same
+package wrapped so that an instance of its module panics in its first forward of
+a decode batch of eight rows after its first four forwards, before it launches
+anything. The update's kernel generation opens the model in the new module and
+captures its graphs; the capture's forward traps once, the base loads the
+package again in a new instance over the tensors the first one read, runs the
+forward again there, captures the rest and switches at a step boundary.
 
 The requests' contexts are the base's, so the trap costs them nothing: no
 request fails, every response of a prompt before, across and after the switch

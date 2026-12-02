@@ -2,17 +2,17 @@
 
 The NVFP4 export of Qwen3.8 Flash Next (``Qwen4ExpForConditionalGeneration``:
 gated delta networks and indexed attention, routed experts over four
-hyper-connected residual streams, and a PLE layer whose n-gram embedding
-passes through a convolution of taps three tokens apart) serves greedy chat
-requests without speculation on one GPU, first through the built-in package
-``models::qwen4_exp`` and then as the model package ``packages/qwen4-exp``
-(a deployment crate that depends on the interface crate and the package, and
-whose ``main`` registers it), with the same options (:func:`options`), so
-both compute every request in the same buckets. The package declares the
-family's contexts: every attention layer's keys and values with their index
-keys (one compressed key a group of tokens), and the recurrent state of the
-gated delta layers, the indexer's ring of recent raw keys and the PLE
-layer's convolution window. Each prompt's greedy tokens with the tokens
+hyper-connected residual streams, and a PLE layer whose n-gram embedding passes
+through a convolution of taps three tokens apart) serves greedy chat requests
+without speculation on one GPU, first through the built-in package
+``models::qwen4_exp`` and then as the model package
+``packages/models/qwen4-exp`` (a deployment crate that depends on the interface
+crate and the package, and whose ``main`` registers it), with the same options
+(:func:`options`), so both compute every request in the same buckets. The
+package declares the family's contexts: every attention layer's keys and values
+with their index keys (one compressed key a group of tokens), and the recurrent
+state of the gated delta layers, the indexer's ring of recent raw keys and the
+PLE layer's convolution window. Each prompt's greedy tokens with the tokens
 ranked beside them, and the response to a prompt whose positions are scored
 (``prompt_logprobs``), are held to the built-in package's by vLLM's near-tie
 rule and written to the case's directory (``responses.json``,

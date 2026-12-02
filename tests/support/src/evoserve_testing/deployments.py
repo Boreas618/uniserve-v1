@@ -553,7 +553,7 @@ class Deployments:
 
 # A daemon's report of a supervised process that exited otherwise than with
 # status 0: its supervisor states the status only then
-# (`backends/daemon/src/supervision/supervisor.rs`), on one line of its log.
+# (`backends/daemon/src/supervision/supervisor/`), on one line of its log.
 FAILED_EXIT = re.compile(r"a process exited .*\bstatus=(?P<status>.*)$")
 
 # How the daemon states the status of a process a kill ended (Rust's
