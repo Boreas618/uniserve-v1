@@ -22,13 +22,16 @@
 
 pub mod attention;
 pub mod config;
+pub mod layer;
 mod model;
 pub mod moe;
 pub mod mtp;
+pub mod rope;
 mod route_lin;
 
 pub use config::{Config, LayerType, TextConfig};
-pub use model::{DecoderLayer, Qwen36, Qwen36State};
+pub use layer::DecoderLayer;
+pub use model::{Qwen36, Qwen36State};
 pub use mtp::Mtp;
 
 use evoserve::register;

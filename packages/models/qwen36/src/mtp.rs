@@ -5,13 +5,14 @@
 //! `norm(layer(fc(cat(norm_e(embed(ids)), norm_h(hidden)))))` over the `mtp` KV cache.
 
 use evoserve::compute::{self, Arg, Grid, Source, Value};
-use layers::nn::{Linear, MtpChain, MtpStep, Partial, Pass, RmsNorm};
+use layers::nn::{Embedding, Head, Linear, MtpChain, MtpStep, Partial, Pass, RmsNorm};
 use layers::ops::{Cat, CatArgs};
 use layers::prelude::*;
 
 use crate::attention::AttentionCoords;
 use crate::config::{Config, LayerType};
-use crate::model::{DecoderLayer, Qwen36};
+use crate::layer::DecoderLayer;
+use crate::rope::Rope;
 
 const DUAL_NORM_CAT: Source = Source::Cuda {
     files: &[
@@ -28,7 +29,6 @@ pub struct Mtp {
     fc: Linear,
     layer: DecoderLayer,
     norm: RmsNorm,
-    kv: (Slice, usize, DType),
     chain: MtpChain,
 }
 
@@ -50,7 +50,6 @@ impl Mtp {
         let dtype = text.dtype();
         let mtp = checkpoint.weights(dtype).at("mtp");
         let eps = text.rms_norm_eps;
-        let kv_heads = text.kv_heads(mesh);
 
         let norm = RmsNorm::centred(mtp.at("norm"), text.hidden_size, eps)?;
         let chain = MtpChain::open(checkpoint, drafts, text.vocab_size, norm.weight())?;
@@ -83,15 +82,8 @@ impl Mtp {
                 String::new(),
             )?,
             norm,
-            kv: (kv_heads, text.head_dim, dtype),
             chain,
         })
-    }
-
-    /// The single-layer appended KV context kept for the MTP drafter, as its draft cache
-    /// ([`layers::nn::draft_context`]).
-    pub fn context(&self) -> Context {
-        layers::nn::draft_context(self.kv, self.chain.drafts())
     }
 
     /// The drafting chain over this drafter.
@@ -102,7 +94,7 @@ impl Mtp {
     /// One MTP layer pass: `norm(layer(fc(cat(norm_e(embed(ids)), norm_h(hidden)))))`.
     fn step_layer(
         &self,
-        target: &Qwen36,
+        embedding: &Embedding,
         ids: &Tensor,
         hidden: &Tensor,
         rope: (&Tensor, &Tensor),
@@ -113,7 +105,7 @@ impl Mtp {
         let norm_matches = self.pre_fc_norm_embedding.eps() == self.pre_fc_norm_hidden.eps()
             && self.pre_fc_norm_embedding.is_centred() == self.pre_fc_norm_hidden.is_centred();
 
-        let joined = if let Some(table) = target.embed_table()
+        let joined = if let Some(table) = embedding.table()
             && table.dtype() == DType::Bf16
             && hidden.dtype() == DType::Bf16
             && table.width() == hidden.width()
@@ -146,7 +138,7 @@ impl Mtp {
             }
             joined
         } else {
-            let embedded = target.embed_input_ids(ids)?;
+            let embedded = embedding.forward(ids)?;
             let width = embedded.width();
             let mut joined = Tensor::temporary(&[tokens, width + hidden.width()], embedded.dtype());
             if embedded.dtype() == DType::Bf16
@@ -192,7 +184,7 @@ impl Mtp {
         drop(joined);
 
         let mut residual = None;
-        let output = self.layer.forward_over(
+        let output = self.layer.forward(
             Partial::from(stream),
             &mut residual,
             rope,
@@ -205,11 +197,13 @@ impl Mtp {
     }
 }
 
-/// The drafter beside the target it shares its embedding and head with: what one pass of the
-/// shared chain computes.
+/// The drafter beside the parts of the target it shares: its embedding, its head and its
+/// rotation. What one pass of the shared chain computes.
 pub struct Drafting<'a> {
     pub mtp: &'a Mtp,
-    pub target: &'a Qwen36,
+    pub embedding: &'a Embedding,
+    pub head: &'a Head,
+    pub rope: &'a Rope,
 }
 
 impl MtpStep<Context> for Drafting<'_> {
@@ -225,7 +219,7 @@ impl MtpStep<Context> for Drafting<'_> {
         context: &mut Context,
     ) -> Result<Tensor> {
         self.mtp.step_layer(
-            self.target,
+            self.embedding,
             ids,
             hidden,
             pass.rope,
@@ -241,10 +235,10 @@ impl MtpStep<Context> for Drafting<'_> {
     }
 
     fn greedy(&self, hidden: &Tensor) -> Result<Tensor> {
-        self.target.greedy_tokens_rows(hidden)
+        self.head.greedy_argmax_rows(hidden)
     }
 
     fn rope(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
-        self.target.rope(positions)
+        self.rope.forward(positions)
     }
 }
