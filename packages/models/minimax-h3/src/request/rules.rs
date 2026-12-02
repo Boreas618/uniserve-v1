@@ -825,9 +825,9 @@ pub(super) mod tests {
     use super::super::processor::H3Processor;
     use super::super::prompt::present;
     use super::super::prompt::tests::CharacterTokenizer;
+    use super::super::video::media::FrameRate;
     use super::super::{DenoiserInfo, REFERENCE_LIMITS, ServedResolution, vectors};
     use super::*;
-    use super::super::video::media::FrameRate;
 
     /// The conditioner's processor the vectors were generated with.
     pub(in crate::request) fn vision(vectors: &Value) -> ProcessorConfig {

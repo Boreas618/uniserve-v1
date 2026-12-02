@@ -53,10 +53,10 @@ mod splice;
 mod text;
 mod vae;
 
+use evoserve::request::{Decode, Media};
 use layers::ops::{
     AddNoise, AddNoiseArgs, EulerStep, EulerStepArgs, ScaleNoise, ScaleNoiseArgs, made,
 };
-use evoserve::request::{Decode, Media};
 use layers::prelude::*;
 use qwen3_vl::VisionConfig;
 
@@ -285,7 +285,10 @@ impl MinimaxH3 {
             .ok_or_else(|| Error::new("a MiniMax-H3 request states no media record"))?;
         let index = request.computed() as usize;
         let call = self.plan(media).get(index).copied().ok_or_else(|| {
-            Error::new(format!("a request of {} calls has no call {index}", self.plan(media).len()))
+            Error::new(format!(
+                "a request of {} calls has no call {index}",
+                self.plan(media).len()
+            ))
         })?;
         if call.function() != batch.function() {
             return Err(Error::new(format!(
@@ -1103,7 +1106,10 @@ impl Model for MinimaxH3 {
                 transformer.video_channels as usize,
                 frames * MAX_LATENT_CELLS as usize,
             ),
-            audio: latents((AUDIO_CHANNELS * transformer.audio_channels) as usize, steps),
+            audio: latents(
+                (AUDIO_CHANNELS * transformer.audio_channels) as usize,
+                steps,
+            ),
         }
     }
 
@@ -1415,9 +1421,7 @@ impl Model for MinimaxH3 {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::request::{
-        Capacity, Condition, Decode, Media, Role as Placed, Span, Vision,
-    };
+    use evoserve::request::{Capacity, Condition, Decode, Media, Role as Placed, Span, Vision};
 
     use super::{Call, next_call, plan};
 
@@ -1542,8 +1546,7 @@ mod tests {
             .filter(|call| {
                 matches!(
                     call,
-                    Call::ConditionMedia { .. }
-                        | Call::ConditionAudio { .. }
+                    Call::ConditionMedia { .. } | Call::ConditionAudio { .. }
                 )
             })
             .collect();

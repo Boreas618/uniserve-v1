@@ -15,9 +15,9 @@
 
 use std::borrow::Cow;
 
+use super::Vocabulary;
 use super::rules::{Generation, PROMPT, Preparation, Vision};
 use super::video::InputError;
-use super::Vocabulary;
 use qwen3_vl::{PROCESSOR_IMAGE_PAD as IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
 
 /// One piece of the prompt, before tokenization.
