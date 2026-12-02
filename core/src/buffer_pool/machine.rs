@@ -287,6 +287,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).completions.view() == old(self).completions.view(),
@@ -312,6 +313,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).completions.view() == old(self).completions.view(),
@@ -333,6 +335,7 @@ impl BufferPool {
         while reversed.len() > 0
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 self.spec_view() == old(self).spec_view(),
                 self.num_regions_spec() == old(self).num_regions_spec(),
                 self.completions.view() == old(self).completions.view(),
@@ -374,7 +377,7 @@ impl Machine for BufferPool {
     type Output = Output;
 
     open spec fn inv(&self) -> bool {
-        BufferPool::inv(self)
+        BufferPool::safe_inv(self)
     }
 
     /// The step of the abstract machine ([`spec_take`]) over the pool's abstraction

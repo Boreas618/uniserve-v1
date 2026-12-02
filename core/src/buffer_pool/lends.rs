@@ -26,12 +26,21 @@
 
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use crate::collections::{
+    lemma_seq_sum_at, lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_update, seq_sum,
+};
 use crate::storage::{Cause, Completion, Lender, OwnerId, Page, RequestId, Stamps, TransportCode};
 
 use super::pages::{Continuation, Effect};
 use super::util::{clone_lender, sat_add_u32, sat_add_u64, str_eq};
 use super::{
     BlockId, BufferPool, ClientId, Copy, Deadline, Deferred, Held, QueueId, Taken, Target, Validity,
+};
+#[cfg(verus_keep_ghost)]
+use super::{
+    bid_seq_count, copy_list_refs, f_bid_count, f_copy_refs, f_held_refs, f_owner_refs,
+    f_owner_table_refs, f_vec_bid_refs, held_at, held_eq, lemma_bid_seq_count_suffix_step,
 };
 
 verus! {
@@ -180,6 +189,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -218,6 +228,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -240,6 +251,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -251,6 +263,7 @@ impl BufferPool {
         self.orphan(client, owner);
         if let Some(found) = self.owners_remove(client, owner) {
             let blocks = self.disown_owner(found);
+            let ghost after_rm = self.ghost_held@;
             let mut i: usize = 0;
             while i < blocks.len()
                 invariant
@@ -259,10 +272,38 @@ impl BufferPool {
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     0 <= i <= blocks@.len(),
+                    forall|b: BlockId| #[trigger] held_at(after_rm, b)
+                        == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
+                    forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        + bid_seq_count(blocks@.subrange(0, i as int), b)
+                        == held_at(after_rm, b),
                 decreases blocks@.len() - i,
             {
+                proof {
+                    assert(blocks@ =~= blocks@.subrange(0, i as int) + blocks@.subrange(i as int, blocks@.len() as int));
+                    lemma_seq_sum_concat(
+                        blocks@.subrange(0, i as int),
+                        blocks@.subrange(i as int, blocks@.len() as int),
+                        f_bid_count(blocks@[i as int]),
+                    );
+                    lemma_bid_seq_count_suffix_step(blocks@, i as int);
+                    assert(held_at(self.ghost_held@, blocks@[i as int]) >= 1);
+                }
                 self.reclaim(blocks[i]);
+                proof {
+                    assert(blocks@.subrange(0, i + 1).drop_last() =~= blocks@.subrange(0, i as int));
+                    assert(blocks@.subrange(0, i + 1).last() == blocks@[i as int]);
+                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        + bid_seq_count(blocks@.subrange(0, i + 1), b)
+                        == held_at(after_rm, b)
+                    by {
+                        lemma_seq_sum_push(blocks@.subrange(0, i as int), blocks@[i as int], f_bid_count(b));
+                    };
+                }
                 i = i + 1;
+            }
+            proof {
+                assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
             }
         }
         self.sweep();
@@ -278,6 +319,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -287,6 +329,7 @@ impl BufferPool {
         while i < self.lends.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.lends.keys_spec().len(),
             decreases self.lends.keys_spec().len() - i,
@@ -328,6 +371,7 @@ impl BufferPool {
         while j < due.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -366,9 +410,16 @@ impl BufferPool {
 
     /// The blocks the lent owner `owner` of `client` holds, by class and position, with the
     /// memory its group addresses; `None` when no such lend stands.
-    fn lent_blocks(&self, client: ClientId, owner: OwnerId) -> Option<(u8, Vec<LentBlock>)>
+    fn lent_blocks(&self, client: ClientId, owner: OwnerId) -> (res: Option<(u8, Vec<LentBlock>)>)
         requires
             self.inv(),
+        ensures
+            match res {
+                Some((_, blks)) => forall|i: int| 0 <= i < blks@.len() ==>
+                    (#[trigger] blks@[i].2 as int) < self.blocks@.len()
+                    && self.blocks@[blks@[i].2 as int].is_some(),
+                None => true,
+            },
     {
         if self.lends_find(client, owner).is_none() {
             return None;
@@ -389,7 +440,12 @@ impl BufferPool {
         while c < tables.len()
             invariant
                 self.inv(),
+                oidx < self.owners.keys_spec().len(),
+                tables@ == self.owners.vals_spec()[oidx as int].tables@,
                 0 <= c <= tables@.len(),
+                forall|i: int| 0 <= i < blocks@.len() ==>
+                    (#[trigger] blocks@[i].2 as int) < self.blocks@.len()
+                    && self.blocks@[blocks@[i].2 as int].is_some(),
             decreases tables@.len() - c,
         {
             let table = &tables[c];
@@ -397,11 +453,26 @@ impl BufferPool {
             while k < table.len()
                 invariant
                     self.inv(),
+                    oidx < self.owners.keys_spec().len(),
+                    tables@ == self.owners.vals_spec()[oidx as int].tables@,
+                    c < tables@.len(),
+                    table@ == tables@[c as int]@,
                     0 <= k <= table@.len(),
+                    forall|i: int| 0 <= i < blocks@.len() ==>
+                        (#[trigger] blocks@[i].2 as int) < self.blocks@.len()
+                        && self.blocks@[blocks@[i].2 as int].is_some(),
                 decreases table@.len() - k,
             {
                 let (position, ref held) = table[k];
-                blocks.push((c as u8, position, held.block_id()));
+                let bid = held.block_id();
+                proof {
+                    self.owners.lemma_wf_lens();
+                    lemma_seq_sum_at(table@, k as int, f_held_refs(bid));
+                    lemma_seq_sum_at(tables@, c as int, f_owner_table_refs(bid));
+                    lemma_seq_sum_at(self.owners.vals_spec(), oidx as int, f_owner_refs(bid));
+                    self.lemma_held_is_live(bid);
+                }
+                blocks.push((c as u8, position, bid));
                 k = k + 1;
             }
             c = c + 1;
@@ -420,6 +491,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -439,16 +511,39 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.blocks@.len() == old(self).blocks@.len(),
+                forall|b: int| 0 <= b < self.blocks@.len() ==>
+                    self.blocks@[b].is_some() == old(self).blocks@[b].is_some(),
+                forall|j: int| 0 <= j < blocks@.len() ==>
+                    (#[trigger] blocks@[j].2 as int) < old(self).blocks@.len()
+                    && old(self).blocks@[blocks@[j].2 as int].is_some(),
                 0 <= i <= blocks@.len(),
+                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    == held_at(old(self).ghost_held@, b) + bid_seq_count(held@, b),
             decreases blocks@.len() - i,
         {
+            let ghost pre_held = held@;
             let block_id = blocks[i].2;
+            proof {
+                assert((blocks@[i as int].2 as int) < old(self).blocks@.len()
+                    && old(self).blocks@[blocks@[i as int].2 as int].is_some());
+                assert((block_id as int) < self.blocks@.len()
+                    && self.blocks@[block_id as int].is_some());
+            }
             self.retain_block(block_id);
             held.push(block_id);
+            proof {
+                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    == held_at(old(self).ghost_held@, b) + bid_seq_count(held@, b)
+                by {
+                    lemma_seq_sum_push(pre_held, block_id, f_bid_count(b));
+                };
+            }
             i = i + 1;
         }
         // If this `(peer, client, owner)` already stood, release its prior refs cleanly.
         if let Some(prev) = self.borrows_insert((peer, client, owner), held) {
+            let ghost after_ins = self.ghost_held@;
             let mut p: usize = 0;
             while p < prev.len()
                 invariant
@@ -457,10 +552,38 @@ impl BufferPool {
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     0 <= p <= prev@.len(),
+                    forall|b: BlockId| #[trigger] held_at(after_ins, b)
+                        == held_at(old(self).ghost_held@, b) + bid_seq_count(prev@, b),
+                    forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        + bid_seq_count(prev@.subrange(0, p as int), b)
+                        == held_at(after_ins, b),
                 decreases prev@.len() - p,
             {
+                proof {
+                    assert(prev@ =~= prev@.subrange(0, p as int) + prev@.subrange(p as int, prev@.len() as int));
+                    lemma_seq_sum_concat(
+                        prev@.subrange(0, p as int),
+                        prev@.subrange(p as int, prev@.len() as int),
+                        f_bid_count(prev@[p as int]),
+                    );
+                    lemma_bid_seq_count_suffix_step(prev@, p as int);
+                    assert(held_at(self.ghost_held@, prev@[p as int]) >= 1);
+                }
                 self.reclaim(prev[p]);
+                proof {
+                    assert(prev@.subrange(0, p + 1).drop_last() =~= prev@.subrange(0, p as int));
+                    assert(prev@.subrange(0, p + 1).last() == prev@[p as int]);
+                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        + bid_seq_count(prev@.subrange(0, p + 1), b)
+                        == held_at(after_ins, b)
+                    by {
+                        lemma_seq_sum_push(prev@.subrange(0, p as int), prev@[p as int], f_bid_count(b));
+                    };
+                }
                 p = p + 1;
+            }
+            proof {
+                assert(prev@.subrange(0, prev@.len() as int) =~= prev@);
             }
         }
         let mut stated: Vec<(u8, u32, Vec<NamedPage>)> = Vec::with_capacity(blocks.len());
@@ -468,6 +591,7 @@ impl BufferPool {
         while j < blocks.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 0 <= j <= blocks@.len(),
             decreases blocks@.len() - j,
@@ -497,6 +621,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -517,6 +642,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -530,6 +656,7 @@ impl BufferPool {
         while i < self.borrows.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.borrows.keys_spec().len(),
             decreases self.borrows.keys_spec().len() - i,
@@ -544,6 +671,7 @@ impl BufferPool {
         while j < gone.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -562,20 +690,36 @@ impl BufferPool {
                 while b < blocks.len()
                     invariant
                         0 <= b <= blocks@.len(),
+                        held@ =~= blocks@.subrange(0, b as int),
                     decreases blocks@.len() - b,
                 {
                     held.push(blocks[b]);
                     b = b + 1;
                 }
+                proof {
+                    assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+                    assert(held@ =~= blocks@);
+                }
                 if let Some(prior) = self.borrows_remove(held_by) {
+                    let ghost base_held = held@;
                     let mut p: usize = 0;
                     while p < prior.len()
                         invariant
                             0 <= p <= prior@.len(),
+                            held@ =~= base_held + prior@.subrange(0, p as int),
                         decreases prior@.len() - p,
                     {
                         held.push(prior[p]);
                         p = p + 1;
+                    }
+                    proof {
+                        assert(prior@.subrange(0, prior@.len() as int) =~= prior@);
+                        assert(held@ =~= blocks@ + prior@);
+                        assert forall|bid: BlockId| #[trigger] held_at(self.ghost_held@, bid)
+                            == held_at(old(self).ghost_held@, bid) + bid_seq_count(held@, bid)
+                        by {
+                            lemma_seq_sum_concat(blocks@, prior@, f_bid_count(bid));
+                        };
                     }
                 }
                 let (memories, pages) = self.held_extent(held.as_slice());
@@ -602,6 +746,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now_spec() == old(self).now_spec(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
@@ -619,6 +764,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -627,6 +773,7 @@ impl BufferPool {
             Some(blocks) => blocks,
             None => return false,
         };
+        let ghost after_rm = self.ghost_held@;
         let mut k: usize = 0;
         while k < blocks.len()
             invariant
@@ -635,10 +782,38 @@ impl BufferPool {
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= k <= blocks@.len(),
+                forall|b: BlockId| #[trigger] held_at(after_rm, b)
+                    == held_at(old(self).ghost_held@, b) + bid_seq_count(blocks@, b),
+                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    + bid_seq_count(blocks@.subrange(0, k as int), b)
+                    == held_at(after_rm, b),
             decreases blocks@.len() - k,
         {
+            proof {
+                assert(blocks@ =~= blocks@.subrange(0, k as int) + blocks@.subrange(k as int, blocks@.len() as int));
+                lemma_seq_sum_concat(
+                    blocks@.subrange(0, k as int),
+                    blocks@.subrange(k as int, blocks@.len() as int),
+                    f_bid_count(blocks@[k as int]),
+                );
+                lemma_bid_seq_count_suffix_step(blocks@, k as int);
+                assert(held_at(self.ghost_held@, blocks@[k as int]) >= 1);
+            }
             self.reclaim(blocks[k]);
+            proof {
+                assert(blocks@.subrange(0, k + 1).drop_last() =~= blocks@.subrange(0, k as int));
+                assert(blocks@.subrange(0, k + 1).last() == blocks@[k as int]);
+                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    + bid_seq_count(blocks@.subrange(0, k + 1), b)
+                    == held_at(after_rm, b)
+                by {
+                    lemma_seq_sum_push(blocks@.subrange(0, k as int), blocks@[k as int], f_bid_count(b));
+                };
+            }
             k = k + 1;
+        }
+        proof {
+            assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
         }
         self.sweep();
         self.return_due();
@@ -711,7 +886,13 @@ impl BufferPool {
     }
 
     /// Looks up `(class, pos)` in a lent-blocks slice.
-    fn find_lent_block(reads: &[(u8, u32, BlockId)], class: u8, pos: u32) -> Option<BlockId> {
+    fn find_lent_block(reads: &[(u8, u32, BlockId)], class: u8, pos: u32) -> (res: Option<BlockId>)
+        ensures
+            match res {
+                Some(bid) => exists|i: int| 0 <= i < reads@.len() && reads@[i].2 == bid,
+                None => true,
+            },
+    {
         let mut i: usize = 0;
         while i < reads.len()
             invariant
@@ -740,8 +921,10 @@ impl BufferPool {
     ) -> (res: Taken)
         requires
             old(self).inv(),
+            !old(self).copies.dom_spec().contains((queue, request)),
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -759,6 +942,9 @@ impl BufferPool {
         while ti < tables.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.copies == old(self).copies,
+                self.blocks@ == old(self).blocks@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= ti <= tables@.len(),
             decreases tables@.len() - ti,
@@ -794,6 +980,9 @@ impl BufferPool {
             while wi < wanted.len()
                 invariant
                     self.inv(),
+                    self.ghost_held@ == old(self).ghost_held@,
+                    self.copies == old(self).copies,
+                    self.blocks@ == old(self).blocks@,
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
@@ -805,6 +994,9 @@ impl BufferPool {
                 while offset < count
                     invariant
                         self.inv(),
+                        self.ghost_held@ == old(self).ghost_held@,
+                        self.copies == old(self).copies,
+                        self.blocks@ == old(self).blocks@,
                         super::keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
@@ -831,26 +1023,53 @@ impl BufferPool {
         while wi < wanted.len()
             invariant
                 self.inv(),
+                self.copies == old(self).copies,
+                self.blocks@.len() >= old(self).blocks@.len(),
+                forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
+                    ==> self.blocks@[b].is_some(),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 0 <= wi <= wanted@.len(),
                 taken@.len() == wi,
+                forall|x: int| 0 <= x < wi ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
+                forall|x: int| 0 <= x < wi && self.paged_class_spec(client, wanted@[x].0) ==>
+                    (#[trigger] taken@[x])@.len() == 0,
+                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
+                self.classes == old(self).classes,
             decreases wanted@.len() - wi,
         {
+            let ghost pre_taken = taken@;
             let (class, _, count, region, size) = wanted[wi];
             let mut allocated: Vec<BlockId> = Vec::new();
             if !self.paged_class(client, class) {
                 allocated = self.obtain(region, class, count, size, Validity::In(memory));
                 if allocated.len() < count as usize {
                     // Nothing of the import is held: what was taken goes back.
+                    let ghost alloc_v = allocated;
                     let mut gone = taken;
                     gone.push(allocated);
+                    proof {
+                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            == held_at(old(self).ghost_held@, b) + seq_sum(gone@, f_vec_bid_refs(b))
+                        by {
+                            lemma_seq_sum_push(pre_taken, alloc_v, f_vec_bid_refs(b));
+                        };
+                    }
                     self.reclaim_all(gone);
                     return Ok(Some(Completion::Shortage { owner: Some(owner) }));
                 }
             }
+            let ghost alloc_v = allocated;
             taken.push(allocated);
+            proof {
+                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b))
+                by {
+                    lemma_seq_sum_push(pre_taken, alloc_v, f_vec_bid_refs(b));
+                };
+            }
             wi = wi + 1;
         }
         let mut effects: Vec<Effect> = Vec::new();
@@ -859,11 +1078,21 @@ impl BufferPool {
         while wp < wanted.len()
             invariant
                 self.inv(),
+                self.copies == old(self).copies,
+                self.classes == old(self).classes,
+                self.blocks@.len() >= old(self).blocks@.len(),
+                forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
+                    ==> self.blocks@[b].is_some(),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 taken@.len() == wanted@.len(),
                 0 <= wp <= wanted@.len(),
+                forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
+                forall|x: int| wp <= x < taken@.len() && self.paged_class_spec(client, wanted@[x].0) ==>
+                    (#[trigger] taken@[x])@.len() == 0,
+                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
             decreases wanted@.len() - wp,
         {
             let (class, at, count, _, _) = wanted[wp];
@@ -873,6 +1102,7 @@ impl BufferPool {
                 while c < count
                     invariant
                         0 <= c <= count,
+                        sources@.len() == c as nat,
                     decreases count - c,
                 {
                     sources.push(None);
@@ -881,7 +1111,18 @@ impl BufferPool {
                 if let Some((blocks, asked)) =
                     self.alloc_pages(queue, request, (owner, group, class, at), &sources, Continuation::Task)
                 {
+                    let ghost pre_taken = taken@;
+                    let ghost blk_v = blocks;
                     taken.set(wp, blocks);
+                    proof {
+                        assert(pre_taken[wp as int]@.len() == 0);
+                        assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                            == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b))
+                        by {
+                            assert(bid_seq_count(pre_taken[wp as int]@, b) == 0);
+                            lemma_seq_sum_update(pre_taken, wp as int, blk_v, f_vec_bid_refs(b));
+                        };
+                    }
                     let mut rest = asked;
                     while rest.len() > 0
                         decreases rest@.len(),
@@ -897,17 +1138,31 @@ impl BufferPool {
             self.owner_set_moving(oidx, true);
         }
 
+        let ghost after_alloc = self.ghost_held@;
         let deadline = Some(Deadline::At(sat_add_u64(self.now, self.limits.0)));
         let mut copies: Vec<Copy> = Vec::new();
         let mut wi2: usize = 0;
         while wi2 < wanted.len()
             invariant
                 self.inv(),
+                self.copies == old(self).copies,
+                self.blocks@.len() >= old(self).blocks@.len(),
+                forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
+                    ==> self.blocks@[b].is_some(),
+                forall|j: int| 0 <= j < reads@.len() ==>
+                    (#[trigger] reads@[j].2 as int) < old(self).blocks@.len()
+                    && old(self).blocks@[reads@[j].2 as int].is_some(),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
                 taken@.len() == wanted@.len(),
                 0 <= wi2 <= wanted@.len(),
+                forall|x: int| 0 <= x < taken@.len() ==> (#[trigger] taken@[x])@.len() <= wanted@[x].2 as nat,
+                forall|b: BlockId| #[trigger] held_at(after_alloc, b)
+                    == held_at(old(self).ghost_held@, b) + seq_sum(taken@, f_vec_bid_refs(b)),
+                forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    + seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
+                    == held_at(after_alloc, b) + copy_list_refs(copies@, b),
                 forall|c: int| 0 <= c < copies@.len() ==> !(#[trigger] copies@[c]).fill,
             decreases wanted@.len() - wi2,
         {
@@ -917,24 +1172,45 @@ impl BufferPool {
             while bi < blk_list_len && (bi as u64) < (count as u64)
                 invariant
                     self.inv(),
+                    self.copies == old(self).copies,
+                    self.blocks@.len() >= old(self).blocks@.len(),
+                    forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
+                        ==> self.blocks@[b].is_some(),
+                    forall|j: int| 0 <= j < reads@.len() ==>
+                        (#[trigger] reads@[j].2 as int) < old(self).blocks@.len()
+                        && old(self).blocks@[reads@[j].2 as int].is_some(),
                     super::keeps_outputs(*old(self), *self),
                     self.now == old(self).now,
                     self.regions@.len() == old(self).regions@.len(),
                     taken@.len() == wanted@.len(),
                     wi2 < wanted@.len(),
                     blk_list_len == taken@[wi2 as int]@.len(),
+                    blk_list_len <= count as nat,
                     0 <= bi <= blk_list_len,
+                    forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        + seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
+                        + bid_seq_count(taken@[wi2 as int]@.subrange(0, bi as int), b)
+                        == held_at(after_alloc, b) + copy_list_refs(copies@, b),
                     forall|c: int| 0 <= c < copies@.len() ==> !(#[trigger] copies@[c]).fill,
                 decreases blk_list_len - bi,
             {
+                let ghost pre_copies = copies@;
                 let position = sat_add_u32(at, bi as u32);
                 let write_id = taken[wi2][bi];
                 let mut copy_reads: Vec<BlockId> = Vec::new();
-                if let Some(read_id) = Self::find_lent_block(reads.as_slice(), class, position) {
+                let found_read = Self::find_lent_block(reads.as_slice(), class, position);
+                if let Some(read_id) = found_read {
+                    proof {
+                        let ri = choose|ri: int| 0 <= ri < reads@.len() && reads@[ri].2 == read_id;
+                        assert((reads@[ri].2 as int) < old(self).blocks@.len()
+                            && old(self).blocks@[reads@[ri].2 as int].is_some());
+                        assert((read_id as int) < self.blocks@.len()
+                            && self.blocks@[read_id as int].is_some());
+                    }
                     self.retain_block(read_id);
                     copy_reads.push(read_id);
                 }
-                copies.push(Copy {
+                let cp = Copy {
                     memory,
                     reads: copy_reads,
                     write: write_id,
@@ -945,10 +1221,53 @@ impl BufferPool {
                     },
                     fill: false,
                     deadline,
-                });
+                };
+                let ghost pushed_cp = cp;
+                copies.push(cp);
+                proof {
+                    assert(taken@[wi2 as int]@.subrange(0, bi as int).push(write_id)
+                        =~= taken@[wi2 as int]@.subrange(0, bi + 1));
+                    match found_read {
+                        Some(read_id) => {
+                            assert(pushed_cp.reads@ =~= Seq::empty().push(read_id));
+                        }
+                        None => {
+                            assert(pushed_cp.reads@ =~= Seq::empty());
+                        }
+                    }
+                    assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                        + seq_sum(taken@.subrange(0, wi2 as int), f_vec_bid_refs(b))
+                        + bid_seq_count(taken@[wi2 as int]@.subrange(0, bi + 1), b)
+                        == held_at(after_alloc, b) + copy_list_refs(copies@, b)
+                    by {
+                        match found_read {
+                            Some(read_id) => {
+                                lemma_seq_sum_push(Seq::empty(), read_id, f_bid_count(b));
+                            }
+                            None => {}
+                        }
+                        lemma_seq_sum_push(pre_copies, pushed_cp, f_copy_refs(b));
+                        lemma_seq_sum_push(taken@[wi2 as int]@.subrange(0, bi as int), write_id, f_bid_count(b));
+                    };
+                }
                 bi = bi + 1;
             }
+            proof {
+                assert(bi == blk_list_len);
+                assert(taken@[wi2 as int]@.subrange(0, blk_list_len as int) =~= taken@[wi2 as int]@);
+                assert(taken@.subrange(0, wi2 + 1).drop_last() =~= taken@.subrange(0, wi2 as int));
+                assert(taken@.subrange(0, wi2 + 1).last() == taken@[wi2 as int]);
+                assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
+                    + seq_sum(taken@.subrange(0, wi2 + 1), f_vec_bid_refs(b))
+                    == held_at(after_alloc, b) + copy_list_refs(copies@, b)
+                by {
+                    lemma_seq_sum_push(taken@.subrange(0, wi2 as int), taken@[wi2 as int], f_vec_bid_refs(b));
+                };
+            }
             wi2 = wi2 + 1;
+        }
+        proof {
+            assert(taken@.subrange(0, taken@.len() as int) =~= taken@);
         }
 
         let task = (queue, request);
@@ -1062,8 +1381,11 @@ impl BufferPool {
     ) -> (res: Option<Completion>)
         requires
             old(self).inv(),
+            forall|ci: int| 0 <= ci < copies@.len() ==>
+                held_at(old(self).ghost_held@, (#[trigger] copies@[ci]).write) >= 1,
         ensures
             final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -1086,6 +1408,9 @@ impl BufferPool {
         while ci < copies.len()
             invariant
                 self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                forall|j: int| 0 <= j < copies@.len() ==>
+                    held_at(old(self).ghost_held@, (#[trigger] copies@[j]).write) >= 1,
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -1094,8 +1419,12 @@ impl BufferPool {
         {
             if let Target::Import { class, at,.. } = copies[ci].to {
                 let write_id = copies[ci].write;
-                self.own_block(write_id);
-                self.retain_block(write_id);
+                proof {
+                    assert(copies@[ci as int].write == write_id);
+                    assert(held_at(old(self).ghost_held@, write_id) >= 1);
+                    assert(held_at(self.ghost_held@, write_id) >= 1);
+                    self.lemma_held_is_live(write_id);
+                }
                 let stated = self.block_stated(write_id);
                 let mut si: usize = 0;
                 while si < stated.len()
@@ -1107,29 +1436,25 @@ impl BufferPool {
                     si = si + 1;
                 }
                 if let Some(oi) = self.owners_find(client, importing.owner) {
-                    if let Some(prev) =
-                        self.owner_table_insert(oi, class, at, Held::Private(write_id))
-                    {
-                        if prev.is_private() {
-                            self.disown_block(prev.block_id());
+                    if (class as usize) < self.owners.val_at(oi).tables.len() {
+                        let ghost pre_owners = self.owners;
+                        self.own_block(write_id);
+                        self.retain_block(write_id);
+                        proof {
+                            assert(self.owners == pre_owners);
                         }
-                        self.reclaim(prev.block_id());
+                        if let Some(prev) =
+                            self.owner_table_insert(oi, class, at, Held::Private(write_id))
+                        {
+                            if prev.is_private() {
+                                self.disown_block(prev.block_id());
+                            }
+                            self.reclaim(prev.block_id());
+                        }
                     }
                 }
             }
             ci = ci + 1;
-        }
-        let mut ci2: usize = 0;
-        while ci2 < copies.len()
-            invariant
-                self.inv(),
-                super::keeps_outputs(*old(self), *self),
-                self.now == old(self).now,
-                self.regions@.len() == old(self).regions@.len(),
-                0 <= ci2 <= copies@.len(),
-            decreases copies@.len() - ci2,
-        {
-            ci2 = ci2 + 1;
         }
         Some(Completion::Imported { pages: runs })
     }

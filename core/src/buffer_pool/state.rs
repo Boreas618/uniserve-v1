@@ -5,6 +5,8 @@
 use std::collections::BTreeMap;
 use vstd::prelude::*;
 
+#[cfg(verus_keep_ghost)]
+use crate::collections::{lemma_seq_sum_push, seq_sum};
 use crate::key::Key;
 use crate::storage::{
     BlockCount, BlockState, BufferPoolListing, CopyListing, GroupId, GroupListing, Medium, OwnerId,
@@ -48,6 +50,167 @@ fn scan_record(
         Some((prev_st, prev_cnt)) => (block_state_min(prev_st, observed), sat_add_u32(prev_cnt, 1)),
     };
     states.set(block_id, Some(next));
+}
+
+/// Whether `counts[bid]` matches `target(bid)` with saturating `u32::MAX` semantics and
+/// zero count for every out-of-bounds `BlockId`.
+spec fn count_matches_at(
+    counts: Seq<u32>,
+    target: spec_fn(BlockId) -> nat,
+    bid: BlockId,
+) -> bool {
+    if (bid as int) < counts.len() {
+        &&& (counts[bid as int] == 0 <==> target(bid) == 0)
+        &&& (counts[bid as int] < u32::MAX ==> counts[bid as int] as nat == target(bid))
+    } else {
+        target(bid) == 0
+    }
+}
+
+/// Pointwise saturating refcount agreement between `counts` and `target`.
+spec fn counts_match(counts: Seq<u32>, target: spec_fn(BlockId) -> nat) -> bool {
+    forall|bid: BlockId| #[trigger] count_matches_at(counts, target, bid)
+}
+
+/// Increments `counts[bid]` by 1 (saturating at `u32::MAX`), failing if `bid >= counts.len()`.
+fn count_inc(counts: &mut Vec<u32>, bid: BlockId) -> (res: Result<(), String>)
+    ensures
+        match res {
+            Ok(()) => {
+                &&& (bid as int) < old(counts)@.len()
+                &&& final(counts)@.len() == old(counts)@.len()
+                &&& final(counts)@[bid as int] as int == if old(counts)@[bid as int] as int + 1
+                    > u32::MAX as int
+                {
+                    u32::MAX as int
+                } else {
+                    old(counts)@[bid as int] as int + 1
+                }
+                &&& forall|b: int|
+                    0 <= b < old(counts)@.len() && b != bid as int
+                        ==> final(counts)@[b] == old(counts)@[b]
+            },
+            Err(_) => true,
+        },
+{
+    if bid >= counts.len() {
+        return Err("a holder references a block not in the image".to_owned());
+    }
+    let next = sat_add_u32(counts[bid], 1);
+    counts.set(bid, next);
+    Ok(())
+}
+
+/// Preserves `counts_match` across a single saturating increment at `id`.
+proof fn lemma_counts_match_inc(
+    old_counts: Seq<u32>,
+    new_counts: Seq<u32>,
+    id: BlockId,
+    old_f: spec_fn(BlockId) -> nat,
+    new_f: spec_fn(BlockId) -> nat,
+)
+    requires
+        counts_match(old_counts, old_f),
+        (id as int) < old_counts.len(),
+        new_counts.len() == old_counts.len(),
+        new_counts[id as int] as int == if old_counts[id as int] as int + 1 > u32::MAX as int {
+            u32::MAX as int
+        } else {
+            old_counts[id as int] as int + 1
+        },
+        forall|b: int|
+            0 <= b < old_counts.len() && b != id as int ==> new_counts[b] == old_counts[b],
+        forall|bid: BlockId| #[trigger] new_f(bid) == old_f(bid) + (if bid == id { 1nat } else { 0nat }),
+    ensures
+        counts_match(new_counts, new_f),
+{
+    assert forall|bid: BlockId| #[trigger] count_matches_at(new_counts, new_f, bid) by {
+        assert(count_matches_at(old_counts, old_f, bid));
+    };
+}
+
+/// Extensionality for `counts_match`.
+proof fn lemma_counts_match_ext(
+    counts: Seq<u32>,
+    f: spec_fn(BlockId) -> nat,
+    g: spec_fn(BlockId) -> nat,
+)
+    requires
+        counts_match(counts, f),
+        forall|bid: BlockId| #[trigger] f(bid) == g(bid),
+    ensures
+        counts_match(counts, g),
+{
+    assert forall|bid: BlockId| #[trigger] count_matches_at(counts, g, bid) by {
+        assert(count_matches_at(counts, f, bid));
+    };
+}
+
+/// Adds every `BlockId` in `ids` into `counts`, proving exact `bid_seq_count` contribution.
+#[allow(unused_variables)]
+fn count_bids(
+    counts: &mut Vec<u32>,
+    ids: &Vec<BlockId>,
+    base: Ghost<spec_fn(BlockId) -> nat>,
+) -> (res: Result<(), String>)
+    requires
+        counts_match(old(counts)@, base@),
+    ensures
+        match res {
+            Ok(()) => {
+                &&& final(counts)@.len() == old(counts)@.len()
+                &&& counts_match(
+                    final(counts)@,
+                    |bid: BlockId| base@(bid) + super::bid_seq_count(ids@, bid),
+                )
+            },
+            Err(_) => true,
+        },
+{
+    proof {
+        let f0 = |bid: BlockId| base@(bid) + super::bid_seq_count(ids@.subrange(0, 0), bid);
+        assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+            assert(ids@.subrange(0, 0) =~= Seq::<BlockId>::empty());
+        };
+        lemma_counts_match_ext(counts@, base@, f0);
+    }
+    let mut i: usize = 0;
+    while i < ids.len()
+        invariant
+            0 <= i <= ids@.len(),
+            counts@.len() == old(counts)@.len(),
+            counts_match(
+                counts@,
+                |bid: BlockId| base@(bid) + super::bid_seq_count(ids@.subrange(0, i as int), bid),
+            ),
+        decreases ids@.len() - i,
+    {
+        let bid = ids[i];
+        let ghost pre_counts = counts@;
+        let ghost pre_f =
+            |b: BlockId| base@(b) + super::bid_seq_count(ids@.subrange(0, i as int), b);
+        let ghost next_f =
+            |b: BlockId| base@(b) + super::bid_seq_count(ids@.subrange(0, (i + 1) as int), b);
+        count_inc(counts, bid)?;
+        proof {
+            assert(ids@.subrange(0, i as int).push(bid) =~= ids@.subrange(0, (i + 1) as int));
+            assert forall|b: BlockId|
+                #[trigger] next_f(b) == pre_f(b) + (if b == bid { 1nat } else { 0nat })
+            by {
+                lemma_seq_sum_push(ids@.subrange(0, i as int), bid, super::f_bid_count(b));
+            };
+            lemma_counts_match_inc(pre_counts, counts@, bid, pre_f, next_f);
+        }
+        i = i + 1;
+    }
+    proof {
+        let f_end =
+            |b: BlockId| base@(b) + super::bid_seq_count(ids@.subrange(0, ids@.len() as int), b);
+        let f_full = |b: BlockId| base@(b) + super::bid_seq_count(ids@, b);
+        assert(ids@.subrange(0, ids@.len() as int) =~= ids@);
+        lemma_counts_match_ext(counts@, f_end, f_full);
+    }
+    Ok(())
 }
 
 impl BufferPool {
@@ -109,6 +272,7 @@ impl BufferPool {
             old(self).inv(),
         ensures
             final(self).inv(),
+            super::held_eq(final(self).ghost_held@, old(self).ghost_held@),
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
@@ -118,6 +282,7 @@ impl BufferPool {
         while i < self.cache.len()
             invariant
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
                 super::keeps_outputs(*old(self), *self),
                 0 <= i <= self.cache.keys_spec().len(),
             decreases self.cache.keys_spec().len() - i,
@@ -128,6 +293,7 @@ impl BufferPool {
             while di < entry.device.len()
                 invariant
                     self.inv(),
+                    self.ghost_held@ == old(self).ghost_held@,
                     super::keeps_outputs(*old(self), *self),
                     0 <= di <= entry.device@.len(),
                 decreases entry.device@.len() - di,
@@ -151,6 +317,7 @@ impl BufferPool {
         while ci < copies.len()
             invariant
                 self.inv(),
+                super::held_eq(self.ghost_held@, old(self).ghost_held@),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
@@ -360,7 +527,7 @@ impl BufferPool {
     /// Whether a copy of the session `client` makes the block it writes private.
     pub(crate) fn live(&self, client: ClientId, copy: &Copy) -> bool
         requires
-            self.inv(),
+            self.struct_inv(),
     {
         self.target_exists(client, &copy.to) && !written_in_place(copy)
     }
@@ -368,7 +535,7 @@ impl BufferPool {
     /// Whether what a copy writes for still exists.
     fn target_exists(&self, client: ClientId, target: &Target) -> bool
         requires
-            self.inv(),
+            self.struct_inv(),
     {
         match *target {
             Target::Owner { owner, .. }
@@ -382,7 +549,7 @@ impl BufferPool {
     /// By a scan of every holder: per `BlockId`, the cached key and owning ref count.
     fn holders(&self) -> (Vec<Option<Key>>, Vec<u32>)
         requires
-            self.inv(),
+            self.struct_inv(),
     {
         let n = self.blocks.len();
         let mut cached: Vec<Option<Key>> = Vec::with_capacity(n);
@@ -403,7 +570,7 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < self.cache.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 cached@.len() == n,
                 0 <= ci <= self.cache.keys_spec().len(),
             decreases self.cache.keys_spec().len() - ci,
@@ -434,7 +601,7 @@ impl BufferPool {
         let mut oi: usize = 0;
         while oi < self.owners.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 owned@.len() == n,
                 0 <= oi <= self.owners.keys_spec().len(),
             decreases self.owners.keys_spec().len() - oi,
@@ -473,7 +640,7 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 owned@.len() == n,
                 0 <= gi <= self.groups.keys_spec().len(),
             decreases self.groups.keys_spec().len() - gi,
@@ -500,7 +667,7 @@ impl BufferPool {
         let mut cpi: usize = 0;
         while cpi < self.copies.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 owned@.len() == n,
                 0 <= cpi <= self.copies.keys_spec().len(),
             decreases self.copies.keys_spec().len() - cpi,
@@ -510,7 +677,7 @@ impl BufferPool {
             let mut cpj: usize = 0;
             while cpj < list.len()
                 invariant
-                    self.inv(),
+                    self.struct_inv(),
                     owned@.len() == n,
                     0 <= cpj <= list@.len(),
                 decreases list@.len() - cpj,
@@ -529,48 +696,1391 @@ impl BufferPool {
         (cached, owned)
     }
 
-    /// Counts every block's holders afresh, and every region's free units (used when restoring an
-    /// image).
-    pub(crate) fn recount(&mut self)
+    /// Accumulates all references from `self.cache` into `counts`.
+    #[allow(unused_variables)]
+    fn count_cache(
+        &self,
+        counts: &mut Vec<u32>,
+        base: Ghost<spec_fn(BlockId) -> nat>,
+    ) -> (res: Result<(), String>)
         requires
-            old(self).inv(),
+            self.struct_inv(),
+            counts_match(old(counts)@, base@),
         ensures
-            final(self).inv(),
-            super::image::same_state(*old(self), *final(self)),
-            super::keeps_outputs(*old(self), *final(self)),
-            final(self).now == old(self).now,
-            final(self).regions@.len() == old(self).regions@.len(),
+            match res {
+                Ok(()) => {
+                    &&& final(counts)@.len() == old(counts)@.len()
+                    &&& counts_match(
+                        final(counts)@,
+                        |bid: BlockId| {
+                            base@(bid) + seq_sum(self.cache.vals_spec(), super::f_entry_refs(bid))
+                        },
+                    )
+                },
+                Err(_) => true,
+            },
+    {
+        proof {
+            self.cache.lemma_wf_lens();
+            let f0 = |bid: BlockId| {
+                base@(bid) + seq_sum(self.cache.vals_spec().subrange(0, 0), super::f_entry_refs(bid))
+            };
+            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+                assert(self.cache.vals_spec().subrange(0, 0) =~= Seq::<super::Entry>::empty());
+            };
+            lemma_counts_match_ext(counts@, base@, f0);
+        }
+        let mut ci: usize = 0;
+        while ci < self.cache.len()
+            invariant
+                self.struct_inv(),
+                0 <= ci <= self.cache.keys_spec().len(),
+                counts@.len() == old(counts)@.len(),
+                counts_match(
+                    counts@,
+                    |bid: BlockId| {
+                        base@(bid)
+                            + seq_sum(
+                                self.cache.vals_spec().subrange(0, ci as int),
+                                super::f_entry_refs(bid),
+                            )
+                    },
+                ),
+            decreases self.cache.keys_spec().len() - ci,
+        {
+            let entry = self.cache.val_at(ci);
+            let ghost prefix_f = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(
+                        self.cache.vals_spec().subrange(0, ci as int),
+                        super::f_entry_refs(bid),
+                    )
+            };
+            proof {
+                let d0 = |bid: BlockId| {
+                    prefix_f(bid)
+                        + seq_sum(entry.device@.subrange(0, 0), super::f_device_refs(bid))
+                };
+                assert forall|bid: BlockId| #[trigger] prefix_f(bid) == d0(bid) by {
+                    assert(entry.device@.subrange(0, 0) =~= Seq::<(BlockId, Option<u64>)>::empty());
+                };
+                lemma_counts_match_ext(counts@, prefix_f, d0);
+            }
+            let mut di: usize = 0;
+            while di < entry.device.len()
+                invariant
+                    self.struct_inv(),
+                    0 <= ci < self.cache.keys_spec().len(),
+                    *entry == self.cache.vals_spec()[ci as int],
+                    0 <= di <= entry.device@.len(),
+                    counts@.len() == old(counts)@.len(),
+                    counts_match(
+                        counts@,
+                        |bid: BlockId| {
+                            prefix_f(bid)
+                                + seq_sum(
+                                    entry.device@.subrange(0, di as int),
+                                    super::f_device_refs(bid),
+                                )
+                        },
+                    ),
+                decreases entry.device@.len() - di,
+            {
+                let bid = entry.device[di].0;
+                let ghost pre_counts = counts@;
+                let ghost pre_f = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(entry.device@.subrange(0, di as int), super::f_device_refs(b))
+                };
+                let ghost next_f = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(
+                            entry.device@.subrange(0, (di + 1) as int),
+                            super::f_device_refs(b),
+                        )
+                };
+                count_inc(counts, bid)?;
+                proof {
+                    assert(entry.device@.subrange(0, di as int).push(entry.device@[di as int])
+                        =~= entry.device@.subrange(0, (di + 1) as int));
+                    assert forall|b: BlockId|
+                        #[trigger] next_f(b) == pre_f(b) + (if b == bid { 1nat } else { 0nat })
+                    by {
+                        lemma_seq_sum_push(
+                            entry.device@.subrange(0, di as int),
+                            entry.device@[di as int],
+                            super::f_device_refs(b),
+                        );
+                    };
+                    lemma_counts_match_inc(pre_counts, counts@, bid, pre_f, next_f);
+                }
+                di = di + 1;
+            }
+            let ghost after_dev_f = |b: BlockId| {
+                prefix_f(b) + seq_sum(entry.device@, super::f_device_refs(b))
+            };
+            proof {
+                let d_end = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(
+                            entry.device@.subrange(0, entry.device@.len() as int),
+                            super::f_device_refs(b),
+                        )
+                };
+                assert(entry.device@.subrange(0, entry.device@.len() as int) =~= entry.device@);
+                lemma_counts_match_ext(counts@, d_end, after_dev_f);
+            }
+            let ghost next_ci_f = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.cache.vals_spec().subrange(0, (ci + 1) as int),
+                        super::f_entry_refs(b),
+                    )
+            };
+            if let Some((hid, _, _)) = entry.host {
+                let ghost pre_counts = counts@;
+                count_inc(counts, hid)?;
+                proof {
+                    assert(self.cache.vals_spec().subrange(0, ci as int).push(*entry)
+                        =~= self.cache.vals_spec().subrange(0, (ci + 1) as int));
+                    assert forall|b: BlockId|
+                        #[trigger] next_ci_f(b) == after_dev_f(b) + (if b == hid { 1nat } else { 0nat })
+                    by {
+                        lemma_seq_sum_push(
+                            self.cache.vals_spec().subrange(0, ci as int),
+                            *entry,
+                            super::f_entry_refs(b),
+                        );
+                    };
+                    lemma_counts_match_inc(pre_counts, counts@, hid, after_dev_f, next_ci_f);
+                }
+            } else {
+                proof {
+                    assert(self.cache.vals_spec().subrange(0, ci as int).push(*entry)
+                        =~= self.cache.vals_spec().subrange(0, (ci + 1) as int));
+                    assert forall|b: BlockId| #[trigger] after_dev_f(b) == next_ci_f(b) by {
+                        lemma_seq_sum_push(
+                            self.cache.vals_spec().subrange(0, ci as int),
+                            *entry,
+                            super::f_entry_refs(b),
+                        );
+                    };
+                    lemma_counts_match_ext(counts@, after_dev_f, next_ci_f);
+                }
+            }
+            ci = ci + 1;
+        }
+        proof {
+            self.cache.lemma_wf_lens();
+            let f_end = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.cache.vals_spec().subrange(0, self.cache.vals_spec().len() as int),
+                        super::f_entry_refs(b),
+                    )
+            };
+            let f_full =
+                |b: BlockId| base@(b) + seq_sum(self.cache.vals_spec(), super::f_entry_refs(b));
+            assert(self.cache.vals_spec().subrange(0, self.cache.vals_spec().len() as int)
+                =~= self.cache.vals_spec());
+            lemma_counts_match_ext(counts@, f_end, f_full);
+        }
+        Ok(())
+    }
+
+    /// Accumulates all references from `self.owners` into `counts`.
+    #[allow(unused_variables)]
+    fn count_owners(
+        &self,
+        counts: &mut Vec<u32>,
+        base: Ghost<spec_fn(BlockId) -> nat>,
+    ) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+            counts_match(old(counts)@, base@),
+        ensures
+            match res {
+                Ok(()) => {
+                    &&& final(counts)@.len() == old(counts)@.len()
+                    &&& counts_match(
+                        final(counts)@,
+                        |bid: BlockId| {
+                            base@(bid) + seq_sum(self.owners.vals_spec(), super::f_owner_refs(bid))
+                        },
+                    )
+                },
+                Err(_) => true,
+            },
+    {
+        proof {
+            let f0 = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(self.owners.vals_spec().subrange(0, 0), super::f_owner_refs(bid))
+            };
+            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+                assert(self.owners.vals_spec().subrange(0, 0) =~= Seq::<super::Owner>::empty());
+            };
+            lemma_counts_match_ext(counts@, base@, f0);
+        }
+        let mut oi: usize = 0;
+        while oi < self.owners.len()
+            invariant
+                self.struct_inv(),
+                0 <= oi <= self.owners.keys_spec().len(),
+                counts@.len() == old(counts)@.len(),
+                counts_match(
+                    counts@,
+                    |bid: BlockId| {
+                        base@(bid)
+                            + seq_sum(
+                                self.owners.vals_spec().subrange(0, oi as int),
+                                super::f_owner_refs(bid),
+                            )
+                    },
+                ),
+            decreases self.owners.keys_spec().len() - oi,
+        {
+            let owner = self.owners.val_at(oi);
+            let ghost prefix_f = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.owners.vals_spec().subrange(0, oi as int),
+                        super::f_owner_refs(b),
+                    )
+            };
+            let ghost after_slot_f =
+                |b: BlockId| prefix_f(b) + (if owner.slot == b { 1nat } else { 0nat });
+            let ghost pre_slot_counts = counts@;
+            count_inc(counts, owner.slot)?;
+            proof {
+                lemma_counts_match_inc(pre_slot_counts, counts@, owner.slot, prefix_f, after_slot_f);
+                let t0 = |b: BlockId| {
+                    after_slot_f(b)
+                        + seq_sum(owner.tables@.subrange(0, 0), super::f_owner_table_refs(b))
+                };
+                assert forall|b: BlockId| #[trigger] after_slot_f(b) == t0(b) by {
+                    assert(owner.tables@.subrange(0, 0) =~= Seq::<Vec<(u32, Held)>>::empty());
+                };
+                lemma_counts_match_ext(counts@, after_slot_f, t0);
+            }
+            let mut ti: usize = 0;
+            while ti < owner.tables.len()
+                invariant
+                    self.struct_inv(),
+                    0 <= oi < self.owners.keys_spec().len(),
+                    *owner == self.owners.vals_spec()[oi as int],
+                    0 <= ti <= owner.tables@.len(),
+                    counts@.len() == old(counts)@.len(),
+                    counts_match(
+                        counts@,
+                        |b: BlockId| {
+                            after_slot_f(b)
+                                + seq_sum(
+                                    owner.tables@.subrange(0, ti as int),
+                                    super::f_owner_table_refs(b),
+                                )
+                        },
+                    ),
+                decreases owner.tables@.len() - ti,
+            {
+                let table = &owner.tables[ti];
+                let ghost table_base = |b: BlockId| {
+                    after_slot_f(b)
+                        + seq_sum(
+                            owner.tables@.subrange(0, ti as int),
+                            super::f_owner_table_refs(b),
+                        )
+                };
+                proof {
+                    let j0 = |b: BlockId| {
+                        table_base(b) + seq_sum(table@.subrange(0, 0), super::f_held_refs(b))
+                    };
+                    assert forall|b: BlockId| #[trigger] table_base(b) == j0(b) by {
+                        assert(table@.subrange(0, 0) =~= Seq::<(u32, Held)>::empty());
+                    };
+                    lemma_counts_match_ext(counts@, table_base, j0);
+                }
+                let mut tj: usize = 0;
+                while tj < table.len()
+                    invariant
+                        0 <= tj <= table@.len(),
+                        counts@.len() == old(counts)@.len(),
+                        counts_match(
+                            counts@,
+                            |b: BlockId| {
+                                table_base(b)
+                                    + seq_sum(table@.subrange(0, tj as int), super::f_held_refs(b))
+                            },
+                        ),
+                    decreases table@.len() - tj,
+                {
+                    let bid = match table[tj].1 {
+                        Held::Private(b) | Held::Shared(b) => b,
+                    };
+                    let ghost pre_counts = counts@;
+                    let ghost pre_f = |b: BlockId| {
+                        table_base(b)
+                            + seq_sum(table@.subrange(0, tj as int), super::f_held_refs(b))
+                    };
+                    let ghost next_f = |b: BlockId| {
+                        table_base(b)
+                            + seq_sum(table@.subrange(0, (tj + 1) as int), super::f_held_refs(b))
+                    };
+                    count_inc(counts, bid)?;
+                    proof {
+                        assert(table@.subrange(0, tj as int).push(table@[tj as int])
+                            =~= table@.subrange(0, (tj + 1) as int));
+                        assert forall|b: BlockId|
+                            #[trigger] next_f(b) == pre_f(b) + (if b == bid { 1nat } else { 0nat })
+                        by {
+                            lemma_seq_sum_push(
+                                table@.subrange(0, tj as int),
+                                table@[tj as int],
+                                super::f_held_refs(b),
+                            );
+                        };
+                        lemma_counts_match_inc(pre_counts, counts@, bid, pre_f, next_f);
+                    }
+                    tj = tj + 1;
+                }
+                proof {
+                    let j_end = |b: BlockId| {
+                        table_base(b)
+                            + seq_sum(
+                                table@.subrange(0, table@.len() as int),
+                                super::f_held_refs(b),
+                            )
+                    };
+                    let next_ti = |b: BlockId| {
+                        after_slot_f(b)
+                            + seq_sum(
+                                owner.tables@.subrange(0, (ti + 1) as int),
+                                super::f_owner_table_refs(b),
+                            )
+                    };
+                    assert(table@.subrange(0, table@.len() as int) =~= table@);
+                    assert(owner.tables@.subrange(0, ti as int).push(*table)
+                        =~= owner.tables@.subrange(0, (ti + 1) as int));
+                    assert forall|b: BlockId| #[trigger] j_end(b) == next_ti(b) by {
+                        lemma_seq_sum_push(
+                            owner.tables@.subrange(0, ti as int),
+                            *table,
+                            super::f_owner_table_refs(b),
+                        );
+                    };
+                    lemma_counts_match_ext(counts@, j_end, next_ti);
+                }
+                ti = ti + 1;
+            }
+            proof {
+                let t_end = |b: BlockId| {
+                    after_slot_f(b)
+                        + seq_sum(
+                            owner.tables@.subrange(0, owner.tables@.len() as int),
+                            super::f_owner_table_refs(b),
+                        )
+                };
+                let next_oi = |b: BlockId| {
+                    base@(b)
+                        + seq_sum(
+                            self.owners.vals_spec().subrange(0, (oi + 1) as int),
+                            super::f_owner_refs(b),
+                        )
+                };
+                assert(owner.tables@.subrange(0, owner.tables@.len() as int) =~= owner.tables@);
+                assert(self.owners.vals_spec().subrange(0, oi as int).push(*owner)
+                    =~= self.owners.vals_spec().subrange(0, (oi + 1) as int));
+                assert forall|b: BlockId| #[trigger] t_end(b) == next_oi(b) by {
+                    lemma_seq_sum_push(
+                        self.owners.vals_spec().subrange(0, oi as int),
+                        *owner,
+                        super::f_owner_refs(b),
+                    );
+                };
+                lemma_counts_match_ext(counts@, t_end, next_oi);
+            }
+            oi = oi + 1;
+        }
+        proof {
+            self.owners.lemma_wf_lens();
+            let f_end = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.owners.vals_spec().subrange(0, self.owners.vals_spec().len() as int),
+                        super::f_owner_refs(b),
+                    )
+            };
+            let f_full =
+                |b: BlockId| base@(b) + seq_sum(self.owners.vals_spec(), super::f_owner_refs(b));
+            assert(self.owners.vals_spec().subrange(0, self.owners.vals_spec().len() as int)
+                =~= self.owners.vals_spec());
+            lemma_counts_match_ext(counts@, f_end, f_full);
+        }
+        Ok(())
+    }
+
+    /// Accumulates all references from `self.groups` deferred queues into `counts`.
+    #[allow(unused_variables)]
+    fn count_groups(
+        &self,
+        counts: &mut Vec<u32>,
+        base: Ghost<spec_fn(BlockId) -> nat>,
+    ) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+            counts_match(old(counts)@, base@),
+        ensures
+            match res {
+                Ok(()) => {
+                    &&& final(counts)@.len() == old(counts)@.len()
+                    &&& counts_match(
+                        final(counts)@,
+                        |bid: BlockId| {
+                            base@(bid) + seq_sum(self.groups.vals_spec(), super::f_group_refs(bid))
+                        },
+                    )
+                },
+                Err(_) => true,
+            },
+    {
+        proof {
+            let f0 = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(self.groups.vals_spec().subrange(0, 0), super::f_group_refs(bid))
+            };
+            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+                assert(self.groups.vals_spec().subrange(0, 0) =~= Seq::<super::Group>::empty());
+            };
+            lemma_counts_match_ext(counts@, base@, f0);
+        }
+        let mut gi: usize = 0;
+        while gi < self.groups.len()
+            invariant
+                self.struct_inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+                counts@.len() == old(counts)@.len(),
+                counts_match(
+                    counts@,
+                    |bid: BlockId| {
+                        base@(bid)
+                            + seq_sum(
+                                self.groups.vals_spec().subrange(0, gi as int),
+                                super::f_group_refs(bid),
+                            )
+                    },
+                ),
+            decreases self.groups.keys_spec().len() - gi,
+        {
+            let grp = self.groups.val_at(gi);
+            let deferred = &grp.deferred;
+            let ghost prefix_f = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.groups.vals_spec().subrange(0, gi as int),
+                        super::f_group_refs(b),
+                    )
+            };
+            proof {
+                let d0 = |b: BlockId| {
+                    prefix_f(b) + seq_sum(deferred@.subrange(0, 0), super::f_deferred_pair_refs(b))
+                };
+                assert forall|b: BlockId| #[trigger] prefix_f(b) == d0(b) by {
+                    assert(deferred@.subrange(0, 0) =~= Seq::<(u64, Deferred)>::empty());
+                };
+                lemma_counts_match_ext(counts@, prefix_f, d0);
+            }
+            let mut di: usize = 0;
+            while di < deferred.len()
+                invariant
+                    self.struct_inv(),
+                    0 <= gi < self.groups.keys_spec().len(),
+                    *grp == self.groups.vals_spec()[gi as int],
+                    0 <= di <= deferred@.len(),
+                    counts@.len() == old(counts)@.len(),
+                    counts_match(
+                        counts@,
+                        |b: BlockId| {
+                            prefix_f(b)
+                                + seq_sum(
+                                    deferred@.subrange(0, di as int),
+                                    super::f_deferred_pair_refs(b),
+                                )
+                        },
+                    ),
+                decreases deferred@.len() - di,
+            {
+                let ghost pre_f = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(
+                            deferred@.subrange(0, di as int),
+                            super::f_deferred_pair_refs(b),
+                        )
+                };
+                let ghost next_f = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(
+                            deferred@.subrange(0, (di + 1) as int),
+                            super::f_deferred_pair_refs(b),
+                        )
+                };
+                match &deferred[di].1 {
+                    Deferred::Release { blocks } => {
+                        count_bids(counts, blocks, Ghost(pre_f))?;
+                        proof {
+                            let post_f =
+                                |b: BlockId| pre_f(b) + super::bid_seq_count(blocks@, b);
+                            assert(deferred@.subrange(0, di as int).push(deferred@[di as int])
+                                =~= deferred@.subrange(0, (di + 1) as int));
+                            assert forall|b: BlockId| #[trigger] post_f(b) == next_f(b) by {
+                                lemma_seq_sum_push(
+                                    deferred@.subrange(0, di as int),
+                                    deferred@[di as int],
+                                    super::f_deferred_pair_refs(b),
+                                );
+                            };
+                            lemma_counts_match_ext(counts@, post_f, next_f);
+                        }
+                    }
+                    Deferred::Commit { block, .. } => {
+                        let bid = *block;
+                        let ghost pre_counts = counts@;
+                        count_inc(counts, bid)?;
+                        proof {
+                            assert(deferred@.subrange(0, di as int).push(deferred@[di as int])
+                                =~= deferred@.subrange(0, (di + 1) as int));
+                            assert forall|b: BlockId|
+                                #[trigger] next_f(b) == pre_f(b) + (if b == bid { 1nat } else { 0nat })
+                            by {
+                                lemma_seq_sum_push(
+                                    deferred@.subrange(0, di as int),
+                                    deferred@[di as int],
+                                    super::f_deferred_pair_refs(b),
+                                );
+                            };
+                            lemma_counts_match_inc(pre_counts, counts@, bid, pre_f, next_f);
+                        }
+                    }
+                    Deferred::Replicate { block, .. } => {
+                        let bid = *block;
+                        let ghost pre_counts = counts@;
+                        count_inc(counts, bid)?;
+                        proof {
+                            assert(deferred@.subrange(0, di as int).push(deferred@[di as int])
+                                =~= deferred@.subrange(0, (di + 1) as int));
+                            assert forall|b: BlockId|
+                                #[trigger] next_f(b) == pre_f(b) + (if b == bid { 1nat } else { 0nat })
+                            by {
+                                lemma_seq_sum_push(
+                                    deferred@.subrange(0, di as int),
+                                    deferred@[di as int],
+                                    super::f_deferred_pair_refs(b),
+                                );
+                            };
+                            lemma_counts_match_inc(pre_counts, counts@, bid, pre_f, next_f);
+                        }
+                    }
+                    Deferred::Lend { .. } | Deferred::Finish { .. } => {
+                        proof {
+                            assert(deferred@.subrange(0, di as int).push(deferred@[di as int])
+                                =~= deferred@.subrange(0, (di + 1) as int));
+                            assert forall|b: BlockId| #[trigger] pre_f(b) == next_f(b) by {
+                                lemma_seq_sum_push(
+                                    deferred@.subrange(0, di as int),
+                                    deferred@[di as int],
+                                    super::f_deferred_pair_refs(b),
+                                );
+                            };
+                            lemma_counts_match_ext(counts@, pre_f, next_f);
+                        }
+                    }
+                }
+                di = di + 1;
+            }
+            proof {
+                let d_end = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(
+                            deferred@.subrange(0, deferred@.len() as int),
+                            super::f_deferred_pair_refs(b),
+                        )
+                };
+                let next_gi = |b: BlockId| {
+                    base@(b)
+                        + seq_sum(
+                            self.groups.vals_spec().subrange(0, (gi + 1) as int),
+                            super::f_group_refs(b),
+                        )
+                };
+                assert(deferred@.subrange(0, deferred@.len() as int) =~= deferred@);
+                assert(self.groups.vals_spec().subrange(0, gi as int).push(*grp)
+                    =~= self.groups.vals_spec().subrange(0, (gi + 1) as int));
+                assert forall|b: BlockId| #[trigger] d_end(b) == next_gi(b) by {
+                    lemma_seq_sum_push(
+                        self.groups.vals_spec().subrange(0, gi as int),
+                        *grp,
+                        super::f_group_refs(b),
+                    );
+                };
+                lemma_counts_match_ext(counts@, d_end, next_gi);
+            }
+            gi = gi + 1;
+        }
+        proof {
+            self.groups.lemma_wf_lens();
+            let f_end = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.groups.vals_spec().subrange(0, self.groups.vals_spec().len() as int),
+                        super::f_group_refs(b),
+                    )
+            };
+            let f_full =
+                |b: BlockId| base@(b) + seq_sum(self.groups.vals_spec(), super::f_group_refs(b));
+            assert(self.groups.vals_spec().subrange(0, self.groups.vals_spec().len() as int)
+                =~= self.groups.vals_spec());
+            lemma_counts_match_ext(counts@, f_end, f_full);
+        }
+        Ok(())
+    }
+
+    /// Accumulates all references from `self.holds` into `counts`.
+    #[allow(unused_variables)]
+    fn count_holds(
+        &self,
+        counts: &mut Vec<u32>,
+        base: Ghost<spec_fn(BlockId) -> nat>,
+    ) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+            counts_match(old(counts)@, base@),
+        ensures
+            match res {
+                Ok(()) => {
+                    &&& final(counts)@.len() == old(counts)@.len()
+                    &&& counts_match(
+                        final(counts)@,
+                        |bid: BlockId| {
+                            base@(bid)
+                                + seq_sum(self.holds.vals_spec(), super::f_vec_bid_refs(bid))
+                        },
+                    )
+                },
+                Err(_) => true,
+            },
+    {
+        proof {
+            let f0 = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(self.holds.vals_spec().subrange(0, 0), super::f_vec_bid_refs(bid))
+            };
+            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+                assert(self.holds.vals_spec().subrange(0, 0) =~= Seq::<Vec<BlockId>>::empty());
+            };
+            lemma_counts_match_ext(counts@, base@, f0);
+        }
+        let mut hi: usize = 0;
+        while hi < self.holds.len()
+            invariant
+                self.struct_inv(),
+                0 <= hi <= self.holds.keys_spec().len(),
+                counts@.len() == old(counts)@.len(),
+                counts_match(
+                    counts@,
+                    |bid: BlockId| {
+                        base@(bid)
+                            + seq_sum(
+                                self.holds.vals_spec().subrange(0, hi as int),
+                                super::f_vec_bid_refs(bid),
+                            )
+                    },
+                ),
+            decreases self.holds.keys_spec().len() - hi,
+        {
+            let blks = self.holds.val_at(hi);
+            let ghost pre_f = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.holds.vals_spec().subrange(0, hi as int),
+                        super::f_vec_bid_refs(b),
+                    )
+            };
+            count_bids(counts, blks, Ghost(pre_f))?;
+            proof {
+                let post_f = |b: BlockId| pre_f(b) + super::bid_seq_count(blks@, b);
+                let next_f = |b: BlockId| {
+                    base@(b)
+                        + seq_sum(
+                            self.holds.vals_spec().subrange(0, (hi + 1) as int),
+                            super::f_vec_bid_refs(b),
+                        )
+                };
+                assert(self.holds.vals_spec().subrange(0, hi as int).push(*blks)
+                    =~= self.holds.vals_spec().subrange(0, (hi + 1) as int));
+                assert forall|b: BlockId| #[trigger] post_f(b) == next_f(b) by {
+                    lemma_seq_sum_push(
+                        self.holds.vals_spec().subrange(0, hi as int),
+                        *blks,
+                        super::f_vec_bid_refs(b),
+                    );
+                };
+                lemma_counts_match_ext(counts@, post_f, next_f);
+            }
+            hi = hi + 1;
+        }
+        proof {
+            self.holds.lemma_wf_lens();
+            let f_end = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.holds.vals_spec().subrange(0, self.holds.vals_spec().len() as int),
+                        super::f_vec_bid_refs(b),
+                    )
+            };
+            let f_full =
+                |b: BlockId| base@(b) + seq_sum(self.holds.vals_spec(), super::f_vec_bid_refs(b));
+            assert(self.holds.vals_spec().subrange(0, self.holds.vals_spec().len() as int)
+                =~= self.holds.vals_spec());
+            lemma_counts_match_ext(counts@, f_end, f_full);
+        }
+        Ok(())
+    }
+
+    /// Accumulates all references from `self.borrows` into `counts`.
+    #[allow(unused_variables)]
+    fn count_borrows(
+        &self,
+        counts: &mut Vec<u32>,
+        base: Ghost<spec_fn(BlockId) -> nat>,
+    ) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+            counts_match(old(counts)@, base@),
+        ensures
+            match res {
+                Ok(()) => {
+                    &&& final(counts)@.len() == old(counts)@.len()
+                    &&& counts_match(
+                        final(counts)@,
+                        |bid: BlockId| {
+                            base@(bid)
+                                + seq_sum(self.borrows.vals_spec(), super::f_vec_bid_refs(bid))
+                        },
+                    )
+                },
+                Err(_) => true,
+            },
+    {
+        proof {
+            let f0 = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(self.borrows.vals_spec().subrange(0, 0), super::f_vec_bid_refs(bid))
+            };
+            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+                assert(self.borrows.vals_spec().subrange(0, 0) =~= Seq::<Vec<BlockId>>::empty());
+            };
+            lemma_counts_match_ext(counts@, base@, f0);
+        }
+        let mut bi: usize = 0;
+        while bi < self.borrows.len()
+            invariant
+                self.struct_inv(),
+                0 <= bi <= self.borrows.keys_spec().len(),
+                counts@.len() == old(counts)@.len(),
+                counts_match(
+                    counts@,
+                    |bid: BlockId| {
+                        base@(bid)
+                            + seq_sum(
+                                self.borrows.vals_spec().subrange(0, bi as int),
+                                super::f_vec_bid_refs(bid),
+                            )
+                    },
+                ),
+            decreases self.borrows.keys_spec().len() - bi,
+        {
+            let blks = self.borrows.val_at(bi);
+            let ghost pre_f = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.borrows.vals_spec().subrange(0, bi as int),
+                        super::f_vec_bid_refs(b),
+                    )
+            };
+            count_bids(counts, blks, Ghost(pre_f))?;
+            proof {
+                let post_f = |b: BlockId| pre_f(b) + super::bid_seq_count(blks@, b);
+                let next_f = |b: BlockId| {
+                    base@(b)
+                        + seq_sum(
+                            self.borrows.vals_spec().subrange(0, (bi + 1) as int),
+                            super::f_vec_bid_refs(b),
+                        )
+                };
+                assert(self.borrows.vals_spec().subrange(0, bi as int).push(*blks)
+                    =~= self.borrows.vals_spec().subrange(0, (bi + 1) as int));
+                assert forall|b: BlockId| #[trigger] post_f(b) == next_f(b) by {
+                    lemma_seq_sum_push(
+                        self.borrows.vals_spec().subrange(0, bi as int),
+                        *blks,
+                        super::f_vec_bid_refs(b),
+                    );
+                };
+                lemma_counts_match_ext(counts@, post_f, next_f);
+            }
+            bi = bi + 1;
+        }
+        proof {
+            self.borrows.lemma_wf_lens();
+            let f_end = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.borrows.vals_spec().subrange(0, self.borrows.vals_spec().len() as int),
+                        super::f_vec_bid_refs(b),
+                    )
+            };
+            let f_full =
+                |b: BlockId| base@(b) + seq_sum(self.borrows.vals_spec(), super::f_vec_bid_refs(b));
+            assert(self.borrows.vals_spec().subrange(0, self.borrows.vals_spec().len() as int)
+                =~= self.borrows.vals_spec());
+            lemma_counts_match_ext(counts@, f_end, f_full);
+        }
+        Ok(())
+    }
+
+    /// Accumulates all references from `self.placing` into `counts`.
+    #[allow(unused_variables)]
+    fn count_placing(
+        &self,
+        counts: &mut Vec<u32>,
+        base: Ghost<spec_fn(BlockId) -> nat>,
+    ) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+            counts_match(old(counts)@, base@),
+        ensures
+            match res {
+                Ok(()) => {
+                    &&& final(counts)@.len() == old(counts)@.len()
+                    &&& counts_match(
+                        final(counts)@,
+                        |bid: BlockId| {
+                            base@(bid)
+                                + seq_sum(self.placing.vals_spec(), super::f_placing_refs(bid))
+                        },
+                    )
+                },
+                Err(_) => true,
+            },
+    {
+        proof {
+            let f0 = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(self.placing.vals_spec().subrange(0, 0), super::f_placing_refs(bid))
+            };
+            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+                assert(self.placing.vals_spec().subrange(0, 0) =~= Seq::<super::pages::Placing>::empty());
+            };
+            lemma_counts_match_ext(counts@, base@, f0);
+        }
+        let mut pi: usize = 0;
+        while pi < self.placing.len()
+            invariant
+                self.struct_inv(),
+                0 <= pi <= self.placing.keys_spec().len(),
+                counts@.len() == old(counts)@.len(),
+                counts_match(
+                    counts@,
+                    |bid: BlockId| {
+                        base@(bid)
+                            + seq_sum(
+                                self.placing.vals_spec().subrange(0, pi as int),
+                                super::f_placing_refs(bid),
+                            )
+                    },
+                ),
+            decreases self.placing.keys_spec().len() - pi,
+        {
+            let p = self.placing.val_at(pi);
+            let listed = &p.blocks;
+            let ghost prefix_f = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.placing.vals_spec().subrange(0, pi as int),
+                        super::f_placing_refs(b),
+                    )
+            };
+            proof {
+                let j0 = |b: BlockId| {
+                    prefix_f(b) + seq_sum(listed@.subrange(0, 0), super::f_placing_block_refs(b))
+                };
+                assert forall|b: BlockId| #[trigger] prefix_f(b) == j0(b) by {
+                    assert(listed@.subrange(0, 0) =~= Seq::<(BlockId, u8, u32, u32)>::empty());
+                };
+                lemma_counts_match_ext(counts@, prefix_f, j0);
+            }
+            let mut pj: usize = 0;
+            while pj < listed.len()
+                invariant
+                    0 <= pj <= listed@.len(),
+                    counts@.len() == old(counts)@.len(),
+                    counts_match(
+                        counts@,
+                        |b: BlockId| {
+                            prefix_f(b)
+                                + seq_sum(
+                                    listed@.subrange(0, pj as int),
+                                    super::f_placing_block_refs(b),
+                                )
+                        },
+                    ),
+                decreases listed@.len() - pj,
+            {
+                let bid = listed[pj].0;
+                let ghost pre_counts = counts@;
+                let ghost pre_f = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(listed@.subrange(0, pj as int), super::f_placing_block_refs(b))
+                };
+                let ghost next_f = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(
+                            listed@.subrange(0, (pj + 1) as int),
+                            super::f_placing_block_refs(b),
+                        )
+                };
+                count_inc(counts, bid)?;
+                proof {
+                    assert(listed@.subrange(0, pj as int).push(listed@[pj as int])
+                        =~= listed@.subrange(0, (pj + 1) as int));
+                    assert forall|b: BlockId|
+                        #[trigger] next_f(b) == pre_f(b) + (if b == bid { 1nat } else { 0nat })
+                    by {
+                        lemma_seq_sum_push(
+                            listed@.subrange(0, pj as int),
+                            listed@[pj as int],
+                            super::f_placing_block_refs(b),
+                        );
+                    };
+                    lemma_counts_match_inc(pre_counts, counts@, bid, pre_f, next_f);
+                }
+                pj = pj + 1;
+            }
+            proof {
+                let j_end = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(
+                            listed@.subrange(0, listed@.len() as int),
+                            super::f_placing_block_refs(b),
+                        )
+                };
+                let next_pi = |b: BlockId| {
+                    base@(b)
+                        + seq_sum(
+                            self.placing.vals_spec().subrange(0, (pi + 1) as int),
+                            super::f_placing_refs(b),
+                        )
+                };
+                assert(listed@.subrange(0, listed@.len() as int) =~= listed@);
+                assert(self.placing.vals_spec().subrange(0, pi as int).push(*p)
+                    =~= self.placing.vals_spec().subrange(0, (pi + 1) as int));
+                assert forall|b: BlockId| #[trigger] j_end(b) == next_pi(b) by {
+                    lemma_seq_sum_push(
+                        self.placing.vals_spec().subrange(0, pi as int),
+                        *p,
+                        super::f_placing_refs(b),
+                    );
+                };
+                lemma_counts_match_ext(counts@, j_end, next_pi);
+            }
+            pi = pi + 1;
+        }
+        proof {
+            self.placing.lemma_wf_lens();
+            let f_end = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.placing.vals_spec().subrange(0, self.placing.vals_spec().len() as int),
+                        super::f_placing_refs(b),
+                    )
+            };
+            let f_full =
+                |b: BlockId| base@(b) + seq_sum(self.placing.vals_spec(), super::f_placing_refs(b));
+            assert(self.placing.vals_spec().subrange(0, self.placing.vals_spec().len() as int)
+                =~= self.placing.vals_spec());
+            lemma_counts_match_ext(counts@, f_end, f_full);
+        }
+        Ok(())
+    }
+
+    /// Accumulates all references from `self.copies` into `counts`.
+    #[allow(unused_variables)]
+    fn count_copies(
+        &self,
+        counts: &mut Vec<u32>,
+        base: Ghost<spec_fn(BlockId) -> nat>,
+    ) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+            counts_match(old(counts)@, base@),
+        ensures
+            match res {
+                Ok(()) => {
+                    &&& final(counts)@.len() == old(counts)@.len()
+                    &&& counts_match(
+                        final(counts)@,
+                        |bid: BlockId| {
+                            base@(bid)
+                                + seq_sum(self.copies.vals_spec(), super::f_copy_list_refs(bid))
+                        },
+                    )
+                },
+                Err(_) => true,
+            },
+    {
+        proof {
+            let f0 = |bid: BlockId| {
+                base@(bid)
+                    + seq_sum(self.copies.vals_spec().subrange(0, 0), super::f_copy_list_refs(bid))
+            };
+            assert forall|bid: BlockId| #[trigger] base@(bid) == f0(bid) by {
+                assert(self.copies.vals_spec().subrange(0, 0) =~= Seq::<Vec<Copy>>::empty());
+            };
+            lemma_counts_match_ext(counts@, base@, f0);
+        }
+        let mut cpi: usize = 0;
+        while cpi < self.copies.len()
+            invariant
+                self.struct_inv(),
+                0 <= cpi <= self.copies.keys_spec().len(),
+                counts@.len() == old(counts)@.len(),
+                counts_match(
+                    counts@,
+                    |bid: BlockId| {
+                        base@(bid)
+                            + seq_sum(
+                                self.copies.vals_spec().subrange(0, cpi as int),
+                                super::f_copy_list_refs(bid),
+                            )
+                    },
+                ),
+            decreases self.copies.keys_spec().len() - cpi,
+        {
+            let list = self.copies.val_at(cpi);
+            let ghost prefix_f = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.copies.vals_spec().subrange(0, cpi as int),
+                        super::f_copy_list_refs(b),
+                    )
+            };
+            proof {
+                let j0 = |b: BlockId| {
+                    prefix_f(b) + seq_sum(list@.subrange(0, 0), super::f_copy_refs(b))
+                };
+                assert forall|b: BlockId| #[trigger] prefix_f(b) == j0(b) by {
+                    assert(list@.subrange(0, 0) =~= Seq::<Copy>::empty());
+                };
+                lemma_counts_match_ext(counts@, prefix_f, j0);
+            }
+            let mut cpj: usize = 0;
+            while cpj < list.len()
+                invariant
+                    0 <= cpj <= list@.len(),
+                    counts@.len() == old(counts)@.len(),
+                    counts_match(
+                        counts@,
+                        |b: BlockId| {
+                            prefix_f(b)
+                                + seq_sum(list@.subrange(0, cpj as int), super::f_copy_refs(b))
+                        },
+                    ),
+                decreases list@.len() - cpj,
+            {
+                let cp = &list[cpj];
+                let ghost pre_f = |b: BlockId| {
+                    prefix_f(b) + seq_sum(list@.subrange(0, cpj as int), super::f_copy_refs(b))
+                };
+                count_bids(counts, &cp.reads, Ghost(pre_f))?;
+                let ghost after_reads_f =
+                    |b: BlockId| pre_f(b) + super::bid_seq_count(cp.reads@, b);
+                let ghost pre_write_counts = counts@;
+                let ghost next_f = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(list@.subrange(0, (cpj + 1) as int), super::f_copy_refs(b))
+                };
+                count_inc(counts, cp.write)?;
+                proof {
+                    assert(list@.subrange(0, cpj as int).push(*cp)
+                        =~= list@.subrange(0, (cpj + 1) as int));
+                    assert forall|b: BlockId|
+                        #[trigger] next_f(b)
+                            == after_reads_f(b) + (if b == cp.write { 1nat } else { 0nat })
+                    by {
+                        lemma_seq_sum_push(
+                            list@.subrange(0, cpj as int),
+                            *cp,
+                            super::f_copy_refs(b),
+                        );
+                    };
+                    lemma_counts_match_inc(pre_write_counts, counts@, cp.write, after_reads_f, next_f);
+                }
+                cpj = cpj + 1;
+            }
+            proof {
+                let j_end = |b: BlockId| {
+                    prefix_f(b)
+                        + seq_sum(list@.subrange(0, list@.len() as int), super::f_copy_refs(b))
+                };
+                let next_cpi = |b: BlockId| {
+                    base@(b)
+                        + seq_sum(
+                            self.copies.vals_spec().subrange(0, (cpi + 1) as int),
+                            super::f_copy_list_refs(b),
+                        )
+                };
+                assert(list@.subrange(0, list@.len() as int) =~= list@);
+                assert(self.copies.vals_spec().subrange(0, cpi as int).push(*list)
+                    =~= self.copies.vals_spec().subrange(0, (cpi + 1) as int));
+                assert forall|b: BlockId| #[trigger] j_end(b) == next_cpi(b) by {
+                    lemma_seq_sum_push(
+                        self.copies.vals_spec().subrange(0, cpi as int),
+                        *list,
+                        super::f_copy_list_refs(b),
+                    );
+                };
+                lemma_counts_match_ext(counts@, j_end, next_cpi);
+            }
+            cpi = cpi + 1;
+        }
+        proof {
+            self.copies.lemma_wf_lens();
+            let f_end = |b: BlockId| {
+                base@(b)
+                    + seq_sum(
+                        self.copies.vals_spec().subrange(0, self.copies.vals_spec().len() as int),
+                        super::f_copy_list_refs(b),
+                    )
+            };
+            let f_full = |b: BlockId| {
+                base@(b) + seq_sum(self.copies.vals_spec(), super::f_copy_list_refs(b))
+            };
+            assert(self.copies.vals_spec().subrange(0, self.copies.vals_spec().len() as int)
+                =~= self.copies.vals_spec());
+            lemma_counts_match_ext(counts@, f_end, f_full);
+        }
+        Ok(())
+    }
+
+    /// Counts every block's holders afresh across all 7 tables and every region's free units
+    /// (used when restoring an image). Fails if any live block has zero holders, any freed slot
+    /// is held, or any holder references an out-of-bounds block id.
+    pub(crate) fn recount(&mut self) -> (res: Result<(), String>)
+        requires
+            old(self).struct_inv(),
+            super::ghost_held_empty_map(old(self).ghost_held@),
+        ensures
+            match res {
+                Ok(()) => {
+                    &&& final(self).safe_inv()
+                    &&& super::image::same_state(*old(self), *final(self))
+                    &&& super::keeps_outputs(*old(self), *final(self))
+                    &&& final(self).now == old(self).now
+                    &&& final(self).regions@.len() == old(self).regions@.len()
+                },
+                Err(_) => true,
+            },
     {
         self.recount_all_regions();
         let (cached, owned) = self.holders();
-        let scanned = self.blocks_scan();
-        let mut i: usize = 0;
-        while i < scanned.len()
+        let n = self.blocks.len();
+        let mut counts: Vec<u32> = Vec::with_capacity(n);
+        let mut z: usize = 0;
+        while z < n
             invariant
-                self.inv(),
+                0 <= z <= n,
+                counts@.len() == z,
+                forall|j: int| 0 <= j < z ==> counts@[j] == 0u32,
+            decreases n - z,
+        {
+            counts.push(0);
+            z = z + 1;
+        }
+        let ghost f0 = |_b: BlockId| 0nat;
+        proof {
+            assert forall|bid: BlockId| #[trigger] count_matches_at(counts@, f0, bid) by {};
+        }
+        self.count_cache(&mut counts, Ghost(f0))?;
+        let ghost f1 = |b: BlockId| f0(b) + seq_sum(self.cache.vals_spec(), super::f_entry_refs(b));
+        self.count_owners(&mut counts, Ghost(f1))?;
+        let ghost f2 = |b: BlockId| f1(b) + seq_sum(self.owners.vals_spec(), super::f_owner_refs(b));
+        self.count_groups(&mut counts, Ghost(f2))?;
+        let ghost f3 = |b: BlockId| f2(b) + seq_sum(self.groups.vals_spec(), super::f_group_refs(b));
+        self.count_holds(&mut counts, Ghost(f3))?;
+        let ghost f4 =
+            |b: BlockId| f3(b) + seq_sum(self.holds.vals_spec(), super::f_vec_bid_refs(b));
+        self.count_borrows(&mut counts, Ghost(f4))?;
+        let ghost f5 =
+            |b: BlockId| f4(b) + seq_sum(self.borrows.vals_spec(), super::f_vec_bid_refs(b));
+        self.count_placing(&mut counts, Ghost(f5))?;
+        let ghost f6 =
+            |b: BlockId| f5(b) + seq_sum(self.placing.vals_spec(), super::f_placing_refs(b));
+        self.count_copies(&mut counts, Ghost(f6))?;
+        let ghost f7 =
+            |b: BlockId| f6(b) + seq_sum(self.copies.vals_spec(), super::f_copy_list_refs(b));
+        let ghost total_f = |b: BlockId| {
+            super::holder_refs_fields(
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                b,
+            )
+        };
+        proof {
+            lemma_counts_match_ext(counts@, f7, total_f);
+        }
+
+        let mut bid: usize = 0;
+        while bid < n
+            invariant
+                self.struct_inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                super::ghost_held_empty_map(self.ghost_held@),
+                self.cache == old(self).cache,
+                self.owners == old(self).owners,
+                self.groups == old(self).groups,
+                self.holds == old(self).holds,
+                self.borrows == old(self).borrows,
+                self.placing == old(self).placing,
+                self.copies == old(self).copies,
+                self.blocks@.len() == n,
+                counts@.len() == n,
+                counts_match(counts@, total_f),
+                forall|b: BlockId| #[trigger] total_f(b) == super::holder_refs_fields(
+                    self.cache.vals_spec(),
+                    self.owners.vals_spec(),
+                    self.groups.vals_spec(),
+                    self.holds.vals_spec(),
+                    self.borrows.vals_spec(),
+                    self.placing.vals_spec(),
+                    self.copies.vals_spec(),
+                    b,
+                ),
                 super::image::same_state(*old(self), *self),
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
-                0 <= i <= scanned@.len(),
-            decreases scanned@.len() - i,
+                0 <= bid <= n,
+                forall|b: BlockId|
+                    (b as int) < bid ==> #[trigger] super::block_refs_ok_fields(
+                        self.blocks@,
+                        self.ghost_held@,
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        self.holds.vals_spec(),
+                        self.borrows.vals_spec(),
+                        self.placing.vals_spec(),
+                        self.copies.vals_spec(),
+                        b,
+                    ),
+            decreases n - bid,
         {
-            let (bid, _, refs) = scanned[i];
-            if bid < self.blocks.len() && self.blocks[bid].is_some() {
+            let cnt = counts[bid];
+            if self.blocks[bid].is_some() {
+                if cnt == 0 {
+                    return Err("the image holds a block with no holder".to_owned());
+                }
                 let c = if bid < cached.len() { cached[bid] } else { None };
                 let o = if bid < owned.len() { owned[bid] } else { 0 };
+                let ghost pre_blocks = self.blocks@;
                 self.set_block_cached(bid, c);
                 self.set_block_owned(bid, o);
-                self.set_block_refs(bid, if refs > 0 { refs } else { 1 });
+                self.set_block_refs(bid, cnt);
+                proof {
+                    assert(count_matches_at(counts@, total_f, bid));
+                    assert(super::held_at(self.ghost_held@, bid) == 0);
+                    assert(super::block_refs_ok_fields(
+                        self.blocks@,
+                        self.ghost_held@,
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        self.holds.vals_spec(),
+                        self.borrows.vals_spec(),
+                        self.placing.vals_spec(),
+                        self.copies.vals_spec(),
+                        bid,
+                    ));
+                    assert forall|b: BlockId| (b as int) < bid implies #[trigger] super::block_refs_ok_fields(
+                        self.blocks@,
+                        self.ghost_held@,
+                        self.cache.vals_spec(),
+                        self.owners.vals_spec(),
+                        self.groups.vals_spec(),
+                        self.holds.vals_spec(),
+                        self.borrows.vals_spec(),
+                        self.placing.vals_spec(),
+                        self.copies.vals_spec(),
+                        b,
+                    ) by {
+                        assert(super::block_refs_ok_fields(
+                            pre_blocks,
+                            self.ghost_held@,
+                            self.cache.vals_spec(),
+                            self.owners.vals_spec(),
+                            self.groups.vals_spec(),
+                            self.holds.vals_spec(),
+                            self.borrows.vals_spec(),
+                            self.placing.vals_spec(),
+                            self.copies.vals_spec(),
+                            b,
+                        ));
+                    };
+                }
+            } else {
+                if cnt != 0 {
+                    return Err("a holder references a freed block".to_owned());
+                }
+                proof {
+                    assert(count_matches_at(counts@, total_f, bid));
+                    assert(super::held_at(self.ghost_held@, bid) == 0);
+                }
             }
-            i = i + 1;
+            bid = bid + 1;
         }
+
+        proof {
+            assert forall|b: BlockId| #[trigger] super::block_refs_ok_fields(
+                self.blocks@,
+                self.ghost_held@,
+                self.cache.vals_spec(),
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.borrows.vals_spec(),
+                self.placing.vals_spec(),
+                self.copies.vals_spec(),
+                b,
+            ) by {
+                if (b as int) < n {
+                    assert(0 <= (b as int) && (b as int) < n);
+                } else {
+                    assert(count_matches_at(counts@, total_f, b));
+                    assert(super::held_at(self.ghost_held@, b) == 0);
+                }
+            };
+        }
+        Ok(())
     }
 
     /// Scans every holder table and returns `(block_id, observed_state, ref_count)` for every held block.
     pub(crate) fn blocks_scan(&self) -> Vec<(BlockId, BlockState, u32)>
         requires
-            self.inv(),
+            self.struct_inv(),
     {
         let n = self.blocks.len();
         let mut states: Vec<Option<(BlockState, u32)>> = Vec::with_capacity(n);
@@ -588,7 +2098,7 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < self.cache.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 states@.len() == n,
                 0 <= ci <= self.cache.keys_spec().len(),
             decreases self.cache.keys_spec().len() - ci,
@@ -613,7 +2123,7 @@ impl BufferPool {
         let mut oi: usize = 0;
         while oi < self.owners.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 states@.len() == n,
                 0 <= oi <= self.owners.keys_spec().len(),
             decreases self.owners.keys_spec().len() - oi,
@@ -649,7 +2159,7 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < self.groups.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 states@.len() == n,
                 0 <= gi <= self.groups.keys_spec().len(),
             decreases self.groups.keys_spec().len() - gi,
@@ -691,7 +2201,7 @@ impl BufferPool {
         let mut hi: usize = 0;
         while hi < self.holds.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 states@.len() == n,
                 0 <= hi <= self.holds.keys_spec().len(),
             decreases self.holds.keys_spec().len() - hi,
@@ -713,7 +2223,7 @@ impl BufferPool {
         let mut bi: usize = 0;
         while bi < self.borrows.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 states@.len() == n,
                 0 <= bi <= self.borrows.keys_spec().len(),
             decreases self.borrows.keys_spec().len() - bi,
@@ -737,7 +2247,7 @@ impl BufferPool {
         let mut pi: usize = 0;
         while pi < self.placing.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 states@.len() == n,
                 0 <= pi <= self.placing.keys_spec().len(),
             decreases self.placing.keys_spec().len() - pi,
@@ -759,7 +2269,7 @@ impl BufferPool {
         let mut cpi: usize = 0;
         while cpi < self.copies.len()
             invariant
-                self.inv(),
+                self.struct_inv(),
                 states@.len() == n,
                 0 <= cpi <= self.copies.keys_spec().len(),
             decreases self.copies.keys_spec().len() - cpi,
@@ -769,7 +2279,7 @@ impl BufferPool {
             let mut cpj: usize = 0;
             while cpj < list.len()
                 invariant
-                    self.inv(),
+                    self.struct_inv(),
                     states@.len() == n,
                     0 <= cpj <= list@.len(),
                 decreases list@.len() - cpj,

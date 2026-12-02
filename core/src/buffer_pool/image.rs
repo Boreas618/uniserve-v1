@@ -3067,13 +3067,14 @@ impl BufferPool {
     ///
     /// # Errors
     ///
-    /// Fails if the image names a block it does not hold, a completion record does not decode,
-    /// it numbers more regions or memories than a pool does, a region or a space's quota is not
-    /// well formed, or the blocks' runs leave their regions or share units.
+    /// Fails if the image names a block it does not hold, holds a block with no holder, a
+    /// completion record does not decode, it numbers more regions or memories than a pool does, a
+    /// region or a space's quota is not well formed, or the blocks' runs leave their regions or
+    /// share units.
     pub fn from_image(image: PoolImage) -> (res: Result<Self, String>)
         ensures
             match res {
-                Ok(pool) => pool.inv() && pool.state() == image.state(),
+                Ok(pool) => pool.safe_inv() && pool.state() == image.state(),
                 Err(_) => true,
             },
     {
@@ -3305,6 +3306,7 @@ impl BufferPool {
             spans: FifoQueue::new(),
             responses_out: FifoQueue::new(),
             traces: DenseMap::new(),
+            ghost_held: Ghost(super::held_empty()),
         };
         proof {
             assert(image.blocks_states().subrange(0, num_blocks as int) =~= image.blocks_states());
@@ -3317,10 +3319,11 @@ impl BufferPool {
             assert(image.started_tasks().subrange(0, image.started@.len() as int) =~= image.started_tasks());
             assert(image.stopped_tasks().subrange(0, image.stopped@.len() as int) =~= image.stopped_tasks());
             assert(pool.state() == image.state());
-            assert(pool.inv());
+            assert(pool.struct_inv());
+            assert(super::ghost_held_empty_map(pool.ghost_held@));
         }
         let ghost restored = pool;
-        pool.recount();
+        pool.recount()?;
         proof {
             lemma_same_state(pool, restored);
         }
