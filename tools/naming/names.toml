@@ -193,7 +193,7 @@ words = { ledger = "permission map", ledgers = "permission maps" }
 id = "v-lend"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { lend = "lease", lends = "leases", lent = "leased", lending = "leasing", lender = "lessor", lenders = "lessors", loan = "lease", loans = "leases", lendable = "leasable", unlent = "unleased" }
 
@@ -203,7 +203,7 @@ words = { lend = "lease", lends = "leases", lent = "leased", lending = "leasing"
 id = "v-fragment"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { fragment = "permission", fragments = "permissions" }
 
@@ -214,7 +214,7 @@ words = { fragment = "permission", fragments = "permissions" }
 id = "v-term"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 protect = ["\\bin terms of\\b", "\\b(long|short|near)-term\\b", "\\bterms? of art\\b", "\\bin [\\w']+ terms\\b", "\\bevery other term\\b"]
 words = { term = "lifetime", terms = "lifetimes" }
@@ -225,7 +225,7 @@ words = { term = "lifetime", terms = "lifetimes" }
 id = "v-holder"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { holder = "principal", holders = "principals" }
 
@@ -236,7 +236,7 @@ words = { holder = "principal", holders = "principals" }
 id = "v-evidence"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/defects.toml", "tools/layering/e1*", "tools/ownership/e1*", "tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { evidence = "completion" }
 
@@ -246,7 +246,7 @@ words = { evidence = "completion" }
 id = "v-watch"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { watch = "reaper", watches = "reapers" }
 
@@ -256,7 +256,7 @@ words = { watch = "reaper", watches = "reapers" }
 id = "v-fence"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { fence = "revocation", fences = "revocations", fenced = "revoked", fencing = "revoking" }
 
@@ -274,7 +274,7 @@ words = { element = "carrier", elements = "carriers" }
 id = "v-rearrange"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { rearrange = "remap", rearranges = "remaps", rearranged = "remapped", rearranging = "remapping", rearrangement = "remapping", rearrangements = "remappings" }
 
@@ -1565,7 +1565,7 @@ when = "call"
 impl = ["Brand"]
 receivers = ["brand", "host", "guest"]
 owners = ["Brand"]
-paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
+paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
 
 # source: 把品牌索引转回整数正是 indexing 的 Index::integer()，unbrand 只是复合造词。
 [[rename]]
@@ -1577,7 +1577,7 @@ when = "call"
 impl = ["Brand"]
 receivers = ["brand", "host", "guest"]
 owners = ["Brand"]
-paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
+paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
 
 # source: 就绪请求即 Linux 可运行任务，runnable 比 ready 更准确地表示可被调度执行。
 [[rename]]
@@ -1589,7 +1589,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # source: 把决定交给 BPF 策略、由核心校验并执行，正是 sched_ext ops.dispatch 的分工，schedule 与 pick_next 不含“外部策略”含义。
 [[rename]]
@@ -1601,7 +1601,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # source: 只校验、不改变状态并返回首个错误，正是 Kubernetes server-side dry run，ENABLED 是谓词而非检查调用。
 [[rename]]
@@ -1613,7 +1613,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # One entry for `ClaimClient::admit_peers` and `Client::admit_peers`, both decided `set_cookie`.
 # source: Erlang 分布式中 set_cookie 设置其他节点必须证明持有的共享秘密，与本调用一致；TLS PSK 与 CHAP secret 多指点对点预置而非部署级。
