@@ -138,15 +138,16 @@ impl GatedAttention {
         )
     }
 
-    /// Attends `x` over `context` using explicit per-call [`AttentionCoords`] overrides.
-    pub fn forward_over(
+    /// Attends `x` over `context` up to the `[tokens, heads * head_dim]` gated pre-`o_proj`
+    /// activations, allowing callers to fuse `o_proj` with downstream projections.
+    pub fn core_forward_over(
         &self,
         x: &Tensor,
         rope: (&Tensor, &Tensor),
         context: &mut Context,
         layer: usize,
         coords: AttentionCoords<'_>,
-    ) -> Result<Partial> {
+    ) -> Result<Tensor> {
         let tokens = x.len();
         let Heads {
             heads,
@@ -225,6 +226,24 @@ impl GatedAttention {
         })?;
         drop((attended, gate, projected));
 
+        Ok(gated)
+    }
+
+    /// The dense `[hidden, local_q_width]` output projection weight, when dense.
+    pub fn output_weight(&self) -> Option<&Tensor> {
+        self.output.dense_weight()
+    }
+
+    /// Attends `x` over `context` using explicit per-call [`AttentionCoords`] overrides.
+    pub fn forward_over(
+        &self,
+        x: &Tensor,
+        rope: (&Tensor, &Tensor),
+        context: &mut Context,
+        layer: usize,
+        coords: AttentionCoords<'_>,
+    ) -> Result<Partial> {
+        let gated = self.core_forward_over(x, rope, context, layer, coords)?;
         self.output.forward(&gated)
     }
 }

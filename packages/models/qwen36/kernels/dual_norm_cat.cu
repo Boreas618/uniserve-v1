@@ -19,6 +19,26 @@
 
 namespace {
 
+// Keep static norm weight preloads pinned above `griddepcontrol.wait` (`ACQBULK`).
+__device__ __forceinline__ void pin_before_wait(uint32_t dep, uint64_t never) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+  asm volatile(
+      "{ .reg .pred a, b; setp.eq.u64 a, %1, 0; setp.eq.u32 b, %0, 1; "
+      "and.pred a, a, b; @a trap; }"
+      :: "r"(dep), "l"(never)
+      : "memory");
+#else
+  (void)dep;
+  (void)never;
+#endif
+}
+
+template <typename U>
+__device__ __forceinline__ const U* launder_ptr(const U* p) {
+  asm volatile("" : "+l"(p));
+  return p;
+}
+
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
   for (int d = 16; d > 0; d >>= 1) {
@@ -149,6 +169,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_c
   const bool prefetch_w = (width == 2048) && ((reinterpret_cast<uintptr_t>(w_ptr) & 15) == 0);
   const uint4 wv = prefetch_w ? reinterpret_cast<const uint4*>(w_ptr)[tid]
                               : make_uint4(0u, 0u, 0u, 0u);
+  pin_before_wait(wv.x ^ wv.w, reinterpret_cast<uint64_t>(w_ptr));
 
   // Before `griddepcontrol.wait` this grid reads only model parameters (the norm weights) and
   // writes nothing: `ids` and `right` are produced within the step and become visible only after
@@ -156,6 +177,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_c
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif
+  ids = launder_ptr(ids);
+  right = launder_ptr(right);
 
   const __nv_bfloat16* src_row = nullptr;
   bool valid_src = true;
@@ -192,7 +215,6 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_dual_rms_norm_cat_bf1
   const int32_t half = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
 
-  const __nv_bfloat16* src_row = (half == 0 ? left : right) + static_cast<int64_t>(row) * width;
   const __nv_bfloat16* w_ptr = (half == 0 ? left_weight : right_weight);
   __nv_bfloat16* dst_row = out + static_cast<int64_t>(row) * (static_cast<int64_t>(width) * 2) +
                            static_cast<int64_t>(half) * width;
@@ -201,6 +223,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_dual_rms_norm_cat_bf1
   const bool prefetch_w = (width == 2048) && ((reinterpret_cast<uintptr_t>(w_ptr) & 15) == 0);
   const uint4 wv = prefetch_w ? reinterpret_cast<const uint4*>(w_ptr)[tid]
                               : make_uint4(0u, 0u, 0u, 0u);
+  pin_before_wait(wv.x ^ wv.w, reinterpret_cast<uint64_t>(w_ptr));
 
   // Before `griddepcontrol.wait` this grid reads only model parameters (the norm weights) and
   // writes nothing: `left` and `right` are produced within the step and become visible only after
@@ -208,6 +231,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_dual_rms_norm_cat_bf1
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif
+  left = launder_ptr(left);
+  right = launder_ptr(right);
+  const __nv_bfloat16* src_row = (half == 0 ? left : right) + static_cast<int64_t>(row) * width;
 
   rms_norm_row_bf16(src_row, w_ptr, dst_row, width, eps, centred, true, wv, prefetch_w);
 

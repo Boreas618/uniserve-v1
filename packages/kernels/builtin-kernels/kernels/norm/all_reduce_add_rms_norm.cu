@@ -424,6 +424,14 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
             x_self = poll_self_lamport_u4(uc_slot + rank * kLaneU4 + idx);
         }
     }
+    // When this grid leaves >50% of SMs idle (`gridDim.x <= 64`, e.g. BS=1/8/16), release
+    // downstream PDL kernels immediately after `multimem.st` so they launch onto idle SMs and
+    // prefetch immutable weights during NVSwitch flight + RMSNorm (remaining blocked at their
+    // `griddepcontrol.wait` until every CTA here exits). Larger grids wait until exit to avoid
+    // SM contention during polling.
+    if (gridDim.x <= 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
     const uint4 rv = (active && (!has_src || src_ptr != residual_ptr))
                          ? res_u4[idx]
                          : make_uint4(0u, 0u, 0u, 0u);
@@ -576,8 +584,11 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
                      : "memory");
     }
 
-    // Release downstream kernels via Blackwell PDL once both `out_u4` and `lstate` are issued.
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    // Release downstream kernels via Blackwell PDL once both `out_u4` and `lstate` are issued
+    // (small grids `gridDim.x <= 64` already released dependents right after `multimem.st`).
+    if (gridDim.x > 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
 }
 
 // 2-row pipelined, register-resident zero-barrier 3-ring Multimem Lamport BF16 All-Reduce +

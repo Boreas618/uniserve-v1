@@ -13,6 +13,7 @@ use crate::attention::{AttentionCoords, GatedAttention};
 use crate::config::{Config, LayerType, TextConfig};
 use crate::moe::sparse_moe;
 use crate::mtp::{Drafting, Mtp};
+use crate::route_lin::{self, RouteLin};
 
 /// What one request keeps on the device.
 pub struct Qwen36State {
@@ -57,6 +58,8 @@ pub struct DecoderLayer {
     mixer: Mixer,
     post_attention_layernorm: RmsNorm,
     mlp: SparseMoe,
+    /// Optional pre-folded `out_proj + route_lin + shared_gu` fusion weights for low-M TP4 decode.
+    route_lin: Option<RouteLin>,
     /// The layer's place among the layers of its mixer: its layer of the context it reads.
     ordinal: usize,
 }
@@ -99,6 +102,24 @@ impl DecoderLayer {
             )?),
         };
 
+        let post_attention_layernorm = RmsNorm::centred(
+            weights.at("post_attention_layernorm"),
+            config.hidden_size,
+            eps,
+        )?;
+        let out_proj_weight = match &mixer {
+            Mixer::Attention(attention) => attention.output_weight(),
+            Mixer::Linear(network) => network.out_proj_weight(),
+        };
+        let route_lin = RouteLin::try_open(
+            config,
+            weights.at("mlp"),
+            quantization,
+            mesh,
+            &post_attention_layernorm,
+            out_proj_weight,
+        )?;
+
         Ok(Self {
             input_layernorm: RmsNorm::centred(
                 weights.at("input_layernorm"),
@@ -106,12 +127,9 @@ impl DecoderLayer {
                 eps,
             )?,
             mixer,
-            post_attention_layernorm: RmsNorm::centred(
-                weights.at("post_attention_layernorm"),
-                config.hidden_size,
-                eps,
-            )?,
+            post_attention_layernorm,
             mlp: sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?,
+            route_lin,
             ordinal,
         })
     }
@@ -172,6 +190,47 @@ impl DecoderLayer {
         let stream = residual
             .as_mut()
             .ok_or_else(|| Error::new("the residual stream opens at the first layer"))?;
+
+        // Unconditionally reserve the dedicated symmetric Lamport buffer before checking
+        // `tokens <= route_lin::MAX_TOKENS` so every profile run reserves it before capture.
+        let route_lin_sym = match &self.route_lin {
+            Some(rl) => rl.reserve_symmetric()?,
+            None => None,
+        };
+        let tokens = normalized.len();
+        let out_proj_weight = match &self.mixer {
+            Mixer::Attention(attention) => attention.output_weight(),
+            Mixer::Linear(network) => network.out_proj_weight(),
+        };
+        if let (Some(rl), Some(sym), Some(w_out)) =
+            (&self.route_lin, route_lin_sym, out_proj_weight)
+            && tokens > 0
+            && tokens <= route_lin::MAX_TOKENS
+            && sym.ranks == 4
+            && normalized.dtype() == DType::Bf16
+            && stream.dtype() == DType::Bf16
+        {
+            let z_r = match &self.mixer {
+                Mixer::Attention(attention) => {
+                    attention.core_forward_over(&normalized, rope, context, self.ordinal, coords)?
+                }
+                Mixer::Linear(network) => {
+                    network.core_forward(&normalized, context, self.ordinal)?
+                }
+            };
+            drop(normalized);
+
+            let (normalized, combined) = rl.forward(
+                &z_r,
+                stream,
+                w_out,
+                self.post_attention_layernorm.weight(),
+                self.post_attention_layernorm.eps(),
+                sym,
+            )?;
+            drop(z_r);
+            return self.mlp.forward_projected(&normalized, &combined);
+        }
 
         let mixed = match &self.mixer {
             Mixer::Attention(attention) => {
