@@ -571,6 +571,9 @@ fn open_controllers<'slot>(
 /// claim. A process whose epoch fails or loses a peer exits with status 1 without its orderly
 /// close: a device or a collective may hold every rank.
 pub fn run(launch: EngineArgs) -> Result<()> {
+    // Every media probe of the process holds to the deployment's bound, whichever request asks.
+    crate::package::media::configure_probes(&launch.engine_config.media);
+
     let mut requests = launch
         .requests
         .parse()

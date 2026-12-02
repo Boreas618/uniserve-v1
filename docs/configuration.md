@@ -707,7 +707,7 @@ Condition media of video requests.
 | `max_bytes` | `"256MiB"` | Largest medium, fetched, read or `data:` |
 | `max_request_bytes` | `"256MiB"` | Media one request may carry in total; a video model's request body limit follows it |
 | `probe_timeout` | `"30s"` | Time a demuxer may take to read one audio or video medium's streams |
-| `max_concurrent_probes` | The daemon's available parallelism | Media probed at once across requests |
+| `max_concurrent_probes` | The engine process's available parallelism | Media probed at once across requests |
 
 A reference named by URL is resolved by the leader's daemon while the request's handler waits: a `file://` path below `directory` (its `.` and `..` segments resolved, and a symbolic link that leads out of the directory refused), and an `http(s)://` medium through the `evoserve-download` helper, under the destination, redirect, time and size rules above; the engine reads the `data:` references a request carries itself. A refused reference fails the request with `400` (`invalid_request_error`), naming the reference (`input_references[i]`) and why. Audio and reference videos are probed and decoded by the [media component](#media-component), which a video deployment needs on each of its hosts; images are read in the engine's process ([Image inputs](#image-inputs)).
 
