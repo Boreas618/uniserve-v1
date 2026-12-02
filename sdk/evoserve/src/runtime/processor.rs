@@ -776,4 +776,27 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    /// The deployment's chat options reach a processor as the engine states them, template
+    /// arguments of every JSON shape among them.
+    #[test]
+    fn chat_options_cross_the_boundary_whole() {
+        let options = ChatOptions {
+            template: Some("{{ pad }}".to_owned()),
+            template_kwargs: serde_json::json!({
+                "pad": 2,
+                "enable_thinking": false,
+                "names": ["a", "b"],
+                "nested": {"ratio": 0.5, "none": null},
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            content_format: Some(ContentFormat::OpenAi),
+            reasoning_parser: ReasoningParser::None,
+        };
+
+        let encoded = abi::encode(&options).unwrap();
+        assert_eq!(abi::decode::<ChatOptions>(&encoded).unwrap(), options);
+    }
 }
