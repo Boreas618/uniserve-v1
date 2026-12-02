@@ -250,12 +250,6 @@ pub trait Runner: Forward {
         self.graphs().groups()
     }
 
-    /// Whether the runner holds any superseded page-locked buffers awaiting quiescent boundary
-    /// reclamation. The default holds none.
-    fn has_retired(&self) -> bool {
-        false
-    }
-
     /// Drops superseded page-locked buffers retained by this runner, returning the number of
     /// buffers released. Call only inside a quiescent batch boundary followed by
     /// `platform::reclaim::flush()`. The default holds none.

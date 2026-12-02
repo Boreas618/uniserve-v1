@@ -34,7 +34,7 @@ use testkit::assets::{
     QWEN3_30B_A3B_NVFP4, QWEN3_32B,
 };
 
-use crate::memory::context::{self, state_layers};
+use crate::memory::context::{self, ContextLayout};
 use crate::memory::pool::{Blocks, StepCounts, View, meta_arena};
 
 /// Multiprocessor count of the meta profile fixture's virtual device.
@@ -688,7 +688,7 @@ fn the_qwen3_package_profiles_an_nvfp4_export() {
 fn the_qwen36_package_profiles_its_buckets() {
     let model = model(QWEN3_6_35B_A3B, Some("qwen36"), &TextSplit::WHOLE);
     assert_eq!(context::pages(&model.contexts()), Some(10));
-    assert!(!state_layers(&model.contexts()).is_empty());
+    assert!(model.contexts().iter().any(ContextLayout::is_overwrite));
     assert_rank_profiles("Qwen3.6-35B-A3B", &model, &[], None);
 }
 
