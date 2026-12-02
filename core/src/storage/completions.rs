@@ -1,0 +1,773 @@
+//! [`Completion`] records, encoded and decoded field by field.
+
+// The records' imports and types.
+use super::*;
+
+verus! {
+
+impl Completion {
+    pub(super) fn encode_part_a(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(
+                *self,
+                Self::Done
+                    | Self::Refused {.. }
+                    | Self::Attached {.. }
+                    | Self::Pinned {.. }
+                    | Self::Committed
+                    | Self::Duplicate
+            ),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        push_u64_le(record, id.0);
+        match self {
+            Self::Done => {
+                record.push(0);
+            }
+            Self::Refused { cause } => {
+                record.push(1);
+                record.push(cause_byte(*cause));
+            }
+            Self::Attached { slot } => {
+                record.push(3);
+                push_u32_le(record, *slot);
+            }
+            Self::Pinned { blocks, host } => {
+                record.push(5);
+                push_blocks(record, blocks.as_slice());
+                push_u32_le(record, *host);
+            }
+            Self::Committed => {
+                record.push(6);
+            }
+            Self::Duplicate => {
+                record.push(7);
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn encode_copy(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(*self, Self::Copy {.. }),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        if let Self::Copy {
+            group,
+            keys,
+            from,
+            to,
+            encodings,
+            parts,
+        } = self
+        {
+            let ghost base = record@;
+            let ghost hdr = spec_u64_to_le_bytes(id.0);
+            push_u64_le(record, id.0);
+            let ghost b0 = seq![8u8];
+            record.push(8);
+            proof {
+                assert(record@ == (base + hdr) + b0);
+                lemma_seq_append(base, hdr, b0);
+            }
+            let ghost b1 = b0 + seq![group.0];
+            record.push(group.0);
+            proof {
+                assert(record@ == (base + (hdr + b0)) + seq![group.0]);
+                lemma_seq_append(base, hdr + b0, seq![group.0]);
+                lemma_seq_append(hdr, b0, seq![group.0]);
+            }
+            let ghost b2 = b1 + spec_encode_keys(keys@);
+            push_keys(record, keys.as_slice());
+            proof {
+                lemma_seq_append(base, hdr + b1, spec_encode_keys(keys@));
+                lemma_seq_append(hdr, b1, spec_encode_keys(keys@));
+            }
+            let ghost b3 = b2 + spec_encode_pages(from@);
+            push_pages(record, from.as_slice());
+            proof {
+                lemma_seq_append(base, hdr + b2, spec_encode_pages(from@));
+                lemma_seq_append(hdr, b2, spec_encode_pages(from@));
+            }
+            let ghost b5 = b3 + spec_encode_pages(to@);
+            push_pages(record, to.as_slice());
+            proof {
+                lemma_seq_append(base, hdr + b3, spec_encode_pages(to@));
+                lemma_seq_append(hdr, b3, spec_encode_pages(to@));
+            }
+            let ghost enc_bytes = match *encodings {
+                None => seq![0u8],
+                Some((src, dst)) => seq![1u8] + src@ + dst@,
+            };
+            let ghost before_enc = record@;
+            match encodings {
+                Some((source, destination)) => {
+                    record.push(1);
+                    push_slice(record, source);
+                    push_slice(record, destination);
+                    proof {
+                        assert(record@ =~= before_enc + enc_bytes);
+                    }
+                }
+                None => {
+                    record.push(0);
+                    proof {
+                        assert(record@ =~= before_enc + enc_bytes);
+                    }
+                }
+            }
+            let ghost b6 = b5 + enc_bytes;
+            proof {
+                lemma_seq_append(base, hdr + b5, enc_bytes);
+                lemma_seq_append(hdr, b5, enc_bytes);
+            }
+            let ghost plen = spec_u32_to_le_bytes(parts@.len() as u32);
+            let ghost pbody = spec_u64s_body(parts@);
+            let ghost b7 = b6 + plen;
+            let ghost b8 = b7 + pbody;
+            push_u64s(record, parts.as_slice());
+            proof {
+                lemma_seq_append(base, hdr + b6, plen);
+                lemma_seq_append(hdr, b6, plen);
+                lemma_seq_append(base, hdr + b7, pbody);
+                lemma_seq_append(hdr, b7, pbody);
+                assert(spec_encode_completion(id, *self) == hdr + b8);
+            }
+        }
+    }
+
+    pub(super) fn encode_part_b(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(
+                *self,
+                Self::Copy {.. }
+                    | Self::Cloned
+                    | Self::Loaded
+                    | Self::Stored {.. }
+                    | Self::Saved
+                    | Self::Restored
+                    | Self::Imported {.. }
+            ),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        match self {
+            Self::Copy {.. } => {
+                self.encode_copy(id, record);
+            }
+            Self::Cloned => {
+                push_u64_le(record, id.0);
+                record.push(9);
+            }
+            Self::Loaded => {
+                push_u64_le(record, id.0);
+                record.push(10);
+            }
+            Self::Stored { keys } => {
+                push_u64_le(record, id.0);
+                record.push(11);
+                push_keys(record, keys.as_slice());
+            }
+            Self::Saved => {
+                push_u64_le(record, id.0);
+                record.push(12);
+            }
+            Self::Restored => {
+                push_u64_le(record, id.0);
+                record.push(13);
+            }
+            Self::Imported { pages } => {
+                push_u64_le(record, id.0);
+                record.push(14);
+                push_pages(record, pages.as_slice());
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn encode_part_c(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(
+                *self,
+                Self::Failed
+                    | Self::Evicted {.. }
+                    | Self::Prefetched {.. }
+                    | Self::Listing {.. }
+                    | Self::Resized {.. }
+                    | Self::Replicated {.. }
+            ),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        push_u64_le(record, id.0);
+        match self {
+            Self::Failed => {
+                record.push(15);
+            }
+            Self::Evicted { keys } => {
+                record.push(16);
+                push_keys(record, keys.as_slice());
+            }
+            Self::Prefetched { found } => {
+                record.push(17);
+                push_u32_le(record, *found);
+            }
+            Self::Listing { keys } => {
+                record.push(18);
+                push_listing_entries(record, keys.as_slice());
+            }
+            Self::Resized { bytes } => {
+                record.push(19);
+                push_u64_le(record, *bytes);
+            }
+            Self::Replicated { pages } => {
+                record.push(20);
+                push_pages(record, pages.as_slice());
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
+        requires
+            matches!(
+                *self,
+                Self::Ask {.. } | Self::Place {.. } | Self::Move {.. } | Self::Freed {.. } | Self::Shortage {.. }
+                    | Self::Returned {.. }
+            ),
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        let ghost start = record@;
+        push_u64_le(record, id.0);
+        let ghost base = record@;
+        match self {
+            Self::Ask { question, migrate, demands, held } => {
+                record.push(22);
+                push_u64_le(record, *question);
+                record.push(if *migrate { 1 } else { 0 });
+                push_demands(record, demands.as_slice());
+                push_held(record, held);
+                proof {
+                    assert(record@ =~= base + seq![22u8] + spec_u64_to_le_bytes(*question)
+                        + seq![if *migrate { 1u8 } else { 0u8 }] + spec_encode_demands(demands@)
+                        + spec_encode_held(*held));
+                }
+            }
+            Self::Place { owner, through, blocks } => {
+                record.push(23);
+                push_u64_le(record, owner.0);
+                push_u32_le(record, *through);
+                push_placed_blocks(record, blocks.as_slice());
+                proof {
+                    assert(record@ =~= base + seq![23u8] + spec_u64_to_le_bytes(owner.0)
+                        + spec_u32_to_le_bytes(*through) + spec_encode_placed_blocks(blocks@));
+                }
+            }
+            Self::Move { id: moved, page, to, after } => {
+                record.push(24);
+                push_u64_le(record, *moved);
+                push_page(record, page);
+                push_location(record, to);
+                push_stamps(record, after);
+                proof {
+                    assert(record@ =~= base + seq![24u8] + spec_u64_to_le_bytes(*moved)
+                        + spec_encode_page(*page) + spec_encode_location(*to) + spec_encode_stamps(after@));
+                }
+            }
+            Self::Freed { pages } => {
+                record.push(25);
+                push_pages(record, pages.as_slice());
+            }
+            Self::Shortage { owner } => {
+                record.push(26);
+                push_opt_owner(record, owner);
+            }
+            Self::Returned { owner } => {
+                record.push(27);
+                push_u64_le(record, owner.0);
+            }
+            _ => {}
+        }
+    }
+
+    /// Appends the wire record of this completion of request `id` to `record`.
+    pub fn encode(&self, id: RequestId, record: &mut Vec<u8>)
+        ensures
+            final(record)@ =~= old(record)@ + spec_encode_completion(id, *self),
+    {
+        match self {
+            Self::Done
+            | Self::Refused {.. }
+            | Self::Attached {.. }
+            | Self::Pinned {.. }
+            | Self::Committed
+            | Self::Duplicate => self.encode_part_a(id, record),
+            Self::Copy {.. }
+            | Self::Cloned
+            | Self::Loaded
+            | Self::Stored {.. }
+            | Self::Saved
+            | Self::Restored
+            | Self::Imported {.. } => self.encode_part_b(id, record),
+            Self::Failed
+            | Self::Evicted {.. }
+            | Self::Prefetched {.. }
+            | Self::Listing {.. }
+            | Self::Resized {.. }
+            | Self::Replicated {.. } => self.encode_part_c(id, record),
+            Self::Ask {.. }
+            | Self::Place {.. }
+            | Self::Move {.. }
+            | Self::Freed {.. }
+            | Self::Shortage {.. }
+            | Self::Returned {.. } => self.encode_part_d(id, record),
+        }
+    }
+
+    pub(super) fn decode_tag_a(
+        Ghost(id): Ghost<RequestId>,
+        tag: u8,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+            tag <= 7,
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        match tag {
+            0 => Ok(Self::Done),
+            1 => {
+                let cause = match reader.byte()? {
+                    0 => Cause::Owner,
+                    1 => Cause::Position,
+                    2 => Cause::Key,
+                    3 => Cause::Group,
+                    4 => Cause::Class,
+                    5 => Cause::Size,
+                    6 => Cause::Copy,
+                    7 => Cause::Request,
+                    other => {
+                        return Err(wire_err_u8("a refusal states cause ", other, ""));
+                    }
+                };
+                Ok(Self::Refused { cause })
+            }
+            2 | 4 => Err(wire_err_u8(
+                "completion variant ",
+                tag,
+                " is of no version this build speaks",
+            )),
+            3 => Ok(Self::Attached {
+                slot: reader.word()?,
+            }),
+            5 => {
+                let blocks = read_blocks(reader)?;
+                let host = reader.word()?;
+                Ok(Self::Pinned { blocks, host })
+            }
+            6 => Ok(Self::Committed),
+            _ => Ok(Self::Duplicate),
+        }
+    }
+
+    pub(super) fn read_opt_encodings(
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Option<([u8; 32], [u8; 32])>, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(None) => old(reader).rem() =~= seq![0u8] + final(reader).rem(),
+                Ok(Some((src, dst))) => old(reader).rem()
+                    =~= (seq![1u8] + src@ + dst@) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        if reader.flag()? {
+            let src = reader.digest()?;
+            let dst = reader.digest()?;
+            proof {
+                assert(old(reader).rem() =~= (seq![1u8] + src@ + dst@) + reader.rem());
+            }
+            Ok(Some((src, dst)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn decode_copy(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![8u8] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![8u8];
+        let ghost r0 = reader.rem();
+        let group = GroupId(reader.byte()?);
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + seq![group.0];
+        proof {
+            lemma_seq_step(b0, seq![group.0], r1, r0);
+        }
+        let keys = reader.keys()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_encode_keys(keys@);
+        proof {
+            lemma_seq_step(b1, spec_encode_keys(keys@), r2, r1);
+        }
+        let from = reader.pages()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + spec_encode_pages(from@);
+        proof {
+            lemma_seq_step(b2, spec_encode_pages(from@), r3, r2);
+        }
+        let to = reader.pages()?;
+        let ghost r5 = reader.rem();
+        let ghost b5 = b3 + spec_encode_pages(to@);
+        proof {
+            lemma_seq_step(b3, spec_encode_pages(to@), r5, r3);
+        }
+        let encodings = Self::read_opt_encodings(reader)?;
+        let ghost r6 = reader.rem();
+        let ghost enc_bytes = match encodings {
+            None => seq![0u8],
+            Some((src, dst)) => seq![1u8] + src@ + dst@,
+        };
+        let ghost b6 = b5 + enc_bytes;
+        proof {
+            lemma_seq_step(b5, enc_bytes, r6, r5);
+        }
+        let parts = read_u64s(reader)?;
+        let ghost r7 = reader.rem();
+        let ghost plen = spec_u32_to_le_bytes(parts@.len() as u32);
+        let ghost pbody = spec_u64s_body(parts@);
+        let ghost b8 = b6 + plen + pbody;
+        let comp = Self::Copy {
+            group,
+            keys,
+            from,
+            to,
+            encodings,
+            parts,
+        };
+        proof {
+            lemma_seq_step2(b6, plen, pbody, r7, r6);
+            assert(b0 + r0 == b8 + r7);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b8);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b8, r7, b8 + r7);
+        }
+        Ok(comp)
+    }
+
+    pub(super) fn decode_tag_b(
+        Ghost(id): Ghost<RequestId>,
+        tag: u8,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+            8 <= tag && tag <= 14,
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        match tag {
+            8 => Self::decode_copy(Ghost(id), reader),
+            9 => Ok(Self::Cloned),
+            10 => Ok(Self::Loaded),
+            11 => Ok(Self::Stored {
+                keys: reader.keys()?,
+            }),
+            12 => Ok(Self::Saved),
+            13 => Ok(Self::Restored),
+            _ => Ok(Self::Imported {
+                pages: reader.pages()?,
+            }),
+        }
+    }
+
+    pub(super) fn decode_tag_c(
+        Ghost(id): Ghost<RequestId>,
+        tag: u8,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+            15 <= tag && tag <= 21,
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        match tag {
+            15 => Ok(Self::Failed),
+            16 => Ok(Self::Evicted {
+                keys: reader.keys()?,
+            }),
+            17 => Ok(Self::Prefetched {
+                found: reader.word()?,
+            }),
+            18 => Ok(Self::Listing {
+                keys: read_listing_entries(reader)?,
+            }),
+            19 => Ok(Self::Resized {
+                bytes: reader.long()?,
+            }),
+            20 => Ok(Self::Replicated {
+                pages: reader.pages()?,
+            }),
+            _ => Err(wire_err("completion variant 21 is of no version this build speaks")),
+        }
+    }
+
+    pub(super) fn decode_ask(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![22u8] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![22u8];
+        let ghost r0 = reader.rem();
+        let question = reader.long()?;
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u64_to_le_bytes(question);
+        proof {
+            lemma_seq_step(b0, spec_u64_to_le_bytes(question), r1, r0);
+        }
+        let migrate = reader.flag()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + seq![if migrate { 1u8 } else { 0u8 }];
+        proof {
+            lemma_seq_step(b1, seq![if migrate { 1u8 } else { 0u8 }], r2, r1);
+        }
+        let demands = reader.demands()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + spec_encode_demands(demands@);
+        proof {
+            lemma_seq_step(b2, spec_encode_demands(demands@), r3, r2);
+        }
+        let held = reader.held()?;
+        let ghost r4 = reader.rem();
+        let ghost b4 = b3 + spec_encode_held(held);
+        let comp = Self::Ask { question, migrate, demands, held };
+        proof {
+            lemma_seq_step(b3, spec_encode_held(held), r4, r3);
+            assert(b0 + r0 == b4 + r4);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b4);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b4, r4, b4 + r4);
+        }
+        Ok(comp)
+    }
+
+    pub(super) fn decode_place(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![23u8] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![23u8];
+        let ghost r0 = reader.rem();
+        let owner = OwnerId(reader.long()?);
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u64_to_le_bytes(owner.0);
+        proof {
+            lemma_seq_step(b0, spec_u64_to_le_bytes(owner.0), r1, r0);
+        }
+        let through = reader.word()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_u32_to_le_bytes(through);
+        proof {
+            lemma_seq_step(b1, spec_u32_to_le_bytes(through), r2, r1);
+        }
+        let blocks = reader.placed_blocks()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + spec_encode_placed_blocks(blocks@);
+        let comp = Self::Place { owner, through, blocks };
+        proof {
+            lemma_seq_step(b2, spec_encode_placed_blocks(blocks@), r3, r2);
+            assert(b0 + r0 == b3 + r3);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b3);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b3, r3, b3 + r3);
+        }
+        Ok(comp)
+    }
+
+    pub(super) fn decode_move(
+        Ghost(id): Ghost<RequestId>,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![24u8] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        let ghost b0 = seq![24u8];
+        let ghost r0 = reader.rem();
+        let moved = reader.long()?;
+        let ghost r1 = reader.rem();
+        let ghost b1 = b0 + spec_u64_to_le_bytes(moved);
+        proof {
+            lemma_seq_step(b0, spec_u64_to_le_bytes(moved), r1, r0);
+        }
+        let page = reader.page()?;
+        let ghost r2 = reader.rem();
+        let ghost b2 = b1 + spec_encode_page(page);
+        proof {
+            lemma_seq_step(b1, spec_encode_page(page), r2, r1);
+        }
+        let to = reader.location()?;
+        let ghost r3 = reader.rem();
+        let ghost b3 = b2 + spec_encode_location(to);
+        proof {
+            lemma_seq_step(b2, spec_encode_location(to), r3, r2);
+        }
+        let after = reader.stamps()?;
+        let ghost r4 = reader.rem();
+        let ghost b4 = b3 + spec_encode_stamps(after@);
+        let comp = Self::Move { id: moved, page, to, after };
+        proof {
+            lemma_seq_step(b3, spec_encode_stamps(after@), r4, r3);
+            assert(b0 + r0 == b4 + r4);
+            assert(spec_encode_completion(id, comp) == spec_u64_to_le_bytes(id.0) + b4);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b0, r0, b0 + r0);
+            lemma_seq_step(spec_u64_to_le_bytes(id.0), b4, r4, b4 + r4);
+        }
+        Ok(comp)
+    }
+
+    /// Decodes completion variants 22 through 27 after the record's identity and tag.
+    ///
+    /// Every variant of three or more fields is decoded by its own function whose proof chains
+    /// [`lemma_seq_step`] over the fields read so far: proving such a variant's re-encoding
+    /// inline leaves the solver to rediscover the concatenation's associativity through
+    /// extensional sequence reasoning, and with several such variants sharing one query that
+    /// search grows large enough for its cost to vary with the queries the solver ran before it.
+    pub(super) fn decode_tag_d(
+        Ghost(id): Ghost<RequestId>,
+        tag: u8,
+        reader: &mut Reader<'_>,
+    ) -> (res: Result<Self, WireError>)
+        requires
+            old(reader).wf(),
+            22 <= tag && tag <= 27,
+        ensures
+            final(reader).wf(),
+            final(reader).buf == old(reader).buf,
+            match res {
+                Ok(comp) => spec_u64_to_le_bytes(id.0) + seq![tag] + old(reader).rem()
+                    =~= spec_encode_completion(id, comp) + final(reader).rem(),
+                Err(_) => true,
+            },
+    {
+        match tag {
+            22 => Self::decode_ask(Ghost(id), reader),
+            23 => Self::decode_place(Ghost(id), reader),
+            24 => Self::decode_move(Ghost(id), reader),
+            25 => Ok(Self::Freed {
+                pages: reader.pages()?,
+            }),
+            26 => Ok(Self::Shortage {
+                owner: reader.opt_owner()?,
+            }),
+            _ => Ok(Self::Returned {
+                owner: OwnerId(reader.long()?),
+            }),
+        }
+    }
+
+    /// Reads a completion and the number of the request it responds to from a wire record.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WireError`] when the record is malformed or of another version.
+    pub fn decode(record: &[u8]) -> (res: Result<(RequestId, Self), WireError>)
+        ensures
+            match res {
+                Ok((id, comp)) => record@ =~= spec_encode_completion(id, comp),
+                Err(_) => true,
+            },
+    {
+        let mut reader = Reader::new(record);
+        let id = RequestId(reader.long()?);
+        let tag = reader.byte()?;
+        let completion = if tag <= 7 {
+            Self::decode_tag_a(Ghost(id), tag, &mut reader)?
+        } else if tag <= 14 {
+            Self::decode_tag_b(Ghost(id), tag, &mut reader)?
+        } else if tag <= 21 {
+            Self::decode_tag_c(Ghost(id), tag, &mut reader)?
+        } else if tag <= 27 {
+            Self::decode_tag_d(Ghost(id), tag, &mut reader)?
+        } else {
+            return Err(wire_err_u8(
+                "completion variant ",
+                tag,
+                " is of no version this build speaks (16)",
+            ));
+        };
+        reader.end()?;
+        proof {
+            assert(record@ =~= spec_encode_completion(id, completion));
+        }
+        Ok((id, completion))
+    }
+}
+
+} // verus!
