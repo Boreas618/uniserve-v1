@@ -127,6 +127,18 @@ pub struct Move {
     pub to: Location,
 }
 
+/// A page size whose free places the base asks about ([`Allocator::room`]): pages of `bytes`
+/// at alignment `align` in arena `arena`, counted up to `enough`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Room {
+    pub arena: u32,
+    pub bytes: u64,
+    pub align: u64,
+    /// The count past which the base reads no difference: an allocator may stop counting there
+    /// and answer `enough`.
+    pub enough: u64,
+}
+
 /// Where every page lies. A deployment registers one ([`crate::register::allocator`]) at the key
 /// `allocator`; the built-in packages register `slab` there.
 ///
@@ -146,6 +158,17 @@ pub trait Allocator {
     /// for them again); and every step with none unplaced, the moves the allocator wants on its
     /// own, such as a cold page to the host or a tier, or a host page back to a device.
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move>;
+
+    /// After every step, once the cache runs near full: for each size of `sizes`, how many more
+    /// pages of it `allocate` would place now without a move, at most its `enough`. The base
+    /// keeps that many free ahead of the steps in flight by evicting cached blocks no request
+    /// holds, so that a step's pages find room on their first `allocate`; the answer must not
+    /// count a place `allocate` would refuse. An allocator that does not answer (the default, a
+    /// reply of another length) leaves the base to count the arena's free bytes instead.
+    fn room(&mut self, sizes: &[Room]) -> Vec<u64> {
+        let _ = sizes;
+        Vec::new()
+    }
 }
 
 /// Every arena of the host, by its number.
