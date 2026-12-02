@@ -6,6 +6,7 @@ use evoserve::compute::Started;
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
+use layers::step::{VERIFY, greedy, next_step};
 
 use crate::attention::{Attention, Layout, Lent, MARK, PLANE_FIELDS, PLANES, Rope};
 use crate::config::Config;
@@ -380,16 +381,11 @@ impl Model for DeepseekV41 {
         }
     }
 
-    /// The prompt positions no step was issued for, as one prompt step; once every prompt
-    /// position is issued, a verification of the token the request continues from and the
-    /// drafter's proposals after it, or a decode of that token alone without a drafter. The
-    /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
+    /// The prompt positions no step was issued for, then a verification of the DSpark
+    /// drafter's proposals, or a decode without a drafter ([`next_step`]).
     fn next(&self, request: &Request) -> Option<Forward> {
-        match (request.unissued(), &self.dspark) {
-            (0, Some(dspark)) => Some(Forward::new("verify", dspark.drafts() as u32 + 1)),
-            (0, None) => Some(Forward::new("forward", 1)),
-            (left, _) => Some(Forward::new("forward", left)),
-        }
+        let drafts = self.dspark.as_ref().map(Dspark::drafts);
+        Some(next_step(request, drafts))
     }
 
     fn forward(&self, batch: &mut Batch<DeepseekV41State>) -> Result<Outputs> {
@@ -604,7 +600,7 @@ impl Model for DeepseekV41 {
                 self.norm.forward(&x)?
             }
         };
-        let chosen = if sampling.shape().len() == 2 && sampling.width() == 0 {
+        let chosen = if greedy(sampling) {
             self.head.greedy_argmax(&normalized, logits_rows)?
         } else {
             let logits = self.head.forward(&normalized, logits_rows)?;
@@ -616,7 +612,7 @@ impl Model for DeepseekV41 {
         let Some(dspark) = &self.dspark else {
             return Ok(Outputs::tokens(chosen).hidden(normalized));
         };
-        let is_verify = batch.function() == "verify";
+        let is_verify = batch.function() == VERIFY;
         let parents = batch.parents;
         let draws = batch.draws;
         let drafter_ctx =
