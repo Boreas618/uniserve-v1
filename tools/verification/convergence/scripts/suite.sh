@@ -37,6 +37,7 @@ MC_Epoch RetireEarly Holding|Faithful
 MC_Epoch ShrinkHeld Holding|Faithful
 MC_Epoch KeepPublishes Faithful
 MC_Epoch Rebind Holding|Faithful|KeptEpoch
+MC_Epoch LendReleased Holding|Faithful
 MC_Replicas RoleFlush Holding|Faithful|RoleOnly
 MC_Unproven ReclaimUnproven Holding|Faithful
 MC_Lease ExpireEarly Holding|Faithful
@@ -69,6 +70,7 @@ MC_Generation ReleaseAtSwitch HeldGraphs
 MC_Epoch RetireEarly Faithful
 MC_Epoch ShrinkHeld Faithful
 MC_Epoch Rebind Faithful
+MC_Epoch LendReleased Faithful
 MC_Replicas RoleFlush Faithful
 MC_Lease ExpireEarly Faithful
 MC_Handover ReclaimRunning Holding
@@ -77,7 +79,7 @@ MC_Handover ReclaimRunning Holding
 # configuration and the witnesses it must violate.
 witnesses="
 MC_Generation NoCommit NoRollback NoNewBatch NoRunAfterRollback
-MC_Epoch NoCommit NoRollback NoGrow NoKeepRead NoTargetRequest
+MC_Epoch NoCommit NoRollback NoGrow NoKeepRead NoLend NoTargetRequest
 MC_Shared NoCommit NoRollback NoSharedPage NoRelaunch
 MC_Replicas NoCommit NoRoleSwitch NoBystanderAfterCommit
 MC_Program NoCommit NoRollback NoAbandon NoDeclinedCommit

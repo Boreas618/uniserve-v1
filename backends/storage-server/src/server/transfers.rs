@@ -93,9 +93,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ::storage::protocol::{
-    Allocation, ContextBytes, ErrorKind, Event, Exposed, Extent, FabricExport, Link, LinkBandwidth,
-    LinkEnd, Move, Priority, Region, Registration, Response, Role, STAGING_BYTES, Sharing, Span,
-    TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
+    Allocation, ContextBytes, EndBandwidth, ErrorKind, Event, Exposed, Extent, FabricExport, Link,
+    LinkBandwidth, LinkEnd, Move, Priority, Region, Registration, Response, Role, STAGING_BYTES,
+    Sharing, Span, TaskListing, TaskStatus, TaskTotal, Throttle, TransferListing,
 };
 
 use super::exposures::{self, Bytes, Exposures, RegisteredOutcome, UnexposeOutcome};
@@ -139,6 +139,12 @@ pub(super) enum Owner {
     /// The buffer pool task the server numbered `number`: a transfer
     /// between worker groups ([`crate::sessions`]).
     Pool { number: u64 },
+    /// The server's timing of a task's fixed cost ([`Server::time_task`]): a copy of one page
+    /// between the two host storages `storages`, handed to the Transfer Server at `started`.
+    Timing {
+        started: std::time::Instant,
+        storages: (StorageId, StorageId),
+    },
 }
 
 /// A buffer pool transfer held while the Transfer Server starts up after server launch or exec.
@@ -163,6 +169,13 @@ pub(super) struct Transfers {
     /// What it measured: every link of this host when it started, and the
     /// links from other hosts it timed since.
     links: Vec<LinkBandwidth>,
+    /// What each end of this host sustains over all of its links at once.
+    ends: Vec<EndBandwidth>,
+    /// The fixed cost of one task, in nanoseconds, as the server timed it once the connected
+    /// Transfer Server reported its links ([`Server::time_task`]).
+    task_ns: Option<u64>,
+    /// Whether the connected Transfer Server's task cost was timed, or is being timed.
+    timed: bool,
     contexts: Vec<ContextBytes>,
     /// Whether the connected Transfer Server has reported its initial [`Request::Measured`].
     measured: bool,
@@ -233,6 +246,9 @@ impl Transfers {
             next_session: 1,
             given: BTreeSet::new(),
             links: Vec::new(),
+            ends: Vec::new(),
+            task_ns: None,
+            timed: false,
             contexts: Vec::new(),
             measured: false,
             pending_pool_transfers: Vec::new(),
@@ -434,7 +450,11 @@ impl Server {
         use ::storage::protocol::Request;
 
         match request {
-            Request::Measured { links, contexts } => {
+            Request::Measured {
+                links,
+                ends,
+                contexts,
+            } => {
                 self.transfers.measured = true;
                 // A later report adds links from other hosts as copies
                 // timed them; the latest measurement of a link stands.
@@ -444,6 +464,23 @@ impl Server {
                         Some(entry) => entry.clone_from(measured),
                         None => known.push(measured.clone()),
                     }
+                }
+                let known = &mut self.transfers.ends;
+                for measured in ends {
+                    match known.iter_mut().find(|entry| entry.end == measured.end) {
+                        Some(entry) => entry.clone_from(measured),
+                        None => known.push(measured.clone()),
+                    }
+                }
+                // The links within the host arrive once a Transfer Server connected: time one
+                // task through it, over host storage, which every calibration states.
+                let host = Link {
+                    source: LinkEnd::Host,
+                    destination: LinkEnd::Host,
+                };
+                if !self.transfers.timed && links.iter().any(|measured| measured.link == host) {
+                    self.transfers.timed = true;
+                    self.time_task();
                 }
                 // A Transfer Server that runs by no calibration measured its contexts when it
                 // started: every later one is given them, so none measures again.
@@ -1075,6 +1112,113 @@ impl Server {
         Ok(())
     }
 
+    /// Time a task's fixed cost through the connected Transfer Server: a copy of one page
+    /// between two host storages the server creates for it, outside the ledger, from its
+    /// hand-off to the Transfer Server until the server handles the end it reports
+    /// ([`Server::task_timed`]). The copy itself takes microseconds; the rest is what every task
+    /// pays once however many links it copies over: its hand-off, its links' copy threads
+    /// starting, and its end's report. A copy manifest adds it to its copies' makespan
+    /// (`storage::manifest::Request::task_ns`).
+    pub(super) fn time_task(&mut self) {
+        let Some(transfer_server) = self.transfers.client else {
+            return;
+        };
+        let page = rustix::param::page_size() as u64;
+        let mut storages = Vec::with_capacity(2);
+        for _ in 0..2 {
+            match crate::memory::shared_memory("evoserve-task-timing", page, None, false) {
+                Ok((descriptor, _)) => {
+                    let storage = self.next_part;
+                    self.next_part += 1;
+                    self.storages.insert(
+                        storage,
+                        super::ledger::Backing {
+                            record: ::storage::protocol::StorageRecord {
+                                location: ::storage::protocol::Location::Host { numa_node: None },
+                                bytes: page,
+                                segment: None,
+                                fabric: None,
+                            },
+                            descriptor,
+                        },
+                    );
+                    storages.push(storage);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "no host storage to time a task by: its cost is unknown");
+                    for storage in storages {
+                        self.storages.remove(&storage);
+                    }
+                    return;
+                }
+            }
+        }
+        let (source, target) = (storages[0], storages[1]);
+        let mapping = |storage: StorageId, writable: bool| Mapping {
+            allocation: Allocation::Storage { storage },
+            end: LinkEnd::Host,
+            bytes: page,
+            attachment: Some(Attachment::Storage(storage)),
+            writable,
+        };
+        let (from, to) = (mapping(source, false), mapping(target, true));
+        let moves = vec![Move {
+            source: from.allocation.clone(),
+            source_offset: 0,
+            destination: to.allocation.clone(),
+            destination_offset: 0,
+            bytes: page,
+            rows: 1,
+            source_pitch: page,
+            destination_pitch: page,
+        }];
+        let touches = vec![
+            (from.allocation.clone(), 0, page),
+            (to.allocation.clone(), 0, page),
+        ];
+        self.give(transfer_server, from.allocation.clone(), &from);
+        self.give(transfer_server, to.allocation.clone(), &to);
+        let task = Task {
+            owner: Owner::Timing {
+                started: std::time::Instant::now(),
+                storages: (source, target),
+            },
+            deployment: String::new(),
+            update: None,
+            priority: Priority::Request,
+            bytes: page,
+            copied: 0,
+            cancelled: false,
+            lost: None,
+            touches,
+        };
+        self.forward_task(transfer_server, task, moves);
+    }
+
+    /// The task timing a task's cost ended: its cost is the time since its hand-off, when it
+    /// completed, and its storages are released.
+    pub(super) fn task_timed(
+        &mut self,
+        started: std::time::Instant,
+        storages: (StorageId, StorageId),
+        status: &TaskStatus,
+    ) {
+        if *status == TaskStatus::Complete {
+            let cost = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            tracing::info!(
+                microseconds = cost / 1000,
+                "timed a transfer task's fixed cost"
+            );
+            self.transfers.task_ns = Some(cost);
+        } else {
+            tracing::warn!(?status, "the task timing a task's cost did not complete");
+        }
+        for storage in [storages.0, storages.1] {
+            self.storages.remove(&storage);
+            self.allocation_released(Allocation::Storage { storage });
+        }
+    }
+
     /// Numbers `task`, keeps it, and hands its moves to the Transfer Server, whose client is
     /// `transfer_server`, once the request being handled gets its response. Returns its number.
     fn forward_task(&mut self, transfer_server: ClientId, task: Task, moves: Vec<Move>) -> u64 {
@@ -1384,6 +1528,9 @@ impl Server {
         self.transfers.unsent.clear();
         self.transfers.releasing.clear();
         self.transfers.links.clear();
+        self.transfers.ends.clear();
+        self.transfers.task_ns = None;
+        self.transfers.timed = false;
         self.transfers.contexts.clear();
         self.transfers.measured = false;
         self.transfers.sessions.clear();
@@ -1417,6 +1564,7 @@ impl Server {
                     Owner::Move { .. } => "move".to_owned(),
                     Owner::Derive { .. } => "derive".to_owned(),
                     Owner::Pool { .. } => "pool".to_owned(),
+                    Owner::Timing { .. } => "timing".to_owned(),
                 };
                 let value = serde_json::json!({
                     "owner": owner,
@@ -1662,6 +1810,8 @@ impl Server {
         Some(TransferListing {
             pid: client.pid,
             links: self.transfers.links.clone(),
+            ends: self.transfers.ends.clone(),
+            task_ns: self.transfers.task_ns,
             contexts: self.transfers.contexts.clone(),
             tasks: self
                 .transfers

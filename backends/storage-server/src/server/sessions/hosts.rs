@@ -32,10 +32,10 @@ use std::io;
 use std::os::fd::{AsFd as _, OwnedFd};
 use std::time::{Duration, Instant};
 
+use evoserve::kv::Transport;
 use storage::client::Wait;
 use storage::protocol::{Priority, Region, Request, Response, Role, Span, TaskStatus};
 use storage::{Client, Error, Result};
-use evoserve::kv::Transport;
 
 use super::Pages;
 use super::polling::{Notice, Notifier};

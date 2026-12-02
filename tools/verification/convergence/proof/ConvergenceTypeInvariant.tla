@@ -163,7 +163,7 @@ LEMMA EndRequestsOK ==
   ASSUME NEW env, ReqOK(env.req), "req" \in DOMAIN env, NEW l
   PROVE  /\ ReqOK(EndRequests(env, l).req)
          /\ KeepsEpochs(env.req, EndRequests(env, l).req)
-  <1> DEFINE qs == {q \in Requests : env.req[q].st = "running" /\ env.req[q].engine = l}
+  <1> DEFINE qs == {q \in Requests : env.req[q].st \in {"running", "lent"} /\ env.req[q].engine = l}
              R2 == [q \in Requests |-> IF q \in qs THEN [env.req[q] EXCEPT !.st = "done"] ELSE env.req[q]]
   <1>1. EndRequests(env, l).req = R2
     BY DEF EndRequests
@@ -339,36 +339,43 @@ LEMMA TypeInvInit == Init => TypeInv
 (* An arrival makes a request that is not under way run.                   *)
 LEMMA ArriveShape ==
   ASSUME NEW q, NEW r, Arrive(q, r)
-  PROVE  /\ req[q].st \in {"idle", "migrating"}
+  PROVE  /\ req[q].st \in {"idle", "migrating", "lent"}
          /\ \E e2, l2, h2, k2, b2, w2 :
               req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e2, engine |-> l2,
                                          host |-> h2, page |-> k2, keep |-> b2, was |-> w2]]
   \* The request arrives at the replica's routed epoch or, with a part share, the epoch beside it.
   <1>0. PICK e : ArriveAt(q, r, e)
     BY DEF Arrive
-  <1> DEFINE keep == req[q].st = "migrating" /\ ~d.u.recompute
+  <1> DEFINE x == req[q]
+             lent == x.st = "lent"
+             keep == x.st \in {"migrating", "lent"} /\ ~d.u.recompute
+             back == IF lent THEN [pages EXCEPT ![x.host][x.page].holder = 0] ELSE pages
              New(l, h, k, b, wa) == [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e, engine |-> l,
                                                         host |-> h, page |-> k, keep |-> b, was |-> wa]]
-  <1>1. req[q].st \in {"idle", "migrating"}
+  <1>1. req[q].st \in {"idle", "migrating", "lent"}
     BY <1>0 DEF ArriveAt
   <1>2. PICK l \in EnginesOf(r, e) :
           LET h == Info[l].host
-              was == req[q].epoch
+              was == x.epoch
           IN /\ eng[l].life = "serving" /\ h \in DOMAIN pages
              /\ late' = (late \/ l \in RolledTargets)
              /\ IF keep
                 THEN \E k \in Free(h, e) :
-                       /\ misread' = (misread \/ \E c \in Cached(h, Content(was)) : pages[h][c].content # Content(was))
-                       /\ pages' = [pages EXCEPT ![h][k].holder = q, ![h][k].content = Mixed, ![h][k].key = None]
+                       /\ misread' = (misread \/ IF lent
+                                                 THEN pages[x.host][x.page].holder # q
+                                                      \/ pages[x.host][x.page].content # Written(x)
+                                                 ELSE \E c \in Cached(h, Content(was)) :
+                                                        pages[h][c].content # Content(was))
+                       /\ pages' = [back EXCEPT ![h][k].holder = q, ![h][k].content = Mixed, ![h][k].key = None]
                        /\ req' = New(l, h, k, TRUE, was)
                 ELSE \/ \E k \in Cached(h, Content(e)) :
                           /\ e \in pages[h][k].owners
                           /\ misread' = (misread \/ pages[h][k].content # Content(e))
-                          /\ pages' = [pages EXCEPT ![h][k].holder = q]
+                          /\ pages' = [back EXCEPT ![h][k].holder = q]
                           /\ req' = New(l, h, k, FALSE, was)
                      \/ \E k \in Free(h, e) :
                           /\ UNCHANGED misread
-                          /\ pages' = [pages EXCEPT ![h][k].holder = q, ![h][k].content = Content(e), ![h][k].key = None]
+                          /\ pages' = [back EXCEPT ![h][k].holder = q, ![h][k].content = Content(e), ![h][k].key = None]
                           /\ req' = New(l, h, k, FALSE, was)
     BY <1>0 DEF ArriveAt
   <1>3. \E k, b : req' = New(l, Info[l].host, k, b, req[q].epoch)
@@ -599,16 +606,18 @@ LEMMA TypeInvNext == TypeInv /\ [Next]_vars => TypeInv'
       BY <2>4, <1>0 DEF SwitchBucket, Batch, engineVars, effectVars, blockVars
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4
-  <1>11. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
-    <2> SUFFICES ASSUME NEW q \in Requests, \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
+  <1>11. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q)
+                                  \/ \E r \in Replicas : Arrive(q, r)
+    <2> SUFFICES ASSUME NEW q \in Requests,
+                        \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q) \/ \E r \in Replicas : Arrive(q, r)
                  PROVE  TypeInv'
       BY <1>11
     <2>1. CASE Decode(q)
       BY <2>1, <1>0 DEF Decode, engineVars, effectVars
     <2>2. CASE Finish(q)
       BY <2>2, <1>0 DEF Finish, engineVars, effectVars, ReqOK
-    <2>3. CASE Migrate(q)
-      BY <2>3, <1>0 DEF Migrate, engineVars, effectVars, ReqOK
+    <2>3. CASE Migrate(q) \/ LendEnds(q)
+      BY <2>3, <1>0 DEF Migrate, LendEnds, engineVars, effectVars, ReqOK
     <2>4. CASE \E r \in Replicas : Arrive(q, r)
       <3>0. PICK r \in Replicas : Arrive(q, r)
         BY <2>4
@@ -684,21 +693,25 @@ LEMMA StepKeptEpoch ==
   <1>5. CASE \E w \in Worlds : \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)
                                \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
     BY <1>5, <1>a DEF SwitchWhole, SwitchEnds, GoesBack, SwitchBucket, Batch, blockVars
-  <1>6. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
-    <2> SUFFICES ASSUME NEW q \in Requests, \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
+  <1>6. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q)
+                                 \/ \E r \in Replicas : Arrive(q, r)
+    <2> SUFFICES ASSUME NEW q \in Requests,
+                        \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q) \/ \E r \in Replicas : Arrive(q, r)
                  PROVE  KeepsEpochs(req, req')
       BY <1>6
     <2>1. CASE Decode(q)
       BY <2>1, <1>a DEF Decode
-    <2>2. CASE Finish(q) \/ Migrate(q)
-      <3>1. req' = [req EXCEPT ![q].st = "done"] \/ req' = [req EXCEPT ![q].st = "migrating"]
-        BY <2>2 DEF Finish, Migrate
+    <2>2. CASE Finish(q) \/ Migrate(q) \/ LendEnds(q)
+      <3>1. \/ req' = [req EXCEPT ![q].st = "done"]
+            \/ req' = [req EXCEPT ![q].st = "migrating"]
+            \/ req' = [req EXCEPT ![q].st = "lent"]
+        BY <2>2 DEF Finish, Migrate, LendEnds
       <3> QED
         BY <3>1, <1>0 DEF KeepsEpochs, ReqOK, ReqFields
     <2>3. CASE \E r \in Replicas : Arrive(q, r)
       <3>0. PICK r \in Replicas : Arrive(q, r)
         BY <2>3
-      <3>1. req[q].st \in {"idle", "migrating"}
+      <3>1. req[q].st \in {"idle", "migrating", "lent"}
         BY <3>0, ArriveShape
       <3>2. PICK e2, l2, h2, k2, b2, w2 :
               req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e2, engine |-> l2,
