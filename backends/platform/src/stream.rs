@@ -1,6 +1,6 @@
 //! Streams, capture status and host functions.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::device::DevicePtr;
@@ -759,15 +759,9 @@ impl Drop for EventHandle {
 /// outlive the stream that recorded it.
 ///
 /// Queries, waits and drop do not change the calling thread's context.
-///
-/// A thread that hands a record to another thread announces it first
-/// ([`Event::queue_record`]): the work the record will capture is not issued
-/// yet, so the event is not complete until that record is made.
 pub struct Event {
     flags: EventFlags,
     current: Mutex<Option<Arc<EventHandle>>>,
-    /// Records announced and not yet made.
-    queued: AtomicUsize,
     /// The memory trace's number of the most recent record's point (0 for none, and in an
     /// untraced process): what a wait or an observation of this event names.
     point: AtomicU64,
@@ -778,16 +772,8 @@ impl Event {
         Self {
             flags,
             current: Mutex::new(None),
-            queued: AtomicUsize::new(0),
             point: AtomicU64::new(0),
         }
-    }
-
-    /// Announce one record of this event that another thread will make.
-    /// Until [`Self::record`] makes it, [`Self::query`] reports the event
-    /// incomplete, whatever its earlier records captured.
-    pub fn queue_record(&self) {
-        self.queued.fetch_add(1, Ordering::AcqRel);
     }
 
     pub fn flags(&self) -> EventFlags {
@@ -809,16 +795,8 @@ impl Event {
         flags
     }
 
-    /// Captures the work queued on `stream` so far. This is the oldest
-    /// announced record, if one is.
+    /// Captures the work queued on `stream` so far.
     pub fn record(&self, stream: &Stream) -> Result<()> {
-        // An unannounced record leaves the count at zero.
-        let _ = self
-            .queued
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |queued| {
-                queued.checked_sub(1)
-            });
-
         let driver = driver()?;
         let record_flags = if self.flags.external && stream.capture_status()? != CaptureStatus::None
         {
@@ -864,12 +842,8 @@ impl Event {
     }
 
     /// Whether all work captured by the most recent record has completed.
-    /// An event that was never recorded is complete, and an event with an
-    /// announced record still to make is not. Device faults are errors.
+    /// An event that was never recorded is complete. Device faults are errors.
     pub fn query(&self) -> Result<bool> {
-        if self.queued.load(Ordering::Acquire) > 0 {
-            return Ok(false);
-        }
         // The point read before the query: a later record is observed by a later query.
         let point = self.point.load(Ordering::Acquire);
         let Some(handle) = self.current() else {
@@ -932,14 +906,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_event_with_an_announced_record_is_not_complete() -> Result<()> {
+    fn an_event_never_recorded_is_complete() -> Result<()> {
         let event = Event::new(EventFlags::default());
-        // Never recorded: nothing to wait for.
         assert!(event.query()?);
-
-        // A record passed to another thread captures work not issued yet.
-        event.queue_record();
-        assert!(!event.query()?);
         Ok(())
     }
 
