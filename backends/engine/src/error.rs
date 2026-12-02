@@ -2,8 +2,8 @@
 //!
 //! Lower layers (`parallel`, `profiling`, `memory`, `runner`) fail with [`Error`] and coordinate
 //! asynchronous host work through [`Completion`] and [`Status`] without depending on the worker
-//! thread (`crate::worker`). `crate::worker` re-exports [`Error`], [`Result`], [`Status`], and
-//! [`Settled`] at their established public paths; `crate::runner` re-exports [`RunnerId`].
+//! thread (`crate::worker`). `crate::worker` re-exports [`Error`], [`Result`] and [`Status`] at
+//! their public paths; `crate::runner` re-exports [`RunnerId`].
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -152,18 +152,6 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl From<tensor::Error> for Error {
     fn from(error: tensor::Error) -> Self {
         Self::Nn(nn::Error::from(error))
-    }
-}
-
-/// A completion that already has its status: the second status is not recorded.
-#[derive(Debug, thiserror::Error)]
-#[error("operation has already completed")]
-pub struct Settled;
-
-/// A second result of a completion that already has one is the worker's state error.
-impl From<Settled> for Error {
-    fn from(_: Settled) -> Self {
-        Self::State("operation has already completed")
     }
 }
 

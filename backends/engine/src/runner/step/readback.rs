@@ -90,12 +90,6 @@ impl Readback {
         }
     }
 
-    /// Whether any superseded page-locked turn buffers are retained awaiting quiescent boundary
-    /// reclamation.
-    pub(crate) fn has_retired(&self) -> bool {
-        !self.retired.is_empty()
-    }
-
     /// Drops superseded page-locked turn buffers retained from earlier growths, returning the
     /// number of buffers released.
     ///
