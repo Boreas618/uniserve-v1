@@ -332,13 +332,6 @@ proof fn lemma_absorb_exact_block(h: Seq<u32>, buf: Seq<u8>, total: u64, chunk: 
     ;
 }
 
-proof fn lemma_wrapping_add_assoc(a: u64, b: u64, c: u64)
-    ensures
-        a.wrapping_add(b).wrapping_add(c) == a.wrapping_add(b.wrapping_add(c)),
-{
-    assert(a.wrapping_add(b).wrapping_add(c) == a.wrapping_add(b.wrapping_add(c))) by (bit_vector);
-}
-
 /// Streaming SHA-256 hasher.
 #[derive(Clone, Debug)]
 pub struct Sha256 {
