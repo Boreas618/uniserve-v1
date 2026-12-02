@@ -65,7 +65,7 @@ pub enum Location {
 ///
 /// A call names a demand for every page of every request it places (an admission of a long
 /// prompt names thousands), so a demand's message holds only what an allocator reads: its
-/// request crosses the module boundary as its identifier alone ([`request_id`]).
+/// request crosses the module boundary as its identifier alone (`request_id`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Demand {
     /// The request whose context grows, or whose page the copy duplicates: the view of the

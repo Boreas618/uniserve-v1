@@ -197,7 +197,7 @@ pub struct MoeConfig {
     /// Shard routed experts across the deployment's expert workers, across
     /// schedulers of one rank each, or otherwise over the tensor-parallel
     /// ranks of each scheduler's worker group, each rank holding whole
-    /// experts ([`EngineConfig::expert_union`]).
+    /// experts ([`EngineConfig::expert_union`](crate::config::EngineConfig::expert_union)).
     #[reload(epoch)]
     pub expert_parallel: bool,
     /// The rows per rank of the middle capture class of an expert union's steps: a step in which
@@ -342,13 +342,13 @@ impl Default for PeakMemory {
 /// (`cuda_graph_config`), the candidates every sampling graph computes for a scored row
 /// (`max_logprobs`), the drafts a verification holds at most
 /// (`speculative_config.num_draft_tokens`), the rule by which it accepts them
-/// (`rejection_sample_method`, `synthetic_acceptance_length`), which the model reads when it
-/// opens, the drafter released as a checkpoint of its own (`speculative_config.model`,
-/// `model_dir`), and the deployment's and built-in packages, whose model, kernels and probes the
-/// graphs launch ([`EngineConfig::graph_options`]). A generation whose buckets, candidates,
-/// drafts, acceptance rule or drafter differ from the serving one's opens its model and captures
-/// every graph again ([`GraphOptions::reshapes`]); one whose packages alone differ keeps the
-/// shapes and captures again the graphs whose launches its model changes.
+/// (`rejection_sample_method`, `synthetic_acceptance_length`), which the model reads when it opens,
+/// the drafter released as a checkpoint of its own (`speculative_config.model`, `model_dir`), and
+/// the deployment's and built-in packages, whose model, kernels and probes the graphs launch
+/// ([`EngineConfig::graph_options`](crate::config::EngineConfig::graph_options)). A generation
+/// whose buckets, candidates, drafts, acceptance rule or drafter differ from the serving one's
+/// opens its model and captures every graph again ([`GraphOptions::reshapes`]); one whose packages
+/// alone differ keeps the shapes and captures again the graphs whose launches its model changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GraphOptions {
     pub cuda_graph: CudaGraphConfig,
@@ -373,12 +373,14 @@ pub struct GraphOptions {
     /// a leader sends its engines name a directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drafter: Option<String>,
-    /// The deployment's root package the model computes with ([`EngineConfig::package`]):
-    /// another source builds another module, which computes another forward and whose probes
-    /// may attach to other kernels, so every graph is captured again.
+    /// The deployment's root package the model computes with
+    /// ([`EngineConfig::package`](crate::config::EngineConfig::package)): another source builds
+    /// another module, which computes another forward and whose probes may attach to other kernels,
+    /// so every graph is captured again.
     #[serde(default)]
     pub package: Option<Package>,
-    /// The built-in packages the model computes with ([`EngineConfig::builtins`]).
+    /// The built-in packages the model computes with
+    /// ([`EngineConfig::builtins`](crate::config::EngineConfig::builtins)).
     #[serde(default)]
     pub builtins: Package,
 }
@@ -525,8 +527,9 @@ impl TryFrom<crate::common::GraphOptions> for GraphOptions {
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
     /// Time a job of a rank's worker may stay in flight before it is reported `Stalled`, which
-    /// fails the epoch: its worker group is replaced, and an update on trial rolls back. Every
-    /// main process's watchdog takes a change at its engine's next step values ([`Tuning`]).
+    /// fails the epoch: its worker group is replaced, and an update on trial rolls back. Every main
+    /// process's watchdog takes a change at its engine's next step values
+    /// ([`Tuning`](crate::config::Tuning)).
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub watchdog_timeout: Duration,
@@ -545,12 +548,13 @@ pub struct WorkerConfig {
     /// once it compiled and loaded the generation's modules (at least ten seconds), before the
     /// sandbox is replaced and the update abandoned, and time a peer main process waits for the
     /// generation's modules the scheduler node stages. A change bounds the next preparation
-    /// ([`Tuning`]).
+    /// ([`Tuning`](crate::config::Tuning)).
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub compare_timeout: Duration,
     /// The bounds the engine's resident shadow sandbox judges a kernel generation by
-    /// (`worker_config.shadow`). A change judges the next preparation ([`Tuning`]).
+    /// (`worker_config.shadow`). A change judges the next preparation
+    /// ([`Tuning`](crate::config::Tuning)).
     #[reload(fields)]
     pub shadow: ShadowBounds,
     /// Keep a standby beside every worker group: it maps the group's
@@ -580,7 +584,8 @@ pub struct WorkerConfig {
     pub standby_storage: StandbyStorage,
     /// How often each main process states its metrics and each scheduler its statistics to the
     /// daemon, each report covering the period since the last ([`DEFAULT_REPORT_PERIOD`] unless
-    /// stated). A change takes effect with the engine's next step values ([`Tuning`]).
+    /// stated). A change takes effect with the engine's next step values
+    /// ([`Tuning`](crate::config::Tuning)).
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub report_period: Duration,

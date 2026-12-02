@@ -435,8 +435,7 @@ message EngineCommand {
     Route route = 36;
     // Respond to one batch of the events a subscription reads
     // (`HandledBytes.subscription`) through the engine-hosted wasm `Handler`
-    // that accepted it; responded with `FormattedEvents`. Sent on a connection
-    // whose agreed version is `proto::SUBSCRIPTIONS` or later.
+    // that accepted it; responded with `FormattedEvents`.
     Notify notify = 37;
     // NAME-PENDING: `fetch_response`.
     // Answer the `Fetch` a `HandleBytes`' handler reported with the next rows
@@ -669,8 +668,7 @@ message ComputeTask {
   optional uint32 prefill_slot = 6;
   optional uint32 decode_slot = 7;
   // The response's further choices, after the first, in index order, each one engine request:
-  // a completion of several prompts or samples. Sent on a connection whose agreed version is
-  // `proto::CHOICES` or later.
+  // a completion of several prompts or samples.
   repeated ComputeChoice choices = 8;
   // Where the response is delivered when the handler named a place other than the request's
   // connection (`evoserve::request::Request::reply_to`): the daemon answers the request's
@@ -828,8 +826,7 @@ message HandledBytes {
   // Set when the handler accepted a subscription to the observation store's
   // events: `response` is the head of its response, and the daemon notifies
   // the subscription of each batch of events appended from then on
-  // (`Notify`). Sent on a connection whose agreed version is
-  // `proto::SUBSCRIPTIONS` or later.
+  // (`Notify`).
   optional Subscription subscription = 6;
   // Set when the handler asked for an operation on a background request's
   // record (`evoserve::request::Action::{Video, Retrieve, List, Cancel,

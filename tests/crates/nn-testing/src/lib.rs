@@ -9,7 +9,7 @@
 //! - [`forward`]: meta tensors and forwards recorded under a meta context.
 //! - [`text`]: what a causal language model's forward is lent: its batch, its state, and the
 //!   model itself, loaded as execution loads it.
-//! - [`values`]: CPU tensors of stated values, their elements, and comparisons of them.
+//! - [`values`](mod@values): CPU tensors of stated values, their elements, and comparisons of them.
 //! - [`weights`]: CPU weights a test binds a model's layers to.
 //!
 //! Every helper fails the calling test with a message naming what failed: a checkpoint that

@@ -914,8 +914,8 @@ pub struct EngineArgs {
     /// The epoch's other main processes and where this one meets them, when the epoch's worker
     /// group has ranks on several hosts; `None` when this process holds every rank.
     pub world: Option<World>,
-    /// How this process, started as a standby ([`Self::standby`]), keeps the device storage of its
-    /// graph pools while it parks: the daemon resolves `worker_config.standby_storage` for the
+    /// How this process, started as a standby ([`Self::predecessor`]), keeps the device storage of
+    /// its graph pools while it parks: the daemon resolves `worker_config.standby_storage` for the
     /// failure domain, so it states `resident` or `suspended` and never `auto`.
     pub standby_storage: StandbyStorage,
     /// The number of the deployment's ranks, every worker group's on every host: this process's

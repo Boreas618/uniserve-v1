@@ -25,9 +25,8 @@ pub struct StorageRecord {
     /// Server's device allocation): a multiple of the device's allocation granularity for
     /// device storage.
     pub bytes: u64,
-    /// The KV cache segment the storage is part of, which its GPU's quota
-    /// reserves as that segment ([`Item::CacheSegment`]); `None` for any other
-    /// storage.
+    /// The KV cache segment the storage is part of, which its GPU's quota reserves as that segment
+    /// ([`Item::CacheSegment`](crate::quota::Item::CacheSegment)); `None` for any other storage.
     pub segment: Option<Segment>,
     /// The fabric handle the server's Transfer Server exported when it created
     /// the device storage on a GPU of an NVLink fabric (multi-node NVLink):
@@ -105,9 +104,9 @@ pub struct TensorRecord {
     pub access: Sharing,
 }
 
-/// What the pages of a pool the connector maps are (a rank's part of a
-/// buffer pool's host region, [`Event::Pool`]): their byte layout, the kv
-/// heads a page holds and its bytes.
+/// What the pages of a pool the connector maps are (a rank's part of a buffer pool's host region,
+/// [`Event::Pool`](crate::protocol::Event::Pool)): their byte layout, the kv heads a page holds and
+/// its bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PageShape {
     /// The digest of a page's byte layout, computed by the worker: the page

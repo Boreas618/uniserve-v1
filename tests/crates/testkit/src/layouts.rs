@@ -121,7 +121,9 @@ fn parsed(text: &str, engine_host: &str) -> Vec<WorkerGroupConfig> {
     WorkerGroupConfig::parse_file(text, engine_host).unwrap()
 }
 
-/// [`FASTH3_ULYSSES4X2_TWO_HOST`], whose leader is `engine_host`.
+/// FastH3 in two replicas, one per host, whose leader is `engine_host`: each host's four ranks
+/// encode prompts four-way tensor parallel in its `text` replica and denoise four-way Ulysses
+/// parallel in its `flow` replica, so no request's work crosses the hosts.
 pub fn fasth3_ulysses4x2_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     parsed(FASTH3_ULYSSES4X2_TWO_HOST, engine_host)
 }
