@@ -1479,7 +1479,8 @@ fn a_verification_after_a_commit_is_judged_against_the_committed_generation() {
                 Ok(ShadowRequest::Discard { .. }) => {
                     write_frame(&mut sandbox_end, &ShadowFrame::Ack).unwrap();
                 }
-                Ok(ShadowRequest::Grant { .. } | ShadowRequest::Hold) => {}
+                Ok(ShadowRequest::Grant { .. } | ShadowRequest::Hold | ShadowRequest::Diagnose) => {
+                }
                 Ok(ShadowRequest::Verify { generation, .. }) => {
                     judged.push((generation, baseline));
                     let outcome = VerifyOutcome {
@@ -1529,6 +1530,66 @@ fn a_verification_after_a_commit_is_judged_against_the_committed_generation() {
     drop(sandbox);
 
     assert_eq!(sandbox_side.join().unwrap(), vec![(3, 2)]);
+}
+
+/// A sandbox whose probe forwards send no frame within the forward bound fails the
+/// verification with the bound it missed and where its ranks stood, as its reader thread
+/// answered the engine's diagnosis before the kill.
+#[test]
+fn a_silent_sandbox_is_diagnosed_before_it_is_killed() {
+    let (engine_end, mut sandbox_end) = UnixStream::pair().unwrap();
+    let sandbox = served_sandbox(engine_end);
+    let options = service::lock(&sandbox.spec).serving.clone();
+
+    let stalled = progress::Standing {
+        rank: 1,
+        phase: "computing the probe suite".to_owned(),
+        for_ms: 12_000,
+        step: Some("probe step 4 (decode)".to_owned()),
+        module: Some("model.layers.3.mlp".to_owned()),
+        operator: Some("all_reduce".to_owned()),
+    };
+    let sandbox_side = std::thread::spawn(move || {
+        loop {
+            match read_frame::<ShadowRequest>(&mut sandbox_end) {
+                // The forwards begin, and no frame of theirs follows.
+                Ok(ShadowRequest::Verify { .. }) => {
+                    write_frame(&mut sandbox_end, &ShadowFrame::Executing).unwrap();
+                }
+                Ok(ShadowRequest::Diagnose) => {
+                    let answer = ShadowFrame::Diagnosis(vec![stalled.clone()]);
+                    write_frame(&mut sandbox_end, &answer).unwrap();
+                }
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    });
+
+    let error = sandbox
+        .verify(
+            3,
+            (options.clone(), options),
+            (ShadowBounds::default(), MIN_FORWARD_TIMEOUT),
+        )
+        .unwrap_err();
+    let report = format!("{error:#}");
+    assert!(
+        report.contains(&format!(
+            "no frame within {}s",
+            MIN_FORWARD_TIMEOUT.as_secs()
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains(
+            "rank 1: computing the probe suite for 12000 ms, probe step 4 (decode), in \
+             model.layers.3.mlp, last launched all_reduce"
+        ),
+        "{report}"
+    );
+    drop(sandbox);
+    sandbox_side.join().unwrap();
 }
 
 #[test]
