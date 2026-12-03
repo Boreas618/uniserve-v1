@@ -189,12 +189,19 @@
 //!   - E1–E4 (`RoleOnly`, `SwitchMovesNoBlock`, `KeptEpoch`, `OneAtATime`).
 
 
+mod effects;
+mod helpers;
 mod spec;
 #[cfg(test)]
 mod tests;
 mod transitions;
 mod types;
 
+// The helpers' public items are specification items, erased outside Verus.
+#[cfg(any(test, feature = "verification"))]
+pub use effects::replayed;
+#[cfg(verus_keep_ghost)]
+pub use helpers::*;
 pub use spec::*;
 #[cfg(verus_keep_ghost)]
 pub use transitions::*;
