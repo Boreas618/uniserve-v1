@@ -1,6 +1,6 @@
-//! A worker group's workers against recorded completions, batches and stamped requests, without
-//! a device, in every interleaving the recording allows: the worker's half of L5 of the buffer
-//! pool's design.
+//! A worker group's workers against recorded completions, batches and stamped requests, without a
+//! device, in every interleaving the recording allows: the worker's half of the buffer pool's
+//! control-plane obligations.
 //!
 //! ## The group
 //!
@@ -19,16 +19,16 @@
 //!
 //! ## The recordings
 //!
-//! A recording is what a scheduler hands the group's [`Route`]: completions with the requests
-//! they respond (`map`), requests to apply and stamp (`stamp`), batches (`submit`), and the buffer
+//! A recording is what a scheduler hands the group's [`Route`]: completions with the requests they
+//! respond (`map`), requests to apply and stamp (`stamp`), batches (`submit`), and the buffer
 //! pool's responses to the `Finish` of the copies the batches ran. Each event waits for what the
-//! buffer pool's order and the scheduler's knowledge make it wait for: the completions of
-//! unstamped requests arrive in the order the requests were submitted; a request names only
-//! entries its owner holds, so a `Commit` follows the completion that gave its block, and in some
-//! recordings a batch that wrote it; the response to a copy's `Finish` arrives once `completed`
-//! reached the batch that ran the copy. A completion that gives an owner entries is dropped when
-//! the owner's `Detach` or `Lend` was passed before it (§9, obligation 1); a copy's completion
-//! is still passed, so the copy runs and ends.
+//! buffer pool's order and the scheduler's knowledge make it wait for: the completions of unstamped
+//! requests arrive in the order the requests were submitted; a request names only entries its owner
+//! holds, so a `Commit` follows the completion that gave its block, and in some recordings a batch
+//! that wrote it; the response to a copy's `Finish` arrives once `completed` reached the batch that
+//! ran the copy. A completion that gives an owner entries is dropped when the owner's `Detach` or
+//! `Lend` was passed before it (the first obligation below); a copy's completion is still passed,
+//! so the copy runs and ends.
 //!
 //! ## The interleavings
 //!
@@ -43,8 +43,9 @@
 //!
 //! ## What is asserted after every step
 //!
-//! The four obligations of the control plane (§9; the assumptions A1 to A4 of §17), with what every
-//! rank must hold derived from the requests and their completions by §11:
+//! The four obligations of the control plane (the buffer pool's assumptions A1 to A4 of
+//! `tools/verification/README.md`), with what every rank must hold derived from the requests and
+//! their completions:
 //!
 //! 1. At every batch on every rank, the tables and the device table the runner wrote from their
 //!    changes hold exactly the pages the completions passed before the batch gave, at the positions
@@ -696,9 +697,9 @@ fn interleavings(recording: &[Event]) -> Vec<Vec<Step>> {
 
 // ---- What every rank must hold ----
 
-/// What every rank's tables must hold after the jobs passed so far, by §11: each completion's
-/// blocks at the positions its request named, writable when the block is the owner's private one,
-/// until a stamped request takes them away or a `Commit` seals them.
+/// What every rank's tables must hold after the jobs passed so far: each completion's blocks at the
+/// positions its request named, writable when the block is the owner's private one, until a stamped
+/// request takes them away or a `Commit` seals them.
 #[derive(Default)]
 struct Expected {
     /// The slot each owner's entries are kept under.

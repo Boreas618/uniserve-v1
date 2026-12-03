@@ -184,11 +184,11 @@ impl Capacity {
     }
 
     /// Whether `batch`, a batch of `function` being formed, still fits a bucket the workers
-    /// captured with one more call (SD §7.1, "Rows of a batch"): its rows stay within
-    /// `max(1, min(largest rows, slots))`, the largest rows over the buckets of the function. A
-    /// function no bucket names runs one call per batch. A host stage's bucket bounds nothing,
-    /// since the stage serves however many calls arrive one after another. The batch's tokens
-    /// are bounded by the step's token budget, which is within the widest bucket.
+    /// captured with one more call: its rows stay within `max(1, min(largest rows, slots))`, the
+    /// largest rows over the buckets of the function. A function no bucket names runs one call per
+    /// batch. A host stage's bucket bounds nothing, since the stage serves however many calls
+    /// arrive one after another. The batch's tokens are bounded by the step's token budget, which
+    /// is within the widest bucket.
     pub fn holds(&self, batch: &Batch, function: &str) -> bool {
         if self.is_encoder(function) {
             return true;

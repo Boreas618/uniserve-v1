@@ -192,12 +192,12 @@ pub(crate) fn by_host(
     hosts
 }
 
-/// Grows the engine's regions into the memory its GPUs' quotas hold now (the architecture documentation
-/// §3.7, `Promote { grow }`, `ResizeCache { Grow }`): the ranks of each region of the KV planes
-/// create as many of the segments they gave back as their quotas and devices have room for, the
-/// head grants them, and every scheduler resizes its regions to the units the session states of
-/// them ([`grow_regions`]), which each reaches as far as its space's free ranges go. Returns each
-/// region's number with the units it reached.
+/// Grows the engine's regions into the memory its GPUs' quotas hold now (`Promote { grow }`,
+/// `ResizeCache { Grow }`): the ranks of each region of the KV planes create as many of the
+/// segments they gave back as their quotas and devices have room for, the head grants them, and
+/// every scheduler resizes its regions to the units the session states of them ([`grow_regions`]),
+/// which each reaches as far as its space's free ranges go. Returns each region's number with the
+/// units it reached.
 ///
 /// The regions grow in rounds, each creating at most twice the segments per region of the round
 /// before, from one, and resizing the schedulers' regions after it, until a round creates none.
