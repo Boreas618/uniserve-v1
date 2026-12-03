@@ -479,7 +479,6 @@ impl<'s> Answer<'s> for Vec<Pick<'s, Request>> {
     }
 }
 
-// NAME-PENDING: `options`.
 /// The options that serve, as a schedule reads them.
 pub fn options() -> Options {
     match crate::abi::decode(&base::queue_options()) {
