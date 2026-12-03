@@ -3212,6 +3212,46 @@ impl MainProcess {
         // one would otherwise grant and grow into the segments this release withdraws.
         let parts = self.segment_parts().ok();
         let room_control = self.completed.0.clone();
+        // Runs `job`, a change of the KV cache's segments the preparation needs, on the
+        // operations thread, and waits for it (`Completed::MakeRoom`).
+        let yield_room = move |job: Box<dyn FnOnce() -> Result<()> + Send>| -> Result<()> {
+            let (reply, replied) = crossbeam_channel::bounded(1);
+            room_control
+                .send(Completed::MakeRoom {
+                    generation,
+                    job,
+                    reply,
+                })
+                .map_err(|_| anyhow::anyhow!("the control thread ended before making room"))?;
+            replied
+                .recv()
+                .map_err(|_| anyhow::anyhow!("the engine ended before making room"))?
+        };
+        // Once the generation's storages are allocated, what they grew the epoch's processes by
+        // on each GPU is charged in its quota before the generation is stated prepared, the KV
+        // cache giving back the room for it ([`operations::charge_process`]); a growth the cache
+        // cannot make room for fails the preparation, and its discard releases it.
+        let charge_parts = parts.clone();
+        let charge_room = yield_room.clone();
+        let charge = move || -> Result<()> {
+            let Some((schedulers, head, binding)) = &charge_parts else {
+                return Ok(());
+            };
+            let grown: Vec<_> = binding
+                .process_use()?
+                .into_iter()
+                .filter(|process| process.growth() > 0)
+                .collect();
+            if grown.is_empty() {
+                return Ok(());
+            }
+
+            let (schedulers, head, binding) =
+                (schedulers.clone(), Arc::clone(head), Arc::clone(binding));
+            charge_room(Box::new(move || {
+                operations::charge_process(&schedulers, &head, &binding, &grown, bound)
+            }))
+        };
         let room_workers = workers.clone();
         let mut options = shaped.as_ref().and_then(|(options, _)| options.clone());
         let stated = options.as_ref().map(|options| options.stated.clone());
@@ -3239,20 +3279,9 @@ impl MainProcess {
             tracing::info!(?rooms, "the KV cache gives room to a generation's graphs");
             let (schedulers, head, binding) =
                 (schedulers.clone(), Arc::clone(head), Arc::clone(binding));
-            let job = Box::new(move || {
+            yield_room(Box::new(move || {
                 operations::make_room(&schedulers, &head, &binding, (0, &lacking), true, bound)
-            });
-            let (reply, replied) = crossbeam_channel::bounded(1);
-            room_control
-                .send(Completed::MakeRoom {
-                    generation,
-                    job,
-                    reply,
-                })
-                .map_err(|_| anyhow::anyhow!("the control thread ended before making room"))?;
-            replied
-                .recv()
-                .map_err(|_| anyhow::anyhow!("the engine ended before making room"))?
+            }))
         };
         let mut shaped = shaped.map(|(_, shaped)| shaped);
         self.work(Box::new(move || {
@@ -3313,6 +3342,7 @@ impl MainProcess {
                     .context("building the generation's device slices")?;
                 let numerics = crate::modules::numerics((&builtins, package.as_ref()), &slices);
                 generation::ready_first(route.as_ref(), &workers, generation)?;
+                charge().context("charging what the preparation grew the process by")?;
                 let prepared = Prepared {
                     schedule,
                     shaped,
@@ -3685,7 +3715,7 @@ impl MainProcess {
     }
 
     /// Discards `generation`, prepared or being prepared, on the operations thread, and grows the
-    /// KV cache back into the room its preparation took, if it took any.
+    /// KV cache back into the room its preparation took and its reclaim gives back.
     fn discard(&mut self, generation: u64) {
         self.prepared = None;
         if let Some(sandbox) = &self.shadow {
@@ -4022,16 +4052,17 @@ impl MainProcess {
         }));
     }
 
-    /// Grows the KV cache back into the segments it gave a generation update's graphs, once the
-    /// update committed, rolled back or was discarded and one generation's graphs remain; the
-    /// grow waits as any grow does while the engine cannot apply it ([`Self::grow`]).
+    /// Grows the KV cache back into the segments it gave a generation update, once the update
+    /// committed, rolled back or was discarded and one generation's graphs remain, and into what
+    /// the update's reclaim gave back of the processes' reservations, which fall to what the
+    /// processes measure once the superseded storages are released
+    /// (`WeightBinding::settle_process`): every update's end grows, whether or not the update
+    /// took segments. The grow waits as any grow does while the engine cannot apply it
+    /// ([`Self::grow`]).
     fn grow_after_update(&mut self) {
-        if self
-            .update_yielded
-            .swap(false, std::sync::atomic::Ordering::AcqRel)
-        {
-            self.grow();
-        }
+        self.update_yielded
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.grow();
     }
 
     /// A switch back to `kept` ended.
