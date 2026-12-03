@@ -937,7 +937,7 @@ fn slice_set(device: &Device) -> Result<()> {
         .sum_all()?
         .to_vec0::<f32>()?;
     assert_eq!(diff, 0.);
-    // This used to create a deadlock rather than returning an actual error.
+    // Setting a slice of a tensor from that same tensor is an error, not a deadlock.
     assert!(cache.slice_set(&cache, 0, 0).is_err());
     Ok(())
 }

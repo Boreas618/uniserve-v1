@@ -750,6 +750,11 @@ pub enum Output {
     /// The request's media, `length` bytes of `content_type`, which the base writes as the
     /// response's body after the bytes the handler responds with.
     Media { content_type: String, length: u64 },
+    /// A streamed response whose head left produced nothing for `server_config.stream_keep_alive`
+    /// (a long prefill, a slow step): the handler responds with what keeps its connection alive
+    /// through the proxies between it and its client (an event stream's comment line), or with
+    /// nothing. It comes alone, and the response continues after it.
+    Idle,
 }
 
 /// The record the base keeps of a background request, a video generation: what OpenAI's video

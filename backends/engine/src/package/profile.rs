@@ -34,7 +34,7 @@ use testkit::assets::{
     QWEN3_30B_A3B_NVFP4, QWEN3_32B,
 };
 
-use crate::memory::context::{self, state_layers};
+use crate::memory::context::{self, ContextLayout};
 use crate::memory::pool::{Blocks, StepCounts, View, meta_arena};
 
 /// Multiprocessor count of the meta profile fixture's virtual device.
@@ -688,7 +688,7 @@ fn the_qwen3_package_profiles_an_nvfp4_export() {
 fn the_qwen36_package_profiles_its_buckets() {
     let model = model(QWEN3_6_35B_A3B, Some("qwen36"), &TextSplit::WHOLE);
     assert_eq!(context::pages(&model.contexts()), Some(10));
-    assert!(!state_layers(&model.contexts()).is_empty());
+    assert!(model.contexts().iter().any(ContextLayout::is_overwrite));
     assert_rank_profiles("Qwen3.6-35B-A3B", &model, &[], None);
 }
 
@@ -933,16 +933,21 @@ fn deployment_checkpoint_with(root: &str, drafter: Option<&Path>) -> nn::Checkpo
         .unwrap_or_else(|error| panic!("{directory}: {error}"))
 }
 
-/// The DeepSeek-V4.1 package loads and profiles on every rank of the tensor split of four its
-/// deployment serves: its target context, one layer of every plane of its compact layout, is
-/// kept in the arena's pages.
+/// The DeepSeek-V4.1 package loads and profiles on every rank of the tensor splits of four and
+/// eight it is served in: its target context, one layer of every plane of its compact layout, is
+/// kept in the arena's pages. At four each rank holds every routed expert's quarter width; at
+/// eight, whose eighth of the 2,304-wide experts is no whole tile, each rank holds 48 of the 384
+/// experts whole.
 #[test]
 #[ignore = "reads the checkpoint the deployment tests/deployments/deepseek-v41 names and builds a \
             package for wasm32"]
 fn the_deepseek_v41_package_profiles_every_tensor_rank() {
-    for rank in 0..4 {
-        let what = format!("DeepSeek-V4.1, tensor rank {rank} of 4");
-        let split = tensor_rank(4, rank);
+    let ranks = [4, 8]
+        .into_iter()
+        .flat_map(|ranks| (0..ranks).map(move |rank| (ranks, rank)));
+    for (ranks, rank) in ranks {
+        let what = format!("DeepSeek-V4.1, tensor rank {rank} of {ranks}");
+        let split = tensor_rank(ranks, rank);
         let package = loaded_from(
             deployment_checkpoint("deepseek-v41"),
             Some("deepseek-v41"),
@@ -1136,14 +1141,13 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
 }
 
 /// The Ergo package with its DSpark drafter (`Amazon-FMR/Ergo-dspark`, composed as the drafter
-/// component) drafting 8 sampled drafts a step that block verification judges, the deployment
-/// step 4 of the model-support plan serves, loads and profiles on one rank holding the whole
-/// model and on every rank of its tensor split of eight: its prompt and decode steps, which
-/// draft, and its verification, which judges the drafts by the slots' draft distributions and
-/// drafts again. It declares the draft cache beside its two contexts; a rank opened for
-/// greedy drafts under the standard rule profiles too, and so does every rank of the timing
-/// version, sampled drafts under the synthetic rule at 7 tokens a verification, which keeps no
-/// distributions and draws each draft on the ranks' vocabulary shards.
+/// component) drafting 8 sampled drafts a step that block verification judges, which serves, loads
+/// and profiles on one rank holding the whole model and on every rank of its tensor split of eight:
+/// its prompt and decode steps, which draft, and its verification, which judges the drafts by the
+/// slots' draft distributions and drafts again. It declares the draft cache beside its two
+/// contexts; a rank opened for greedy drafts under the standard rule profiles too, and so does
+/// every rank of the timing version, sampled drafts under the synthetic rule at 7 tokens a
+/// verification, which keeps no distributions and draws each draft on the ranks' vocabulary shards.
 #[test]
 #[ignore = "reads the checkpoints the deployment tests/deployments/ergo and its drafter name and \
             builds a package for wasm32"]

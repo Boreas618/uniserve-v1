@@ -1,9 +1,8 @@
-//! Limits (SD §8.1): what bounds a request's admission and a step's work (SD §3.2, §3.4, §3.5,
-//! §7.1). The waiting queue's bound; the running requests the scheduler admits, and the slots a
-//! group holds for them; the calls and the tokens one step charges; the pages a step must have
-//! placed before it launches; the batches a group holds in flight; the consumer's window of
-//! events, which stops a request whose consumer is slow and still lets its terminal through; and
-//! the step values a `Tune` changes in place.
+//! Limits: what bounds a request's admission and a step's work. The waiting queue's bound; the
+//! running requests the scheduler admits, and the slots a group holds for them; the calls and the
+//! tokens one step charges; the pages a step must have placed before it launches; the batches a
+//! group holds in flight; the consumer's window of events, which stops a request whose consumer is
+//! slow and still lets its terminal through; and the step values a `Tune` changes in place.
 //!
 //! The window's numbers: 64 events per request, and a reserve of 2 for the terminal. Every event a
 //! request is sent takes one credit, its `Scheduled` included, and a request's next step is
@@ -75,9 +74,8 @@ fn written(harness: &Harness, id: RequestId) -> Vec<i32> {
         .collect()
 }
 
-/// The waiting queue's bound counts the requests that wait, not those that run, and a request
-/// that leaves the queue makes room for one more (SD §3.2 `queue_full`: `waiting.len() >=
-/// max_queued_requests`; §7.2 "Rejection messages").
+/// The waiting queue's bound counts the requests that wait, not those that run, and a request that
+/// leaves the queue makes room for one more.
 #[test]
 fn the_queue_bound_counts_the_waiting_requests_and_frees_as_they_are_admitted() {
     let mut harness = Deployment::tokens().slots(1).max_queued(2).build();
@@ -110,9 +108,8 @@ fn the_queue_bound_counts_the_waiting_requests_and_frees_as_they_are_admitted() 
     }
 }
 
-/// No more requests run at once than the groups hold slots for: `max_running_requests` is the
-/// slots of the deployment (SD §7.1 "Limits resolved at construction"), and an admission waits
-/// while that many run (SD §3.5 `admit`).
+/// No more requests run at once than the groups hold slots for: `max_running_requests` is the slots
+/// of the deployment, and an admission waits while that many run.
 #[test]
 fn no_more_requests_run_at_once_than_the_groups_hold_slots_for() {
     let mut harness = Deployment::tokens().slots(2).build();
@@ -136,8 +133,7 @@ fn no_more_requests_run_at_once_than_the_groups_hold_slots_for() {
 }
 
 /// A step charges at most `max_batch` calls over all its batches, and a batch holds at most the
-/// rows of the largest bucket (SD §3.4 `charge`: the step's budget of calls; §7.1 "Rows of a
-/// batch").
+/// rows of the largest bucket.
 #[test]
 fn a_step_charges_at_most_max_batch_calls() {
     let mut harness = Deployment::tokens().batch(2, 64).build();
@@ -163,9 +159,8 @@ fn a_step_charges_at_most_max_batch_calls() {
     }
 }
 
-/// A step charges at most `max_num_batched_tokens` tokens over all its batches: a prefill chunk
-/// is cut to the tokens the step has left, and its prompt's next chunk continues it (SD §3.4
-/// `charge`; §7.1 "A prefill chunk": `min(prompt left, chunk limit, budget)`).
+/// A step charges at most `max_num_batched_tokens` tokens over all its batches: a prefill chunk is
+/// cut to the tokens the step has left, and its prompt's next chunk continues it.
 #[test]
 fn a_step_charges_at_most_max_num_batched_tokens() {
     let mut harness = Deployment::tokens().batch(8, 16).chunk(16).build();
@@ -212,10 +207,9 @@ fn a_step_charges_at_most_max_num_batched_tokens() {
     assert_eq!(harness.tokens(second).len(), 3);
 }
 
-/// A policy whose package states no step token budget is given the scheduler's (SD §5.2, §7.1
-/// "Limits resolved at construction"): with buckets of 16384 prefill tokens, three prompts of
-/// 3000 tokens admitted together are prefilled whole in one step of 9000 tokens, above the 8192
-/// tokens a policy declares by default.
+/// A policy whose package states no step token budget is given the scheduler's: with buckets of
+/// 16384 prefill tokens, three prompts of 3000 tokens admitted together are prefilled whole in one
+/// step of 9000 tokens, above the 8192 tokens a policy declares by default.
 #[test]
 fn a_policy_that_states_no_token_budget_is_budgeted_by_the_scheduler() {
     const PROMPT: u32 = 3000;
@@ -255,10 +249,9 @@ fn a_policy_that_states_no_token_budget_is_budgeted_by_the_scheduler() {
     }
 }
 
-/// A request is admitted only onto a group with a free slot: with one slot on each of two
-/// groups, a third request waits until a request ends, and runs on the group whose slot that
-/// request gave back, while the other still runs (SD §3.5 `place`: the candidates of a phase are
-/// the groups with room; §7.1 "Free slots told to the policy").
+/// A request is admitted only onto a group with a free slot: with one slot on each of two groups, a
+/// third request waits until a request ends, and runs on the group whose slot that request gave
+/// back, while the other still runs.
 #[test]
 fn a_request_waits_for_a_free_slot_and_runs_where_one_was_given_back() {
     let mut harness = Deployment::tokens().copies(2).slots(1).build();
@@ -290,9 +283,8 @@ fn a_request_waits_for_a_free_slot_and_runs_where_one_was_given_back() {
 /// A step launches only once the buffer pool placed every page it writes: while the `Place` of
 /// one request's `Grow` is withheld, no batch of the step that reserved it runs, and the rows
 /// that ran wrote only positions of blocks their request held; once the placement arrives, the
-/// step launches and the request continues where it stopped (core serving: "a `Launch` exists
-/// only after the core accepted its step and the pool placed every position it writes"; §10,
-/// E1).
+/// step launches and the request continues where it stopped: a `Launch` exists only after the core
+/// accepted its step and the pool placed every position it writes.
 #[test]
 fn a_step_launches_only_once_the_pool_placed_every_page_it_writes() {
     let mut harness = Deployment::tokens().build();
@@ -338,8 +330,8 @@ fn a_step_launches_only_once_the_pool_placed_every_page_it_writes() {
     assert_eq!(positions, (0..44).collect::<Vec<i32>>(), "it continues");
 }
 
-/// A group holds at most its queue depth of batches on the device: while none returns, the
-/// steps form no more for it (SD §3.4: a group's queue; §7.1 `queue_depth`).
+/// A group holds at most its queue depth of batches on the device: while none returns, the steps
+/// form no more for it.
 #[test]
 fn a_group_holds_at_most_its_queue_depth_of_batches_on_the_device() {
     for depth in [1, 3] {
@@ -363,10 +355,9 @@ fn a_group_holds_at_most_its_queue_depth_of_batches_on_the_device() {
     }
 }
 
-/// A request whose consumer takes no event runs while its window holds the events of its next
-/// call and its terminal, and then has no call in flight and keeps its slot, while other
-/// requests run to their end; the credit its consumer returns lets it run to its own (SD §3.4
-/// "The consumer's window"; §7.1).
+/// A request whose consumer takes no event runs while its window holds the events of its next call
+/// and its terminal, and then has no call in flight and keeps its slot, while other requests run to
+/// their end; the credit its consumer returns lets it run to its own.
 #[test]
 fn a_slow_consumer_stops_its_request_at_its_window_while_others_run() {
     let mut harness = Deployment::tokens().build();
@@ -403,9 +394,9 @@ fn a_slow_consumer_stops_its_request_at_its_window_while_others_run() {
     );
 }
 
-/// The window keeps room for a request's terminal: a request whose last call leaves the
-/// window its reserve ends at its limit with no credit returned, and a request stopped at its
-/// window is sent its cancel's terminal at once (SD §3.4, §7.1: a reserve of 2 for the terminal).
+/// The window keeps room for a request's terminal: a request whose last call leaves the window its
+/// reserve ends at its limit with no credit returned, and a request stopped at its window is sent
+/// its cancel's terminal at once.
 #[test]
 fn a_terminal_is_sent_behind_a_full_window() {
     let mut harness = Deployment::tokens().build();

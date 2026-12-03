@@ -492,13 +492,6 @@ pub(crate) fn prepare_engine(
     if let Some(adapter) = &checkpoints.adapter {
         engine.model.lora_path = Some(adapter.directory.to_string_lossy().into_owned());
     }
-    if kind == ModelKind::Video {
-        engine
-            .video
-            .sizes
-            .get_or_insert_with(|| vec!["1344x768".to_owned(), "768x1344".to_owned()]);
-        engine.video.max_seconds.get_or_insert(15.0);
-    }
     if engine.model.max_model_len == 0 {
         engine.model.max_model_len = 8192;
     }
@@ -856,8 +849,8 @@ mod tests {
     }
 
     /// The model's kind follows the format its root file states, whatever options the deployment
-    /// states: a modular pipeline launches as a video model with its defaults, and a transformers
-    /// checkpoint as a chat model even beside video options it does not state.
+    /// states: a modular pipeline launches as a video model, and a transformers checkpoint as a
+    /// chat model even beside video options it does not state.
     #[test]
     fn a_launch_serves_the_kind_its_checkpoint_format_states() {
         let stated = Stated::from_paths(Vec::new());
@@ -869,7 +862,6 @@ mod tests {
         let engine = prepare_engine(&config, &stated, &checkpoints, media_installed).unwrap();
         assert_eq!(engine.model.root, Some(RootFile::ModularIndex));
         assert_eq!(engine.model.model, pipeline.path().to_string_lossy());
-        assert!(engine.video.sizes.is_some());
         assert!(
             engine.model.locks.is_empty(),
             "a directory read in place has no lock"

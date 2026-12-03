@@ -50,6 +50,7 @@ def compile(request):
             "bt_local": "*u8",
             "bt_region_bytes": "i64",
             "bt_local_bytes": "i64",
+            "skip_publish": "i64",
         },
         "error_bytes": 512,
     }

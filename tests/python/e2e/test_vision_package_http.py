@@ -1,13 +1,13 @@
 """The Qwen3.6 model package responds chat requests with images.
 
-Qwen3.6-35B-A3B serves as the model package ``packages/qwen36`` in place of
-the built-in package, its vision tower the shared package ``packages/qwen3-vl``.
-A request keeps the package's three contexts, ``Qwen36State { kv: append,
-gdn: overwrite, image: append.content() }``: the base lays the context keyed
-by content out as the rank's encoder outputs, keyed by the image's digest, and
-asks the package's ``encode`` for each image's rows, which a prefill lends
-back as the rows its image tokens take, each token turned by its M-RoPE
-coordinates.
+Qwen3.6-35B-A3B serves as the model package ``packages/models/qwen36`` in place
+of the built-in package, its vision tower the shared package
+``packages/models/qwen3-vl``. A request keeps the package's three contexts,
+``Qwen36State { kv: append, gdn: overwrite, image: append.content() }``: the
+base lays the context keyed by content out as the rank's encoder outputs, keyed
+by the image's digest, and asks the package's ``encode`` for each image's rows,
+which a prefill lends back as the rows its image tokens take, each token turned
+by its M-RoPE coordinates.
 
 The chat requests hold images of several grids: one image, two images in one
 message, an image between two text parts, and an image a request before

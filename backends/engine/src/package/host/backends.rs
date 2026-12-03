@@ -574,6 +574,18 @@ impl InterfaceBackend for ModuleBackend {
                 let mut host = lock(&self.0);
                 Ok(reply(host.start_module(handles, handle, grid, &arguments)))
             }
+            3 => {
+                let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
+                    evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                check_operator_arguments(handles, &arguments)?;
+                let mut host = lock(&self.0);
+                Ok(reply(host.start_along(
+                    handles,
+                    (handle, axis),
+                    grid,
+                    &arguments,
+                )))
+            }
             _ => Ok(self.call(handles, handle, method, input)),
         }
     }
@@ -599,6 +611,11 @@ impl InterfaceBackend for ModuleBackend {
             2 => {
                 let (grid, arguments): ([u64; 3], Vec<Argument>) = evoserve::abi::decode(input)?;
                 reply(host.start_module(handles, handle, grid, &arguments))
+            }
+            3 => {
+                let (axis, grid, arguments): (u32, [u64; 3], Vec<Argument>) =
+                    evoserve::abi::decode(input)?;
+                reply(host.start_along(handles, (handle, axis), grid, &arguments))
             }
             other => Err(evoserve::interface::unknown(self.interface(), other)),
         }

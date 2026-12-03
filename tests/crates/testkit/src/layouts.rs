@@ -56,35 +56,6 @@ pub fn package() -> proto::config::Package {
         .clone()
 }
 
-/// FastH3 on one host of eight devices: the `text` group's eight ranks encode prompts eight-way
-/// tensor parallel, and eight one-rank `flow` copies run every other block, copy `i` on the
-/// device of text rank `i`.
-const FASTH3_DP8_TEXT_TP8: &str = r#"
-[[worker_groups]]
-id = "text"
-ranks = ["cuda:0-7"]
-queue_depth = 24
-mem_fraction_static = 0.18
-
-[worker_groups.blocks.text_encoder]
-tensor_parallel_size = 8
-
-[[worker_groups]]
-id = "flow"
-copies = 8
-ranks = ["cuda:0-7"]
-queue_depth = 6
-mem_fraction_static = 0.81
-
-[worker_groups.blocks.transformer]
-
-[worker_groups.blocks.video_decoder]
-distribution = "temporal_units"
-
-[worker_groups.blocks.audio_decoder]
-distribution = "temporal_units"
-"#;
-
 /// FastH3 in two replicas, one per host: each host's four ranks encode prompts four-way tensor
 /// parallel in its `text` replica and denoise four-way Ulysses parallel in its `flow` replica, so
 /// no request's work crosses the hosts.
@@ -150,12 +121,9 @@ fn parsed(text: &str, engine_host: &str) -> Vec<WorkerGroupConfig> {
     WorkerGroupConfig::parse_file(text, engine_host).unwrap()
 }
 
-/// [`FASTH3_DP8_TEXT_TP8`], on `engine_host`.
-pub fn fasth3_dp8_text_tp8(engine_host: &str) -> Vec<WorkerGroupConfig> {
-    parsed(FASTH3_DP8_TEXT_TP8, engine_host)
-}
-
-/// [`FASTH3_ULYSSES4X2_TWO_HOST`], whose leader is `engine_host`.
+/// FastH3 in two replicas, one per host, whose leader is `engine_host`: each host's four ranks
+/// encode prompts four-way tensor parallel in its `text` replica and denoise four-way Ulysses
+/// parallel in its `flow` replica, so no request's work crosses the hosts.
 pub fn fasth3_ulysses4x2_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     parsed(FASTH3_ULYSSES4X2_TWO_HOST, engine_host)
 }
@@ -173,7 +141,10 @@ pub fn ulysses8_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
 /// ranks four-way tensor parallel (none of `host-1`'s loads it); the leader is `engine_host`.
 pub fn ulysses8_reference_two_host(engine_host: &str) -> Vec<WorkerGroupConfig> {
     parsed(
-        &ulysses8("transformer_ref", "ranks = [0, 1, 2, 3]\ntensor_parallel_size = 4"),
+        &ulysses8(
+            "transformer_ref",
+            "ranks = [0, 1, 2, 3]\ntensor_parallel_size = 4",
+        ),
         engine_host,
     )
 }

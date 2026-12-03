@@ -31,14 +31,14 @@ pub struct Sample {
     pub value: f64,
 }
 
-// NAME-PENDING: `Sink` — a metrics sink (Apache Spark's `metrics.sink.Sink`, Envoy's stats sink).
-/// Where the metrics a host's packages write go, in the order written.
+/// Where the metrics a host's packages write go, in the order written: a metrics sink (Apache
+/// Spark's `metrics.sink.Sink`, Envoy's stats sink).
 pub trait Sink: Send + Sync + 'static {
     fn write(&self, sample: Sample);
 }
 
-// NAME-PENDING: `Discard` — the discard service (RFC 863), `/dev/null`.
-/// The sink of a host whose packages' metrics go nowhere: an instance run only to read what a
+/// The sink of a host whose packages' metrics go nowhere, as the discard service (RFC 863) and
+/// `/dev/null` take what they are sent: an instance run only to read what a
 /// module registers, and a test that reads no metric.
 pub struct Discard;
 

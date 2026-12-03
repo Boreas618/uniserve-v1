@@ -8,7 +8,7 @@
 //!
 //! **The format is read by the format's own crate, and the element type is ours.** `safetensors`
 //! parses the header and checks each tensor's byte range against its extents and element width,
-//! and the optional metadata block is kept per file as text; its `Dtype` now names every type this
+//! and the optional metadata block is kept per file as text; its `Dtype` names every type this
 //! checkpoint set carries, FP8 and FP4 included. What stays here is the map from that `Dtype` onto the operator ABI's
 //! [`DType`], because the ABI names a subset: a format type it cannot express is refused at open
 //! with the tensor and the type in the message, rather than reach a launch that would misread its

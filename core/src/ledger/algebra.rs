@@ -1,7 +1,7 @@
 //! The resource algebra of the ledger.
 //!
 //! Following Iris, ownership is a partial commutative monoid whose elements combine, with a
-//! validity predicate on the combinations. [`Element`] has three kinds of element besides the unit
+//! validity predicate on the combinations. [`Carrier`] has three kinds of element besides the unit
 //! and the invalid result:
 //!
 //! - `Excl(v)` is the whole of a resource with value `v`; two never combine validly.
@@ -12,12 +12,12 @@
 //! - `Ag(v)` is agreed, immutable content; two combine validly exactly when their values are equal,
 //!   and an element combined with itself is itself (it is duplicable).
 //!
-//! `Element` implements Verus's `ResourceAlgebra` and `PCM` interfaces, so the laws (associativity,
+//! `Carrier` implements Verus's `ResourceAlgebra` and `PCM` interfaces, so the laws (associativity,
 //! commutativity, validity closed under inclusion, the unit) are checked by Verus, and inclusion
 //! (`incl`, `a ≼ b`) and frame-preserving update (`frame_preserving_update`, Definition 3) are
 //! vstd's own definitions.
 //!
-//! [`combine`] folds the elements of a finite map with the monoid's operation in any order; the
+//! [`big_op`] folds the elements of a finite map with the monoid's operation in any order; the
 //! ledger's invariant is stated with it: the combination of every fragment of a resource is
 //! included in the authoritative element the core holds for it (Definition 2).
 
@@ -33,10 +33,9 @@ verus! {
 /// `Frac(WHOLE, v)` is every share of it.
 pub const WHOLE: u64 = 0xffff_ffff_ffff_ffff;
 
-// NAME-PENDING: Element
 /// An element of the ledger's resource algebra (Definition 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Element<V> {
+pub enum Carrier<V> {
     /// Nothing: the unit of the composition.
     Unit,
     /// The whole of a resource with value `v`.
@@ -49,34 +48,34 @@ pub enum Element<V> {
     Invalid,
 }
 
-impl<V> ResourceAlgebra for Element<V> {
+impl<V> ResourceAlgebra for Carrier<V> {
     open spec fn valid(self) -> bool {
         match self {
-            Element::Invalid => false,
-            Element::Frac(q, _) => q > 0,
+            Carrier::Invalid => false,
+            Carrier::Frac(q, _) => q > 0,
             _ => true,
         }
     }
 
     open spec fn op(a: Self, b: Self) -> Self {
         match (a, b) {
-            (Element::Unit, _) => b,
-            (_, Element::Unit) => a,
-            (Element::Frac(p, v), Element::Frac(q, w)) => {
+            (Carrier::Unit, _) => b,
+            (_, Carrier::Unit) => a,
+            (Carrier::Frac(p, v), Carrier::Frac(q, w)) => {
                 if p > 0 && q > 0 && v == w && p + q <= WHOLE {
-                    Element::Frac((p + q) as u64, v)
+                    Carrier::Frac((p + q) as u64, v)
                 } else {
-                    Element::Invalid
+                    Carrier::Invalid
                 }
             },
-            (Element::Ag(v), Element::Ag(w)) => {
+            (Carrier::Ag(v), Carrier::Ag(w)) => {
                 if v == w {
                     a
                 } else {
-                    Element::Invalid
+                    Carrier::Invalid
                 }
             },
-            _ => Element::Invalid,
+            _ => Carrier::Invalid,
         }
     }
 
@@ -90,9 +89,9 @@ impl<V> ResourceAlgebra for Element<V> {
     }
 }
 
-impl<V> PCM for Element<V> {
+impl<V> PCM for Carrier<V> {
     open spec fn unit() -> Self {
-        Element::Unit
+        Carrier::Unit
     }
 
     proof fn op_unit(self) {
@@ -104,98 +103,96 @@ impl<V> PCM for Element<V> {
 
 /// The two elements the core holds as a resource's authoritative element: `Excl(v)` while the
 /// resource is whole and `Frac(WHOLE, v)` while it is published as shares of agreed content.
-pub open spec fn authoritative<V>(a: Element<V>) -> bool {
+pub open spec fn authoritative<V>(a: Carrier<V>) -> bool {
     match a {
-        Element::Excl(_) => true,
-        Element::Frac(q, _) => q == WHOLE,
+        Carrier::Excl(_) => true,
+        Carrier::Frac(q, _) => q == WHOLE,
         _ => false,
     }
 }
 
-// NAME-PENDING: fits
 /// What the fragments lent out of the authoritative element `a` may combine to: nothing, its
 /// whole, or shares of its content.
 ///
 /// For an authoritative `a`, this is exactly inclusion in `a` ([`lemma_fits_included`]).
-pub open spec fn fits<V>(lent: Element<V>, a: Element<V>) -> bool {
+pub open spec fn included<V>(lent: Carrier<V>, a: Carrier<V>) -> bool {
     match lent {
-        Element::Unit => true,
-        Element::Excl(v) => a == Element::Excl(v),
-        Element::Frac(s, v) => s > 0 && a == Element::<V>::Frac(WHOLE, v),
+        Carrier::Unit => true,
+        Carrier::Excl(v) => a == Carrier::Excl(v),
+        Carrier::Frac(s, v) => s > 0 && a == Carrier::<V>::Frac(WHOLE, v),
         _ => false,
     }
 }
 
-// NAME-PENDING: without
 /// The combination `l` of every fragment with the fragment `e` taken out of it.
 ///
 /// It is the frame that remains when a holder of `e` returns it: `rest == without(e · rest, e)`
 /// for every valid `e · rest` ([`lemma_without`]).
-pub open spec fn without<V>(l: Element<V>, e: Element<V>) -> Element<V> {
+pub open spec fn frame<V>(l: Carrier<V>, e: Carrier<V>) -> Carrier<V> {
     match (l, e) {
-        (_, Element::Unit) => l,
-        (Element::Frac(s, v), Element::Frac(q, _)) => {
+        (_, Carrier::Unit) => l,
+        (Carrier::Frac(s, v), Carrier::Frac(q, _)) => {
             if s <= q {
-                Element::Unit
+                Carrier::Unit
             } else {
-                Element::Frac((s - q) as u64, v)
+                Carrier::Frac((s - q) as u64, v)
             }
         },
-        _ => Element::Unit,
+        _ => Carrier::Unit,
     }
 }
 
-/// For an authoritative element, [`fits`] is inclusion (`a ≼ b` of Definition 2), and an
+/// For an authoritative element, [`included`] is inclusion (`a ≼ b` of Definition 2), and an
 /// authoritative element is valid.
-pub proof fn lemma_fits_included<V>(lent: Element<V>, a: Element<V>)
+pub proof fn lemma_fits_included<V>(lent: Carrier<V>, a: Carrier<V>)
     requires
         authoritative(a),
     ensures
         a.valid(),
-        fits(lent, a) <==> incl(lent, a),
+        included(lent, a) <==> incl(lent, a),
 {
-    if fits(lent, a) {
+    if included(lent, a) {
         match lent {
-            Element::Unit => {
-                assert(Element::op(lent, a) == a);
+            Carrier::Unit => {
+                assert(Carrier::op(lent, a) == a);
             },
-            Element::Excl(v) => {
-                assert(Element::op(lent, Element::Unit) == a);
+            Carrier::Excl(v) => {
+                assert(Carrier::op(lent, Carrier::Unit) == a);
             },
-            Element::Frac(s, v) => {
+            Carrier::Frac(s, v) => {
                 if s == WHOLE {
-                    assert(Element::op(lent, Element::Unit) == a);
+                    assert(Carrier::op(lent, Carrier::Unit) == a);
                 } else {
-                    let rest = Element::Frac((WHOLE - s) as u64, v);
-                    assert(Element::op(lent, rest) == a);
+                    let rest = Carrier::Frac((WHOLE - s) as u64, v);
+                    assert(Carrier::op(lent, rest) == a);
                 }
             },
             _ => {},
         }
     }
     if incl(lent, a) {
-        let c = choose|c: Element<V>| Element::op(lent, c) == a;
-        assert(Element::op(lent, c) == a);
+        let c = choose|c: Carrier<V>| Carrier::op(lent, c) == a;
+        assert(Carrier::op(lent, c) == a);
     }
 }
 
 /// Removing a returned fragment `e` from the valid combination `e · rest` leaves `rest`.
-pub proof fn lemma_without<V>(e: Element<V>, rest: Element<V>)
+pub proof fn lemma_without<V>(e: Carrier<V>, rest: Carrier<V>)
     requires
-        Element::op(e, rest).valid(),
+        Carrier::op(e, rest).valid(),
         e is Excl || e is Frac,
     ensures
-        rest == without(Element::op(e, rest), e),
+        rest == frame(Carrier::op(e, rest), e),
 {
 }
 
 /// The combination of a valid element with something else is the unit only when both are.
-pub proof fn lemma_op_unit_parts<V>(a: Element<V>, b: Element<V>)
+pub proof fn lemma_op_unit_parts<V>(a: Carrier<V>, b: Carrier<V>)
     requires
-        Element::op(a, b) == Element::<V>::Unit,
+        Carrier::op(a, b) == Carrier::<V>::Unit,
     ensures
-        a == Element::<V>::Unit,
-        b == Element::<V>::Unit,
+        a == Carrier::<V>::Unit,
+        b == Carrier::<V>::Unit,
 {
 }
 
@@ -206,29 +203,29 @@ pub proof fn lemma_op_unit_parts<V>(a: Element<V>, b: Element<V>)
 /// A holder of `Excl` may rewrite the value: `Excl(v) ⇝ Excl(w)`.
 pub proof fn lemma_rewrite<V>(v: V, w: V)
     ensures
-        frame_preserving_update(Element::Excl(v), Element::Excl(w)),
+        frame_preserving_update(Carrier::Excl(v), Carrier::Excl(w)),
 {
 }
 
 /// Publishing replaces the whole by every share of its content: `Excl(v) ⇝ Frac(WHOLE, v)`.
 pub proof fn lemma_publish<V>(v: V)
     ensures
-        frame_preserving_update(Element::Excl(v), Element::<V>::Frac(WHOLE, v)),
+        frame_preserving_update(Carrier::Excl(v), Carrier::<V>::Frac(WHOLE, v)),
 {
 }
 
 /// Collecting every share recovers the whole: `Frac(WHOLE, v) ⇝ Excl(v)`.
 pub proof fn lemma_reclaim<V>(v: V)
     ensures
-        frame_preserving_update(Element::<V>::Frac(WHOLE, v), Element::Excl(v)),
+        frame_preserving_update(Carrier::<V>::Frac(WHOLE, v), Carrier::Excl(v)),
 {
 }
 
 /// Every share can become agreed content that no one recovers: `Frac(WHOLE, v) ⇝ Ag(v)`.
 pub proof fn lemma_agree<V>(v: V)
     ensures
-        frame_preserving_update(Element::<V>::Frac(WHOLE, v), Element::Ag(v)),
-        Element::op(Element::Ag(v), Element::Ag(v)) == Element::Ag(v),
+        frame_preserving_update(Carrier::<V>::Frac(WHOLE, v), Carrier::Ag(v)),
+        Carrier::op(Carrier::Ag(v), Carrier::Ag(v)) == Carrier::Ag(v),
 {
 }
 
@@ -239,20 +236,20 @@ pub proof fn lemma_share_is_read_only<V>(q: u64, v: V, w: V)
         0 < q < WHOLE,
         v != w,
     ensures
-        !frame_preserving_update(Element::Frac(q, v), Element::Frac(q, w)),
+        !frame_preserving_update(Carrier::Frac(q, v), Carrier::Frac(q, w)),
 {
-    let frame = Element::Frac((WHOLE - q) as u64, v);
-    assert(Element::op(Element::Frac(q, v), frame).valid());
-    assert(!Element::op(Element::Frac(q, w), frame).valid());
+    let frame = Carrier::Frac((WHOLE - q) as u64, v);
+    assert(Carrier::op(Carrier::Frac(q, v), frame).valid());
+    assert(!Carrier::op(Carrier::Frac(q, w), frame).valid());
 }
 
 /// A holder of the whole excludes every other holder: `Excl(v)` composes validly only with the
 /// unit.
-pub proof fn lemma_whole_is_exclusive<V>(v: V, b: Element<V>)
+pub proof fn lemma_whole_is_exclusive<V>(v: V, b: Carrier<V>)
     requires
-        b != Element::<V>::Unit,
+        b != Carrier::<V>::Unit,
     ensures
-        !Element::op(Element::Excl(v), b).valid(),
+        !Carrier::op(Carrier::Excl(v), b).valid(),
 {
 }
 
@@ -263,7 +260,7 @@ pub proof fn lemma_shares_add<V>(p: u64, q: u64, v: V)
         q > 0,
         p + q <= WHOLE,
     ensures
-        Element::op(Element::Frac(p, v), Element::Frac(q, v)) == Element::<V>::Frac(
+        Carrier::op(Carrier::Frac(p, v), Carrier::Frac(q, v)) == Carrier::<V>::Frac(
             (p + q) as u64,
             v,
         ),
@@ -299,19 +296,18 @@ pub proof fn lemma_frame<P: PCM>(a: P, a2: P, b: P, b2: P)
 // Combining every element of a finite map
 // ---------------------------------------------------------------------------
 
-// NAME-PENDING: combine
 /// The combination of every element of `parts`, folded with the monoid's operation.
 ///
 /// The fold picks its next key with `choose`; because the operation is associative and
 /// commutative the result does not depend on the order ([`lemma_combine_remove`]).
-pub open spec fn combine<K, P: PCM>(parts: Map<K, P>) -> P
+pub open spec fn big_op<K, P: PCM>(parts: Map<K, P>) -> P
     decreases parts.len(),
 {
     if parts.len() == 0 {
         P::unit()
     } else {
         let k = parts.dom().choose();
-        P::op(parts[k], combine(parts.remove(k)))
+        P::op(parts[k], big_op(parts.remove(k)))
     }
 }
 
@@ -320,7 +316,7 @@ pub proof fn lemma_combine_remove<K, P: PCM>(parts: Map<K, P>, k: K)
     requires
         parts.contains_key(k),
     ensures
-        combine(parts) == P::op(parts[k], combine(parts.remove(k))),
+        big_op(parts) == P::op(parts[k], big_op(parts.remove(k))),
     decreases parts.len(),
 {
     let c = parts.dom().choose();
@@ -328,7 +324,7 @@ pub proof fn lemma_combine_remove<K, P: PCM>(parts: Map<K, P>, k: K)
         lemma_combine_remove(parts.remove(c), k);
         lemma_combine_remove(parts.remove(k), c);
         assert(parts.remove(c).remove(k) =~= parts.remove(k).remove(c));
-        let rest = combine(parts.remove(c).remove(k));
+        let rest = big_op(parts.remove(c).remove(k));
         P::associative(parts[c], parts[k], rest);
         P::commutative(parts[c], parts[k]);
         P::associative(parts[k], parts[c], rest);
@@ -340,7 +336,7 @@ pub proof fn lemma_combine_insert<K, P: PCM>(parts: Map<K, P>, k: K, p: P)
     requires
         !parts.contains_key(k),
     ensures
-        combine(parts.insert(k, p)) == P::op(p, combine(parts)),
+        big_op(parts.insert(k, p)) == P::op(p, big_op(parts)),
 {
     lemma_combine_remove(parts.insert(k, p), k);
     assert(parts.insert(k, p).remove(k) =~= parts);
@@ -349,7 +345,7 @@ pub proof fn lemma_combine_insert<K, P: PCM>(parts: Map<K, P>, k: K, p: P)
 /// Nothing combines to the unit.
 pub proof fn lemma_combine_empty<K, P: PCM>()
     ensures
-        combine(Map::<K, P>::empty()) == P::unit(),
+        big_op(Map::<K, P>::empty()) == P::unit(),
 {
 }
 
@@ -359,35 +355,35 @@ pub proof fn lemma_combine_union<K, P: PCM>(a: Map<K, P>, b: Map<K, P>)
     requires
         forall|k: K| a.contains_key(k) ==> !b.contains_key(k),
     ensures
-        combine(a.union_prefer_right(b)) == P::op(combine(a), combine(b)),
+        big_op(a.union_prefer_right(b)) == P::op(big_op(a), big_op(b)),
     decreases a.len(),
 {
     if a.len() == 0 {
         assert(a.union_prefer_right(b) =~= b);
-        combine(b).op_unit();
-        P::commutative(combine(b), P::unit());
+        big_op(b).op_unit();
+        P::commutative(big_op(b), P::unit());
     } else {
         let k = a.dom().choose();
         lemma_combine_union(a.remove(k), b);
         assert(a.union_prefer_right(b).remove(k) =~= a.remove(k).union_prefer_right(b));
         lemma_combine_remove(a.union_prefer_right(b), k);
         lemma_combine_remove(a, k);
-        P::associative(a[k], combine(a.remove(k)), combine(b));
+        P::associative(a[k], big_op(a.remove(k)), big_op(b));
     }
 }
 
 /// A combination of elements that are not the unit is the unit only when there are none.
-pub proof fn lemma_combine_nothing<K, V>(parts: Map<K, Element<V>>)
+pub proof fn lemma_combine_nothing<K, V>(parts: Map<K, Carrier<V>>)
     requires
-        combine(parts) == Element::<V>::Unit,
-        forall|k: K| parts.contains_key(k) ==> parts[k] != Element::<V>::Unit,
+        big_op(parts) == Carrier::<V>::Unit,
+        forall|k: K| parts.contains_key(k) ==> parts[k] != Carrier::<V>::Unit,
     ensures
-        parts =~= Map::<K, Element<V>>::empty(),
+        parts =~= Map::<K, Carrier<V>>::empty(),
 {
     if parts.len() != 0 {
         let k = parts.dom().choose();
         lemma_combine_remove(parts, k);
-        lemma_op_unit_parts(parts[k], combine(parts.remove(k)));
+        lemma_op_unit_parts(parts[k], big_op(parts.remove(k)));
     }
 }
 

@@ -60,9 +60,8 @@ pub struct Context {
 /// The part of a context that changes: what execution sets between forwards, and what a forward
 /// leaves behind for execution to take.
 pub(crate) struct State {
-    /// The generation launches resolve their kernels from: its registry resolves a call, and a
-    /// launching context's finds each module among those it loaded. A meta context holds one
-    /// for its registry alone.
+    /// The generation whose loaded modules a launching context's calls reach. A meta context
+    /// holds an empty one until a profile run sets the generation it profiles.
     pub(crate) kernels: Option<Arc<Generation>>,
     /// Stack of module keys reached by each active nested call being recorded, matching the
     /// nesting of [`crate::call`] and [`crate::dispatch::begin_call`]/`end_call` so an inner call
@@ -71,10 +70,6 @@ pub(crate) struct State {
     /// The comparison of an update's two sides a diagnostic forward computes under
     /// ([`crate::comparison`]).
     pub(crate) comparison: Option<Arc<dyn Any + Send + Sync>>,
-    /// How deep the calls in progress lie inside work no comparison reads
-    /// ([`crate::comparison::without_comparison`]): a call there carves no shadow output, so a
-    /// recorded launch table states none for it.
-    pub(crate) uncompared: u32,
     /// The communicator collectives are issued through: the group of the axis the forward
     /// addresses ([`crate::collective::along`]), the first axis outside any.
     pub(crate) group: Option<Arc<Group>>,
@@ -383,8 +378,8 @@ impl Context {
     /// With a region its allocations receive the addresses a launching context over the same
     /// region gives; without one it only counts.
     pub fn meta(region: Option<DeviceRange>) -> Self {
-        // A meta context resolves its calls in the process's base until a generation is set
-        // ([`Context::set_kernels`]): a profile run of a generation sets that generation's.
+        // A meta context holds an empty generation until one is set ([`Context::set_kernels`]): a
+        // profile run of a generation sets that generation's.
         Self {
             device: None,
             allocator: Arc::new(region.map_or_else(Allocator::counting, addresses)),
@@ -724,7 +719,7 @@ impl Context {
         self.state().profiler = profiler;
     }
 
-    /// What takes the graph breaks of this context's forwards ([`crate::graph_break`]), or
+    /// What takes the graph breaks of this context's forwards ([`crate::breaks::graph_break`]), or
     /// `None` to run each break's host work where the forward states it.
     ///
     /// Execution sets a taker around a capture: the taker ends the segment being captured,
@@ -836,7 +831,6 @@ impl State {
             kernels,
             reached: Vec::new(),
             comparison: None,
-            uncompared: 0,
             group: None,
             split: None,
             symmetric: None,
@@ -1577,7 +1571,6 @@ mod input_tests {
         ));
     }
 }
-
 
 // ---------------------------------------------------------------------------
 // Graph capture and replay

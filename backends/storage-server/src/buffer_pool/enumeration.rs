@@ -757,7 +757,7 @@ impl Driver {
     /// short); a `migrate` with no move. The model's allocation takes a free unit in one step.
     fn answer(&mut self, held: &mut Held) -> Result<(), String> {
         while let Some((queue, completion)) = held.asked.pop_front() {
-            let Completion::Ask {
+            let Completion::Upcall {
                 question,
                 migrate,
                 demands,
@@ -780,7 +780,7 @@ impl Driver {
             };
             let answer = self.request_on(
                 queue,
-                Request::Answer {
+                Request::Reply {
                     question,
                     offsets,
                     moves: Vec::new(),

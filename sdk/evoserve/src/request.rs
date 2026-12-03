@@ -113,8 +113,6 @@ impl Forward {
     }
 }
 
-// NAME-PENDING: `Generate`, `Prompt`, `SamplingParams`, `TokenBound`, `Truncation`,
-// `TruncationSide`.
 /// A new generation, as a handler's `accept` states it ([`Request::generate`]): what to compute
 /// for which prompts, in the base's own terms, whatever protocol the handler speaks.
 ///

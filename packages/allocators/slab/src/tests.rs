@@ -1,7 +1,7 @@
 //! The slab allocator through its interface, over a test base that states the arena, the pages
 //! it holds and the request records.
 
-use evoserve::allocator::{Allocator, Arena, Demand, Location, Medium, Page};
+use evoserve::allocator::{Allocator, Arena, Demand, Location, Medium, Page, Room};
 use evoserve::request::{Request, RequestId};
 use evoserve_testing::{Base, Record};
 
@@ -240,6 +240,72 @@ fn migrating_empties_the_window_that_holds_the_fewest_live_bytes() {
     assert_eq!(base.run(|| slabs.allocate(&state)), [Some(SLAB)]);
 }
 
+/// A page whose bytes its alignment does not divide takes a slot of its bytes rounded up to the
+/// alignment, and a migration names it by the bytes the base holds it with, which the base
+/// requires of a move: the index ring state of a multi-token-prediction layer, 8 keys of 128
+/// BF16 values (2,048 bytes) and their 8 × 4 I32 positions padded to 256 bytes, read at 2,048.
+#[test]
+fn a_migration_names_each_page_by_the_bytes_it_was_placed_with() {
+    let mut base = base(4);
+    let mut slabs = Slabs::new(64);
+    let ring = 2 * KIB + 256;
+    let ring_demand = Demand {
+        align: 2 * KIB,
+        ..demand(1, 0, ring, 64)
+    };
+    let fill: Vec<Demand> = (0..4 * 512).map(|_| ring_demand.clone()).collect();
+    let pages: Vec<Page> = base
+        .run(|| slabs.allocate(&fill))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.unwrap(),
+            bytes: ring,
+        })
+        .collect();
+    assert!(
+        pages.iter().all(|page| page.offset.is_multiple_of(2 * KIB)),
+        "every page lies at its alignment"
+    );
+
+    // Slab 1 keeps three pages and slab 2 has room for them.
+    let by_slab = |slab: u64| -> Vec<Page> {
+        pages
+            .iter()
+            .copied()
+            .filter(|page| page.offset / SLAB == slab)
+            .collect()
+    };
+    let leaving: Vec<Page> = by_slab(1)[3..]
+        .iter()
+        .chain(&by_slab(2)[..8])
+        .copied()
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+
+    let state = [demand(2, 1, 2 * MIB, 64)];
+    assert_eq!(base.run(|| slabs.allocate(&state)), [None]);
+    let moves = base.run(|| slabs.migrate(&state));
+
+    let sources: Vec<Page> = moves.iter().map(|planned| planned.page).collect();
+    assert_eq!(sources, by_slab(1)[..3]);
+    for planned in &moves {
+        let Location::Page(to) = &planned.to else {
+            panic!("a move within the arena");
+        };
+        assert_eq!(to.bytes, ring, "the destination holds the page's bytes");
+        assert_eq!(
+            to.offset / SLAB,
+            2,
+            "the destination is a vacant slot of slab 2"
+        );
+        assert!(to.offset.is_multiple_of(2 * KIB));
+    }
+
+    base.run(|| slabs.deallocate(&sources));
+    assert_eq!(base.run(|| slabs.allocate(&state)), [Some(SLAB)]);
+}
+
 /// An instance that takes over an arena places nothing over the pages the base holds there: a
 /// held page where a run of its size would hold it joins that run, whose vacant slots fill first;
 /// any other held page keeps its slab out of use until it leaves.
@@ -352,4 +418,62 @@ fn an_arena_that_ends_before_held_pages_places_nothing_past_its_end() {
     });
     let offsets = base.run(|| slabs.allocate(&[demand(3, 0, kv, 64)]));
     assert_eq!(offsets, [Some(3 * SLAB + kv)]);
+}
+
+/// The room an allocator states for a size is the count of its pages `allocate` places next
+/// without a move, at most what was asked: vacant slots of the size's runs and every window of
+/// free slabs its run spans, but not bytes freed in runs of another size. Qwen3.6-35B-A3B's
+/// sizes: a KV page of 720,896 bytes (23 to a run of 8 slabs) and a gated delta checkpoint page
+/// of 16,097,280 bytes (4 to a run of 31 slabs), in an arena of 64 slabs.
+#[test]
+fn room_counts_the_pages_allocate_places_without_a_move() {
+    let mut base = base(64);
+    let mut slabs = Slabs::new(64);
+    let (kv, state) = (720_896, 16_097_280);
+    let room = |slabs: &mut Slabs, base: &mut Base, bytes: u64| {
+        let asked = Room {
+            arena: 0,
+            bytes,
+            align: 256,
+            enough: 1_000,
+        };
+        base.run(|| slabs.room(&[asked]))[0]
+    };
+
+    // Four KV runs (32 slabs) hold 92 pages; the 32 free slabs hold one checkpoint run.
+    let fill: Vec<Demand> = (0..92).map(|_| demand(1, 0, kv, 64)).collect();
+    let pages: Vec<Page> = base
+        .run(|| slabs.allocate(&fill))
+        .into_iter()
+        .map(|offset| Page {
+            arena: 0,
+            offset: offset.unwrap(),
+            bytes: kv,
+        })
+        .collect();
+    assert_eq!(room(&mut slabs, &mut base, state), 4);
+    assert_eq!(room(&mut slabs, &mut base, kv), 4 * 23);
+
+    // Half of each KV run leaves: their slots take KV pages, never a checkpoint page.
+    let leaving: Vec<Page> = pages
+        .chunks(23)
+        .flat_map(|run| run[..12].to_vec())
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+    assert_eq!(room(&mut slabs, &mut base, state), 4);
+    assert_eq!(room(&mut slabs, &mut base, kv), 48 + 4 * 23);
+
+    // `allocate` places exactly the stated room of each size, and nothing past it.
+    for (bytes, request) in [(state, 2), (kv, 3)] {
+        let stated = room(&mut slabs, &mut base, bytes) as usize;
+        let asked: Vec<Demand> = (0..=stated)
+            .map(|_| demand(request, 0, bytes, 64))
+            .collect();
+        let placed = base.run(|| slabs.allocate(&asked));
+        assert_eq!(
+            placed.iter().filter(|offset| offset.is_some()).count(),
+            stated
+        );
+        assert_eq!(room(&mut slabs, &mut base, bytes), 0);
+    }
 }

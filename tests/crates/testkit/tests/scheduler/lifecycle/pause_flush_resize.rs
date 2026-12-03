@@ -1,11 +1,11 @@
-//! Pause, flush and resize (SD §8.1): the operations the engine runs at a batch boundary (SD
-//! §2.4, §3.1). `Pause` forms no batch and is responded to once nothing is in flight; `Flush` evicts
-//! every cached block the scheduler published that no request holds, while the requests it holds
-//! keep theirs; `Resize` asks the buffer pool for the arena's new quota in bytes and is responded
-//! to at its `Resized` with the units the arena takes, which bound the pages placed from then on:
-//! an arena shrinks only once no page it holds reaches past its new end. `Bound` makes a lower
-//! quota the arena's at once, places no page past it, and is responded to once the pages past it
-//! left and the arena took it, at its deadline, or when a drain ends it.
+//! Pause, flush and resize: the operations the engine runs at a batch boundary. `Pause` forms no
+//! batch and is responded to once nothing is in flight; `Flush` evicts every cached block the
+//! scheduler published that no request holds, while the requests it holds keep theirs; `Resize`
+//! asks the buffer pool for the arena's new quota in bytes and is responded to at its `Resized`
+//! with the units the arena takes, which bound the pages placed from then on: an arena shrinks only
+//! once no page it holds reaches past its new end. `Bound` makes a lower quota the arena's at once,
+//! places no page past it, and is responded to once the pages past it left and the arena took it,
+//! at its deadline, or when a drain ends it.
 
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,7 @@ fn flush(harness: &mut Harness) {
 }
 
 /// `Pause` is responded to once no batch is in flight, and from it on the scheduler forms no batch;
-/// it forms them again at `Resume`, and the request runs to its end (SD §2.4, §3.1
-/// `reply_at_boundary`).
+/// it forms them again at `Resume`, and the request runs to its end.
 #[test]
 fn pause_is_responded_to_once_nothing_is_in_flight_and_forms_nothing_until_resume() {
     let mut harness = Deployment::tokens().build();
@@ -71,9 +70,8 @@ fn evicted(harness: &Harness) -> Vec<Key> {
 }
 
 /// A flush evicts every block the scheduler published that no request holds, each under its key;
-/// the blocks a running request holds stay: a later request of the evicted prompt computes it
-/// from its start, and one of the running request's prompt starts past the blocks that stayed (SD
-/// §2.4 `Flush`).
+/// the blocks a running request holds stay: a later request of the evicted prompt computes it from
+/// its start, and one of the running request's prompt starts past the blocks that stayed.
 #[test]
 fn a_flush_evicts_the_published_blocks_no_request_holds() {
     let mut harness = Deployment::tokens().build();
@@ -127,8 +125,7 @@ fn a_flush_evicts_the_published_blocks_no_request_holds() {
 /// placed from then on: with no growth outstanding, a prompt the smaller arena cannot hold but its
 /// numbering does is admitted, as a promoted target's arena at its first segments admits what it
 /// grows to hold, and ends with the pool's refusal for size, computing nothing; the same prompt
-/// runs once the arena grew back
-/// (SD §2.4 `Resize`).
+/// runs once the arena grew back.
 #[test]
 fn a_resize_is_replied_at_resized_and_bounds_the_pages_placed() {
     let mut harness = Deployment::tokens().build();
@@ -268,10 +265,10 @@ fn a_prompt_waiting_for_growth_that_ends_short_of_it_ends() {
     assert!(harness.batches_of(waiting).is_empty());
 }
 
-/// An arena shrinks only once no page it holds reaches past its new end: a shrink below the
-/// pages a running request holds leaves the arena as it was, and is responded to with the units
-/// it still takes; once the request ended and a flush evicted the blocks it published, the same
-/// shrink reaches its units (BP: `Resize`).
+/// An arena shrinks only once no page it holds reaches past its new end: a shrink below the pages a
+/// running request holds leaves the arena as it was, and is responded to with the units it still
+/// takes; once the request ended and a flush evicted the blocks it published, the same shrink
+/// reaches its units.
 #[test]
 fn a_shrink_below_held_pages_keeps_the_arena_until_they_are_gone() {
     let mut harness = Deployment::tokens().build();
@@ -291,10 +288,9 @@ fn a_shrink_below_held_pages_keeps_the_arena_until_they_are_gone() {
 }
 
 /// A change of the numerics the batches compute with, at a boundary (a generation's switch),
-/// renames every key the scheduler states: a running request is preempted and resumed, computes
-/// its record again and runs to its end, each token sent once; a request of a prompt a request
-/// committed before the change maps none of those blocks and computes its prompt from the start
-/// (SD §2.4 `Numerics`).
+/// renames every key the scheduler states: a running request is preempted and resumed, computes its
+/// record again and runs to its end, each token sent once; a request of a prompt a request
+/// committed before the change maps none of those blocks and computes its prompt from the start.
 #[test]
 fn a_change_of_numerics_maps_no_block_computed_before_it() {
     let mut harness = Deployment::tokens().build();
@@ -566,8 +562,8 @@ fn last_unit(pages: &[Page]) -> u32 {
     u32::try_from((end - 1) / KV_UNIT).unwrap()
 }
 
-/// A bound below cached blocks no request holds evicts them and is responded to once the arena
-/// took it, with the units it holds; it waits for no request (SD §2.4 `Bound`).
+/// A bound below cached blocks no request holds evicts them and is responded to once the arena took
+/// it, with the units it holds; it waits for no request.
 #[test]
 fn a_bound_below_cached_blocks_evicts_them_and_is_reached() {
     let mut harness = Deployment::tokens().build();
@@ -593,10 +589,9 @@ fn a_bound_below_cached_blocks_evicts_them_and_is_reached() {
     );
 }
 
-/// A bound below the pages a running request holds waits for it: the request runs to its end,
-/// every page placed from the bound on lies within the bound, and once the request ended the
-/// bound is responded to with units within it; a prompt arriving meanwhile runs within the bound
-/// too (SD §2.4 `Bound`).
+/// A bound below the pages a running request holds waits for it: the request runs to its end, every
+/// page placed from the bound on lies within the bound, and once the request ended the bound is
+/// responded to with units within it; a prompt arriving meanwhile runs within the bound too.
 #[test]
 fn a_bound_waits_for_the_running_request_past_it_and_places_within_it() {
     let mut harness = Deployment::tokens().build();

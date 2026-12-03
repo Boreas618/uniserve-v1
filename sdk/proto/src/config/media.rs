@@ -62,22 +62,16 @@ pub const DEFAULT_FIRST_TEXT_CAPACITY: u32 = 1024;
 /// own, and each capacity costs one captured encode per request count.
 pub const DEFAULT_TEXT_CAPACITY_STEP: u32 = 2048;
 
-/// The bytes of one page of a denoising rank's host latent region, where a preempted request's
-/// trajectory is saved, when `video_config.latent_page_bytes` is unset: a mebibyte, a whole
-/// number of float32 samples. A saved trajectory takes whole pages, so a page bounds what a save
-/// copies past the trajectory, and the region's pages are what its numbering counts.
-pub const DEFAULT_LATENT_PAGE_BYTES: u32 = 1 << 20;
-
 /// Video generation (`video_config`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VideoConfig {
     /// Longest admitted output, in seconds, within the model's own bounds; the model family's
-    /// default when unset, which the leader states once it reads the checkpoint.
+    /// default when unset, which the model's processor applies.
     pub max_seconds: Option<f64>,
     /// Output sizes startup prepares, each `WxH` in pixels (`1344x768`); the model refuses a
-    /// size it does not generate. The model family's default sizes when unset, which the leader
-    /// states once it reads the checkpoint; none for a model that generates no video.
+    /// size it does not generate. The model family's default sizes when unset, which the model's
+    /// processor applies; none for a model that generates no video.
     pub sizes: Option<Vec<String>>,
     /// Prompt capacities startup captures, strictly increasing and none above
     /// `max_model_len`, which completes them as the largest;
@@ -87,9 +81,6 @@ pub struct VideoConfig {
     /// Denoiser rows one request's conditions may take; the largest
     /// condition set the denoiser admits when unset.
     pub max_condition_rows: Option<u32>,
-    /// The bytes of one page of a denoising rank's host latent region, a whole number of
-    /// float32 samples; [`DEFAULT_LATENT_PAGE_BYTES`] when unset.
-    pub latent_page_bytes: Option<NonZeroU32>,
 }
 
 impl VideoConfig {
@@ -105,13 +96,6 @@ impl VideoConfig {
             .take_while(|capacity| *capacity < longest)
             .collect(),
         }
-    }
-
-    /// The bytes of one page of the host latent region: the stated ones, or
-    /// [`DEFAULT_LATENT_PAGE_BYTES`].
-    pub fn latent_page_bytes(&self) -> u32 {
-        self.latent_page_bytes
-            .map_or(DEFAULT_LATENT_PAGE_BYTES, NonZeroU32::get)
     }
 }
 
@@ -155,8 +139,8 @@ pub struct MediaSources<D: MediaDefaults> {
     /// file. An image's probe reads its header alone.
     #[serde(default = "media_defaults::probe_timeout", with = "values::duration")]
     pub probe_timeout: Duration,
-    /// Media probed at once across requests; the daemon's available parallelism (its CPU set
-    /// and quota) when unset.
+    /// Media probed at once across requests; the available parallelism (its CPU set and quota)
+    /// of the engine process that probes them when unset.
     #[serde(default)]
     pub max_concurrent_probes: Option<NonZeroUsize>,
     /// The table's defaults.

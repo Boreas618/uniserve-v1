@@ -79,13 +79,17 @@ impl Sources {
     pub fn of<'a>(files: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> Self {
         let mut sources = Self::default();
         for (package, file, text) in files {
-            sources.packages.entry(package.to_owned()).or_default().insert(
-                file.to_owned(),
-                Text {
-                    digest: compile::digest(text.as_bytes()),
-                    text: Arc::from(text),
-                },
-            );
+            sources
+                .packages
+                .entry(package.to_owned())
+                .or_default()
+                .insert(
+                    file.to_owned(),
+                    Text {
+                        digest: compile::digest(text.as_bytes()),
+                        text: Arc::from(text),
+                    },
+                );
         }
         sources
     }
@@ -131,9 +135,9 @@ impl Sources {
                 .packages
                 .iter()
                 .flat_map(|(package, files)| {
-                    files.iter().map(|(file, text)| {
-                        ((package.clone(), file.clone()), text.digest.clone())
-                    })
+                    files
+                        .iter()
+                        .map(|(file, text)| ((package.clone(), file.clone()), text.digest.clone()))
                 })
                 .collect()
         };
@@ -594,25 +598,25 @@ impl Generation {
         self.number
     }
 
-    /// Whether every module the launch entry `key` of `operator` names is loaded in this
+    /// Whether every module the launch entry `key` names is loaded in this
     /// generation: the entry of a call ([`crate::call`]) is the path it resolved to, its kernel's
     /// identity and the key of every module its launch reached. A kernel of the deployment's
     /// module (identity [`crate::PACKAGE`]) is the module's, registered at any path of any
     /// operator, the operators the module itself declares among them, so its entry is held once
-    /// its modules are; a kernel of any other identity is held only where this generation's
-    /// registry covers the operator.
-    pub fn contains(&self, operator: &str, key: &str) -> bool {
-        self.resolves(operator, key)
+    /// its modules are, as is a direct compiled module launch (`"launch module <key>"`); an entry
+    /// of any other identity is not held.
+    pub fn contains(&self, key: &str) -> bool {
+        self.resolves(key)
             && key
                 .split(' ')
                 .skip(2)
                 .all(|word| Key::parse(word).is_ok_and(|key| self.modules.contains_key(&key)))
     }
 
-    /// The loaded images a launch of `operator` with the launch entry `key` runs: the modules
+    /// The loaded images a launch with the launch entry `key` runs: the modules
     /// the entry names that this generation loaded, in the entry's order.
-    pub fn images(&self, operator: &str, key: &str) -> Vec<Arc<Image>> {
-        if !self.resolves(operator, key) {
+    pub fn images(&self, key: &str) -> Vec<Arc<Image>> {
+        if !self.resolves(key) {
             return Vec::new();
         }
         key.split(' ')
@@ -622,9 +626,9 @@ impl Generation {
             .collect()
     }
 
-    /// Whether a call of `operator` with the launch entry `key` resolves to a package kernel or a
-    /// direct compiled module launch (`"launch module <key>"`).
-    fn resolves(&self, _operator: &str, key: &str) -> bool {
+    /// Whether the launch entry `key` resolves to a package kernel or a direct compiled module
+    /// launch (`"launch module <key>"`): the entries a generation's modules serve.
+    fn resolves(&self, key: &str) -> bool {
         matches!(key.split(' ').nth(1), Some(crate::PACKAGE | "module"))
     }
 
@@ -844,23 +848,19 @@ mod generation_tests {
         assert!(refused.contains("truncated"), "{refused}");
     }
 
-    /// A kernel the deployment's module registers is held by a generation whose registry covers
-    /// none of its operator, an operator the module declares itself, once the modules its launch
-    /// reached are loaded; an entry of another identity is not.
+    /// A kernel the deployment's module registers is held by a generation, whatever its
+    /// operator, once the modules its launch reached are loaded; an entry of another identity is
+    /// not.
     #[test]
     fn a_generation_holds_the_kernels_of_the_deployment_module() {
         let generation = Generation::new(1);
         let unloaded = "a".repeat(64);
 
-        assert!(generation.contains("hc_expand", "hc_expand package"));
-        assert!(generation.contains("range_marker", "range_marker/attention package"));
-        assert!(!generation.contains("hc_expand", &format!("hc_expand package {unloaded}")));
-        assert!(!generation.contains("launch", &format!("launch module {unloaded}")));
-        assert!(!generation.contains("hc_expand", "hc_expand built-in"));
-        assert!(
-            generation
-                .images("hc_expand", "hc_expand package")
-                .is_empty()
-        );
+        assert!(generation.contains("hc_expand package"));
+        assert!(generation.contains("range_marker/attention package"));
+        assert!(!generation.contains(&format!("hc_expand package {unloaded}")));
+        assert!(!generation.contains(&format!("launch module {unloaded}")));
+        assert!(!generation.contains("hc_expand built-in"));
+        assert!(generation.images("hc_expand package").is_empty());
     }
 }

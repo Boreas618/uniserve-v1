@@ -29,14 +29,14 @@
 //! are those OpenAI's image inputs accept, PNG, JPEG, WebP and GIF (its first
 //! frame), and an image's header is checked against them and against the
 //! largest image the readers decode ([`crate::probe::readable`]) before any
-//! pixel is decoded. The lossless PNG decoder, with 16-bit samples reduced to
-//! 8 bits as Pillow reduces them, reproduces Pillow's bytes exactly, which the
+//! pixel is decoded. The lossless PNG decoder, with 16-bit samples reduced to 8
+//! bits as Pillow reduces them, reproduces Pillow's bytes exactly, which the
 //! tests assert; JPEG rounds differently from libjpeg-turbo by a few units per
-//! channel, which the design's numerical tolerance allows and the §10 visual
-//! check covers. WebP and GIF have no reference fixtures here, so no equality
-//! with Pillow is claimed for them. Every decoder that exposes EXIF metadata
-//! (JPEG, PNG's `eXIf` chunk, WebP) has its orientation applied, all eight
-//! EXIF cases included.
+//! channel, which the design's numerical tolerance allows and the visual check
+//! covers. WebP and GIF have no reference fixtures here, so no equality with
+//! Pillow is claimed for them. Every decoder that exposes EXIF metadata (JPEG,
+//! PNG's `eXIf` chunk, WebP) has its orientation applied, all eight EXIF cases
+//! included.
 
 use std::borrow::Cow;
 use std::ops::Range;

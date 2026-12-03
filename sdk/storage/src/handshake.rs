@@ -32,11 +32,10 @@ impl std::fmt::Display for Scope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Claim(pub [u8; 16]);
 
-/// Who makes a claim of an epoch ([`Request::Claim`]): the server retains an
-/// epoch's storage of each scope that some claimant of the epoch names, so a
-/// claimant's claim ends no other claimant's retention, and a claimant ends
-/// its own by claiming again without the scope (or the epoch's retirement
-/// ends every claimant's).
+/// Who makes a claim of an epoch ([`Request::Claim`](crate::protocol::Request::Claim)): the server
+/// retains an epoch's storage of each scope that some claimant of the epoch names, so a claimant's
+/// claim ends no other claimant's retention, and a claimant ends its own by claiming again without
+/// the scope (or the epoch's retirement ends every claimant's).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Claimant {
@@ -93,10 +92,10 @@ pub enum Role {
     },
     /// The Mooncake connector the server runs.
     Connector,
-    /// The Transfer Server the server runs, which copies bytes between the
-    /// storage the server holds. Every quota of a GPU it uses reserves its CUDA
-    /// context there, at the bytes its host's calibration states
-    /// ([`Request::Measured`]), and any staging it reserves ([`Request::Quota`]).
+    /// The Transfer Server the server runs, which copies bytes between the storage the server
+    /// holds. Every quota of a GPU it uses reserves its CUDA context there, at the bytes its host's
+    /// calibration states ([`Request::Measured`](crate::protocol::Request::Measured)), and any
+    /// staging it reserves ([`Request::Quota`](crate::protocol::Request::Quota)).
     Transfer,
     /// A process of another host of `deployment`, connected to the server's TCP endpoint:
     /// that host's Transfer Server, which READs and WRITEs storage of this host through NIXL
@@ -165,7 +164,7 @@ impl Proof {
 }
 
 /// The first message on a connection: the window of versions the client
-/// speaks ([`VERSIONS`]) and its role.
+/// speaks ([`VERSIONS`](crate::protocol::VERSIONS)) and its role.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     /// The oldest version the client speaks, its one version when it states no

@@ -2,8 +2,7 @@
 //! [`evoserve_core::serving::Serving`].
 //!
 //! The machine decides; the driver performs. Every output of the machine becomes its effect here,
-//! and every completion of an effect goes back to the machine as an input (core-audit §2,
-//! principles 4 and 5):
+//! and every completion of an effect goes back to the machine as an input:
 //!
 //! | Output | Effect | Input fed back |
 //! | --- | --- | --- |
@@ -22,7 +21,7 @@
 //! | `Forget` | `Request::Detach` (none for a lent owner); the entry leaves | — |
 //! | `Fault` | the schedule's fault ([`Scheduler::schedule_failed`]) | — |
 //!
-//! The pool's questions to the queue pair's allocator (`Completion::Ask`) are answered by the
+//! The pool's questions to the queue pair's allocator (`Completion::Upcall`) are answered by the
 //! allocator host ([`super::allocator`]).
 //!
 //! Arrivals wait in the scheduler's queue of immutable inputs until a group has a slot: a request
@@ -49,6 +48,7 @@ mod blocks;
 mod bounds;
 mod events;
 mod relief;
+mod reserve;
 mod tier;
 
 use std::collections::{HashMap, HashSet};
@@ -73,6 +73,8 @@ use super::entry::Launched;
 use super::package::Fault;
 use super::probes::BlockEvent;
 use super::types::{Error, GrowItem};
+
+pub(super) use reserve::Reserve;
 
 /// The serving schedule's fault for a value the serving machine refused, stated as the
 /// router states the same value of a request it routes.
@@ -966,6 +968,12 @@ impl Scheduler {
             self.unhold(home);
             return;
         };
+        // The shared blocks it still held may have lost their last holder.
+        for key in entry.shared.values() {
+            if let Some(block) = self.blocks.id_of(key) {
+                self.blocks.release(block);
+            }
+        }
         // A load under way into the owner, or waiting to start, ends with it: the machine
         // forgot the request.
         self.loading
@@ -1026,11 +1034,11 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    /// The host tier's write policy (SD §4.4 "The write policy"): every block a commit
-    /// published of a class with a host tier is offered to the machine to store there, once; a
-    /// sliding window's block only when the window still reads it at an aligned boundary of
-    /// the request's prompt (the deepest a reissue of the prompt can reuse, and the prompt's
-    /// last), so that a later prompt that reuses that boundary finds its window on the host.
+    /// The host tier's write policy: every block a commit published of a class with a host tier is
+    /// offered to the machine to store there, once; a sliding window's block only when the window
+    /// still reads it at an aligned boundary of the request's prompt (the deepest a reissue of the
+    /// prompt can reuse, and the prompt's last), so that a later prompt that reuses that boundary
+    /// finds its window on the host.
     pub(in crate::scheduler::serving) fn offer(&mut self, request: RequestId, blocks: Vec<(usize, usize, Key, usize)>) {
         if self.hosted.is_empty() {
             return;
@@ -1457,7 +1465,7 @@ impl Scheduler {
     /// the end of a lend.
     fn unsolicited(&mut self, completion: Completion) {
         let answers = match completion {
-            Completion::Ask {
+            Completion::Upcall {
                 question,
                 migrate,
                 demands,

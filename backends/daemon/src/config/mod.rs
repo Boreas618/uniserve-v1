@@ -5,7 +5,7 @@
 //! most deployments state; the rest sit in `*_config` tables, one per owner of the behavior they
 //! configure (`cuda_graph_config` for graph capture, `moe_config` for expert parallelism,
 //! `video_config` for video generation, and so on). [`parse`] reads a package's `config.toml`;
-//! each part of the server reads its own table, and [`Config::engine_config`] resolves what of
+//! each part of the server reads its own table, and [`engine_config`] resolves what of
 //! it builds the engine processes. No option comes from the command line, and none states which
 //! node serves it: a node finds its place in `hosts`, its nodes' addresses, as the entry that
 //! resolves to an address of its own or the entry it is started as ([`node`], [`Identity`]).
@@ -13,7 +13,7 @@
 //! Some options configure what one kind of model serves: the token batch budgets and
 //! `chat_config` configure chat models, and `video_config` and `media_config` configure
 //! video models. A start refuses such an option stated for a checkpoint of
-//! another kind rather than ignoring it ([`Stated::refuse_foreign_options`]).
+//! another kind rather than ignoring it ([`refuse_foreign_options`]).
 
 mod args;
 pub mod node;
@@ -29,7 +29,7 @@ pub use proto::request::StandbyStorage;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub use args::{Stated, parse, parse_table, printed};
+pub use args::{Stated, parse, parse_printed, parse_table, printed};
 use proto::admin::{InFlight, PreviousEpoch};
 pub use proto::config::{
     ChatConfig, ChatTemplateContentFormat, CudaGraphConfig, DeviceConfig, KvCacheConfig,
@@ -51,7 +51,7 @@ enum Scope {
     Every,
     /// The deployments of one kind of model, by what the served family's `Serving` declares; it
     /// is refused for a model of another kind rather than ignored
-    /// ([`Stated::refuse_foreign_options`]).
+    /// ([`refuse_foreign_options`]).
     ///
     /// Chat models schedule token batches, render chat prompts and call a causal language
     /// model's operators (attention, the grouped expert GEMM and the expert exchange, whose
@@ -602,17 +602,44 @@ impl Default for UpdateConfig {
     }
 }
 
-/// The chat options the epoch's engines read: `chat_config` with its template file read into
-/// its source, so every engine of the epoch renders the template the leader read, wherever it
-/// runs.
-fn chat(config: &ChatConfig) -> anyhow::Result<ChatConfig> {
-    let mut chat = config.clone();
-    if let Some(proto::config::ChatTemplateSource::File(path)) = &chat.template {
-        let source = std::fs::read_to_string(path)
-            .with_context(|| format!("reading `chat_config.template` {}", path.display()))?;
-        chat.template = Some(proto::config::ChatTemplateSource::Inline(source));
-    }
-    Ok(chat)
+/// The chat options the epoch's processors read (`evoserve::checkpoint::Checkpoint::chat`):
+/// `chat_config` with its template as its text, read here from a template file, so every engine
+/// of the epoch renders the template the leader read, wherever it runs, and no engine reads a
+/// file of the configuration.
+///
+/// # Errors
+///
+/// A template file that does not read.
+fn chat(config: &ChatConfig) -> anyhow::Result<evoserve::processor::ChatOptions> {
+    use evoserve::processor::{ChatOptions, ContentFormat};
+
+    let template = match &config.template {
+        None => None,
+        Some(proto::config::ChatTemplateSource::Inline(source)) => Some(source.clone()),
+        Some(proto::config::ChatTemplateSource::File(path)) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading `chat_config.template` {}", path.display()))?,
+        ),
+    };
+
+    Ok(ChatOptions {
+        template,
+        template_kwargs: config
+            .template_kwargs
+            .iter()
+            .flatten()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+        content_format: config.template_content_format.map(|format| match format {
+            ChatTemplateContentFormat::String => ContentFormat::String,
+            ChatTemplateContentFormat::OpenAi => ContentFormat::OpenAi,
+            ChatTemplateContentFormat::Preserve => ContentFormat::Preserve,
+        }),
+        reasoning_parser: match config.reasoning_parser {
+            ReasoningParser::Auto => evoserve::processor::ReasoningParser::Auto,
+            ReasoningParser::None => evoserve::processor::ReasoningParser::None,
+        },
+    })
 }
 
 /// The configuration this deployment's epoch engines are built from.

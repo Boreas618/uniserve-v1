@@ -69,12 +69,12 @@ mod stream;
 mod sys;
 pub mod trace;
 
-pub use context::{DeviceGuard, PrimaryContext, profiler_start, profiler_stop};
+pub use context::{DeviceGuard, PrimaryContext};
 pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, MemoryInfo};
 pub use error::{Error, Result};
 pub use graph::{
     Capture, CaptureMode, CaptureNode, Graph, GraphExec, GraphNode, GraphNodeKind, Retarget, fence,
-    open_captures, resume,
+    resume,
 };
 pub use kernel::launch::{Cluster, ClusterScheduling, FunctionAttribute, LaunchConfig};
 pub use kernel::library::{Function, Library, ParamInfo};
@@ -84,7 +84,7 @@ pub use memory::allocation::{DeviceAllocation, HostRegistration, PeerMapping, Pi
 pub use memory::allocator::{Allocator, Buffer};
 pub use memory::copy::{
     CopyBatch, Pitched, PitchedBatch, Recording, copy, copy_from_host, copy_to_host, fill_rows_u8,
-    fill_rows_u32, fill_u8, fill_u16, fill_u32,
+    fill_rows_u32, fill_u8, fill_u32,
 };
 pub use memory::lease::{Behind, Issued, Keeper, Lease, Lender, Memory, WeakLease};
 pub use memory::pool::{Budget, PoolKind, VirtualPool};

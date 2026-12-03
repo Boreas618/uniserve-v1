@@ -30,19 +30,6 @@ pub struct FrameClips {
     pub tail_latent_frames: u32,
 }
 
-/// One clip a condition is cut into: the frames it reads and the latent frames it writes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ClipSpan {
-    /// The clip's first frame.
-    pub first: u32,
-    /// Frames the clip reads.
-    pub frames: u32,
-    /// The clip's first latent frame.
-    pub latent: u32,
-    /// Latent frames the clip writes.
-    pub latents: u32,
-}
-
 impl FrameClips {
     /// Frames of the tail past the whole clips, which a decoded clip hands its successor to fade
     /// against.
@@ -98,53 +85,6 @@ impl FrameClips {
             _ => frames.div_ceil(self.clip_frames) * self.clip_latent_frames - self.token_drop(),
         }
     }
-
-    /// The legal frame count whose latent timeline is `latent_frames` long, the inverse of
-    /// [`Self::latent_frames`] on legal counts; `None` for a latent count no legal count encodes to.
-    pub const fn frames_of_latents(&self, latent_frames: u32) -> Option<u32> {
-        let Some(clips) = latent_frames.checked_sub(self.tail_latent_frames) else {
-            return None;
-        };
-        if clips == 0 || !clips.is_multiple_of(self.clip_latent_frames) {
-            return None;
-        }
-        Some(self.min_frames + (clips / self.clip_latent_frames - 1) * self.clip_frames)
-    }
-
-    /// The clips a condition of `frames` frames is cut into, in order.
-    ///
-    /// Each clip is encoded alone: the frames it reads and the latent frames it writes, the last
-    /// clip holding what is left of both ([`Self::latent_frames`]). A still is one clip of one frame;
-    /// no frame is no clip.
-    pub fn clips(&self, frames: u32) -> Vec<ClipSpan> {
-        let total = self.latent_frames(frames);
-        let mut spans = Vec::with_capacity(frames.div_ceil(self.clip_frames.max(1)) as usize);
-        let (mut first, mut latent) = (0, 0);
-        while first < frames {
-            let length = self.clip_frames.min(frames - first);
-            let latents = self.clip_latent_frames.min(total - latent);
-            spans.push(ClipSpan {
-                first,
-                frames: length,
-                latent,
-                latents,
-            });
-            first += length;
-            latent += latents;
-        }
-        spans
-    }
-
-    /// Whether the rule is positive, leaves a tail of at most one clip past the first clip, and
-    /// keeps some of the final clip's latent frames.
-    pub const fn is_valid(&self) -> bool {
-        self.clip_frames > 0
-            && self.min_frames > self.clip_frames
-            && self.tail_frames() <= self.clip_frames
-            && self.clip_latent_frames > 0
-            && self.tail_latent_frames > 0
-            && self.tail_latent_frames <= self.clip_latent_frames
-    }
 }
 
 /// Frames of `seconds` of video at `fps`: the product rounded half to even, as the reference
@@ -195,46 +135,9 @@ mod tests {
         assert_eq!(RULE.latent_frames(1), 1, "a still");
         assert_eq!(RULE.latent_frames(8), 2);
         assert_eq!(RULE.latent_frames(15), 5);
-        // A generated count's latent timeline: three a clip and the tail's two, which the inverse
-        // returns to the count.
+        // A generated count's latent timeline: three a clip and the tail's two.
         for frames in (13..=400).filter(|frames| RULE.is_legal(*frames)) {
-            let latents = RULE.latent_frames(frames);
-            assert_eq!(latents, RULE.units(frames) * 3 + 2);
-            assert_eq!(RULE.frames_of_latents(latents), Some(frames));
+            assert_eq!(RULE.latent_frames(frames), RULE.units(frames) * 3 + 2);
         }
-        assert_eq!(RULE.frames_of_latents(2), None);
-        assert_eq!(RULE.frames_of_latents(6), None);
-    }
-
-    #[test]
-    fn a_condition_is_cut_into_clips_that_partition_its_latents() {
-        let spans = RULE.clips(15);
-        assert_eq!(
-            spans,
-            [
-                ClipSpan {
-                    first: 0,
-                    frames: 8,
-                    latent: 0,
-                    latents: 3
-                },
-                ClipSpan {
-                    first: 8,
-                    frames: 7,
-                    latent: 3,
-                    latents: 2
-                },
-            ]
-        );
-        assert_eq!(
-            RULE.clips(1),
-            [ClipSpan {
-                first: 0,
-                frames: 1,
-                latent: 0,
-                latents: 1
-            }]
-        );
-        assert!(RULE.clips(0).is_empty());
     }
 }

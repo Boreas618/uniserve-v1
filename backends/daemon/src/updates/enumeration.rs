@@ -67,6 +67,9 @@ struct Configuration {
     targets: Vec<Engine>,
     across: bool,
     keeps: PreviousEpoch,
+    /// Whether the continuations of the requests a drain migrates recompute their state rather
+    /// than keep it (`EpochSwitch::recompute`); across layouts a drain lends them only when not.
+    recompute: bool,
     /// The thousandths of new requests the targets take at first; below `WHOLE` the operator
     /// may set it whole (`Input::Steer`).
     share: u32,
@@ -156,6 +159,7 @@ fn configurations() -> Vec<Configuration> {
         targets: vec![engine(HOST, 9, 0, TARGET)],
         across: false,
         keeps,
+        recompute: false,
         share: WHOLE,
         refusals: Refusals::default(),
         relaunch: None,
@@ -173,6 +177,7 @@ fn configurations() -> Vec<Configuration> {
             targets: Vec::new(),
             across: false,
             keeps: PreviousEpoch::Parked,
+            recompute: false,
             share: WHOLE,
             refusals: Refusals::default(),
             relaunch: None,
@@ -200,6 +205,20 @@ fn configurations() -> Vec<Configuration> {
         Configuration {
             bystanders: vec![engine(HOST, 5, 1, SERVING)],
             ..epoch("epoch-replicas", PreviousEpoch::Weights)
+        },
+        // One target of another layout on the serving engine's host: the drain gives memory back
+        // and lends the requests it still runs at its deadline, or, with the update recomputing
+        // them, lends nothing.
+        Configuration {
+            across: true,
+            depth: 8,
+            ..epoch("epoch-across", PreviousEpoch::Parked)
+        },
+        Configuration {
+            across: true,
+            recompute: true,
+            depth: 8,
+            ..epoch("epoch-across-recompute", PreviousEpoch::Parked)
         },
         // The target takes half of the new requests until the operator sets the share whole or
         // a commit does; lost on trial, the leader starts it again at launch 22.
@@ -356,7 +375,6 @@ impl Deployment {
             Form::Generation => Some(Update::generation(
                 1,
                 target,
-                Arc::clone(&epochs),
                 recorded,
                 "engine".to_owned(),
                 nodes,
@@ -404,7 +422,7 @@ impl Deployment {
                     record,
                     launches,
                     keeps: configuration.keeps,
-                    recompute: false,
+                    recompute: configuration.recompute,
                     drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
                     complete: false,
                     share: configuration.share,
@@ -420,7 +438,6 @@ impl Deployment {
                 Some(Update::epoch(
                     1,
                     target,
-                    Arc::clone(&epochs),
                     recorded,
                     "engine".to_owned(),
                     nodes,
@@ -502,9 +519,11 @@ impl Deployment {
             }
             Input::Threshold => {
                 let _ = self.updater.sample_trial(1, (10, 10));
-                let _ = self
-                    .updater
-                    .controller_rollback(1, "trial", "failure_rate breached".to_owned());
+                let _ = self.updater.controller_rollback(
+                    1,
+                    "trial",
+                    "failure_rate breached".to_owned(),
+                );
             }
             Input::Steer => {
                 self.updater.steer(
@@ -1042,6 +1061,16 @@ fn epoch_hosts() {
 #[test]
 fn epoch_replicas() {
     enumerate_named("epoch-replicas");
+}
+
+#[test]
+fn epoch_across() {
+    enumerate_named("epoch-across");
+}
+
+#[test]
+fn epoch_across_recompute() {
+    enumerate_named("epoch-across-recompute");
 }
 
 #[test]

@@ -2,8 +2,8 @@
 //! stamps to, and [`WorkerExecutor`], the executor over the node's workers and peers.
 //!
 //! A scheduler hands its executor a batch to run, a completion of the buffer pool to map into a
-//! group's device block tables, and requests for a group to stamp (the architecture documentation
-//! §2.1, `Executor`). [`WorkerExecutor`] hands each to the node's [`Route`], which numbers the
+//! group's device block tables, and requests for a group to stamp (`docs/architecture.md`, "The
+//! engine's modules"). [`WorkerExecutor`] hands each to the node's [`Route`], which numbers the
 //! jobs of the worker group they name and gives them to every rank of the group, the workers of
 //! this node and the peers that hold its other ranks ([`peers`]), in the order they were passed,
 //! and it returns what they produce to the scheduler as [`Message`]s on its one channel:
@@ -20,7 +20,7 @@
 //!   the outputs of the group's batches passed before them (below);
 //! - a map sends nothing. A map or a stamp that fails leaves the group's device block tables
 //!   without what the scheduler counts on: its failure arrives as `Message::Failed`, in its place
-//!   among the group's messages, and the scheduler fails at once (SD §3.7).
+//!   among the group's messages, and the scheduler fails at once.
 //!
 //! ## Threads and state
 //!
@@ -60,7 +60,6 @@ use crossbeam_channel::{Receiver, Sender};
 use storage::runtime::{self, Completion, GroupId};
 
 pub use self::route::Route;
-pub use self::upstream::{Operate, Upstream};
 use crate::batch::{Batch, BatchOutput};
 pub use crate::scheduler::Executor;
 use crate::scheduler::{Error, Message};

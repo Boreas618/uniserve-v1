@@ -443,42 +443,6 @@ impl Attention {
         self.compressor.is_some() || self.indexer.is_some()
     }
 
-    /// Attention over pre-quantized `(x_codes, x_scales)` alongside BF16 `x` (for BF16 compressor /
-    /// indexer weight projections), returning the reduced BF16 output.
-    #[allow(clippy::too_many_arguments)]
-    pub fn forward_quantized(
-        &self,
-        x: &Tensor,
-        x_codes: &Tensor,
-        x_scales: &Tensor,
-        batch: &Lent<'_>,
-        rope: &Rope,
-        selection: &mut Option<Tensor>,
-        candidates: &mut Option<Tensor>,
-    ) -> Result<Tensor> {
-        let mut dedup = None;
-        // The all-reduce below is not the fused HC one, so `wo_b` stores nothing into the ring.
-        let (mut out, _) = self.forward_quantized_local(
-            x,
-            x_codes,
-            x_scales,
-            batch,
-            rope,
-            selection,
-            candidates,
-            &mut dedup,
-            || Ok(()),
-            false,
-        )?;
-        if self.wo_b.reduces() {
-            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
-                axis: Axis::Tensor.code() as usize,
-                x: &mut out,
-            })?;
-        }
-        Ok(out)
-    }
-
     /// Attention over pre-quantized `(x_codes, x_scales)` alongside BF16 `x`, returning this TP
     /// rank's pre-allreduce BF16 output so the caller can fuse `AllReduce` into hyper-connection
     /// post+reduce+norm+quant. Invokes `before_out` right before `wo_b` (after `wo_a`) so a

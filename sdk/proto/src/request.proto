@@ -435,10 +435,8 @@ message EngineCommand {
     Route route = 36;
     // Respond to one batch of the events a subscription reads
     // (`HandledBytes.subscription`) through the engine-hosted wasm `Handler`
-    // that accepted it; responded with `FormattedEvents`. Sent on a connection
-    // whose agreed version is `proto::SUBSCRIPTIONS` or later.
+    // that accepted it; responded with `FormattedEvents`.
     Notify notify = 37;
-    // NAME-PENDING: `fetch_response`.
     // Answer the `Fetch` a `HandleBytes`' handler reported with the next rows
     // of its cursor; responded as that `HandleBytes` is (`HandledBytes`), or
     // with the handler's next `Fetch`. Sent on a connection whose agreed
@@ -669,8 +667,7 @@ message ComputeTask {
   optional uint32 prefill_slot = 6;
   optional uint32 decode_slot = 7;
   // The response's further choices, after the first, in index order, each one engine request:
-  // a completion of several prompts or samples. Sent on a connection whose agreed version is
-  // `proto::CHOICES` or later.
+  // a completion of several prompts or samples.
   repeated ComputeChoice choices = 8;
   // Where the response is delivered when the handler named a place other than the request's
   // connection (`evoserve::request::Request::reply_to`): the daemon answers the request's
@@ -719,7 +716,6 @@ message ComputeChoice {
   optional uint32 decode_slot = 3;
 }
 
-// NAME-PENDING: `Fetch`, `Fetch.table`.
 // The handler of a `HandleBytes` reads rows of the observation store's
 // tables, which the daemon holds, through cursors: each `Fetch` asks for the
 // next rows of one, and the handler waits for the `FetchResponse` that
@@ -739,7 +735,6 @@ message Fetch {
   string table = 3;
 }
 
-// NAME-PENDING: `FetchResponse`, `FetchResponse.correlation_id`.
 // The next rows of a cursor a handler fetched (`Fetch`): rows as a JSON array
 // of at most `proto::FETCH_MAX_BYTES` (one row at least, while any is left),
 // each `stats` series' rows read at one instant; an empty array once the
@@ -781,7 +776,6 @@ message MediaFetched {
   uint32 refused = 4;
 }
 
-// NAME-PENDING: `ResponsePart`.
 // A part of the response bytes of the `HandledBytes` that answers command
 // `id`: a response longer than `proto::FETCH_MAX_BYTES` crosses as parts of
 // that size, in order, then the `Operated` whose `HandledBytes.response` is
@@ -811,6 +805,13 @@ message HandleBytes {
   optional string api_key = 10;
   uint64 max_request_body = 11;
   uint64 max_request_head = 12;
+  // The longest client `X-Request-Id`, in bytes, the request's handler reads
+  // (`server_config.max_request_id`); a longer one is removed before it reads
+  // the request.
+  uint64 max_request_id = 14;
+  // Whether every response head states the ID the request runs under in an
+  // `X-Request-Id` header (`server_config.request_id_headers`).
+  bool request_id_headers = 15;
   // The trace id the daemon gave the request these bytes may complete, which
   // the spans of the engine's handling name and every request it lowers
   // carries (`Request.trace`); 0 for bytes the daemon traces not, whose
@@ -828,8 +829,7 @@ message HandledBytes {
   // Set when the handler accepted a subscription to the observation store's
   // events: `response` is the head of its response, and the daemon notifies
   // the subscription of each batch of events appended from then on
-  // (`Notify`). Sent on a connection whose agreed version is
-  // `proto::SUBSCRIPTIONS` or later.
+  // (`Notify`).
   optional Subscription subscription = 6;
   // Set when the handler asked for an operation on a background request's
   // record (`evoserve::request::Action::{Video, Retrieve, List, Cancel,
@@ -848,8 +848,6 @@ message HandledBytes {
   uint64 need_bytes = 8;
 }
 
-// NAME-PENDING: `JobRequest`, `JobCreate`, `JobRecord`, `JobStatus`, `JobFailure`, `JobMedia`,
-// `FormatJob`.
 // An operation on the job records the leader daemon holds: the records of
 // background requests, which outlive the connection that created them and the
 // epoch that computed them.
@@ -1018,7 +1016,6 @@ message Operated {
     ControllerDecision controller_decision = 16;
     Routed routed = 17;
     // `HandleBytes`' handler waits for the next rows of a cursor.
-    // NAME-PENDING: `fetch`.
     Fetch fetch = 18;
     TargetLostStated target_lost_stated = 19;
     // `HandleBytes`' handler waits for the media its request names by URL.

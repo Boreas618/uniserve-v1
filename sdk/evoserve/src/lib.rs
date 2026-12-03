@@ -8,7 +8,8 @@
 //! This crate holds only mechanism, standard interfaces, and the boundary ABI
 //! ([The numerical library](../../docs/architecture.md#the-numerical-library)):
 //!
-//! - the one mechanism of the core, [`interface`], and operator/kernel dispatch, [`kernel`];
+//! - the one mechanism of the core, [`interface`](mod@interface), and operator/kernel dispatch,
+//!   [`kernel`];
 //! - the standard interfaces: [`tier::Tier`], [`model::Model`], [`handler::Handler`],
 //!   [`schedule::Schedule`], [`runner::Runner`], [`controller::Controller`], [`probe::Probe`],
 //!   [`kv::KvPolicy`], and [`progress::Accept`];
@@ -771,15 +772,19 @@ mod boundary {
         pub reasoning_parser: ReasoningParser,
     }
 
-    /// A JSON object as a field encodes it: its JSON text.
+    /// A JSON object as a field encodes it: its JSON text, its names in order, so that equal
+    /// objects encode alike (an engine configuration's identity hashes the text).
     mod json_object {
+        use std::collections::BTreeMap;
+
         use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
         pub(super) fn serialize<S: Serializer>(
             object: &serde_json::Map<String, serde_json::Value>,
             serializer: S,
         ) -> Result<S::Ok, S::Error> {
-            serde_json::to_string(object)
+            let ordered: BTreeMap<&String, &serde_json::Value> = object.iter().collect();
+            serde_json::to_string(&ordered)
                 .map_err(serde::ser::Error::custom)?
                 .serialize(serializer)
         }

@@ -349,46 +349,6 @@ pub(crate) proof fn lemma_link_frame(pre: Serving, post: Serving, s: int, lag: i
     }
 }
 
-/// An input that changed only what `Serving` keeps of request `id` (in slot `s`, or of a
-/// request it does not hold, `s` then naming the slot it is given), keeps the agreements of
-/// every other slot.
-pub(crate) proof fn lemma_others_frame(pre: Serving, post: Serving, s: int, id: RequestId, lagged: Set<int>)
-    requires
-        pre.spec_linked(lagged),
-        post.entries@.len() >= pre.entries@.len(),
-        post.contexts.reqs@.len() >= pre.contexts.reqs@.len(),
-        !pre.ids.map_view().dom().contains(id) || pre.ids.map_view()[id] == s,
-        forall|s2: int| 0 <= s2 < pre.entries@.len() && s2 != s ==> {
-            &&& #[trigger] post.entries@[s2] == pre.entries@[s2]
-            &&& post.contexts.reqs@[s2] == pre.contexts.reqs@[s2]
-        },
-        forall|x: RequestId| x != id && #[trigger] pre.ids.map_view().dom().contains(x) ==> {
-            &&& post.ids.map_view().dom().contains(x)
-            &&& post.ids.map_view()[x] == pre.ids.map_view()[x]
-            &&& post.requests.records_spec().dom().contains(x)
-            &&& rec_tla_eq(post.requests.records_spec()[x], pre.requests.records_spec()[x])
-            &&& spec_counted(post.spec_scheduled(x), pre.spec_scheduled(x))
-        },
-    ensures
-        forall|s2: int| 0 <= s2 < pre.entries@.len() && s2 != s
-            ==> #[trigger] post.spec_link(s2, spec_lag(lagged, s2)),
-{
-    assert forall|s2: int| 0 <= s2 < pre.entries@.len() && s2 != s
-        implies #[trigger] post.spec_link(s2, spec_lag(lagged, s2))
-    by {
-        let lag = spec_lag(lagged, s2);
-        assert(pre.spec_link(s2, lag));
-        assert(post.entries@[s2] == pre.entries@[s2]);
-        if pre.entries@[s2] is Some {
-            let x = pre.entries@[s2].unwrap().id;
-            assert(pre.ids.map_view().dom().contains(x));
-            assert(pre.ids.map_view()[x] == s2);
-            assert(x != id);
-        }
-        lemma_link_frame(pre, post, s2, lag);
-    };
-}
-
 /// A step sequence none of whose steps ran has run none (`Contexts.tla` `LastRan`).
 pub(crate) proof fn lemma_none_ran(steps: Seq<crate::contexts::Step>)
     requires

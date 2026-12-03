@@ -1,4 +1,4 @@
-//! Backend assumption J1 for the package code a toolchain child runs: it
+//! The toolchain confinement assumption for the package code a toolchain child runs: it
 //! ends within its time and memory limits, every process it starts ends with it, and it writes
 //! files only in its working directories; and a module reaches a reader only as the base sealed
 //! it.
@@ -196,10 +196,10 @@ fn eventually(condition: impl Fn() -> bool) -> bool {
     condition()
 }
 
-/// J1, filesystem scope: a compile job's package code writes nothing outside its working
-/// directories, so another deployment's key is compiled by that deployment's own job. J1, time:
-/// a process the job leaves, in a session of its own, ends with the job and never changes the
-/// published module.
+/// Toolchain confinement, filesystem scope: a compile job's package code writes nothing outside its
+/// working directories, so another deployment's key is compiled by that deployment's own job.
+/// Toolchain confinement, time: a process the job leaves, in a session of its own, ends with the
+/// job and never changes the published module.
 #[test]
 fn a_compile_job_writes_only_its_own_directories_and_its_processes_end_with_it() {
     let root = tempfile::tempdir().unwrap();
@@ -317,8 +317,8 @@ const HOG_SOURCE: Source = Source::Cuda {
     module: "build",
 };
 
-/// J1, memory: the job's memory bound holds for every process the job starts, whether it stays
-/// in the job's process group or starts a session of its own.
+/// Toolchain confinement, memory: the job's memory bound holds for every process the job starts,
+/// whether it stays in the job's process group or starts a session of its own.
 #[test]
 fn a_compile_jobs_memory_bound_holds_for_every_process_it_starts() {
     let root = tempfile::tempdir().unwrap();
@@ -352,9 +352,9 @@ fn a_compile_jobs_memory_bound_holds_for_every_process_it_starts() {
     }
 }
 
-/// J1, memory, counts the job's own processes: a job started by a process far larger than the
-/// job's bound (an engine's heap) runs to its end while its processes stay under the bound, and
-/// is killed once they exceed it.
+/// Toolchain confinement, memory, counts the job's own processes: a job started by a process far
+/// larger than the job's bound (an engine's heap) runs to its end while its processes stay under
+/// the bound, and is killed once they exceed it.
 #[test]
 fn a_compile_jobs_memory_bound_counts_its_own_processes_not_the_process_that_started_it() {
     const MIB: i64 = 1 << 20;
@@ -397,11 +397,11 @@ fn a_compile_jobs_memory_bound_counts_its_own_processes_not_the_process_that_sta
     drop(heap);
 }
 
-/// J1, memory, from the program's start: between its fork and its `execve` the program is a copy
-/// of the process that started the child, whose resident pages (an engine's whole heap) it shares
-/// copy-on-write and `VmRSS` counts as its own. Those pages are the starting process's, so a
-/// child whose program holds almost nothing is never ended for them, however long its program
-/// takes to execute.
+/// Toolchain confinement, memory, from the program's start: between its fork and its `execve` the
+/// program is a copy of the process that started the child, whose resident pages (an engine's whole
+/// heap) it shares copy-on-write and `VmRSS` counts as its own. Those pages are the starting
+/// process's, so a child whose program holds almost nothing is never ended for them, however long
+/// its program takes to execute.
 ///
 /// A loaded host can leave a forked program waiting for a CPU before it executes; the test holds
 /// each program it catches in that state with `SIGSTOP` for several of the base's memory reads.
@@ -539,9 +539,9 @@ const OTHER_SOURCE: Source = Source::Cuda {
     module: "build",
 };
 
-/// J1, time, at the base: a job whose output holds a named pipe is refused at its publication
-/// without opening the pipe, so the key's lock and the host's job slot it held are released and
-/// another deployment's compile on the same slots goes on.
+/// Toolchain confinement, time, at the base: a job whose output holds a named pipe is refused at
+/// its publication without opening the pipe, so the key's lock and the host's job slot it held are
+/// released and another deployment's compile on the same slots goes on.
 #[test]
 fn a_named_pipe_in_a_jobs_output_is_refused_without_blocking_the_hosts_slots() {
     let root = tempfile::tempdir().unwrap();
@@ -663,9 +663,10 @@ const PINNED_SOURCE: Source = Source::Cuda {
     module: "build",
 };
 
-/// J1, filesystem scope, for the cache of pinned sources every job of the host shares: a job
-/// only reads it, so it can neither change a pinned file another job verified and uses nor add
-/// one; a pinned file the job misses is provisioned by the base and the job runs again.
+/// Toolchain confinement, filesystem scope, for the cache of pinned sources every job of the host
+/// shares: a job only reads it, so it can neither change a pinned file another job verified and
+/// uses nor add one; a pinned file the job misses is provisioned by the base and the job runs
+/// again.
 #[test]
 fn a_compile_job_only_reads_the_cache_of_pins_and_the_base_provisions_what_it_misses() {
     let root = tempfile::tempdir().unwrap();

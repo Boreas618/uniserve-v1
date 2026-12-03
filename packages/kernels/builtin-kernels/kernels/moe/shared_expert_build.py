@@ -53,6 +53,27 @@ COMBINE_NORMED_SIGNATURE = {
     "eps": "fp32",
 }
 
+COMBINE_NORMED_PUBLISH_SIGNATURE = {
+    "products": "*bf16",
+    "expanded": "*i32",
+    "weights": "*fp32",
+    "tile_to_expert": "*i32",
+    "norm": "*fp32",
+    "shared_out": "*bf16",
+    "out": "*bf16",
+    "publish_buf": "*u8",
+    "publish_local": "*u8",
+    "publish_region_bytes": "i64",
+    "tokens": "i32",
+    "hidden": "i32",
+    "top": "i32",
+    "tile": "i32",
+    "held": "i32",
+    "eps": "fp32",
+    "rank": "i32",
+    "ranks": "i32",
+}
+
 MXFP8_ROWS_SIGNATURE = {
     "x": "*bf16",
     "codes": "*u8",
@@ -105,12 +126,47 @@ KERNELS = {
     "evoserve_shared_expert_narrow_bf16": (4, ADD_SIGNATURE, ("weight",)),
     "evoserve_shared_expert_med_bf16": (4, ADD_SIGNATURE, ("weight",)),
     "evoserve_shared_expert_large_bf16": (4, ADD_SIGNATURE, ("weight",)),
-    "evoserve_combine_shared_expert_narrow_bf16": (4, COMBINE_SIGNATURE, ("weight",)),
-    "evoserve_combine_shared_expert_med_bf16": (4, COMBINE_SIGNATURE, ("weight",)),
-    "evoserve_combine_shared_expert_large_bf16": (4, COMBINE_SIGNATURE, ("weight",)),
+    "evoserve_combine_shared_expert_narrow_bf16": (
+        4,
+        COMBINE_SIGNATURE,
+        ("weight",),
+    ),
+    "evoserve_combine_shared_expert_med_bf16": (
+        4,
+        COMBINE_SIGNATURE,
+        ("weight",),
+    ),
+    "evoserve_combine_shared_expert_large_bf16": (
+        4,
+        COMBINE_SIGNATURE,
+        ("weight",),
+    ),
     "evoserve_combine_normed_w8_bf16": (8, COMBINE_NORMED_SIGNATURE, ("norm",)),
-    "evoserve_combine_normed_w16_bf16": (16, COMBINE_NORMED_SIGNATURE, ("norm",)),
-    "evoserve_combine_normed_w16c2_bf16": (16, COMBINE_NORMED_SIGNATURE, ("norm",)),
+    "evoserve_combine_normed_w16_bf16": (
+        16,
+        COMBINE_NORMED_SIGNATURE,
+        ("norm",),
+    ),
+    "evoserve_combine_normed_w16c2_bf16": (
+        16,
+        COMBINE_NORMED_SIGNATURE,
+        ("norm",),
+    ),
+    "evoserve_combine_normed_bt_w8_bf16": (
+        8,
+        COMBINE_NORMED_PUBLISH_SIGNATURE,
+        ("norm",),
+    ),
+    "evoserve_combine_normed_bt_w16_bf16": (
+        16,
+        COMBINE_NORMED_PUBLISH_SIGNATURE,
+        ("norm",),
+    ),
+    "evoserve_combine_normed_bt_w16c2_bf16": (
+        16,
+        COMBINE_NORMED_PUBLISH_SIGNATURE,
+        ("norm",),
+    ),
     "evoserve_mxfp8_rows_bf16": (8, MXFP8_ROWS_SIGNATURE, ()),
     "evoserve_relu2_bf16": (8, RELU2_SIGNATURE, ()),
     "evoserve_silu_mul_bf16": (8, SILU_MUL_SIGNATURE, ()),

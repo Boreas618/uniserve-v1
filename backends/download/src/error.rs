@@ -25,8 +25,6 @@ pub enum Error {
     Invalid(String),
     #[error("no checkpoint source is registered for `{scheme}://` (locator `{locator}`)")]
     UnsupportedSource { scheme: String, locator: String },
-    #[error("subprocess protocol error: {0}")]
-    Protocol(String),
 }
 
 /// Result alias for download operations.

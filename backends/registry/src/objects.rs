@@ -53,7 +53,6 @@ impl<I: Interface + ?Sized + Send + 'static> NativeObject for RegisteredObject<I
     }
 }
 
-// NAME-PENDING: Koid
 /// The identity of an object a handle names, apart from the name (Zircon's kernel object id, the
 /// `koid` of `zx_info_handle_basic_t`): every handle that names the object, in the table of any
 /// instance, has the same while the object lives, and no other live object has it. A number
@@ -373,15 +372,15 @@ pub fn module_extra_borrows(
     method: u32,
     input: &[u8],
 ) -> std::result::Result<HandleBorrows, Fault> {
-    // `launch` (0) and `start` (2) take `(grid, arguments)`, `launch_along` (1)
-    // `(axis, grid, arguments)`.
+    // `launch` (0) and `start` (2) take `(grid, arguments)`, `launch_along` (1) and
+    // `start_along` (3) `(axis, grid, arguments)`.
     let arguments: Vec<Argument> = match method {
         0 | 2 => {
             let (_grid, arguments): ([u64; 3], Vec<Argument>) =
                 evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
         }
-        1 => {
+        1 | 3 => {
             let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
                 evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
@@ -669,27 +668,6 @@ impl Objects {
         self.set_service(interface, access, Service::Backend);
     }
 
-    /// Lends the current instance a standalone native `#[interface]` object with `access` until
-    /// `term` ends.
-    ///
-    /// # Errors
-    ///
-    /// [`Fault::Full`] when the current instance's table is full.
-    pub fn lend_object<I: Interface + ?Sized + Send + 'static>(
-        &mut self,
-        implementation: Box<I>,
-        access: Access,
-        term: Term,
-    ) -> std::result::Result<Handle, Fault> {
-        self.handles_mut().lend(
-            I::NAME,
-            ObjectEntry::Object(Box::new(RegisteredObject::new(implementation))),
-            Extent::whole(),
-            access,
-            term,
-        )
-    }
-
     /// Lends the current instance a typed payload under `interface`, the bytes `extent` of it,
     /// with `access` until `term` ends.
     ///
@@ -710,28 +688,6 @@ impl Objects {
             extent,
             access,
             term,
-        )
-    }
-
-    /// Derives for the current instance a view of `source` holding `value`, the bytes `extent`
-    /// of `source`'s object with `access`: within `source`'s bytes and access, of its interface
-    /// and term.
-    ///
-    /// # Errors
-    ///
-    /// As [`Handles::derive`].
-    pub fn derive_payload<T: Send + 'static>(
-        &mut self,
-        source: Handle,
-        value: T,
-        extent: Extent,
-        access: Access,
-    ) -> std::result::Result<Handle, Fault> {
-        self.handles_mut().derive(
-            source,
-            ObjectEntry::Payload(Box::new(value)),
-            extent,
-            access,
         )
     }
 
@@ -1195,55 +1151,6 @@ mod tests {
         assert_eq!(next & handles::MAX_NUMBER, lent & handles::MAX_NUMBER);
         assert_eq!(read(&mut objects, next), Ok(20));
         assert_eq!(read(&mut objects, lent), Err(Fault::Stale(lent)));
-    }
-
-    #[test]
-    fn a_view_outside_its_source_or_with_more_access_is_refused() {
-        let mut objects = Objects::empty();
-        objects.register_backend(CounterBackend { calls: 0 });
-        let instance = objects.instantiate().unwrap();
-        objects.enter(instance);
-        let bytes = Extent {
-            offset: 64,
-            length: 16,
-        };
-        let source = lend(&mut objects, 10, bytes, Access::Read, Term::Call);
-
-        let past = Extent {
-            offset: 72,
-            length: 16,
-        };
-        let before = Extent {
-            offset: 0,
-            length: 8,
-        };
-        for outside in [past, before, Extent::whole()] {
-            assert_eq!(
-                objects.derive_payload(source, 11u32, outside, Access::Read),
-                Err(Fault::OutOfRange(source))
-            );
-        }
-        let head = Extent {
-            offset: 64,
-            length: 8,
-        };
-        assert_eq!(
-            objects.derive_payload(source, 11u32, head, Access::Write),
-            Err(Fault::ReadOnly(source))
-        );
-
-        // A view within the source's bytes and access names them for the source's term.
-        let view = objects
-            .derive_payload(source, 11u32, head, Access::Read)
-            .unwrap();
-        let info = objects.handles().info(view).unwrap();
-        assert_eq!(
-            (info.extent, info.access, info.term),
-            (head, Access::Read, Term::Call)
-        );
-        assert_eq!(read(&mut objects, view), Ok(11));
-        objects.end_call();
-        assert_eq!(read(&mut objects, view), Err(Fault::Stale(view)));
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! Checkpoints on disk: the ones a test writes, and the committed fixtures a test embeds.
+//! Checkpoints a test writes on disk.
 //!
 //! A written checkpoint follows the transformers declaration of a shard set
 //! (`nn::Library::Transformers`), which is what `nn::Checkpoint::open` reads a directory by: one
@@ -6,20 +6,14 @@
 //! tensor's shard named by `model.safetensors.index.json`. A test of another file name writes it
 //! with [`write_file`]. The files are composed by the safetensors format's own writer
 //! (`safetensors::serialize`), so a test states tensors and never the format's grammar.
-//!
-//! A committed fixture (a tiny checkpoint, a reference's tensors) is embedded in the test binary
-//! with [`fixture!`](crate::fixture), from paths relative to the test's own source file, and
-//! written out to a temporary directory where the readers that open paths find it: the test
-//! locates nothing at run time.
 
-use std::collections::{BTreeMap, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 
+use nn::DType;
 use nn::checkpoint::Library;
-use nn::{Checkpoint, DType, Device, Tensor};
 use safetensors::Dtype as FormatDtype;
 use safetensors::tensor::TensorView;
-use tempfile::TempDir;
 
 /// One tensor a test writes: its name, element type, extents and little-endian bytes.
 pub type Stored<N> = (N, DType, Vec<usize>, Vec<u8>);
@@ -120,102 +114,6 @@ pub fn stored<N: AsRef<str>>(
             )
         })
         .collect()
-}
-
-/// The checkpoint of one shard in `directory` holding `tensors`, each `(name, extents, values)`
-/// stored as `dtype` ([`stored`]), written and opened.
-pub fn checkpoint<N: AsRef<str>>(
-    directory: &Path,
-    dtype: DType,
-    tensors: &[(N, Vec<usize>, Vec<f32>)],
-) -> Checkpoint {
-    write_checkpoint(directory, &[&stored(dtype, tensors)]);
-
-    Checkpoint::open(directory).unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
-}
-
-/// Embeds the committed fixture files `files` of the directory `directory`, both relative to
-/// the invoking source file, and writes them out as a [`Fixture`] under their relative paths.
-///
-/// ```text
-/// let fixture = nn_testing::fixture!("data/tiny": ["model/config.json", "model/model.safetensors"]);
-/// let checkpoint = fixture.checkpoint("model");
-/// ```
-///
-/// The files are compiled into the test binary (`include_bytes!`), so a change to one rebuilds
-/// the test and no run looks for the source tree.
-#[macro_export]
-macro_rules! fixture {
-    ($directory:literal: [$($file:literal),+ $(,)?]) => {
-        $crate::Fixture::write(&[
-            $(($file, include_bytes!(concat!($directory, "/", $file)).as_slice())),+
-        ])
-    };
-}
-
-/// Committed fixture files written out to a temporary directory, which lives as long as the
-/// value.
-pub struct Fixture {
-    directory: TempDir,
-}
-
-impl Fixture {
-    /// Writes `files`, each `(relative path, contents)`, under a new temporary directory.
-    ///
-    /// [`fixture!`](crate::fixture) states the files a test embeds.
-    pub fn write(files: &[(&str, &[u8])]) -> Self {
-        let directory = tempfile::tempdir()
-            .unwrap_or_else(|error| panic!("a directory for a fixture: {error}"));
-
-        for (relative, contents) in files {
-            let path = directory.path().join(relative);
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .unwrap_or_else(|error| panic!("{}: {error}", parent.display()));
-            }
-            std::fs::write(&path, contents)
-                .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        }
-        Self { directory }
-    }
-
-    /// The path of the fixture's file or directory `relative`.
-    pub fn path(&self, relative: &str) -> PathBuf {
-        self.directory.path().join(relative)
-    }
-
-    /// The checkpoint of the fixture's directory `relative`, opened by its declaration.
-    pub fn checkpoint(&self, relative: &str) -> Checkpoint {
-        let path = self.path(relative);
-        Checkpoint::open(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()))
-    }
-
-    /// Every tensor of the fixture's safetensors file `relative`, by name, as a CPU tensor of
-    /// the element type and extents the file states, read with the reader the families load
-    /// with (`nn::Checkpoint::open_file`).
-    pub fn tensors(&self, relative: &str) -> HashMap<String, Tensor> {
-        let path = self.path(relative);
-        let file = Checkpoint::open_file(&path)
-            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-
-        file.names()
-            .map(|name| {
-                let read = file.locate(name).and_then(|location| {
-                    let bytes = file.read(name)?;
-                    Ok(Tensor::from_raw_buffer(
-                        &bytes,
-                        location.dtype,
-                        location.shape.dims(),
-                        &Device::Cpu,
-                    )?)
-                });
-                let tensor =
-                    read.unwrap_or_else(|error| panic!("{}: `{name}`: {error}", path.display()));
-
-                (name.to_owned(), tensor)
-            })
-            .collect()
-    }
 }
 
 /// The adapter container the tests declare, as a model family declares its own

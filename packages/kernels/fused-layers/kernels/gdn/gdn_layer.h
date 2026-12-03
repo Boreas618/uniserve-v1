@@ -33,9 +33,10 @@ struct evoserve_gdn_layer_call {
   const void *logits;
   /// The layer's packed weights (`weights.cuh`), `weight_bytes` bytes.
   const void *weights;
-  /// The per-token-count work programs of the persistent kernel (`persistent.cu`), unread by the
-  /// chain.
-  const void *plan;
+  /// The snapshot handoff scratch (`common.cuh`'s `kS`), `snap_scratch_bytes` bytes: written by
+  /// `part == 1` (`inproj`, `k_gdn`), read and claimed by `part == 2` (`k_snap`), untouched by
+  /// `part == 3` (`tail`) so parts 2 and 3 run concurrently with disjoint tensor borrows.
+  void *snap_scratch;
   /// The window and matrices fields' views of the arena.
   void *window;
   void *matrices;
@@ -65,7 +66,7 @@ struct evoserve_gdn_layer_call {
   void *output_out;
   void *logits_out;
   int64_t weight_bytes;
-  int64_t plan_bytes;
+  int64_t snap_scratch_bytes;
   int64_t region_bytes;
   int64_t local_bytes;
   int64_t scratch_bytes;
@@ -85,7 +86,7 @@ struct evoserve_gdn_layer_call {
 };
 
 static_assert(offsetof(evoserve_gdn_layer_call, streams) == 0, "the package's packing of evoserve_gdn_layer_call");
-static_assert(offsetof(evoserve_gdn_layer_call, plan) == 32, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(evoserve_gdn_layer_call, snap_scratch) == 32, "the package's packing of evoserve_gdn_layer_call");
 static_assert(offsetof(evoserve_gdn_layer_call, lengths) == 104, "the package's packing of evoserve_gdn_layer_call");
 static_assert(offsetof(evoserve_gdn_layer_call, unicast) == 128, "the package's packing of evoserve_gdn_layer_call");
 static_assert(offsetof(evoserve_gdn_layer_call, scratch) == 160, "the package's packing of evoserve_gdn_layer_call");

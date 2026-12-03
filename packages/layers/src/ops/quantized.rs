@@ -543,6 +543,10 @@ pub struct Mxfp4SparseExpertsArgs<'a> {
     pub block: &'a str,
     pub out: &'a mut Tensor,
     pub shared_out: &'a mut Tensor,
+    /// Optional direct epilogue publish into `AllReduceGatedResidualNorm`'s symmetric buffer on
+    /// `publish_axis`: `0` = none, `1` = Path 1 Lamport 1-shot, `2` = Path 2 BT 2-shot.
+    pub publish_axis: usize,
+    pub publish_mode: usize,
 }
 
 impl Op for Mxfp4SparseExperts {
@@ -576,6 +580,8 @@ impl Op for Mxfp4SparseExperts {
             Arg::Text(arguments.block),
             Arg::Write(arguments.out),
             Arg::Write(arguments.shared_out),
+            Arg::from(arguments.publish_axis),
+            Arg::from(arguments.publish_mode),
         ]
     }
 
@@ -606,6 +612,8 @@ impl Op for Mxfp4SparseExperts {
             block,
             out,
             shared_out,
+            publish_axis,
+            publish_mode,
         ] = listed(Self::NAME, arguments)?;
         Ok(Mxfp4SparseExpertsArgs {
             hidden: hidden.read()?,
@@ -633,6 +641,8 @@ impl Op for Mxfp4SparseExperts {
             block: block.text()?,
             out: out.write()?,
             shared_out: shared_out.write()?,
+            publish_axis: publish_axis.integer()?,
+            publish_mode: publish_mode.integer()?,
         })
     }
 }

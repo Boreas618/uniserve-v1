@@ -55,7 +55,7 @@ fn rdma_host(fabric: bool) -> Running {
         program: helper(),
         node: crate::server::NODE.to_owned(),
         connector: None,
-        transfer: Some(options),
+        transfer: options,
     }));
     transfer_pid(&server.socket, None);
     server
@@ -549,7 +549,7 @@ mod device {
         let settings = ::storage::Settings::default();
         assert_eq!(settings.server.transfer_calibration, None);
         let destination_host = Running::with_children(Some(
-            storage_server::Children::of(helper(), crate::server::NODE, &settings).unwrap(),
+            storage_server::Children::of(helper(), crate::server::NODE, &settings, None).unwrap(),
         ));
         let [gpu] = gpus::<1>();
         let uuid = gpu.uuid().unwrap().0;
@@ -1352,7 +1352,7 @@ mod device {
             program: crate::server::helper(),
             node: crate::server::NODE.to_owned(),
             connector: None,
-            transfer: Some(options),
+            transfer: options,
         }));
         crate::transfer::transfer_pid(&server.socket, None);
         server

@@ -25,9 +25,10 @@ disallowed-types = [
   { path = "std::net::TcpStream", reason = "a machine opens nothing" },
   { path = "std::net::TcpListener", reason = "a machine opens nothing" },
   { path = "std::net::UdpSocket", reason = "a machine opens nothing" },
-  { path = "std::os::unix::net::UnixStream", reason = "a machine opens nothing" },
-  { path = "std::os::unix::net::UnixListener", reason = "a machine opens nothing" },
-  { path = "std::os::unix::net::UnixDatagram", reason = "a machine opens nothing" },
+  # Unix sockets do not exist on wasm32, which the crate also builds for.
+  { path = "std::os::unix::net::UnixStream", reason = "a machine opens nothing", allow-invalid = true },
+  { path = "std::os::unix::net::UnixListener", reason = "a machine opens nothing", allow-invalid = true },
+  { path = "std::os::unix::net::UnixDatagram", reason = "a machine opens nothing", allow-invalid = true },
   { path = "std::time::Instant", reason = "time is an input of the machine" },
   { path = "std::time::SystemTime", reason = "time is an input of the machine" },
   { path = "std::thread::Builder", reason = "a machine starts nothing" },

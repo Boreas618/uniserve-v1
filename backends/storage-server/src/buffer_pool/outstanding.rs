@@ -3,8 +3,8 @@
 //! The pool gives its backend each question to a queue pair's allocator (`allocate`, `migrate`)
 //! and each move to carry out as a token only the pool makes ([`Allocate`], [`Migrate`],
 //! [`Move`]). The backend states the token to the queue pair's scheduler as a completion under
-//! request number 0 (`Completion::Ask`, `Completion::Move`) and holds it here until the
-//! scheduler replies (`Request::Answer`, `Request::Moved`). A reply becomes an input of the pool
+//! request number 0 (`Completion::Upcall`, `Completion::Move`) and holds it here until the
+//! scheduler replies (`Request::Reply`, `Request::Moved`). A reply becomes an input of the pool
 //! only by consuming the token it names on its own queue pair; a reply that names no token held
 //! for that queue pair (forged, answered already, or another queue pair's) makes none, and the
 //! pool never sees it.
@@ -69,7 +69,7 @@ impl Outstanding {
 
     /// Whether `request` replies to a token: an allocator's answer or a move's end.
     pub(crate) fn replies(request: &Request) -> bool {
-        matches!(request, Request::Answer { .. } | Request::Moved { .. })
+        matches!(request, Request::Reply { .. } | Request::Moved { .. })
     }
 
     /// The pool's input that a reply on queue pair `queue` makes by consuming the token it
@@ -79,7 +79,7 @@ impl Outstanding {
     /// to `migrate`.
     pub(crate) fn reply(&mut self, queue: QueueId, request: Request) -> Option<Input> {
         match request {
-            Request::Answer {
+            Request::Reply {
                 question,
                 offsets,
                 moves,

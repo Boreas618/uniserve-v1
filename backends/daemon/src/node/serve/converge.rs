@@ -331,7 +331,7 @@ impl Node {
         }
         let (_streams, streams_paused) = self.active_streams.pause_all(&self.connections).await;
         self.connections.flush_outbound().await;
-        let kept_jobs = leader.jobs().pause().await;
+        let kept_jobs = leader.jobs().save().await;
         let mut guards = FreezeGuards {
             node: self,
             restore_live,

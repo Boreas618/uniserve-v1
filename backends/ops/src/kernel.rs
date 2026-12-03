@@ -1138,7 +1138,7 @@ impl Image {
 
     /// Hand this native kernel's module the directory of its files through its load entry.
     ///
-    /// `entry` is the module's load entry ([`crate::LOAD_ENTRY`]); the entry records
+    /// `entry` is the module's load entry ([`crate::compute::LOAD_ENTRY`]); the entry records
     /// `directory` and issues no device work, so it is called without a stream.
     ///
     /// # Errors
@@ -1179,7 +1179,7 @@ impl Image {
 
     /// A further C entry of this native kernel's library, by the name its header gives it.
     ///
-    /// A package's launch entry is the one [`Self::native`] calls; a lifecycle entry around it is
+    /// A package's launch entry is the one a call launches; a lifecycle entry around it is
     /// resolved here, and the library stays loaded while the kernel is held.
     ///
     /// # Safety
@@ -1272,43 +1272,6 @@ impl Image {
         // value against the cubin's declared signature and owns the backing word slots whose
         // pointers are passed in `parameters`; `stream` is live for the duration of the launch.
         unsafe { function.launch_ex(stream, &config, parameters) }.map_err(Error::Platform)
-    }
-
-    /// Call this native kernel's entry with `call` on `stream`.
-    ///
-    /// # Safety
-    ///
-    /// `call` is the structure the package's entry declares, with the layout the package's header
-    /// gives it; the entry's signature is [`Entry`].
-    pub unsafe fn native<C: NativeCall>(&self, call: &mut C, stream: &Stream) -> Result<()> {
-        let Self::Native { entry, .. } = self else {
-            return Err(Error::KernelForm {
-                operator: "native",
-                kernel: self.name().to_owned(),
-                expected: "native",
-                actual: "cubin",
-            });
-        };
-        // An entry computes on the device the calling thread holds current, as the libraries it
-        // calls read it (`cudaGetDevice`), so the stream's context is current for the call as it
-        // is for a cubin's launch: a thread that issues the work of several devices would
-        // otherwise run the entry for another device than its stream's.
-        let status = stream
-            .with_context(|| {
-                // SAFETY: forwarded from the caller: the entry is this package's `Entry`, and the
-                // call structure has the layout the package's header declares for it.
-                unsafe { (entry.function)(call as *mut C as *const c_void, stream_handle(stream)) }
-            })
-            .map_err(Error::Platform)?;
-        if status == 0 {
-            Ok(())
-        } else {
-            Err(Error::Native {
-                entry: entry.name().to_owned(),
-                status,
-                message: call.message().map(str::to_owned),
-            })
-        }
     }
 }
 
@@ -1497,14 +1460,19 @@ pub(crate) fn whole_bytes(real: &Operand) -> Result<u64> {
     Ok(real.numel() * width)
 }
 
-/// Bytes of shadow comparison scratch required for a call writing `written` tensors (pending
-/// differences area plus aligned shadow copies of each whole-byte operand).
+/// The bytes a comparison's region takes for one call that writes `written`: the differences area
+/// its pending differences take ([`PENDING_PAIRS`]), then the shadow outputs of the tensors,
+/// each from an [`crate::base::ALIGNMENT`] boundary: what a profile run records of every call, which sizes
+/// the region. A tensor of elements of no whole-byte size is never lent and takes none.
 pub fn shadow_bytes<'o>(written: impl IntoIterator<Item = &'o Operand>) -> u64 {
     let (end, pairs) = written
         .into_iter()
         .filter_map(|real| whole_bytes(real).ok())
         .fold((0_u64, 0_u64), |(end, pairs), bytes| {
-            (end.next_multiple_of(crate::base::ALIGNMENT) + bytes, pairs + 1)
+            (
+                end.next_multiple_of(crate::base::ALIGNMENT) + bytes,
+                pairs + 1,
+            )
         });
     match pairs {
         0 => 0,

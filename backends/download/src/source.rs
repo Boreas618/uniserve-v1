@@ -285,7 +285,7 @@ impl CheckpointResolver {
 }
 
 /// Returns the URI scheme before `"://"` when `locator` is a valid URI.
-pub fn uri_scheme(locator: &str) -> Option<&str> {
+fn uri_scheme(locator: &str) -> Option<&str> {
     let (scheme, _) = locator.split_once("://")?;
     let valid = !scheme.is_empty()
         && scheme

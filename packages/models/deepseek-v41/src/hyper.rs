@@ -234,19 +234,9 @@ impl Streams {
 
     /// Fused `hc_reduce + rms_norm + quantize`: computes both the BF16 normalized sublayer input
     /// `x` and its MXFP8 `(codes, scales)` in one Blackwell `sm_100a` kernel when `hc == 4` and
-    /// `hidden == 5120`, falling back to separate calls otherwise.
-    pub fn read_norm_quant(
-        &self,
-        h: &Tensor,
-        pre: Option<&Spread>,
-        norm: &RmsNorm,
-    ) -> Result<(Tensor, Tensor, Tensor)> {
-        self.read_norm_quant_opts(h, pre, norm, false, false)
-    }
-
-    /// Variant of [`Self::read_norm_quant`] with optional `skip_x_out` (elides dead BF16 `x_out`
-    /// stores) and `swizzle_scales` (emits 1D NVIDIA `128x4 VEC32_UE8M0` scales with `127u`
-    /// padding rows for single-group `Mxfp8Gemm`).
+    /// `hidden == 5120`, and through separate calls otherwise. `skip_x_out` elides the BF16
+    /// `x_out` stores a caller does not read; `swizzle_scales` emits 1D NVIDIA
+    /// `128x4 VEC32_UE8M0` scales with `127u` padding rows for single-group `Mxfp8Gemm`.
     pub fn read_norm_quant_opts(
         &self,
         h: &Tensor,
@@ -306,22 +296,11 @@ impl Streams {
     }
 
     /// Fused `hc_post + hc_reduce + rms_norm + quantize`: updates the hyper-connection streams
-    /// `h_out` from `(f, h, spread)` and immediately computes the next sublayer's BF16 normalized
-    /// input `x` and MXFP8 `(codes, scales)` in one Blackwell `sm_100a` kernel when `hc == 4`,
-    /// `hidden == 5120`, and `f` is BF16.
-    pub fn write_and_read_norm_quant(
-        &self,
-        f: &Tensor,
-        h: &Tensor,
-        spread: &Spread,
-        norm: &RmsNorm,
-    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
-        self.write_and_read_norm_quant_opts(f, h, spread, norm, false, false)
-    }
-
-    /// Variant of [`Self::write_and_read_norm_quant`] with optional `skip_x_out` and
-    /// `swizzle_scales`. Converts FP32 `f` to BF16 before launching the fused kernel when `hc == 4`
-    /// and `hidden == 5120` so TP1 and `tokens > 2457` paths stay single-launch.
+    /// `h_out` from `(f, h, spread)` and computes the next sublayer's BF16 normalized input `x`
+    /// and MXFP8 `(codes, scales)` in one Blackwell `sm_100a` kernel when `hc == 4` and
+    /// `hidden == 5120`, converting an FP32 `f` to BF16 first so TP1 and `tokens > 2457` paths
+    /// stay single-launch. `skip_x_out` and `swizzle_scales` are
+    /// [`Self::read_norm_quant_opts`]'s.
     pub fn write_and_read_norm_quant_opts(
         &self,
         f: &Tensor,
@@ -386,7 +365,7 @@ impl Streams {
     ///   single-launch fused two-shot for prefill), which adds a routed sum's rows at its input
     ///   load.
     /// - Otherwise sums a routed sum's rows ([`Partial::into_rows`]), reduces `f` in place via
-    ///   `layers::ops::AllReduce` and runs [`Self::write_and_read_norm_quant`].
+    ///   `layers::ops::AllReduce` and runs [`Self::write_and_read_norm_quant_opts`].
     ///
     /// `skip_x_out` is for callers that do not consume BF16 `x_out`; `swizzle_scales` for callers
     /// that feed `codes`/`scales` straight into single-group `Mxfp8Gemm` (1D NVIDIA `128x4`

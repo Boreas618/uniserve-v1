@@ -25,7 +25,7 @@
 //! schedule a trial kept, or a fresh instance of the serving one ([`Schedule::recover`]).
 //!
 //! A decision's fuel scales with the work the base asks of it: one schedule's fuel
-//! (`scheduler_config.schedule_fuel`) for every [`CANDIDATES`] candidates it is lent, and one at
+//! (`scheduler_config.schedule_fuel`) for every [`FETCH_SIZE`] candidates it is lent, and one at
 //! least. `preempt` is lent every published block of the cache, which grows with the load, and
 //! `pick` every request of the step, so a fixed budget per call would fault a schedule under a
 //! load it serves; a budget per candidate keeps every call bounded.
@@ -70,13 +70,13 @@ use super::entry::Entry;
 const INTERFACE: &str = "Schedule";
 const KEY: &str = "schedule";
 
-// NAME-PENDING: `CANDIDATES`; the batch size of a fetch (`FETCH FORWARD n`).
-/// The candidates a decision is lent per schedule's fuel (`scheduler_config.schedule_fuel`). At
-/// the 10,000,000 instructions of the default, a call's share is about 39,000 a candidate. The
-/// built-in `arrival`, through the built-in packages' module, spends about 650 a block lent to
-/// `preempt` (13,500,000 for 96 running requests and 20,000 published blocks) and about 7,900 a
-/// request lent to `pick` (1,550,000 for 96 running and 100 waiting).
-const CANDIDATES: u64 = 256;
+/// The fetch size of a decision's fuel (JDBC's `fetchSize`, the `n` of SQL's `FETCH FORWARD n`):
+/// the candidates a decision is lent per schedule's fuel (`scheduler_config.schedule_fuel`). At the
+/// 10,000,000 instructions of the default, a call's share is about 39,000 a candidate. The built-in
+/// `arrival`, through the built-in packages' module, spends about 650 a block lent to `preempt`
+/// (13,500,000 for 96 running requests and 20,000 published blocks) and about 7,900 a request lent
+/// to `pick` (1,550,000 for 96 running and 100 waiting).
+const FETCH_SIZE: u64 = 256;
 
 /// The memory a schedule's instance may grow to: a step's queue of a few thousand requests and
 /// the package's own soft state.
@@ -635,7 +635,7 @@ impl Schedule {
     /// answer is the decision's.
     ///
     /// The decision is lent `candidates` candidates, and runs within one fuel for every
-    /// [`CANDIDATES`] of them, one at least.
+    /// [`FETCH_SIZE`] of them, one at least.
     fn accounted<R>(
         &mut self,
         decision: Decision,
@@ -643,7 +643,7 @@ impl Schedule {
         decide: impl FnOnce(&mut Stub<'_, dyn evoserve::schedule::Schedule, Fault>) -> R,
     ) -> Result<R, Fault> {
         let started = Instant::now();
-        let budgets = (candidates as u64).div_ceil(CANDIDATES).max(1);
+        let budgets = (candidates as u64).div_ceil(FETCH_SIZE).max(1);
         let registry = &mut self.binding.serving_mut().registry;
         // What the registry ran outside a decision (a switch's `restore`) is not this one's fuel.
         registry.take_fuel();
@@ -664,10 +664,10 @@ impl Schedule {
         let candidates = requests.len();
         self.accounted(Decision::Reject, candidates, |schedule| {
             Brand::new(|brand| {
-                let rejected = schedule.reject(brand.lend(requests));
+                let rejected = schedule.reject(brand.lease(requests));
                 rejected
                     .into_iter()
-                    .map(|request| brand.index(request))
+                    .map(|request| brand.integer(request))
                     .collect()
             })
         })
@@ -685,16 +685,16 @@ impl Schedule {
         let candidates = requests.len() + groups.len();
         self.accounted(Decision::Pick, candidates, |schedule| {
             Brand::new(|brand| {
-                let batches = schedule.pick(brand.lend(requests), brand.lend(groups), budget);
+                let batches = schedule.pick(brand.lease(requests), brand.lease(groups), budget);
                 batches
                     .into_iter()
                     .map(|batch| {
                         let work = batch
                             .work
                             .into_iter()
-                            .map(|work| (brand.index(work.request), work.tokens))
+                            .map(|work| (brand.integer(work.request), work.tokens))
                             .collect();
-                        (brand.index(batch.group), work)
+                        (brand.integer(batch.group), work)
                     })
                     .collect()
             })
@@ -719,12 +719,13 @@ impl Schedule {
         let candidates = requests.len() + blocks.len();
         self.accounted(Decision::Preempt, candidates, |schedule| {
             Brand::new(|brand| {
-                let victims = schedule.preempt(brand.lend(requests), brand.lend(blocks), shortage);
+                let victims =
+                    schedule.preempt(brand.lease(requests), brand.lease(blocks), shortage);
                 victims
                     .into_iter()
                     .map(|victim| match victim {
-                        evoserve::schedule::Victim::Request(request) => Ok(brand.index(request)),
-                        evoserve::schedule::Victim::Block(block) => Err(brand.index(block)),
+                        evoserve::schedule::Victim::Request(request) => Ok(brand.integer(request)),
+                        evoserve::schedule::Victim::Block(block) => Err(brand.integer(block)),
                     })
                     .collect()
             })
@@ -754,7 +755,7 @@ fn called<R>(
 
 /// The permission map refused a change of the binding's mount point, or a share of it: a
 /// decision holds a share of it, or nothing is mounted there.
-fn refused(refusal: evoserve_core::ledger::Refusal) -> Fault {
+fn refused(refusal: evoserve_core::ledger::Error) -> Fault {
     Fault::Package(registry::Error::Ended(format!(
         "the schedule's mount point refused: {refusal:?}"
     )))
@@ -1069,11 +1070,10 @@ impl Scheduler {
         }
     }
 
-    /// A fault of the serving schedule (SD §5.2 "Faults"): the schedule a trial kept serves again,
-    /// or with none kept a fresh instance of the serving one, and the engine is told; a fault of
-    /// a fresh instance before it completed a `pick`, or one whose recovery faults, fails the
-    /// scheduler. A value the interface refused is counted and, outside a trial, leaves the
-    /// instance serving.
+    /// A fault of the serving schedule: the schedule a trial kept serves again, or with none kept a
+    /// fresh instance of the serving one, and the engine is told; a fault of a fresh instance
+    /// before it completed a `pick`, or one whose recovery faults, fails the scheduler. A value the
+    /// interface refused is counted and, outside a trial, leaves the instance serving.
     pub(super) fn schedule_failed(&mut self, fault: Fault) {
         tracing::warn!(scheduler = self.index, %fault, "the schedule faulted");
         if matches!(fault, Fault::Illegal(_)) {

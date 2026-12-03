@@ -1,5 +1,5 @@
 //! Arrival, request validation, admission, and step decision (`Scheduler::arrive`, `admit`,
-//! `decide`, SD §3.2, §3.4).
+//! `decide`).
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -20,14 +20,14 @@ use super::super::package::Fault;
 /// The rejection of a waiting request the deployment's schedule named in its `reject`.
 const REJECTED: &str = "the deployment's schedule rejected the request while it waited";
 
-/// The rejection of a request that arrives while the waiting queue is at its bound (SD §7.2).
+/// The rejection of a request that arrives while the waiting queue is at its bound.
 const QUEUE_FULL: &str = "scheduler waiting queue is full";
 
 /// The rejection of a waiting request whose prompt no group that serves it can hold, even through
 /// the growth its arenas have outstanding (`docs/architecture.md`, "Recompute preemption").
 const EXCEEDS_CAPACITY: &str = "request exceeds total KV capacity";
 
-/// Arrival and admission (SD §3.2).
+/// Arrival and admission.
 impl Scheduler {
     /// Queues `input`, a request under the event window `window`, or refuses it: one the
     /// deployment cannot serve is rejected as invalid, one that arrives while the waiting queue
@@ -98,8 +98,8 @@ impl Scheduler {
         self.waiting.push_back(id);
     }
 
-    /// Serves `request`, a warm-up request of the engine (SD §3.2), like a request from the daemon
-    /// under an id no request takes, its events dropped.
+    /// Serves `request`, a warm-up request of the engine, like a request from the daemon under an
+    /// id no request takes, its events dropped.
     pub(in crate::scheduler) fn warm_up(
         &mut self,
         mut request: proto::request::GenerationRequest,
@@ -117,12 +117,12 @@ impl Scheduler {
         self.arrive(request.into(), window, true, Vec::new());
     }
 
-    /// Checks a token request against the deployment before it is queued (SD §3.2); the message
-    /// rejects it as invalid. It is refused when no group holds a KV cache, when it fails its own
-    /// validation (`GenerationRequest::validate`), when its images are ones no group encodes or
-    /// no step holds whole, when the groups do not serve a feature it needs, when its
-    /// prompt is empty or no shorter than the longest sequence, and when it needs more than the
-    /// deployment's generation limits allow.
+    /// Checks a token request against the deployment before it is queued; the message rejects it as
+    /// invalid. It is refused when no group holds a KV cache, when it fails its own validation
+    /// (`GenerationRequest::validate`), when its images are ones no group encodes or no step holds
+    /// whole, when the groups do not serve a feature it needs, when its prompt is empty or no
+    /// shorter than the longest sequence, and when it needs more than the deployment's generation
+    /// limits allow.
     fn validate(&self, entry: &Entry) -> Result<(), String> {
         let request = &entry.input;
         // A group of a model of no token step (its calls are a media request's) ingests no
@@ -349,7 +349,6 @@ impl Scheduler {
                 ignore_eos: input.sampling.ignore_eos,
             },
             home: u32::try_from(home).unwrap_or(u32::MAX),
-            params: Vec::new(),
             inputs,
             salt: salt(&self.key_root(home), input),
             // A request whose policy reads no cache, or one that scores its prompt (every
@@ -439,7 +438,7 @@ impl Scheduler {
     }
 }
 
-/// The step's decision (SD §3.4).
+/// The step's decision.
 impl Scheduler {
     /// How long a row of the open answer may wait for the pool's placement before it is set
     /// aside: one measured step (the longest the served shapes measured), at least a
@@ -530,7 +529,7 @@ impl Scheduler {
     ///
     /// Whether the schedule was asked: a step that has nothing to decide, or whose machine still
     /// waits for an earlier answer, asks it nothing.
-    pub(in crate::scheduler) fn decide(&mut self) -> bool {
+    pub(in crate::scheduler) fn dispatch(&mut self) -> bool {
         if self.paused || self.serving.deciding() {
             return false;
         }
@@ -619,7 +618,7 @@ impl Scheduler {
         let (first_batch, called) = (self.next_batch, service::span::now());
         // The machine lends a decision only while no earlier answer waits.
         let mut asked = false;
-        self.serving.decide(|requests, groups| {
+        self.serving.dispatch(|requests, groups| {
             asked = true;
             let requests: Vec<_> = split(requests)
                 .into_iter()

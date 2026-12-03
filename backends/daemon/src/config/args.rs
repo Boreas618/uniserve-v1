@@ -52,28 +52,22 @@ impl Stated {
     pub fn contains(&self, path: &str) -> bool {
         self.0.contains(path)
     }
-
-    /// Whether `path` or anything inside it was stated.
-    pub fn contains_within(&self, path: &str) -> bool {
-        let prefix = format!("{path}.");
-        self.0
-            .iter()
-            .any(|stated| stated == path || stated.starts_with(&prefix))
-    }
 }
 
 /// A TOML tree of options as `T`; a key no option takes is refused by the option types, by its
 /// path.
 fn deserialize_options<T: serde::de::DeserializeOwned>(tree: Table) -> anyhow::Result<T> {
-    serde_path_to_error::deserialize(Value::Table(tree)).map_err(|error| {
-        let path = error.path().to_string();
-        let cause = error.into_inner();
-        if path == "." {
-            anyhow!("invalid configuration: {cause}")
-        } else {
-            anyhow!("invalid option `{path}`: {cause}")
-        }
-    })
+    serde_path_to_error::deserialize(Value::Table(tree))
+        .map_err(|error| invalid_option(&error.path().to_string(), error.into_inner()))
+}
+
+/// The error of an option at `path` (`.` for the whole configuration) that does not read.
+fn invalid_option(path: &str, cause: toml::de::Error) -> anyhow::Error {
+    if path == "." {
+        anyhow!("invalid configuration: {cause}")
+    } else {
+        anyhow!("invalid option `{path}`: {cause}")
+    }
 }
 
 /// The configuration `text`, a table of options in TOML, states, with the paths it states.
@@ -97,6 +91,23 @@ pub fn parse_table(tree: Table) -> anyhow::Result<(Config, Stated)> {
     let stated = Stated::of(&tree);
     let config: Config = deserialize_options(tree)?;
     Ok((config, stated))
+}
+
+/// The configuration `text` states, as an image of the daemon printed it ([`printed`]) for the
+/// next image of a hot restart or the leader a handover makes: an option this image no longer
+/// has is skipped instead of refused ([`service::lenient`]), since the image that printed it
+/// accepted it. A package's options are read strictly instead ([`parse`]).
+///
+/// # Errors
+///
+/// Fails when `text` is not TOML, or states a value its option does not take; the message names
+/// the option's path.
+pub fn parse_printed(text: &str) -> anyhow::Result<Config> {
+    let tree = text.parse::<Table>().context("parsing the options")?;
+    let mut track = serde_path_to_error::Track::new();
+    let deserializer = serde_path_to_error::Deserializer::new(Value::Table(tree), &mut track);
+    service::lenient::deserialize(deserializer)
+        .map_err(|cause| invalid_option(&track.path().to_string(), cause))
 }
 
 /// The configuration as a package's table of options: its non-default options, which read back
@@ -287,9 +298,7 @@ mod tests {
         ] {
             assert!(stated.contains(path), "{path} was stated");
         }
-        assert!(stated.contains_within("video_config"));
         assert!(!stated.contains("admin_config.host"));
-        assert!(!stated.contains_within("cuda_graph_config"));
     }
 
     /// A printed configuration reads back as the same configuration, and stays valid for the

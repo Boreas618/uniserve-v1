@@ -185,11 +185,11 @@ impl Scheduler {
         add(&mut self.stats.calls_without_blocks, calls);
     }
 
-    /// Counts the admission of request `id` at `at`: its wait from arrival, the prefix query of
-    /// its prompt (SD §4.4), `prompt_len - 1` tokens, whose hit is counted once the machine
-    /// mapped it (`Map::prefix`), and for a continuation the positions its record states its
-    /// previous lives reached (`CacheResume::num_computed_tokens`), what of them its hit does
-    /// not find being counted once the hit is known ([`Scheduler::count_recomputed`]).
+    /// Counts the admission of request `id` at `at`: its wait from arrival, the prefix query of its
+    /// prompt, `prompt_len - 1` tokens, whose hit is counted once the machine mapped it
+    /// (`Map::prefix`), and for a continuation the positions its record states its previous lives
+    /// reached (`CacheResume::num_computed_tokens`), what of them its hit does not find being
+    /// counted once the hit is known ([`Scheduler::count_recomputed`]).
     pub(super) fn count_admitted(&mut self, id: RequestId, at: Instant) {
         let Some(entry) = self.cache.get(&id) else {
             return;
@@ -252,8 +252,8 @@ impl Scheduler {
         }
     }
 
-    /// Counts a running request preempted for room (SD §3.6): it gave back every page it held
-    /// and waits, with its record, to be resumed.
+    /// Counts a running request preempted for room: it gave back every page it held and waits, with
+    /// its record, to be resumed.
     pub(super) fn count_preempted(&mut self) {
         add(&mut self.stats.preempted_requests, 1);
     }

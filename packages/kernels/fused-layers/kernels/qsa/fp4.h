@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The routed experts' NVFP4 products (`fp4_smalln.cu`, `fp4_first.cu`, `fp4_fused.cu`): native SM100
+// The routed experts' NVFP4 products (`fp4_smalln.cu`, `fp4_fused.cu`): native SM100
 // block-scaled MMA kernels over weights packed at the model's open, launched on the stream of the
 // call that runs them. Each returns the launch's error, `cudaSuccess` when it was enqueued.
 //
@@ -45,19 +45,8 @@ cudaError_t qsa_down_from_partials(const float* partials, const uint8_t* tiled, 
     const int* active, const float* first_scales, int groups, const int* route_slots, int rows,
     float* out, cudaStream_t stream);
 
-/// The first product of any step and its activation, NVFP4 `[rows · 10, 96]` with scales
-/// `[rows · 10, 12]` by slot.
-cudaError_t qsa_first_bulk(const uint8_t* a, const uint8_t* sfa, const uint8_t* tiled,
-    const int* counts, const int* active, const float* first_scales, int groups,
-    const int* route_rows, const int* route_slots, int rows, uint8_t* activation,
-    uint8_t* activation_sf, cudaStream_t stream);
-
-/// The second product of any step from the activation `qsa_first_bulk` wrote.
-cudaError_t qsa_down_bulk(const uint8_t* a, const uint8_t* sfa, const uint8_t* tiled,
-    const int* counts, const int* active, int groups, const int* route_slots, int rows, float* out,
-    cudaStream_t stream);
-
-/// Both products of a step of 256 tokens in one kernel, `out` `[rows · 10, 2560]` FP32 by slot.
+/// Both products of any step with more than four tokens in one kernel, `out` `[rows · 10, 2560]`
+/// FP32 by slot.
 cudaError_t qsa_expert_fused(const uint8_t* a, const uint8_t* sfa, const uint8_t* first_tiled,
     const uint8_t* down_tiled, const int* counts, const int* active, const float* first_scales,
     int groups, const int* route_rows, const int* route_slots, int rows, float* out,

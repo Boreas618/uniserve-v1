@@ -6,7 +6,7 @@ This document states the model and its rules, how each part of the system follow
 
 ## The model
 
-**Definition 1 (Resource).** A resource is anything two parties cannot freely act on at the same time without error. The ledger's kinds (`evoserve_core::ledger::Kind`) are: a page (a byte range of device or host memory that a kernel reads from one starting address), the next positions of a request, one step of a group of GPUs, the unread or unsent bytes of a connection, an in-flight copy or device batch, and the decision right at a mount point of the plugin registry. Resources are drawn from and returned to quotas.
+**Definition 1 (Resource).** A resource is anything two parties cannot freely act on at the same time without error. The ledger's kinds (`evoserve_core::ledger::ObjectType`) are: a page (a byte range of device or host memory that a kernel reads from one starting address), the next positions of a request, one step of a group of GPUs, the unread or unsent bytes of a connection, an in-flight copy or device batch, and the decision right at a mount point of the plugin registry. Resources are drawn from and returned to quotas.
 
 **Definition 2 (Ledger and fragments).** Following Iris [Iris], ownership is a resource algebra: a partial commutative monoid whose elements combine, with a validity predicate on the combinations (`core/src/ledger/algebra.rs`). It has three kinds of element. `Excl(v)` is the whole of a resource with value `v`; two exclusive elements never combine validly. `Frac(q, v)` with `0 < q ≤ 1` is a fractional share [Boyland, Bornat] of agreed content `v`; shares combine by adding `q`, validly only while the total stays within the whole. `Ag(v)` is agreed, immutable content; two combine validly exactly when their values are equal. For every resource the core holds an authoritative element `●a`, and every other party holds fragments `◯b`; validity requires that the combination of all fragments of a resource is included in `a`. The tables follow the flat permission layout of Atmosphere [Atmosphere]: one map from resource to its authoritative record and one map of fragments, each named by the generation of the loan that lent it.
 
@@ -58,7 +58,7 @@ pub struct Work<'s> { pub request: Pick<'s, Request>, pub tokens: NonZeroU32 }
 
 The brand `'s` is an invariant lifetime generated per decision, as in GhostCell [GhostCell]: the core opens a scope `for<'s> FnOnce(Brand<'s>) -> R`, so `'s` exists only inside one decision. Because `pick` is parametric in `'s`, it can neither observe nor construct a value branded with `'s`; it can only split (`Candidates::split`, `Candidates::partition`), choose among and return what it was lent. By parametricity [Reynolds, Wadler-Free], every answer a well-typed plugin returns is composed of the candidates of this decision; a pick from an earlier decision does not type-check in a later one, and a pick cannot be kept. The schedule interface is `evoserve::schedule::Schedule` (`sdk/evoserve/src/schedule.rs`).
 
-Several checks of an arbitrary answer become unrepresentable: a group that does not exist or whose queue is full and a request that does not exist or has no tokens waiting are absent from the candidates, zero tokens is not a value of `NonZeroU32`, and a request cannot appear twice because a `Pick` is not `Copy`. What the types do not state, the core's scheduler checks (`core/src/scheduler.rs`, `Refusal`): a request computes on the group that holds its in-flight steps, a request is given no more tokens than it has pending, the step stays within its budget of tokens and requests, and a watchdog bounds how long a ready request may be passed over ([Schedule](configuration.md#schedule)).
+Several checks of an arbitrary answer become unrepresentable: a group that does not exist or whose queue is full and a request that does not exist or has no tokens waiting are absent from the candidates, zero tokens is not a value of `NonZeroU32`, and a request cannot appear twice because a `Pick` is not `Copy`. What the types do not state, the core's scheduler checks (`core/src/scheduler/`, `Refusal`): a request computes on the group that holds its in-flight steps, a request is given no more tokens than it has pending, the step stays within its budget of tokens and requests, and a watchdog bounds how long a ready request may be passed over ([Schedule](configuration.md#schedule)).
 
 Across the WebAssembly boundary an answer is a list of positions. The `#[interface]` macro (`sdk/evoserve/macros`) generates, for every decision interface, a host proxy that splits the candidates, encodes their views in order and decodes the returned positions into picks, refusing a position out of range or named twice (`Answer::decode`, `sdk/evoserve/src/wire/interface.rs`). The base never decides: `backends/clippy.toml` disallows `Candidates::split` and `Candidates::partition` in base code, so the proxy in the interface crate is the host code that turns candidates into picks.
 
@@ -79,13 +79,13 @@ pub trait Backend<M: Machine> {
 
 `machine::run` is the one loop that joins a machine and its backend: it hands the backend every output the machine has, then feeds the machine the backend's next input. Everything a backend needs to perform an output is in the output, so a ledger a backend kept on its own could produce neither an effect nor a choice.
 
-Every effect is a value only the core constructs. Its fields are private and it has no public constructor, so forging one does not compile (error E0451), and a backend that performs it consumes it, so performing or answering one twice does not compile (error E0382). The response to an output exists only as a method that consumes the output: a scheduler's `Launch` ends by being consumed when its batch ends; the ledger's `Loan` is answered by `Loan::returned` or `Loan::rearranged`, and its end without return is reported by consuming a `Watch` (`Watch::exited` from a local process's exit status, `Watch::expired` for a plugin call that ended without an answer) or a `Fence` (`Fence::revoked`); the updater's effects end by `Relaunch::started`, `Stop::exited` or `Program::swapped` (`core/src/updater/`); the Storage Server ledger's `Kill`, `Allocate`, `Move` and `Close` end by `Kill::exited`, `Allocate::done`, `Move::done` and `Close::closed` (`core/src/device_storage/`). A backend therefore cannot report the end of an effect it was not given, nor report one end twice. The core still checks every response against the outputs it issued, because a replayed trace may present them out of order, and refuses and counts what answers nothing. `Watch::timed_out` is a report, not evidence: the ledger answers it with a `Fence` and keeps the loan.
+Every effect is a value only the core constructs. Its fields are private and it has no public constructor, so forging one does not compile (error E0451), and a backend that performs it consumes it, so performing or answering one twice does not compile (error E0382). The response to an output exists only as a method that consumes the output: a scheduler's `Launch` ends by being consumed when its batch ends; the ledger's `Loan` is answered by `Loan::returned` or `Loan::rearranged`, and its end without return is reported by consuming a `Reaper` (`Reaper::exited` from a local process's exit status, `Reaper::expired` for a plugin call that ended without an answer) or a `Revocation` (`Revocation::revoked`); the updater's effects end by `Relaunch::started`, `Stop::exited` or `Program::swapped` (`core/src/updater/`); the Storage Server ledger's `Kill`, `Allocate`, `Move` and `Close` end by `Kill::exited`, `Allocate::done`, `Move::done` and `Close::closed` (`core/src/device_storage/`). A backend therefore cannot report the end of an effect it was not given, nor report one end twice. The core still checks every response against the outputs it issued, because a replayed trace may present them out of order, and refuses and counts what answers nothing. `Reaper::suspected` is a report, not evidence: the ledger answers it with a `Revocation` and keeps the loan.
 
 GPU launches and copies outlive the call that issues them. Their loans follow the pattern of completion-based I/O in Rust [withoutboats, tokio-uring]: the value moves into the operation and is returned with its completion.
 
 ## The core in front of the scheduler
 
-Each scheduler of an engine drives the core's `Scheduler` and `Requests` machines on its own thread (`backends/engine/src/scheduler/core_driver.rs`). Every arrival, admission, launch, batch end, token commit, requeue and retirement is an input of those machines, and the progress a schedule and a model read (`computed` and `in_flight` of each request, through `Schedule::pick` and `Model::next`) is the core's.
+Each scheduler of an engine drives the core's `Scheduler` and `Requests` machines on its own thread (`backends/engine/src/scheduler/core_driver.rs`). Every arrival, admission, launch, batch end, token commit, requeue and retirement is an input of those machines, and the progress a schedule and a model read (`computed` and `in_flight` of each request, through `Schedule::pick` and `View::next`) is the core's.
 
 A step is formed call by call. The core judges each call of the schedule's answer against the step under formation (`Scheduler::accepts` over a `Proposal`), and a call it refuses is left out of the step and counted against the schedule as its fault. The step's batches are then expressed as picks among the candidates the core lends for the step and submitted to the core's step decision; the engine issues the step's batches only after the core has issued its `Launch`, and a refused launch fails the step without issuing anything (`backends/engine/src/scheduler/schedule/mod.rs`). Each native batch of a step is a part of the core's batch for its group, and the core's batch ends, by consuming its launch, when the last of its parts ends.
 
@@ -103,7 +103,7 @@ The engine's own request table and KV accounting (`backends/engine/src/scheduler
 
 ## Sharing, naming and partial writes
 
-**Readers on the device.** A page read by a step may be read on the device for several steps after it is issued, since each group keeps up to `queue_depth` batches in flight (2 by default, [`device_config`](configuration.md#device_config)). The core records device readers by stamping each release with the last batch launched (`Executor` in `core/src/scheduler.rs`), and the buffer pool holds a released block until every stamp it carries has completed (`BufferPool::retire`, `core/src/buffer_pool/`): the grace period of read-copy update [RCU]. Long-lived sharing, such as the prefix cache, is counted by references, and reclaiming a block needs its last reference.
+**Readers on the device.** A page read by a step may be read on the device for several steps after it is issued, since each group keeps up to `queue_depth` batches in flight (2 by default, [`device_config`](configuration.md#device_config)). The core records device readers by stamping each release with the last batch launched (`Executor` in `core/src/scheduler/executor.rs`), and the buffer pool holds a released block until every stamp it carries has completed (`BufferPool::retire`, `core/src/buffer_pool/`): the grace period of read-copy update [RCU]. Long-lived sharing, such as the prefix cache, is counted by references, and reclaiming a block needs its last reference.
 
 **Names.** A shared block's key is computed from what determines its content (`core/src/key.rs`): the chain of its prefix tokens, rooted at the request's isolation key (its cache salt and adapter) and at a seed made of the model's weights identity and the page layout, and bound to the digest of the code that writes it (`keyed_by_writer`): the toolchain, target, device, each package's device slice and every kernel source file (`backends/engine/src/batch/numerics.rs`). During a trial, the trial's writes are keyed by a digest of their own, so nothing written during a trial is found after it commits or rolls back. Because the writing code is part of the name, blocks written by a version that was rolled back are never read by another version.
 
@@ -200,7 +200,7 @@ The trusted computing base is therefore the core (verified), the generated proxi
 
 Each result below was measured by a fixed protocol, stated before its runs; figures are medians of the stated repetitions with their minimum and maximum in brackets. All serving measurements use Qwen3.6-35B-A3B in BF16 on GB200 GPUs, run serially under the measurement host's lock.
 
-### E1: which defects the rules stop
+### Which defects the rules stop
 
 Protocol: every defect of an audit of EvoServe's base (17 defects) and every KV-cache defect KVGuard collected from the patch histories of vLLM and SGLang (29 defects) [KVGuard] is written as the plugin or base code that commits it against EvoServe's interfaces, and its outcome on the serving path is counted as a compile error, a ledger refusal, an act inside the trusted base, or pending on a named interface (`tests/ownership/defects.toml`, run by `tools/ownership/e1.sh`). The compile-fail doctests run with their error codes checked, which rustdoc does only with `RUSTC_BOOTSTRAP=1`. All 46 ran on commit `2b3143c88`, none failed or unclassified.
 
@@ -213,7 +213,7 @@ Protocol: every defect of an audit of EvoServe's base (17 defects) and every KV-
 
 On the baseline tree `caef3cf93`, 37 of the 46 took effect silently, 2 were refused after their effect and 7 before it. At `2b3143c88`, 9 (20 %) are stopped before their effect by the compile-time or ledger layer: a refused commit carried out does not compile (E0451, E0382), one defect is refused by the handle tables and seven by the buffer pool. The 21 acts inside the trusted base are in GPU kernel bodies and graph replay (7), the engine's copies, runner, stream order and table writer (5), the daemon (6), the transfer backends, the Storage Server and the toolchain (one each), which by design lie outside what types and the tables can see. For nine of the 16 pending defects the `Serving` machine builds the stop (six do not compile against it, three are refused), and they are pending because the engine does not drive it ([Coverage](#coverage)); with it on the path the count would be 18 (39 %). The other seven wait for interfaces that carry the end of a cross-host copy as a consumed token, a prefill/decode import or a host-tier load as inputs of the serving machine, device tables written only from the core's outputs, an isolation key in the core's block names, and launches that carry the fragments of the pages they read.
 
-### E2: what the checks cost
+### What the checks cost
 
 Protocol `tools/cases/cost/protocol.md`: one GB200, a closed loop of `c` streams, 1024 prompt and 1024 output tokens per request, greedy, prefix cache off, no speculative decoding, 256 running requests, 8192-token chunks, decode graphs to 256 rows; three repetitions per system in rotated order. Every point of all nine runs was valid. EvoServe was measured at commit `82d0fa862`.
 
@@ -236,7 +236,7 @@ The per-call judgement dominates the checks and grows faster than linearly with 
 
 A distinct run (protocol §11.5, commit `ab7d2b056`) bounds EvoServe's forward batch by the case's 256 running requests, as vLLM's and SGLang's decode batches are bounded: 319.1, 2031, 6101 and 11741 tok/s at c=1, 16, 64 and 256, with TPOT p50 20.6 ms at c=256. There the checks take 1.92 ms of a 20.45 ms step (9.3 %), and the derived upper bound without checks is 12938 tok/s.
 
-### E3: hot updates under load
+### Hot updates under load
 
 Protocol `tools/cases/updates/protocol.md`: 64 closed-loop streams of 512-token prompts and 256 generated tokens on one GB200, 20 cycles per point, every update applied by running `evoserve serve <package>` again; measured at commit `d0d773cfc`. The client gap is the longest time no stream received a token within the update's window.
 
@@ -249,7 +249,7 @@ Protocol `tools/cases/updates/protocol.md`: 64 closed-loop streams of 512-token 
 
 Nothing was lost: 10,174 and 11,776 requests completed with no token lost or duplicated, and every update ended as stated. Every request of the kernel point agrees with the no-update controls by the near-tie rule, and 9 of 10,174 of the schedule point do not. Replacing the schedule adds no measurable client time above a step's 8–12 ms between deliveries, the floor this load resolves, against which Theseus's median pause of 385 µs [Theseus] and Bento's 15 ms [Bento] lie below and near; a kernel's switch costs about one step in the median.
 
-### E4: composed schedules
+### Composed schedules
 
 Protocol `tools/cases/composition/protocol.md`: two GB200 of one host, one replica each, two tenants under open-loop Poisson arrivals at 0.35 and 0.70 of the single schedule's measured capacity (14.0 and 28.0 requests per second), 2,400 requests per point, three repetitions in rotated order. `hierarchical` divides the replicas by role (prefill on one, decode on the other) or by tenant, each child an `arrival`, against one `arrival` deciding everything.
 
@@ -260,7 +260,7 @@ Protocol `tools/cases/composition/protocol.md`: two GB200 of one host, one repli
 
 Composition is conflict-free by construction and in measurement; the quality of its decisions depends on whether the division fits the load.
 
-### E5: faults
+### Faults
 
 Protocol `tools/cases/faults/protocol.md`: a closed loop of 64 greedy streams; faults injected only through legitimate mechanisms, plugin packages served by program update that trap, exhaust their fuel, pass their 5 s deadline, stall, or panic in the chat endpoint, and SIGKILL of a second host's Transfer Server, engine or daemon. Each point runs from a fresh start against a fault-free control; `evoserve` was measured at commit `97c973eb8`.
 
@@ -280,11 +280,11 @@ All 43 plugin-fault cycles converged and their plugins faulted, and the base fel
 
 At the measured commit, losing a node's daemon failed that node's in-flight requests instead of continuing them, and the leader kept exporting the lost replica's last gauges. The daemon routes a lost replica's continuation over the replicas still serving and retires an ended engine's series ([Failure handling](architecture.md#failure-handling)); the remote-daemon point has not been measured on that code.
 
-### E6: memory allocation by plugin
+### Memory allocation by plugin
 
 The allocator packages (`packages/allocators/slab`, `packages/allocators/bands`) are compared with SGLang's unified memory on the shifting workload: six phases of 300 requests alternating long-document-heavy and short-chat-heavy, with nothing cleared between phases. Replaying the workload on CPU over four seeds, under the same step rules SGLang's own allocator was replayed by, against the arena SGLang sizes for one GPU (8,523,776,000 bytes), `slab` matches SGLang's steps and concurrency within 0.5 % with 13–40 % fewer preemptions and 63–70 % fewer bytes copied to make room, and the core refuses no offset (`tests/crates/testkit/tests/arena`, which reproduces the published measures). The end-to-end comparison on a GB200 is fixed by `tools/cases/memory-shifting/protocol.md` and has not been reported.
 
-### E7: what verification costs
+### What verification costs
 
 Measured with Verus's `line_count` tool and `tools/verification/scripts/verus_core.sh` at commit `fab48bda6`: the core has 32,919 lines of executable verified code and 73,823 lines of specification and proof (a ratio of 2.23 : 1, against 3.32 : 1 for Atmosphere and 5.1 : 1 for the Verus systems of SOSP 2024 [Atmosphere, Verus-SOSP24]), and the whole crate verifies in 238–278 s on a shared 144-core host. Of the system's 399,876 lines, 337,129 (84 %) are trusted: the core (27 % verified inside `verus!`, 1 % outside), the generated proxies (342 lines), the backend crates (46 %) and the GPU kernel sources (10 %); plugins, interfaces and other crates are the remaining 16 %. wasmtime adds 245,160 lines of trusted external code. The current count of the core's verified obligations is published in the [verification README](../tools/verification/README.md).
 
@@ -298,7 +298,7 @@ Measured with Verus's `line_count` tool and `tools/verification/scripts/verus_co
 
 **How resources cross a boundary.** EvoServe lends shared and exclusive access instead of transferring or copying, and restricts exclusive loans to private, uncommitted resources whose content counts only after commit. The cost is a two-phase write and commit; the gain is that KV data, which reaches gigabytes, is never copied to cross a boundary.
 
-**How decisions are lent.** Lending candidates makes ill-formed answers unwritable and reduces the boundary check to valid, distinct positions. A plugin can only choose among the candidates it is given, so a new kind of action requires extending the interface; decisions are synchronous; and the candidate set, whose size is the number of running and waiting requests, is materialised and encoded at the boundary for every decision, which E2 and E4 measure.
+**How decisions are lent.** Lending candidates makes ill-formed answers unwritable and reduces the boundary check to valid, distinct positions. A plugin can only choose among the candidates it is given, so a new kind of action requires extending the interface; decisions are synchronous; and the candidate set, whose size is the number of running and waiting requests, is materialised and encoded at the boundary for every decision, which [What the checks cost](#what-the-checks-cost) and [Composed schedules](#composed-schedules) measure.
 
 **Sharing across asynchronous time.** Stamping device readers by step costs one operation per step but holds a page until the whole step has ended, so freed memory waits for up to `queue_depth` steps; long-lived sharing is counted by references.
 
@@ -337,5 +337,5 @@ Measured with Verus's `line_count` tool and `tools/verification/scripts/verus_co
 - [Verus-OOPSLA23] A. Lattuada, T. Hance, C. Cho, M. Brun, I. Subasinghe, Y. Zhou, J. Howell, B. Parno, C. Hawblitzel. Verus: Verifying Rust Programs using Linear Ghost Types. OOPSLA 2023.
 - [Verus-SOSP24] A. Lattuada, et al. Verus: A Practical Foundation for Systems Verification. SOSP 2024.
 - [Wadler-Free] P. Wadler. Theorems for Free! FPCA 1989.
-- [WasmCM] WebAssembly Component Model, design/mvp/Explainer.md. https://github.com/WebAssembly/component-model
+- [WasmCM] WebAssembly Component View, design/mvp/Explainer.md. https://github.com/WebAssembly/component-model
 - [withoutboats] without.boats. Notes on io-uring. 2020. https://without.boats/blog/io-uring/

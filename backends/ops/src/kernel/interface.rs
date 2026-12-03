@@ -51,31 +51,6 @@ impl Operand {
         Self::leased_layout(lease, dtype, &Layout::contiguous(words(dims)))
     }
 
-    /// The view of `dims` elements of `dtype` at the start of `lease`'s range, `strides` elements
-    /// apart along each axis.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Shape`] when `strides` has another number of axes than `dims`, or the last
-    /// element does not lie inside the range.
-    pub fn leased_strided(
-        lease: &Lease,
-        dtype: DType,
-        dims: &[u64],
-        strides: &[u64],
-    ) -> Result<Self> {
-        if dims.len() != strides.len() {
-            return Err(Error::Shape(format!(
-                "a view of {dims:?} elements at strides {strides:?}"
-            )));
-        }
-        Self::leased_layout(
-            lease,
-            dtype,
-            &Layout::new(Shape::from(words(dims)), words(strides), 0),
-        )
-    }
-
     /// The view `layout` states of the elements at the start of `lease`'s range.
     ///
     /// # Errors
@@ -467,12 +442,11 @@ mod operand_tests {
 }
 
 // ---------------------------------------------------------------------------
-// Operator registry
+// Operators
 // ---------------------------------------------------------------------------
 
-/// The identity a launch table names a kernel of the deployment's module by
-/// ([`end_call`]): the module's instance resolved the call, so the registry of a generation holds
-/// no entry for it.
+/// The identity a launch table names a package kernel by ([`crate::call`], [`crate::end_call`]):
+/// the packages the computation entered resolved the call, not the generation.
 pub const PACKAGE: &str = "package";
 
 /// An operator: its name and the arguments of one call.

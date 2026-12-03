@@ -2,8 +2,6 @@
 
 use std::sync::Arc;
 
-use crate::sys::cuda as sys;
-
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// A failure reported by this crate.
@@ -148,54 +146,9 @@ pub enum Error {
     Ledger(#[from] crate::ledger::Refusal),
 }
 
-/// Driver results after which the process cannot continue using CUDA.
-///
-/// The driver documents each as leaving the process in an inconsistent
-/// state in which further CUDA work returns the same error, or its context
-/// as unusable (`CUDA_ERROR_ASSERT`). An uncorrectable ECC error is included
-/// because the storage the process computes with can no longer be trusted.
-const UNRECOVERABLE_DRIVER_RESULTS: &[sys::CUresult] = &[
-    sys::CUDA_ERROR_ECC_UNCORRECTABLE,
-    sys::CUDA_ERROR_CONTAINED,
-    sys::CUDA_ERROR_ILLEGAL_ADDRESS,
-    sys::CUDA_ERROR_LAUNCH_TIMEOUT,
-    sys::CUDA_ERROR_ASSERT,
-    sys::CUDA_ERROR_HARDWARE_STACK_ERROR,
-    sys::CUDA_ERROR_ILLEGAL_INSTRUCTION,
-    sys::CUDA_ERROR_MISALIGNED_ADDRESS,
-    sys::CUDA_ERROR_INVALID_ADDRESS_SPACE,
-    sys::CUDA_ERROR_INVALID_PC,
-    sys::CUDA_ERROR_LAUNCH_FAILED,
-    sys::CUDA_ERROR_TENSOR_MEMORY_LEAK,
-    sys::CUDA_ERROR_MPS_CLIENT_TERMINATED,
-    sys::CUDA_ERROR_EXTERNAL_DEVICE,
-];
-
 impl Error {
     pub(crate) fn invalid(message: impl Into<String>) -> Self {
         Self::InvalidArgument(message.into())
-    }
-
-    /// The driver could not allocate storage or another resource for the
-    /// call; the process and its contexts remain usable.
-    pub fn is_out_of_memory(&self) -> bool {
-        match self {
-            Self::Driver { code, .. } => *code == sys::CUDA_ERROR_OUT_OF_MEMORY as i32,
-            Self::Reclaim { first, .. } => first.is_out_of_memory(),
-            _ => false,
-        }
-    }
-
-    /// The driver reported a failure after which this process cannot
-    /// continue using CUDA and must be restarted.
-    pub fn is_unrecoverable(&self) -> bool {
-        match self {
-            Self::Driver { code, .. } => UNRECOVERABLE_DRIVER_RESULTS
-                .iter()
-                .any(|&result| result as i32 == *code),
-            Self::Reclaim { first, .. } => first.is_unrecoverable(),
-            _ => false,
-        }
     }
 }
 
@@ -216,29 +169,6 @@ mod tests {
             error.to_string(),
             "cuMemAlloc_v2 failed with CUDA_ERROR_OUT_OF_MEMORY (2): out of memory"
         );
-    }
-
-    #[test]
-    fn driver_results_decide_the_failure_class() {
-        let driver = |code| Error::Driver {
-            call: "cuMemcpyBatchAsync_v2",
-            code,
-            name: "CUDA_ERROR",
-            message: "failed",
-        };
-
-        assert!(driver(2).is_out_of_memory());
-        assert!(!driver(2).is_unrecoverable());
-        assert!(driver(700).is_unrecoverable());
-        assert!(driver(719).is_unrecoverable());
-        // CUDA_ERROR_INVALID_VALUE reports a rejected call.
-        assert!(!driver(1).is_out_of_memory() && !driver(1).is_unrecoverable());
-
-        let reclaim = Error::Reclaim {
-            failed: 1,
-            first: Box::new(driver(700)),
-        };
-        assert!(reclaim.is_unrecoverable());
     }
 
     #[test]

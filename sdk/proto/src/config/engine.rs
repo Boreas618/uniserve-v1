@@ -10,7 +10,7 @@ use super::device::{
     CompileConfig, CudaGraphConfig, DEFAULT_REPORT_PERIOD, DeviceConfig, DeviceKind, GraphOptions,
     MoeConfig, Package, ShadowBounds, WorkerConfig,
 };
-use super::media::{ChatConfig, MediaConfig, VideoConfig};
+use super::media::{MediaConfig, VideoConfig};
 use super::serving::{
     ContextKind, DEFAULT_BLOCK_SIZE, DEFAULT_BOUNDARY_INTERVAL, DEFAULT_LEASE,
     DEFAULT_PREFETCH_TIMEOUT_BASE, DEFAULT_PREFETCH_TIMEOUT_PER_KI_TOKEN, KvCacheConfig,
@@ -484,12 +484,13 @@ pub struct EngineConfig {
     #[serde(default)]
     #[reload(epoch)]
     pub processor_options: serde_json::Map<String, serde_json::Value>,
-    /// How the model's processor renders and parses chat requests (`chat_config`), its template
-    /// file read into its source as the configuration resolves. Each processor reads it as it
+    /// How the model's processors render and parse chat requests (`chat_config`), as they read
+    /// it (`evoserve::checkpoint::Checkpoint::chat`): the template as its text, which the leader
+    /// reads from a template file as the configuration resolves. Each processor reads it as it
     /// opens, so a change builds a new epoch.
     #[serde(default)]
     #[reload(epoch)]
-    pub chat: ChatConfig,
+    pub chat: evoserve::processor::ChatOptions,
     #[reload(fields)]
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
@@ -756,7 +757,7 @@ pub struct BuildPart<'a> {
     pub host_queue_depth: NonZeroUsize,
     pub video: &'a VideoConfig,
     pub processor_options: &'a serde_json::Map<String, serde_json::Value>,
-    pub chat: &'a ChatConfig,
+    pub chat: &'a evoserve::processor::ChatOptions,
 }
 
 /// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
@@ -923,8 +924,8 @@ pub struct EngineArgs {
     /// The epoch's other main processes and where this one meets them, when the epoch's worker
     /// group has ranks on several hosts; `None` when this process holds every rank.
     pub world: Option<World>,
-    /// How this process, started as a standby ([`Self::standby`]), keeps the device storage of its
-    /// graph pools while it parks: the daemon resolves `worker_config.standby_storage` for the
+    /// How this process, started as a standby ([`Self::predecessor`]), keeps the device storage of
+    /// its graph pools while it parks: the daemon resolves `worker_config.standby_storage` for the
     /// failure domain, so it states `resident` or `suspended` and never `auto`.
     pub standby_storage: StandbyStorage,
     /// The number of the deployment's ranks, every worker group's on every host: this process's
@@ -1272,7 +1273,7 @@ mod tests {
             speculative: SpeculativeConfig::default(),
             video: VideoConfig::default(),
             processor_options: serde_json::Map::new(),
-            chat: ChatConfig::default(),
+            chat: Default::default(),
             profiling: ProfilingConfig::default(),
             kv_events: KvEventsConfig::default(),
             package: None,

@@ -107,7 +107,7 @@ const ALL_REDUCE_GATED_RESIDUAL_NORM_BUFFER: Buffer = Buffer {
 /// (`Fill::Bits16(0x8000)`): three 36 MiB slots (`18 MiB` Stage-1 peer mailboxes + `18 MiB`
 /// Stage-2 multicast sums, covering full BS=64 FFN without chunking) and 256 B local sequence
 /// state.
-const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
+pub(crate) const ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER: Buffer = Buffer {
     name: "builtin-kernels/all_reduce_gated_residual_norm_bt",
     bytes: 108 * MIB,
     local_bytes: 256,
@@ -218,13 +218,12 @@ const LOGITS_GATHER_SOURCE: Source = Source::Triton {
     kernel: "_logits_gather_kernel",
 };
 
-const VOCAB_UNPAD_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
-        "vocab_unpad.py",
-        "linear/logits/vocab_unpad.py"
-    )],
-    module: "vocab_unpad",
-    kernel: "_vocab_unpad_kernel",
+const VOCAB_UNPAD_CUDA_SOURCE: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("vocab_unpad_cuda.cu", "linear/logits/vocab_unpad_cuda.cu"),
+        evoserve::kernel_file!("vocab_unpad_build.py", "linear/logits/vocab_unpad_build.py"),
+    ],
+    module: "vocab_unpad_build",
 };
 
 const LOCAL_ARGMAX_CUDA_SOURCE: Source = Source::Cuda {
@@ -1739,10 +1738,17 @@ impl Kernel<AllReduceGatedResidualNorm> for BuiltinAllReduceGatedResidualNorm {
                         bt_local,
                         bt_region,
                         bt_local_bytes,
+                        Arg::from(a.skip_publish),
                     ],
                 )
             }
             None => {
+                if a.skip_publish != 0 {
+                    return Err(Error::new(format!(
+                        "all_reduce_gated_residual_norm: skip_publish={} requires an eligible multicast symmetric buffer",
+                        a.skip_publish
+                    )));
+                }
                 collective::all_reduce(axis, a.partial)?;
                 let unbound = Tensor::unbound();
                 if has_shared {
@@ -2060,32 +2066,39 @@ impl Kernel<VocabUnpad> for BuiltinVocabUnpad {
     fn launch(&self, a: VocabUnpadArgs<'_>) -> Result<()> {
         let num_rows = a.projected.len();
         let padded = a.projected.width();
-        if num_rows == 0 || a.vocabulary == 0 {
+        if num_rows == 0 || a.vocabulary == 0 || a.ranks == 0 {
             return Ok(());
         }
-        const BLOCK: usize = 1024;
-        let constants: [Constant; 9] = [
-            ("gathered_ptr", ptr_unaligned(a.projected.dtype())),
-            ("out_ptr", ptr_unaligned(a.out.dtype())),
-            ("rows", I64_ARG),
-            ("padded", I32_ARG),
-            ("vocabulary", I32_ARG),
-            ("ranks", I32_ARG),
-            ("BLOCK", Value::from(BLOCK)),
-            ("PDL", Value::Bool(true)),
-            ("num_warps", Value::Integer(4)),
-        ];
-        let program = compute::module(VOCAB_UNPAD_SOURCE, &constants)?;
+        let (kernel, tile_elems) = match (a.projected.dtype(), a.out.dtype()) {
+            (DType::Bf16, DType::F32) => ("evoserve_vocab_unpad_bf16_to_f32", 256 * 16),
+            (DType::F16, DType::F32) => ("evoserve_vocab_unpad_f16_to_f32", 256 * 16),
+            (DType::F32, DType::F32) => ("evoserve_vocab_unpad_f32_to_f32", 256 * 8),
+            (DType::Bf16, DType::Bf16) => ("evoserve_vocab_unpad_bf16_to_bf16", 256 * 16),
+            (DType::F16, DType::F16) => ("evoserve_vocab_unpad_f16_to_f16", 256 * 16),
+            (DType::F32, DType::Bf16) => ("evoserve_vocab_unpad_f32_to_bf16", 256 * 8),
+            (DType::F32, DType::F16) => ("evoserve_vocab_unpad_f32_to_f16", 256 * 8),
+            (DType::Bf16, DType::F16) => ("evoserve_vocab_unpad_bf16_to_f16", 256 * 16),
+            (DType::F16, DType::Bf16) => ("evoserve_vocab_unpad_f16_to_bf16", 256 * 16),
+            (src, dst) => {
+                return Err(Error::new(format!(
+                    "vocab_unpad: unsupported conversion {src:?} -> {dst:?}"
+                )));
+            }
+        };
+        let shard = a.vocabulary.div_ceil(a.ranks);
+        let tiles_per_shard = shard.div_ceil(tile_elems);
+        let program = compute::module(VOCAB_UNPAD_CUDA_SOURCE, &[("KERNEL", Value::Text(kernel))])?;
         compute::launch(
             &program,
-            Grid::linear((num_rows * a.vocabulary).div_ceil(BLOCK)),
+            Grid::new([num_rows * tiles_per_shard, a.ranks, 1]),
             &mut [
                 Arg::Read(a.projected),
                 Arg::Write(a.out),
                 Arg::from(num_rows),
-                Arg::from(padded),
-                Arg::from(a.vocabulary),
-                Arg::from(a.ranks),
+                Arg::from(padded as i32),
+                Arg::from(a.vocabulary as i32),
+                Arg::from(a.ranks as i32),
+                Arg::from(tiles_per_shard as i32),
             ],
         )
     }

@@ -13,9 +13,7 @@ async fn a_job_survives_the_daemons_exec() {
     use proto::request::{Event, FinishReason};
 
     use crate::leader::jobs::{resume, unix_now};
-    use crate::test_support::{
-        Arrival, SERVED_MODEL, leader_over, scripted_client, video_jobs,
-    };
+    use crate::test_support::{Arrival, SERVED_MODEL, leader_over, scripted_client, video_jobs};
 
     let finished = || Event::Finished {
         reason: FinishReason::Completed,
@@ -86,7 +84,7 @@ async fn a_job_survives_the_daemons_exec() {
 
     // The exec's pause, and the records as the handoff carries them.
     let mut descriptors = Descriptors::default();
-    let handed = hand_jobs(leader.jobs().pause().await, &mut descriptors).unwrap();
+    let handed = hand_jobs(leader.jobs().save().await, &mut descriptors).unwrap();
     let encoded = service::msgpack::encode(&handed).unwrap();
     drop(leader);
     let handed: Vec<JobHandoff> = service::msgpack::decode(&encoded).unwrap();
@@ -284,7 +282,11 @@ async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() 
     // No consumer is set, so the payload stays unread for the handover.
     let manager = ConnectionManager::new(128 * 1024);
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            crate::connections::CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
 
     let payload = vec![b'A'; 16 * 1024];
@@ -299,8 +301,8 @@ async fn connections_handoff_msgpack_does_not_duplicate_buffered_socket_bytes() 
     // The exec replaces this image: nothing it held is given back.
     let _replaced = std::mem::ManuallyDrop::new((held, driving, stopped));
 
-    let encoded = service::msgpack::encode(&connections_handoff)
-        .expect("ConnectionsHandoff encodes cleanly");
+    let encoded =
+        service::msgpack::encode(&connections_handoff).expect("ConnectionsHandoff encodes cleanly");
     assert!(
         encoded.len() < payload.len(),
         "encoded ConnectionsHandoff ({} B) must not duplicate {} B of rx_memfd payload",
@@ -367,8 +369,7 @@ fn adopted_processes_preserves_and_self_heals_member_hosted_replicas() {
         engine_host: Some("10.0.0.2".to_owned()),
         ..Config::default()
     };
-    let served =
-        proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
+    let served = proto::config::EngineArgs::new(crate::config::engine_config(&member_cfg).unwrap());
 
     // Serialized member host is preserved.
     assert_eq!(
@@ -457,4 +458,147 @@ fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
     .unwrap();
     let (decoded_old, _) = decode_and_validate_handover(&pre_fix, "model", "10.0.0.2").unwrap();
     assert_eq!(decoded_old.highest_epoch, 0);
+}
+
+/// The map field `name` of the MessagePack map `value`.
+fn field<'a>(value: &'a mut refusal::Raw, name: &str) -> &'a mut refusal::Raw {
+    let refusal::Raw::Map(entries) = value else {
+        panic!("{value:?} is no map");
+    };
+    entries
+        .iter_mut()
+        .find(|(key, _)| *key == refusal::Raw::Str(name.to_owned()))
+        .map(|(_, value)| value)
+        .unwrap_or_else(|| panic!("no field `{name}`"))
+}
+
+/// Adds the field `name` to the MessagePack map `value`.
+fn add_field(value: &mut refusal::Raw, name: &str, added: refusal::Raw) {
+    let refusal::Raw::Map(entries) = value else {
+        panic!("{value:?} is no map");
+    };
+    entries.push((refusal::Raw::Str(name.to_owned()), added));
+}
+
+/// A replica's handoff that a previous image wrote with configuration fields this image's types
+/// no longer have, in the replica, its launch and its engine's configuration, reads as the replica
+/// it hands over, and so does the configuration that image printed with an option this image no
+/// longer has. A package's options, which a user states, are still read strictly.
+#[test]
+fn a_handoff_with_configuration_this_image_lacks_reads_as_what_it_hands_over() {
+    let served =
+        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
+    let replica = ReplicaHandoff {
+        control: None,
+        engine: 3,
+        next_engine: 4,
+        processes: Vec::new(),
+        served: served.clone(),
+        config: "model = \"m\"\n".to_owned(),
+        paused: false,
+        asleep: true,
+        sleep_paused: false,
+        unavailable: Vec::new(),
+    };
+    let mut written: refusal::Raw =
+        service::msgpack::decode(&service::msgpack::encode(&replica).unwrap()).unwrap();
+    add_field(&mut written, "removed", refusal::Raw::Bool(true));
+    let launch = field(&mut written, "served");
+    add_field(launch, "removed", refusal::Raw::Unsigned(1));
+    let engine = field(launch, "engine_config");
+    add_field(engine, "latent_page_bytes", refusal::Raw::Unsigned(1 << 20));
+    let written = service::msgpack::encode(&written).unwrap();
+
+    assert!(service::msgpack::decode::<ReplicaHandoff>(&written).is_err());
+    let read: ReplicaHandoff = service::msgpack::decode_lenient(&written).unwrap();
+    assert_eq!(read.served, served);
+    assert_eq!((read.engine, read.next_engine, read.asleep), (3, 4, true));
+
+    let printed = "model = \"m\"\nremoved = 1\n[admin_config]\nport = 7\nremoved = 2\n";
+    let config = read_config(printed).unwrap();
+    assert_eq!(config.model.as_deref(), Some("m"));
+    assert_eq!(config.admin_config.port, 7);
+    assert!(crate::config::parse(printed).is_err());
+}
+
+/// The handoff a refusal gives back is the previous image's own, field for field, fields this
+/// image does not know included, with the refusal stated and no image named to go back to; the
+/// descriptors the exec kept stay where the handoff names them.
+#[test]
+fn a_refused_handoff_is_the_previous_images_own_with_the_refusal_stated() {
+    use refusal::Raw;
+
+    let written = Raw::Map(vec![
+        (Raw::Str("format".to_owned()), Raw::Unsigned(1)),
+        (Raw::Str("previous".to_owned()), Raw::Unsigned(2)),
+        (
+            Raw::Str("descriptors".to_owned()),
+            Raw::Array(vec![Raw::Unsigned(7), Raw::Unsigned(8), Raw::Unsigned(9)]),
+        ),
+        (
+            Raw::Str("unknown to this image".to_owned()),
+            Raw::Map(vec![(Raw::Str("delay".to_owned()), Raw::F64(0.5))]),
+        ),
+        (Raw::Str("offset".to_owned()), Raw::Signed(-3)),
+    ]);
+    let given_back = refusal::refused(
+        &service::msgpack::encode(&written).unwrap(),
+        "cannot read it",
+    )
+    .unwrap();
+
+    let envelope: refusal::Envelope = service::msgpack::decode_lenient(&given_back).unwrap();
+    assert_eq!(envelope.refused.as_deref(), Some("cannot read it"));
+    assert_eq!(envelope.previous, None);
+    assert_eq!(envelope.descriptors, vec![7, 8, 9]);
+
+    let Raw::Map(mut entries) = service::msgpack::decode::<Raw>(&given_back).unwrap() else {
+        panic!("the handoff given back is no map");
+    };
+    let Raw::Map(mut expected) = written else {
+        unreachable!()
+    };
+    expected.retain(|(key, _)| *key != Raw::Str("previous".to_owned()));
+    entries.retain(|(key, _)| {
+        *key != Raw::Str("previous".to_owned()) && *key != Raw::Str("refused".to_owned())
+    });
+    assert_eq!(entries, expected);
+}
+
+/// The client listener moves to the address the options this image serves with state while the
+/// image accepts the handoff, before it takes any descriptor: an address no listener holds is
+/// bound, the address the exec handed over binds nothing, and an address another socket holds
+/// fails, which refuses the handoff, so the previous image goes on serving where it was.
+#[tokio::test]
+async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
+    let bound_at = AdminConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 1,
+        ..AdminConfig::default()
+    };
+    let printed =
+        |port: u16| format!("model = \"m\"\n[admin_config]\nhost = \"127.0.0.1\"\nport = {port}\n");
+
+    let unmoved = bind_moved_client_listener(&bound_at, &printed(1))
+        .await
+        .unwrap();
+    assert!(unmoved.is_none());
+
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    let Err(refused) = bind_moved_client_listener(&bound_at, &printed(held_port)).await else {
+        panic!("a port another socket holds is bound");
+    };
+    assert!(
+        format!("{refused:#}").contains("binding the client listener"),
+        "{refused:#}"
+    );
+
+    // A port no listener holds: the one `held` frees.
+    drop(held);
+    let moved = bind_moved_client_listener(&bound_at, &printed(held_port))
+        .await
+        .unwrap()
+        .expect("a moved address is bound");
+    assert_eq!(moved.endpoint().unwrap().port(), Some(held_port));
 }

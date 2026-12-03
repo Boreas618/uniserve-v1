@@ -9,13 +9,11 @@ pub use compile::{Constant, File, Source, Value};
 use platform::{CaptureStatus, Stream};
 
 use crate::base::{BREAK, HostWork, Profiler};
-pub use crate::sources::{Named, NamedFile, request};
-use crate::sources::{forget_requests, remember, remember_once};
 use crate::context::{self, Context};
 pub use crate::kernel::Arg;
-use crate::kernel::{
-    Arguments, Image, LaunchGrid, NativeCall, PACKAGE, hold_operand, join,
-};
+use crate::kernel::{Arguments, Image, LaunchGrid, NativeCall, PACKAGE, hold_operand, join};
+pub use crate::sources::{Named, NamedFile, request};
+use crate::sources::{forget_requests, remember, remember_once};
 use crate::{Args, Error, Op, Result};
 
 // ---------------------------------------------------------------------------
@@ -358,7 +356,7 @@ const INLINE: usize = 0;
 /// goes on at once, and returns what [`finish`] is given to order the stream after it
 /// (`torch.cuda.Stream` work joined by an event).
 ///
-/// The launch runs on the context's branch ([`context::Branch`]), after everything the stream
+/// The launch runs on the context's branch ([`crate::base::Branch`]), after everything the stream
 /// issued so far; under a capture it is a branch of the graph, joined where it is finished. Its
 /// tensors belong to it until then: the caller neither frees nor writes them, and reads what it
 /// wrote only after [`finish`]. Every started launch is finished before the forward's captured
@@ -595,14 +593,15 @@ fn fold_argument(folder: &mut context::Folder<'_>, argument: &Arg<'_>) {
 // ---------------------------------------------------------------------------
 
 /// Calls the operator `O`: the kernel registered at the most specific path that covers the call's
-/// key, in the registry of the installed context's generation, computes it.
+/// key, among the packages the computation in progress entered ([`crate::packages::enter`]),
+/// computes it. The installed context must hold a generation, whose modules the launch reaches.
 ///
 /// While the context records a launch table, the call adds one entry: the operator's name and the
 /// call's kernel, as the path it resolved to, its kernel's identity and the key of every module
 /// its launch reached, under the innermost profiler range, with the bytes the shadow outputs of
 /// the tensors it writes take when an update compares it ([`Args::written`]). Two generations whose
 /// tables hold the same entries for a bucket launch the same kernels for it. A profiler set on a
-/// context that captures places its probe around the call's launches ([`profiler::Profiler`]).
+/// context that captures places its probe around the call's launches ([`crate::profiler::Profiler`]).
 ///
 /// # Errors
 ///
@@ -617,12 +616,11 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     };
 
     let context = context::current("a call")?;
-    let (generation, recording, compared, profiler) = {
+    let (generation, recording, profiler) = {
         let state = context.state();
         (
             state.kernels.clone(),
             state.launches.is_some(),
-            state.uncompared == 0,
             state.profiler.clone(),
         )
     };
@@ -641,7 +639,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
 
     // What a compared call's shadow outputs take, the tensors it writes each from an alignment
     // boundary, is counted only when the table will hold it.
-    let shadow = (recording && compared).then(|| {
+    let shadow = recording.then(|| {
         let mut arguments = arguments.clone();
         let written = arguments.written();
         for operand in &written {
@@ -707,7 +705,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
 /// module, which reaches this backend through `module` and `launch` alone): the modules it
 /// reaches from now on are its, until [`end_call`], and a profiler set on a context that captures
 /// places its probe before the call's launches, as [`call`] does for its own calls, under the
-/// operator the key names ([`profiler::Profiler::launch`]). Calls nest: each [`end_call`] ends the
+/// operator the key names ([`crate::profiler::Profiler::launch`]). Calls nest: each [`end_call`] ends the
 /// innermost call begun.
 ///
 /// # Errors
@@ -894,7 +892,7 @@ pub(crate) mod dispatch_tests {
         }
     }
 
-    /// A meta context whose generation holds no native registry; pair with [`launch_scale`].
+    /// A meta context with an empty generation; pair with [`launch_scale`].
     pub(crate) fn scale_context() -> Context {
         let context = Context::meta(None);
         context.set_kernels(Arc::new(Generation::new(0)));
