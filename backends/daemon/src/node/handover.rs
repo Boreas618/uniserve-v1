@@ -216,7 +216,7 @@ pub(crate) async fn adopt_handover_replicas(
                                 &processes,
                                 replica.next_engine,
                                 served.epoch,
-                                None,
+                                crate::engine::control::WorldControls::default(),
                                 sink,
                                 Some(abandoned),
                             ) {
@@ -235,6 +235,7 @@ pub(crate) async fn adopt_handover_replicas(
                         Ok(Adopted {
                             handoff: ReplicaHandoff {
                                 control: None,
+                                peer_controls: Vec::new(),
                                 engine: replica.engine,
                                 next_engine: replica.next_engine,
                                 processes: replica.processes,
@@ -381,7 +382,15 @@ pub(crate) fn build_adopted_leader(
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(super) struct ReplicaHandoff {
+    /// The scheduler engine's control connection: its descriptor's index, whether it is a Unix
+    /// socket, and the bytes it received and did not read yet.
     pub(super) control: Option<(usize, bool, Vec<u8>)>,
+    /// The control connections of the world's other engines, in the order of `processes` after
+    /// the scheduler's, each stated as `control` is. A peer's process lives under its own
+    /// connection (the member that runs it ends it when that connection closes), so an exec hands
+    /// each over with the scheduler's; a peer whose connection was not handed over has none.
+    #[serde(default)]
+    pub(super) peer_controls: Vec<Option<(usize, bool, Vec<u8>)>>,
     pub(super) engine: u64,
     pub(super) next_engine: u64,
     #[serde(default)]
@@ -463,7 +472,7 @@ pub(super) fn resolved_adopted_processes(
 /// socket again and greet, so the replicas are adopted on threads of their own, at once.
 pub(super) async fn adopt_replicas(
     control: &Arc<EngineControl>,
-    replicas: Vec<(ReplicaHandoff, Option<service::Connection>)>,
+    replicas: Vec<(ReplicaHandoff, crate::engine::control::WorldControls)>,
     config: &Config,
     recorder: &Recorder,
 ) -> anyhow::Result<Vec<Adopted>> {
@@ -476,7 +485,7 @@ pub(super) async fn adopt_replicas(
             let handles: Vec<_> = replicas
                 .into_iter()
                 .enumerate()
-                .map(|(index, (replica, connection))| {
+                .map(|(index, (replica, controls))| {
                     let adopting = &adopting;
                     let daemon_options = &daemon_options;
                     let leader_host = &leader_host;
@@ -500,7 +509,7 @@ pub(super) async fn adopt_replicas(
                                 &processes,
                                 replica.next_engine,
                                 served.epoch,
-                                connection,
+                                controls,
                                 sink,
                                 None,
                             )?)

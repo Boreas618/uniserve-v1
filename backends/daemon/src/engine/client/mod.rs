@@ -386,6 +386,12 @@ impl EngineClient {
         self
     }
 
+    /// The clients of the engines on the other hosts, in the order of [`Self::processes`] after
+    /// the scheduler node's.
+    pub fn peers(&self) -> &[EngineClient] {
+        &self.peers
+    }
+
     /// Every engine process as the updater commands it, the scheduler node's
     /// first: its host and its number. Empty for an engine whose host this client was not told.
     pub fn processes(&self) -> Vec<EpochProcess> {
