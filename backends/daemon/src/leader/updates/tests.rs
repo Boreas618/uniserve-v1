@@ -599,3 +599,95 @@ fn transfer_deficit_devices_flags_only_peer_host_gpus_with_transfer_headroom_def
     let devices = transfer_deficit_devices(&reports, "dep", &peers);
     assert_eq!(devices, BTreeMap::from([(gpu_deficit, 1)]));
 }
+
+/// A program update whose command ends while the first replica's engine still builds the
+/// target's program is abandoned at once; the build landing afterwards leaves that replica
+/// executing the target's program, so the update asks it to restore the serving one. The
+/// restore is taken, and the update then ends: the deployment accepts its next change.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
+    let (client, engine) = crate::test_support::scripted_client(1, |_| Vec::new());
+    let launch = client
+        .engine()
+        .expect("the scripted engine has a launch generation");
+    let leader = crate::test_support::leader_over(
+        crate::test_support::SERVED_MODEL.to_owned(),
+        vec![Arc::new(client)],
+    );
+    let config = leader.serving_config();
+    let serving = crate::config::engine_config(&config).unwrap();
+    for replica in leader.replicas() {
+        replica.set_served(proto::config::EngineArgs::new(serving.clone()));
+    }
+    let recorded = leader.epochs().record(
+        1,
+        crate::epoch::EpochRecord {
+            config: serving.clone(),
+            previous: None,
+            status: proto::admin::EpochState::Serving,
+            generation: Some(1),
+        },
+    );
+
+    // The target differs from the serving epoch in the built-in packages' host code alone.
+    let mut target = Epoch::of(config).unwrap();
+    target.engine.builtins.digest = "next".to_owned();
+    let node = Node::new(
+        "host-0".to_owned(),
+        0,
+        launch,
+        launch,
+        Vec::new(),
+        target.engine.layout(),
+        1,
+    );
+    let number = 2;
+    let update = Update::program(
+        number,
+        target.clone(),
+        recorded,
+        crate::engine::control::ENGINE_GROUP.to_owned(),
+        vec![node],
+        Vec::new(),
+        Duration::from_secs(3600),
+    );
+    let updates = Arc::clone(leader.updater());
+    updates.apply(update).unwrap();
+    tokio::spawn(swap_programs(
+        Arc::clone(&updates),
+        Arc::clone(&leader.replicas),
+        number,
+        Program::of(&target.engine),
+        Built::default(),
+    ));
+
+    let asked =
+        |programs: &std::sync::mpsc::Receiver<_>| programs.recv_timeout(Duration::from_secs(10));
+    let build = tokio::task::block_in_place(|| asked(&engine.programs))
+        .expect("the first replica's engine is asked to build the target's program");
+    assert_eq!(build.builtins_digest, "next");
+
+    // The command ends before the build landed: the update is abandoned while it prepares.
+    updates.rollback(proto::admin::Failure::new(
+        proto::admin::FailureKind::Decision,
+        "the command that submitted the change ended".to_owned(),
+    ));
+    assert_eq!(updates.phase_of(number), Some(Phase::Abandoned));
+
+    // The build lands: the engine executes the target's program, which the update restores.
+    engine.answers.send(true).unwrap();
+    let restore = tokio::task::block_in_place(|| asked(&engine.programs))
+        .expect("the replica that took the target's program is asked to restore the serving one");
+    assert_ne!(restore.builtins_digest, "next");
+    engine.answers.send(true).unwrap();
+
+    let ended = tokio::time::timeout(Duration::from_secs(10), async {
+        while updates.swaps_program(number) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the update ends once the restore was taken");
+    assert_eq!(updates.phase_of(number), Some(Phase::Abandoned));
+    leader.shutdown().await.unwrap();
+}
