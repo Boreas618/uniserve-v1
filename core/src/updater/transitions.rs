@@ -13,6 +13,7 @@ use crate::machine::Machine;
 
 #[cfg(verus_keep_ghost)]
 use super::spec::*;
+use super::helpers::*;
 use super::types::*;
 
 mod answers;
