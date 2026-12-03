@@ -25,7 +25,9 @@
 //! Each load a store finishes retains, beside the weights, the manifest of the weights it maps on
 //! its device ([`manifest`]): every weight's layout in logical tensors and the record it lies
 //! in. The manifests an epoch retains are the source epoch another epoch's copy manifest is
-//! computed from (`storage::manifest::weights::sources`).
+//! computed from (`storage::manifest::weights::sources`). A manifest is keyed by the records it
+//! lists, so an epoch that maps the weights of the one it replaces retains that epoch's manifest
+//! again rather than stating it anew.
 //!
 //! ## The allocations
 //!
@@ -612,7 +614,8 @@ impl WeightStore {
     /// Retains the manifest of the weights `order` names that this store maps on its device
     /// ([`manifest`]): host bytes beside the weights, under the name the copy manifest reads the
     /// source epochs of weights by, and ends the retention of the manifest it retained before,
-    /// when that one differs. A weight the model writes after the load or an offloaded layer
+    /// when that one differs. A manifest of the same records another epoch retains already is
+    /// retained by this store's epoch as it is ([`manifest::key`]). A weight the model writes after the load or an offloaded layer
     /// stack holds in host storage lies on no device of a source and is not listed; a read-only
     /// store publishes nothing.
     ///
@@ -636,18 +639,56 @@ impl WeightStore {
                 continue;
             }
             if listed.insert(record) {
-                retained.push((key, manifest::storage(key, record)?));
+                retained.push((key, record));
             }
         }
         if retained.is_empty() {
             return Ok(());
         }
 
-        let text = manifest::text(&retained)?;
-        let key = manifest::key(&text);
+        // The manifest's key follows from the records alone (`manifest::key`), so the manifest
+        // of weights an earlier epoch retained as they are (an epoch that maps the weights of
+        // the one it replaces) is found by its key and retained for this store's epoch by the
+        // get, without stating the layout of every weight again.
+        let key = manifest::key(retained.iter().map(|(_, record)| *record));
         if state.manifest == Some(key) {
             return Ok(());
         }
+        let host = Location::Host { numa_node: None };
+        let (found, _) = self
+            .client
+            .call("retaining an earlier epoch's weights manifest", |client| {
+                client.get(vec![key], Mode::Read, vec![host])
+            })?;
+        if found.tensors.iter().any(|tensor| tensor.key == key) {
+            self.client.record_retained([key]);
+        } else {
+            self.publish_manifest(key, &retained)?;
+        }
+
+        if let Some(previous) = state.manifest.replace(key) {
+            self.client.end_retention(
+                &BTreeSet::from([previous]),
+                "releasing a superseded weights manifest",
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Publishes the manifest of the weights `retained` (each its key and the record its copy on
+    /// this store's GPU is retained under) as host bytes under `key`, which this store's epoch
+    /// retains from then on.
+    ///
+    /// # Errors
+    ///
+    /// When a weight's layout cannot be stated, or the Storage Server refuses the manifest's
+    /// storage or its put.
+    fn publish_manifest(&self, key: Key, retained: &[(&WeightKey, Key)]) -> Result<()> {
+        let storages = retained
+            .iter()
+            .map(|(weight, record)| Ok((*weight, manifest::storage(weight, *record)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let text = manifest::text(&storages)?;
 
         let length = text.len() as u64;
         let (storage, _, descriptor) = self.client.call(
@@ -669,13 +710,6 @@ impl WeightStore {
                 client.put(vec![storage], vec![record])
             })?;
         self.client.record_retained([key]);
-
-        if let Some(previous) = state.manifest.replace(key) {
-            self.client.end_retention(
-                &BTreeSet::from([previous]),
-                "releasing a superseded weights manifest",
-            )?;
-        }
         Ok(())
     }
 

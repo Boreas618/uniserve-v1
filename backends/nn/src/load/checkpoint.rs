@@ -15,13 +15,56 @@ pub use super::shards::{
 };
 use crate::error::{Error, Result};
 
-/// One contiguous byte range of a checkpoint tensor that a weight's bytes are gathered from: the
-/// tensor, and the range within the tensor's own bytes.
+/// The bytes of a checkpoint tensor that a weight's bytes are gathered from: `rows` ranges of
+/// `len` bytes within the tensor's own bytes, the first at byte `start` and each `stride` bytes
+/// after the one before. A contiguous range is one row.
 ///
-/// A load computes its spans from the shard headers alone, so every bound a device load checks
+/// A run is the read's whole description, whatever its row count: a column block of a matrix (a
+/// tensor-parallel rank's share of every row) is one run, not a range per row, so computing a
+/// weight's runs, its key ([`super::weights::WeightKey`]) and its bounds takes time in the number
+/// of runs. Only [`Checkpoint::gather`], which copies the bytes, visits the rows.
+///
+/// A load computes its runs from the shard headers alone, so every bound a device load checks
 /// is checked by a meta load too, without a payload byte read; a device load then copies the
-/// spans in order.
-pub(crate) type Span<'c> = (&'c TensorLocation, std::ops::Range<usize>);
+/// runs in order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Run<'c> {
+    pub(crate) location: &'c TensorLocation,
+    /// The first row's first byte, within the tensor's own bytes.
+    pub(crate) start: usize,
+    /// The bytes of each row.
+    pub(crate) len: usize,
+    /// The rows; zero for a run of no byte.
+    pub(crate) rows: usize,
+    /// The bytes from one row's first byte to the next one's; at least `len` when `rows > 1`.
+    pub(crate) stride: usize,
+}
+
+impl<'c> Run<'c> {
+    /// The contiguous bytes `range` of `location`.
+    pub(crate) fn contiguous(location: &'c TensorLocation, range: std::ops::Range<usize>) -> Self {
+        Self {
+            location,
+            start: range.start,
+            len: range.len(),
+            rows: 1,
+            stride: range.len(),
+        }
+    }
+
+    /// The bytes the run holds.
+    pub(crate) fn bytes(&self) -> usize {
+        self.len * self.rows
+    }
+
+    /// The run's byte ranges, row by row: what a copy of its bytes visits.
+    pub(crate) fn ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        (0..self.rows).map(|row| {
+            let first = self.start + row * self.stride;
+            first..first + self.len
+        })
+    }
+}
 
 /// A pipeline's index, as diffusers writes it: the pipeline's class and each component's
 /// library, class and directory.
@@ -638,60 +681,62 @@ impl Checkpoint {
 
         let length = usize::try_from(location.bytes.1 - location.bytes.0)
             .map_err(|_| Error::weight(name, "the tensor's bytes are past usize::MAX"))?;
-        self.gather(&[(location, 0..length)])
+        self.gather(&[Run::contiguous(location, 0..length)])
     }
 
-    /// The bytes `spans` name, concatenated in order: each span a byte range within its tensor's
-    /// own bytes, read from its shard, or the fused value of a tensor an attached adapter edits.
+    /// The bytes `runs` name, concatenated in order: each run's rows within its tensor's own
+    /// bytes, read from its shard, or the fused value of a tensor an attached adapter edits.
     ///
     /// Every weight a load publishes and every tensor [`Checkpoint::read`] returns is taken
     /// through here, so an adapter's edit reaches every reader of the tensor, and a tensor no
-    /// adapter edits is read from its shard unchanged. The spans' reads are issued together, so
+    /// adapter edits is read from its shard unchanged. The rows' reads are issued together, so
     /// a weight gathered from many tensors (a slice of each of a layer's experts) is read with
     /// several reads in flight ([`super::reads`]).
     ///
     /// # Errors
     ///
-    /// When a span reaches past its tensor, a read fails, or an adapter's fusion does.
-    pub(crate) fn gather(&self, spans: &[Span<'_>]) -> Result<Vec<u8>> {
-        let total = spans.iter().map(|(_, range)| range.len()).sum();
+    /// When a row reaches past its tensor, a read fails, or an adapter's fusion does.
+    pub(crate) fn gather(&self, runs: &[Run<'_>]) -> Result<Vec<u8>> {
+        let total = runs.iter().map(Run::bytes).sum();
         let mut gathered = vec![0_u8; total];
-        let mut pieces = Vec::with_capacity(spans.len());
+        let mut pieces = Vec::new();
         let mut into = 0;
 
+        // Consecutive runs of one tensor form a group: the adapter fuses a group's rows in one
+        // call, which reads its factors once.
         let mut at = 0;
-        while at < spans.len() {
-            let location = spans[at].0;
-            let run = spans[at..]
+        while at < runs.len() {
+            let location = runs[at].location;
+            let group = runs[at..]
                 .iter()
-                .take_while(|(other, _)| std::ptr::eq(*other, location))
+                .take_while(|other| std::ptr::eq(other.location, location))
                 .count();
-            let run_spans = &spans[at..at + run];
+            let group_runs = &runs[at..at + group];
 
             match self
                 .adapter
                 .as_ref()
                 .and_then(|fusion| fusion.delta(&location.tensor))
             {
-                // A run of a tensor the adapter edits is fused in one call, which reads the
-                // adapter's factors once for the run.
                 Some(delta) => {
-                    let ranges = run_spans
+                    let ranges = group_runs
                         .iter()
-                        .map(|(_, range)| (range.start, range.end))
+                        .flat_map(Run::ranges)
+                        .map(|range| (range.start, range.end))
                         .collect::<Vec<_>>();
                     let fused = super::adapter::fused(&self.shards, location, delta, &ranges)?;
                     gathered[into..into + fused.len()].copy_from_slice(&fused);
                     into += fused.len();
                 }
                 None => {
-                    for (_, range) in run_spans {
-                        pieces.push(self.shards.piece(location, range.clone(), into)?);
-                        into += range.len();
+                    for range in group_runs.iter().flat_map(Run::ranges) {
+                        let len = range.len();
+                        pieces.push(self.shards.piece(location, range, into)?);
+                        into += len;
                     }
                 }
             }
-            at += run;
+            at += group;
         }
 
         self.shards.read(&pieces, &mut gathered)?;
