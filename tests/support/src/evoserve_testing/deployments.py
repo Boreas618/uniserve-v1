@@ -18,7 +18,11 @@ for a :class:`Deployments`, which writes each deployment's package
   the case's directory, so that no case starts from a revision another case
   left;
 - with the run's options (``--serve-config``), and the waits stretched by
-  its time scale.
+  its time scale;
+- and retired with the case on every host it ran on, whether the case
+  passed, failed or was interrupted: no process the case started there is
+  left running and no GPU claim of its daemon is left held
+  (:mod:`evoserve_testing.retire`), so the GPUs are free once the case ends.
 
 The daemon binds port 0 and reports what it bound in its readiness record
 (:class:`evoserve_testing.servers.Server`).
@@ -39,7 +43,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
-from evoserve_testing import packages
+from evoserve_testing import packages, retire
 from evoserve_testing.devices import Lease
 from evoserve_testing.packages import Config, merged
 from evoserve_testing.remote import RemoteHost
@@ -64,6 +68,10 @@ FOLLOWER_EXIT_S = 120.0
 #: How long the second host's transfer calibration may take, in seconds: it
 #: times a few copies of each of its paths (``storage-server calibrate``).
 CALIBRATION_S = 600.0
+
+#: How long a process a stopped deployment left may take to end on SIGTERM
+#: before it is killed, in seconds (:func:`evoserve_testing.retire.retire`).
+RETIRE_S = 60.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -401,6 +409,11 @@ class Deployments:
             lock=lock,
         )
         with ExitStack() as owned:
+            # A runtime directory the case made for this start holds nothing
+            # but what this start runs, all of which ends with it; one the
+            # caller owns may keep a process the caller reads after the stop
+            # (its Storage Server), which the caller retires.
+            owns_runtime = runtime is None
             if runtime is None:
                 runtime = owned.enter_context(
                     runtime_directory(self.directory / f"{name}.storage")
@@ -412,6 +425,14 @@ class Deployments:
                 scale=self.settings.time_scale,
                 package=package,
                 runtime=runtime,
+            )
+            # The callbacks run in reverse: the server stops, then what it
+            # left is retired, before its runtime directory is removed.
+            owned.callback(
+                retire.retire,
+                str(runtime) if owns_runtime else None,
+                daemons=(server.process.pid,),
+                bound_s=server.scaled(RETIRE_S),
             )
             owned.callback(server.stop)
             if serving:
@@ -507,7 +528,11 @@ class Deployments:
         does a process of it that did not exit with status 0, such as a main
         process that ended by a signal in its close; a case that kills a
         process of the second host itself states it (`killed`), and the kills
-        (``SIGKILL``) are not counted then.
+        (``SIGKILL``) are not counted then. However the block ends, the
+        second host is retired before it returns: every process under the
+        daemon's runtime directory there has ended and no GPU claim of them
+        is held (:meth:`RemoteHost.retire`), the daemon's own among them when
+        it outlived its leader.
         Its log is ``<name>.log`` in the case's directory.
         """  # noqa: D205
         assert leader.package is not None, "the leader serves no package"
@@ -558,11 +583,20 @@ class Deployments:
                 try:
                     member.wait(timeout=leader.scaled(FOLLOWER_EXIT_S))
                 except subprocess.TimeoutExpired:
-                    member.kill()
-                    member.wait()
+                    outlived = True
+                else:
+                    outlived = False
+                # The ssh connection's end is not the daemon's: the daemon,
+                # and whatever it started there, is retired on the host
+                # itself, and only then does the connection end.
+                left = host.retire(runtime, bound_s=leader.scaled(RETIRE_S))
+                member.kill()
+                member.wait()
+                if outlived:
                     raise AssertionError(
-                        "the second host's daemon outlived its leader"
-                    ) from None
+                        "the second host's daemon outlived its leader; "
+                        f"retired its processes {left}"
+                    )
             failed = [
                 status
                 for status in failed_exits(log)
