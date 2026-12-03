@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The ABI identity of the interface crate: the digest of its sources' tokens, without what cannot reach compiled code (comments, documentation, formatting, lint settings, tests)."
+description = "The ABI identity of the interface crate: the digest of its sources' tokens and of the items of its path dependencies it reaches, without what cannot reach compiled code (comments, documentation, formatting, lint settings, tests)."
 
 [dependencies]
 # The Rust lexer and parser the sources are read with: the tokens a source compiles from, the
