@@ -940,6 +940,7 @@ fn placeholder_request() -> Request {
         n: 0,
         group: 0,
         chain: Vec::new(),
+        digests: None,
         tab: Vec::new(),
         live: Vec::new(),
         steps: Vec::new(),

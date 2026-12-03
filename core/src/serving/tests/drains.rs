@@ -123,6 +123,7 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
         no_write: false,
         continues: true,
         import: None,
+        chain: None,
     }));
     let out = settled(&mut next);
     assert!(!contains(&out, |o| matches!(
@@ -202,6 +203,7 @@ fn a_continuation_loads_the_blocks_the_pools_tier_holds_then_is_admitted() {
         no_write: false,
         continues: true,
         import: None,
+        chain: None,
     }));
     let list = settled(&mut next)
         .into_iter()

@@ -3,10 +3,12 @@
 
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use evoserve::request::{Request as View, RequestId as ViewId};
 use evoserve::schedule::Group;
+use evoserve_core::contexts::ContextDecl;
 use evoserve_core::decision::Pick;
 use evoserve_core::requests::Stop;
 use evoserve_core::serving::{Answer, Arrival, Input};
@@ -94,6 +96,28 @@ impl Scheduler {
             return;
         }
         entry.ended = false;
+        // The prompt's chain values and its blocks' digests in each appended context are hashed
+        // beside this thread while the request waits, under the key root of the first group that
+        // may be its home and the machine's current declaration. A request with images takes its
+        // inputs' rows once its home is chosen, and one homed elsewhere has another root: the
+        // machine hashes those records itself, as it does one whose declaration changed meanwhile.
+        let first_home = (0..self.groups.len()).find(|&index| self.homes_request(index, id));
+        if let Some(home) = first_home.filter(|_| entry.images.is_empty()) {
+            let salt = salt(&self.key_root(home), &entry.input);
+            let contexts = self.serving.contexts();
+            let version = contexts.version();
+            let decls: Arc<[ContextDecl]> = contexts.decls().into();
+            let cache = &self.cache;
+            self.chains.hash(
+                id,
+                salt,
+                entry.prompt.clone(),
+                self.block_size,
+                version,
+                decls,
+                |held| cache.contains_key(held),
+            );
+        }
         self.cache.insert(id, entry);
         self.waiting.push_back(id);
     }
@@ -375,6 +399,7 @@ impl Scheduler {
                 .lend
                 .as_ref()
                 .map(|lend| (lend.tokens as usize).min(entry.prompt.len())),
+            chain: self.chains.take(id),
         };
         self.groups[home].held += 1;
         self.homes.insert(id, home);

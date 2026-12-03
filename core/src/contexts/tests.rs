@@ -53,6 +53,7 @@ fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) 
         salt,
         skip_reading_prefix_cache: false,
         no_write: false,
+        chain: None,
     };
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
@@ -69,6 +70,7 @@ fn add_no_write(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
         no_write: true,
+        chain: None,
     };
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
@@ -230,6 +232,82 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
     for (_, _, digest) in &mapped {
         assert!(published.contains(digest));
     }
+}
+
+/// Adds a request whose chain values and block digests were hashed beforehand as `chain`.
+fn add_chained(m: &mut Contexts, prompt: Vec<Token>, chain: Option<Chained>) -> usize {
+    let input = Input::AddRequest {
+        home: 0,
+        prompt,
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: false,
+        chain,
+    };
+    match take(m, input).as_slice() {
+        [Output::Added { request }] => *request,
+        other => panic!("expected Added, got {other:?}"),
+    }
+}
+
+/// A request registered with its chain and block digests hashed beforehand maps the cached
+/// prefix of its own record, the same blocks a request hashed by the layer maps; ones of
+/// another record, block size or declaration are not taken for it.
+#[test]
+fn a_chain_hashed_beforehand_maps_only_its_own_record() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let prompt = vec![1, 2, 3, 4, 5];
+    let a = add(&mut m, 0, prompt.clone());
+    admit_request(&mut m, a);
+    assert_eq!(step(&mut m, a, 4, Vec::new()).published.len(), 2);
+    let hashed = add(&mut m, 0, prompt.clone());
+    let expected = admit_request(&mut m, hashed);
+    assert_eq!(expected.0, 4);
+
+    // The chain and digests of the same record map both published blocks, as hashing does.
+    let ver = m.version();
+    let decls = m.decls().to_vec();
+    let own = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, ver, &decls);
+    let b = add_chained(&mut m, prompt.clone(), own);
+    assert_eq!(admit_request(&mut m, b), expected);
+
+    // Those of a record that shares no block, of another block size or of another declaration
+    // version are hashed again from the record itself, which still maps the published blocks.
+    let other = Chained::new(Vec::new(), vec![9, 9, 9, 9, 9], Vec::new(), 2, ver, &decls);
+    let c = add_chained(&mut m, prompt.clone(), other);
+    assert_eq!(admit_request(&mut m, c), expected);
+    let wider = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 4, ver, &decls);
+    let d = add_chained(&mut m, prompt.clone(), wider);
+    assert_eq!(admit_request(&mut m, d), expected);
+    let stale = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, ver + 1, &decls);
+    let e = add_chained(&mut m, prompt, stale);
+    assert_eq!(admit_request(&mut m, e), expected);
+}
+
+/// A request starts at the deepest block-aligned depth every context reaches: past the
+/// overwritten context's only snapshot its appended blocks reach deeper, so it starts at that
+/// snapshot, neither deeper nor at 0.
+#[test]
+fn an_admission_starts_at_the_deepest_depth_every_context_reaches() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let a = add(&mut m, 0, prompt.clone());
+    admit_request(&mut m, a);
+
+    // Positions 0..4 publish blocks 0 and 1 and the snapshot at 4; positions 4..8 publish
+    // blocks 2 and 3 and no snapshot.
+    let top = pick(&mut m, a, 4);
+    place(&mut m, a, top);
+    forward(&mut m, a, Vec::new());
+    assert_eq!(commit(&mut m, a, vec![1]).published.len(), 3);
+    assert_eq!(step(&mut m, a, 4, Vec::new()).published.len(), 2);
+
+    // The appended context reaches 8, the overwritten one only 4 (and 0).
+    let b = add(&mut m, 0, prompt);
+    let (prefix, mapped) = admit_request(&mut m, b);
+    assert_eq!(prefix, 4);
+    assert_eq!(mapped.len(), 3);
 }
 
 /// A request that writes nothing publishes nothing: the blocks its commits fill stay its own, a
@@ -1572,6 +1650,7 @@ fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
                 salt: Vec::new(),
                 skip_reading_prefix_cache: false,
                 no_write: false,
+                chain: None,
             },
         );
         let slot = match out.as_slice() {

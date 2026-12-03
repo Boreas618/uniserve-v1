@@ -5,6 +5,8 @@ use vstd::prelude::*;
 use crate::collections::{DenseMap, FifoQueue, TableKey};
 use crate::key::Key;
 
+use super::keys::{Chained, Digests};
+
 verus! {
 
 /// Token identifier in a request's token sequence.
@@ -244,6 +246,10 @@ pub struct Request {
     /// `chain[k]`: the token chain digest of the record's first `k` blocks (`keys::chain_next`),
     /// for `k` in `0 ..= rec.len() / block_size`.
     pub chain: Vec<Key>,
+    /// The digests of the record's blocks hashed with its chain off the layer's thread
+    /// ([`Digests`]), kept while the request waits: its admission scans and maps its cached
+    /// prefix with them when they are still of its record and the declaration.
+    pub(crate) digests: Option<Digests>,
     /// `[ctx][block_idx]`: appended blocks and overwritten boundary snapshots.
     pub tab: Vec<Vec<Cell>>,
     /// `[ctx]`: whether the request holds the private value of each `Kind::Overwrite` context.
@@ -274,6 +280,10 @@ pub enum Input {
         salt: Vec<u8>,
         skip_reading_prefix_cache: bool,
         no_write: bool,
+        /// The chain values of the record computed beforehand, off the thread that steps the
+        /// layer ([`Chained`]); the layer computes them itself when absent or when they are of
+        /// another record or block size.
+        chain: Option<Chained>,
     },
     /// Admit waiting request `request`, mapping the deepest prefix all contexts reach.
     Admit { request: usize },
@@ -766,6 +776,7 @@ impl Clone for Request {
             n: self.n,
             group: self.group,
             chain: self.chain.clone(),
+            digests: self.digests.clone(),
             tab: self.tab.clone(),
             live: self.live.clone(),
             steps: self.steps.clone(),
@@ -820,6 +831,7 @@ impl Clone for Input {
                 salt,
                 skip_reading_prefix_cache,
                 no_write,
+                chain,
             } => Self::AddRequest {
                 home: *home,
                 prompt: prompt.clone(),
@@ -827,6 +839,7 @@ impl Clone for Input {
                 salt: salt.clone(),
                 skip_reading_prefix_cache: *skip_reading_prefix_cache,
                 no_write: *no_write,
+                chain: chain.clone(),
             },
             Self::Admit { request } => Self::Admit { request: *request },
             Self::Pick { request, bound } => Self::Pick {

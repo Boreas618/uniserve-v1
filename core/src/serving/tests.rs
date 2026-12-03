@@ -79,6 +79,7 @@ fn arrive_salted(
         no_write: false,
         continues: false,
         import: None,
+        chain: None,
     }));
     settled(s)
 }
@@ -677,6 +678,7 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
             no_write: false,
             continues: false,
             import: None,
+            chain: None,
         }));
         let out = settled(&mut s);
         assert_eq!(told(&out), vec![(request, &Event::End(End::Refused))]);
@@ -1037,6 +1039,7 @@ fn computed_on(
         no_write: false,
         continues: false,
         import: None,
+        chain: None,
     }));
     let out = settled(s);
     let _ = answer_next(s, out, prompt.len() as u32);
@@ -1308,6 +1311,7 @@ fn a_request_that_writes_nothing_publishes_nothing() {
             no_write,
             continues: false,
             import: None,
+            chain: None,
         }));
         let out = settled(&mut s);
         let _ = answer_next(&mut s, out, 5);

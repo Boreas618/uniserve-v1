@@ -224,6 +224,7 @@ impl Serving {
             no_write,
             continues,
             import,
+            chain,
         } = arrival;
         // An import names positions of the prompt.
         let imports_within = match import {
@@ -253,6 +254,7 @@ impl Serving {
             salt,
             skip_reading_prefix_cache,
             no_write,
+            chain,
         });
         let ghost added = self.contexts;
         let _ = self.drain_contexts(request, slot, home, 0, &mut none);
