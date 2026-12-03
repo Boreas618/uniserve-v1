@@ -326,6 +326,121 @@ pub fn tree_builtins() -> Result<&'static Module> {
         .map_err(|error| Error::Load(error.clone()))
 }
 
+/// The tag of a cache directory (<https://bford.info/cachedir/>) that cargo writes in each
+/// target directory it creates, and requires of one it cleans.
+const CACHE_DIRECTORY_TAG: &str = "Signature: 8a477f597d28d172789f06886806bc55\n\
+# This file is a cache directory tag created by cargo.\n\
+# For information about cache directory tags see https://bford.info/cachedir/\n";
+
+/// Creates the target directory `target` of a build as cargo creates one, tagged as a cache
+/// directory: the build writes its rustc wrapper there before cargo runs, and cargo tags only a
+/// target directory it creates itself, while [`clean_root`] cleans only a tagged one.
+///
+/// # Errors
+///
+/// [`Error::Load`] when the directory or its tag cannot be written.
+fn target_directory(target: &Path) -> Result<()> {
+    std::fs::create_dir_all(target)
+        .map_err(|error| Error::Load(format!("creating {}: {error}", target.display())))?;
+    let tag = target.join("CACHEDIR.TAG");
+    if !tag.is_file() {
+        std::fs::write(&tag, CACHE_DIRECTORY_TAG)
+            .map_err(|error| Error::Load(format!("writing {}: {error}", tag.display())))?;
+    }
+    Ok(())
+}
+
+/// Removes what the target directory `target`, and its device slice's ([`SLICE_TARGET`]), hold of
+/// the root crate in `directory`, so the next [`Module::build`] into `target` compiles that crate
+/// from `directory`'s sources, and keeps every unit of its dependencies.
+///
+/// Cargo names a root crate's units by the crate's path relative to its workspace's root and
+/// judges them fresh by the modification times of the files their dep-info lists, which are
+/// named relative to the crate: a standalone root crate in another directory names its units
+/// alike, and its files may be older than the units another directory built, so a target
+/// directory that root crates of several directories build in serves one directory's crate as
+/// the next one's. Its dependencies' units are named by their own directories and are compiled
+/// once for every root crate built on them. A crate whose manifest states no package (a virtual
+/// manifest) has nothing to remove.
+///
+/// The caller holds the target directory for this crate's build from this call to the build's
+/// end: a build of another root crate into it between the two leaves its own units again.
+///
+/// # Errors
+///
+/// [`Error::Load`] for a manifest that does not read, or a `cargo clean` that fails or runs past
+/// its limits.
+pub fn clean_root(directory: &Path, target: &Path) -> Result<()> {
+    let manifest = directory.join("Cargo.toml");
+    let text = std::fs::read_to_string(&manifest)
+        .map_err(|error| Error::Load(format!("reading {}: {error}", manifest.display())))?;
+    let table: toml::Table = text
+        .parse()
+        .map_err(|error| Error::Load(format!("parsing {}: {error}", manifest.display())))?;
+    let Some(name) = table
+        .get("package")
+        .and_then(|package| package.get("name"))
+        .and_then(toml::Value::as_str)
+    else {
+        return Ok(());
+    };
+    let lockfile = lockfile(directory)?;
+
+    for target in [target.to_path_buf(), target.join(SLICE_TARGET)] {
+        // Every build tags its target directory first ([`target_directory`]), and cargo cleans
+        // none that is not tagged: a directory without the tag holds nothing a build left.
+        if !target.join("CACHEDIR.TAG").is_file() {
+            continue;
+        }
+        // `cargo clean -p` removes the crate's units of the release profile for wasm32 by its
+        // name (its fingerprints, dep-info, objects and the binary it uplifts) and nothing else.
+        let cleaned = compile::cargo::child(directory, BUILD_TIMEOUT, build_memory())
+            .map_err(|error| Error::Load(format!("cleaning {}: {error}", directory.display())))?
+            .current_dir(directory)
+            .args(["clean", "--release", "--offline"])
+            .args(["--target", "wasm32-unknown-unknown", "--package", name])
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(&target)
+            .stdout(Sink::Capture)
+            .stderr(Sink::Capture)
+            .writable(&target)
+            .writable_file(&lockfile)
+            .run()
+            .map_err(|error| {
+                Error::Load(format!("running cargo on {}: {error}", manifest.display()))
+            })?;
+        match cleaned.outcome {
+            Outcome::Exited(status) if status.success() => {}
+            Outcome::Exited(status) => {
+                return Err(Error::Load(format!(
+                    "cleaning {} of {} ({status}): {}{}",
+                    target.display(),
+                    directory.display(),
+                    String::from_utf8_lossy(&cleaned.stdout),
+                    String::from_utf8_lossy(&cleaned.stderr)
+                )));
+            }
+            Outcome::TimedOut { limit, .. } => {
+                return Err(Error::Load(format!(
+                    "cleaning {} ran past its {} s limit, and every process of it was killed",
+                    directory.display(),
+                    limit.as_secs()
+                )));
+            }
+            Outcome::MemoryExceeded { observed, limit } => {
+                return Err(Error::Load(format!(
+                    "cleaning {} held {observed} bytes against its limit of {limit}, and every \
+                     process of it was killed",
+                    directory.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Builds `image` of the root crate in `directory` into `target` and returns its binary's file,
 /// with the `kernels` directory of each path package it was built from that holds one, by the
 /// package's name.
@@ -336,8 +451,7 @@ fn binary(
 ) -> Result<(PathBuf, Vec<(String, PathBuf)>)> {
     let manifest = directory.join("Cargo.toml");
     let lockfile = lockfile(directory)?;
-    std::fs::create_dir_all(target)
-        .map_err(|error| Error::Load(format!("creating {}: {error}", target.display())))?;
+    target_directory(target)?;
     let rustflags = rustflags_config(image);
     let wrapper = rustc_wrapper_config(target)?;
 
