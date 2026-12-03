@@ -60,9 +60,54 @@ spec fn spec_start(s: Contexts, r: int, d: int) -> bool {
         ==> !#[trigger] spec_all_reach(s, r, p.group as int, e)
 }
 
-/// Whether the contexts before `c` of request `r` all reach depth `d` in group `g`.
-spec fn reach_before(s: Contexts, r: int, g: int, c: int, d: int) -> bool {
-    forall|cc: int| 0 <= cc < c ==> #[trigger] spec_reaches(s, r, g, cc, d)
+/// Whether the appended contexts before `c` of request `r` all reach depth `d` in group `g`.
+spec fn appended_reach_before(s: Contexts, r: int, g: int, c: int, d: int) -> bool {
+    forall|cc: int| 0 <= cc < c && s.decls@[cc].kind == Kind::Append ==> #[trigger] spec_reaches(s, r, g, cc, d)
+}
+
+/// Whether every overwritten context of request `r` reaches depth `d` in group `g`: the group
+/// holds a snapshot of each at `d`.
+spec fn snapshots_reached(s: Contexts, r: int, g: int, d: int) -> bool {
+    forall|cc: int| 0 <= cc < s.decls@.len() && s.decls@[cc].kind == Kind::Overwrite
+        ==> #[trigger] spec_reaches(s, r, g, cc, d)
+}
+
+/// Every context of `r` reaches depth `d` in `g` when every appended and every overwritten one
+/// does.
+proof fn lemma_all_reach_at(s: Contexts, r: int, g: int, d: int)
+    requires
+        appended_reach_before(s, r, g, s.decls@.len() as int, d),
+        snapshots_reached(s, r, g, d),
+    ensures
+        spec_all_reach(s, r, g, d),
+{
+    assert forall|cc: int| 0 <= cc < s.decls@.len() implies #[trigger] spec_reaches(s, r, g, cc, d) by {
+        if s.decls@[cc].kind == Kind::Append {
+            assert(appended_reach_before(s, r, g, s.decls@.len() as int, d));
+        } else {
+            assert(snapshots_reached(s, r, g, d));
+        }
+    };
+}
+
+/// Some context of `r` misses depth `d` in `g` when an appended or an overwritten one does.
+proof fn lemma_not_all_reach_at(s: Contexts, r: int, g: int, d: int)
+    requires
+        !(appended_reach_before(s, r, g, s.decls@.len() as int, d) && snapshots_reached(s, r, g, d)),
+    ensures
+        !spec_all_reach(s, r, g, d),
+{
+    if !appended_reach_before(s, r, g, s.decls@.len() as int, d) {
+        let cc = choose|cc: int|
+            0 <= cc < s.decls@.len() && s.decls@[cc].kind == Kind::Append
+            && !#[trigger] spec_reaches(s, r, g, cc, d);
+        assert(!spec_reaches(s, r, g, cc, d));
+    } else {
+        let cc = choose|cc: int|
+            0 <= cc < s.decls@.len() && s.decls@[cc].kind == Kind::Overwrite
+            && !#[trigger] spec_reaches(s, r, g, cc, d);
+        assert(!spec_reaches(s, r, g, cc, d));
+    }
 }
 
 /// Whether group `g` knows block `k` of appended context `c` of request `r` under the digest of
@@ -958,7 +1003,9 @@ impl Contexts {
         // The block-aligned depths inside the record are `0, b, ..., (depths - 1) * b`.
         let depths = (len - 1) / b + 1;
 
-        // `ok[j]`: every context scanned so far reaches depth `j * b`.
+        // `ok[j]`: every appended context scanned so far reaches depth `j * b`. An appended
+        // context reaches a depth only when its group knows every block below it (within its
+        // window), so each is scanned upward once over all the depths.
         let mut ok: Vec<bool> = Vec::new();
         while ok.len() < depths
             invariant
@@ -985,34 +1032,35 @@ impl Contexts {
                 nc == self.decls@.len(),
                 ok@.len() == depths,
                 forall|j: int| 0 <= j < depths
-                    ==> #[trigger] ok@[j] == reach_before(s, r as int, g, c as int, j * (b as int)),
+                    ==> #[trigger] ok@[j] == appended_reach_before(s, r as int, g, c as int, j * (b as int)),
             decreases nc - c,
         {
             let ghost before = ok@;
-            if matches!(self.decls[c].kind, Kind::Append) {
+            let appended = matches!(self.decls[c].kind, Kind::Append);
+            if appended {
                 self.narrow_appended(r, c, depths, &mut ok);
-            } else {
-                self.narrow_overwritten(r, c, depths, &mut ok);
             }
             proof {
                 assert forall|j: int| 0 <= j < depths implies #[trigger] ok@[j]
-                    == reach_before(s, r as int, g, c as int + 1, j * (b as int))
+                    == appended_reach_before(s, r as int, g, c as int + 1, j * (b as int))
                 by {
-                    assert(before[j] == reach_before(s, r as int, g, c as int, j * (b as int)));
                     let depth = j * (b as int);
+                    assert(before[j] == appended_reach_before(s, r as int, g, c as int, depth));
                     if ok@[j] {
-                        assert forall|cc: int| 0 <= cc < c as int + 1 implies
+                        assert forall|cc: int| 0 <= cc < c as int + 1 && s.decls@[cc].kind == Kind::Append implies
                             #[trigger] spec_reaches(s, r as int, g, cc, depth)
                         by {
                             if cc < c as int {
-                                assert(reach_before(s, r as int, g, c as int, depth));
+                                assert(appended_reach_before(s, r as int, g, c as int, depth));
                             }
                         };
                     } else if before[j] {
+                        assert(appended);
                         assert(!spec_reaches(s, r as int, g, c as int, depth));
                     } else {
                         let cc = choose|cc: int|
-                            0 <= cc < c as int && !#[trigger] spec_reaches(s, r as int, g, cc, depth);
+                            0 <= cc < c as int && s.decls@[cc].kind == Kind::Append
+                            && !#[trigger] spec_reaches(s, r as int, g, cc, depth);
                         assert(!spec_reaches(s, r as int, g, cc, depth));
                     }
                 };
@@ -1020,16 +1068,51 @@ impl Contexts {
             c = c + 1;
         }
 
-        // The deepest depth every context reaches; every context reaches depth `0`.
+        // The deepest depth every context reaches, sought from the deepest down: an overwritten
+        // context reaches only the depths its group holds a snapshot at, so the snapshots are
+        // looked up only at the depths every appended context reaches, and the deepest depth
+        // where every overwritten context also holds one ends the search. A context without a
+        // snapshot at a depth moves the search to the next shallower depth, never to `0`
+        // unless no deeper common depth exists. Every context reaches depth `0`.
         let mut j: usize = depths - 1;
-        while j > 0 && !ok[j]
+        let mut reached = false;
+        while !reached && j > 0
             invariant
-                j < depths,
+                s == *self,
+                self.wf(),
+                (r as int) < self.reqs@.len(),
+                self.reqs@[r as int].state == RequestState::Waiting,
+                g == self.reqs@[r as int].group as int,
+                b == self.block_size,
+                len == self.reqs@[r as int].rec@.len(),
+                depths as int == (len as int - 1) / (b as int) + 1,
+                nc == self.decls@.len(),
                 ok@.len() == depths,
-                forall|jj: int| j < jj < depths ==> !#[trigger] ok@[jj],
-            decreases j,
+                forall|jj: int| 0 <= jj < depths
+                    ==> #[trigger] ok@[jj] == appended_reach_before(s, r as int, g, nc as int, jj * (b as int)),
+                j < depths,
+                reached ==> spec_all_reach(s, r as int, g, j as int * (b as int)),
+                forall|jj: int| j < jj < depths ==> !#[trigger] spec_all_reach(s, r as int, g, jj * (b as int)),
+            decreases j as int + if reached { 0int } else { 1int },
         {
-            j = j - 1;
+            proof {
+                lemma_floor(len as int - 1, b as int);
+                lemma_scale(j as int, (len as int - 1) / (b as int), b as int);
+                lemma_depth(j as int, b as int);
+                lemma_scale(1, j as int, b as int);
+            }
+            let depth = j * b;
+            if ok[j] && self.snapshots_reach(r, depth) {
+                proof {
+                    lemma_all_reach_at(s, r as int, g, depth as int);
+                }
+                reached = true;
+            } else {
+                proof {
+                    lemma_not_all_reach_at(s, r as int, g, depth as int);
+                }
+                j = j - 1;
+            }
         }
 
         proof {
@@ -1037,14 +1120,14 @@ impl Contexts {
             lemma_floor(len as int - 1, bi);
             lemma_scale(j as int, (len as int - 1) / bi, bi);
             lemma_depth(j as int, bi);
-            assert forall|cc: int| 0 <= cc < nc implies spec_reaches(s, r as int, g, cc, 0) by {
-                lemma_reaches_zero(s, r as int, g, cc);
-            };
-            assert(0 * bi == 0);
-            assert(reach_before(s, r as int, g, nc as int, 0));
-            assert(ok@[0]);
-            assert(ok@[j as int]);
-            assert(reach_before(s, r as int, g, nc as int, j as int * bi));
+            if !reached {
+                assert(j == 0);
+                assert forall|cc: int| 0 <= cc < nc implies spec_reaches(s, r as int, g, cc, 0) by {
+                    lemma_reaches_zero(s, r as int, g, cc);
+                };
+                assert(0 * bi == 0);
+                assert(spec_all_reach(s, r as int, g, j as int * bi));
+            }
             assert(spec_all_reach(s, r as int, g, j as int * bi));
             assert forall|e: int| j as int * bi < e < len && e % bi == 0 implies
                 !#[trigger] spec_all_reach(s, r as int, g, e)
@@ -1052,8 +1135,7 @@ impl Contexts {
                 lemma_aligned(e, bi);
                 lemma_div_is_ordered(e, len as int - 1, bi);
                 lemma_scale(j as int, e / bi, bi);
-                assert(!ok@[e / bi]);
-                assert(!reach_before(s, r as int, g, nc as int, e));
+                assert(!spec_all_reach(s, r as int, g, (e / bi) * bi));
             };
         }
         j * b
@@ -1200,40 +1282,30 @@ impl Contexts {
         }
     }
 
-    /// Narrows `ok` (indexed by the block-aligned depths `j * b` inside the record of request
-    /// `r`) to the depths overwritten context `c` reaches in the request's group: depth `0`, and
-    /// each depth whose snapshot the group knows. A depth an earlier context does not reach
-    /// needs no lookup.
-    fn narrow_overwritten(&self, r: usize, c: usize, depths: usize, ok: &mut Vec<bool>)
+    /// Whether the group of request `r` holds a snapshot of every overwritten context at the
+    /// block-aligned depth `d` inside its record (`snapshots_reached`). Stops at the first
+    /// context without one, which computes no further digest.
+    fn snapshots_reach(&self, r: usize, d: usize) -> (res: bool)
         requires
             self.wf(),
             (r as int) < self.reqs@.len(),
             self.reqs@[r as int].state != RequestState::Free,
-            (c as int) < self.decls@.len(),
-            self.decls@[c as int].kind == Kind::Overwrite,
-            depths as int == (self.reqs@[r as int].rec@.len() - 1) / (self.block_size as int) + 1,
-            old(ok)@.len() == depths,
+            0 < d < self.reqs@[r as int].rec@.len(),
+            d % self.block_size == 0,
         ensures
-            final(ok)@.len() == depths,
-            forall|j: int| 0 <= j < depths ==> #[trigger] final(ok)@[j] == (old(ok)@[j] && spec_reaches(
-                *self, r as int, self.reqs@[r as int].group as int, c as int, j * (self.block_size as int))),
+            res == snapshots_reached(*self, r as int, self.reqs@[r as int].group as int, d as int),
     {
         let ghost s = *self;
         let ghost g = self.reqs@[r as int].group as int;
         let req = &self.reqs[r];
         let group = req.group;
         let rec = req.rec.as_slice();
-        let len = rec.len();
         let b = self.block_size;
         let ver = self.ver;
-        proof {
-            lemma_reaches_zero(s, r as int, g, c as int);
-            lemma_div_pos_is_pos(len - 1, b as int);
-            lemma_floor(len - 1, b as int);
-        }
+        let nc = self.decls.len();
 
-        let mut j: usize = 1;
-        while j < depths
+        let mut c: usize = 0;
+        while c < nc
             invariant
                 s == *self,
                 (r as int) < self.reqs@.len(),
@@ -1242,42 +1314,34 @@ impl Contexts {
                 group == req.group,
                 0 <= g < self.shared@.len(),
                 self.shared@[g].wf(),
-                (c as int) < self.decls@.len(),
-                self.decls@[c as int].kind == Kind::Overwrite,
                 rec@ == req.rec@,
-                len == rec@.len(),
-                len >= 1,
                 spec_chain_ok(*req, b as nat),
                 b == self.block_size,
                 b >= 1,
                 ver == self.ver,
-                depths as int == (len - 1) / (b as int) + 1,
-                ((len - 1) / (b as int)) * (b as int) <= len - 1,
-                1 <= j <= depths,
-                ok@.len() == depths,
-                forall|jj: int| 0 <= jj < depths ==> #[trigger] ok@[jj] == if 1 <= jj < j {
-                    old(ok)@[jj] && spec_reaches(s, r as int, g, c as int, jj * (b as int))
-                } else {
-                    old(ok)@[jj]
-                },
-            decreases depths - j,
+                nc == self.decls@.len(),
+                0 < d < rec@.len(),
+                0 <= c <= nc,
+                forall|cc: int| 0 <= cc < c && s.decls@[cc].kind == Kind::Overwrite
+                    ==> #[trigger] spec_reaches(s, r as int, g, cc, d as int),
+            decreases nc - c,
         {
-            proof {
-                lemma_scale(j as int, (len - 1) / (b as int), b as int);
-                lemma_scale(1, j as int, b as int);
-            }
-            if ok[j] {
-                let x = snap_digest(ver, c, Ghost(req.salt@), rec, req.inputs.as_slice(), &req.chain, j * b, b);
+            if matches!(self.decls[c].kind, Kind::Overwrite) {
+                let x = snap_digest(ver, c, Ghost(req.salt@), rec, req.inputs.as_slice(), &req.chain, d, b);
                 let known = self.shared[group].contains_key(&x);
                 proof {
                     lemma_found_key(s, g, x);
                 }
                 if !known {
-                    ok.set(j, false);
+                    proof {
+                        assert(!spec_reaches(s, r as int, g, c as int, d as int));
+                    }
+                    return false;
                 }
             }
-            j = j + 1;
+            c = c + 1;
         }
+        true
     }
 
     /// Whether every context the layer declares keeps a tail (`spec_tail_capable`).
