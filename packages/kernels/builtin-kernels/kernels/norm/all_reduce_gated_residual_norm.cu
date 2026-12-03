@@ -156,60 +156,6 @@ __device__ __forceinline__ void gpu_mc_barrier(
   __syncthreads();
 }
 
-// Zero-copy Barrier 1: when upstream `o_proj`/`mxfp4_fused_moe` wrote directly into `uc_buf`,
-// `griddepcontrol.wait` already guarantees all predecessor writes are GPU-visible in L2.
-// CTA 0 immediately advances `local_arrive` and emits `multimem.red.release.sys` without
-// waiting for 148-CTA atomic serialization; active Step-2 peers (`1..act-1`) wait on `gpu_done`.
-__device__ __forceinline__ void gpu_mc_barrier_cta0(
-    uint64_t* local_arrive,
-    uint64_t* gpu_done,
-    uint64_t* mc_flag,
-    uint64_t* local_flag,
-    uint64_t target_arrive,
-    uint64_t target_flag) {
-  if (threadIdx.x == 0) {
-    if (blockIdx.x == 0) {
-      // Advance `local_arrive` before releasing `gpu_done` so Barrier 2's active subset sees
-      // the exact monotonic counter value even across mixed copy / zero-copy calls.
-      asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
-                   ::"l"(local_arrive), "l"(target_arrive)
-                   : "memory");
-      asm volatile("multimem.red.release.sys.global.add.u64 [%0], 1;"
-                   :
-                   : "l"(mc_flag)
-                   : "memory");
-      uint64_t v = 0;
-      do {
-        asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
-                     : "=l"(v)
-                     : "l"(local_flag)
-                     : "memory");
-      } while (v < target_flag);
-      asm volatile("st.release.gpu.global.u64 [%0], %1;"
-                   :
-                   : "l"(gpu_done), "l"(target_flag)
-                   : "memory");
-    } else {
-      uint64_t d = 0;
-      do {
-        asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
-                     : "=l"(d)
-                     : "l"(gpu_done)
-                     : "memory");
-      } while (d < target_flag);
-      uint64_t sink;
-      asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
-                   : "=l"(sink)
-                   : "l"(local_flag)
-                   : "memory");
-      if (sink == 0xffffffffffffffffULL) {
-        *gpu_done = sink;
-      }
-    }
-  }
-  __syncthreads();
-}
-
 // Subset Barrier 2: only the `act` CTAs (`0..act-1`) that executed Step 2 arrive on
 // `local_arrive` (`6..12` atomics instead of `148+`); all remaining CTAs wait on `gpu_done`
 // and perform one `ld.acquire.sys` on `local_flag` to establish visibility of peers' broadcasts.
@@ -1634,7 +1580,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_oneshot_bf16(
 // payloads > 1 MiB (BS=8/16/32/64/prefill).
 // - 1024 threads/CTA across `sms` SMs, 0 dynamic SMEM (100% Blackwell PDL co-residency),
 //   <= 64 regs, 0 spills (disjoint register lifetimes between Step 2 and Step 3).
-// - Zero-copy CTA-0 immediate Barrier 1 when caller wrote directly into `uc_buf`.
+// - Step 1 stages the caller's partial into this rank's `uc_buf` window before Barrier 1.
 // - Full-duplex ping-pong `pipe2 u2` Step 2 over `act in [6, 12]` active CTAs + `act`-subset
 //   Barrier 2.
 // - Single-pass Step 3 keeping `pw_ci[8]`, `ki[8]`, and `res[8]` in registers (zero `residual`
@@ -1693,37 +1639,23 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_b
   const uint4* br_src = reinterpret_cast<const uint4*>(branch_ptr);
   const uint4* sh_src = reinterpret_cast<const uint4*>(shared_ptr);
   uint4* u4 = reinterpret_cast<uint4*>(uc_buf_ptr);
-  const bool zero_copy = (br_src == u4) && (!kShared || sh_src == u4 + branch_u4);
-
   const uint64_t target_arr1 = (seq * 2ULL - 1ULL) * static_cast<uint64_t>(arrival_stride);
   const uint64_t target_flag1 = (seq * 2ULL - 1ULL) * static_cast<uint64_t>(nranks);
 
-  if (zero_copy) {
-    // Only CTAs `0..act-1` participate in Barrier 1 and Step 2; CTAs `act..grid-1` go straight
-    // to waiting on Barrier 2's `gpu_done`.
-    if (bid < act) {
-      gpu_mc_barrier_cta0(
-          state_ptr + 16, state_ptr + 8, mc_flag, local_flag, target_arr1, target_flag1);
-    }
-  } else {
-    if (br_src != u4) {
-      stage_copy_u4<kWideThreads, false>(
-          u4, br_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
-    }
-    if constexpr (kShared) {
-      if (sh_src != u4 + branch_u4) {
-        stage_copy_u4<kWideThreads, false>(
-            u4 + branch_u4, sh_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
-      }
-    }
-    const uint64_t arrive_inc1 =
-        (bid == 0)
-            ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
-            : 1ULL;
-    gpu_mc_barrier(
-        state_ptr + 16, state_ptr + 8, mc_flag, local_flag, nullptr, 0ULL,
-        arrive_inc1, target_arr1, target_flag1);
+  // Step 1: stage the partial (`[branch; shared]` when `kShared`) into this rank's unicast window.
+  stage_copy_u4<kWideThreads, false>(
+      u4, br_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
+  if constexpr (kShared) {
+    stage_copy_u4<kWideThreads, false>(
+        u4 + branch_u4, sh_src, branch_u4, bid, tid, static_cast<int32_t>(gridDim.x));
   }
+  const uint64_t arrive_inc1 =
+      (bid == 0)
+          ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
+          : 1ULL;
+  gpu_mc_barrier(
+      state_ptr + 16, state_ptr + 8, mc_flag, local_flag, nullptr, 0ULL,
+      arrive_inc1, target_arr1, target_flag1);
 
   // Step 2: Wave-balanced coalesced NVSwitch scatter-reduce + broadcast by CTAs `0..act-1`.
   twoshot_reduce_broadcast<kWideThreads>(
