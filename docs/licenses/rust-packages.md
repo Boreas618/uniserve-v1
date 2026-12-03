@@ -4,7 +4,7 @@
 
 The crates the packages of the installed sysroot (`<prefix>/share/evoserve/packages`) build into a deployment's WebAssembly module. The sysroot holds these packages' sources and the lockfile; a deployment's build fetches the crates.io crates below on the host that builds it.
 
-165 crates for `wasm32-unknown-unknown`: 130 linked, 35 used only by the build.
+166 crates for `wasm32-unknown-unknown`: 130 linked, 36 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -52,6 +52,7 @@ The crates the packages of the installed sysroot (`<prefix>/share/evoserve/packa
 | evoserve | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve | linked |  |
 | evoserve-builtins | 2.0.0 | Apache-2.0 | workspace: packages/builtins | linked |  |
 | evoserve-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
+| evoserve-identity | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve/identity | build |  |
 | evoserve-macros | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve/macros | build |  |
 | fancy-regex | 0.20.2 | MIT | crates.io | linked |  |
 | float8 | 0.7.0 | MIT | crates.io | linked |  |

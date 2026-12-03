@@ -656,6 +656,7 @@ name = "evoserve"
 version = "2.0.0"
 dependencies = [
  "evoserve-core",
+ "evoserve-identity",
  "evoserve-macros",
  "float8",
  "getrandom",
@@ -663,7 +664,6 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
- "sha2",
 ]
 
 [[package]]
@@ -673,6 +673,16 @@ dependencies = [
  "verus_builtin",
  "verus_builtin_macros",
  "vstd",
+]
+
+[[package]]
+name = "evoserve-identity"
+version = "2.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "sha2",
+ "syn",
 ]
 
 [[package]]

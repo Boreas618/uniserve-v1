@@ -220,10 +220,13 @@ pub struct ArgEntry {
     pub value: [u64; 2],
 }
 
-/// The ABI identity of this SDK: the SHA-256 of its sources and its macros' (`build.rs`), as 64
-/// lowercase hexadecimal digits. Every module carries the identity of the SDK it was built
-/// against in its [`IDENTITY_SECTION`], and a base instantiates only modules of its own identity,
-/// so a module of another SDK's encodings is refused by name instead of misread.
+/// The ABI identity of this SDK: the SHA-256 of the tokens of its sources and its macros', and
+/// of the items of `evoserve-core` they reach (`build.rs`, `evoserve_identity`), as 64 lowercase
+/// hexadecimal digits. It changes with every token the crate compiles from, its reached core
+/// items' included, and with none of its comments, documentation, formatting, lint settings or
+/// tests. Every module carries the identity of the SDK it was built against in its
+/// [`IDENTITY_SECTION`], and a base instantiates only modules of its own identity, so a module of
+/// another SDK's encodings is refused by name instead of misread.
 pub const IDENTITY: &str = env!("EVOSERVE_ABI");
 
 /// The custom section of a module that holds the [`IDENTITY`] of the SDK it was built against.
