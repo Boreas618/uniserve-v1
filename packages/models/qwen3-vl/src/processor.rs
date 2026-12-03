@@ -465,7 +465,6 @@ pub fn render(
     Ok(prompt)
 }
 
-// NAME-PENDING: `Modalities`, `Modalities::IMAGES`.
 /// The inputs besides text a Qwen chat model's numerical implementation computes, which its
 /// request processing accepts ([`QwenProcessor`]). A model states what it implements: it
 /// accepts images only when it has an image context its `encode` ([`crate::ENCODE`]) writes and
@@ -475,7 +474,6 @@ pub trait Modalities {
     const IMAGES: bool;
 }
 
-// NAME-PENDING: `QwenProcessor`.
 /// The request processing of a Qwen chat model `M`: a conversation rendered through the
 /// checkpoint's chat template, `<think>` reasoning, tool calls written as function and parameter
 /// tags, and, when `M` encodes images ([`Modalities::IMAGES`]), each image standing at its

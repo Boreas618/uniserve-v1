@@ -81,7 +81,6 @@ pub const REQUEST_ID_BYTES: usize = 128;
 /// ends, so the header's resolution, one second.
 pub const RETRY_AFTER: Duration = Duration::from_secs(1);
 
-// NAME-PENDING: `VideoJobs`, `max_jobs`, `max_retained_bytes`, `retention`.
 /// The records the leader daemon keeps of background requests, video jobs
 /// (`server_config.video_jobs`), when the deployment states none: as many records as a client
 /// lists at once, the retained videos of a few dozen five-second jobs, and an hour to download
