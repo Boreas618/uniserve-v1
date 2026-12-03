@@ -221,11 +221,11 @@ fn batched(bucket: &crate::runner::buckets::Bucket) -> bool {
     !bucket.mode.join
 }
 
-/// The tokens one scheduling step holds (`SchedulerConfig::max_num_batched_tokens`, SD §7.1): the
+/// The tokens one scheduling step holds (`SchedulerConfig::max_num_batched_tokens`): the
 /// deployment's `max_num_batched_tokens`; when it states none, what the workers' captured buckets
-/// bounds a step to, the widest prefill bucket of `ceilings`; and the longest sequence only when
-/// no group captured a prefill bucket. A scheduler budgets each step by the step values it
-/// reads, and by this figure where they state no token budget (`scheduler::Budget`).
+/// bounds a step to, the widest prefill bucket of `ceilings`; and the longest sequence only when no
+/// group captured a prefill bucket. A scheduler budgets each step by the step values it reads, and
+/// by this figure where they state no token budget (`scheduler::Budget`).
 pub(crate) fn step_budget(config: &EngineConfig, ceilings: &Ceilings) -> usize {
     // A deployment that captured no prefill bucket (a media pipeline) admits its longest
     // sequence in one step.

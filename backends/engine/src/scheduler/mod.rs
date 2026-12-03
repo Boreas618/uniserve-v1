@@ -7,8 +7,8 @@
 //! outputs and returns every completion as an input ([`serving`]); it keeps no table that decides
 //! anything. What reaches its thread arrives as a [`Message`] on one channel, what it reports
 //! leaves as an [`Output`], the batches it forms go to the [`Executor`] of its worker groups, and
-//! the buffer pool is programmed through its queue pair ([`queue`]), whose completions it reads
-//! and never waits for (SD §3.1, §4.1; BP §9, §11).
+//! the buffer pool is programmed through its queue pair ([`queue`]), whose completions it reads and
+//! never waits for.
 //!
 //! - [`serving`]: arrival and admission, the step's decision lent to the schedule package, and
 //!   every output of the machine as its effect, every completion as an input.
@@ -95,9 +95,9 @@ pub enum Message {
         std::num::NonZeroU32,
         Vec<std::sync::Arc<proto::MappedMedia>>,
     ),
-    /// A warm-up request of the engine (SD §3.2), with the event window it is scheduled under:
-    /// served like a request from the daemon, under an id the scheduler gives it, with its events
-    /// dropped ([`Scheduler::warm_up`]).
+    /// A warm-up request of the engine, with the event window it is scheduled under: served like a
+    /// request from the daemon, under an id the scheduler gives it, with its events dropped
+    /// ([`Scheduler::warm_up`]).
     WarmUp(Box<proto::request::GenerationRequest>, std::num::NonZeroU32),
     /// End a request: `Cancelled`, `Aborted`, or `Stop` when a handler ended the response early.
     Cancel(RequestId, FinishReason),
@@ -238,10 +238,10 @@ pub struct Scheduler {
     budget: Budget,
     /// What the groups' workers captured bounds a step to.
     ceilings: Ceilings,
-    /// The generation limits requests are checked against at their arrival (SD §7.1).
+    /// The generation limits requests are checked against at their arrival.
     limits: GenerationLimits,
     /// The engine epoch of the session, which names the private continuation of a token request
-    /// that arrives without one (`cache.resume`, SD §3.2).
+    /// that arrives without one (`cache.resume`).
     epoch: u64,
     /// The longest sequence a request may reach.
     max_len: usize,
@@ -847,7 +847,7 @@ impl Scheduler {
     }
 }
 
-/// The step loop and the messages it applies (SD §3.1, §2.4).
+/// The step loop and the messages it applies.
 impl Scheduler {
     /// Runs the scheduler on the calling thread until it stops: at `Shutdown`, at a fault, which
     /// it reports as `Output::Failed`, or once no sender of `inbox` is left.
@@ -1747,10 +1747,10 @@ impl Scheduler {
         self.bound_resized(arena, bytes);
     }
 
-    /// Stops the scheduler on a fault it cannot recover from (SD §3.7): `Output::Failed` tells
-    /// the engine, then every request whose terminal was not sent leaves as
-    /// `Migratable { Loss }`, which the daemon resubmits to the engine that serves next. The
-    /// buffer pool detaches the epoch's owners when its session closes (BP §12.4). Called once.
+    /// Stops the scheduler on a fault it cannot recover from: `Output::Failed` tells the engine,
+    /// then every request whose terminal was not sent leaves as `Migratable { Loss }`, which the
+    /// daemon resubmits to the engine that serves next. The buffer pool detaches the epoch's owners
+    /// when its session closes. Called once.
     pub(super) fn fail(&mut self, error: Error) {
         if self.stopped {
             return;

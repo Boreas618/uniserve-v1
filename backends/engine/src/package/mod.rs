@@ -1,7 +1,6 @@
 //! A model package served on a rank: the `Model` registered for the checkpoint's architecture,
 //! opened in a unified wasm [`registry::Registry`] layering the deployment's module over
-//! `evoserve-builtins`, as the causal runner's model (the architecture documentation, §4.2;
-//! the architecture documentation).
+//! `evoserve-builtins`, as the causal runner's model (`docs/architecture.md`, "Runners").
 //!
 //! A registered model is opened twice:
 //!
@@ -146,10 +145,9 @@ impl Replaced for Loaded {
     }
 }
 
-/// A model as the scheduler's thread asks it what each request computes next (`Model::next`,
-/// the architecture documentation step 2): the model registered for the checkpoint's architecture in
-/// `evoserve-builtins` or the deployment's module, opened over the checkpoint's extents alone, so
-/// the thread holds no weight.
+/// A model as the scheduler's thread asks it what each request computes next (`Model::next`): the
+/// model registered for the checkpoint's architecture in `evoserve-builtins` or the deployment's
+/// module, opened over the checkpoint's extents alone, so the thread holds no weight.
 pub(crate) struct Next {
     registry: Registry,
     host: Arc<Mutex<ShapeHost>>,
@@ -841,10 +839,10 @@ pub struct Proposed {
 
 /// A model package's model on a rank, as the causal runner computes with it.
 ///
-/// The model's instance is soft state: a trap ends it, and the base
-/// loads the same package again in a new instance and opens the model there over the tensors
-/// the first `open` read, which the host keeps, so nothing is read again and the requests'
-/// contexts, which the base holds, stay as they are (§8.4).
+/// The model's instance is soft state: a trap ends it, and the base loads the same package again in
+/// a new instance and opens the model there over the tensors the first `open` read, which the host
+/// keeps, so nothing is read again and the requests' contexts, which the base holds, stay as they
+/// are.
 pub struct PackageModel {
     /// The model's registry, whose calls run one at a time, and the opened model's handle in it.
     /// The model that replaces it in an update computes its compared calls' references in it

@@ -1,5 +1,5 @@
 //! A rank's device memory: its arena's layout and capacity, and the division of the GPU's quota
-//! among its storages (the architecture documentation, steps 5-6 and 11-16).
+//! among its storages.
 //!
 //! A rank divides what its GPU's quota leaves it once its weights are mapped, from figures that
 //! are stated or measured by then (`crate::memory::division`): the process's own bytes, the
