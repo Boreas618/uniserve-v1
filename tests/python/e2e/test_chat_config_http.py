@@ -36,13 +36,15 @@ REQUEST_PAD = 7
 
 #: A ChatML template that opens with ``pad`` single-token ``<|endoftext|>``
 #: markers, then the messages and the assistant's turn, with no thinking
-#: switch: Qwen3 then opens its response with its thinking section.
+#: switch: Qwen3 then opens its response with its thinking section. The
+#: turn's newline is an expression's output, since Jinja drops a template's
+#: trailing newline.
 TEMPLATE = (
     "{%- for _ in range(pad) %}<|endoftext|>{% endfor %}"
     "{%- for message in messages %}"
     "<|im_start|>{{ message.role }}\n{{ message.content }}<|im_end|>\n"
     "{% endfor %}"
-    "<|im_start|>assistant\n"
+    "{{ '<|im_start|>assistant\\n' }}"
 )
 
 PROMPT = "What is 17 times 23?"
