@@ -1514,6 +1514,66 @@ fn a_killed_engine_of_a_closed_epoch_is_retained_by_its_epoch() {
     );
 }
 
+/// The engines of a closed epoch that one image of the leader saw end stay proven ended in its
+/// next image (a daemon's exec, a leader's handover), which takes over the launches the previous
+/// one knew: the next image's recovery names the epoch's engines, keeps its weights and so
+/// returns the rest of its storage, where an image that knew none of its engines could prove
+/// nothing ended and left the epoch's storage held for good.
+#[test]
+fn a_closed_epoch_s_ended_engines_stay_retainable_in_the_next_image() {
+    const KILLED: u64 = 7;
+    const FAILED_START: u64 = 8;
+
+    let mut previous = Deployment::new(Refusals::default());
+    previous
+        .engines
+        .start_controlled_at(HOST, KILLED, BUILD, Some(SERVING));
+    previous.run();
+    previous.engines.exit(HOST, KILLED, "signal: 9 (SIGKILL)");
+    previous
+        .engines
+        .start_controlled_at(HOST, FAILED_START, BUILD, Some(SERVING));
+    previous.engines.fail(
+        HOST,
+        FAILED_START,
+        "exit status: 1",
+        "the compile environment: evoserve-compile toolchain --json ended with exit status: 1",
+    );
+    previous.run();
+
+    // The next image's updater starts from nothing but what the previous image hands over.
+    let mut next = Deployment::new(Refusals::default());
+    next.updater
+        .adopt_launches(previous.updater.launch_records());
+
+    let closed = next.updater.closed_engines(&[SERVING].into());
+    assert_eq!(closed.epochs, [SERVING]);
+    assert_eq!(
+        closed.engines,
+        [
+            ("engine".to_owned(), KILLED),
+            ("engine".to_owned(), FAILED_START)
+        ]
+    );
+    assert_eq!(closed.ended, [KILLED, FAILED_START]);
+
+    let retained = next.updater.retain(
+        closed.engines,
+        closed.ended,
+        closed.epochs,
+        vec![HOST.to_owned()],
+    );
+    next.run();
+    let retentions = next.engines.retentions();
+    assert_eq!(retentions.len(), 1);
+    assert_eq!(retentions[0].epochs, [SERVING]);
+    assert_eq!(
+        retained.blocking_recv().expect("the retention ended"),
+        Ok(()),
+        "the closed epoch's weights are kept in the next image"
+    );
+}
+
 /// An engine a recovery starts, which no serving epoch stands beside, asks for room as its load
 /// finds the quota held: the ask reaches the leader, which makes the room from the closed epochs'
 /// storage, and the engine is answered as the leader made it, the recovery going on.
