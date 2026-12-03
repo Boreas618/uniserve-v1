@@ -1986,6 +1986,19 @@ pub open spec fn seq_sum<V>(s: Seq<V>, f: spec_fn(V) -> nat) -> nat
     }
 }
 
+/// Pushing `v` keeps every element `s` contains and adds `v`.
+pub proof fn lemma_seq_push_contains<V>(s: Seq<V>, v: V)
+    ensures
+        s.push(v).contains(v),
+        forall|x: V| s.contains(x) ==> #[trigger] s.push(v).contains(x),
+{
+    assert(s.push(v)[s.len() as int] == v);
+    assert forall|x: V| s.contains(x) implies #[trigger] s.push(v).contains(x) by {
+        let i = choose|i: int| 0 <= i < s.len() && s[i] == x;
+        assert(s.push(v)[i] == x);
+    };
+}
+
 /// Appending `v` adds `f(v)` to `seq_sum`.
 pub proof fn lemma_seq_sum_push<V>(s: Seq<V>, v: V, f: spec_fn(V) -> nat)
     ensures
@@ -2227,6 +2240,25 @@ pub proof fn lemma_seq_sum_le<V>(s: Seq<V>, f1: spec_fn(V) -> nat, f2: spec_fn(V
     if s.len() > 0 {
         lemma_seq_sum_le(s.drop_last(), f1, f2);
         assert(s[s.len() - 1] == s.last());
+    }
+}
+
+/// Positive `seq_sum` witnesses an element with positive weight.
+pub proof fn lemma_seq_sum_pos<V>(s: Seq<V>, f: spec_fn(V) -> nat)
+    requires
+        seq_sum(s, f) > 0,
+    ensures
+        exists|i: int| 0 <= i < s.len() && f(#[trigger] s[i]) > 0,
+    decreases s.len(),
+{
+    if s.len() > 0 {
+        if f(s.last()) > 0 {
+            assert(s[s.len() - 1] == s.last());
+        } else {
+            lemma_seq_sum_pos(s.drop_last(), f);
+            let i = choose|i: int| 0 <= i < s.drop_last().len() && f(s.drop_last()[i]) > 0;
+            assert(s[i] == s.drop_last()[i]);
+        }
     }
 }
 
