@@ -18,7 +18,9 @@ pub(crate) use self::load::{
     Resolve, Resolved, is_symmetric_tp, load_model_weights, load_ranks,
 };
 pub(crate) use self::media::Placement;
-pub(crate) use self::model::{ModelRunner, graph_buckets, members, read_checkpoint, standby};
+pub(crate) use self::model::{
+    ModelRunner, graph_buckets, host_threads, members, read_checkpoint, standby,
+};
 pub(crate) use self::open::{
     Place, Placing, bind, capacities, open_ranks, open_shadow_ranks, served, spawn,
 };

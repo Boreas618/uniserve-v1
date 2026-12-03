@@ -25,7 +25,7 @@
 //! message, the next statistics second, or the buffer pool's ring of the queue pair's doorbell.
 
 mod allocator;
-mod chains;
+pub(crate) mod chains;
 pub(crate) mod cost;
 mod entry;
 mod group;
@@ -853,6 +853,13 @@ impl Scheduler {
     /// Numbers the scheduler `ordinal` across the deployment.
     pub(crate) fn number(&mut self, ordinal: u32) {
         self.ordinal = ordinal;
+    }
+
+    /// Hashes the chains and block digests of waiting prompts on `threads` threads beside the
+    /// scheduler's ([`chains::threads`] sizes them); until then each arrival hashes its record
+    /// on the scheduler's thread.
+    pub(crate) fn hash_prompts_on(&mut self, threads: std::num::NonZeroUsize) {
+        self.chains.start(threads);
     }
 }
 

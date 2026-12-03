@@ -12,14 +12,11 @@
 //! the hashing is under way, and computing it again would only add to the wait.
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::{Arc, mpsc};
 
 use evoserve_core::contexts::{Chained, ContextDecl};
 use proto::request::RequestId;
-
-/// The threads that hash chains: a burst of long prompts arriving together is hashed this many
-/// at a time, while the scheduler's thread admits the ones already hashed.
-const THREADS: usize = 16;
 
 /// A prompt to hash, the declaration its digests are keyed by, and where its chain goes.
 struct Job {
@@ -39,11 +36,23 @@ pub(super) struct Chains {
 }
 
 impl Chains {
-    /// Starts the hashing threads; they end once the scheduler drops this. With no thread
-    /// started, no job is accepted and every arrival hashes its record itself.
+    /// No hashing thread: no job is accepted, and every arrival hashes its record itself until
+    /// the scheduler's owner starts its threads ([`Self::start`]).
     pub(super) fn new() -> Self {
+        let (jobs, _) = crossbeam_channel::unbounded::<Job>();
+        Self {
+            jobs,
+            pending: HashMap::new(),
+        }
+    }
+
+    /// Starts `threads` hashing threads, which end once the scheduler drops this: a burst of long
+    /// prompts arriving together is hashed that many at a time while the scheduler's thread admits
+    /// the ones already hashed. The process sizes them by the CPUs its other threads leave
+    /// ([`threads`]).
+    pub(super) fn start(&mut self, threads: NonZeroUsize) {
         let (jobs, queue) = crossbeam_channel::unbounded::<Job>();
-        for index in 0..THREADS {
+        for index in 0..threads.get() {
             let queue = queue.clone();
             let started = std::thread::Builder::new()
                 .name(format!("chains-{index}"))
@@ -65,10 +74,7 @@ impl Chains {
                 tracing::warn!(%error, "a thread hashing prompt chains could not start");
             }
         }
-        Self {
-            jobs,
-            pending: HashMap::new(),
-        }
+        self.jobs = jobs;
     }
 
     /// Hashes the chain of request `id`'s prompt `prompt` (with no input) under `salt`, in
@@ -107,5 +113,30 @@ impl Chains {
     /// chain was not asked.
     pub(super) fn take(&mut self, id: RequestId) -> Option<Chained> {
         self.pending.remove(&id)?.recv().ok().flatten()
+    }
+}
+
+/// The hashing threads of each of a process's `schedulers` schedulers, out of the `cpus` the
+/// process may run on (`std::thread::available_parallelism`): what the process's dedicated
+/// threads leave, shared evenly among the schedulers, at least one each. The dedicated threads
+/// are the host work pool's `host` threads (half the CPUs unless the deployment states its own,
+/// `ModelRunner::host_threads`), one worker thread for each of the process's `ranks`, and the
+/// schedulers' own threads. A burst of arrivals then hashes on CPUs no serving thread holds, and
+/// a host of few CPUs still hashes beside each scheduler on one thread.
+pub(crate) fn threads(cpus: usize, host: usize, ranks: usize, schedulers: usize) -> NonZeroUsize {
+    let free = cpus.saturating_sub(host + ranks + schedulers);
+    NonZeroUsize::new(free / schedulers.max(1)).unwrap_or(NonZeroUsize::MIN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::threads;
+
+    #[test]
+    fn hashing_takes_the_cpus_the_dedicated_threads_leave_shared_among_the_schedulers() {
+        // 144 CPUs: 72 host threads, 4 ranks and 2 schedulers leave 66, 33 per scheduler.
+        assert_eq!(threads(144, 72, 4, 2).get(), 33);
+        // A host the dedicated threads fill still hashes on one thread a scheduler.
+        assert_eq!(threads(8, 4, 4, 1).get(), 1);
     }
 }
