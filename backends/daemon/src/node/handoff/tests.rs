@@ -602,3 +602,42 @@ async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
         .expect("a moved address is bound");
     assert_eq!(moved.endpoint().unwrap().port(), Some(held_port));
 }
+
+/// An image executed again on a rollback states first whether it reads the handoff: one that
+/// exits unsuccessfully when asked (as an image older than the option does, refusing an option
+/// it does not know) is not confirmed, with what it said, and one that exits successfully is.
+#[test]
+fn an_image_is_confirmed_only_when_it_states_that_it_reads_the_handoff() {
+    let encoded = service::msgpack::encode(&serde_json::json!({ "format": 2 })).unwrap();
+    let image = |path: &str| OwnedFd::from(std::fs::File::open(path).unwrap());
+
+    let refused = confirm(&encoded, &image("/bin/false"), None).unwrap_err();
+    assert!(
+        format!("{refused:#}").contains("does not state that it reads the handoff"),
+        "{refused:#}"
+    );
+    confirm(&encoded, &image("/bin/true"), None).unwrap();
+}
+
+/// What an image asked to read a handoff reads: a leader's or a member's handoff it cannot read
+/// whole is one it refuses, as it would refuse it executed with it.
+#[test]
+fn a_handoff_this_image_cannot_read_whole_is_one_it_refuses() {
+    let unreadable = service::msgpack::encode(&serde_json::json!({
+        "format": 2,
+        "replicas": "no list of replicas",
+    }))
+    .unwrap();
+    let leader = reads(&unreadable).unwrap_err();
+    assert!(
+        format!("{leader:#}").contains("decoding the handoff"),
+        "{leader:#}"
+    );
+
+    let member = [MEMBER_HANDOFF_MAGIC.as_slice(), &unreadable].concat();
+    let member = reads(&member).unwrap_err();
+    assert!(
+        format!("{member:#}").contains("decoding the member handoff"),
+        "{member:#}"
+    );
+}

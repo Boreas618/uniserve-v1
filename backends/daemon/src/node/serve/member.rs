@@ -168,7 +168,17 @@ async fn member_loop(
                     host = %identity.host,
                     "executing member daemon back to its previous image on leader rollback"
                 );
-                match handoff::exec_member(ctx, id, prev_image, prev_sysroot, None) {
+                // The previous image may be older than the fields this image writes and than
+                // the refusal of a handoff it cannot read, so it reads the handoff first.
+                let executed = handoff::exec_member(
+                    ctx,
+                    id,
+                    prev_image,
+                    handoff::Reading::Confirmed,
+                    prev_sysroot,
+                    None,
+                );
+                match executed {
                     Ok(never) => match never {},
                     Err(failure) => {
                         let recovered = recover_member_exec_failure(
@@ -290,7 +300,15 @@ async fn member_loop(
                     image = %req.image,
                     "executing member daemon into target image"
                 );
-                match handoff::exec_member(ctx, req.id, new_image, target_sysroot, Some(backup)) {
+                let executed = handoff::exec_member(
+                    ctx,
+                    req.id,
+                    new_image,
+                    handoff::Reading::Refused,
+                    target_sysroot,
+                    Some(backup),
+                );
+                match executed {
                     Ok(never) => match never {},
                     Err(failure) => {
                         let recovered = recover_member_exec_failure(
