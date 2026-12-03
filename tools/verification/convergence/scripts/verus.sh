@@ -18,6 +18,9 @@ LOG="$LOGS/verus-updater.log"
     --verify-module updater::types \
     --verify-module updater::helpers \
     --verify-module updater::spec \
+    --verify-module updater::spec::actions \
+    --verify-module updater::spec::proofs \
+    --verify-module updater::spec::properties \
     --verify-module updater::transitions \
     --verify-module updater::transitions::answers \
     --verify-module updater::transitions::claims \
