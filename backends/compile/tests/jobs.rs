@@ -38,7 +38,7 @@ fn a_triton_source_compiles_once_into_the_cache() {
     let cache = Cache::new(Vec::new(), root.path().join("modules")).unwrap();
     let jobs = Jobs::new(
         cache,
-        Some(&tree),
+        compile::Environment::of(Some(&tree)),
         &CompileConfig::default(),
         root.path().join("slots"),
         root.path().join("pins"),
@@ -86,7 +86,7 @@ fn a_failing_source_names_its_log() {
     let cache = Cache::new(Vec::new(), root.path().join("modules")).unwrap();
     let jobs = Jobs::new(
         cache,
-        Some(&tree),
+        compile::Environment::of(Some(&tree)),
         &CompileConfig::default(),
         root.path().join("slots"),
         root.path().join("pins"),
@@ -125,7 +125,7 @@ fn a_shipped_root_serves_a_host_without_a_compile_environment() {
     // The build host: the tree's environment, the shipped root as its writable root.
     let build = Jobs::new(
         Cache::new(Vec::new(), shipped.clone()).unwrap(),
-        Some(&tree),
+        compile::Environment::of(Some(&tree)),
         &CompileConfig::default(),
         root.path().join("slots"),
         root.path().join("pins"),
@@ -150,7 +150,7 @@ fn a_shipped_root_serves_a_host_without_a_compile_environment() {
     let local = root.path().join("local");
     let serving = Jobs::new(
         Cache::new(vec![shipped], local.clone()).unwrap(),
-        None,
+        compile::Environment::of(None),
         &CompileConfig::default(),
         root.path().join("slots"),
         root.path().join("pins"),

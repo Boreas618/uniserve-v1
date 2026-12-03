@@ -97,7 +97,7 @@ fn tree(root: &Path) -> PathBuf {
 fn jobs(root: &Path, tree: &Path, modules: &Path, config: &CompileConfig) -> Jobs {
     Jobs::new(
         Cache::new(Vec::new(), modules.to_path_buf()).unwrap(),
-        Some(tree),
+        compile::Environment::of(Some(tree)),
         config,
         root.join("slots"),
         root.join("pins"),

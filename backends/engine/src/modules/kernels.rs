@@ -371,6 +371,19 @@ fn sysroot() -> Option<&'static Path> {
     }
 }
 
+/// The compile environment of the executable's sysroot ([`sysroot`]) brought to its lock, with
+/// its toolchain ([`compile::Environment::of`]): what a start's compile jobs compile with
+/// ([`start`]). A sysroot the host has not served before is synced here (`uv sync`, seconds), so a
+/// start runs this beside the work that does not need it.
+///
+/// # Errors
+///
+/// Why the host holds no environment: no sysroot, or one whose environment does not sync or
+/// describe itself.
+pub(crate) fn environment() -> compile::Result<(compile::Environment, compile::Toolchain)> {
+    compile::Environment::of(sysroot())
+}
+
 /// What a module of a process that holds no device is keyed for: its keys only name the modules a
 /// profile run reaches, and no module of it is compiled or loaded.
 fn meta_build() -> Arc<Build> {
@@ -484,13 +497,19 @@ pub fn generation(number: u64) -> ops::Generation {
 /// third-party sources lie in the deployment's cache directory (`pins`).
 ///
 /// The launch's `module_keys` are the revision's record, which the compiler finds modules by.
+/// `environment` yields the compile environment the jobs compile with ([`environment`]), which a
+/// caller may have begun earlier; a start onto the meta device does not call it.
 ///
 /// # Errors
 ///
 /// Devices of several models, a device the driver does not describe, a cache root that cannot
 /// be created, a host with neither a compile environment nor a root that records one, or a
 /// recorded key that does not read.
-pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compiler>>> {
+pub(crate) fn start(
+    launch: &EngineArgs,
+    meta: bool,
+    environment: impl FnOnce() -> compile::Result<(compile::Environment, compile::Toolchain)>,
+) -> Result<Option<Arc<Compiler>>> {
     serve(launch)?;
     if meta || launch.devices.is_empty() {
         ops::set_build(meta_build());
@@ -531,7 +550,7 @@ pub(crate) fn start(launch: &EngineArgs, meta: bool) -> Result<Option<Arc<Compil
         .join("compile-jobs");
     let jobs = Jobs::new(
         cache,
-        sysroot(),
+        environment(),
         options,
         slots,
         directory.join("pins"),

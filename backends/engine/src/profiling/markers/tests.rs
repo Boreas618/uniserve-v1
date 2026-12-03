@@ -126,7 +126,7 @@ fn jobs(device: DeviceId) -> compile::Jobs {
     let root = std::env::temp_dir().join("evoserve-markers-tests");
     compile::Jobs::new(
         compile::Cache::new(Vec::new(), root.join("modules")).unwrap(),
-        Some(&tree),
+        compile::Environment::of(Some(&tree)),
         &proto::config::CompileConfig::default(),
         root.join("slots"),
         root.join("pins"),

@@ -706,8 +706,9 @@ impl Session {
         let launch = &launch;
 
         crate::modules::kernels::serve(launch)?;
-        let compiler = crate::modules::kernels::start(launch, false)?
-            .context("the shadow sandbox computes on devices, and compiles their modules")?;
+        let compiler =
+            crate::modules::kernels::start(launch, false, crate::modules::kernels::environment)?
+                .context("the shadow sandbox computes on devices, and compiles their modules")?;
 
         // The probe suite's buckets are the deployment's prefill and decode functions at the
         // suite's shapes, beside an expert union's join bucket.
