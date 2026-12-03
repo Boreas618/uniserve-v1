@@ -20,7 +20,18 @@ pub mod exec {
 
     use tokio_util::sync::CancellationToken;
 
-    pub use super::handoff::OPTION;
+    pub use super::handoff::{OPTION, READ_OPTION};
+
+    /// Reads the handoff `encoded` as an image executed with it would, and takes nothing over:
+    /// what an image run with [`READ_OPTION`] does, so that the image that wrote the handoff
+    /// learns whether this one goes on with it before executing it.
+    ///
+    /// # Errors
+    ///
+    /// Why this image would refuse the handoff: it cannot read it whole, or does not accept it.
+    pub fn read(encoded: &[u8]) -> anyhow::Result<()> {
+        super::handoff::reads(encoded)
+    }
 
     /// Continues serving the deployment described by the handoff file at `descriptor` until
     /// `shutdown` is cancelled.

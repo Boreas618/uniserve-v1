@@ -91,7 +91,7 @@ pub(crate) struct ServeArgs {
     /// The package: a local directory or a git address (`https://`, `ssh://`, `git@`,
     /// `file://`, with `#<reference>` for a branch, tag or commit). Its name is the
     /// deployment's, which names its persistent state on every node.
-    #[arg(value_name = "ADDRESS", required_unless_present = "exec")]
+    #[arg(value_name = "ADDRESS", required_unless_present_any = ["exec", "read_handoff"])]
     pub address: Option<String>,
     /// The entry of the package's `hosts` this node is, for a node that is not the one entry
     /// resolving to an address of its own: one of several nodes sharing a machine, or one the
@@ -108,6 +108,15 @@ pub(crate) struct ServeArgs {
     /// one, whose deployment this image goes on with (`daemon::exec`).
     #[arg(long = daemon::exec::OPTION, hide = true, value_name = "FD")]
     pub exec: Option<i32>,
+    /// Reads a handoff from the standard input as `--exec` would go on with it, and exits:
+    /// successfully when this image would (`daemon::exec::read`). An image executing another
+    /// that may be older asks it this first.
+    #[arg(
+        long = daemon::exec::READ_OPTION,
+        hide = true,
+        conflicts_with_all = ["exec", "node", "address"]
+    )]
+    pub read_handoff: bool,
 }
 
 /// `evoserve stats`' arguments.
