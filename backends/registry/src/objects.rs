@@ -372,15 +372,15 @@ pub fn module_extra_borrows(
     method: u32,
     input: &[u8],
 ) -> std::result::Result<HandleBorrows, Fault> {
-    // `launch` (0) and `start` (2) take `(grid, arguments)`, `launch_along` (1)
-    // `(axis, grid, arguments)`.
+    // `launch` (0) and `start` (2) take `(grid, arguments)`, `launch_along` (1) and
+    // `start_along` (3) `(axis, grid, arguments)`.
     let arguments: Vec<Argument> = match method {
         0 | 2 => {
             let (_grid, arguments): ([u64; 3], Vec<Argument>) =
                 evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
         }
-        1 => {
+        1 | 3 => {
             let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
                 evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments

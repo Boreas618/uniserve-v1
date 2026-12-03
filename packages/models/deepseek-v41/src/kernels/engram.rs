@@ -192,22 +192,30 @@ fn pack_wkv_publish_args<'a>(a: EngramWkvPublishArgs<'a>) -> Vec<Arg<'a>> {
 
 /// Starts `quant + zero-TMEM wkv_quarter + NVSwitch tagged mailbox publish` (`op = 1`) on a branch
 /// stream (zero cross-GPU wait, zero TMEM contention).
+///
+/// The publish writes this rank's quarter, tagged with this rank's mailbox epoch, into every
+/// rank's mailbox, where their [`launch_engram_collect_gate`] waits for it: it is started as a
+/// collective of the tensor axis ([`collective::start`]), so it runs exactly where the collect
+/// runs. A rehearsal skips both; a publish it ran would leave its quarter under a tag a later
+/// collect of the same epoch accepts.
 pub fn start_engram_wkv_publish<'a>(a: EngramWkvPublishArgs<'a>) -> Result<Started<'a>> {
     let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
     let args = pack_wkv_publish_args(a);
-    compute::start(&module, Grid::linear(1), args)
+    collective::start(Axis::Tensor, &module, Grid::linear(1), args)
 }
 
 /// Launches `quant + zero-TMEM wkv_quarter + NVSwitch tagged mailbox publish` (`op = 1`) inline
-/// on the main stream (for mid-size batches where side-stream overlap would contend with MoE).
+/// on the main stream (for mid-size batches where side-stream overlap would contend with MoE),
+/// as a collective of the tensor axis like [`start_engram_wkv_publish`].
 pub fn launch_engram_wkv_publish(a: EngramWkvPublishArgs<'_>) -> Result<()> {
     let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
     let mut args = pack_wkv_publish_args(a);
-    compute::launch(&module, Grid::linear(1), &mut args)
+    collective::launch(Axis::Tensor, &module, Grid::linear(1), &mut args)
 }
 
 /// Publishes a precomputed local BF16 WKV quarter `[tokens, quarter_cols]` into the symmetric
-/// Engram mailbox (`op = 3`).
+/// Engram mailbox (`op = 3`), as a collective of the tensor axis like
+/// [`start_engram_wkv_publish`].
 pub fn launch_engram_publish_bf16(
     quarter_bf16: &Tensor,
     mailbox: &mut collective::Symmetric,
@@ -257,10 +265,16 @@ pub fn launch_engram_publish_bf16(
         Arg::from(0.0f32), // eps
         Arg::from(3usize), // op = 3 (publish_bf16)
     ];
-    compute::launch(&module, Grid::linear(1), &mut args)
+    collective::launch(Axis::Tensor, &module, Grid::linear(1), &mut args)
 }
 
 /// Fused PDL mailbox-collect + signed-sqrt Engram stream gate (`op = 2`) on the main stream.
+///
+/// The collect waits on its device for every rank's publish of the same epoch, so it is launched
+/// as a collective of the tensor axis ([`collective::launch`]): an eager forward meets the other
+/// ranks on the host before it and waits for it after, and a rehearsal, whose ranks are not in
+/// step and meet no other rank, skips it (its output then reads as the rehearsal memory's zeros).
+/// The epoch it advances therefore moves only in forwards every rank runs.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_engram_collect_gate(
     h: &Tensor,
@@ -313,7 +327,7 @@ pub fn launch_engram_collect_gate(
         Arg::from(eps),
         Arg::from(2usize), // op = 2 (collect_gate)
     ];
-    compute::launch(&module, Grid::linear(1), &mut args)
+    collective::launch(Axis::Tensor, &module, Grid::linear(1), &mut args)
 }
 
 operator! {
