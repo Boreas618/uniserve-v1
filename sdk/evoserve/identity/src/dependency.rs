@@ -13,12 +13,18 @@
 //!
 //! - an item reaches the items its tokens name in its module's scope: its module's items, its
 //!   child modules' as path prefixes, its `use` and glob imports, and `crate::`, `self::` and
-//!   `super::` paths. A field or method name after `.` is no path, and a name that resolves in
-//!   no module of the dependency (a local, a generic parameter, an item of another crate)
-//!   reaches nothing;
+//!   `super::` paths. A field or method name after `.` is no path;
 //! - an item reaches every implementation whose self type names it, wherever in the dependency
-//!   it lies (an implementation of a trait is reached with its type, not with the trait), and
-//!   every item-position macro invocation that names it;
+//!   it lies (an implementation of a trait is reached with its type, not with the trait), and a
+//!   blanket implementation (`impl<T: Bound> Trait for T`) with its trait and bounds;
+//! - an item reaches every item-position macro invocation that names it, an invocation the macro
+//!   it invokes, and an item inside a braced invocation (`verus! { .. }`) that macro;
+//! - a name no item declares reaches every macro definition and invocation that states it, which
+//!   may expand to it; failing that it is a local, a generic parameter or an item of another
+//!   crate, and reaches nothing. A path that lies within the dependency (from `crate`, `self`,
+//!   `super` or a name of the item's scope) and names nothing fails the identity instead, as a
+//!   reference of the crate that names nothing does: what cannot be resolved is never left out
+//!   in silence;
 //! - a public `use` item of a module reached whole reaches what it re-exports, modules whole; a
 //!   private one only resolves names.
 //!
@@ -47,12 +53,22 @@ pub struct Dependency<'a> {
 
 /// The kind of an item, as far as the resolution needs it.
 enum Kind {
-    /// An item with a name: a type, a trait, a function, a constant, a static or a macro.
+    /// An item with a name: a type, a type alias, a trait, a function, a constant or a static.
     Named(String),
-    /// An implementation (by the identifiers of its self type), an item-position macro
-    /// invocation whose body holds no items, or a token run that names no kind (by all its
-    /// identifiers): reached with every item one of these identifiers names.
-    Attached(BTreeSet<String>),
+    /// A `macro_rules!` definition: its name, and every identifier of its rules, among them the
+    /// names of the items its expansions define.
+    Macro {
+        name: String,
+        identifiers: BTreeSet<String>,
+    },
+    /// An implementation, reached with the items its self type names: for a blanket
+    /// implementation (`impl<T: Bound> Trait for T`), with the trait and the bounds its header
+    /// names, since it implements the trait for every type that meets them.
+    Implementation(BTreeSet<String>),
+    /// An item-position macro invocation whose body holds no items, or a token run that names no
+    /// kind: reached with every item one of its identifiers names, and by a name a reached item
+    /// states that resolves to no item, which its expansion may define.
+    Unnamed(BTreeSet<String>),
     /// A `use` item and its bindings, which resolve the names of its module; a public one
     /// (`pub use`) re-exports what it binds.
     Use {
@@ -79,6 +95,9 @@ struct Item {
     module: usize,
     tokens: Vec<TokenTree>,
     kind: Kind,
+    /// The names of the macros whose braced invocations the item lies in (`verus`), which its
+    /// expansion depends on.
+    macros: Vec<String>,
 }
 
 /// One module of the dependency's module tree; module 0 is the crate root.
@@ -110,8 +129,9 @@ struct Crate<'a> {
 /// # Errors
 ///
 /// [`Error`] for a source that does not lex, a module the dependency declares and holds no source
-/// of, and a reference that names nothing of the dependency (an identity that silently left out
-/// what the crate reaches would let two different ABIs share it).
+/// of, a reference that names nothing of the dependency, and a path a reached item states within
+/// the dependency (from `crate`, `self`, `super` or a name of its scope) that names nothing: an
+/// identity that silently left out what the crate reaches would let two different ABIs share it.
 pub(crate) fn reached(
     dependency: &Dependency<'_>,
     references: &BTreeSet<Vec<String>>,
@@ -122,10 +142,33 @@ pub(crate) fn reached(
         krate: &krate,
         reached: BTreeSet::new(),
         pending: Vec::new(),
-        attached: krate.attached(),
+        implementations: krate.index(|kind| match kind {
+            Kind::Implementation(names) => Some(names),
+            _ => None,
+        }),
+        invocations: krate.index(|kind| match kind {
+            Kind::Unnamed(names) => Some(names),
+            _ => None,
+        }),
+        expansions: krate.index(|kind| match kind {
+            Kind::Unnamed(names)
+            | Kind::Macro {
+                identifiers: names, ..
+            } => Some(names),
+            _ => None,
+        }),
     };
     for reference in references {
-        let targets = krate.resolve(0, &reference[1..]);
+        let path = &reference[1..];
+        let mut targets = krate.resolve(0, path);
+
+        // A name no item declares may be one a macro of the dependency expands to.
+        if targets.is_empty()
+            && let Some(name) = path.last()
+            && let Some(expansions) = reach.expansions.get(name.as_str())
+        {
+            targets.extend(expansions.iter().map(|&item| Target::Item(item)));
+        }
         if targets.is_empty() {
             return Err(Error {
                 path: reference.join("::"),
@@ -136,7 +179,7 @@ pub(crate) fn reached(
             reach.target(target);
         }
     }
-    reach.close();
+    reach.close()?;
 
     // The reached items, grouped by their source and in their order there.
     let mut by_source: BTreeMap<usize, Vec<(usize, usize)>> = BTreeMap::new();
@@ -271,18 +314,19 @@ impl<'a> Crate<'a> {
             items: Vec::new(),
         });
         let mut position = 0;
-        self.items_of(module, source, &directory, tokens, &mut position)?;
+        self.items_of(module, source, &directory, tokens, &[], &mut position)?;
         Ok(module)
     }
 
     /// Reads the items of `tokens` into `module`, from `source`, whose child modules lie in
-    /// `directory`.
+    /// `directory`, within the braced invocations of `macros`.
     fn items_of(
         &mut self,
         module: usize,
         source: usize,
         directory: &str,
         tokens: TokenStream,
+        macros: &[String],
         position: &mut usize,
     ) -> Result<(), Error> {
         for tokens in split(tokens.into_iter().collect()) {
@@ -313,12 +357,14 @@ impl<'a> Crate<'a> {
                     });
                     self.modules[module].children.insert(name.clone(), child);
                     let inner = format!("{directory}/{name}");
-                    self.items_of(child, source, &inner, body, position)?;
+                    self.items_of(child, source, &inner, body, macros, position)?;
                 }
                 // The braced body of an item-position macro invocation holds items of the
-                // module it lies in (`verus! { .. }`); its own tokens are no item.
-                Shape::Items(body) => {
-                    self.items_of(module, source, directory, body, position)?;
+                // module it lies in (`verus! { .. }`), each of which depends on the macro.
+                Shape::Items { name, body } => {
+                    let mut within = macros.to_vec();
+                    within.push(name);
+                    self.items_of(module, source, directory, body, &within, position)?;
                 }
                 Shape::Item(kind) => {
                     let index = self.items.len();
@@ -328,6 +374,7 @@ impl<'a> Crate<'a> {
                         module,
                         tokens,
                         kind,
+                        macros: macros.to_vec(),
                     });
                     self.modules[module].items.push(index);
                     *position += 1;
@@ -337,17 +384,30 @@ impl<'a> Crate<'a> {
         Ok(())
     }
 
-    /// The implementations and invocations attached to each name they state.
-    fn attached(&self) -> BTreeMap<&str, Vec<usize>> {
-        let mut attached: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-        for (index, item) in self.items.iter().enumerate() {
-            if let Kind::Attached(names) = &item.kind {
-                for name in names {
-                    attached.entry(name.as_str()).or_default().push(index);
-                }
+    /// The items whose kind `names` gives identifiers for, by each of those identifiers.
+    fn index(
+        &self,
+        names: impl Fn(&Kind) -> Option<&BTreeSet<String>>,
+    ) -> BTreeMap<&str, Vec<usize>> {
+        let mut index: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (at, item) in self.items.iter().enumerate() {
+            for name in names(&item.kind).into_iter().flatten() {
+                index.entry(name.as_str()).or_default().push(at);
             }
         }
-        attached
+        index
+    }
+
+    /// Whether `path`, stated in `module`, lies within the dependency: it begins at `crate`,
+    /// `self` or `super`, or at a name of the module's scope, and goes on past it.
+    fn within(&self, module: usize, path: &[String]) -> bool {
+        match path {
+            [first, _, ..] => {
+                matches!(first.as_str(), "crate" | "self" | "super")
+                    || !self.resolve(module, std::slice::from_ref(first)).is_empty()
+            }
+            _ => false,
+        }
     }
 
     /// What `path` names when stated in `module`; nothing for a path of another crate or of no
@@ -414,7 +474,7 @@ impl<'a> Crate<'a> {
         let mut globs = Vec::new();
         for &index in &self.modules[module].items {
             match &self.items[index].kind {
-                Kind::Named(named) if named == name => {
+                Kind::Named(named) | Kind::Macro { name: named, .. } if named == name => {
                     targets.insert(Target::Item(index));
                 }
                 Kind::Use { bindings, .. } => {
@@ -450,7 +510,13 @@ struct Reach<'k, 'a> {
     krate: &'k Crate<'a>,
     reached: BTreeSet<usize>,
     pending: Vec<usize>,
-    attached: BTreeMap<&'k str, Vec<usize>>,
+    /// The implementations, by the names they are reached with ([`Kind::Implementation`]).
+    implementations: BTreeMap<&'k str, Vec<usize>>,
+    /// The macro invocations and unnamed token runs, by each identifier they state.
+    invocations: BTreeMap<&'k str, Vec<usize>>,
+    /// What may define a name no item declares: the invocations and the macro definitions, by
+    /// each identifier they state.
+    expansions: BTreeMap<&'k str, Vec<usize>>,
 }
 
 impl Reach<'_, '_> {
@@ -478,23 +544,33 @@ impl Reach<'_, '_> {
     }
 
     /// Follows every reached item to what it reaches, until nothing new is reached.
-    fn close(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// [`Error`] for a path a reached item states within the dependency that names nothing.
+    fn close(&mut self) -> Result<(), Error> {
         while let Some(index) = self.pending.pop() {
             let item = &self.krate.items[index];
 
-            if let Kind::Named(name) = &item.kind
-                && let Some(attached) = self.attached.get(name.as_str())
-            {
-                for attached in attached.clone() {
-                    self.item(attached);
+            // A named item reaches its implementations and the invocations that name it.
+            if let Kind::Named(name) | Kind::Macro { name, .. } = &item.kind {
+                for index in [&self.implementations, &self.invocations]
+                    .into_iter()
+                    .filter_map(|index| index.get(name.as_str()))
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>()
+                {
+                    self.item(index);
                 }
             }
 
             // A public `use` item reached with its module reaches what it re-exports, modules
             // whole; a private one only resolves names, which the items that state them follow.
-            // Any other item reaches the items its tokens name; a module it names (a path's
-            // prefix, or an identifier that happens to name one) is no item it uses.
-            let (paths, modules) = match &item.kind {
+            // Any other item reaches the items its tokens name, and the macros its body is the
+            // input of; a module it names (a path's prefix, or an identifier that happens to name
+            // one) is no item it uses.
+            let (mut paths, modules) = match &item.kind {
                 Kind::Use {
                     public: true,
                     bindings,
@@ -512,14 +588,42 @@ impl Reach<'_, '_> {
                     (paths, false)
                 }
             };
+            paths.extend(item.macros.iter().map(|name| vec![name.clone()]));
+
             for path in paths {
-                for target in self.krate.resolve(item.module, &path) {
+                let targets = self.krate.resolve(item.module, &path);
+                if targets.is_empty() {
+                    if self.krate.within(item.module, &path) {
+                        return Err(Error {
+                            path: self.krate.sources[item.source].0.to_owned(),
+                            reason: format!(
+                                "states `{}`, which names nothing the identity can resolve",
+                                path.join("::")
+                            ),
+                        });
+                    }
+
+                    // A name no item declares is a local, a generic parameter, an item of
+                    // another crate, or one a macro of the dependency expands to: whatever may
+                    // expand to it is reached.
+                    if let [name] = path.as_slice()
+                        && let Some(expansions) = self.expansions.get(name.as_str())
+                    {
+                        for index in expansions.clone() {
+                            self.item(index);
+                        }
+                    }
+                    continue;
+                }
+
+                for target in targets {
                     if modules || matches!(target, Target::Item(_)) {
                         self.target(target);
                     }
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -549,8 +653,11 @@ enum Shape {
         name: String,
         body: Option<TokenStream>,
     },
-    /// An item-position macro invocation whose braced body holds items.
-    Items(TokenStream),
+    /// An item-position macro invocation `name! { body }` whose braced body holds items.
+    Items {
+        name: String,
+        body: TokenStream,
+    },
     Item(Kind),
 }
 
@@ -741,18 +848,24 @@ fn classify(tokens: &[TokenTree]) -> Shape {
         let word = ident.to_string();
 
         // A macro invocation: `macro_rules! name { .. }` defines the macro `name`; another's
-        // braced body holds items, and its other bodies are attached to the names they state.
+        // braced body holds items, and its other bodies are reached by the names they state.
         if matches!(next, Some(TokenTree::Punct(bang)) if bang.as_char() == '!') {
             if word == "macro_rules"
                 && let Some(TokenTree::Ident(name)) = body.get(offset + 2)
             {
-                return Shape::Item(Kind::Named(name.to_string()));
+                return Shape::Item(Kind::Macro {
+                    name: name.to_string(),
+                    identifiers: identifiers(&body[offset + 3..]),
+                });
             }
             return match body.last() {
                 Some(TokenTree::Group(group)) if group.delimiter() == Delimiter::Brace => {
-                    Shape::Items(group.stream())
+                    Shape::Items {
+                        name: word,
+                        body: group.stream(),
+                    }
                 }
-                _ => Shape::Item(Kind::Attached(identifiers(body))),
+                _ => Shape::Item(Kind::Unnamed(identifiers(body))),
             };
         }
 
@@ -788,7 +901,7 @@ fn classify(tokens: &[TokenTree]) -> Shape {
                     }
                     _ => &body[offset + 1..],
                 };
-                return Shape::Item(Kind::Attached(identifiers(self_type(header))));
+                return Shape::Item(Kind::Implementation(implemented(header)));
             }
             "extern" if matches!(next, Some(TokenTree::Ident(next)) if next == "crate") => {
                 return Shape::Item(Kind::Other);
@@ -805,33 +918,43 @@ fn classify(tokens: &[TokenTree]) -> Shape {
         }
     }
 
-    Shape::Item(Kind::Attached(identifiers(body)))
+    Shape::Item(Kind::Unnamed(identifiers(body)))
 }
 
-/// The self type of the implementation whose header (past `impl`) is `header`: the tokens after
-/// its `for` when it implements a trait, after its generic parameters otherwise, up to its
-/// `where` clause. An implementation is reached with the type it implements, not with the
-/// trait: reaching a trait reaches its definition, not every type that implements it.
-fn self_type(header: &[TokenTree]) -> &[TokenTree] {
-    // Past the generic parameters `<..>`, whose angle brackets are punctuation, not groups.
+/// The names the implementation whose header (past `impl`) is `header` is reached with: the
+/// identifiers of its self type (the tokens after its `for` when it implements a trait, after its
+/// generic parameters otherwise, up to its `where` clause), so an implementation of a trait is
+/// reached with its type, not with the trait. A blanket implementation, whose self type is one of
+/// its own generic parameters (`impl<T: Bound> Trait for T`, `impl<T> Trait for &T`), implements
+/// the trait for every type that meets its bounds, so it is reached with every name of its
+/// header past the parameter list: the trait, the bounds and the `where` clause.
+fn implemented(header: &[TokenTree]) -> BTreeSet<String> {
+    // The generic parameters `<..>`, whose angle brackets are punctuation, not groups: each
+    // parameter's name is the identifier that opens it, after `<` or a `,` at depth one.
+    let mut parameters = BTreeSet::new();
     let mut start = 0;
     if matches!(header.first(), Some(TokenTree::Punct(open)) if open.as_char() == '<') {
         let mut depth = 0_usize;
         for (at, token) in header.iter().enumerate() {
-            if let TokenTree::Punct(punct) = token {
-                match punct.as_char() {
-                    '<' => depth += 1,
-                    '>' if at > 0
+            match token {
+                TokenTree::Punct(punct) if punct.as_char() == '<' => depth += 1,
+                TokenTree::Punct(punct)
+                    if punct.as_char() == '>'
                         && !matches!(&header[at - 1], TokenTree::Punct(arrow) if arrow.as_char() == '-') =>
-                    {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            start = at + 1;
-                            break;
-                        }
+                {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        start = at + 1;
+                        break;
                     }
-                    _ => {}
                 }
+                TokenTree::Ident(name)
+                    if depth == 1
+                        && matches!(&header[at - 1], TokenTree::Punct(opens) if opens.as_char() == '<' || opens.as_char() == ',') =>
+                {
+                    parameters.insert(name.to_string());
+                }
+                _ => {}
             }
         }
     }
@@ -841,14 +964,22 @@ fn self_type(header: &[TokenTree]) -> &[TokenTree] {
         .iter()
         .position(|token| matches!(token, TokenTree::Ident(word) if word == "where"))
         .unwrap_or(header.len());
-    let header = &header[..end];
-
-    match header
+    let self_type = match header[..end]
         .iter()
         .rposition(|token| matches!(token, TokenTree::Ident(word) if word == "for"))
     {
-        Some(at) => &header[at + 1..],
-        None => header,
+        Some(at) => &header[at + 1..end],
+        None => &header[..end],
+    };
+
+    let names = identifiers(self_type);
+    if names
+        .iter()
+        .all(|name| parameters.contains(name) || name == "mut")
+    {
+        identifiers(header)
+    } else {
+        names
     }
 }
 
