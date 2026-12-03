@@ -4,7 +4,7 @@
 // zero-barrier Lamport NVSwitch publish & RMSNorm epilogue for Qwen3.6-35B-A3B TP4 (`tokens <= 128`).
 //
 // Algebraic identity (post-attention / post-GDN TP4 residual + centred RMSNorm + MoE input):
-//   Unfused Wave 2H (3 launches/layer):
+//   Unfused (3 launches/layer):
 //     1. out_r      = z_r @ W_out_r^T                            [T, 2048] BF16 (direct publish)
 //     2. h1, x_norm = all_reduce_add_rms_norm(out_r, h0, w_norm) [T, 2048] BF16
 //     3. combined   = x_norm @ W_fused_in^T                      [T,  520] BF16
