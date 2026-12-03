@@ -722,12 +722,14 @@ mod tests {
         );
     }
 
-    /// A sysroot whose compile environment an interrupted sync left: the distribution `pkg`'s
-    /// metadata is in place, and of the files its `RECORD` states, `pkg/kernels.py` is not there
-    /// and its `INSTALLER` is not written. `uv` stands in for uv at the process boundary: a sync
-    /// changes nothing over a distribution whose metadata is in place, as uv's does, and a sync
-    /// that names `pkg` to install again writes its files when `reinstalls` holds.
-    fn interrupted(root: &Path, reinstalls: bool) -> (PathBuf, PathBuf) {
+    /// A sysroot whose compile environment holds the distribution `pkg` without all its files:
+    /// its metadata is in place, and of the files its `RECORD` states, `pkg/kernels.py` is not
+    /// there; its `INSTALLER` is written when `installer` holds (a whole install whose file was
+    /// removed since) and not otherwise (an install a killed sync left). `uv` stands in for uv at
+    /// the process boundary: a sync changes nothing over a distribution whose metadata is in
+    /// place, as uv's does, and a sync that names `pkg` to install again writes its files when
+    /// `reinstalls` holds.
+    fn partial(root: &Path, installer: bool, reinstalls: bool) -> (PathBuf, PathBuf) {
         let sysroot = root.join("sysroot");
         let project = sysroot.join(PROJECT);
         let site_packages = project.join(".venv/lib/python3.12/site-packages");
@@ -747,6 +749,9 @@ mod tests {
         )
         .unwrap();
         std::fs::write(site_packages.join("pkg/__init__.py"), "init\n").unwrap();
+        if installer {
+            std::fs::write(dist_info.join("INSTALLER"), "uv\n").unwrap();
+        }
 
         let install = if reinstalls {
             format!(
@@ -770,12 +775,10 @@ mod tests {
         (sysroot, uv)
     }
 
-    #[test]
-    fn a_distribution_an_interrupted_sync_left_without_its_files_is_installed_again() {
-        let root = tempfile::tempdir().unwrap();
-        let (sysroot, uv) = interrupted(root.path(), true);
-
-        Environment::sync_with(&sysroot, &uv).unwrap();
+    /// Syncs the environment of `sysroot` with the stand-in `uv` and asserts that `pkg` holds
+    /// its files again and that the project's lock is recorded.
+    fn assert_made_whole(sysroot: &Path, uv: &Path) {
+        Environment::sync_with(sysroot, uv).unwrap();
 
         let project = sysroot.join(PROJECT);
         let kernels = project.join(".venv/lib/python3.12/site-packages/pkg/kernels.py");
@@ -786,14 +789,30 @@ mod tests {
     }
 
     #[test]
-    fn an_environment_that_stays_incomplete_records_no_lock_and_is_refused() {
+    fn a_distribution_an_interrupted_sync_left_without_its_files_is_installed_again() {
         let root = tempfile::tempdir().unwrap();
-        let (sysroot, uv) = interrupted(root.path(), false);
+        let (sysroot, uv) = partial(root.path(), false, true);
+        assert_made_whole(&sysroot, &uv);
+    }
 
-        let error = Environment::sync_with(&sysroot, &uv).unwrap_err();
+    #[test]
+    fn a_distribution_missing_a_path_its_record_lists_is_installed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (sysroot, uv) = partial(root.path(), true, true);
+        assert_made_whole(&sysroot, &uv);
+    }
 
-        assert!(error.to_string().contains("pkg"), "{error}");
-        let record = sysroot.join(PROJECT).join(".venv").join(COMPLETE_LOCK);
-        assert!(!record.exists());
+    #[test]
+    fn an_environment_that_stays_incomplete_records_no_lock_and_is_refused() {
+        for installer in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let (sysroot, uv) = partial(root.path(), installer, false);
+
+            let error = Environment::sync_with(&sysroot, &uv).unwrap_err();
+
+            assert!(error.to_string().contains("pkg"), "{error}");
+            let record = sysroot.join(PROJECT).join(".venv").join(COMPLETE_LOCK);
+            assert!(!record.exists());
+        }
     }
 }
