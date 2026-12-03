@@ -200,7 +200,7 @@ The trusted computing base is therefore the core (verified), the generated proxi
 
 Each result below was measured by a fixed protocol, stated before its runs; figures are medians of the stated repetitions with their minimum and maximum in brackets. All serving measurements use Qwen3.6-35B-A3B in BF16 on GB200 GPUs, run serially under the measurement host's lock.
 
-### E1: which defects the rules stop
+### Which defects the rules stop
 
 Protocol: every defect of an audit of EvoServe's base (17 defects) and every KV-cache defect KVGuard collected from the patch histories of vLLM and SGLang (29 defects) [KVGuard] is written as the plugin or base code that commits it against EvoServe's interfaces, and its outcome on the serving path is counted as a compile error, a ledger refusal, an act inside the trusted base, or pending on a named interface (`tests/ownership/defects.toml`, run by `tools/ownership/e1.sh`). The compile-fail doctests run with their error codes checked, which rustdoc does only with `RUSTC_BOOTSTRAP=1`. All 46 ran on commit `2b3143c88`, none failed or unclassified.
 
@@ -213,7 +213,7 @@ Protocol: every defect of an audit of EvoServe's base (17 defects) and every KV-
 
 On the baseline tree `caef3cf93`, 37 of the 46 took effect silently, 2 were refused after their effect and 7 before it. At `2b3143c88`, 9 (20 %) are stopped before their effect by the compile-time or ledger layer: a refused commit carried out does not compile (E0451, E0382), one defect is refused by the handle tables and seven by the buffer pool. The 21 acts inside the trusted base are in GPU kernel bodies and graph replay (7), the engine's copies, runner, stream order and table writer (5), the daemon (6), the transfer backends, the Storage Server and the toolchain (one each), which by design lie outside what types and the tables can see. For nine of the 16 pending defects the `Serving` machine builds the stop (six do not compile against it, three are refused), and they are pending because the engine does not drive it ([Coverage](#coverage)); with it on the path the count would be 18 (39 %). The other seven wait for interfaces that carry the end of a cross-host copy as a consumed token, a prefill/decode import or a host-tier load as inputs of the serving machine, device tables written only from the core's outputs, an isolation key in the core's block names, and launches that carry the fragments of the pages they read.
 
-### E2: what the checks cost
+### What the checks cost
 
 Protocol `tools/cases/cost/protocol.md`: one GB200, a closed loop of `c` streams, 1024 prompt and 1024 output tokens per request, greedy, prefix cache off, no speculative decoding, 256 running requests, 8192-token chunks, decode graphs to 256 rows; three repetitions per system in rotated order. Every point of all nine runs was valid. EvoServe was measured at commit `82d0fa862`.
 
@@ -236,7 +236,7 @@ The per-call judgement dominates the checks and grows faster than linearly with 
 
 A distinct run (protocol §11.5, commit `ab7d2b056`) bounds EvoServe's forward batch by the case's 256 running requests, as vLLM's and SGLang's decode batches are bounded: 319.1, 2031, 6101 and 11741 tok/s at c=1, 16, 64 and 256, with TPOT p50 20.6 ms at c=256. There the checks take 1.92 ms of a 20.45 ms step (9.3 %), and the derived upper bound without checks is 12938 tok/s.
 
-### E3: hot updates under load
+### Hot updates under load
 
 Protocol `tools/cases/updates/protocol.md`: 64 closed-loop streams of 512-token prompts and 256 generated tokens on one GB200, 20 cycles per point, every update applied by running `evoserve serve <package>` again; measured at commit `d0d773cfc`. The client gap is the longest time no stream received a token within the update's window.
 
@@ -249,7 +249,7 @@ Protocol `tools/cases/updates/protocol.md`: 64 closed-loop streams of 512-token 
 
 Nothing was lost: 10,174 and 11,776 requests completed with no token lost or duplicated, and every update ended as stated. Every request of the kernel point agrees with the no-update controls by the near-tie rule, and 9 of 10,174 of the schedule point do not. Replacing the schedule adds no measurable client time above a step's 8–12 ms between deliveries, the floor this load resolves, against which Theseus's median pause of 385 µs [Theseus] and Bento's 15 ms [Bento] lie below and near; a kernel's switch costs about one step in the median.
 
-### E4: composed schedules
+### Composed schedules
 
 Protocol `tools/cases/composition/protocol.md`: two GB200 of one host, one replica each, two tenants under open-loop Poisson arrivals at 0.35 and 0.70 of the single schedule's measured capacity (14.0 and 28.0 requests per second), 2,400 requests per point, three repetitions in rotated order. `hierarchical` divides the replicas by role (prefill on one, decode on the other) or by tenant, each child an `arrival`, against one `arrival` deciding everything.
 
@@ -260,7 +260,7 @@ Protocol `tools/cases/composition/protocol.md`: two GB200 of one host, one repli
 
 Composition is conflict-free by construction and in measurement; the quality of its decisions depends on whether the division fits the load.
 
-### E5: faults
+### Faults
 
 Protocol `tools/cases/faults/protocol.md`: a closed loop of 64 greedy streams; faults injected only through legitimate mechanisms, plugin packages served by program update that trap, exhaust their fuel, pass their 5 s deadline, stall, or panic in the chat endpoint, and SIGKILL of a second host's Transfer Server, engine or daemon. Each point runs from a fresh start against a fault-free control; `evoserve` was measured at commit `97c973eb8`.
 
@@ -280,11 +280,11 @@ All 43 plugin-fault cycles converged and their plugins faulted, and the base fel
 
 At the measured commit, losing a node's daemon failed that node's in-flight requests instead of continuing them, and the leader kept exporting the lost replica's last gauges. The daemon routes a lost replica's continuation over the replicas still serving and retires an ended engine's series ([Failure handling](architecture.md#failure-handling)); the remote-daemon point has not been measured on that code.
 
-### E6: memory allocation by plugin
+### Memory allocation by plugin
 
 The allocator packages (`packages/allocators/slab`, `packages/allocators/bands`) are compared with SGLang's unified memory on the shifting workload: six phases of 300 requests alternating long-document-heavy and short-chat-heavy, with nothing cleared between phases. Replaying the workload on CPU over four seeds, under the same step rules SGLang's own allocator was replayed by, against the arena SGLang sizes for one GPU (8,523,776,000 bytes), `slab` matches SGLang's steps and concurrency within 0.5 % with 13–40 % fewer preemptions and 63–70 % fewer bytes copied to make room, and the core refuses no offset (`tests/crates/testkit/tests/arena`, which reproduces the published measures). The end-to-end comparison on a GB200 is fixed by `tools/cases/memory-shifting/protocol.md` and has not been reported.
 
-### E7: what verification costs
+### What verification costs
 
 Measured with Verus's `line_count` tool and `tools/verification/scripts/verus_core.sh` at commit `fab48bda6`: the core has 32,919 lines of executable verified code and 73,823 lines of specification and proof (a ratio of 2.23 : 1, against 3.32 : 1 for Atmosphere and 5.1 : 1 for the Verus systems of SOSP 2024 [Atmosphere, Verus-SOSP24]), and the whole crate verifies in 238–278 s on a shared 144-core host. Of the system's 399,876 lines, 337,129 (84 %) are trusted: the core (27 % verified inside `verus!`, 1 % outside), the generated proxies (342 lines), the backend crates (46 %) and the GPU kernel sources (10 %); plugins, interfaces and other crates are the remaining 16 %. wasmtime adds 245,160 lines of trusted external code. The current count of the core's verified obligations is published in the [verification README](../tools/verification/README.md).
 
@@ -298,7 +298,7 @@ Measured with Verus's `line_count` tool and `tools/verification/scripts/verus_co
 
 **How resources cross a boundary.** EvoServe lends shared and exclusive access instead of transferring or copying, and restricts exclusive loans to private, uncommitted resources whose content counts only after commit. The cost is a two-phase write and commit; the gain is that KV data, which reaches gigabytes, is never copied to cross a boundary.
 
-**How decisions are lent.** Lending candidates makes ill-formed answers unwritable and reduces the boundary check to valid, distinct positions. A plugin can only choose among the candidates it is given, so a new kind of action requires extending the interface; decisions are synchronous; and the candidate set, whose size is the number of running and waiting requests, is materialised and encoded at the boundary for every decision, which E2 and E4 measure.
+**How decisions are lent.** Lending candidates makes ill-formed answers unwritable and reduces the boundary check to valid, distinct positions. A plugin can only choose among the candidates it is given, so a new kind of action requires extending the interface; decisions are synchronous; and the candidate set, whose size is the number of running and waiting requests, is materialised and encoded at the boundary for every decision, which [What the checks cost](#what-the-checks-cost) and [Composed schedules](#composed-schedules) measure.
 
 **Sharing across asynchronous time.** Stamping device readers by step costs one operation per step but holds a page until the whole step has ended, so freed memory waits for up to `queue_depth` steps; long-lived sharing is counted by references.
 
