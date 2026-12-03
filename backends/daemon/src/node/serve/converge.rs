@@ -553,27 +553,29 @@ impl Node {
         held: Option<&CancellationToken>,
     ) -> Result<Followed, ChangeError> {
         let mut switched = None;
-        // What the update reported when it committed. The change converges only once the
-        // update ended (`Updater::in_flight` reads none of it): its committed phase still runs
-        // the cleanup that retires what the update replaced, and the daemon refuses an exec
-        // until it ended, so the change's reply and the daemon's next change agree on its end.
-        let mut committed: Option<Followed> = None;
         loop {
             phases.borrow_and_update();
-            match (leader.update_phase(id), committed.take()) {
-                (None, Some(followed)) => return Ok(followed),
-                (Some(Phase::Committed), Some(followed)) => committed = Some(followed),
-                (Some(Phase::Committed), None) => {
+            match leader.update_phase(id) {
+                Some(Phase::Committed) => {
                     let status = leader.update_status().filter(|update| update.update == id);
-                    committed = Some(Followed {
+                    let followed = Followed {
                         program: status.as_ref().is_some_and(|update| {
                             update.change == proto::admin::ChangeForm::Program
                         }),
                         switched,
                         opens: status.map_or(0, |update| update.opens),
-                    });
+                    };
+                    // The change converges only once the update ended: its committed phase
+                    // still runs the cleanup that retires what it replaced, and the daemon
+                    // refuses an exec until it ended, so the change's reply and the daemon's
+                    // next change agree on its end. A committed update is not rolled back, so
+                    // the command's end no longer interrupts the wait.
+                    return match leader.updater().settled(id).await {
+                        Some(Phase::Committed) => Ok(followed),
+                        _ => Err(ChangeError::new("the updater ended before the update did")),
+                    };
                 }
-                (Some(Phase::RolledBack | Phase::Abandoned) | None, _) => {
+                Some(Phase::RolledBack | Phase::Abandoned) | None => {
                     let reason = leader
                         .update_status()
                         .and_then(|update| update.failure)
@@ -583,18 +585,15 @@ impl Node {
                         );
                     return Err(ChangeError::new(reason));
                 }
-                (Some(Phase::Preparing), _) => {}
+                Some(Phase::Preparing) => {}
                 // The switch begins the update's serving of its generation: the first phase seen
                 // past the preparation marks it.
-                (Some(Phase::Switching | Phase::Trial), _) => {
+                Some(Phase::Switching | Phase::Trial) => {
                     switched.get_or_insert_with(Instant::now);
                 }
             }
-            // A committed update is not rolled back: an interruption of its cleanup leaves it
-            // to end.
-            let interruptible = held.filter(|_| committed.is_none());
             let interrupted = async {
-                match interruptible {
+                match held {
                     Some(held) => held.cancelled().await,
                     None => std::future::pending().await,
                 }

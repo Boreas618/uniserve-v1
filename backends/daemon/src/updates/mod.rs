@@ -1122,6 +1122,28 @@ impl Updater {
         }
     }
 
+    /// How update `number` ended, once it ended and left the updater's flight: a committed
+    /// update once the continuation and the cleanup of its committed phase ended too, which
+    /// release what it kept, as a change that follows it converges then. `None` for a number the
+    /// updater never ran an update of, or once the updater ended.
+    pub(crate) async fn settled(&self, number: u64) -> Option<Phase> {
+        let mut phases = self.phase.subscribe();
+        loop {
+            // The update in flight is read before the phase: an update that ends between the two
+            // reads is seen still in flight, and its end changes `phases`, which wakes the wait.
+            let flying = phases
+                .borrow_and_update()
+                .is_some_and(|(flying, _)| flying == number);
+            match self.phase_of(number)? {
+                ended @ (Phase::Committed | Phase::RolledBack | Phase::Abandoned) if !flying => {
+                    return Some(ended);
+                }
+                _ => {}
+            }
+            phases.changed().await.ok()?;
+        }
+    }
+
     /// How update `number` ended, once it committed, rolled back or was abandoned: `Committed`
     /// as soon as it commits, while the effects that release what it kept may still be in
     /// flight. `None` for a number the updater never ran an update of, or once the updater

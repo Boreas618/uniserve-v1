@@ -1564,6 +1564,31 @@ fn a_change_waits_for_a_committed_update_in_flight_to_end() {
     assert!(matches!(waiting.now_or_never(), Some(Ok(()))));
 }
 
+/// A committed epoch update is settled, and the change that follows it converges, only once
+/// the update left the updater's flight: the effects of its committed phase, which release what
+/// the previous epoch kept, ended.
+#[test]
+fn a_committed_update_is_settled_once_it_left_the_flight() {
+    use futures::FutureExt as _;
+
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.epoch(1, PreviousEpoch::Parked, LONG);
+    deployment.apply(update);
+    let mut settled = Box::pin(deployment.updater.settled(1));
+    assert!((&mut settled).now_or_never().is_none(), "settled on trial");
+
+    deployment.updater.commit().expect("an update is on trial");
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Committed)));
+    assert!(
+        (&mut settled).now_or_never().is_none(),
+        "settled while its committed phase is in flight"
+    );
+
+    deployment.engines.run(&deployment.updater, BUILD);
+    assert_eq!(deployment.updater.in_flight(), None);
+    assert_eq!(settled.now_or_never(), Some(Some(Phase::Committed)));
+}
+
 /// A change an epoch update carries renames the deployment once the update commits: the name
 /// stays the serving one while the update prepares and is on trial, and an update that rolls
 /// back leaves it.
