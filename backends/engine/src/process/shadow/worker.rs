@@ -25,12 +25,12 @@ use crate::package::PackageModel;
 use crate::process::binding::Target;
 use crate::process::generation::same_modules;
 use crate::process::ranks::{
-    Backing, Keys, Loaded, Meeting, ModelRunner, Resolve, is_symmetric_tp, load_model_weights,
-    load_ranks, open_shadow_ranks,
+    Backing, Keys, Loaded, Meeting, ModelRunner, Resolve, load_model_weights, load_ranks,
+    open_shadow_ranks,
 };
 use crate::runner::Forward;
 use crate::runner::buckets::{Bucket, Buckets};
-use crate::runner::step::{ShadowProfile, StepRunner};
+use crate::runner::step::StepRunner;
 
 use super::judge::{OperatorCheck, ProbeMetrics, agreement, judge};
 use super::probes::{
@@ -70,106 +70,9 @@ struct ShadowRank {
     keys: Keys,
     /// Whether the difference kernels of the layouts the probe steps write are loaded.
     differences: bool,
-    /// Whether this rank's worker-group communicator holds symmetric buffer support, checked before
-    /// adopting another symmetric TP rank's profile pass.
-    symmetric: bool,
     /// The baseline's outputs; `None` for a rank that computes no logits (a pipeline stage
     /// before the last, a dedicated expert rank).
     baseline: Option<SuiteOutputs>,
-}
-
-/// The probe profile of a candidate, gathered across the ranks of a symmetric tensor-parallel
-/// group ([`Session::remodeled`]): every rank of such a group launches the same kernels and
-/// reaches the same bytes on every probe bucket, so each rank profiles a share of the buckets
-/// ([`ProfileGather::share`]) and every rank takes the union of the shares
-/// ([`ProfileGather::gathered`]). A rank that ends before it contributed, failed or panicking,
-/// contributes its failure ([`Contribution`]), so no rank waits for a share that never comes.
-struct ProfileGather {
-    /// Each rank's share as it contributed it, in rank order; `None` until it did.
-    shares: Mutex<Vec<Option<std::result::Result<(ShadowProfile, Keys), String>>>>,
-    contributed: Condvar,
-}
-
-impl ProfileGather {
-    fn new(ranks: usize) -> Self {
-        Self {
-            shares: Mutex::new(vec![None; ranks]),
-            contributed: Condvar::new(),
-        }
-    }
-
-    /// The probe buckets of `buckets` rank `index` profiles: every `ranks`-th from its index on,
-    /// so the shares split the buckets' profile across the ranks and together cover them.
-    fn share(buckets: &[Bucket], (index, ranks): (usize, usize)) -> Vec<Bucket> {
-        buckets
-            .iter()
-            .skip(index)
-            .step_by(ranks.max(1))
-            .cloned()
-            .collect()
-    }
-
-    /// Waits until every rank contributed, and returns the union of their shares: every
-    /// bucket's launch table and every key of either, and the furthest bytes any reached.
-    ///
-    /// # Errors
-    ///
-    /// The first rank's failure, in rank order, when a rank failed.
-    fn gathered(&self) -> std::result::Result<(ShadowProfile, Keys), String> {
-        let shares = service::lock(&self.shares);
-        let shares = self
-            .contributed
-            .wait_while(shares, |shares| shares.iter().any(Option::is_none))
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut gathered: Option<(ShadowProfile, Keys)> = None;
-        for share in shares.iter().flatten() {
-            let (profile, keys) = share.clone()?;
-            gathered = Some(match gathered {
-                None => (profile, keys),
-                Some((joined, mut joined_keys)) => {
-                    joined_keys.extend(keys);
-                    (joined.join(profile), joined_keys)
-                }
-            });
-        }
-        gathered.ok_or_else(|| "no rank profiled the candidate".to_owned())
-    }
-}
-
-/// Rank `index`'s contribution to a [`ProfileGather`]: what [`Contribution::give`] gives, or,
-/// when the rank ends before it gave anything, its failure.
-struct Contribution<'gather> {
-    gather: &'gather ProfileGather,
-    index: usize,
-    given: bool,
-}
-
-impl<'gather> Contribution<'gather> {
-    fn new(gather: &'gather ProfileGather, index: usize) -> Self {
-        Self {
-            gather,
-            index,
-            given: false,
-        }
-    }
-
-    /// Contributes the rank's share, or why it has none, and wakes the ranks waiting for it.
-    fn give(&mut self, share: std::result::Result<(ShadowProfile, Keys), String>) {
-        service::lock(&self.gather.shares)[self.index] = Some(share);
-        self.given = true;
-        self.gather.contributed.notify_all();
-    }
-}
-
-impl Drop for Contribution<'_> {
-    fn drop(&mut self) {
-        if !self.given {
-            let index = self.index;
-            self.give(Err(format!(
-                "shadow rank {index} failed before it profiled its share of the probe buckets"
-            )));
-        }
-    }
 }
 
 /// Combines per-rank preparation results in rank order, escalating to `poisoned: true` if any rank
@@ -197,20 +100,21 @@ pub(super) fn collect_rank_results<T>(
     }
 }
 
-/// [`Session::remodeled`] on rank `index` of `ranks`: opens the candidate's model once on the
-/// rank's device over the serving weights ([`open_candidate`]), profiles the rank's share of
-/// the probe buckets with it, or every bucket when the ranks profile alone (`gather` is
-/// `None`), compiles and loads the modules the candidate launches that the rank lacks, and
-/// makes the runner over the model.
+/// [`Session::remodeled`] on rank `index`: opens the candidate's model once on the rank's
+/// device over the serving weights ([`open_candidate`]), profiles every probe bucket with it,
+/// compiles and loads the modules the candidate launches that the rank lacks, and makes the
+/// runner over the model.
+///
+/// Every rank profiles every bucket itself: a rank's launches are keyed by modules built for
+/// that rank (a kernel that publishes into its peers' symmetric buffers is one), so the keys and
+/// launch tables of one rank's profile are not another's.
 fn remodel_rank(
     compiler: &crate::modules::kernels::Compiler,
-    (buckets, gather): (&[Bucket], Option<&ProfileGather>),
-    (rank, index, ranks): (&ShadowRank, usize, usize),
+    buckets: &[Bucket],
+    (rank, index): (&ShadowRank, usize),
     generation: u64,
     (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
 ) -> std::result::Result<Candidate, Failure> {
-    // A rank that fails before it profiled still contributes, so the other ranks end too.
-    let mut contribution = gather.map(|gather| Contribution::new(gather, index));
     let began = Instant::now();
     let target = target(&rank.model_runner, stated);
     let aimed = rank
@@ -230,30 +134,11 @@ fn remodel_rank(
     let unserved =
         Arc::new(crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)));
     let width = stated.num_draft_tokens.saturating_add(1);
-    let shared;
-    let profiled_buckets = match gather {
-        Some(_) => {
-            shared = ProfileGather::share(buckets, (index, ranks));
-            &shared[..]
-        }
-        None => buckets,
-    };
-    let profiled = rank
+    let profile = rank
         .runner
-        .profile_shadow_model(&opened.model, &unserved, profiled_buckets, width)
-        .map(|profile| {
-            let keys = profile.keys.clone();
-            (profile, keys)
-        })
-        .map_err(|error| format!("profiling the candidate: {error}"));
-    let (profile, mut keys) = match contribution.as_mut().zip(gather) {
-        Some((contribution, gather)) => {
-            contribution.give(profiled);
-            gather.gathered()
-        }
-        None => profiled,
-    }
-    .map_err(Failure::clean)?;
+        .profile_shadow_model(&opened.model, &unserved, buckets, width)
+        .map_err(|error| Failure::clean(format!("profiling the candidate: {error}")))?;
+    let mut keys = profile.keys.clone();
     keys.extend(opened.keys);
     let profiled_at = began.elapsed();
 
@@ -310,7 +195,7 @@ fn remodel_rank(
         generation,
         rank = index,
         opens = opened.opens,
-        profiled_buckets = profiled_buckets.len(),
+        profiled_buckets = buckets.len(),
         open_ms = opened_at.as_millis() as u64,
         profile_ms = (profiled_at - opened_at).as_millis() as u64,
         compile_ms = (compiled_at - profiled_at).as_millis() as u64,
@@ -953,10 +838,6 @@ impl Session {
                 .context("a shadow rank serves no device")?;
             let store = rank.store.context("a shadow rank holds no weight store")?;
             let Loaded::Text(text) = rank.loaded;
-            let symmetric = text
-                .group
-                .as_ref()
-                .is_some_and(|group| group.communicator().symmetric().is_some());
             let runner = text.runner.context("a shadow rank was not opened")?;
             let layout = Arc::clone(service::lock(&text.cache).layout());
             let tables = probe_tables(&layout, &plan.pages)?;
@@ -977,7 +858,6 @@ impl Session {
                 kernels: rank.kernels,
                 keys: rank.keys,
                 differences: false,
-                symmetric,
                 baseline: None,
             });
         }
@@ -1199,11 +1079,9 @@ impl Session {
     }
 
     /// The candidate of other modules `stated` with the kernel sources `sources`, on every rank
-    /// at once: each rank opens the candidate's model once on its device ([`open_candidate`]);
-    /// the ranks of a symmetric tensor-parallel group profile a share of the probe buckets each
-    /// and take the union of the shares ([`ProfileGather`]), and any other rank profiles every
-    /// bucket itself; each rank then compiles (single-flight deduplicated across the ranks) and
-    /// loads what it lacks and makes its runner.
+    /// at once ([`remodel_rank`]): each rank opens the candidate's model once on its device
+    /// ([`open_candidate`]), profiles every probe bucket, compiles (single-flight deduplicated
+    /// across the ranks) and loads what it lacks, and makes its runner.
     fn remodeled(
         &mut self,
         generation: u64,
@@ -1215,16 +1093,6 @@ impl Session {
                 rank.store.release_tables();
             }
         };
-        // A rank whose communicator holds symmetric buffer support launches other kernels than
-        // one whose does not: only ranks that agree on it share their profiles.
-        let symmetric = self.ranks.first().map(|rank| rank.symmetric);
-        let shared = is_symmetric_tp(self.ranks.iter().map(|rank| &rank.model_runner))
-            && self
-                .ranks
-                .iter()
-                .all(|rank| Some(rank.symmetric) == symmetric);
-        let ranks = self.ranks.len();
-        let gather = shared.then(|| ProfileGather::new(ranks));
         let compiler = Arc::clone(&self.compiler);
         let buckets = &self.plan.buckets;
 
@@ -1236,12 +1104,11 @@ impl Session {
                 .enumerate()
                 .map(|(index, rank)| {
                     let compiler = Arc::clone(&compiler);
-                    let gather = gather.as_ref();
                     scope.spawn(move || {
                         remodel_rank(
                             &compiler,
-                            (buckets, gather),
-                            (&*rank, index, ranks),
+                            buckets,
+                            (&*rank, index),
                             generation,
                             (sources, stated),
                         )

@@ -152,21 +152,6 @@ pub struct Profiles {
     input_peak: u64,
 }
 
-impl Profiles {
-    /// These profiles with `other`'s, a share of the same pass's buckets that another instance
-    /// of the runner profiled: every bucket either profiled, the layouts either wrote, and the
-    /// furthest bytes either reached.
-    pub fn join(mut self, other: Profiles) -> Profiles {
-        self.tables.extend(other.tables);
-        self.written_layouts.extend(other.written_layouts);
-        self.shadows.extend(other.shadows);
-        self.inputs.extend(other.inputs);
-        self.peak = self.peak.max(other.peak);
-        self.input_peak = self.input_peak.max(other.input_peak);
-        self
-    }
-}
-
 /// The device's native kernels whose first use ran ([`Graphs::rehearse`]), keyed by the image's
 /// address: a native entry's first use on a device (such as creating its cuBLASLt handle, or
 /// building a trtllm-gen runner) is host work a capture cannot record, and
