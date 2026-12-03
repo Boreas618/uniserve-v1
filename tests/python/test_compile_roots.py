@@ -41,6 +41,21 @@ def test_a_session_publishes_into_its_own_root_and_reads_the_others(
     assert again["compile_config"]["writable_root"] == str(own)
 
 
+def test_a_deployment_stated_again_states_the_same_roots(tmp_path: Path):
+    cache = tmp_path / "modules"
+    cache.mkdir()
+    deployments = _deployments(tmp_path, cache)
+    first = deployments.config("server", {"model": "m"})
+
+    # Another session of the run creates its root after this session's
+    # first deployment: the same deployment stated again (a restart of the
+    # same package) states the same package.
+    (cache / "another-host-2").mkdir()
+    again = deployments.config("server", {"model": "m"})
+
+    assert again == first
+
+
 def test_compile_roots_a_case_states_are_its_own(tmp_path: Path):
     stated = {"compile_config": {"writable_root": str(tmp_path / "shipped")}}
 
