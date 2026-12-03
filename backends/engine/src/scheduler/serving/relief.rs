@@ -758,6 +758,8 @@ impl Scheduler {
             answer,
             // Per arena: its number, the bytes the context needs there, those held, its bytes.
             ?arenas,
+            // The page sizes the allocator's last answer placed nowhere: the class that lacked.
+            unplaced = ?self.allocator.unplaced(),
             published = self.blocks.len(),
             published_held = held_blocks,
             published_unheld = self.blocks.len() - held_blocks,
