@@ -772,6 +772,8 @@ static_assert(offsetof(evoserve_expert_up_call, error) == 160,
 
 namespace {
 
+// The multiprocessors of `device`, read once; `0` when they cannot be read, which the launch
+// refuses: the grids are sized from the device's own count.
 int up_device_sms(int device) {
   static std::atomic<int> cached_sms[kMaxDevices];
   int count = cached_sms[device].load(std::memory_order_acquire);
@@ -784,7 +786,7 @@ int up_device_sms(int device) {
     cached_sms[device].store(attr, std::memory_order_release);
     return attr;
   }
-  return 1;
+  return 0;
 }
 
 template <int TOP, int BLOCK_M>
@@ -3318,6 +3320,9 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
   constexpr bool packed = EVOSERVE_UP_PACKED_SCALES != 0;
   const uint8_t* ws_ptr = static_cast<const uint8_t*>(call->ws_raw_ptr);
   const int sms = up_device_sms(device);
+  if (sms <= 0) {
+    return fail_up(call, "expert_up_native: cannot read the device's multiprocessor count");
+  }
   const int64_t raw_cap_16 = static_cast<int64_t>(2 * sms);
   const unsigned gemm_grid_16 = static_cast<unsigned>(
       (packed || call->grid_blocks < raw_cap_16) ? call->grid_blocks : raw_cap_16);
@@ -3585,6 +3590,8 @@ __device__ __forceinline__ int pick_dn_v3_n_chunk(int live_blocks, int n_tiles_1
 }
 #endif
 
+// The multiprocessors of `device`, read once; `0` when they cannot be read, which the launch
+// refuses: the grids are sized from the device's own count.
 int dn_device_sms(int device) {
   static std::atomic<int> cached_sms[kMaxDevices];
   int count = cached_sms[device].load(std::memory_order_acquire);
@@ -3597,7 +3604,7 @@ int dn_device_sms(int device) {
     cached_sms[device].store(attr, std::memory_order_release);
     return attr;
   }
-  return 1;
+  return 0;
 }
 
 template <int BLOCK_M, int STAGES, int MIN_CTAS>
@@ -4596,7 +4603,7 @@ cudaError_t launch_dn_variant(
 template <int TOP>
 cudaError_t launch_dn_accum_v3(
     DeviceState& state,
-    int device,
+    int sms,
     int kid,
     const evoserve_expert_dn_call* call,
     const CUtensorMap& w_tmap,
@@ -4632,7 +4639,7 @@ cudaError_t launch_dn_accum_v3(
   }
   const int64_t n_elems = call->tokens * call->width;
   const int64_t vec_blocks = ((n_elems + 7) / 8 + 255) / 256;
-  const int64_t max_cast = static_cast<int64_t>(8 * dn_device_sms(device));
+  const int64_t max_cast = static_cast<int64_t>(8 * sms);
   const int64_t cast_blocks =
       (vec_blocks < 1) ? 1 : ((vec_blocks > max_cast) ? max_cast : vec_blocks);
   return launch_pdl(
@@ -4745,10 +4752,15 @@ extern "C" int32_t evoserve_launch(evoserve_expert_dn_call* call, void* raw_stre
     err = (call->block_m == 16)
               ? launch_dn_variant<16, 3, 2>(state, 0, call, w_tmap, w_tail_tmap, a_tmap, stream)
               : launch_dn_variant<32, 4, 1>(state, 1, call, w_tmap, w_tail_tmap, a_tmap, stream);
-  } else if (call->top == 6) {
-    err = launch_dn_accum_v3<6>(state, device, 2, call, w_tmap, w_tail_tmap, a_tmap, stream);
   } else {
-    err = launch_dn_accum_v3<3>(state, device, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
+    // The accumulating modes cast the FP32 sums back on a grid of 8 CTAs per multiprocessor.
+    const int sms = dn_device_sms(device);
+    if (sms <= 0) {
+      return fail_dn(call, "expert_dn_native: cannot read the device's multiprocessor count");
+    }
+    err = (call->top == 6)
+              ? launch_dn_accum_v3<6>(state, sms, 2, call, w_tmap, w_tail_tmap, a_tmap, stream)
+              : launch_dn_accum_v3<3>(state, sms, 3, call, w_tmap, w_tail_tmap, a_tmap, stream);
   }
   if (err != cudaSuccess) {
     return fail_dn(call, cudaGetErrorString(err));

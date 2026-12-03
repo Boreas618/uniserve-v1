@@ -89,6 +89,8 @@ DeviceState& device_state(int device) {
   return states[device];
 }
 
+// The multiprocessors of `device`, read once; `0` when they cannot be read, which the launch
+// refuses: the grids are sized from the device's own count.
 int dn_device_sms(int device) {
   static std::atomic<int> cached_sms[kMaxDevices];
   int count = cached_sms[device].load(std::memory_order_acquire);
@@ -101,7 +103,7 @@ int dn_device_sms(int device) {
     cached_sms[device].store(attr, std::memory_order_release);
     return attr;
   }
-  return 1;
+  return 0;
 }
 
 template <typename KernelFn>
@@ -2812,11 +2814,13 @@ static_assert(
     dn_accum_2sm_lpt_smem_bytes<9, true>() <= 232448u,
     "expert_dn_accum_2sm_lpt_kernel dynamic SMEM must stay <= 232,448 B (1 KiB reserved headroom on sm_100a)");
 
+// Combines the routes' products on a grid of at most 8 CTAs per multiprocessor of the device's
+// `sms`.
 cudaError_t launch_dn_combine(
-    int device, const evoserve_expert_dn_accum_call* call, cudaStream_t stream) {
+    int sms, const evoserve_expert_dn_accum_call* call, cudaStream_t stream) {
   const int64_t quads = call->tokens * (call->width >> 2);
   const int64_t vec_blocks = (quads + 255) / 256;
-  const int64_t max_blocks = static_cast<int64_t>(8 * dn_device_sms(device));
+  const int64_t max_blocks = static_cast<int64_t>(8 * sms);
   const int64_t blocks =
       (vec_blocks < 1) ? 1 : ((vec_blocks > max_blocks) ? max_blocks : vec_blocks);
   return launch_pdl(
@@ -2972,7 +2976,12 @@ extern "C" int32_t evoserve_launch(evoserve_expert_dn_accum_call* call, void* ra
     if (call->width <= 0 || (call->width & 3) != 0 || call->top < 1) {
       return fail_dn_accum(call, "expert_dn_accum_native: combine requires width%4==0, top>=1");
     }
-    const cudaError_t err = launch_dn_combine(device, call, stream);
+    const int sms = dn_device_sms(device);
+    if (sms <= 0) {
+      return fail_dn_accum(
+          call, "expert_dn_accum_native: cannot read the device's multiprocessor count");
+    }
+    const cudaError_t err = launch_dn_combine(sms, call, stream);
     if (err != cudaSuccess) {
       return fail_dn_accum(call, cudaGetErrorString(err));
     }
@@ -3020,6 +3029,10 @@ extern "C" int32_t evoserve_launch(evoserve_expert_dn_accum_call* call, void* ra
   }
   const bool use_tma_ws = ((reinterpret_cast<uintptr_t>(call->ws_raw_ptr) & 15u) == 0u);
   const int sms = dn_device_sms(device);
+  if (sms <= 0) {
+    return fail_dn_accum(
+        call, "expert_dn_accum_native: cannot read the device's multiprocessor count");
+  }
   // Route BS=32/64 and prefill (`tokens > 64`, `width >= 512`, `width % 256 == 0`, `sms >= 2`)
   // to 2SM `tcgen05.cta_group::2` persistent 76-cluster LPT Snake (`nb in {1..4}`, `STAGES = 9`,
   // `4`-slot `s_sfa_tile`, `5`-N-tile strips); keep BS=1..16 (`tokens <= 64`) on 1SM `S3C3`

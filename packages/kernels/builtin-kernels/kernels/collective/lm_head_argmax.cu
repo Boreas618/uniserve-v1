@@ -613,6 +613,9 @@ int refuse(evoserve_lm_head_argmax_call* call, const char* message) {
   return 1;
 }
 
+// The device's multiprocessor count, read once; `0` when it cannot be read, which the launch
+// refuses: the grid is sized to keep every CTA co-resident, which only the device's own count
+// guarantees.
 int cached_sm_count() {
   static std::atomic<int> cached{0};
   int count = cached.load(std::memory_order_relaxed);
@@ -626,17 +629,22 @@ int cached_sm_count() {
     cached.store(count, std::memory_order_relaxed);
     return count;
   }
-  return 64;
+  return 0;
 }
 
+// The grid of a cooperative launch of `kernel` over `valid_cols` columns: as many CTAs as its
+// tiles need, at most as many as the device holds resident at once (its multiprocessors times
+// the kernel's occupancy), which a cooperative launch requires. `0` when the multiprocessor
+// count or the occupancy cannot be read, which the caller refuses.
 template <typename KernelFn>
 int cooperative_local_grid(KernelFn kernel, int valid_cols) {
   const int sms = cached_sm_count();
-  int blocks_per_sm = 1;
-  if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, kLocalThreads, 0) !=
+  int blocks_per_sm = 0;
+  if (sms <= 0 ||
+      cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_sm, kernel, kLocalThreads, 0) !=
           cudaSuccess ||
       blocks_per_sm < 1) {
-    blocks_per_sm = 1;
+    return 0;
   }
   const int total_tiles = (valid_cols + 15) >> 4;
   const int needed = (total_tiles + kLocalWarps - 1) / kLocalWarps;
@@ -648,9 +656,9 @@ int cooperative_local_grid(KernelFn kernel, int valid_cols) {
   return (grid > 0) ? grid : 1;
 }
 
-cudaError_t launch_local(const evoserve_lm_head_argmax_call* call, cudaStream_t stream) {
+// Launches the single-rank kernel cooperatively on `grid` CTAs (`cooperative_local_grid`).
+cudaError_t launch_local(const evoserve_lm_head_argmax_call* call, int grid, cudaStream_t stream) {
   auto kernel = evoserve_lm_head_argmax_local_kernel;
-  const int grid = cooperative_local_grid(kernel, static_cast<int>(call->valid_cols));
   cudaLaunchAttribute attrs[2]{};
   attrs[0].id = cudaLaunchAttributeCooperative;
   attrs[0].val.cooperative = 1;
@@ -754,7 +762,14 @@ int launch_impl(evoserve_lm_head_argmax_call* call, void* stream) {
     if (call->cta_keys == nullptr) {
       return refuse(call, "lm_head_argmax requires cta_keys for single-rank launch");
     }
-    err = launch_local(call, cs);
+    const int grid = cooperative_local_grid(
+        evoserve_lm_head_argmax_local_kernel, static_cast<int>(call->valid_cols));
+    if (grid <= 0) {
+      return refuse(call,
+                    "lm_head_argmax cannot read the device's multiprocessor count or the local "
+                    "kernel's occupancy");
+    }
+    err = launch_local(call, grid, cs);
   } else {
     if (call->unicast == nullptr || call->multicast == nullptr || call->local == nullptr) {
       return refuse(call, "lm_head_argmax requires symmetric buffer pointers for multi-rank");
