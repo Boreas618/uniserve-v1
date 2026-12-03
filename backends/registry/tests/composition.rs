@@ -138,16 +138,16 @@ fn pick(
     };
     let mut schedule = Stub::<dyn evoserve::schedule::Schedule, evoserve::Error>::new(&mut call);
     let batches = Brand::new(|brand| {
-        let batches = schedule.pick(brand.lend(views), brand.lend(groups), budget);
+        let batches = schedule.pick(brand.lease(views), brand.lease(groups), budget);
         batches
             .into_iter()
             .map(|batch| {
                 let work = batch
                     .work
                     .into_iter()
-                    .map(|work| (requests[brand.index(work.request)].0, work.tokens.get()))
+                    .map(|work| (requests[brand.integer(work.request)].0, work.tokens.get()))
                     .collect();
-                (brand.index(batch.group), work)
+                (brand.integer(batch.group), work)
             })
             .collect()
     });

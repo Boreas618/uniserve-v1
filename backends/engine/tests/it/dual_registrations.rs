@@ -218,7 +218,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     });
 
     // Step 1: prefill all 5 prompt tokens -> emit token 1000.
-    sched.decide(|requests, groups| first(requests, groups, 5));
+    sched.dispatch(|requests, groups| first(requests, groups, 5));
     let Some(SchedOutput::Launch(launch)) = sched.next() else {
         panic!("expected the launch of step 1");
     };
@@ -269,7 +269,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         request: 1,
         pending: 4,
     });
-    sched.decide(|requests, groups| first(requests, groups, 4));
+    sched.dispatch(|requests, groups| first(requests, groups, 4));
     let Some(SchedOutput::Launch(launch)) = sched.next() else {
         panic!("expected the launch of step 2");
     };

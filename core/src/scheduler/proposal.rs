@@ -6,7 +6,7 @@ use super::*;
 
 verus! {
 
-/// The answers the step's decision accepts ([`Scheduler::judge`]): the answer is valid
+/// The answers the step's decision accepts ([`Scheduler::dry_run`]): the answer is valid
 /// (`Scheduler::spec_batches_valid`), and every request it names is one the decision lends
 /// (`Scheduler::spec_ready`). The decision lends every group with room, which validity already
 /// states of each batch.
@@ -204,8 +204,6 @@ pub(super) proof fn lemma_proposed(
     }
 }
 
-// NAME-PENDING: `Refusal` — the refusals of CSP's failures model (Hoare, *Communicating
-// Sequential Processes*, 1985): what a process offered a piece of work does not accept.
 /// Why the scheduler does not accept one more piece of work of a [`Proposal`]
 /// ([`Scheduler::accepts`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -224,15 +222,13 @@ pub enum Refusal {
     Fault(Fault),
 }
 
-// NAME-PENDING: `Proposal` — Paxos's proposal (Lamport, "Paxos Made Simple", 2001): a value put
-// to the acceptor, which accepts or refuses it.
 /// A step's answer formed one piece of work at a time, with the totals and the set of requests
 /// it names kept beside its batches, so that [`Scheduler::accepts`] judges one more piece of work
 /// in time independent of the step's size and of the number of requests the scheduler holds.
 ///
 /// Its batches are an answer of the step's decision only once the decision accepts them
-/// ([`Scheduler::judge`], [`Scheduler::decide`]): a proposal holds what was proposed, whatever the
-/// scheduler accepted of it.
+/// ([`Scheduler::dry_run`], [`Scheduler::dispatch`]): a proposal holds what was proposed, whatever
+/// the scheduler accepted of it.
 #[derive(Debug)]
 pub struct Proposal {
     /// One batch per group, in the order the groups were first proposed; a group's work in the
@@ -399,13 +395,12 @@ impl Proposal {
 }
 
 impl Scheduler {
-    // NAME-PENDING: `Scheduler::accepts` — the acceptor's accept of Paxos (Lamport 2001).
     /// Whether the step's decision accepts the answer `proposal` holds with `work` added on
     /// `group` (`spec_proposed`), changing nothing, in time logarithmic in the requests the
     /// scheduler holds and linear only in the groups the proposal names.
     ///
     /// Relative to the proposal: when the decision accepts the proposal as it stands, the answer
-    /// is exactly whether it accepts the proposal with the work added ([`Scheduler::judge`] of
+    /// is exactly whether it accepts the proposal with the work added ([`Scheduler::dry_run`] of
     /// that answer); a refusal is a refusal whatever the proposal holds. The refusals are judged
     /// in the order `judge` meets them: the group, the request, the token count, then `Pinned`,
     /// `BeyondPending` and `BeyondBudget`.

@@ -139,7 +139,7 @@ fn replay_probing(run: &Run, max_tokens: u32) {
             Action::Tick(now) => s.take(Input::Tick { now: *now }),
             Action::Answer(batches) | Action::PickRefused(batches) => {
                 let mut lent = true;
-                s.decide(|requests, groups| picks(requests, groups, batches, &mut lent));
+                s.dispatch(|requests, groups| picks(requests, groups, batches, &mut lent));
             }
             Action::Finish(step, group) | Action::FinishStale(step, group) => {
                 s.take(recorded::finished(*step, *group));

@@ -192,7 +192,7 @@ fn names(taken: Option<(u8, u32, u32)>, class: u8, at: u32) -> bool {
 }
 
 /// A completion as the scheduler applies it: the number and request it responds (number 0 and
-/// no request for one the pool wrote of its own: `Ask`, `Move`, `Freed`), and the completion.
+/// no request for one the pool wrote of its own: `Upcall`, `Move`, `Freed`), and the completion.
 pub(super) type Response = (runtime::RequestId, Option<runtime::Request>, Completion);
 
 impl Pair {
@@ -688,7 +688,7 @@ impl Pair {
     /// Processed in two passes so every returned stamped request lands in `self.held` before the
     /// `following` chains are re-enqueued, and any ready `Request::Grow` items released across
     /// owners of the same `(group, stamp)` are coalesced back into ring-sized batched `Grow`
-    /// requests (preventing `K` serial allocator `Ask`/`Answer` roundtrips when `submit_grows`
+    /// requests (preventing `K` serial allocator `Upcall`/`Reply` roundtrips when `submit_grows`
     /// queued individual post-stamp `Grow`s behind commits or releases).
     pub(super) fn stamped(&mut self, requests: Vec<runtime::Request>) {
         let mut followed = Vec::new();
@@ -862,14 +862,14 @@ impl Pair {
         let mut requests = std::mem::take(&mut self.held).into_iter();
         let mut record = Vec::new();
         let mut posted = Ok(());
-        // Once a request waits for room, those behind it wait too, but a reply: an `Answer` or a
+        // Once a request waits for room, those behind it wait too, but a reply: an `Reply` or a
         // `Moved` owes nothing of the completion queue, and the pool may wait for it before it
         // responds to the requests outstanding, so it never waits behind one.
         let mut waiting = false;
         for request in requests.by_ref() {
             let reply = matches!(
                 request,
-                runtime::Request::Answer { .. } | runtime::Request::Moved { .. }
+                runtime::Request::Reply { .. } | runtime::Request::Moved { .. }
             );
             let bytes = self.response_bytes(&request);
             if !reply && (waiting || owed.saturating_add(bytes) > ring) {
@@ -893,7 +893,7 @@ impl Pair {
                 }
             }
             self.next_submission += 1;
-            // An `Answer` or a `Moved` replies to a token the pool holds (the question, the
+            // An `Reply` or a `Moved` replies to a token the pool holds (the question, the
             // move): the Storage Server consumes it into the pool's input, and nothing responds
             // to it, so it owes nothing of the completion queue.
             if reply {
@@ -1346,7 +1346,7 @@ impl Pair {
             runtime::Request::Detach { .. }
             | runtime::Request::Release { .. }
             | runtime::Request::Commit { .. }
-            | runtime::Request::Answer { .. }
+            | runtime::Request::Reply { .. }
             | runtime::Request::Moved { .. }
             | runtime::Request::Instance
             | runtime::Request::Lease { .. } => Some(0),
@@ -1427,8 +1427,8 @@ const DEMAND: usize = 39;
 
 /// The most a `Grow`'s response takes of the completion queue, summed over its items: a `Place`
 /// record per item (a `Shortage` is smaller), and the one question about every page the items
-/// may need, which the pool writes under number 0 and which must find room too (an `Ask` of one
-/// demand per page, `Answer` consuming it).
+/// may need, which the pool writes under number 0 and which must find room too (an `Upcall` of one
+/// demand per page, `Reply` consuming it).
 #[derive(Clone, Copy, Debug, Default)]
 struct GrowBytes {
     /// The bytes of the items' `Place` records, each padded.
@@ -1600,7 +1600,7 @@ mod tests {
     /// step's `Grow` items behind their pending stamps, returning the batched stamp coalesces
     /// those owners' `Grow` items back into one batched `Request::Grow` after every stamped
     /// `Commit`/`Release` rather than issuing `K` separate `Grow` requests (and `K` serial
-    /// allocator `Ask`/`Answer` roundtrips).
+    /// allocator `Upcall`/`Reply` roundtrips).
     #[test]
     fn post_stamp_grows_coalesce_into_a_single_batched_grow_after_stamps() {
         let (mut pair, mut pool) = test_pair();

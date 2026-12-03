@@ -162,7 +162,7 @@ mod tests {
                     (OwnerId(2), vec![(0, 64)]),
                 ],
             },
-            Request::Answer {
+            Request::Reply {
                 question: 3,
                 offsets: vec![Some(0), None],
                 moves: vec![(page(0, 4), Location::Tier(1))],
@@ -344,7 +344,7 @@ mod tests {
             Completion::Replicated {
                 pages: vec![page(5, 0), page(9, 4)],
             },
-            Completion::Ask {
+            Completion::Upcall {
                 question: 9,
                 migrate: true,
                 demands: vec![Demand {

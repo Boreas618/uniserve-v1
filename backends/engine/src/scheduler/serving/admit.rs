@@ -529,7 +529,7 @@ impl Scheduler {
     ///
     /// Whether the schedule was asked: a step that has nothing to decide, or whose machine still
     /// waits for an earlier answer, asks it nothing.
-    pub(in crate::scheduler) fn decide(&mut self) -> bool {
+    pub(in crate::scheduler) fn dispatch(&mut self) -> bool {
         if self.paused || self.serving.deciding() {
             return false;
         }
@@ -618,7 +618,7 @@ impl Scheduler {
         let (first_batch, called) = (self.next_batch, service::span::now());
         // The machine lends a decision only while no earlier answer waits.
         let mut asked = false;
-        self.serving.decide(|requests, groups| {
+        self.serving.dispatch(|requests, groups| {
             asked = true;
             let requests: Vec<_> = split(requests)
                 .into_iter()

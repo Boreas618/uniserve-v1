@@ -301,7 +301,7 @@ pub trait Answer<'s>: Sized {
 
 /// The position `pick` names in the decision of `brand`, as it crosses the boundary.
 pub fn position<'s, T>(brand: &Brand<'s>, pick: Pick<'s, T>) -> u32 {
-    u32::try_from(brand.index(pick)).unwrap_or(u32::MAX)
+    u32::try_from(brand.integer(pick)).unwrap_or(u32::MAX)
 }
 
 /// The pick of the candidate at `position` of `lent`, taken from it: the stub's check of an

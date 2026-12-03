@@ -1125,13 +1125,11 @@ pub enum Input {
     /// The queue pair `lessee` holds the lease of the arenas from now on: the previous lessee's
     /// open question and the demands waiting behind it end short, the next question states every
     /// place held, and every block live now is unmovable.
-    // NAME-PENDING: `Lease`; `Lease` (Gray and Cheriton, SOSP 1989; Chubby), `Grant` (L4 grant, Liedtke 1995).
     Lease { lessee: QueueId },
     /// The tables (or a copy) of queue pair `queue` name the pages of `block` from now on: a pin
     /// of a key another session, or the queue pair's own, published. A queue pair that does not
     /// hold the lease is no carrier of the lessee's moves, whose workers alone repoint tables at
     /// a move's end, so the block is unmovable from now on; a pin of the lessee changes nothing.
-    // NAME-PENDING: `Pin`; `pin_user_pages(FOLL_LONGTERM)` (Linux mm, Documentation/core-api/pin_user_pages.rst: a long-term pin makes a page unmovable).
     Pin { queue: QueueId, block: BlockId },
     /// The arena numbered `arena` takes `bytes` from now on: its quota changed. It grows freely
     /// and shrinks only once no range it holds reaches past its new end; otherwise it keeps its
@@ -1327,11 +1325,9 @@ pub struct Arenas {
     /// The queue pair that holds the lease of the arenas: its allocator is asked every question,
     /// learns every free place and names every move, and only its steps place pages
     /// ([`Input::Lease`]).
-    // NAME-PENDING: `lessee`; `leaseholder` (Gray and Cheriton, "Leases", SOSP 1989), `pager` (L4 external pagers, Liedtke 1995).
     lessee: QueueId,
     /// The blocks that were live when the lessee took the lease: another queue pair's tables may
     /// name their pages, so the lessee's allocator moves none of them.
-    // NAME-PENDING: `unmovable`; `MIGRATE_UNMOVABLE` (Linux mm page mobility, mm/page_alloc.c).
     unmovable: Vec<BlockId>,
     arenas: Vec<Arena>,
     /// Per group, the last batch its workers ended; a group not listed has ended none.
@@ -7999,8 +7995,7 @@ impl Arenas {
     /// Whether a page of `block` is in a move that the workers of a queue pair other than
     /// `queue` carry out: their tables alone are repointed at its end, so `queue`'s tables may
     /// not name the page meanwhile.
-    // NAME-PENDING: `foreign_move`; `PageIsolated` / `isolate_movable_page` (Linux mm/migrate.c: a page isolated for migration by another context).
-    pub fn foreign_move(&self, block: BlockId, queue: QueueId) -> (yes: bool)
+    pub fn isolated(&self, block: BlockId, queue: QueueId) -> (yes: bool)
         ensures
             yes == exists|j: int|
                 0 <= j < self.view().flights.len() && (#[trigger] self.view().flights[j]).block == block

@@ -19,8 +19,8 @@
 //!    room, the rest staying in order for the next turn.
 //!
 //! As the Storage Server does, the pool's questions to a queue pair's allocator and the moves it
-//! asks for are written under request number 0 (`Completion::Ask`, `Completion::Move`), and
-//! their tokens are held until the scheduler's reply (`Request::Answer`, `Request::Moved`)
+//! asks for are written under request number 0 (`Completion::Upcall`, `Completion::Move`), and
+//! their tokens are held until the scheduler's reply (`Request::Reply`, `Request::Moved`)
 //! consumes one: a reply is an input of the pool, never a request it responds to, and a reply
 //! that names no token held for its queue pair is dropped. Places freed reach the allocator as
 //! `Completion::Freed`, under number 0 too.
@@ -310,7 +310,7 @@ impl InProcessPool {
         self.requests.insert((served.queue, id.0), request.clone());
         self.taken.push((served.queue, id, request.clone()));
         let queue = served.queue;
-        if matches!(request, Request::Answer { .. } | Request::Moved { .. }) {
+        if matches!(request, Request::Reply { .. } | Request::Moved { .. }) {
             return self.reply(queue, request);
         }
         // A refused request changes nothing.
@@ -324,7 +324,7 @@ impl InProcessPool {
     /// answer to a question or the end of a move. A reply of no token held is dropped.
     fn reply(&mut self, queue: QueueId, request: Request) {
         let input = match request {
-            Request::Answer {
+            Request::Reply {
                 question,
                 offsets,
                 moves,
@@ -339,7 +339,7 @@ impl InProcessPool {
             },
             _ => return,
         };
-        if let Input::Answer(answer) = input {
+        if let Input::Reply(answer) = input {
             self.pool.answered(answer);
         }
     }
@@ -655,7 +655,7 @@ mod tests {
         opened: Opened,
         messages: Receiver<Message>,
         number: u64,
-        /// The questions the pool asked the allocator (`Completion::Ask`) that the bench has not
+        /// The questions the pool asked the allocator (`Completion::Upcall`) that the bench has not
         /// answered, in order.
         questions: Vec<Completion>,
         /// The lowest unit [`Bench::ask`] answered a question with: it answers each page with
@@ -704,16 +704,16 @@ mod tests {
             while self.engine.next_completion(&mut record).unwrap() {
                 let (id, completion) = Completion::decode(&record).unwrap();
                 match completion {
-                    Completion::Ask {
+                    Completion::Upcall {
                         question, demands, ..
                     } if demands.is_empty() => {
-                        assert!(self.submit(&Request::Answer {
+                        assert!(self.submit(&Request::Reply {
                             question,
                             offsets: Vec::new(),
                             moves: Vec::new(),
                         }));
                     }
-                    asked @ Completion::Ask { .. } => self.questions.push(asked),
+                    asked @ Completion::Upcall { .. } => self.questions.push(asked),
                     Completion::Freed { .. } => {}
                     Completion::Returned { owner } => self.returned.push(owner),
                     completion => read.push((id.0, completion)),
@@ -735,7 +735,7 @@ mod tests {
                     break;
                 }
                 for asked in std::mem::take(&mut self.questions) {
-                    let Completion::Ask {
+                    let Completion::Upcall {
                         question, demands, ..
                     } = asked
                     else {
@@ -746,7 +746,7 @@ mod tests {
                         self.lowest -= 1;
                         offsets.push(Some(self.lowest * 64));
                     }
-                    assert!(self.submit(&Request::Answer {
+                    assert!(self.submit(&Request::Reply {
                         question,
                         offsets,
                         moves: Vec::new(),
@@ -787,7 +787,7 @@ mod tests {
             let read = self.read();
             assert!(read.is_empty(), "{read:?}");
             assert_eq!(self.questions.len(), 1, "{:?}", self.questions);
-            let Completion::Ask {
+            let Completion::Upcall {
                 question, demands, ..
             } = self.questions.remove(0)
             else {
@@ -796,7 +796,7 @@ mod tests {
             let offsets = (0..demands.len() as u64)
                 .map(|at| Some((first + at) * 64))
                 .collect();
-            assert!(self.submit(&Request::Answer {
+            assert!(self.submit(&Request::Reply {
                 question,
                 offsets,
                 moves: Vec::new(),

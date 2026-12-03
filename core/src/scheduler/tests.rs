@@ -110,7 +110,7 @@ fn every_answer() -> Vec<(bool, Vec<(usize, NonZeroU32)>)> {
 /// it names, else the fault it refuses them with.
 fn decided(scheduler: &Scheduler, batches: &[Batch]) -> Result<(), Option<Fault>> {
     let mut unlent = false;
-    let judged = scheduler.judge(|requests, groups| {
+    let judged = scheduler.dry_run(|requests, groups| {
         let mut requests: BTreeMap<RequestId, Pick<'_, RequestId>> = requests
             .split()
             .into_iter()
@@ -231,7 +231,7 @@ fn a_step_formed_call_by_call_is_judged_as_the_whole_step() {
     for (request, pending) in [(1, 2), (2, 1), (3, 1), (4, 0)] {
         scheduler.take(Input::Demand { request, pending });
     }
-    scheduler.decide(|requests, groups| named(requests, groups, &[(1, &[(3, 1)])]));
+    scheduler.dispatch(|requests, groups| named(requests, groups, &[(1, &[(3, 1)])]));
     assert!(matches!(
         drain(&mut scheduler).as_slice(),
         [Output::Launch(_)]
@@ -249,13 +249,13 @@ fn a_step_formed_call_by_call_is_judged_as_the_whole_step() {
 #[test]
 fn whatever_a_schedule_answers_the_step_is_legal_or_refused_whole() {
     let start = two_requests();
-    assert_eq!(start.candidates(), (vec![1, 2], vec![0]));
+    assert_eq!(start.runnable(), (vec![1, 2], vec![0]));
     let (mut accepted, mut refused) = (0, 0);
 
     for (group, work) in every_answer() {
-        let judged = start.judge(|requests, groups| positional(requests, groups, group, &work));
+        let judged = start.dry_run(|requests, groups| positional(requests, groups, group, &work));
         let mut scheduler = two_requests();
-        scheduler.decide(|requests, groups| positional(requests, groups, group, &work));
+        scheduler.dispatch(|requests, groups| positional(requests, groups, group, &work));
         let outputs = drain(&mut scheduler);
         assert!(scheduler.check_invariants().is_ok());
 
@@ -306,7 +306,7 @@ fn a_schedule_that_passes_a_ready_request_over_is_at_fault_and_unregistered() {
     // The schedule in effect answers no work, decision after decision, while both requests
     // are ready and the group is free.
     for now in 1..=3 {
-        scheduler.decide(|requests, groups| named(requests, groups, &[]));
+        scheduler.dispatch(|requests, groups| named(requests, groups, &[]));
         scheduler.take(Input::Tick { now });
 
         for output in drain(&mut scheduler) {
@@ -328,7 +328,7 @@ fn a_schedule_that_passes_a_ready_request_over_is_at_fault_and_unregistered() {
     assert_eq!(scheduler.now(), 3);
 
     // The requests lost nothing: the schedule it covered answers the next decision.
-    scheduler.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 1), (2, 1)])]));
+    scheduler.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 1), (2, 1)])]));
 
     assert!(matches!(
         drain(&mut scheduler).as_slice(),
@@ -347,7 +347,7 @@ fn a_report_the_scheduler_did_not_ask_for_changes_nothing() {
     assert!(scheduler.is_ready(1) && scheduler.is_ready(2));
 
     // A decision launches under its own step, and its launch ends only by that step's report.
-    scheduler.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 1)])]));
+    scheduler.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 1)])]));
     assert!(matches!(
         drain(&mut scheduler).as_slice(),
         [Output::Launch(launch)] if launch.step() == 0
@@ -363,7 +363,7 @@ fn a_report_the_scheduler_did_not_ask_for_changes_nothing() {
     assert_eq!(scheduler.refusals(), 2);
     assert!(!scheduler.is_ready(1));
     assert!(scheduler.is_ready(2));
-    assert_eq!(scheduler.candidates(), (vec![2], vec![0]));
+    assert_eq!(scheduler.runnable(), (vec![2], vec![0]));
 
     scheduler.take(Input::Demand {
         request: 1,
@@ -397,7 +397,7 @@ fn a_recorded_run_replays_to_the_same_outputs() {
         scheduler
     };
     let mut scheduler = started();
-    scheduler.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 3)])]));
+    scheduler.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 3)])]));
     assert_eq!(
         drain(&mut scheduler),
         [Output::Fault(Fault::BeyondPending {
@@ -407,7 +407,7 @@ fn a_recorded_run_replays_to_the_same_outputs() {
         })]
     );
     let launched = |scheduler: &mut Scheduler| {
-        scheduler.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 2)])]));
+        scheduler.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 2)])]));
         drain(scheduler)
     };
     assert_eq!(
@@ -474,10 +474,10 @@ fn a_request_waits_for_its_window_and_for_the_model_to_state_its_next_step() {
         request: 1,
         pending: 3,
     });
-    assert_eq!(scheduler.candidates(), (vec![1], vec![0]));
+    assert_eq!(scheduler.runnable(), (vec![1], vec![0]));
 
     // A chunk of the stated step launches; the launch consumes the statement whole.
-    scheduler.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 2)])]));
+    scheduler.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 2)])]));
     assert!(matches!(
         drain(&mut scheduler).as_slice(),
         [Output::Launch(_)]
@@ -493,11 +493,11 @@ fn a_request_waits_for_its_window_and_for_the_model_to_state_its_next_step() {
     });
     scheduler.take(Input::Tick { now: 1 });
     assert!(!scheduler.is_ready(1));
-    assert_eq!(scheduler.candidates(), (vec![], vec![0]));
+    assert_eq!(scheduler.runnable(), (vec![], vec![0]));
 
     scheduler.take(finished(0, 0));
     assert!(scheduler.is_ready(1));
-    assert_eq!(scheduler.candidates(), (vec![1], vec![0]));
+    assert_eq!(scheduler.runnable(), (vec![1], vec![0]));
     assert!(scheduler.check_invariants().is_ok());
 }
 
@@ -524,7 +524,7 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
     assert!(drain(&mut sched).is_empty());
 
     // Batch of step 0 on group 0: request 1 (2 tokens).
-    sched.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 2)])]));
+    sched.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 2)])]));
     assert!(matches!(drain(&mut sched).as_slice(), [Output::Launch(_)]));
     assert_eq!(sched.group_in_flight(0), 1);
     assert_eq!(sched.request_in_flight(1), 1);
@@ -535,10 +535,10 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
         request: 1,
         pending: 2,
     });
-    assert_eq!(sched.candidates(), (vec![1, 2], vec![0, 1]));
+    assert_eq!(sched.runnable(), (vec![1, 2], vec![0, 1]));
 
     // Single-writer isolation refuses request 1 on group 1 while in flight on group 0.
-    sched.decide(|requests, groups| named(requests, groups, &[(1, &[(1, 1)])]));
+    sched.dispatch(|requests, groups| named(requests, groups, &[(1, &[(1, 1)])]));
     assert_eq!(
         drain(&mut sched),
         [Output::Fault(Fault::Pinned {
@@ -548,7 +548,7 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
     );
 
     // Batch of step 1 pipelined on group 0: request 1 (2 tokens) and request 2 (2 tokens).
-    sched.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 2), (2, 2)])]));
+    sched.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 2), (2, 2)])]));
     assert!(matches!(
         drain(&mut sched).as_slice(),
         [Output::Launch(launch)] if launch.step() == 1
@@ -568,7 +568,7 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
         request: 2,
         pending: 1,
     });
-    assert_eq!(sched.candidates(), (vec![3], vec![1]));
+    assert_eq!(sched.runnable(), (vec![3], vec![1]));
 
     // The end of step 1's batch is refused while step 0's runs ahead of it on group 0.
     sched.take(finished(1, 0));
@@ -593,7 +593,7 @@ fn scheduler_queue_depth_two_pipelining_and_isolation() {
 
     // A drop while in flight strips the request from its batch, so a re-registration under
     // the same id starts clean and the batch's end touches it not.
-    sched.decide(|requests, groups| named(requests, groups, &[(1, &[(3, 1)])]));
+    sched.dispatch(|requests, groups| named(requests, groups, &[(1, &[(3, 1)])]));
     assert!(matches!(
         drain(&mut sched).as_slice(),
         [Output::Launch(launch)] if launch.step() == 2

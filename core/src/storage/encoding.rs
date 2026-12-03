@@ -434,7 +434,7 @@ pub open spec fn spec_encode_request(id: RequestId, req: Request) -> Seq<u8> {
         Request::Grow { group, stamp, items } => {
             seq![21u8] + seq![group.0] + spec_u64_to_le_bytes(stamp) + spec_encode_items(items@)
         }
-        Request::Answer { question, offsets, moves } => {
+        Request::Reply { question, offsets, moves } => {
             seq![22u8]
                 + spec_u64_to_le_bytes(question)
                 + spec_encode_offsets(offsets@)
@@ -493,7 +493,7 @@ pub open spec fn spec_encode_completion(id: RequestId, comp: Completion) -> Seq<
         }
         Completion::Resized { bytes } => seq![19u8] + spec_u64_to_le_bytes(bytes),
         Completion::Replicated { pages } => seq![20u8] + spec_encode_pages(pages@),
-        Completion::Ask { question, migrate, demands, held } => {
+        Completion::Upcall { question, migrate, demands, held } => {
             seq![22u8]
                 + spec_u64_to_le_bytes(question)
                 + seq![if migrate { 1u8 } else { 0u8 }]

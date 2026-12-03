@@ -1177,7 +1177,7 @@ impl Scheduler {
             // A `Schedule::pick` span is a call of the schedule's pick: a step that asked the
             // schedule nothing closes none.
             let picked = Self::picks_observed().then(registry::clock::now);
-            let asked = self.decide();
+            let asked = self.dispatch();
             if let Some(start) = picked
                 && asked
             {
@@ -1271,7 +1271,7 @@ impl Scheduler {
     }
 
     /// What the loop waits for on the queue pair while it sleeps: always completion records (the
-    /// buffer pool emits unsolicited `Completion::Ask` (`migrate(&[])`), `Completion::Freed`,
+    /// buffer pool emits unsolicited `Completion::Upcall` (`migrate(&[])`), `Completion::Freed`,
     /// `Completion::Move`, and `Completion::Returned` records even when no request is outstanding,
     /// and leaving an unsolicited `migrate(&[])` unread until the next step blocks subsequent
     /// `Grow`s behind it), plus room in the submission queue while requests are held for it.

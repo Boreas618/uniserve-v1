@@ -78,7 +78,6 @@ pub enum Access {
     Write,
 }
 
-// NAME-PENDING: Extent
 /// The byte range of the object a handle names: `length` bytes from `offset`, both counted from
 /// the start of the object (for a tensor, of the storage it views). An object that is no byte
 /// range (a queue, a compiled module, a service) is named whole ([`Extent::whole`]).
@@ -138,7 +137,6 @@ pub struct Entry<T> {
     pub reborrowed: bool,
 }
 
-// NAME-PENDING: HandleInfo
 /// What a handle names apart from its object (Zircon's basic handle information,
 /// `ZX_INFO_HANDLE_BASIC`): the attributes of its entry a base reads to lend the same bytes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

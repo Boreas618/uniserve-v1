@@ -5025,7 +5025,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                 .iter()
                 .map(|&id| (id, s.stated(id).unwrap_or(1)))
                 .collect();
-            s.decide(|requests, groups| {
+            s.dispatch(|requests, groups| {
                 let Some((group, _)) = groups.split().into_iter().next() else {
                     return Vec::new();
                 };

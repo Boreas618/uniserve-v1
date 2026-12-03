@@ -32,7 +32,7 @@ pub use super::arena::{ImageArena, ImageLedger};
 use super::blocks_disjoint;
 use super::lends::Import;
 use super::machine::{Output, SpanEvent};
-use super::pages::{Continuation, Paged, Placing};
+use super::pages::{Continuation, PageTable, Placing};
 use super::region::{Region, Run, runs_overlap};
 use super::util::{Queue, clone_vec_vec_u8, push_u64};
 #[cfg(verus_keep_ghost)]
@@ -95,7 +95,7 @@ pub struct ImageClass {
 #[cfg_attr(not(verus_keep_ghost), derive(Clone))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-pub struct ImagePaged {
+pub struct ImagePageTable {
     pub ledger: QueueId,
     pub arena: u8,
     pub set: u64,
@@ -170,7 +170,7 @@ pub struct ImageBlock {
     pub class: Option<u8>,
     pub runs: Vec<ImageRun>,
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
-    pub paged: Option<ImagePaged>,
+    pub paged: Option<ImagePageTable>,
     pub valid: ImageValidity,
 }
 
@@ -650,7 +650,7 @@ pub open(crate) spec fn class_state(c: Class) -> ClassState {
     }
 }
 
-pub open(crate) spec fn paged_of(p: Option<ImagePaged>) -> Option<(QueueId, u8, usize, Seq<Location>)> {
+pub open(crate) spec fn paged_of(p: Option<ImagePageTable>) -> Option<(QueueId, u8, usize, Seq<Location>)> {
     match p {
         Some(q) => Some((q.ledger, q.arena, q.set as usize, q.pages@)),
         None => None,
@@ -1018,7 +1018,7 @@ impl Region {
     }
 }
 
-pub(crate) open spec fn paged_state(p: Option<Paged>) -> Option<(QueueId, u8, usize, Seq<Location>)> {
+pub(crate) open spec fn paged_state(p: Option<PageTable>) -> Option<(QueueId, u8, usize, Seq<Location>)> {
     match p {
         Some(q) => Some((q.ledger, q.arena, q.set, q.pages@)),
         None => None,
@@ -1596,12 +1596,12 @@ fn locations_from_image(v: &Vec<Location>) -> (res: Vec<Location>)
     out
 }
 
-fn paged_from_image(p: &Option<ImagePaged>) -> (res: Option<Paged>)
+fn paged_from_image(p: &Option<ImagePageTable>) -> (res: Option<PageTable>)
     ensures
         paged_state(res) == paged_of(*p),
 {
     match p {
-        Some(q) => Some(Paged {
+        Some(q) => Some(PageTable {
             ledger: q.ledger,
             arena: q.arena,
             set: q.set as usize,
@@ -3500,7 +3500,7 @@ impl BufferPool {
                         count: r.count(),
                     })
                     .collect(),
-                paged: block.paged.as_ref().map(|paged| ImagePaged {
+                paged: block.paged.as_ref().map(|paged| ImagePageTable {
                     ledger: paged.ledger,
                     arena: paged.arena,
                     set: paged.set as u64,

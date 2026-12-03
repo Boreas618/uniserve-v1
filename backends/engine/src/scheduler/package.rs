@@ -664,10 +664,10 @@ impl Schedule {
         let candidates = requests.len();
         self.accounted(Decision::Reject, candidates, |schedule| {
             Brand::new(|brand| {
-                let rejected = schedule.reject(brand.lend(requests));
+                let rejected = schedule.reject(brand.lease(requests));
                 rejected
                     .into_iter()
-                    .map(|request| brand.index(request))
+                    .map(|request| brand.integer(request))
                     .collect()
             })
         })
@@ -685,16 +685,16 @@ impl Schedule {
         let candidates = requests.len() + groups.len();
         self.accounted(Decision::Pick, candidates, |schedule| {
             Brand::new(|brand| {
-                let batches = schedule.pick(brand.lend(requests), brand.lend(groups), budget);
+                let batches = schedule.pick(brand.lease(requests), brand.lease(groups), budget);
                 batches
                     .into_iter()
                     .map(|batch| {
                         let work = batch
                             .work
                             .into_iter()
-                            .map(|work| (brand.index(work.request), work.tokens))
+                            .map(|work| (brand.integer(work.request), work.tokens))
                             .collect();
-                        (brand.index(batch.group), work)
+                        (brand.integer(batch.group), work)
                     })
                     .collect()
             })
@@ -719,12 +719,13 @@ impl Schedule {
         let candidates = requests.len() + blocks.len();
         self.accounted(Decision::Preempt, candidates, |schedule| {
             Brand::new(|brand| {
-                let victims = schedule.preempt(brand.lend(requests), brand.lend(blocks), shortage);
+                let victims =
+                    schedule.preempt(brand.lease(requests), brand.lease(blocks), shortage);
                 victims
                     .into_iter()
                     .map(|victim| match victim {
-                        evoserve::schedule::Victim::Request(request) => Ok(brand.index(request)),
-                        evoserve::schedule::Victim::Block(block) => Err(brand.index(block)),
+                        evoserve::schedule::Victim::Request(request) => Ok(brand.integer(request)),
+                        evoserve::schedule::Victim::Block(block) => Err(brand.integer(block)),
                     })
                     .collect()
             })
@@ -754,7 +755,7 @@ fn called<R>(
 
 /// The permission map refused a change of the binding's mount point, or a share of it: a
 /// decision holds a share of it, or nothing is mounted there.
-fn refused(refusal: evoserve_core::ledger::Refusal) -> Fault {
+fn refused(refusal: evoserve_core::ledger::Error) -> Fault {
     Fault::Package(registry::Error::Ended(format!(
         "the schedule's mount point refused: {refusal:?}"
     )))

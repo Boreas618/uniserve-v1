@@ -577,11 +577,9 @@ pub struct Class {
     pub encoding: [u8; 32],
     /// How the context of the class's blocks grows with a request.
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
-    // NAME-PENDING: `context`; `kv_cache_spec` (vLLM v1 `KVCacheSpec`, vllm/v1/kv_cache_interface.py).
     pub context: Option<Context>,
     /// The pages of one block, `(bytes, alignment)` each, in the order the kernels read them.
     #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(default))]
-    // NAME-PENDING: `pages`; `page_sizes` (vLLM v1 `KVCacheSpec.page_size_bytes`), `shapes` (NumPy array shape).
     pub pages: Vec<(u64, u64)>,
 }
 
@@ -590,7 +588,6 @@ pub struct Class {
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), serde(rename_all = "snake_case"))]
-// NAME-PENDING: `Context`; `KVCacheSpec` with `Appended` as `FullAttentionSpec` and `Overwritten` as `MambaSpec` (vLLM v1, vllm/v1/kv_cache_interface.py).
 pub enum Context {
     /// Appended to as the request advances: one block every `positions` positions.
     Appended { positions: u32 },
@@ -727,7 +724,6 @@ pub type Stamps = Vec<(GroupId, u64)>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-// NAME-PENDING: `Page` (Linux mm `struct page`; vLLM PagedAttention, Kwon et al., SOSP 2023); `Block` (vLLM `KVCacheBlock`).
 pub struct Page {
     pub arena: u32,
     pub offset: u64,
@@ -739,7 +735,6 @@ pub struct Page {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-// NAME-PENDING: `Location`; `Backing` (Linux mm backing store, `struct backing_dev_info`), `Tier` (Linux mm/memory-tiers.c).
 pub enum Location {
     Page(Page),
     Tier(u32),
@@ -750,7 +745,6 @@ pub enum Location {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
-// NAME-PENDING: `Demand`; `AllocContext` (Linux mm/internal.h `struct alloc_context`), `Reservation` (Linux hugetlb reservations, mm/hugetlb.c).
 pub struct Demand {
     /// The request whose context grows, or whose page the copy duplicates.
     pub owner: OwnerId,
@@ -880,17 +874,14 @@ pub enum Request {
     /// the owner does not hold, each item's placed whole or not at all, and responds to each item
     /// with `Place`, or with `Shortage` once the allocator found no room after migrating. A
     /// context class an item names no reach of grows no block.
-    // NAME-PENDING: `Grow`; `AllocExtend` (SGLang `TokenToKVPoolAllocator.alloc_extend`), `AppendSlots` (vLLM v0 `BlockSpaceManager.append_slots`).
-    // NAME-PENDING: reach `(class, through)`; `ExtendRange` (SGLang `extend_seq_lens` per request), `Reservation` (Linux hugetlb `struct resv_map`).
     Grow {
         group: GroupId,
         stamp: u64,
         items: Vec<(OwnerId, Vec<(u8, u32)>)>,
     },
-    /// The allocator's answer to the question `question` (`Completion::Ask`): `offsets` to
+    /// The allocator's answer to the question `question` (`Completion::Upcall`): `offsets` to
     /// `allocate`, `moves` to `migrate`. The Storage Server answers the question it holds with it.
-    // NAME-PENDING: `Answer`; `Reply` (seL4 `seL4_Reply`; L4 IPC reply, Liedtke 1995).
-    Answer {
+    Reply {
         question: u64,
         offsets: Vec<Option<u64>>,
         moves: Vec<(Page, Location)>,
@@ -898,7 +889,6 @@ pub enum Request {
     /// The end of the move `id` (`Completion::Move`): `ok` when its copy and the repointing of
     /// its tables were carried out, with the stamps of the last batches launched with the page's
     /// old place.
-    // NAME-PENDING: `Moved`; `Migrated` (Linux mm/migrate.c `migrate_pages`, `nr_succeeded`).
     Moved {
         id: u64,
         ok: bool,
@@ -906,7 +896,6 @@ pub enum Request {
     },
     /// A new allocator instance answers the queue pair's questions from now on: the next
     /// question states every place its arenas hold.
-    // NAME-PENDING: `Instance`; `Register` (Linux `register_shrinker`), `Rebind` (Zircon `zx_pager_create` binding a pager to its VMOs).
     Instance,
     /// The queue pair takes the lease of the ledger that holds arena region `arena`, as an engine
     /// does when it is promoted: from now on its allocator answers for every arena of that ledger,
@@ -915,7 +904,6 @@ pub enum Request {
     /// blocks', which no move of the new lessee's allocator touches. A session granted the lease
     /// at its admission (the first to name the arenas, or the first after the lessee's session
     /// closed) needs none.
-    // NAME-PENDING: `Lease`; `Lease` (Gray and Cheriton, SOSP 1989; Chubby), `Grant` (L4 grant, Liedtke 1995).
     Lease {
         arena: u32,
     },
@@ -923,7 +911,7 @@ pub enum Request {
 
 /// The result a completion on the buffer pool's completion queue carries.
 ///
-/// `Ask`, `Move`, `Freed` and `Returned` respond to no request: they are written under request
+/// `Upcall`, `Move`, `Freed` and `Returned` respond to no request: they are written under request
 /// number 0, which no request takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Completion {
@@ -975,11 +963,10 @@ pub enum Completion {
     Replicated {
         pages: Vec<Page>,
     },
-    /// A question to the queue pair's allocator, which `Request::Answer` answers:
+    /// A question to the queue pair's allocator, which `Request::Reply` answers:
     /// `allocate(demands)`, or `migrate(demands)` when `migrate`. `held` states every place the
     /// queue pair's arenas hold, to an allocator instance that answers its first question.
-    // NAME-PENDING: `Ask`; `Fault` (the L4 pager protocol: the kernel sends a page fault to the user-level pager, Liedtke 1995; seL4 fault endpoints), `Upcall` (Clark, SOSP 1985).
-    Ask {
+    Upcall {
         question: u64,
         migrate: bool,
         demands: Vec<Demand>,
@@ -988,7 +975,6 @@ pub enum Completion {
     /// The pages of a `Grow` item: every block of each context class up to the position the item
     /// reaches in it is placed, `through` is the furthest of the positions its appended classes
     /// reach, and `blocks` states the new blocks as `(class, position, pages)`.
-    // NAME-PENDING: `Place`; `Map` (L4 `map` operation, Liedtke 1995; seL4 `seL4_ARM_Page_Map`).
     Place {
         owner: OwnerId,
         through: u32,
@@ -996,7 +982,6 @@ pub enum Completion {
     },
     /// A move to carry out: copy `page` to `to` after the batches `after`, repoint the tables,
     /// and report its end with `Request::Moved`.
-    // NAME-PENDING: `Move`; `Migrate` (Linux mm/migrate.c `migrate_pages`).
     Move {
         id: u64,
         page: Page,
@@ -1004,13 +989,11 @@ pub enum Completion {
         after: Stamps,
     },
     /// Places the queue pair's allocator learns are free (`Allocator::deallocate`).
-    // NAME-PENDING: `Freed`; `Unmap` (L4 `unmap`, Liedtke 1995), `ReleasePages` (Linux mm/swap.c `release_pages`).
     Freed {
         pages: Vec<Page>,
     },
     /// A request's pages found no room once the allocator migrated, or a region no units: the
     /// owner's whose context it grew, if any. Nothing of it is held.
-    // NAME-PENDING: `Shortage`; `Oom` (Linux mm/oom_kill.c), `Preempted` (vLLM scheduler preemption by recomputation).
     Shortage {
         owner: Option<OwnerId>,
     },
