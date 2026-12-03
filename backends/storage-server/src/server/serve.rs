@@ -61,7 +61,7 @@ impl Storage {
             ),
         };
         let host_record = crate::transfer::Calibration::host_record();
-        let children = Children::of(program, node, &settings, host_record.as_deref())?;
+        let children = Children::of(program, node, &settings, host_record.as_deref(), None)?;
         let mut server = Server::new(listener, node.to_owned(), settings.clone(), Some(children))?;
         if let Some(endpoint) = &settings.server.tcp {
             let bound = bind_tcp(endpoint)
@@ -375,6 +375,14 @@ pub fn list(socket: &Path, rendering: Rendering, out: &mut impl Write) -> anyhow
         }
         if let Some(cost) = transfer.task_ns {
             writeln!(out, "task fixed cost: {:.3} ms", cost as f64 / 1e6)?;
+        }
+        for measured in &transfer.reads {
+            writeln!(
+                out,
+                "reads from another host into {}: {:.1} GB/s",
+                storage_name(&measured.destination),
+                measured.bytes_per_second as f64 / 1e9
+            )?;
         }
         for measured in &transfer.ends {
             writeln!(

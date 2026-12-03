@@ -61,10 +61,6 @@ HOST_CACHE_GIB = 16
 #: closes.
 FOLLOWER_EXIT_S = 120.0
 
-#: How long the second host's transfer calibration may take, in seconds: it
-#: times a few copies of each of its paths (``storage-server calibrate``).
-CALIBRATION_S = 600.0
-
 
 @dataclasses.dataclass(frozen=True)
 class Follower:
@@ -400,19 +396,18 @@ class Deployments:
                 server.wait("listening", timeout_s)
             yield server
 
-    def calibration(self, *, reads: bool = False) -> Path:
+    def calibration(self) -> Path:
         """The transfer calibration of the case's GPUs and this host's
         storage, which ``evoserve storage-server calibrate`` measures on the
-        leased GPUs (and with `reads` NIXL's READs through the host's RDMA
-        ports), once per case.
+        leased GPUs, once per case, for a deployment of this host that names
+        it.
 
         It lies in a directory of the case's own in the system's temporary
         directory, which is the host's own, rather than in the case's
-        directory: a deployment over two hosts names one calibration path,
-        which each host's Storage Server reads its own calibration from
-        (:meth:`follower` measures the second host's there), and the case's
-        directory may lie on storage both hosts mount. :meth:`close` removes
-        it.
+        directory, which may lie on storage other hosts mount. A deployment
+        over two hosts names none: each host's Storage Server measures its
+        own, with the READs from the other host
+        (``storage_config.transfer_calibration``). :meth:`close` removes it.
         """  # noqa: D205
         if self.local is None:
             self.local = Path(tempfile.mkdtemp(prefix="evoserve-calibration-"))
@@ -428,7 +423,6 @@ class Deployments:
                     "calibrate",
                     "--output",
                     str(calibration),
-                    *(["--reads"] if reads else []),
                 ],
                 env=environment(**declared),
                 check=True,
@@ -451,8 +445,6 @@ class Deployments:
         *,
         timeout_s: float | None = None,
         devices: Sequence[int] | None = None,
-        calibration: Path | None = None,
-        reads: bool = False,
         killed: bool = False,
         name: str = "follower",
     ) -> Iterator[Follower]:
@@ -473,13 +465,9 @@ class Deployments:
         module from the copy of the module's source the leader sends it.
         Its daemon runs on `devices` of the host (the run's ``--peer-devices``
         without them, every GPU of the host without those) under a runtime
-        directory of its own there,
-        which also holds its state directory. A deployment that names a
-        transfer calibration names it on every host it serves on, so with
-        `calibration` (the path the leader's package names, on this host's
-        own storage: :meth:`calibration`) the host's own is measured at that
-        path there first, with NIXL's READs when `reads`, and its directory
-        there is removed with the block. On exit the leader stops first;
+        directory of its own there, which also holds its state directory,
+        where its Storage Server keeps the host's own transfer calibration,
+        READs from the leader's host included. On exit the leader stops first;
         the daemon ends when the leader's connection closes, which this
         waits for, and a daemon that outlives its leader fails the case, as
         does a process of it that did not exit with status 0, such as a main
@@ -504,21 +492,6 @@ class Deployments:
             devices = host.devices if devices is None else devices
             if devices is not None:
                 declared["CUDA_VISIBLE_DEVICES"] = ",".join(map(str, devices))
-            if calibration is not None:
-                host.run("mkdir", "-p", str(calibration.parent))
-                host.run(
-                    "env",
-                    *(f"{key}={value}" for key, value in declared.items()),
-                    *host.evoserve(
-                        "storage-server",
-                        "calibrate",
-                        "--output",
-                        str(calibration),
-                        *(["--reads"] if reads else []),
-                    ),
-                    timeout_s=CALIBRATION_S,
-                )
-                owned.callback(host.run, "rm", "-rf", str(calibration.parent))
             log = self.directory / f"{name}.log"
             member = host.start(
                 host.evoserve("serve", package),

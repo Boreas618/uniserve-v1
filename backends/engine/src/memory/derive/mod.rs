@@ -121,13 +121,13 @@ pub(crate) fn derive(
     let local = local?;
     ended?;
 
-    let local_links = listing
+    let (local_links, local_reads) = listing
         .transfer
         .as_ref()
-        .map(|transfer| transfer.links.clone())
+        .map(|transfer| (transfer.links.clone(), transfer.reads.clone()))
         .unwrap_or_default();
     let Some(sources) = storage::manifest::weights::merge_peers(
-        (local, local_links),
+        (local, local_links, &local_reads),
         &[gpu],
         weight_peers,
         (client.deployment(), None),

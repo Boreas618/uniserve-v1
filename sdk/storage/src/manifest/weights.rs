@@ -23,7 +23,8 @@ use super::{Binding, Epoch, Gpu, Rank, Storage};
 use crate::Key;
 use crate::records::{Location, Sharing};
 use crate::transfer::{
-    EndBandwidth, Link, LinkBandwidth, LinkEnd, Listing, RetainedWeights, TensorListing,
+    EndBandwidth, Link, LinkBandwidth, LinkEnd, Listing, ReadBandwidth, RetainedWeights,
+    TensorListing,
 };
 
 /// The name a rank's manifest is retained under, by which the manifests an
@@ -33,13 +34,6 @@ pub const NAME: &str = "weights manifest";
 /// The version of the manifest the worker writes and reads; a manifest of
 /// another version names no storage.
 pub const VERSION: u64 = 8;
-
-/// The conservative cross-host GPU-to-GPU bandwidth used by the copy manifest planner when the
-/// local Transfer Server has not yet reported a measured rate for a link from another host's
-/// GPU: 25 GB/s, strictly below same-host peer NVLink (100 GB/s) and within-GPU copies (1 TB/s)
-/// so local copies are always preferred, and below both NVLink fabric (~450 GB/s) and 400G RDMA
-/// (~50 GB/s) so cross-host copies are planned rather than marked unreachable.
-pub const REMOTE_GPU_BYTES_PER_SECOND: u64 = 25_000_000_000;
 
 /// One retained storage of a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,8 +57,8 @@ struct Read {
 
 /// The weights one epoch retains on a host, as the source epoch of a copy
 /// manifest, and the links and ends its Transfer Server measured between the GPUs:
-/// none on a host whose Transfer Server copies by no calibration, where a
-/// manifest maps what each GPU retains and copies nothing.
+/// none until its Transfer Server reported them, while a manifest maps what each
+/// GPU retains and copies nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sources {
     pub epoch: Epoch,
@@ -176,19 +170,33 @@ pub fn peer_sources(
     (!ranks.is_empty()).then_some(Epoch { ranks })
 }
 
-/// Adds stated conservative cross-host GPU-to-GPU links ([`REMOTE_GPU_BYTES_PER_SECOND`]) into
-/// `links` for every `(remote_gpu, target_gpu)` pair not already present in `links`.
+/// Adds a link from each of `remote_gpus`, another host's GPUs, to each of `target_gpus` into
+/// `links` at the rate of READs from another host into the target GPU that this host's
+/// calibration timed (`reads`, [`crate::transfer::TransferListing::reads`]), for every pair
+/// `links` does not state yet.
 ///
 /// A host's Transfer Server reports a link from another host's GPU only after its first copy
-/// over that link; stating conservative links for peer source GPUs allows [`super::Manifest::compute`]
-/// to plan cross-host copies instead of marking remote weights unreachable, while preserving any
-/// measured rate already reported.
-pub fn add_remote_links(links: &mut Vec<LinkBandwidth>, remote_gpus: &[Gpu], target_gpus: &[Gpu]) {
+/// over that link, so before it the measured READ rate into the target is the rate such a copy
+/// runs at, and [`super::Manifest::compute`] plans cross-host copies by it; a rate a copy
+/// already reported is kept. A target GPU into which the calibration timed no READ gets no
+/// link, and the blocks only such a link would reach stay unreachable.
+pub fn add_remote_links(
+    links: &mut Vec<LinkBandwidth>,
+    remote_gpus: &[Gpu],
+    target_gpus: &[Gpu],
+    reads: &[ReadBandwidth],
+) {
     for &source in remote_gpus {
         for &destination in target_gpus {
             if source == destination {
                 continue;
             }
+            let Some(read) = reads
+                .iter()
+                .find(|read| read.destination == LinkEnd::Device { gpu: destination })
+            else {
+                continue;
+            };
             let stated = links.iter().any(|measured| {
                 let matches_source = match &measured.link.source {
                     LinkEnd::Device { gpu } => *gpu == source,
@@ -203,7 +211,7 @@ pub fn add_remote_links(links: &mut Vec<LinkBandwidth>, remote_gpus: &[Gpu], tar
                         source: LinkEnd::Device { gpu: source },
                         destination: LinkEnd::Device { gpu: destination },
                     },
-                    bytes_per_second: REMOTE_GPU_BYTES_PER_SECOND,
+                    bytes_per_second: read.bytes_per_second,
                 });
             }
         }
@@ -211,8 +219,8 @@ pub fn add_remote_links(links: &mut Vec<LinkBandwidth>, remote_gpus: &[Gpu], tar
 }
 
 /// Merges retained weights from each deduplicated peer endpoint in `weight_peers` into a host's
-/// local `sources` and `local_links`, adding conservative cross-host GPU links
-/// ([`add_remote_links`]) from every peer GPU to each of `target_gpus`.
+/// local `sources` and `local_links`, adding cross-host GPU links at the measured READ rates
+/// `local_reads` state ([`add_remote_links`]) from every peer GPU to each of `target_gpus`.
 ///
 /// Peer ranks whose GPU UUID already appears in `local` or in `target_gpus` are skipped so a
 /// peer never shadows a local GPU or turns a remote chunk into a local in-place mapping. Returns
@@ -222,7 +230,7 @@ pub fn add_remote_links(links: &mut Vec<LinkBandwidth>, remote_gpus: &[Gpu], tar
 ///
 /// Propagates the first error returned by `fetch_peer`.
 pub fn merge_peers<E>(
-    (local, local_links): (Option<Sources>, Vec<LinkBandwidth>),
+    (local, local_links, local_reads): (Option<Sources>, Vec<LinkBandwidth>, &[ReadBandwidth]),
     target_gpus: &[Gpu],
     weight_peers: &[String],
     (deployment, epochs): (&str, Option<&[u64]>),
@@ -270,7 +278,7 @@ pub fn merge_peers<E>(
     if ranks.is_empty() {
         return Ok(None);
     }
-    add_remote_links(&mut links, &remote_gpus, target_gpus);
+    add_remote_links(&mut links, &remote_gpus, target_gpus, local_reads);
     Ok(Some(Sources {
         epoch: Epoch { ranks },
         links,
