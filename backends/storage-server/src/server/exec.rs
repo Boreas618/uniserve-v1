@@ -1,9 +1,9 @@
-//! The storage server across an `exec` of the state-holding process (the architecture documentation,
-//! §11): the server stops between two rounds once nothing is in flight, and its whole state
-//! travels with the process's descriptors into the image the process executes next, which goes
-//! on serving every connection, tensor and buffer pool. No client sees a connection close: the
-//! listening sockets, every client's connection and pidfd, every storage's descriptor and every
-//! queue pair's memfd and doorbells stay open across the `exec`.
+//! The storage server across an `exec` of the state-holding process: the server stops between two
+//! rounds once nothing is in flight, and its whole state travels with the process's descriptors
+//! into the image the process executes next, which goes on serving every connection, tensor and
+//! buffer pool. No client sees a connection close: the listening sockets, every client's connection
+//! and pidfd, every storage's descriptor and every queue pair's memfd and doorbells stay open
+//! across the `exec`.
 //!
 //! The process's owner asks for the exec ([`crate::serve::Storage::freeze`]). From then on the
 //! buffer pools' thread takes no request and reads no `completed` word, so no work starts there

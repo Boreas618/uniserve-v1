@@ -1069,11 +1069,10 @@ impl Scheduler {
         }
     }
 
-    /// A fault of the serving schedule (SD §5.2 "Faults"): the schedule a trial kept serves again,
-    /// or with none kept a fresh instance of the serving one, and the engine is told; a fault of
-    /// a fresh instance before it completed a `pick`, or one whose recovery faults, fails the
-    /// scheduler. A value the interface refused is counted and, outside a trial, leaves the
-    /// instance serving.
+    /// A fault of the serving schedule: the schedule a trial kept serves again, or with none kept a
+    /// fresh instance of the serving one, and the engine is told; a fault of a fresh instance
+    /// before it completed a `pick`, or one whose recovery faults, fails the scheduler. A value the
+    /// interface refused is counted and, outside a trial, leaves the instance serving.
     pub(super) fn schedule_failed(&mut self, fault: Fault) {
         tracing::warn!(scheduler = self.index, %fault, "the schedule faulted");
         if matches!(fault, Fault::Illegal(_)) {

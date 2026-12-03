@@ -5,9 +5,9 @@
 //! ([`storage::Role::Head`], [`StorageClient::connect_head`]). Over that connection it opens the
 //! epoch's session with the deployment's buffer pool (`Open`, the architecture documentation) and
 //! closes it once its workers have stopped (`Close`), and it states what only the head knows: a
-//! segment of a device region its ranks created ([`StorageClient::grant`]), one they are about
-//! to release ([`StorageClient::withdraw`]), and where a rank of another host keeps its part of a
-//! region's units ([`StorageClient::place_remote`], BP §15).
+//! segment of a device region its ranks created ([`StorageClient::grant`]), one they are about to
+//! release ([`StorageClient::withdraw`]), and where a rank of another host keeps its part of a
+//! region's units ([`StorageClient::place_remote`]).
 //!
 //! The response to `Open` carries one queue pair per scheduler: the engine's end of each is mapped
 //! here and passed to its scheduler, whose submissions and completions travel in it with no system
@@ -25,7 +25,7 @@
 //! ([`WeightStore`](crate::memory::weights::WeightStore)), and the rank's share of its GPU's quota
 //! is stated and read through it. Over it the rank also states where its part of a device region's
 //! units lies ([`StorageClient::place`]) and takes its part of a host region
-//! ([`StorageClient::host_part`]), BP §14.2.
+//! ([`StorageClient::host_part`]).
 //!
 //! ## A region's storage across processes and epochs
 //!
@@ -801,12 +801,12 @@ impl StorageClient {
     /// Returns the engine's end of each scheduler's queue pair, in the order of
     /// `layout.schedulers`; the layout and the response are kept ([`Self::session`]).
     ///
-    /// The segments each device region of `layout` states were created by the engine's ranks
-    /// before this call, on every rank that maps the region (BP §14.2). A region an earlier
-    /// session named keeps the numbering the buffer pool holds for it (`Opened::limits`), which
-    /// may differ from the one `layout` states when the epochs measured their devices apart or
-    /// state another capacity: the kept layout states each region with the numbering the response
-    /// states, which the ranks lay their memory out by.
+    /// The segments each device region of `layout` states were created by the engine's ranks before
+    /// this call, on every rank that maps the region. A region an earlier session named keeps the
+    /// numbering the buffer pool holds for it (`Opened::limits`), which may differ from the one
+    /// `layout` states when the epochs measured their devices apart or state another capacity: the
+    /// kept layout states each region with the numbering the response states, which the ranks lay
+    /// their memory out by.
     ///
     /// The kept layout's units are those each region serves, which its schedulers resize it to
     /// once the engine is promoted (`crate::process::epoch::promote`); until then each region
@@ -933,8 +933,8 @@ impl StorageClient {
         Ok(registers)
     }
 
-    /// Ends the session: the epoch's workers have stopped, and the buffer pool does what it
-    /// does for an engine that is gone (BP §12.4).
+    /// Ends the session: the epoch's workers have stopped, and the buffer pool does what it does
+    /// for an engine that is gone.
     ///
     /// # Errors
     ///

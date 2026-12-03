@@ -1,5 +1,4 @@
-//! Declaration-driven context layouts derived from `Model::state` (the architecture documentation C3,
-//! the architecture documentation).
+//! Declaration-driven context layouts derived from `Model::state`.
 //!
 //! A model declares each context solely by its [`ContextDecl`] (`kind`, `window`, `by_content`,
 //! `bytes_per_position`). The base profiles the model's functions to derive the backing planes or
