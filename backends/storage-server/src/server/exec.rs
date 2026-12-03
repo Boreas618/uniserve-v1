@@ -931,7 +931,7 @@ mod tests {
             assert!(pair.submit(&record).unwrap());
         };
         // The allocator's answer to the question `question` of the pool: `offset` for its one page.
-        let answer = |question, offset| Request::Answer {
+        let answer = |question, offset| Request::Reply {
             question,
             offsets: vec![Some(offset)],
             moves: Vec::new(),
@@ -941,7 +941,7 @@ mod tests {
         let asked = |pair: &mut ::storage::QueuePair| {
             let (number, question) = completion(pair);
             assert_eq!(number, RequestId(0));
-            let Completion::Ask {
+            let Completion::Upcall {
                 question,
                 migrate: false,
                 demands,
@@ -1053,7 +1053,7 @@ mod tests {
         // At the step's end the allocator is asked for the moves it wants on its own; it wants
         // none.
         let (number, migrate) = completion(&mut pair);
-        let Completion::Ask {
+        let Completion::Upcall {
             question,
             migrate: true,
             demands,
@@ -1066,7 +1066,7 @@ mod tests {
         submit(
             &mut pair,
             8,
-            Request::Answer {
+            Request::Reply {
                 question,
                 offsets: Vec::new(),
                 moves: Vec::new(),

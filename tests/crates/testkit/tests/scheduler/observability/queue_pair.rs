@@ -86,7 +86,7 @@ fn nothing_is_written_while_the_completion_queue_lacks_room_for_every_response()
     harness.run(10);
     // An allocator's answer consumes the pool's question and is responded to by nothing.
     let mut outstanding: Vec<(u64, Request)> = numbered(&harness).split_off(before);
-    outstanding.retain(|(_, request)| !matches!(request, Request::Answer { .. }));
+    outstanding.retain(|(_, request)| !matches!(request, Request::Reply { .. }));
     assert!(!outstanding.is_empty());
     assert!(
         outstanding.len() < 16,
@@ -271,7 +271,7 @@ fn every_completion_with_entries_is_mapped_before_a_batch_reads_them() {
         .map(|(_, _, id, request, completion)| (id.0, format!("{request:?} {completion:?}")))
         .collect();
     for (number, request) in numbered(&harness) {
-        if matches!(request, Request::Answer { .. }) {
+        if matches!(request, Request::Reply { .. }) {
             continue;
         }
         let completion = response_to(&harness, number).unwrap();
@@ -363,8 +363,8 @@ fn a_refused_grow_fails_its_request_with_the_cause() {
     assert_eq!(harness.failure(), None);
 }
 
-/// Every question the buffer pool asks the queue pair's allocator (`Completion::Ask`) is answered
-/// once, by an `Answer` naming it (BP: the queue pair's allocator).
+/// Every question the buffer pool asks the queue pair's allocator (`Completion::Upcall`) is
+/// answered once, by an `Answer` naming it (BP: the queue pair's allocator).
 #[test]
 fn every_question_the_pool_asks_is_answered_once() {
     let mut harness = Deployment::tokens().build();
@@ -379,14 +379,14 @@ fn every_question_the_pool_asks_is_answered_once() {
         .completions()
         .iter()
         .filter_map(|(_, _, completion)| match completion {
-            Completion::Ask { question, .. } => Some(*question),
+            Completion::Upcall { question, .. } => Some(*question),
             _ => None,
         })
         .collect();
     assert!(!asked.is_empty());
     let mut answered: HashMap<u64, usize> = HashMap::new();
     for (_, request) in numbered(&harness) {
-        if let Request::Answer { question, .. } = request {
+        if let Request::Reply { question, .. } = request {
             *answered.entry(question).or_default() += 1;
         }
     }

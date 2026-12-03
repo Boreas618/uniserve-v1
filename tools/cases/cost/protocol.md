@@ -129,7 +129,7 @@ Each amendment below is fixed before the runs it governs. Sections 11.1 to 11.3 
 
 ### 11.1 The measured EvoServe commit and its decision boundary
 
-Every EvoServe run of this protocol from `r1` on (the first EvoServe `r1` was interrupted, section 4 item 5) measures one commit of the tree whose scheduler lends its schedule decisions as branded candidates and picks (`evoserve::decision`, each `reject`, `pick` and `preempt` called through the interface's stub under a share of the schedule's mount point) and asks the core's scheduler for each call of a step (`Scheduler::judge`) before the step's decision (`Scheduler::decide`). The counters of section 6 keep their names and are read the same way, with these meanings at that commit:
+Every EvoServe run of this protocol from `r1` on (the first EvoServe `r1` was interrupted, section 4 item 5) measures one commit of the tree whose scheduler lends its schedule decisions as branded candidates and picks (`evoserve::decision`, each `reject`, `pick` and `preempt` called through the interface's stub under a share of the schedule's mount point) and asks the core's scheduler for each call of a step (`Scheduler::dry_run`) before the step's decision (`Scheduler::dispatch`). The counters of section 6 keep their names and are read the same way, with these meanings at that commit:
 
 | Counter label | Meaning at the measured commit |
 | --- | --- |

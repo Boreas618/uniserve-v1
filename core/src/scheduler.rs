@@ -1,7 +1,7 @@
 //! The scheduler and the executor: the bookkeeping of the step loop.
 //!
 //! Each step the scheduler lends the schedule package in effect the step's decision
-//! ([`Scheduler::decide`], answered by `Schedule::pick`): the requests that are ready and the
+//! ([`Scheduler::dispatch`], answered by `Schedule::pick`): the requests that are ready and the
 //! groups with room for a batch, as the candidates of one decision ([`crate::decision`]). The
 //! package answers which of them compute how many tokens, as picks of those candidates.
 //! [`Scheduler`] holds the facts that answer is about (which requests run, the positions the model
@@ -79,7 +79,7 @@
 //! scheduler.take(Input::Demand { request: 1, pending: 1 });
 //! Brand::new(|own| {
 //!     let (group, _) = own.lend(vec![0_u32]).split().remove(0);
-//!     scheduler.decide(|_requests, _groups| vec![(group, Vec::new())]);
+//!     scheduler.dispatch(|_requests, _groups| vec![(group, Vec::new())]);
 //! });
 //! ```
 //!
@@ -95,7 +95,7 @@
 //! let budget = Budget { tokens: 1, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
 //! scheduler.take(Input::Demand { request: 1, pending: 1 });
-//! scheduler.decide(|requests, groups| {
+//! scheduler.dispatch(|requests, groups| {
 //!     let (group, _) = groups.split().remove(0);
 //!     let (request, _) = requests.split().remove(0);
 //!     vec![(group, vec![(request, NonZeroU32::MIN)])]
@@ -157,7 +157,7 @@
 //! let budget = Budget { tokens: 2, requests: 1, queue_depth: 1, call_window: 1 };
 //! let mut scheduler = Scheduler::new(1, budget, 2);
 //! scheduler.take(Input::Demand { request: 1, pending: 1 });
-//! scheduler.decide(all);
+//! scheduler.dispatch(all);
 //!
 //! let mut ranks = Ranks { events: VecDeque::new(), launched: Vec::new() };
 //! run(&mut scheduler, &mut ranks);
@@ -165,7 +165,7 @@
 //! // The launch consumed the stated step; nothing is lent until the model states the next one.
 //! assert_eq!(ranks.launched.len(), 1);
 //! assert_eq!(scheduler.request_in_flight(1), 0);
-//! assert_eq!(scheduler.candidates(), (vec![], vec![0]));
+//! assert_eq!(scheduler.runnable(), (vec![], vec![0]));
 //! assert_eq!(scheduler.refusals(), 0);
 //! ```
 //!
@@ -175,7 +175,7 @@
 //! the step with the call added, relative to the calls before it (verified as
 //! `Scheduler::spec_accepted`), in time independent of the step's size and logarithmic in the
 //! requests the scheduler holds; the step itself still reaches the scheduler only through
-//! [`Scheduler::decide`].
+//! [`Scheduler::dispatch`].
 //!
 //! [`Executor`] (`scheduler/executor.rs`) implements the group job/stamp/completed-word protocol
 //! of `KvExecutor.tla` (guarantees A1–A4 / X1–X4 to the buffer pool).
@@ -183,9 +183,9 @@
 //! Both [`Scheduler`] and [`Executor`] are verified in place by Verus against 1-to-1 TLA+ action
 //! specifications (`Scheduler.tla` and `KvExecutor.tla` in `tools/verification/scheduler/model/`)
 //! with zero `assume`, `admit`, or `external_body`. A decision's answer reaches the verified step
-//! only through [`Scheduler::decide`], and its form (`spec_batches_formed`) is the precondition of
-//! the step it applies: the decision's brand establishes it, which Verus, erasing lifetimes, does
-//! not see.
+//! only through [`Scheduler::dispatch`], and its form (`spec_batches_formed`) is the precondition
+//! of the step it applies: the decision's brand establishes it, which Verus, erasing lifetimes,
+//! does not see.
 
 use core::num::NonZeroU32;
 
@@ -1137,7 +1137,7 @@ impl Scheduler {
         }
     }
 
-    /// The form of every answer made of picks of the step's decision ([`Scheduler::candidates`]),
+    /// The form of every answer made of picks of the step's decision ([`Scheduler::runnable`]),
     /// which the scheduler therefore never checks (`Scheduler.tla`'s `Formed`):
     /// - every batch names a group with room for a batch (`running[g] < queue_depth`), each group
     ///   once: the decision lends only such groups, and a group's pick is not `Copy`;
@@ -1441,7 +1441,7 @@ impl Scheduler {
         }
     }
 
-    /// TLA+ actions on a decision answered with `batches` ([`Scheduler::decide`]): `PickRefused`
+    /// TLA+ actions on a decision answered with `batches` ([`Scheduler::dispatch`]): `PickRefused`
     /// or `Answer`, under the decision's step, the next free step number; `DecideSpent` when no
     /// step number is left (`2^64` decisions are never made).
     pub(crate) open spec fn spec_decided(pre: Scheduler, post: Scheduler, batches: Seq<Batch>) -> bool {
@@ -1673,7 +1673,7 @@ type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>
 
 // The step's decision. It is outside `verus!` because what makes the precondition of `apply` and
 // `check` hold is the decision's brand, and Verus erases lifetimes: `answered` turns an answer
-// made of picks of `self.candidates()` back into the requests and groups they name (`Brand::index`
+// made of picks of `self.runnable()` back into the requests and groups they name (`Brand::integer`
 // gives each pick's index, its `spec_index`), and the compiler admits no other answer.
 //
 // - Every group of the answer is one `candidates` lent, so it has room for a batch; its pick is
@@ -1686,14 +1686,13 @@ type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>
 //
 // That is `spec_batches_formed`, so `apply` and `check` judge only what no type states.
 impl Scheduler {
-    // NAME-PENDING: `Scheduler::decide`.
     /// Lends the step's decision to `decide`, the schedule mounted at the scheduler's decision
-    /// point: the ready requests and the groups with room ([`Scheduler::candidates`]), as the
+    /// point: the ready requests and the groups with room ([`Scheduler::runnable`]), as the
     /// candidates of one decision. Its answer, made of picks of them, is applied under the next
     /// step: the scheduler refuses it whole with a fault (`Pinned`, `BeyondPending`,
     /// `BeyondBudget`), or judges the step with the watchdog and gives one [`Launch`] per
     /// non-empty batch.
-    pub fn decide<F>(&mut self, decide: F)
+    pub fn dispatch<F>(&mut self, decide: F)
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
@@ -1701,14 +1700,13 @@ impl Scheduler {
         self.apply(batches);
     }
 
-    // NAME-PENDING: `Scheduler::judge`.
     /// Whether the scheduler accepts the answer `decide` gives to the step's decision, changing
-    /// nothing: what [`Scheduler::decide`] would refuse, it returns as the fault.
+    /// nothing: what [`Scheduler::dispatch`] would refuse, it returns as the fault.
     ///
     /// # Errors
     ///
     /// The first fault of the answer, in the order it lists its work.
-    pub fn judge<F>(&self, decide: F) -> Result<(), Fault>
+    pub fn dry_run<F>(&self, decide: F) -> Result<(), Fault>
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
@@ -1722,18 +1720,18 @@ impl Scheduler {
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
-        let (requests, groups) = self.candidates();
+        let (requests, groups) = self.runnable();
 
         Brand::new(|brand| {
-            let answer = decide(brand.lend(requests.clone()), brand.lend(groups.clone()));
+            let answer = decide(brand.lease(requests.clone()), brand.lease(groups.clone()));
             answer
                 .into_iter()
                 .map(|(group, work)| Batch {
-                    group: groups[brand.index(group)],
+                    group: groups[brand.integer(group)],
                     work: work
                         .into_iter()
                         .map(|(request, tokens)| Work {
-                            request: requests[brand.index(request)],
+                            request: requests[brand.integer(request)],
                             tokens: tokens.get(),
                         })
                         .collect(),

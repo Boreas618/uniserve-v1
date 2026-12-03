@@ -125,7 +125,7 @@ fn main() {
                     let batches = batches_of(input.get("batches"));
                     assert!(lends(&s, &batches), "{ctx}: the decision lends no answer {batches:?}");
                     let mut lent = true;
-                    s.decide(|requests, groups| picks(requests, groups, &batches, &mut lent));
+                    s.dispatch(|requests, groups| picks(requests, groups, &batches, &mut lent));
                     drain(&mut s)
                 }
                 "finish" => {

@@ -1,7 +1,7 @@
 //! The scheduler's probe points: the functions of the interfaces the loop
 //! calls, observed by reading the clock around the call.
 //!
-//! - `Schedule::pick`: the step's decision of every group's batch ([`Scheduler::decide`]), its
+//! - `Schedule::pick`: the step's decision of every group's batch ([`Scheduler::dispatch`]), its
 //!   span holding the queue it decided over;
 //! - `Runner::run`: a batch's execution, from its submission to its output, its span holding the
 //!   batch's work;

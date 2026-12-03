@@ -49,7 +49,7 @@ fn picks<'s>(
 /// Whether the step's decision lends every group and request `batches` names (`Lent`).
 fn lends(s: &Scheduler, batches: &[Batch]) -> bool {
     let mut lent = true;
-    let _ = s.judge(|requests, groups| picks(requests, groups, batches, &mut lent));
+    let _ = s.dry_run(|requests, groups| picks(requests, groups, batches, &mut lent));
     lent
 }
 
@@ -57,7 +57,7 @@ fn lends(s: &Scheduler, batches: &[Batch]) -> bool {
 /// its judgment passes them.
 fn accepted(s: &Scheduler, batches: &[Batch]) -> bool {
     let mut lent = true;
-    let judged = s.judge(|requests, groups| picks(requests, groups, batches, &mut lent));
+    let judged = s.dry_run(|requests, groups| picks(requests, groups, batches, &mut lent));
     lent && judged.is_ok()
 }
 
