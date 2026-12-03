@@ -965,8 +965,7 @@ extern "C" __global__ void __launch_bounds__(64, 8) shared_combine_t3_bf16_sm100
 // - Uses `0 B` static SMEM and `kTcgen05SmemBytes = 58,368 B` dyn SMEM (`58,368 + 1,024 B`
 //   reserved = `59,392 B`), `TMEM_COLS = 128`, `224` threads (`48r` = `10,752` regs), under
 //   `cudaSharedmemCarveoutMaxShared` (`228 KiB`).
-// - `S2C3` `ExpertUp` (`live` & `wave2w`) uses `75,904 B` total SMEM, `128` TMEM cols,
-//   `16,128..17,920r`.
+// - `S2C3` `ExpertUp` uses `75,904 B` total SMEM, `128` TMEM cols, `16,128..17,920r`.
 // - Smallest possible SMEM of ANY 4 CTAs `(s, d)` with `s + d = 4` is `4 * 59,392 = 237,568 B
 //   > 233,472 B`: hardware strictly forbids `>= 4` CTAs/SM across ANY mix of `S2C3` +
 //   `SharedDown`.
