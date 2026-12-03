@@ -102,33 +102,25 @@ __device__ __forceinline__ void tmem_alloc_keep(uint32_t* dst_smem, uint32_t nco
 // starts its main phase: it stages its weights beside it and never shares the SM with a second CTA of its own kernel.
 // Stage hand-over. A kernel waits for its predecessor with griddepcontrol.wait: only warp 0 executes it, the other
 // warps park on the CTA barrier and are released together; warp 0 then gives up the tensor-memory allocation permit
-// (see above). An experimental alternative (Sync::prev set) polls a counter that the predecessor's CTAs add to.
-// Before its dependency wait a kernel reads only the packed weights and writes nothing to global memory: a kernel
-// launched with programmatic dependence may start while its predecessor, and kernels before that one, still run,
-// and their writes are visible only after the wait. Everything a kernel clears or reads of the step (the call's
-// inputs, the states and their pages, the scratch) follows its wait, with ordinary coherent loads. The one exception
-// is the call's first kernel, launched without programmatic dependence (`Runner::go`): it starts only once
-// everything before it on the stream is complete, so it may load the call's inputs first (`CombineP::early`).
-struct Sync { const uint32_t* prev; uint32_t* mine; uint32_t* next; uint32_t grid; };
-__device__ __forceinline__ void pdl_launch(const Sync& sy) {
-  if (sy.next && blockIdx.x == 0 && threadIdx.x == 0) *sy.next = 0;
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-}
-__device__ __forceinline__ void pdl_wait(const Sync& sy) {
+// (see above). Before its dependency wait a kernel reads only the packed weights and writes nothing to global
+// memory: a kernel launched with programmatic dependence may start while its predecessor, and kernels before that
+// one, still run, and their writes are visible only after the wait. Everything a kernel clears or reads of the step (the call's inputs, the states and their pages, the scratch)
+// follows its wait, with ordinary coherent loads. The call's first kernel is launched without programmatic
+// dependence (`Runner::go`): it starts only once everything before it on the stream is complete, so it has no wait
+// (`Dependent = false`) and loads the call's inputs at once (`k_combine<G, true>`).
+// `Sync::mine`: a counter the stage's CTAs add one to once each is done (`stage_done`), which a later stage polls
+// after its own wait when it must also see a stage other than its predecessor complete (`ArP::exp_done`).
+struct Sync { uint32_t* mine; };
+__device__ __forceinline__ void pdl_launch() { asm volatile("griddepcontrol.launch_dependents;" ::: "memory"); }
+template <bool Dependent = true>
+__device__ __forceinline__ void pdl_wait() {
   if (threadIdx.x < 32) {
-    if (sy.prev) {
-      if (threadIdx.x == 0) {
-        uint32_t v;
-        do { asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(sy.prev) : "memory"); } while (v != sy.grid);
-      }
-    } else {
-      asm volatile("griddepcontrol.wait;" ::: "memory");
-    }
+    if constexpr (Dependent) asm volatile("griddepcontrol.wait;" ::: "memory");
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
   }
   __syncthreads();
 }
-// The stage's outputs are written (every thread is past its stores): tell the next stage (counter hand-over only).
+// The stage's outputs are written (every thread is past its stores): tell the stage that polls `mine`.
 // The fence makes this thread's writes visible to every SM first: without it the counter overtakes data, even
 // data issued earlier by the same processing block of the SM. It takes about 0.3 us.
 __device__ __forceinline__ void stage_done(const Sync& sy) {

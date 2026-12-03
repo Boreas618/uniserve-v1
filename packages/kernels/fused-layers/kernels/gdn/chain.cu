@@ -26,7 +26,6 @@ struct CombineP {
   Zero z[2];               // accumulator slices of later kernels to clear
   uint8_t* zero;           // a plain byte range to clear, or null
   uint64_t zero_bytes;
-  int early;               // launched without programmatic dependence: load the first pass before the (no-op) wait
   int T, NW, inj_stride;
   Sync sy;
   Trace tr;
@@ -37,7 +36,9 @@ constexpr int COMBINE_THREADS = 320;
 // - G=1 (T<=64): direct write, 0 dynamic SMEM, ~63 regs/thr, 2 CTAs/SM -> up to 256 CTAs at T=64.
 // - G=4 (T>=128): load normw[s] once, stage PACK8(x) into bank-conflict-free SMEM [4][322],
 //   and flush p.xop in coalesced 64B stores at 2 CTAs/SM (20 warps/SM -> 2x HBM occupancy).
-template <int G>
+// - First: the call's first kernel, launched without programmatic dependence (`Runner::go`): everything before it on
+//   the stream is complete when it starts, so it has no dependency wait and loads its first token pair at once.
+template <int G, bool First>
 __global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_constant__ CombineP p) {
 #if GDN_TARGET
   extern __shared__ __align__(128) uint4 xbuf[];
@@ -45,7 +46,7 @@ __global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_con
   const int v = threadIdx.x, lane = v & 31, warp = v >> 5;
   constexpr int STRIDE = (G == 4) ? 322 : 321;
   trace_start(p.tr);
-  pdl_launch(p.sy);
+  pdl_launch();
 
   const int ntok_grp = (p.T + G - 1) / G;
   const int ngroups = ntok_grp * HC;
@@ -58,7 +59,7 @@ __global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_con
     // Immutable weights: always safe to load before pdl_wait.
     n0 = *reinterpret_cast<const float4*>(p.normw + s0 * HIDDEN + v * 8);
     n1 = *reinterpret_cast<const float4*>(p.normw + s0 * HIDDEN + v * 8 + 4);
-    if (p.early) {
+    if constexpr (First) {
       // Call's first kernel (no programmatic predecessor): pre-load first token pair before no-op wait.
       const int t0 = (u0 >> 2) * G;
       if (t0 < p.T) {
@@ -76,7 +77,7 @@ __global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_con
     }
   }
 
-  pdl_wait(p.sy);
+  pdl_wait<!First>();
   trace_wait(p.tr);
   if (p.zero) {
     const uint64_t nvec = (p.zero_bytes + 15) / 16;
@@ -94,7 +95,7 @@ __global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_con
     }
     const float nw[8] = {n0.x, n0.y, n0.z, n0.w, n1.x, n1.y, n1.z, n1.w};
     if constexpr (G == 1) {
-      const bool pre = p.early && u == u0;
+      const bool pre = First && u == u0;
       if (!pre) {
         hv0 = *reinterpret_cast<const uint4*>(p.hid + (size_t)(t0 * HC + s) * HIDDEN + v * 8);
         bv0 = *reinterpret_cast<const uint4*>(p.bo + (size_t)t0 * HIDDEN + v * 8);
@@ -126,7 +127,7 @@ __global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_con
     } else {
 #pragma unroll 1
       for (int k0 = 0; k0 < G; k0 += 2) {
-        const bool pre = p.early && u == u0 && k0 == 0;
+        const bool pre = First && u == u0 && k0 == 0;
         const int ta = t0 + k0, tb = t0 + k0 + 1;
         uint4 ha, ba, hb, bb;
         float ga = 0.f, gb = 0.f;
@@ -256,8 +257,7 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
   uint8_t* ring = sm + 128;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   trace_start(p.tr);
-  pdl_launch(p.sy);
-
+  pdl_launch();
   // this CTA's unit
   const int nsm = gridDim.x, ncell = p.ngroup * p.nwin;
   int cell, part, parts;
@@ -302,7 +302,7 @@ __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ G
     if (threadIdx.x < 32) asm volatile("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" ::: "memory");
     __syncthreads();
   } else {
-    pdl_wait(p.sy);
+    pdl_wait();
   }
   trace_wait(p.tr);
 
@@ -437,8 +437,8 @@ constexpr int GR_THREADS = 256;
 __global__ void __launch_bounds__(GR_THREADS, 4) k_gemm_reduce_v4(const __grid_constant__ GemmRedP p) {
 #if GDN_TARGET
   trace_start(p.tr);
-  pdl_launch(p.sy);
-  pdl_wait(p.sy);
+  pdl_launch();
+  pdl_wait();
   trace_wait(p.tr);
 
   const int ncell = p.ngroup * p.nwin;
@@ -507,8 +507,8 @@ __global__ void __launch_bounds__(GR_THREADS, 2) k_gemm_reduce_coop(const __grid
   __shared__ float red_sm[32][33];   // padded stride 33: 0-way bank conflict on write and warp-0 read
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   trace_start(p.tr);
-  pdl_launch(p.sy);
-  pdl_wait(p.sy);
+  pdl_launch();
+  pdl_wait();
   trace_wait(p.tr);
 
   const int ncell = p.ngroup * p.nwin;
@@ -595,8 +595,8 @@ template <bool Coop>
 __global__ void __launch_bounds__(LOW_THREADS, 1) k_lowop(const __grid_constant__ LowP p) {
 #if GDN_TARGET
   trace_start(p.tr);
-  pdl_launch(p.sy);
-  pdl_wait(p.sy);
+  pdl_launch();
+  pdl_wait();
   trace_wait(p.tr);
   zero_slice(p.z);   // a write: after the wait
 
@@ -762,7 +762,7 @@ __device__ __forceinline__ void k_up_body(const UpP& p) {
   uint8_t* xs = ring + p.nslot * slot_bytes;                 // [4 streams][4 K columns][NWt][16 B]
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
   trace_start(p.tr);
-  pdl_launch(p.sy);
+  pdl_launch();
   const int ntt = (p.T + M - 1) / M, nunit = UP_TILES * ntt;
   const int nchunk = UP_KS / p.sps;
   const int u0 = blockIdx.x;
@@ -793,7 +793,7 @@ __device__ __forceinline__ void k_up_body(const UpP& p) {
   probe(p.tr, 0);
   if (warp == 0) tmem_alloc_keep(tmaddr, 256);
   probe(p.tr, 1);
-  pdl_wait(p.sy);
+  pdl_wait();
   trace_wait(p.tr);
   if constexpr (Fuse) zero_slice(p.z);   // a write: after the wait
   fence_after();
@@ -1141,7 +1141,7 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
   const int rl = g + 8 * (c4 & 1);          // the row of the warp's 16 this lane finishes (lanes c4 = 2, 3 repeat 0, 1)
   const int myrow = 16 * warp + rl;
   trace_start(p.tr);
-  pdl_launch(p.sy);
+  pdl_launch();
   const int nunit = p.B * VH;
   // channel segment s (0 q, 1 k, 2 v) of unit u starts at channel
   auto seg0 = [&](int u, int s) { const int hv = u % VH; return s == 0 ? (hv / 3) * HD : s == 1 ? KH * HD + (hv / 3) * HD : 2 * KH * HD + hv * HD; };
@@ -1177,7 +1177,7 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
   // Before the wait only parameters: the first unit's taps on their way into L2 and the gated norm's weight.
   if (warp == 0 && u0 < nunit && lane < 3) bulk_prefetch_l2(p.conv1d + (size_t)seg0(u0, lane) * 4, 2048);
   const float gw = p.gnorm[tid & 127];
-  pdl_wait(p.sy);
+  pdl_wait();
   trace_wait(p.tr);
   if (warp == 0 && u0 < nunit) issue_a(u0);
   if (tid == 0 && blockIdx.x == 0) *p.snap_next = 0;
@@ -1671,8 +1671,8 @@ __device__ __forceinline__ uint32_t sum4_bf16x2(uint32_t w0, uint32_t w1, uint32
 __device__ __forceinline__ void allreduce_body(const ArP& p) {
 #if GDN_TARGET
   trace_start(p.tr);
-  pdl_launch(p.sy);
-  pdl_wait(p.sy);
+  pdl_launch();
+  pdl_wait();
   if (p.exp_done) {
     if (threadIdx.x == 0) {
       uint32_t v;
@@ -1902,7 +1902,7 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
   __shared__ float rbuf[7 * 128];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   trace_start(p.tr);
-  pdl_launch(p.sy);
+  pdl_launch();
   // Pre-wait: immutable weights only (quantization scale and, for FuseSh, this CTA's shrows slice).
   const float a13 = p.scales[0];
   const int sr0 = FuseSh ? (int)((uint32_t)blockIdx.x * (uint32_t)HIDDEN / (uint32_t)gridDim.x) : 0;
@@ -1910,7 +1910,7 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
   if constexpr (FuseSh) {
     if (tid == 0 && sr1 > sr0) bulk_prefetch_l2(p.shrows + (size_t)sr0 * ED, (uint32_t)(sr1 - sr0) * ED * 2);
   }
-  pdl_wait(p.sy);
+  pdl_wait();
   trace_wait(p.tr);
   zero_slice(p.z);   // a write: after the wait
 
@@ -2209,7 +2209,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
   uint8_t* zero = b2 + 3 * X_B2;              // a K column of zeros
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   trace_start(p.tr);
-  if (!p.late_launch) pdl_launch(p.sy);
+  if (!p.late_launch) pdl_launch();
   if (tid == 0) {
     for (int i = 0; i < X_NS; i++) { mbar_init(&sm.full[i], 1); mbar_init(&sm.empty[i], 2); }
     for (int i = 0; i < 3; i++) { mbar_init(&sm.d1bar[i], 2); mbar_init(&sm.b2bar[i], 1); }
@@ -2222,8 +2222,8 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
   fence_proxy_async_smem();
   // Skip pre-wait L2 prefetch of w13 (wave0_direct streams straight into SMEM at 7+ TB/s during
   // assemble(0) without evicting xq/list_pack/src.matrices or stealing HBM BW from k_route/k_snap).
-  pdl_wait(p.sy);   // routing is complete; __syncthreads() inside pdl_wait also publishes sm.tmem
-  if (p.late_launch) pdl_launch(p.sy);
+  pdl_wait();   // routing is complete; __syncthreads() inside pdl_wait also publishes sm.tmem
+  if (p.late_launch) pdl_launch();
   trace_wait(p.tr);
   probe(p.tr, 0);
   fence_after();
@@ -2675,9 +2675,12 @@ cudaError_t launch(void (*kernel)(P), const P& p, int grid, int threads, int sme
 // on that rank's thread (as the first use of a kernel does, which loads it under a lock of the whole process). So the
 // first call of a process sets them, before any of its kernels is launched, and every later call only reads them.
 cudaError_t set_attributes() {
-  const std::pair<const void*, int> kernels[] = {{(const void*)k_combine<1>, 0},
-                                                 {(const void*)k_combine<2>, 2 * 321 * 16},
-                                                 {(const void*)k_combine<4>, 4 * 322 * 16},
+  const std::pair<const void*, int> kernels[] = {{(const void*)k_combine<1, false>, 0},
+                                                 {(const void*)k_combine<1, true>, 0},
+                                                 {(const void*)k_combine<2, false>, 2 * 321 * 16},
+                                                 {(const void*)k_combine<2, true>, 2 * 321 * 16},
+                                                 {(const void*)k_combine<4, false>, 4 * 322 * 16},
+                                                 {(const void*)k_combine<4, true>, 4 * 322 * 16},
                                                  {(const void*)k_gemm, CHAIN_SMEM_MAX},
                                                  {(const void*)k_gemm_reduce_v4, 0}, {(const void*)k_gemm_reduce_coop, 0},
                                                  {(const void*)k_lowop<false>, 0}, {(const void*)k_lowop<true>, 0},
@@ -2792,20 +2795,19 @@ struct Runner {
     p.hout = reinterpret_cast<uint16_t*>(which ? call->streams_out : scr + kL.h1);
     p.xop = scr + (which ? kL.x2op : kL.x1op);
     p.T = T; p.NW = NWd;
-    // The layer's inputs, loaded before the wait only by the call's first kernel: `go` launches it without
-    // programmatic dependence, so they are complete when it starts.
-    p.early = first;
     p.tr = Trace{nullptr, which ? S_COMBINE2 : S_COMBINE1};
+    // The call's first kernel loads the layer's inputs at once: `go` launches it without programmatic dependence,
+    // so they are complete when it starts (`k_combine<G, true>`).
     if (T > 128 && (NWd & 3) == 0) {
       const int cgrid = min(2 * nsm, ((T + 3) / 4) * HC);
-      return go(k_combine<4>, p, cgrid, COMBINE_THREADS, 4 * 322 * 16, s);
+      return go(first ? k_combine<4, true> : k_combine<4, false>, p, cgrid, COMBINE_THREADS, 4 * 322 * 16, s);
     }
     if (T >= 128 && (NWd & 1) == 0) {
       const int cgrid = min(2 * nsm, ((T + 1) / 2) * HC);
-      return go(k_combine<2>, p, cgrid, COMBINE_THREADS, 2 * 321 * 16, s);
+      return go(first ? k_combine<2, true> : k_combine<2, false>, p, cgrid, COMBINE_THREADS, 2 * 321 * 16, s);
     }
     const int cgrid = min(2 * nsm, T * HC);
-    return go(k_combine<1>, p, cgrid, COMBINE_THREADS, 0, s);
+    return go(first ? k_combine<1, true> : k_combine<1, false>, p, cgrid, COMBINE_THREADS, 0, s);
   }
   int down(int which) {
     // At T >= 64 use 128-row tiles (TG=1) so the split-K partial buffer stays bounded by PART_BYTES
