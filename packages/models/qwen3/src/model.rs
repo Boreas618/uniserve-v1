@@ -177,7 +177,7 @@ impl Model for Qwen3 {
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
-        let dtype = config.dtype();
+        let dtype = config.dtype;
         let weights = checkpoint.weights(dtype).at("model");
 
         // A forward runs over one group: at most one of the tensor, pipeline and sequence axes
@@ -245,14 +245,10 @@ impl Model for Qwen3 {
         }
     }
 
-    /// The prompt positions no step was issued for, as one prompt step; once every prompt
-    /// position is issued, a decode of the token the request continues from. The choice reads
-    /// the host's facts only (`unissued`), so it waits for no step in flight.
+    /// The prompt positions no step was issued for, then a decode of the token the request
+    /// continues from: Qwen3 has no drafter ([`layers::step::next_step`]).
     fn next(&self, request: &Request) -> Option<Forward> {
-        match request.unissued() {
-            0 => Some(Forward::new("forward", 1)),
-            left => Some(Forward::new("forward", left)),
-        }
+        Some(layers::step::next_step(request, None))
     }
 
     fn forward(&self, batch: &mut Batch<Qwen3State>) -> Result<Outputs> {

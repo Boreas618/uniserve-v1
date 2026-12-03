@@ -124,7 +124,6 @@ cupti_table! {
         stream_id = "cuptiGetStreamIdEx": fn(*mut c_void, *mut c_void, u8, *mut u32);
         context_id = "cuptiGetContextId": fn(*mut c_void, *mut u32);
         dropped_records = "cuptiActivityGetNumDroppedRecords": fn(*mut c_void, u32, *mut usize);
-        timestamp = "cuptiGetTimestamp": fn(*mut u64);
         version = "cuptiGetVersion": fn(*mut u32);
     }
 }
@@ -248,23 +247,6 @@ macro_rules! driver_calls {
     };
 }
 pub(crate) use driver_calls;
-
-pub fn timestamp() -> Result<u64> {
-    let cupti = cupti()?;
-    let mut now = 0;
-    // SAFETY: CUPTI writes one value.
-    check(unsafe { (cupti.timestamp)(&mut now) }, "cuptiGetTimestamp")?;
-    Ok(now)
-}
-
-/// The CUPTI API version (`CUPTI_API_VERSION` of the loaded library).
-pub fn version() -> Result<u32> {
-    let cupti = cupti()?;
-    let mut version = 0;
-    // SAFETY: CUPTI writes one value.
-    check(unsafe { (cupti.version)(&mut version) }, "cuptiGetVersion")?;
-    Ok(version)
-}
 
 #[cfg(test)]
 pub(crate) mod tests {

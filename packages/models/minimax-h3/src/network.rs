@@ -1132,10 +1132,11 @@ impl Transformer {
     }
 }
 
-/// The levels of every evaluation of the schedule: per step, the video's, the audio's, and for
-/// a network that serves conditions a visual condition's (at least its anchor's) and an audio
-/// condition's (clean), as `1 − sigma`.
-pub(crate) fn levels(schedule: &ScheduleConfig, conditioned: bool) -> Vec<Vec<f32>> {
+/// The levels of every evaluation of the schedule, as `1 − sigma`: per step, the video's, the
+/// audio's, a visual condition's (at least its anchor's) and an audio condition's (clean). The
+/// released network and every student serve keyframes beside the prompt, so every network's
+/// modulation holds the conditions' levels.
+pub(crate) fn levels(schedule: &ScheduleConfig) -> Vec<Vec<f32>> {
     let steps = schedule.num_steps();
     // `affine(-1, 1)`: the product, then the sum, each rounded in FP32.
     let time = |sigma: f32| -sigma + 1.0;
@@ -1144,11 +1145,12 @@ pub(crate) fn levels(schedule: &ScheduleConfig, conditioned: bool) -> Vec<Vec<f3
         .map(|step| {
             let (video_sigma, audio_sigma) = schedule.step_sigmas(step);
             let video = time(video_sigma);
-            let mut row = vec![video, time(audio_sigma)];
-            if conditioned {
-                row.extend([video.max(VISUAL_CONDITION_TIME), AUDIO_CONDITION_TIME]);
-            }
-            row
+            vec![
+                video,
+                time(audio_sigma),
+                video.max(VISUAL_CONDITION_TIME),
+                AUDIO_CONDITION_TIME,
+            ]
         })
         .collect()
 }

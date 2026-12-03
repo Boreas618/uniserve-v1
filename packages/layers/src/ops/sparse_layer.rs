@@ -127,6 +127,58 @@ operator! {
 }
 
 operator! {
+    /// The attention and hyper-connection stages of [`SparseLayer`] without its routed experts:
+    /// runs the attention hyper-connection, indexed sparse attention (with optional per-pass
+    /// placement overrides `lengths`, `offsets`, `queries`, `slots`, `ring_override`), output
+    /// projection + all-reduce, and the MoE hyper-connection, returning `(hidden_out, moe_input,
+    /// logits_out)` so callers with non-NVFP4 routed experts (such as a BF16 MTP drafter) share
+    /// the fused SM100a attention and hyper-connection kernels.
+    SparseLayerAttention, SparseLayerAttentionArgs = "sparse_layer_attention" {
+        hidden: read,
+        block_output: read,
+        logits: read,
+        attention_norm: read,
+        attention_down: read,
+        attention_up: read,
+        attention_up_tiles: read,
+        projection: read,
+        projection_tiles: read,
+        q_norm: read,
+        k_norm: read,
+        index_q_norm: read,
+        index_k_norm: read,
+        o_proj: read,
+        o_proj_tiles: read,
+        moe_norm: read,
+        moe_down: read,
+        moe_up: read,
+        moe_up_tiles: read,
+        entry: read,
+        position: read,
+        state_entry: read,
+        live: read,
+        leading: read,
+        trailing: read,
+        lengths: read,
+        offsets: read,
+        queries: read,
+        slots: read,
+        ring_override: read,
+        inv_freq: read,
+        axes: integer,
+        kv_past: read,
+        kv_present: write,
+        ring: write,
+        capacity: integer,
+        layer: integer,
+        axis: integer,
+        hidden_out: output,
+        moe_input: output,
+        logits_out: output,
+    }
+}
+
+operator! {
     /// A dense BF16 weight `[columns, inner]` packed into the tiles of the layer's four-row
     /// products, `out` U8 (its own layout, `ceil(columns / 16) · 8 · ceil(inner / 128) · 512`
     /// bytes), at the model's open.
@@ -148,10 +200,12 @@ operator! {
 operator! {
     /// A rank's NVFP4 routed experts packed at the model's open into the layer's expert tiles.
     ///
-    /// - `first` `[512, 320, 1280]` U8 and `first_scales` `[512, 320, 160]` E4M3: each expert's
-    ///   first product, its 160 gate rows then its 160 up rows of this rank's columns, FP4 pairs
-    ///   and one scale a 16 values, row-major; `first_global` `[512]` F32 their weight scales;
-    /// - `second` `[512, 2560, 80]` U8, `second_scales` `[512, 2560, 10]` E4M3, `second_global`
+    /// - `first` `[512, 384, 1280]` U8 in [`super::Nvfp4FusedMoe::UP_GATE`] and `first_scales`
+    ///   `[512, 384, 160]` E4M3 in [`super::Nvfp4FusedMoe::UP_GATE_SCALES`], borrowed from the
+    ///   layer's already-loaded routed stacks; `first_global` `[2, 512]` F32 their up then gate
+    ///   weight scales;
+    /// - `second` `[512, 2560, 96]` U8 in [`super::Nvfp4FusedMoe::DOWN`], `second_scales`
+    ///   `[512, 2560, 12]` E4M3 in [`super::Nvfp4FusedMoe::DOWN_SCALES`], `second_global`
     ///   `[512]` F32: the second product over this rank's 160 columns;
     /// - `input_scale` and `intermediate_scale` `[1]` F32: the global scales of the block's
     ///   input and of the activation between the products (the largest of the experts').

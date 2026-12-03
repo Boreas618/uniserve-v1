@@ -1,5 +1,5 @@
 //! A rank's device memory: its arena's layout and capacity, and the division of the GPU's quota
-//! among its storages (the architecture documentation, steps 5-6 and 11-16).
+//! among its storages.
 //!
 //! A rank divides what its GPU's quota leaves it once its weights are mapped, from figures that
 //! are stated or measured by then (`crate::memory::division`): the process's own bytes, the
@@ -301,7 +301,7 @@ impl ModelRunner {
     /// quota holds now leaves once the weights are mapped and those regions and the cache's
     /// fewest units are taken out, when fewer fit ([`division::request_slots`]), each slot's
     /// storages as [`Self::slot_storage`] states them and, for a model that keeps a recurrent
-    /// state, its state blocks in the pool ([`Self::slot_state_units`]); agreed over `host` as
+    /// state, its state blocks in the pool ([`slot_states`]); agreed over `host` as
     /// the fewest any of its ranks holds, since the ranks of a group serve the same requests. The
     /// pool's fewest units hold every slot's state blocks beside the cache's.
     ///

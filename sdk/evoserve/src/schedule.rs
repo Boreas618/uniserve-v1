@@ -479,7 +479,6 @@ impl<'s> Answer<'s> for Vec<Pick<'s, Request>> {
     }
 }
 
-// NAME-PENDING: `options`.
 /// The options that serve, as a schedule reads them.
 pub fn options() -> Options {
     match crate::abi::decode(&base::queue_options()) {
@@ -847,14 +846,14 @@ mod tests {
         // The host lends three requests and two groups, the requests in the order 3, 1, 2.
         let decoded: Vec<(usize, Vec<(usize, u32)>)> = Brand::new(|host| {
             let (first, rest) = host
-                .lend(requests())
+                .lease(requests())
                 .partition(|request| request.id().0 == 3);
             let mut lent_requests: Vec<Option<Pick<'_, Request>>> = Vec::new();
             for (pick, _) in first.split().into_iter().chain(rest.split()) {
                 lent_requests.push(Some(pick));
             }
             let lent_groups: Vec<Option<Pick<'_, Group>>> = host
-                .lend(groups())
+                .lease(groups())
                 .split()
                 .into_iter()
                 .map(|(pick, _)| Some(pick))
@@ -867,13 +866,13 @@ mod tests {
                 .to_vec();
             let wire = Brand::new(|guest| {
                 let request = guest
-                    .lend(crossed)
+                    .lease(crossed)
                     .split()
                     .into_iter()
                     .find(|(_, view)| view.id() == RequestId(1))
                     .map(|(pick, _)| pick)
                     .unwrap();
-                let group = guest.lend(groups()).split().remove(1).0;
+                let group = guest.lease(groups()).split().remove(1).0;
                 let mut batch = Batch::new(group);
                 batch.push(request, NonZeroU32::MIN);
                 vec![batch].encode(&guest)
@@ -888,9 +887,9 @@ mod tests {
                     let work = batch
                         .work
                         .into_iter()
-                        .map(|work| (host.index(work.request), work.tokens.get()))
+                        .map(|work| (host.integer(work.request), work.tokens.get()))
                         .collect();
-                    (host.index(batch.group), work)
+                    (host.integer(batch.group), work)
                 })
                 .collect()
         });
@@ -903,7 +902,7 @@ mod tests {
     fn a_position_of_no_candidate_or_named_twice_is_refused() {
         Brand::new(|host| {
             let mut lent: Vec<Option<Pick<'_, Request>>> = host
-                .lend(requests())
+                .lease(requests())
                 .split()
                 .into_iter()
                 .map(|(pick, _)| Some(pick))

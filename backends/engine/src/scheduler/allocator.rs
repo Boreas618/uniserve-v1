@@ -3,11 +3,15 @@
 //! questions.
 //!
 //! The pool asks the queue pair's allocator where each page of a step goes
-//! (`Completion::Ask`), and the scheduler answers with `Request::Answer`: `allocate(demands)`'s
+//! (`Completion::Upcall`), and the scheduler answers with `Request::Reply`: `allocate(demands)`'s
 //! offsets, or `migrate(demands)`'s moves when the pool asks it to make room. Places the pool
 //! learns are free (`Completion::Freed`) go to `deallocate`. The allocator holds no memory: the
 //! pool checks every answer against its own ledger, so a wrong answer costs a refusal or memory
-//! and never a page (`evoserve::allocator`).
+//! and never a page (`evoserve::allocator`). The pool starts each move it accepts as it takes the
+//! answer (`Completion::Move`) and refuses the others without a word to the queue pair, so a
+//! destination whose move had not started when the pool asks its next question goes to
+//! `deallocate` too: the allocator would otherwise hold those bytes for as long as it serves, and
+//! a cache that runs full keeps shrinking under it.
 //!
 //! The allocator is the deployment's when its module registers one, and the built-in packages'
 //! (`slab`) otherwise. The host serves an allocator's base objects (`allocator::arenas`,
@@ -27,13 +31,13 @@
 //!
 //! A shared arena may be full of the other epoch's pages when an instance first names it, so
 //! `allocator::held` delivers them a batch at a time (`evoserve::allocator::FETCH_MAX_PAGES`),
-//! and the batch that first delivers pages to a call re-arms the call's budget
-//! (`registry::rearm_budget`): the fuel bounds an instance's work per batch of pages it learns,
+//! and the batch that first delivers pages to a call replenishes the call's budget
+//! (`registry::replenish_budget`): the fuel bounds an instance's work per batch of pages it learns,
 //! as it bounds a call's work per question, whatever the arena holds. A batch a call reads again
-//! re-arms nothing, so every call still ends within a budget per page the arena holds.
+//! replenishes nothing, so every call still ends within a budget per page the arena holds.
 //!
 //! The fuel a call is given scales with the work the host asks of it in the same way: one
-//! schedule's fuel for every [`CALL_ITEMS`] items the call names, and one at least. An item of
+//! schedule's fuel for every [`FETCH_SIZE`] items the call names, and one at least. An item of
 //! `allocate` is a demand, of `deallocate` a page; `migrate` may move any page held, so its items
 //! are its unplaced demands and every page held in the queue pair's arenas. A step that admits
 //! prompts of many thousands of tokens names thousands of demands, and requests that end together
@@ -57,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use evoserve::allocator::{
-    Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page,
+    Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page, Room,
 };
 use evoserve::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
 use evoserve::request::{Request as View, RequestId as ViewId};
@@ -73,16 +77,15 @@ use super::types::Fault;
 const INTERFACE: &str = "Allocator";
 const KEY: &str = "allocator";
 
-// NAME-PENDING: `CALL_ITEMS`; the batch size of a fetch (`FETCH FORWARD n`,
-// `evoserve::allocator::FETCH_MAX_PAGES`).
-/// The items (demands, pages, or an arena's granules) a call is given one schedule's fuel for
+/// The fetch size of a call's fuel (JDBC's `fetchSize`, the `n` of SQL's `FETCH FORWARD n`): the
+/// items (demands, pages, or an arena's granules) a call is given one schedule's fuel for
 /// (`scheduler_config.schedule_fuel`). At the 10,000,000 instructions of the default, a call's
 /// share is about 19,500 an item, four times the most the built-in `slab` spends on one through
 /// the built-in packages' module over an 87.5 GB arena of Qwen3.6-35B-A3B's pages (about 5,000 a
 /// demand of an admission, 3,300 a demand of a decode step, 1,700 a page given back), and a
 /// migration over that arena takes about 10,000,000 with 109,000 pages held, under one budget
 /// per this many of them.
-const CALL_ITEMS: u64 = 512;
+const FETCH_SIZE: u64 = 512;
 
 /// The memory an allocator's instance may grow to: its indexes over every arena's pages.
 const MEMORY: usize = 256 << 20;
@@ -104,7 +107,7 @@ struct Places {
     owners: BTreeMap<(u32, u64), OwnerId>,
     /// The call being served's reach in each arena's held places: the byte after the first byte
     /// of the last page a batch delivered it. A batch from there on delivers pages the call has
-    /// not read, and re-arms its budget; one from before it delivers none it has not read.
+    /// not read, and replenishes its budget; one from before it delivers none it has not read.
     fetched: BTreeMap<u32, u64>,
 }
 
@@ -180,7 +183,7 @@ impl AllocatorHostObject for Host {
             let reach = places.fetched.entry(arena).or_default();
             if from >= *reach {
                 *reach = last.offset.saturating_add(1);
-                registry::rearm_budget();
+                registry::replenish_budget();
             }
         }
 
@@ -211,6 +214,16 @@ pub(super) struct Allocator {
     /// or one not here, is given fuel for the arena's granules again. Empty for an instance not
     /// yet called.
     indexed: BTreeMap<u32, u64>,
+    /// The destinations of the moves the serving instance named that the pool has not started,
+    /// by arena and offset, with their bytes. The instance holds each from the answer that names
+    /// it; the pool starts the moves it accepts (`Completion::Move`, [`Self::moving`]) as it takes
+    /// the answer, before it asks its next question, and refuses the rest without a word to the
+    /// queue pair. A destination still here when the next question comes is one the pool never
+    /// held, which the instance is told is free ([`Self::forget_unstarted`]).
+    unstarted: BTreeMap<(u32, u64), u64>,
+    /// The bytes of each page the last `allocate` placed nowhere: what a shortage that follows
+    /// it lacked, by page size (a context class's pages).
+    unplaced: Vec<u64>,
 }
 
 impl Allocator {
@@ -250,6 +263,8 @@ impl Allocator {
             fell_back: false,
             called: false,
             indexed: BTreeMap::new(),
+            unstarted: BTreeMap::new(),
+            unplaced: Vec::new(),
         })
     }
 
@@ -332,7 +347,7 @@ impl Allocator {
         !self.registry.resolves_in_deployment(INTERFACE, KEY)
     }
 
-    /// The answer to the pool's question `question` over `demands` (`Completion::Ask`), each
+    /// The answer to the pool's question `question` over `demands` (`Completion::Upcall`), each
     /// demand's owner resolved to its request by `requests`: `migrate`'s moves when `migrate`,
     /// `allocate`'s offsets otherwise. `held`, stated to a new instance, replaces every place the
     /// host knows; when it changes them after the serving instance was called, a new instance of
@@ -351,6 +366,9 @@ impl Allocator {
         held: Option<Vec<runtime::Page>>,
         requests: impl Fn(OwnerId) -> Option<RequestId>,
     ) -> Result<Vec<runtime::Request>, Fault> {
+        // The pool took the previous answer before it asked this question: a move it named that
+        // the pool did not start was refused, and its destination is free again.
+        let mut answers = self.forget_unstarted()?;
         if let Some(held) = held {
             let stated: BTreeMap<(u32, u64), u64> = held
                 .iter()
@@ -375,24 +393,28 @@ impl Allocator {
                 )?;
                 self.called = false;
                 self.indexed.clear();
+                self.unstarted.clear();
             }
         }
         // The built-in `slab` allocator never emits proactive moves on an empty periodic
         // `migrate(&[])`, so answer directly after applying any `held` snapshot above without
         // entering WebAssembly.
         if migrate && demands.is_empty() && self.uses_builtin() {
-            return Ok(vec![runtime::Request::Answer {
-                question,
-                offsets: Vec::new(),
-                moves: Vec::new(),
-            }]);
+            answers.insert(
+                0,
+                runtime::Request::Reply {
+                    question,
+                    offsets: Vec::new(),
+                    moves: Vec::new(),
+                },
+            );
+            return Ok(answers);
         }
         let asked: Vec<Demand> = demands
             .iter()
             .map(|demand| self.demand(demand, &requests))
             .collect();
 
-        let mut answers = Vec::new();
         let method = if migrate { "migrate" } else { "allocate" };
         let items = asked.len();
         let answer = match self.ask(&asked, migrate) {
@@ -413,6 +435,16 @@ impl Allocator {
 
         let (offsets, moves) = match answer {
             Asked::Offsets(offsets) => {
+                // Refilled in place: an answer that places everything leaves it empty without
+                // allocating.
+                self.unplaced.clear();
+                self.unplaced.extend(
+                    demands
+                        .iter()
+                        .zip(&offsets)
+                        .filter(|(_, offset)| offset.is_none())
+                        .map(|(demand, _)| demand.bytes),
+                );
                 let mut places = lock(&self.host.0);
                 for (demand, offset) in demands.iter().zip(&offsets) {
                     if let Some(offset) = offset {
@@ -422,17 +454,31 @@ impl Allocator {
                 }
                 (offsets, Vec::new())
             }
-            Asked::Moves(moves) => (Vec::new(), moves),
+            Asked::Moves(moves) => {
+                // Each destination in an arena is held by the instance from now on, and by the
+                // pool only once it starts the move.
+                for (page, to) in &moves {
+                    if let runtime::Location::Page(to) = to {
+                        self.unstarted.insert((to.arena, to.offset), page.bytes);
+                    }
+                }
+                (Vec::new(), moves)
+            }
         };
         answers.insert(
             0,
-            runtime::Request::Answer {
+            runtime::Request::Reply {
                 question,
                 offsets,
                 moves,
             },
         );
         Ok(answers)
+    }
+
+    /// The bytes of each page the last `allocate` answer placed nowhere.
+    pub(super) fn unplaced(&self) -> &[u64] {
+        &self.unplaced
     }
 
     /// Pages the pool learned are free: the host holds them no more, and the allocator is told.
@@ -452,6 +498,40 @@ impl Allocator {
                 places.owners.remove(&(page.arena, page.offset));
             }
         }
+        self.deallocate(pages)
+    }
+
+    /// The destinations of the moves the pool did not start ([`Self::unstarted`]): the pool
+    /// refused them, so no page lies there and the pool never states them free, and the instance
+    /// that named them is told they are, or it would hold their bytes for as long as it serves.
+    /// The host never held them ([`Self::moving`] holds a destination once its move starts).
+    ///
+    /// # Errors
+    ///
+    /// The built-in allocator's fault.
+    fn forget_unstarted(&mut self) -> Result<Vec<runtime::Request>, Fault> {
+        if self.unstarted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pages: Vec<Page> = std::mem::take(&mut self.unstarted)
+            .into_iter()
+            .map(|((arena, offset), bytes)| Page {
+                arena,
+                offset,
+                bytes,
+            })
+            .collect();
+        tracing::debug!(
+            pages = pages.len(),
+            "the pool started none of these moves: their destinations are free again"
+        );
+        self.deallocate(pages)
+    }
+
+    /// Tells the serving instance that `pages` are gone; a fault of the deployment's allocator
+    /// makes the built-in one answer from now on, which reads the places held from the host, and
+    /// returns `Instance`.
+    fn deallocate(&mut self, pages: Vec<Page>) -> Result<Vec<runtime::Request>, Fault> {
         let items = pages.len();
         let named: BTreeSet<u32> = pages.iter().map(|page| page.arena).collect();
         let deallocated = self.call::<_, ()>(
@@ -474,9 +554,48 @@ impl Allocator {
         }
     }
 
+    /// The serving instance's room for each of `sizes` ([`evoserve::allocator::Allocator::room`]):
+    /// how many pages of it `allocate` would place now without a move, at most its `enough`.
+    /// `None` when the instance does not count room (a reply of another length), which leaves
+    /// the caller to count free bytes; a fault of the deployment's allocator makes the built-in
+    /// one answer from now on, and returns `Instance` for the pool.
+    ///
+    /// # Errors
+    ///
+    /// The built-in allocator's fault.
+    pub(super) fn room(
+        &mut self,
+        sizes: &[Room],
+    ) -> Result<(Option<Vec<u64>>, Vec<runtime::Request>), Fault> {
+        let items = sizes.len();
+        let named: BTreeSet<u32> = sizes.iter().map(|size| size.arena).collect();
+        let counted = self.call::<_, Vec<u64>>(
+            evoserve::abi::allocator::ROOM,
+            &(sizes.to_vec(),),
+            items,
+            (&named, false),
+        );
+        let (counted, answers) = match counted {
+            Ok(counted) => (counted, Vec::new()),
+            Err(fault) if !self.fell_back => {
+                tracing::warn!(%fault, method = "room", items, "the deployment's allocator faulted: the built-in one answers");
+                self.fall_back()?;
+                (Vec::new(), vec![runtime::Request::Instance])
+            }
+            Err(fault) => {
+                tracing::warn!(%fault, method = "room", items, "the built-in allocator faulted");
+                return Err(fault);
+            }
+        };
+        let counted = (counted.len() == sizes.len()).then_some(counted);
+
+        Ok((counted, answers))
+    }
+
     /// A move's destination is held from the pool's `Move` on; its source until it is freed.
     pub(super) fn moving(&mut self, page: &runtime::Page, to: &runtime::Location) {
         if let runtime::Location::Page(to) = to {
+            self.unstarted.remove(&(to.arena, to.offset));
             let mut places = lock(&self.host.0);
             places.insert_held(to.arena, to.offset, page.bytes);
             if let Some(owner) = places.owners.get(&(page.arena, page.offset)).copied() {
@@ -584,7 +703,7 @@ impl Allocator {
     /// Method `method` of the serving instance on `arguments`, which name `items` items of work
     /// and, by their demands or pages, the arenas `named` (with `every`, a migration, which may
     /// rank the places of every arena), under a share of its mount point and one fuel for every
-    /// [`CALL_ITEMS`] of its items and the granules of the arenas it may index
+    /// [`FETCH_SIZE`] of its items and the granules of the arenas it may index
     /// ([`Self::arena_items`]); its failure, or a reply that does not decode, is the instance's
     /// fault.
     fn call<A: serde::Serialize, R: serde::de::DeserializeOwned>(
@@ -601,7 +720,7 @@ impl Allocator {
         lock(&self.host.0).fetched.clear();
         self.called = true;
         let items = (items as u64).saturating_add(self.arena_items(named, every));
-        let budgets = items.div_ceil(CALL_ITEMS).max(1);
+        let budgets = items.div_ceil(FETCH_SIZE).max(1);
         self.registry.set_fuel(self.fuel.saturating_mul(budgets));
         let output = self.registry.lease(INTERFACE, KEY, method, &input);
         self.registry.set_fuel(self.fuel);
@@ -652,6 +771,7 @@ impl Allocator {
         self.fell_back = true;
         self.called = false;
         self.indexed.clear();
+        self.unstarted.clear();
         Ok(())
     }
 }
@@ -785,9 +905,7 @@ mod tests {
     /// a fault of the serving allocator would add.
     fn offsets(answers: Vec<runtime::Request>) -> Vec<Option<u64>> {
         match answers.as_slice() {
-            [runtime::Request::Answer { offsets, moves, .. }] if moves.is_empty() => {
-                offsets.clone()
-            }
+            [runtime::Request::Reply { offsets, moves, .. }] if moves.is_empty() => offsets.clone(),
             other => panic!("one answer of offsets, and no new instance: {other:?}"),
         }
     }
@@ -959,7 +1077,7 @@ mod tests {
                 .answer((question, true), &[], None, |_| None)
                 .expect("the built-in allocator answers");
             assert!(
-                matches!(answers.as_slice(), [runtime::Request::Answer { moves, .. }] if moves.is_empty()),
+                matches!(answers.as_slice(), [runtime::Request::Reply { moves, .. }] if moves.is_empty()),
                 "no move, and no new instance, after the grant to {slabs} slabs: {answers:?}"
             );
 
@@ -1096,6 +1214,88 @@ mod tests {
         assert!(!allocator.fell_back);
     }
 
+    /// A shortage over one GPU's arena of four slabs, each holding one page of 1 MiB beside a
+    /// vacant slot: a page of 2 MiB finds no free slab, and the pool asks the built-in allocator
+    /// for the moves that make one, which name a destination in a vacant slot. Returns the
+    /// allocator and the one move it named.
+    fn shortage_with_one_move() -> (Allocator, (runtime::Page, runtime::Location)) {
+        const SLAB: u64 = 2 * MIB;
+
+        let mut allocator = built_in(4 * SLAB);
+        let held: Vec<runtime::Page> = (0..4).map(|slab| page(slab * SLAB, MIB)).collect();
+        let first = allocator
+            .answer((1, false), &[demand(SLAB)], Some(held), |_| None)
+            .expect("the built-in allocator answers");
+        assert_eq!(
+            offsets(first),
+            [None],
+            "no slab is free for a page of 2 MiB"
+        );
+
+        let answers = allocator
+            .answer((2, true), &[demand(SLAB)], None, |_| None)
+            .expect("the built-in allocator answers");
+        let moves = match answers.as_slice() {
+            [runtime::Request::Reply { offsets, moves, .. }] if offsets.is_empty() => {
+                moves.clone()
+            }
+            other => panic!("one answer of moves, and no new instance: {other:?}"),
+        };
+        assert_eq!(moves.len(), 1, "one page leaves its slab: {moves:?}");
+
+        (allocator, moves[0])
+    }
+
+    /// The pool refuses the move a shortage's migration names (its source is no live page, or
+    /// its block may not move), and so never holds the destination nor states it free. When the
+    /// pool asks its next question, the four vacant slots of 1 MiB are all free in its ledger,
+    /// and the allocator places a page in each of them.
+    #[test]
+    fn a_move_the_pool_did_not_start_leaves_its_destination_free() {
+        let (mut allocator, _) = shortage_with_one_move();
+
+        let pages: Vec<runtime::Demand> = (0..4).map(|_| demand(MIB)).collect();
+        let answers = allocator
+            .answer((3, false), &pages, None, |_| None)
+            .expect("the built-in allocator answers");
+
+        let placed = offsets(answers);
+        assert!(
+            placed.iter().all(Option::is_some),
+            "every vacant slot takes a page: {placed:?}"
+        );
+        assert!(!allocator.fell_back);
+    }
+
+    /// The pool starts the move a shortage's migration names: its destination holds the page from
+    /// then on, so of the four vacant slots of 1 MiB three remain, and the next question's fourth
+    /// page finds no room.
+    #[test]
+    fn a_move_the_pool_started_keeps_its_destination_held() {
+        let (mut allocator, (page, to)) = shortage_with_one_move();
+        allocator.moving(&page, &to);
+
+        let pages: Vec<runtime::Demand> = (0..4).map(|_| demand(MIB)).collect();
+        let answers = allocator
+            .answer((3, false), &pages, None, |_| None)
+            .expect("the built-in allocator answers");
+
+        let placed = offsets(answers);
+        assert_eq!(
+            placed.iter().filter(|offset| offset.is_some()).count(),
+            3,
+            "the started move's destination takes no page: {placed:?}"
+        );
+        let runtime::Location::Page(to) = to else {
+            panic!("the move goes to a place: {to:?}");
+        };
+        assert!(
+            !placed.contains(&Some(to.offset)),
+            "no page lands on the destination: {placed:?}"
+        );
+        assert!(!allocator.fell_back);
+    }
+
     /// An empty periodic `migrate(&[])` on the built-in `slab` allocator returns no moves without
     /// entering WebAssembly while still applying any `held` snapshot from the pool so subsequent
     /// allocations never overlap pages another queue pair placed.
@@ -1112,7 +1312,7 @@ mod tests {
             .expect("empty migrate answers");
         assert_eq!(
             answers,
-            vec![runtime::Request::Answer {
+            vec![runtime::Request::Reply {
                 question: 1,
                 offsets: Vec::new(),
                 moves: Vec::new(),
@@ -1136,7 +1336,7 @@ mod tests {
             .expect("empty migrate with held snapshot");
         assert_eq!(
             answers,
-            vec![runtime::Request::Answer {
+            vec![runtime::Request::Reply {
                 question: 3,
                 offsets: Vec::new(),
                 moves: Vec::new(),

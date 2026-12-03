@@ -1,25 +1,22 @@
 [package]
 name = "nn"
-description = "Modules, fused operators, weight loading and capability traits over the tensor library"
+description = "Fused operators, weight loading and the batch values of model capabilities over the tensor library"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
 
-# The neural-network library: `nn → ops → platform`, beside the tensor library. A model crate
-# depends on `nn`, `tensor` and `processing` only; what it may name of the crates below is
-# re-exported here.
+# The neural-network library: `nn → ops → platform`, beside the tensor library: the weight loading
+# and fused operators execution computes a model with.
 [dependencies]
 # Tensors, views and the CPU device every fused operator states its formula on.
 tensor.workspace = true
 # The operators a fused function launches (arguments and keys), tensors over
 # retained and allocated device storage, the one dispatch point, collectives and profiler ranges.
 ops.workspace = true
-# The phase vocabulary of a kernel's selection key (`proto::module::PhaseKind`), and the root file
-# a checkpoint states its format by (`proto::checkpoint::RootFile`).
+# The root file a checkpoint states its format by (`proto::checkpoint::RootFile`).
 proto.workspace = true
-# The vocabulary a video model states its pipeline and its requests in, which the capabilities'
-# rule methods take and return (`evoserve::video`).
+# The weight layouts a checkpoint's tensors are arranged in (`evoserve::checkpoint`).
 evoserve.workspace = true
 thiserror.workspace = true
 serde.workspace = true
@@ -32,8 +29,6 @@ sha2.workspace = true
 safetensors.workspace = true
 # A scalar's BF16 rounding on the host, as the tensor library computes it.
 half.workspace = true
-# Per-tensor FP8 and NVFP4 block-scale encoding on the host.
-float8.workspace = true
 
 [dev-dependencies]
 # The integration tests' checkpoints, meta forwards and values (`tests/crates/nn-testing`).

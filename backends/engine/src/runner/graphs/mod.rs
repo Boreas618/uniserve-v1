@@ -269,8 +269,6 @@ pub struct Graphs {
     inputs: u64,
     /// The slots the input buffer starts with.
     slots: usize,
-    /// Whether these are a rehearsal's graphs ([`Graphs::rehearsal`]).
-    rehearses: bool,
     /// The lease of the block of the runner's input tensors: the start of the runner's region,
     /// and for a rehearsal's graphs the start of the rehearsal's memory while it rehearses;
     /// `None` for graphs that hold no device, and for a rehearsal's before it rehearses.
@@ -316,7 +314,6 @@ impl Graphs {
             preparing: Context::meta(None),
             inputs,
             slots: 2,
-            rehearses: false,
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
             eager_staging: RefCell::new(None),
@@ -376,7 +373,6 @@ impl Graphs {
             preparing,
             inputs,
             slots,
-            rehearses: false,
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
             eager_staging: RefCell::new(None),
@@ -426,7 +422,6 @@ impl Graphs {
             preparing: Context::meta(Some(allocator.range())),
             inputs: self.inputs,
             slots: 1,
-            rehearses: false,
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(None),
             eager_staging: RefCell::new(None),
@@ -483,7 +478,6 @@ impl Graphs {
             preparing: Context::meta(None),
             inputs: self.inputs,
             slots: 1,
-            rehearses: true,
             // No input tensor of a rehearsal's forward lies anywhere until it rehearses.
             input_block: RefCell::new(None),
             launch_barrier: RefCell::new(None),
@@ -569,7 +563,6 @@ impl Graphs {
             preparing,
             inputs,
             slots: self.slots,
-            rehearses: false,
             input_block: RefCell::new(Some(block)),
             launch_barrier: RefCell::new(self.launch_barrier.borrow().clone()),
             // A rehearsal's graphs stage through a buffer of their own, made when they first
@@ -632,13 +625,6 @@ impl Graphs {
         from.settle()?;
         self.transfer_runtime_state(from);
         Ok(())
-    }
-
-    /// Whether these are a rehearsal's graphs ([`Graphs::rehearsal`]): their input tensors lie
-    /// in memory of their own, so what a forward over them writes at a fixed address a served
-    /// step reads must be the forward instance's own.
-    pub fn rehearses(&self) -> bool {
-        self.rehearses
     }
 
     /// The device a runner makes its tensors on: the GPU these graphs issue on, or the meta
@@ -1308,9 +1294,9 @@ impl Graphs {
         next: &Generation,
     ) -> Result<()> {
         for (operator, key, _) in profiled {
-            let launched = self.device.is_some()
-                || serving.is_some_and(|serving| serving.contains(operator, key));
-            if operator.as_ref() != BREAK && launched && !next.contains(operator, key) {
+            let launched =
+                self.device.is_some() || serving.is_some_and(|serving| serving.contains(key));
+            if operator.as_ref() != BREAK && launched && !next.contains(key) {
                 return Err(Error::Interface(format!(
                     "generation {} holds no kernel of `{operator}` for `{key}`, which bucket \
                      {bucket} launches",

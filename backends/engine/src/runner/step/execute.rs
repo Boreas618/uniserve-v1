@@ -49,9 +49,9 @@ impl StepRunner {
     }
 
     /// Issues one step of `batch`, a batch with rows, over `tables`, which the runner took at
-    /// `started`: steps 1 to 7 of the module documentation, then the copy of the step's
-    /// outputs to the host behind them. Nothing of the step is waited for; the returned flight
-    /// is what [`StepRunner::land`] reads once the device completed it.
+    /// `started`: steps 1 to 7 of the module documentation, the last the copy of the step's
+    /// outputs to the host behind the others. Nothing of the step is waited for; the returned
+    /// flight is what `land` reads once the device completed it.
     fn launch(&mut self, batch: &Batch, tables: &BlockTables, started: Instant) -> Result<Flight> {
         if self.union.as_ref().is_some_and(Member::experts_only) {
             return Err(Error::Invalid(format!(
@@ -753,21 +753,6 @@ impl Runner for StepRunner {
         self.union.take().map(crate::runner::UnionMember::new)
     }
 
-    fn has_retired(&self) -> bool {
-        self.readback
-            .as_ref()
-            .is_some_and(|readback| lock(readback).has_retired())
-            || self.slots.has_retired()
-            || self
-                .prepared
-                .as_ref()
-                .is_some_and(|(_, shape)| shape.slots.has_retired())
-            || self
-                .kept
-                .as_ref()
-                .is_some_and(|(_, shape)| shape.slots.has_retired())
-    }
-
     fn drain_retired(&mut self) -> usize {
         let mut drained = self
             .readback
@@ -1092,8 +1077,8 @@ impl Runner for StepRunner {
     }
 
     /// Launches the step of `batch` without waiting for it, when the batch overlaps
-    /// ([`StepRunner::overlaps`]): steps 1 to 7 of the module documentation and the copy of
-    /// its outputs to the host are issued, and the runner's lander thread lands the step once the
+    /// ([`StepRunner::overlaps`]): steps 1 to 7 of the module documentation, through the copy of
+    /// its outputs to the host, are issued, and the runner's lander thread lands the step once the
     /// device has completed it, then calls `resume`. The worker meanwhile takes its next job,
     /// which may be the next step, issued on the stream behind this one; [`Runner::execute`] of
     /// the batch then settles it with the outputs the lander assembled. A batch that does not

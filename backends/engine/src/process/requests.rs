@@ -588,13 +588,12 @@ impl MainProcess {
         self.send(front, from_engine::Kind::Event(event), None);
     }
 
-    /// The warm-up requests of admission's first opening (SD §3.2 "warm-up"): one token request
-    /// per scheduler of one prompt token and two generated tokens, greedy, ignoring the end of
-    /// sequence, reading and writing no cache, so every scheduler's prefill and decode path runs
-    /// before a client's request does. Each is the scheduler's warm-up request
-    /// (`Message::WarmUp`), which it numbers itself and whose events it drops. A deployment that
-    /// launches nothing on a device (the meta device) or does not serve such a request warms
-    /// nothing.
+    /// The warm-up requests of admission's first opening: one token request per scheduler of one
+    /// prompt token and two generated tokens, greedy, ignoring the end of sequence, reading and
+    /// writing no cache, so every scheduler's prefill and decode path runs before a client's
+    /// request does. Each is the scheduler's warm-up request (`Message::WarmUp`), which it numbers
+    /// itself and whose events it drops. A deployment that launches nothing on a device (the meta
+    /// device) or does not serve such a request warms nothing.
     pub(super) fn warm_up(&mut self) {
         if self.launch.engine_config.device.device != proto::config::DeviceKind::Cuda {
             return;

@@ -30,8 +30,8 @@ pub struct BaseCacheStats {
 
 /// Prefix-cache counters, where query fields count tokens.
 ///
-/// The engine's `SchedulerStatsReporter` fills only `base.queries` and
-/// `base.hits`; it reports the request and preemption counters as zero.
+/// The engine's scheduler fills `base.queries`, `base.hits` and `host_hits`; it reports the
+/// request and preemption counters as zero.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PrefixCacheStats {
     /// Embedded base cache counters.

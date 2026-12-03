@@ -65,17 +65,11 @@ pub(crate) struct Transition {
     pub(crate) lost: Option<u64>,
 }
 
-/// The lowercase hexadecimal SHA-256 digest of `value`'s JSON encoding: what names a
-/// configuration in the status, or a target in a rollback's mark.
-pub(crate) fn digest_of(value: &impl serde::Serialize) -> String {
-    trace::digest_of(value)
-}
-
 /// The digest of what `target` moves a deployment to: its build configuration and the options
 /// its generation's graphs are captured with, the root package's module among them.
 pub(crate) fn target_digest(target: &Epoch) -> String {
     let engine = &target.engine;
-    digest_of(&(engine.build_part().identity(), engine.graph_options()))
+    trace::digest_of(&(engine.build_part().identity(), engine.graph_options()))
 }
 
 /// One event of a wake as the model's `advance` input states it.

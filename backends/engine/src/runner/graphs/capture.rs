@@ -192,7 +192,7 @@ pub(crate) fn kernels_of(
             continue;
         }
 
-        if !generation.contains(operator, key) {
+        if !generation.contains(key) {
             return Err(ops::Error::MissingKernel {
                 operator: operator.clone(),
                 key: key.clone(),
@@ -200,7 +200,7 @@ pub(crate) fn kernels_of(
             }
             .into());
         }
-        let images = generation.images(operator, key);
+        let images = generation.images(key);
         for image in images {
             if !held.iter().any(|existing| Arc::ptr_eq(existing, &image)) {
                 held.push(image);

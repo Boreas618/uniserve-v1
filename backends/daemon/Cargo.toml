@@ -13,7 +13,6 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
-clap.workspace = true
 # The source a deployment's module is built from, its digest and this host's copy of it
 # (`compile::package`), and the seals of revisions (`compile::seal`).
 compile.workspace = true
@@ -32,12 +31,10 @@ sha2.workspace = true
 storage.workspace = true
 storage-server.workspace = true
 thiserror.workspace = true
-thiserror-ext.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tokio-util.workspace = true
 toml.workspace = true
 tracing.workspace = true
-tracing-futures.workspace = true
 evoserve.workspace = true
 evoserve-core = { workspace = true, features = ["serde"] }
 uuid.workspace = true
@@ -49,9 +46,6 @@ compile = { workspace = true, features = ["live-source"] }
 # The checkpoint resolution service `evoserve-download` runs, which the leader's resolution tests
 # resolve through over a socketpair, as the leader does through the child.
 download.workspace = true
-expect-test.workspace = true
-# The supervisor's stand-in rank process creates an interprocess event on a device.
-platform.workspace = true
 tempfile.workspace = true
 # Only `testkit::process` (fake process-link engine/node) — no engine/media/wasmtime fakes.
 testkit = { workspace = true, default-features = false }

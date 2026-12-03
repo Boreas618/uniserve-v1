@@ -22,6 +22,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from evoserve_testing.devices import check_cuda as checked
 
 torch = pytest.importorskip("torch")
 
@@ -91,13 +92,6 @@ def prepare(tmp_path_factory):
     )
     yield function
     checked(driver.cuModuleUnload(module))
-
-
-def checked(result: tuple) -> object:
-    """The value of a driver call, which must succeed."""
-    error, *values = result
-    assert int(error) == 0, error
-    return values[0] if values else None
 
 
 def u32(values) -> torch.Tensor:

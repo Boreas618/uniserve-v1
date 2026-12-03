@@ -83,7 +83,8 @@ WEIGHTS_SEED = 3838
 #: Bytes of one layer's packed weights and of a call's scratch (the
 #: modules' `kW.total` and `kL.total`, which they check).
 WEIGHT_BYTES = 454_136_064
-SCRATCH_BYTES = 72_667_136
+SCRATCH_BYTES = 55_754_752
+SNAP_SCRATCH_BYTES = 16_912_384
 #: The symmetric buffer the layer reserves: two all-reduces of [4 ranks][256
 #: tokens][2560] bf16 and one MiB, every 16-bit word armed with -0.0.
 SYMMETRIC_BYTES = 2 * 4 * 256 * HIDDEN * 2 + (1 << 20)
@@ -282,8 +283,83 @@ def generate_weights(seed: int = WEIGHTS_SEED) -> list[dict]:
     return out
 
 
+# Rows of one expert matrix as `Nvfp4FusedMoe` holds them: padded to a
+# multiple of 128 and, within each 32-row block, row r at (r % 4) * 8 + r / 4
+# (`Rows::Shuffled`); block scales in 128 x 4 tiles (`Tiles::Swizzled`). The
+# pack gathers the routed experts from that layout.
+HELD_UP_GATE_ROWS = 384
+# Bytes of E2M1 pairs a down row holds: 160 channels padded to 192.
+HELD_DOWN_BYTES = 96
+HELD_DOWN_SCALES = 12
+
+
+def _shuffled(rows: torch.Tensor) -> torch.Tensor:
+    return (rows // 32) * 32 + (rows & 3) * 8 + ((rows & 31) >> 2)
+
+
+def _swizzled(
+    rows: torch.Tensor, cols: torch.Tensor, padded_cols: int
+) -> torch.Tensor:
+    """Offsets of scale (row, col) in an expert's swizzled scale matrix."""
+    return (
+        (rows // 128) * (128 * padded_cols)
+        + (rows & 31) * 16
+        + ((rows & 127) >> 5) * 4
+        + (cols >> 2) * 512
+        + (cols & 3)
+    )
+
+
+def held_experts(w: dict) -> tuple[torch.Tensor, ...]:
+    """A rank's routed experts in `Nvfp4FusedMoe`'s held layout.
+
+    `UP_GATE` [E][384][H/2]: up row i at held row shuffled(2 i), gate row i
+    at shuffled(2 i + 1); `UP_GATE_SCALES` [E][384 * H/16] swizzled;
+    `DOWN` [E][H][96]: row r at shuffled(r); `DOWN_SCALES` [E][H * 12]
+    swizzled. Padding rows and columns are zero.
+    """
+    device = w["w13"].device
+    idx = torch.arange(EXPERT_DIM, device=device)
+    # The generated w13 holds the gate rows 0..159, then the up rows 160..319.
+    source = torch.cat((idx + EXPERT_DIM, idx))
+    held = _shuffled(torch.cat((2 * idx, 2 * idx + 1)))
+
+    up_gate = torch.zeros(
+        EXPERTS,
+        HELD_UP_GATE_ROWS,
+        HIDDEN // 2,
+        dtype=torch.uint8,
+        device=device,
+    )
+    up_gate[:, held] = w["w13"][:, source]
+    cols13 = torch.arange(HIDDEN // 16, device=device)
+    up_gate_scales = torch.zeros(
+        EXPERTS,
+        HELD_UP_GATE_ROWS * (HIDDEN // 16),
+        dtype=torch.uint8,
+        device=device,
+    )
+    at13 = _swizzled(held[:, None], cols13[None, :], HIDDEN // 16).flatten()
+    scales13 = w["w13_sf"].view(torch.uint8)[:, source]
+    up_gate_scales[:, at13] = scales13.flatten(1)
+
+    rows = _shuffled(torch.arange(HIDDEN, device=device))
+    down = torch.zeros(
+        EXPERTS, HIDDEN, HELD_DOWN_BYTES, dtype=torch.uint8, device=device
+    )
+    down[:, rows, : EXPERT_DIM // 2] = w["w2"]
+    cols2 = torch.arange(EXPERT_DIM // 16, device=device)
+    down_scales = torch.zeros(
+        EXPERTS, HIDDEN * HELD_DOWN_SCALES, dtype=torch.uint8, device=device
+    )
+    at2 = _swizzled(rows[:, None], cols2[None, :], HELD_DOWN_SCALES).flatten()
+    down_scales[:, at2] = w["w2_sf"].view(torch.uint8).flatten(1)
+    return up_gate, up_gate_scales, down, down_scales
+
+
 def pack_inputs(w: dict) -> list[torch.Tensor]:
     """A rank's shards in the order and shapes `pack.h` states."""
+    up_gate, up_gate_scales, down, down_scales = held_experts(w)
     hc = (w["attn_hc"], w["mlp_hc"])
     f32 = torch.float32
     return [
@@ -303,10 +379,11 @@ def pack_inputs(w: dict) -> list[torch.Tensor]:
             (w["gate"], w["shared_gate_up"], w["shared_expert_gate"])
         ).contiguous(),
         w["shared_down"].contiguous(),
-        w["w13"].contiguous(),
-        w["w13_sf"].view(torch.uint8).contiguous(),
-        w["w2"].contiguous(),
-        w["w2_sf"].view(torch.uint8).contiguous(),
+        up_gate,
+        up_gate_scales,
+        down,
+        down_scales,
+        # The [up, gate] tensor scales, one value serving both.
         torch.stack((w["w13_gs"], w["w13_gs"])).to(f32).contiguous(),
         w["w2_gs"].to(f32).contiguous(),
         torch.full((1,), A13, dtype=f32, device=w["gate"].device),
@@ -618,7 +695,7 @@ class LayerCall(ctypes.Structure):
                 "output",
                 "logits",
                 "weights",
-                "plan",
+                "snap_scratch",
                 "window",
                 "matrices",
                 "window_pages",
@@ -644,7 +721,7 @@ class LayerCall(ctypes.Structure):
             (name, ctypes.c_int64)
             for name in (
                 "weight_bytes",
-                "plan_bytes",
+                "snap_scratch_bytes",
                 "region_bytes",
                 "local_bytes",
                 "scratch_bytes",
@@ -922,6 +999,7 @@ class Layer:
     buffer: Symmetric
     local: list[torch.Tensor]
     scratch: list[torch.Tensor]
+    snap_scratch: list[torch.Tensor]
     multiprocessors: int
 
 
@@ -955,6 +1033,10 @@ def make_layer(directory: Path) -> Layer:
         ],
         scratch=[
             torch.empty(SCRATCH_BYTES, dtype=torch.uint8, device=r)
+            for r in range(WORLD)
+        ],
+        snap_scratch=[
+            torch.empty(SNAP_SCRATCH_BYTES, dtype=torch.uint8, device=r)
             for r in range(WORLD)
         ],
         multiprocessors=torch.cuda.get_device_properties(
@@ -1088,7 +1170,7 @@ def stage(layer: Layer, case: Case) -> Staged:
             staged[rank]["output"].data_ptr(),
             staged[rank]["logits"].data_ptr(),
             layer.packed[rank].data_ptr(),
-            None,
+            layer.snap_scratch[rank].data_ptr(),
             window.data.data_ptr(),
             matrices.data.data_ptr(),
             *[
@@ -1114,7 +1196,7 @@ def stage(layer: Layer, case: Case) -> Staged:
             out["output"].data_ptr(),
             out["logits"].data_ptr(),
             WEIGHT_BYTES,
-            0,
+            SNAP_SCRATCH_BYTES,
             layer.buffer.extent,
             256,
             SCRATCH_BYTES,

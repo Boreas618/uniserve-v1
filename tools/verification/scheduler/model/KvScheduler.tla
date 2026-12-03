@@ -724,7 +724,7 @@ PickRefused ==
     /\ UNCHANGED <<p, x, sq, cq>>
 
 (***************************************************************************)
-(* The buffer pool takes the next request of the submission queue (§11).   *)
+(* The buffer pool takes the next request of the submission queue.         *)
 (* A stamped request is deferred until `completed` reaches its stamp (R3). *)
 (***************************************************************************)
 Answer(c) == cq' = Append(cq, c)

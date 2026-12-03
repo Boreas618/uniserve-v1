@@ -68,24 +68,23 @@
 //! 5. the batch's page work that precedes the forward is issued ([`PageWork::BeforeReplay`]);
 //! 6. the padded columns are written into the input block, with the host values the forward
 //!    computes, and the bucket's graph is replayed;
-//! 7. the page work that follows the forward is issued ([`PageWork::AfterReplay`]);
-//! 8. the step's outputs are copied to page-locked host memory behind it (`readback`);
-//! 9. the event behind that copy is waited for, and the copies the batch took
+//! 7. the step's outputs are copied to page-locked host memory behind it (`readback`);
+//! 8. the event behind that copy is waited for, and the copies the batch took
 //!    ([`PageWork::Ended`]); one `CallOutput` per call is assembled from the outputs on the
 //!    host, in the batch's order, a refused call's as a failure.
 //!
-//! Steps 4 to 8 are issued on one stream in that order, which is the only synchronization
+//! Steps 4 to 7 are issued on one stream in that order, which is the only synchronization
 //! between them: the replay reads the slot state, the pooled page tables and the pages as the
 //! copies before it left them.
 //!
 //! ## Steps in flight
 //!
 //! A batch that overlaps (`StepRunner::overlaps`: no expert union, no content staging) is served
-//! in two turns of the worker. [`Runner::start`] issues steps 1 to 8 and returns; the runner's
+//! in two turns of the worker. [`Runner::start`] issues steps 1 to 7 and returns; the runner's
 //! lander thread waits for the event behind the step's read, reads the step's outputs into the
 //! batch's output and wakes the worker, which meanwhile issues its next job, the next step
 //! included, on the stream behind it. [`Runner::execute`] of the batch then settles the step with
-//! the output the lander assembled: step 9. The host's work for a step (its columns, the forward
+//! the output the lander assembled: step 8. The host's work for a step (its columns, the forward
 //! that writes the host values, the launch) is thus done while the device computes the step
 //! before it, as the scheduler's queue depth intends: the next decode reads its input token from
 //! the slot state the previous one committed on the device. The step's outputs are read from the
@@ -94,7 +93,7 @@
 //! again only once the stream has passed the copies that read them.
 //!
 //! A batch with no rows, which a group with copies queued and no other work is sent,
-//! takes only step 9: the table's changes and the copies
+//! takes only step 8: the table's changes and the copies
 //! reached the runner before it, nothing is replayed, the copies are waited for, and its output
 //! names no call. A step that fails waits for the copies all the same before it returns.
 //!
@@ -102,10 +101,10 @@
 //!
 //! The key/value cache belongs to the rank, which two runners of a device may share. The runner
 //! takes its tensors at construction and never copies a page: the tables' changes, the moves
-//! and copies of pages and the state restores are issued by the rank's arena through the hook
-//! given to [`StepRunner::set_page_work`]. A runner with no hook serves the batches that
-//! carry no page work and refuses one that carries some. [`wiring`] builds the runner and the
-//! hook from the rank's cache.
+//! and copies of pages and the state restores are issued by the rank's arena through its
+//! [`PageWorkHook`]. A runner with no hook serves the batches that carry no page work and
+//! refuses one that carries some. [`wiring`] builds the runner and the hook from the rank's
+//! cache.
 //!
 //! ## Expert unions
 //!
@@ -257,7 +256,21 @@ pub enum PageWork<'a> {
 }
 
 /// The seam through which the rank's cache issues a batch's page work on the runner's stream
-/// ([`StepRunner::set_page_work`]).
+/// (`wiring::page_work` builds it from the rank's cache).
+///
+/// The runner calls the hook on the worker thread: with [`PageWork::Tables`] for the changes of
+/// the device block table the worker hands it, with [`PageWork::Copies`] for the copies that
+/// start with a batch, and for every batch it serves with [`PageWork::BeforeReplay`] after the
+/// slot state's writes and before the replay, and with [`PageWork::Ended`] once the batch ended
+/// or failed; between batches, with [`PageWork::Holds`] for the regions the worker asks the
+/// runner whether it maps, and with [`PageWork::Ended`] when the worker waits for its copies.
+/// The hook issues on the stream the runner's graphs replay on, or on the rank's copy stream,
+/// and waits for nothing but at the end: the stream's order places the table writes, unit resets
+/// and state copies ahead of the replay that reads the pooled tables, the planes and the live
+/// blocks. A step's completion is returned after the end, so it is behind every copy of its
+/// batch.
+///
+/// A hook's error fails the batch.
 pub(crate) type PageWorkHook = Box<dyn FnMut(PageWork<'_>) -> Result<()> + Send>;
 
 /// What the arena lends a runner of a model that keeps a recurrent state
@@ -740,30 +753,6 @@ impl StepRunner {
             )));
         }
         Ok(runner)
-    }
-
-    /// Sets what issues a batch's page work on the runner's stream.
-    ///
-    /// The runner calls `hook` on the worker thread: with [`PageWork::Tables`] for the
-    /// changes of the device block table the worker hands it, with [`PageWork::Copies`] for
-    /// the copies that start with a batch, and for every batch it serves with
-    /// [`PageWork::BeforeReplay`] after the slot state's writes and before the replay, and with
-    /// [`PageWork::Ended`] once the batch ended or failed; between batches, with
-    /// [`PageWork::Holds`] for the regions the worker asks the runner whether it maps, and
-    /// with [`PageWork::Ended`] when the worker waits for its copies. The hook issues on the
-    /// stream the runner's graphs replay on, or on the rank's copy stream, and waits for
-    /// nothing but at the end: the stream's order places the table writes, unit resets and
-    /// state copies ahead of the replay that reads the pooled tables, the planes and the live
-    /// blocks. A step's completion is returned after the end, so it is behind every copy of its
-    /// batch.
-    ///
-    /// A hook's error fails the batch.
-    pub fn set_page_work(&mut self, hook: PageWorkHook) {
-        assert!(
-            self.flights.is_empty(),
-            "cannot replace page work while batches are in flight"
-        );
-        self.page_work = Some(hook);
     }
 
     /// The bytes of device memory the content staging buffer of a runner of `model` under `config`

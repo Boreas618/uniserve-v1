@@ -435,6 +435,7 @@ def job_video(server: Server, job_id: str) -> httpx.Response:
 #: ``graph_capture``, ``eager``), a counter of the observation store.
 GRAPH_DISPATCHES = "evoserve_graph_dispatches_total"
 
+
 def graph_dispatches(server: Server, *modes: str) -> dict[str, float]:
     """The workers' graph dispatches of each of `modes`, as the observation
     store counts them once they stopped moving (:func:`admin.settled`).

@@ -18,7 +18,11 @@ for a :class:`Deployments`, which writes each deployment's package
   the case's directory, so that no case starts from a revision another case
   left;
 - with the run's options (``--serve-config``), and the waits stretched by
-  its time scale.
+  its time scale;
+- and retired with the case on every host it ran on, whether the case
+  passed, failed or was interrupted: no process the case started there is
+  left running and no GPU claim of its daemon is left held
+  (:mod:`evoserve_testing.retire`), so the GPUs are free once the case ends.
 
 The daemon binds port 0 and reports what it bound in its readiness record
 (:class:`evoserve_testing.servers.Server`).
@@ -39,7 +43,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
-from evoserve_testing import packages
+from evoserve_testing import packages, retire
 from evoserve_testing.devices import Lease
 from evoserve_testing.packages import Config, merged
 from evoserve_testing.remote import RemoteHost
@@ -65,6 +69,10 @@ FOLLOWER_EXIT_S = 120.0
 #: times a few copies of each of its paths (``storage-server calibrate``).
 CALIBRATION_S = 600.0
 
+#: How long a process a stopped deployment left may take to end on SIGTERM
+#: before it is killed, in seconds (:func:`evoserve_testing.retire.retire`).
+RETIRE_S = 60.0
+
 
 @dataclasses.dataclass(frozen=True)
 class Follower:
@@ -89,11 +97,23 @@ class Settings:
     compile_cache: Path | None = None
 
 
+# The compile roots this session states, by shared cache
+# (:func:`compile_roots`).
+_COMPILE_ROOTS: dict[Path, dict[str, Any]] = {}
+
+
 def compile_roots(cache: Path) -> dict[str, Any]:
     """The ``compile_config`` of a deployment of this session under the
     run's shared compile cache `cache` (``--compile-cache``): a writable root
     of the session's own there, named by this host and process, and every
     other session's root there read-only.
+
+    The roots are read once per session and cache: a deployment the session
+    states again (a restart of the same package, a rollback to it) states the
+    same ``compile_config``, so its package is the one its revision records
+    and the daemon serves that revision again instead of a new one. A root
+    another session creates later is therefore not read by this session, which
+    compiles what it lacks into its own root.
 
     A writable root's modules are sealed under the key of the cache directory
     whose engines publish them, and a module that key does not verify is
@@ -107,12 +127,22 @@ def compile_roots(cache: Path) -> dict[str, Any]:
     case's second host serves the same paths on its own storage, which is
     why `cache` lies on this host's own storage.
     """  # noqa: D205
-    own = cache / f"{os.uname().nodename}-{os.getpid()}"
-    own.mkdir(parents=True, exist_ok=True)
-    others = sorted(
-        str(root) for root in cache.iterdir() if root.is_dir() and root != own
-    )
-    return {"writable_root": str(own), "read_only_roots": others}
+    roots = _COMPILE_ROOTS.get(cache)
+    if roots is None:
+        own = cache / f"{os.uname().nodename}-{os.getpid()}"
+        own.mkdir(parents=True, exist_ok=True)
+        others = sorted(
+            str(root)
+            for root in cache.iterdir()
+            if root.is_dir() and root != own
+        )
+        roots = {"writable_root": str(own), "read_only_roots": others}
+        _COMPILE_ROOTS[cache] = roots
+
+    return {
+        "writable_root": roots["writable_root"],
+        "read_only_roots": list(roots["read_only_roots"]),
+    }
 
 
 def free_port() -> int:
@@ -379,6 +409,11 @@ class Deployments:
             lock=lock,
         )
         with ExitStack() as owned:
+            # A runtime directory the case made for this start holds nothing
+            # but what this start runs, all of which ends with it; one the
+            # caller owns may keep a process the caller reads after the stop
+            # (its Storage Server), which the caller retires.
+            owns_runtime = runtime is None
             if runtime is None:
                 runtime = owned.enter_context(
                     runtime_directory(self.directory / f"{name}.storage")
@@ -390,6 +425,14 @@ class Deployments:
                 scale=self.settings.time_scale,
                 package=package,
                 runtime=runtime,
+            )
+            # The callbacks run in reverse: the server stops, then what it
+            # left is retired, before its runtime directory is removed.
+            owned.callback(
+                retire.retire,
+                str(runtime) if owns_runtime else None,
+                daemons=(server.process.pid,),
+                bound_s=server.scaled(RETIRE_S),
             )
             owned.callback(server.stop)
             if serving:
@@ -485,7 +528,11 @@ class Deployments:
         does a process of it that did not exit with status 0, such as a main
         process that ended by a signal in its close; a case that kills a
         process of the second host itself states it (`killed`), and the kills
-        (``SIGKILL``) are not counted then.
+        (``SIGKILL``) are not counted then. However the block ends, the
+        second host is retired before it returns: every process under the
+        daemon's runtime directory there has ended and no GPU claim of them
+        is held (:meth:`RemoteHost.retire`), the daemon's own among them when
+        it outlived its leader.
         Its log is ``<name>.log`` in the case's directory.
         """  # noqa: D205
         assert leader.package is not None, "the leader serves no package"
@@ -536,11 +583,20 @@ class Deployments:
                 try:
                     member.wait(timeout=leader.scaled(FOLLOWER_EXIT_S))
                 except subprocess.TimeoutExpired:
-                    member.kill()
-                    member.wait()
+                    outlived = True
+                else:
+                    outlived = False
+                # The ssh connection's end is not the daemon's: the daemon,
+                # and whatever it started there, is retired on the host
+                # itself, and only then does the connection end.
+                left = host.retire(runtime, bound_s=leader.scaled(RETIRE_S))
+                member.kill()
+                member.wait()
+                if outlived:
                     raise AssertionError(
-                        "the second host's daemon outlived its leader"
-                    ) from None
+                        "the second host's daemon outlived its leader; "
+                        f"retired its processes {left}"
+                    )
             failed = [
                 status
                 for status in failed_exits(log)
@@ -551,10 +607,17 @@ class Deployments:
             )
 
 
-# A daemon's report of a supervised process that exited otherwise than with
-# status 0: its supervisor states the status only then
-# (`backends/daemon/src/supervision/supervisor.rs`), on one line of its log.
-FAILED_EXIT = re.compile(r"a process exited .*\bstatus=(?P<status>.*)$")
+# A daemon's report of a supervised process that ended, whatever its status
+# (`backends/daemon/src/supervision/supervisor/mod.rs`): one line of its log,
+# whose fields follow the message, the status (Rust's `ExitStatus` display,
+# which holds spaces) before the reason, which is the line's last field and
+# may be empty.
+PROCESS_ENDED = re.compile(
+    r"a process ended .*\bstatus=(?P<status>.+?) reason="
+)
+
+# The status of a process that exited normally.
+NORMAL_STATUS = "exit status: 0"
 
 # How the daemon states the status of a process a kill ended (Rust's
 # `ExitStatus` display).
@@ -569,10 +632,14 @@ def failed_exits(log: Path) -> list[str]:
     it supervised that did not exit with status 0, in the log's order.
     """  # noqa: D205
     text = log.read_text(encoding="utf-8", errors="replace")
+    ended = (
+        PROCESS_ENDED.search(COLOURS.sub("", line))
+        for line in text.splitlines()
+    )
     return [
         found["status"]
-        for line in text.splitlines()
-        if (found := FAILED_EXIT.search(COLOURS.sub("", line)))
+        for found in ended
+        if found is not None and found["status"] != NORMAL_STATUS
     ]
 
 

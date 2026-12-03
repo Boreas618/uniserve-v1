@@ -12,7 +12,7 @@ use evoserve::kernel::call;
 use evoserve::mesh::{Axis, DeviceMesh};
 use evoserve::tensor::{DType, Tensor};
 
-use super::experts::{Held, Routes, Stacks};
+use super::experts::{Held, Nvfp4Stacks, Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
 use crate::ops::{
     ActLinear, ActLinearArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, SharedExpertAdd,
@@ -115,6 +115,8 @@ pub struct Moe {
     stacks: Stacks,
     /// `[experts]` U32 on the device: each expert's slot ([`Held::slots`]).
     slots: Tensor,
+    /// Whether this rank holds every expert in checkpoint id order (`0..experts`).
+    identity_slots: bool,
     routing: Routing,
     first: usize,
     /// The axis this rank's sum of its experts' products runs over: the tensor axis when its
@@ -134,6 +136,13 @@ impl Moe {
         mesh: &DeviceMesh,
     ) -> Result<Self> {
         let slots = Tensor::host(&held.slots, &[held.slots.len()])?.to_device(stacks.tensor())?;
+        let identity_slots = held.first == 0
+            && held.experts.len() == routing.experts
+            && held
+                .experts
+                .iter()
+                .enumerate()
+                .all(|(slot, &expert)| slot == expert);
         let exchanges = mesh.exchanges_experts();
 
         Ok(Self {
@@ -145,6 +154,7 @@ impl Moe {
             exchanges,
             stacks,
             slots,
+            identity_slots,
             routing,
         })
     }
@@ -267,6 +277,36 @@ impl Moe {
         out: &mut Tensor,
         shared_out: &mut Tensor,
     ) -> Result<Option<Axis>> {
+        let (over, _) = self.forward_with_shared_for_grn(
+            x,
+            scores,
+            shared_mid,
+            shared_down,
+            shared_activation,
+            out,
+            shared_out,
+            None,
+        )?;
+        Ok(over)
+    }
+
+    /// Like [`Self::forward_with_shared_into`], and when `publish_axis` is `Some(axis)` and the
+    /// CUDA `combine_normed` fast path is eligible for direct epilogue publish into
+    /// [`crate::ops::AllReduceGatedResidualNorm`]'s symmetric buffer along `axis`, publishes
+    /// directly from `combine_normed` and returns `(over, publish_mode)` (`1` = Lamport 1-shot,
+    /// `2` = BT 2-shot, `0` = not pre-published) to pass as `skip_publish`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_with_shared_for_grn(
+        &self,
+        x: &Tensor,
+        scores: &Tensor,
+        shared_mid: &Tensor,
+        shared_down: &RowLinear,
+        shared_activation: usize,
+        out: &mut Tensor,
+        shared_out: &mut Tensor,
+        publish_axis: Option<Axis>,
+    ) -> Result<(Option<Axis>, usize)> {
         if !self.exchanges
             && let Stacks::Mxfp4 { up, down } = &self.stacks
             && let Scoring::Sigmoid {
@@ -276,6 +316,27 @@ impl Moe {
             } = &self.scoring
             && let Some(down_w) = shared_down.transposed_weight()
         {
+            let tokens = x.len();
+            let hidden = x.width();
+            let can_publish = publish_axis.is_some()
+                && tokens > 0
+                && self.routing.top > 0
+                && self.routing.top <= 32
+                && x.dtype() == DType::Bf16
+                && out.dtype() == DType::Bf16
+                && shared_out.dtype() == DType::Bf16
+                && out.strides() == [hidden, 1]
+                && shared_out.strides() == [hidden, 1]
+                && self.norm.0.is_bound()
+                && self.norm.0.dtype() == DType::F32
+                && self.norm.0.strides() == [hidden, 1];
+            let (publish_axis_code, publish_mode) = match (publish_axis, can_publish) {
+                (Some(axis), true) => (
+                    axis.code() as usize,
+                    super::ar_grn_direct_publish_mode(axis, tokens, hidden)?,
+                ),
+                _ => (0, 0),
+            };
             let live = compute::live_rows()?;
             call::<Mxfp4SparseExperts>(Mxfp4SparseExpertsArgs {
                 hidden: x,
@@ -303,8 +364,10 @@ impl Moe {
                 block: &self.routing.block,
                 out,
                 shared_out,
+                publish_axis: publish_axis_code,
+                publish_mode,
             })?;
-            return Ok(self.over);
+            return Ok((self.over, publish_mode));
         }
         if let Some(down_w) = shared_down.transposed_weight() {
             call::<ActLinear>(ActLinearArgs {
@@ -318,7 +381,7 @@ impl Moe {
             let shared_bf16 = shared_mid.to_dtype(x.dtype())?;
             shared_down.forward_into(&shared_bf16, shared_out)?;
         }
-        self.forward_into(x, scores, out)
+        Ok((self.forward_into(x, scores, out)?, 0))
     }
 
     /// The block's output over `x`, `[tokens, hidden]`, from the router's `scores`
@@ -354,6 +417,11 @@ impl Moe {
     /// Number of routed experts.
     pub fn experts(&self) -> usize {
         self.routing.experts
+    }
+
+    /// The NVFP4 stacks when this rank holds every routed expert in checkpoint order (`0..experts`).
+    pub fn nvfp4_stacks(&self) -> Option<Nvfp4Stacks<'_>> {
+        self.identity_slots.then(|| self.stacks.nvfp4()).flatten()
     }
 }
 
@@ -438,6 +506,11 @@ impl SparseMoe {
         }
     }
 
+    /// The NVFP4 stacks when this rank holds every routed expert in checkpoint order (`0..experts`).
+    pub fn nvfp4_stacks(&self) -> Option<Nvfp4Stacks<'_>> {
+        self.experts.nvfp4_stacks()
+    }
+
     /// The block's output over `x`: this rank's addend of the routed experts' and the gated
     /// shared expert's sum, which reduces once.
     pub fn forward(&self, x: &Tensor) -> Result<Partial> {
@@ -475,9 +548,58 @@ impl SparseMoe {
                 shared_expert,
                 shared_gate,
             } => {
-                let routed = self.experts.forward(x, &router.forward(x)?)?;
+                let scores = router.forward(x)?;
                 let gate = shared_gate.forward(x)?;
 
+                // Fuse routing, routed BF16 experts, SwiGLU shared-expert activation/down, and
+                // sigmoid-gated combine through `SparseExperts` when weights are dense BF16 on
+                // the same reduction axis (no weight-layout change required).
+                let local_intermediate = shared_expert.local_intermediate();
+                if !self.experts.exchanges
+                    && matches!(self.experts.scoring, Scoring::Softmax)
+                    && self.experts.activation == activation::SILU
+                    && !self.experts.norm.0.is_bound()
+                    && let Stacks::Dense {
+                        up_gate,
+                        down: routed_down,
+                    } = &self.experts.stacks
+                    && let Some(shared_down) = shared_expert.down_dense_weight()
+                    && self.experts.over == shared_expert.over()
+                    && x.dtype() == DType::Bf16
+                    && scores.dtype() == DType::Bf16
+                    && gate.dtype() == DType::Bf16
+                    && up_gate.dtype() == DType::Bf16
+                    && shared_down.dtype() == DType::Bf16
+                    && local_intermediate.is_multiple_of(16)
+                    && shared_down.len().is_multiple_of(8)
+                {
+                    let both = shared_expert.gate_up_forward(x)?;
+                    let sg = both.narrow(1, 0, local_intermediate)?;
+                    let su = both.narrow(1, local_intermediate, local_intermediate)?;
+                    let mut out = x.like();
+                    call::<SparseExperts>(SparseExpertsArgs {
+                        hidden: x,
+                        scores: &scores,
+                        slots: &self.experts.slots,
+                        up_gate,
+                        down: routed_down,
+                        shared_gate: &sg,
+                        shared_up: &su,
+                        router_gate: &gate,
+                        shared_down,
+                        live: &compute::live_rows()?,
+                        top: self.experts.routing.top,
+                        renormalize: self.experts.routing.renormalize,
+                        experts: self.experts.routing.experts,
+                        first: self.experts.first,
+                        activation: activation::SILU,
+                        block: &self.experts.routing.block,
+                        out: &mut out,
+                    })?;
+                    return Ok(Partial::new(out, self.experts.over));
+                }
+
+                let routed = self.experts.forward(x, &scores)?;
                 gated_sum(routed, shared_expert.forward(x)?, &gate)
             }
         }

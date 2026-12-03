@@ -63,7 +63,7 @@
 //! After a request's last call, the rank that ran it holds the request's video and soundtrack in
 //! the buffers `rgb` (`[frames, rows, columns, 3]` U8) and `pcm` (`[samples, 2]` I16): it reads
 //! them and has the model's processor mux them (`Processor::mux`), and the call's output carries
-//! the container ([`CallOutput::media_output`]). The frames each call finishes, and the
+//! the container ([`CallOutput::media_output`](crate::batch::CallOutput::media_output)). The frames each call finishes, and the
 //! soundtrack once the first of them are, encode on threads of their own while the later calls
 //! run ([`MediaRunner::encode_finished`]): the container joins what they encoded.
 

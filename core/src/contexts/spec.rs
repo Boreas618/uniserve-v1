@@ -435,42 +435,6 @@ pub(crate) proof fn lemma_sum_bounds_subrange_mono(steps: Seq<Step>, i: int, j: 
     }
 }
 
-pub(crate) proof fn lemma_sum_bounds_subrange_update(
-    steps: Seq<Step>,
-    idx: int,
-    s: Step,
-    k: int,
-)
-    requires
-        0 <= idx < steps.len(),
-        s.bound == steps[idx].bound,
-        0 <= k <= steps.len(),
-    ensures
-        spec_sum_bounds(steps.update(idx, s).subrange(0, k))
-            == spec_sum_bounds(steps.subrange(0, k)),
-{
-    if idx < k {
-        assert(steps.update(idx, s).subrange(0, k) =~= steps.subrange(0, k).update(idx, s));
-        lemma_sum_bounds_update(steps.subrange(0, k), idx, s);
-    } else {
-        assert(steps.update(idx, s).subrange(0, k) =~= steps.subrange(0, k));
-    }
-}
-
-pub(crate) proof fn lemma_sum_bounds_tail_subrange(steps: Seq<Step>, k: int)
-    requires
-        steps.len() > 0,
-        1 <= k <= steps.len(),
-    ensures
-        spec_sum_bounds(steps.subrange(0, k))
-            == steps[0].bound as nat
-                + spec_sum_bounds(steps.subrange(1, steps.len() as int).subrange(0, k - 1)),
-{
-    let sub = steps.subrange(0, k);
-    lemma_sum_bounds_tail(sub);
-    assert(sub.subrange(1, k) =~= steps.subrange(1, steps.len() as int).subrange(0, k - 1));
-}
-
 pub(crate) proof fn lemma_ran_count_props(steps: Seq<Step>)
     requires
         forall|i: int, j: int| 0 <= j < i < steps.len() && steps[i].forwarded ==> steps[j].forwarded,

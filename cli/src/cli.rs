@@ -60,9 +60,9 @@ pub(crate) enum Command {
     /// Serve the package at ADDRESS, a local directory or a git address, on this node, in the
     /// foreground: the node is the entry of the package's `hosts` that resolves to an address of
     /// its own, or the one `--node` names; the leader (the first host, or this host when the
-    /// package lists none) serves the OpenAI API, and every other node joins it. Run again while the package's name serves, it is the
-    /// deployment's update: on trial while it runs, committed at its normal end, rolled back
-    /// when it is interrupted.
+    /// package lists none) serves the OpenAI API, and every other node joins it. Run again while
+    /// the package's name serves, it is the deployment's update: on trial while it runs,
+    /// committed at its normal end, rolled back when it is interrupted.
     Serve(Box<ServeArgs>),
     /// Print the time series of the deployment the package at ADDRESS names, read from its daemon
     /// on this node (the leader's): each metric's reading over the last `--last` seconds and in

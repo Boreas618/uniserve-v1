@@ -504,6 +504,7 @@ fn command(launch: u64, c: &EngineCommand) -> J {
         EngineCommand::Drain {
             epoch,
             shrink,
+            lend,
             complete,
             ..
         } => J::Obj(vec![
@@ -511,6 +512,7 @@ fn command(launch: u64, c: &EngineCommand) -> J {
             ("to", J::Int(launch)),
             ("epoch", J::Int(*epoch)),
             ("shrink", J::Bool(*shrink)),
+            ("lend", J::Bool(*lend)),
             ("complete", J::Bool(*complete)),
         ]),
         EngineCommand::Grow { update } => {

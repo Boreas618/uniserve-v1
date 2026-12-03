@@ -113,7 +113,10 @@ pub fn args(input: TokenStream) -> TokenStream {
 fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
     let name = &input.ident;
     let Data::Struct(data) = &input.data else {
-        return Err(Error::new_spanned(name, "an operator's arguments are a structure"));
+        return Err(Error::new_spanned(
+            name,
+            "an operator's arguments are a structure",
+        ));
     };
     let Fields::Named(fields) = &data.fields else {
         return Err(Error::new_spanned(
@@ -122,25 +125,39 @@ fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         ));
     };
 
-    let listed = input.attrs.iter().any(|attribute| attribute.path().is_ident("listed"));
+    let listed = input
+        .attrs
+        .iter()
+        .any(|attribute| attribute.path().is_ident("listed"));
     let mut lists = Vec::new();
     let mut lends = Vec::new();
     for field in &fields.named {
         let ident = field.ident.as_ref();
-        let written = field.attrs.iter().any(|attribute| attribute.path().is_ident("written"));
+        let written = field
+            .attrs
+            .iter()
+            .any(|attribute| attribute.path().is_ident("written"));
         lists.push(quote! { ::ops::Listed::list(&self.#ident, #written, &mut listed); });
         if !written {
             continue;
         }
         let outer = match &field.ty {
-            syn::Type::Path(path) => path.path.segments.last().map(|segment| segment.ident.to_string()),
+            syn::Type::Path(path) => path
+                .path
+                .segments
+                .last()
+                .map(|segment| segment.ident.to_string()),
             syn::Type::Array(_) => Some("array".to_owned()),
             _ => None,
         };
         lends.push(match outer.as_deref() {
-            Some("Option") => quote! { if let Some(tensor) = self.#ident.as_mut() { written.push(tensor); } },
+            Some("Option") => {
+                quote! { if let Some(tensor) = self.#ident.as_mut() { written.push(tensor); } }
+            }
             // A tensor the caller lends or not (`ops::progress::Lent`).
-            Some("Lent") => quote! { if let Some(tensor) = self.#ident.0.as_mut() { written.push(tensor); } },
+            Some("Lent") => {
+                quote! { if let Some(tensor) = self.#ident.0.as_mut() { written.push(tensor); } }
+            }
             Some("Vec" | "array") => quote! { written.extend(self.#ident.iter_mut()); },
             _ => quote! { written.push(&mut self.#ident); },
         });

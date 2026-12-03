@@ -9,8 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use evoserve::interface::Interface;
 use evoserve::objects::{CheckpointObject, MediaObject, VocabularyObject};
 use evoserve::processor::{
-    ChatOptions, Completion, ContentFormat, Decoded, Messages, Muxing, Prompt, ReasoningParser,
-    Refusal, Served, Video,
+    ChatOptions, Completion, Decoded, Messages, Muxing, Prompt, Refusal, Served, Video,
 };
 use evoserve::request::Media as Record;
 use registry::{
@@ -97,8 +96,8 @@ pub(crate) struct Processors {
     /// tokenizes the text its processor renders, so that opening an instance reads no tokenizer.
     vocabulary: Option<Vocabulary>,
     /// How the deployment renders and parses chat requests, which every processor's checkpoint
-    /// states ([`chat_options`]), or why they cannot be read.
-    chat: Arc<Result<ChatOptions, String>>,
+    /// states (`chat_config`, as the engine configuration carries it).
+    chat: Arc<ChatOptions>,
     /// The open pools, the most recently used first.
     pools: Mutex<VecDeque<(Modules, Arc<Pool>)>>,
 }
@@ -114,14 +113,14 @@ impl Processors {
         checkpoint: &Path,
         base: Option<&Path>,
         video: bool,
-        chat: &proto::config::ChatConfig,
+        chat: &ChatOptions,
     ) -> Self {
         Self {
             checkpoint: checkpoint.to_path_buf(),
             base: base.map(Path::to_path_buf),
             architecture: super::architecture(checkpoint).ok(),
             vocabulary: video.then(|| Vocabulary::of(checkpoint, base)).flatten(),
-            chat: Arc::new(chat_options(chat)),
+            chat: Arc::new(chat.clone()),
             pools: Mutex::new(VecDeque::new()),
         }
     }
@@ -334,7 +333,7 @@ struct Pool {
     /// The vocabulary each instance is lent, shared by all of them ([`Processors::new`]).
     vocabulary: Option<Vocabulary>,
     /// The deployment's chat options each instance's checkpoint states ([`Processors::new`]).
-    chat: Arc<Result<ChatOptions, String>>,
+    chat: Arc<ChatOptions>,
     idle: Mutex<Vec<Instance>>,
     /// The identifiers of the processor's delimiter tokens, once a caller resolved them
     /// ([`Processors::delimiters`]).
@@ -479,49 +478,11 @@ fn lend_checkpoint(registry: &mut Registry, architecture: &str) -> Result<Handle
         .map_err(|fault| format!("lending the processor of {architecture} its checkpoint: {fault}"))
 }
 
-/// The options of the deployment's `chat_config` as a processor reads them: its template as
-/// the configuration resolved it into its source ([`proto::config::EngineConfig::chat`]).
-///
-/// # Errors
-///
-/// A template file that does not read, which every processor's open then states.
-fn chat_options(config: &proto::config::ChatConfig) -> Result<ChatOptions, String> {
-    let template = match &config.template {
-        None => None,
-        Some(proto::config::ChatTemplateSource::Inline(source)) => Some(source.clone()),
-        // The leader reads a template file into its source as the configuration resolves; a
-        // file stated to an engine anyway is read where the processor renders.
-        Some(proto::config::ChatTemplateSource::File(path)) => {
-            Some(std::fs::read_to_string(path).map_err(|error| {
-                format!("reading `chat_config.template` {}: {error}", path.display())
-            })?)
-        }
-    };
-    Ok(ChatOptions {
-        template,
-        template_kwargs: config
-            .template_kwargs
-            .iter()
-            .flatten()
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect(),
-        content_format: config.template_content_format.map(|format| match format {
-            proto::config::ChatTemplateContentFormat::String => ContentFormat::String,
-            proto::config::ChatTemplateContentFormat::OpenAi => ContentFormat::OpenAi,
-            proto::config::ChatTemplateContentFormat::Preserve => ContentFormat::Preserve,
-        }),
-        reasoning_parser: match config.reasoning_parser {
-            proto::config::ReasoningParser::Auto => ReasoningParser::Auto,
-            proto::config::ReasoningParser::None => ReasoningParser::None,
-        },
-    })
-}
-
 /// The checkpoint a processor is opened over: its files and the deployment's chat options, and
 /// no tensor.
 struct FileBackend {
     files: Files,
-    chat: Arc<Result<ChatOptions, String>>,
+    chat: Arc<ChatOptions>,
 }
 
 impl InterfaceBackend for FileBackend {
@@ -548,7 +509,7 @@ impl InterfaceBackend for FileBackend {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 reply(self.files.read(name))
             }
-            CHAT => reply(self.chat.as_ref().clone()),
+            CHAT => reply::<ChatOptions>(Ok(self.chat.as_ref().clone())),
             other => Err(evoserve::Error::new(format!(
                 "a processor's checkpoint lends its files and chat options alone, not method {other} of {}",
                 self.interface()

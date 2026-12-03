@@ -144,14 +144,31 @@ pub(crate) enum Issue {
     Start,
 }
 
+/// Which ranks a package's kernel meets: its own alone (`compute::launch`, `compute::start`), or
+/// the ranks of the axis it is issued as a collective of (`collective::launch`,
+/// `collective::start`), where the base issues it as it issues the axis's collectives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    Rank,
+    Axis,
+}
+
 /// Issues `module` over `grid` with `arguments` as `issue` states, each tensor handle resolved by
 /// `tensor` (its handle and whether the kernel writes it). Returns a started launch's value for
 /// `ops::compute::finish`, zero for a launch.
+///
+/// A kernel of [`Reach::Rank`] takes no operand in a symmetric buffer
+/// ([`platform::Lease::symmetric`]): the other ranks read and write that memory, so a kernel
+/// that takes it meets them and is issued as a collective of their axis, which a rehearsal skips
+/// and an eager forward meets them on the host for. Issued as a rank's own work, it would run
+/// where no other rank meets it (a rehearsal, whose ranks are not in step) and wait on its device
+/// for ranks that never arrive. The refusal comes before anything is issued, at the first launch
+/// on a device that takes such an operand (a meta operand carries no lease).
 pub(crate) fn launch(
     module: &Module,
     grid: [u64; 3],
     arguments: &[Argument],
-    issue: Issue,
+    (issue, reach): (Issue, Reach),
     mut tensor: impl FnMut(u32, bool) -> Result<Tensor, String>,
 ) -> Result<usize, String> {
     let mut operands = Vec::with_capacity(arguments.len());
@@ -168,6 +185,21 @@ pub(crate) fn launch(
         .into_iter()
         .map(|operand| operand.transpose().map_err(|error| error.to_string()))
         .collect::<Result<Vec<_>, String>>()?;
+    if reach == Reach::Rank
+        && let Some(position) = operands.iter().position(|operand| {
+            operand
+                .as_ref()
+                .and_then(|operand| operand.lease())
+                .is_some_and(platform::Lease::symmetric)
+        })
+    {
+        return Err(format!(
+            "argument {position} lies in a symmetric buffer, which the axis's other ranks read \
+             and write: a kernel that takes one meets them, and is issued as a collective of the \
+             axis (`collective::launch`, `collective::start`), not as the rank's own work \
+             (`compute::launch`, `compute::start`)"
+        ));
+    }
 
     let mut launched = Vec::with_capacity(arguments.len());
     for (argument, operand) in arguments.iter().zip(&operands) {

@@ -14,9 +14,8 @@
 //!
 //! - **Arrival** ([`Input::Arrived`]): `Contexts` registers the request and admits it, mapping
 //!   the deepest cached prefix every context reaches ([`Map`]); `Requests` admits and mounts its
-//!   record, which reaches the cached prefix with no step. The backend's execution cache takes
-//!   the request's immutable parameters ([`Admit`]), and the model is asked what the request
-//!   computes next ([`Next`]).
+//!   record, which reaches the cached prefix with no step. The backend learns the request is
+//!   admitted ([`Admit`]), and the model is asked what the request computes next ([`Next`]).
 //! - **A continuation** ([`Arrival::continues`]): a request that continues a record another
 //!   engine computed (a migrated request) may find its blocks in the pool though its group's
 //!   catalogue never learned them: it waits, holding no position, while the pool lists the
@@ -37,7 +36,7 @@
 //!   clamped to the step bound and the request's length (a resource limit), as the scheduler's
 //!   `Demand`. Every model reads the same facts: the prompt, the positions computed and in
 //!   flight, the tokens generated.
-//! - **The step's decision** ([`Serving::decide`]): the schedule answers with picks of the
+//! - **The step's decision** ([`Serving::dispatch`]): the schedule answers with picks of the
 //!   candidates the scheduler lends. An answer the scheduler refuses changes nothing. An accepted
 //!   one reserves each work's positions in `Contexts`, and each reservation is asked of the
 //!   buffer pool ([`Grow`]). Nothing launches yet.
@@ -182,9 +181,6 @@ pub struct Arrival {
     pub stop: Stop,
     /// The group whose ranks compute the request's steps.
     pub home: GroupId,
-    /// The request's immutable execution parameters (sampling, bias, bad words, extras), opaque
-    /// to the core: they reach the backend's execution cache through [`Admit`].
-    pub params: Vec<u8>,
     /// The prompt's inputs, in the order of their positions: each takes rows of the prompt that
     /// no other input takes, at least one.
     pub inputs: Vec<Placeholder>,
@@ -430,7 +426,7 @@ pub enum Input {
     /// placed yet: the row is set aside with its `Grow` outstanding and its reserved positions
     /// kept, so the placed rows of the answer launch without waiting for it. Once the pool placed
     /// it, the rows set aside form the open answer at the start of the next decision, before the
-    /// schedule is asked ([`Serving::decide`]); a row the pool answered short is dropped and its
+    /// schedule is asked ([`Serving::dispatch`]); a row the pool answered short is dropped and its
     /// request asked again, as for any reservation. Refused unless the answer holds an unplaced
     /// reservation of `request` and at least one other row: a row is set aside once, and stays
     /// aside until the pool answers it. A scheduler gives it when a placement is withheld longer
@@ -471,11 +467,10 @@ pub enum Input {
     Listed(Listed),
 }
 
-/// The execution-cache entry of a request: inserted by consuming it.
+/// A request's admission: it holds its record from here on, waiting or running.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Admit {
     request: RequestId,
-    params: Vec<u8>,
 }
 
 /// The question `Model::next` answers for a request.
@@ -1162,11 +1157,6 @@ impl Reclaim {
 impl Admit {
     pub fn request(&self) -> RequestId {
         self.request
-    }
-
-    /// The parameters, taken into the execution cache.
-    pub fn into_params(self) -> Vec<u8> {
-        self.params
     }
 }
 

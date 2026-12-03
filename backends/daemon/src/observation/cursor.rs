@@ -26,7 +26,6 @@ use super::events::Event;
 use super::stats::Labels;
 use super::{event_row, write_stat_row_json};
 
-// NAME-PENDING: `Cursor`, `Cursor::fetch`.
 /// A cursor over the rows of an observation table ([`super::Store::cursor`]).
 pub struct Cursor {
     core: Arc<Core>,
@@ -115,9 +114,9 @@ impl Cursor {
     }
 
     /// The cursor's next rows as a JSON array of at most `max_bytes` and at most `max_rows` rows,
-    /// in the schema of the table's snapshot (`Store::stats_snapshot_json`,
-    /// `Store::events_snapshot_json`); an empty array once it read every row. A row longer than
-    /// `max_bytes` goes alone, so every fetch before the last moves the cursor on.
+    /// in the schema of the table's rows ([`write_stat_row_json`], [`event_row`]); an empty array
+    /// once it read every row. A row longer than `max_bytes` goes alone, so every fetch before
+    /// the last moves the cursor on.
     pub fn fetch(&mut self, max_bytes: usize, max_rows: usize) -> Vec<u8> {
         let mut batch = Vec::with_capacity(max_bytes.min(1 << 20));
         batch.push(b'[');

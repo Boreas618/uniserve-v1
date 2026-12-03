@@ -4963,7 +4963,6 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                     ignore_eos: false,
                 },
                 home: 0,
-                params: Vec::new(),
                 inputs: Vec::new(),
                 salt: Vec::new(),
                 skip_reading_prefix_cache: false,
@@ -5026,7 +5025,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                 .iter()
                 .map(|&id| (id, s.stated(id).unwrap_or(1)))
                 .collect();
-            s.decide(|requests, groups| {
+            s.dispatch(|requests, groups| {
                 let Some((group, _)) = groups.split().into_iter().next() else {
                     return Vec::new();
                 };

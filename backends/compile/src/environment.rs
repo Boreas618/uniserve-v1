@@ -353,13 +353,6 @@ impl Toolchain {
         &self.identities.all
     }
 
-    /// The scoped toolchain identity for compilations of `kind`: covers only the compile driver
-    /// files, shared kernel library subset, and compiler versions that can affect a module of
-    /// `kind`, together with the environment's installed distributions.
-    pub fn identity_for(&self, kind: Kind) -> &str {
-        self.identities.for_kind(kind)
-    }
-
     /// Both the combined identity and the per-compiler-kind identities of this environment.
     pub fn identities(&self) -> &Toolchains {
         &self.identities
@@ -549,32 +542,32 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            base.identity_for(Kind::Triton),
-            cuda_changed.identity_for(Kind::Triton),
+            base.identities().for_kind(Kind::Triton),
+            cuda_changed.identities().for_kind(Kind::Triton),
             "CUDA driver, C header, and nvcc changes must not alter Triton identity"
         );
         assert_ne!(
-            base.identity_for(Kind::Nvcc),
-            cuda_changed.identity_for(Kind::Nvcc)
+            base.identities().for_kind(Kind::Nvcc),
+            cuda_changed.identities().for_kind(Kind::Nvcc)
         );
         assert_ne!(
-            base.identity_for(Kind::CuteDsl),
-            cuda_changed.identity_for(Kind::CuteDsl)
+            base.identities().for_kind(Kind::CuteDsl),
+            cuda_changed.identities().for_kind(Kind::CuteDsl)
         );
 
         assert_eq!(
-            base.identity_for(Kind::Nvcc),
-            triton_changed.identity_for(Kind::Nvcc),
+            base.identities().for_kind(Kind::Nvcc),
+            triton_changed.identities().for_kind(Kind::Nvcc),
             "Triton driver changes must not alter CUDA identity"
         );
         assert_eq!(
-            base.identity_for(Kind::CuteDsl),
-            triton_changed.identity_for(Kind::CuteDsl),
+            base.identities().for_kind(Kind::CuteDsl),
+            triton_changed.identities().for_kind(Kind::CuteDsl),
             "Triton driver changes must not alter CuTe DSL identity"
         );
         assert_ne!(
-            base.identity_for(Kind::Triton),
-            triton_changed.identity_for(Kind::Triton)
+            base.identities().for_kind(Kind::Triton),
+            triton_changed.identities().for_kind(Kind::Triton)
         );
     }
 }

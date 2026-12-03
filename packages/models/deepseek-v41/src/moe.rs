@@ -28,11 +28,12 @@ pub use crate::hyper::RoutedSum;
 use crate::kernels::{
     Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
     ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, Route, RouteArgs,
-    RouterOverlap, RouterOverlapArgs, SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs,
-    SharedOverlapCombine, SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs,
-    SwigluQuant, SwigluQuantArgs, router_is_overlapped, router_route_align_is_overlapped,
-    router_scratch, shared_down_is_overlapped, shared_is_overlapped, start_router,
-    start_shared_down, start_shared_expert, supports_sm100_moe,
+    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, SharedDownCombine,
+    SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine, SharedOverlapCombineArgs,
+    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs,
+    router_is_overlapped, router_route_align_is_overlapped, router_scratch,
+    shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
+    start_shared_expert, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::BlockScaled;
 
@@ -352,28 +353,6 @@ impl Experts {
     /// `Axis::Tensor`.
     pub fn reduces(&self) -> bool {
         self.reduces
-    }
-
-    /// The block over BF16 `x` `[tokens, hidden]` and its pre-quantized MXFP8 `(x_codes, x_scales)`.
-    pub fn forward_quantized(
-        &self,
-        x: &Tensor,
-        x_codes: &Tensor,
-        x_scales: &Tensor,
-    ) -> Result<Tensor> {
-        let mut out = self
-            .forward_quantized_local(x, x_codes, x_scales, || Ok(()))?
-            .into_rows()?;
-        if out.dtype() != x.dtype() {
-            out = out.to_dtype(x.dtype())?;
-        }
-        if self.reduces {
-            call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
-                axis: Axis::Tensor.code() as usize,
-                x: &mut out,
-            })?;
-        }
-        Ok(out)
     }
 
     /// The block over BF16 `x` and pre-quantized MXFP8 `(x_codes, x_scales)`, returning this TP
@@ -731,6 +710,49 @@ impl Experts {
             })?);
         }
 
+        // Up to 48 tokens with the shared expert started beside the forward: the routed experts
+        // in 8-row tiles ([`RoutedExperts`]: route kernel, GEMM1, GEMM2 back to back under PDL),
+        // their FP32 route rows summed onto the shared expert's output in route order. The
+        // started shared expert (and `ffn_spread`) is waited for after the chain, so nothing
+        // stands between its three launches.
+        if overlap_shared
+            && x.dtype() == DType::Bf16
+            && supports_routed_experts(
+                tokens,
+                top,
+                held,
+                hidden,
+                intermediate,
+                self.up_gate.1.shape().len() == 4,
+            )
+        {
+            drop((aligned, up_work_ctr));
+            let mut routed = Tensor::temporary(&[tokens * top, hidden], DType::F32);
+            call::<RoutedExperts>(RoutedExpertsArgs {
+                codes: x_codes,
+                scales: x_scales,
+                routes: &routes,
+                up_gate: &self.up_gate.0,
+                up_scale: &self.up_gate.1,
+                down: &self.down.0,
+                down_scale: &self.down.1,
+                first: self.held.start,
+                limit: self.limit,
+                out: &mut routed,
+            })?;
+            drop(routes);
+            if let Some(wait_spread) = before_combine.take() {
+                wait_spread()?;
+            }
+            // Waiting consumes the launch, whose borrow of `shared_buffers` ends there.
+            shared_started.map(Started::wait).transpose()?;
+            let Some((sh_codes, sh_scales, shared_out)) = shared_buffers.take() else {
+                return Err(Error::new("a started shared expert holds no buffers"));
+            };
+            drop((sh_codes, sh_scales));
+            return self.onto_shared(shared_out, routed);
+        }
+
         let mut h_codes = Tensor::temporary(&[grouping.capacity, intermediate], DType::Fp8);
         let mut h_scales = Tensor::temporary(&[grouping.capacity, intermediate / 32], DType::U8);
         let mut work_ctr = up_work_ctr.unwrap_or_else(|| Tensor::temporary(&[1], DType::U32));
@@ -913,7 +935,15 @@ impl Experts {
             top: self.top,
             routes: &mut routes,
         })?;
+        self.onto_shared(accum, routes)
+    }
 
+    /// The routed experts' FP32 route rows `routes` `[tokens * top, hidden]` beside `accum`, the
+    /// shared expert's FP32 output `[tokens, hidden]`: handed on unsummed to the fused HC
+    /// all-reduce on TP > 1 with `hidden == 5120` ([`RoutedSum`]), else summed here into BF16 rows
+    /// ([`RoutedSum::sum`]); both sums are the same bits.
+    fn onto_shared(&self, accum: Tensor, routes: Tensor) -> Result<Partial> {
+        let hidden = accum.width();
         let sum = RoutedSum {
             accum,
             routes,

@@ -177,6 +177,10 @@ pub trait ModuleObject: Send {
     /// Starts the module beside the forward, which goes on at once (`compute::start`), and
     /// returns what `Device::finish` is given to order the forward after it.
     fn start(&self, grid: [u64; 3], arguments: &[Argument]) -> Result<u32>;
+    /// Starts the module beside the forward as a collective of the ranks of axis `axis`
+    /// (`collective::start`): issued where the base issues the axis's collectives, and not at all
+    /// where it issues none. Returns what `Device::finish` is given, as `start` does.
+    fn start_along(&self, axis: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32>;
 }
 
 /// The runner backend: capturing prepared shapes into graphs, executing steps, and exposing
@@ -221,10 +225,10 @@ pub trait RequestStoreObject: Send {
 #[interface(name = "AllocatorHost")]
 pub trait AllocatorHostObject: Send {
     fn arenas(&self) -> Vec<Arena>;
-    /// The pages the base holds in arena `arena` that start at byte `from` or later, by offset:
-    /// the first [`crate::allocator::FETCH_MAX_PAGES`] of them, none once none is left. Each
-    /// batch is input the calling instance processes, so a host that serves it from a call re-arms
-    /// the call's budget for the pages it delivers there the first time (`registry::rearm_budget`).
+    /// The pages the base holds in arena `arena` that start at byte `from` or later, by offset: the
+    /// first [`crate::allocator::FETCH_MAX_PAGES`] of them, none once none is left. Each batch is
+    /// input the calling instance processes, so a host that serves it from a call replenishes the
+    /// call's budget for the pages it delivers there the first time (`registry::replenish_budget`).
     fn held(&self, arena: u32, from: u64) -> Vec<Page>;
 }
 
@@ -303,14 +307,12 @@ pub trait ObservationObject: Send {
     /// from the daemon for the call. The `stats` table itself is read through cursors
     /// ([`Self::fetch_stats`]).
     fn stats_snapshot(&self, names: &[String]) -> Result<Vec<u8>>;
-    // NAME-PENDING: `fetch_stats`.
     /// Returns the next rows of the `stats` cursor `cursor` as a JSON array, an empty one once the
     /// cursor read every row. The first fetch of a cursor number within a request declares it
     /// over the metrics `names` (every metric when empty); a later fetch of it reads on, its
     /// `names` ignored. Each fetch is a message of rows at most, each series' rows read at one
     /// instant, so a table of any size is read whole.
     fn fetch_stats(&self, cursor: u32, names: &[String]) -> Result<Vec<u8>>;
-    // NAME-PENDING: `fetch_events`.
     /// Returns the next rows of the `events` cursor `cursor` as a JSON array, an empty one once
     /// the cursor read every row: as [`Self::fetch_stats`], its first fetch declaring it over the
     /// event `kinds` (every kind when empty), the events appended up to then and the spans the

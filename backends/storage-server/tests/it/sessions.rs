@@ -263,7 +263,7 @@ impl Scheduler {
         match received {
             (
                 RequestId(0),
-                Completion::Ask {
+                Completion::Upcall {
                     question,
                     migrate,
                     demands,
@@ -281,7 +281,7 @@ impl Scheduler {
                 } else {
                     self.allocator.allocate(&demands)
                 };
-                self.submit(Request::Answer {
+                self.submit(Request::Reply {
                     question,
                     offsets,
                     moves: Vec::new(),
@@ -307,7 +307,7 @@ impl Scheduler {
     pub(crate) fn answer(&mut self) {
         loop {
             let received = self.receive();
-            let question = matches!(received, (RequestId(0), Completion::Ask { .. }));
+            let question = matches!(received, (RequestId(0), Completion::Upcall { .. }));
             if let Some(completion) = self.serve(received) {
                 panic!("{completion:?} arrived before the allocator was asked");
             }

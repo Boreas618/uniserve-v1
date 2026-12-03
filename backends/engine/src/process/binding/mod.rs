@@ -263,7 +263,7 @@ pub(crate) struct Rank {
     /// instantiates every graph a second time and releases the copies, whose memory the driver
     /// keeps for later instantiations (`Graphs::instantiate`): the measurement of the process
     /// counts it, so the KV cache never grows into it and an update finds it without giving
-    /// back a segment ([`Self::update_rooms`]). The room's other part, the rehearsal region, is
+    /// back a segment ([`WeightBinding::update_rooms`]). The room's other part, the rehearsal region, is
     /// device memory the process holds from the worker's start (`Graphs::rehearsal`), which the
     /// measurement counts too.
     pub update_reserve: u64,

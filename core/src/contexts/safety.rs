@@ -300,24 +300,6 @@ pub(crate) proof fn lemma_step_chain_of(s: Contexts, r: int)
 // The shared-block catalogue
 // ---------------------------------------------------------------------------
 
-/// A digest the catalogue `m` knows is the key at one of its dense indices, and maps to the
-/// value there.
-pub(crate) proof fn lemma_map_index<V>(m: DenseMap<Key, V>, x: Key) -> (i: int)
-    requires
-        m.wf(),
-        m.map_view().contains_key(x),
-    ensures
-        0 <= i < m.keys_spec().len(),
-        m.keys_spec()[i] == x,
-        m.map_view()[x] == m.vals_spec()[i],
-{
-    assert(m.keys_spec().to_set().contains(x));
-    assert(m.keys_spec().contains(x));
-    let i = choose|i: int| 0 <= i < m.keys_spec().len() && m.keys_spec()[i] == x;
-    m.lemma_map_view_at(i);
-    i
-}
-
 /// `shared_inv` depends only on the shared blocks, `ever` and the block size.
 pub(crate) proof fn lemma_shared_inv_frame(a: Contexts, b: Contexts)
     requires

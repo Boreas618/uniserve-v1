@@ -492,6 +492,16 @@ impl daemon::observation::Clock for SimulatedClock {
     }
 }
 
+/// The bytes of every row of `table` in `store`, read as one batch.
+fn whole_table(store: &daemon::observation::Store, table: &str) -> usize {
+    let mut cursor = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(store.cursor(table, &[]))
+        .unwrap();
+    cursor.fetch(usize::MAX, usize::MAX).len()
+}
+
 /// Executes `sql` through the engine's `/admin/query` handler on `requests`, playing the daemon:
 /// each `Fetch` the handler reports is answered, as the daemon's link answers it
 /// (`daemon::engine::client`), with the next batch of the cursor's rows over `store`, declared at
@@ -650,7 +660,7 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
         store.record_counters_batch(name, 1, &batch).unwrap();
     }
     let bound = <wire::ToEngine as service::Message>::MAX_BYTES;
-    let whole = store.stats_snapshot_json(&[]).len();
+    let whole = whole_table(&store, "stats");
     assert!(whole > bound, "the table's {whole} bytes fit a message");
 
     let mut ids = 0;
@@ -746,7 +756,7 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
         revision(),
         1,
     );
-    let whole = store.events_snapshot_json(&[], 0, usize::MAX).len();
+    let whole = whole_table(&store, "events");
     assert!(whole > bound, "the events' {whole} bytes fit a message");
     let (status, rows, fetches) = admin_query(
         &mut requests,

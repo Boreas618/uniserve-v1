@@ -14,12 +14,12 @@
 //! or an update's switch.
 //!
 //! The crate also holds the two mechanisms every native toolchain path of the base shares: the
-//! confined, bounded process every piece of package code runs in ([`child`], backend assumption
-//! J1), and the seals that let a base process trust an artifact another one wrote ([`seal`]); and
-//! what a package's module is built from ([`package`]): the source every process that serves the
-//! package names it by, through one digest, and the copy of that source each host builds from;
-//! and the sysroot ([`sysroot`]), the directory of the built-in packages and the compile
-//! environment an executable serves with.
+//! confined, bounded process every piece of package code runs in ([`child`], the toolchain
+//! confinement assumption), and the seals that let a base process trust an artifact another one
+//! wrote ([`seal`]); and what a package's module is built from ([`package`]): the source every
+//! process that serves the package names it by, through one digest, and the copy of that source
+//! each host builds from; and the sysroot ([`sysroot`]), the directory of the built-in packages and
+//! the compile environment an executable serves with.
 
 mod cache;
 pub mod cargo;
@@ -57,7 +57,8 @@ pub enum Error {
         source: std::io::Error,
     },
 
-    /// A source or output path attempted to escape the compile job's workspace (J1).
+    /// A source or output path attempted to escape the compile job's workspace (toolchain
+    /// confinement).
     #[error("path `{path}` escapes compile workspace: {reason}")]
     WorkspacePath { path: String, reason: String },
 

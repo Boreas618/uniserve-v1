@@ -2,7 +2,9 @@
 //! of one size (Bonwick's slab allocator, 1994).
 //!
 //! A page takes a slot of a run that holds pages of its size, the fullest such run first, so
-//! partly used runs fill before free slabs are taken; a run whose last page leaves is free again
+//! partly used runs fill before free slabs are taken. A slot is the page's bytes rounded up to its
+//! alignment, and a run's pages all have the same bytes, so a page the allocator moves is named by
+//! the bytes the base holds it with, which the base requires of a move; a run whose last page leaves is free again
 //! for pages of any size. A run is the fewest slabs side by side whose bytes the size divides to
 //! within 1/64 (one slab for 128 KiB and for 2 MiB, three for 3 MiB), so no size wastes more.
 //! When pages find no room, the windows of slabs side by side that hold the fewest live bytes
@@ -59,7 +61,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::ops::Range;
 
-use evoserve::allocator::{self, Allocator, Arena, Demand, Location, Move, Page};
+use evoserve::allocator::{self, Allocator, Arena, Demand, Location, Move, Page, Room};
 
 /// Bytes of a slab: the driver's allocation granularity on Hopper and Blackwell, so a slab is
 /// also the quantum the arena grows and shrinks by when the device's quota changes, and the
@@ -88,6 +90,9 @@ fn size_of(bytes: u64, align: u64) -> u64 {
 struct Run {
     /// The bytes of a slot.
     size: u64,
+    /// The bytes of each page its slots hold: at most `size`, which rounds them up to the pages'
+    /// alignment. The base holds a page by these bytes, and refuses a move that names others.
+    bytes: u64,
     /// The mirror's class of the size ([`Mirror::classes`]).
     class: usize,
     /// The slabs of the run.
@@ -101,11 +106,12 @@ struct Run {
 }
 
 impl Run {
-    fn new(size: u64, span: usize, class: usize) -> Self {
+    fn new(size: u64, bytes: u64, span: usize, class: usize) -> Self {
         let slots = (span as u64 * SLAB / size) as u32;
 
         Self {
             size,
+            bytes,
             class,
             span,
             slots,
@@ -414,10 +420,12 @@ impl Open {
     }
 }
 
-/// The runs of one slot size in an arena.
+/// The runs of one slot size and page size in an arena.
 #[derive(Debug)]
 struct Class {
     size: u64,
+    /// The bytes of each page its runs hold ([`Run::bytes`]).
+    bytes: u64,
     /// The slabs and slots of a run of the size.
     span: usize,
     slots: u32,
@@ -574,18 +582,70 @@ impl Mirror {
         Some(head..head + self.run_at(head).span)
     }
 
-    /// The class of `size`, if the arena has held a run of it.
-    fn class_of(&self, size: u64) -> Option<&Class> {
-        self.classes.iter().find(|class| class.size == size)
+    /// The class of `size`-byte slots holding pages of `bytes`, if the arena has held a run of
+    /// it.
+    fn class_of(&self, size: u64, bytes: u64) -> Option<&Class> {
+        self.classes
+            .iter()
+            .find(|class| class.size == size && class.bytes == bytes)
     }
 
-    /// Makes a run of `size`-byte slots over the free slabs `head..head + span`.
-    fn make(&mut self, head: usize, size: u64, span: usize) {
-        let class = match self.classes.iter().position(|class| class.size == size) {
+    /// The pages of `size`-byte slots holding `bytes` that [`Self::slot`] would place now, at
+    /// most `enough`: the vacant slots of the size's runs, and a run's slots for every window of
+    /// its span that the free slabs side by side hold apart from one another. One walk of the
+    /// free bitset, a word at a time where a word is all free or all taken, which stops once
+    /// `enough` is counted.
+    fn room(&self, size: u64, bytes: u64, enough: u64) -> u64 {
+        let mut room = self.class_of(size, bytes).map_or(0, |class| class.vacant);
+        let span = span_of(size);
+        if room >= enough || span == 0 || span >= self.short {
+            return room.min(enough);
+        }
+        let slots = span as u64 * SLAB / size;
+
+        // `carried`: the free slabs side by side that end where the walk is; each run of them
+        // holds `carried / span` windows that do not overlap.
+        let mut carried = 0usize;
+        for &word in &self.free {
+            match word {
+                u64::MAX => carried += 64,
+                0 => {
+                    room += (carried / span) as u64 * slots;
+                    carried = 0;
+                }
+                _ => {
+                    for bit in 0..64 {
+                        if word >> bit & 1 == 1 {
+                            carried += 1;
+                        } else {
+                            room += (carried / span) as u64 * slots;
+                            carried = 0;
+                        }
+                    }
+                }
+            }
+            if room >= enough {
+                return enough;
+            }
+        }
+        room += (carried / span) as u64 * slots;
+
+        room.min(enough)
+    }
+
+    /// Makes a run of `size`-byte slots holding pages of `bytes` over the free slabs
+    /// `head..head + span`.
+    fn make(&mut self, head: usize, size: u64, bytes: u64, span: usize) {
+        let class = self
+            .classes
+            .iter()
+            .position(|class| class.size == size && class.bytes == bytes);
+        let class = match class {
             Some(class) => class,
             None => {
                 self.classes.push(Class {
                     size,
+                    bytes,
                     span,
                     slots: (span as u64 * SLAB / size) as u32,
                     open: Open::new(self.slabs.len()),
@@ -594,7 +654,7 @@ impl Mirror {
                 self.classes.len() - 1
             }
         };
-        let run = Run::new(size, span, class);
+        let run = Run::new(size, bytes, span, class);
         self.classes[class].vacant += u64::from(run.slots);
         self.slabs[head] = Slab::Head(run);
         self.set_free(head, false);
@@ -687,24 +747,25 @@ impl Mirror {
         None
     }
 
-    /// A slot for a page of `size` bytes in a run that lies outside `skip`: the fullest run of
-    /// the size with a vacant slot, else a new run at the lowest free slabs.
+    /// A `size`-byte slot for a page of `bytes` in a run that lies outside `skip`: the fullest run
+    /// of the slot and page sizes with a vacant slot, else a new run at the lowest free slabs.
     fn slot(
         &mut self,
         size: u64,
+        bytes: u64,
         skip: &Range<usize>,
         mut trial: Option<&mut Trial<'_>>,
     ) -> Option<u64> {
         let span = span_of(size);
 
         let fullest = self
-            .class_of(size)
+            .class_of(size, bytes)
             .and_then(|class| class.open.fullest(span, skip, self.end));
         let head = match fullest {
             Some(head) => head,
             None => {
                 let head = self.first_free(span, skip)?;
-                self.make(head, size, span);
+                self.make(head, size, bytes, span);
                 if let Some(trial) = trial.as_deref_mut() {
                     trial.changes.push(Change::Made(head));
                 }
@@ -736,10 +797,10 @@ impl Mirror {
         }
     }
 
-    /// The pages of the runs inside `window`, by offset and size; `None` when a run crosses its
-    /// edge, or a held page keeps a slab of it, so the window cannot be emptied by moving whole
-    /// pages out.
-    fn pages_in(&self, window: &Range<usize>) -> Option<Vec<Page>> {
+    /// The pages of the runs inside `window`, as the base holds them, each with the bytes of its
+    /// slot; `None` when a run crosses its edge, or a held page keeps a slab of it, so the window
+    /// cannot be emptied by moving whole pages out.
+    fn pages_in(&self, window: &Range<usize>) -> Option<Vec<(Page, u64)>> {
         let mut pages = Vec::new();
         for index in window.clone() {
             if matches!(self.slabs[index], Slab::Held { .. }) {
@@ -752,10 +813,13 @@ impl Mirror {
                 return None;
             }
             if let Slab::Head(run) = &self.slabs[index] {
-                pages.extend(run.pages().map(|slot| Page {
-                    arena: self.arena,
-                    offset: index as u64 * SLAB + u64::from(slot) * run.size,
-                    bytes: run.size,
+                pages.extend(run.pages().map(|slot| {
+                    let page = Page {
+                        arena: self.arena,
+                        offset: index as u64 * SLAB + u64::from(slot) * run.size,
+                        bytes: run.bytes,
+                    };
+                    (page, run.size)
                 }));
             }
         }
@@ -774,10 +838,10 @@ impl Mirror {
     /// window need one free slab per run's slots, whatever their order, and the trial fails
     /// exactly when those exceed the free slabs outside the window.
     fn fits(&self, window: &Range<usize>) -> Option<Option<bool>> {
-        // Each size inside the window, up to `SIZES` of them: its pages, its vacant slots there
-        // and a run's slots. A window of more sizes is left to its trial.
+        // Each class inside the window, up to `SIZES` of them: its pages, its vacant slots there
+        // and a run's slots. A window of more classes is left to its trial.
         const SIZES: usize = 8;
-        let mut inside = [(0u64, 0u64, 0u64, 0u32); SIZES];
+        let mut inside = [(0usize, 0u64, 0u64, 0u32); SIZES];
         let mut sizes = 0;
         let mut unused = 0;
         let mut single = true;
@@ -798,14 +862,14 @@ impl Mirror {
                     let vacant = u64::from(run.slots - run.live);
                     match inside[..sizes]
                         .iter_mut()
-                        .find(|(size, ..)| *size == run.size)
+                        .find(|(class, ..)| *class == run.class)
                     {
                         Some((_, pages, slots, _)) => {
                             *pages += u64::from(run.live);
                             *slots += vacant;
                         }
                         None if sizes < SIZES => {
-                            inside[sizes] = (run.size, u64::from(run.live), vacant, run.slots);
+                            inside[sizes] = (run.class, u64::from(run.live), vacant, run.slots);
                             sizes += 1;
                         }
                         None => single = false,
@@ -819,8 +883,8 @@ impl Mirror {
 
         let runs: u64 = inside[..sizes]
             .iter()
-            .map(|&(size, pages, vacant, slots)| {
-                let outside = self.class_of(size).map_or(0, |class| class.vacant - vacant);
+            .map(|&(class, pages, vacant, slots)| {
+                let outside = self.classes[class].vacant - vacant;
                 pages.saturating_sub(outside).div_ceil(u64::from(slots))
             })
             .sum();
@@ -869,9 +933,9 @@ impl Mirror {
                 changes: Vec::new(),
                 windows: &mut *windows,
             };
-            let mut moves = Vec::with_capacity(pages.len());
-            for page in &pages {
-                let Some(offset) = self.slot(page.bytes, &window, Some(&mut trial)) else {
+            let mut moves: Vec<Move> = Vec::with_capacity(pages.len());
+            for (page, size) in &pages {
+                let Some(offset) = self.slot(*size, page.bytes, &window, Some(&mut trial)) else {
                     break;
                 };
                 moves.push(Move {
@@ -894,9 +958,11 @@ impl Mirror {
         emptied
     }
 
-    /// Records a page the base held before the allocator named the arena: in the run of its
-    /// size that holds the slab it starts in, or in a new one there, when it lies at a vacant
-    /// slot; held over every slab it overlaps otherwise.
+    /// Records a page the base held before the allocator named the arena: in the run of pages of
+    /// its size that holds the slab it starts in, when it lies at a vacant slot of it, or in a new
+    /// run of slots of its bytes there; held over every slab it overlaps otherwise. The base
+    /// states no alignment of a held page, so only a run another held page made, or one this
+    /// allocator made, tells the slot it rounds up to.
     fn adopt(&mut self, page: Page) {
         let index = (page.offset / SLAB) as usize;
         if page.bytes == 0 {
@@ -910,8 +976,8 @@ impl Mirror {
         }
         let size = page.bytes;
         let span = span_of(size);
-        let slots = (span as u64 * SLAB / size) as u32;
-        let grid = |head: usize| {
+        // The slot of a run at `head` of `size`-byte slots, `slots` of them, the page lies at.
+        let grid = |head: usize, size: u64, slots: u32| {
             let within = page.offset - head as u64 * SLAB;
             let slot = within / size;
             (within.is_multiple_of(size) && slot < u64::from(slots)).then_some(slot as u32)
@@ -919,9 +985,10 @@ impl Mirror {
 
         match self.run(index) {
             Some(run) => {
-                let fits = self.run_at(run.start).size == size;
-                if let Some(slot) = grid(run.start).filter(|_| fits)
-                    && !self.run_at(run.start).taken(slot)
+                let held = self.run_at(run.start);
+                let fits = held.bytes == page.bytes;
+                if let Some(slot) = grid(run.start, held.size, held.slots).filter(|_| fits)
+                    && !held.taken(slot)
                 {
                     self.mark(run.start, slot, true);
                     return;
@@ -929,8 +996,9 @@ impl Mirror {
             }
             None if matches!(self.slabs[index], Slab::Free) => {
                 let heads = (index.saturating_sub(span - 1)..=index).rev();
+                let slots = (span as u64 * SLAB / size) as u32;
                 for head in heads {
-                    let Some(slot) = grid(head) else {
+                    let Some(slot) = grid(head, size, slots) else {
                         continue;
                     };
                     let free = head + span <= self.slabs.len()
@@ -938,7 +1006,7 @@ impl Mirror {
                             .iter()
                             .all(|slab| matches!(slab, Slab::Free));
                     if free {
-                        self.make(head, size, span);
+                        self.make(head, size, size, span);
                         self.mark(head, slot, true);
                         return;
                     }
@@ -968,7 +1036,7 @@ impl Mirror {
                     .map(|slot| Page {
                         arena: self.arena,
                         offset: head as u64 * SLAB + u64::from(slot) * run.size,
-                        bytes: run.size,
+                        bytes: run.bytes,
                     })
                     .collect()
             };
@@ -1129,7 +1197,8 @@ impl Allocator for Slabs {
                 if size == 0 {
                     return None;
                 }
-                self.mirror(demand.arena).slot(size, &(0..0), None)
+                self.mirror(demand.arena)
+                    .slot(size, demand.bytes, &(0..0), None)
             })
             .collect()
     }
@@ -1185,6 +1254,21 @@ impl Allocator for Slabs {
         }
 
         moves
+    }
+
+    fn room(&mut self, sizes: &[Room]) -> Vec<u64> {
+        self.begin(sizes.iter().map(|size| size.arena));
+        sizes
+            .iter()
+            .map(|asked| {
+                let size = size_of(asked.bytes, asked.align);
+                if size == 0 {
+                    return asked.enough;
+                }
+                self.mirror(asked.arena)
+                    .room(size, asked.bytes, asked.enough)
+            })
+            .collect()
     }
 }
 

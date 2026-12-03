@@ -883,7 +883,7 @@ impl DeviceMarkers {
     ///
     /// The sample's uncertainty is half the host's window from before the launch to the host
     /// function: a kernel that queued behind the device's work gives a wide sample, which
-    /// [`Markers::clock_of`] passes over for a narrower one.
+    /// [`DeviceMarkers::clock`] passes over for a narrower one.
     fn sample(&self) -> Result<Clock> {
         let mut arguments = Arguments::new("range_marker");
         arguments.pointer("out", &self.views.clock_out);

@@ -1,0 +1,1105 @@
+//! The engine's resident shadow sandbox: a process of its own in which a generation update is
+//! verified before anything of it reaches the serving engine.
+//!
+//! An engine whose ranks all lie on its host starts the sandbox once it serves
+//! ([`ShadowSandbox::spawn`]): the same executable, as `evoserve engine --shadow-worker`, which
+//! loads every rank of the engine through the engine's own start ([`super::ranks::load_ranks`]
+//! onto `Backing::Shadow`, then [`super::ranks::open_shadow_ranks`]), so its communicators, their
+//! symmetric buffers, its expert union and its content context are the engine's, whatever the
+//! deployment's parallel shape. What it holds of its own is small: the serving epoch's weights
+//! mapped read-only from the Storage Server, an arena in its own memory that holds the blocks of
+//! its probe slots, which it places itself as the buffer pool would ([`super::ranks::probe_placement`]), one
+//! region per rank, and no CUDA graph.
+//!
+//! The sandbox computes a fixed probe suite ([`probes::ProbePlan`]) of the serving generation once, at
+//! its start, and keeps its outputs as the baseline: prompts with partial tiles, decodes of one
+//! and several rows, a long prompt past a sparse attention's top-k, and a speculating
+//! deployment's verifications. Its prompts read coherent passages of technical reasoning and
+//! code as the checkpoint's tokenizer encodes them ([`probes::tokenize_probe_passages`]), so the model
+//! computes on text of the kind it serves.
+//!
+//! The baseline's suite computes only while the engine grants it the GPUs. Without MPS the
+//! engine's and the sandbox's contexts time-slice every device they share, so a suite computed
+//! beside served requests slows their steps. The sandbox's setup (its process, contexts,
+//! communicators, modules and the read-only weights) runs as soon as the engine serves and ends
+//! with [`ShadowFrame::Loaded`]; its baseline then passes each probe step only under the engine's
+//! grant ([`worker::Grant`]): `ShadowRequest::Grant` while every scheduler of the engine holds no request
+//! (`scheduler::Output::Idle`), or once an update needs the baseline ([`ShadowSandbox::verify`]),
+//! which then pays the suite as it pays its candidate's; `ShadowRequest::Hold` once a request
+//! arrives, which stops the suite before its next step. A step a request interrupts runs to its
+//! end under load, so an unforced grant starts a step only once the engine has stayed idle for a
+//! quiet period long compared with the suite's measured probe steps ([`worker::QUIET_STEPS`],
+//! [`worker::QUIET_FLOOR`]). The sandbox is ready
+//! ([`ShadowFrame::Ready`]) only once its baseline exists. What the suite computes does not
+//! depend on when its steps run: a held suite resumes where it stopped.
+//!
+//! To verify a candidate generation ([`ShadowSandbox::verify`]) the sandbox compiles and loads
+//! the modules the candidate's probe steps launch (through the compile cache, which the engine's
+//! preparation then finds them in), runs the suite with them on every rank at once, and judges
+//! the candidate under the engine's bounds (`worker_config.shadow`, [`judge::judge`]): the largest
+//! relative difference of its logits from the baseline's, the distributions they give
+//! ([`judge::ProbeMetrics`]: Jensen–Shannon divergence, L1 distance, the change of the most likely
+//! token's log-probability, near ties), and, past the strict bound, a comparison of every call
+//! of a function the candidate changes, computed by both sides on the step that differed most
+//! (`ops::comparison`, [`worker::Session::compare_operators`]), which also names the operator a refused
+//! candidate diverged at. A run whose candidate chose another token than the baseline, or whose
+//! proposer wrote other drafts, is teacher-forced back onto the baseline's next inputs (the
+//! token and, in a deployment that speculates, the drafts a verification reads after it), and a
+//! commit of such a candidate computes its baseline again, free-running.
+//!
+//! The engine watches the sandbox in two phases: compiling and loading the candidate within
+//! [`COMPILE_TIMEOUT`], then its probe forwards within the update's `compare_timeout`. A
+//! sandbox that misses either, crashes, or reports a fault of its device is killed with its
+//! process group and replaced in the background; the update fails, and the serving engine is
+//! untouched either way. A commit makes the candidate the sandbox's baseline, and a discard
+//! drops it.
+//!
+//! The sandbox's communicators keep NCCL files linked in `/dev/shm` as the engine's do, and the
+//! sandbox never destroys them: it ends at once however it ends. It states them as they form in
+//! the section of the engine's shared memory file the engine lends it
+//! (`service::shared_memory::ChildSection`), and the engine removes them each time it reaped a
+//! sandbox; the engine's orderly close ends its sandbox, starting or serving, before it reports
+//! `Stopped` ([`ShadowSandbox::close`]), and should the engine end first, its daemon's release of
+//! the engine's file removes them with the engine's own.
+
+mod judge;
+mod probes;
+#[cfg(test)]
+mod tests;
+mod worker;
+
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use proto::config::{EngineArgs, GraphOptions, ShadowBounds};
+use serde::{Deserialize, Serialize};
+use service::shared_memory::ChildSection;
+
+use crate::memory::client::StorageLaunch;
+
+pub(crate) use self::judge::Verdict;
+use self::judge::{OperatorCheck, ProbeMetrics};
+pub(crate) use self::worker::run_shadow_worker;
+
+/// How long the sandbox may take to start, and to compile and load a candidate's modules.
+const COMPILE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The least time a candidate's probe forwards are given, whatever `compare_timeout` states.
+const MIN_FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a commit, a discard or a diagnosis may take.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long a close ([`ShadowSandbox::close`]) waits for the start's thread to reap a starting
+/// sandbox it killed: its socket ends with the process, so the thread sees it at once.
+const CLOSE_BOUND: Duration = Duration::from_secs(30);
+
+/// The bytes of the sandbox's standard error the engine keeps, which a failure quotes.
+const STDERR_TAIL: usize = 64 * 1024;
+
+/// The largest frame of the sandbox's protocol.
+const MAX_FRAME: usize = 16 * 1024 * 1024;
+
+/// What the engine hands the sandbox at its start, in a sealed file: the engine's launch, the
+/// Storage Server it maps the serving weights from, and the graph options the serving
+/// generation was made with.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ShadowSpec {
+    launch: EngineArgs,
+    storage: StorageLaunch,
+    serving: GraphOptions,
+}
+
+/// A request of the engine to its sandbox.
+#[derive(Debug, Serialize, Deserialize)]
+enum ShadowRequest {
+    /// The GPUs are the sandbox's: no request runs or waits on the engine, or, `forced`, an update
+    /// needs the baseline. A baseline suite computes its next probe step and those after it: at
+    /// once when forced, else once the engine has stayed idle for the quiet period ([`worker::Grant`]).
+    Grant { forced: bool },
+    /// Requests run or wait on the engine again: a baseline suite stops before its next probe
+    /// step until the next `Grant`.
+    Hold,
+    /// Verify the candidate generation `generation` of graph options `stated` against the
+    /// serving generation of `serving`.
+    Verify {
+        generation: u64,
+        stated: Box<GraphOptions>,
+        serving: Box<GraphOptions>,
+        bounds: ShadowBounds,
+    },
+    /// The candidate `generation` committed with graph options `options`: it is the baseline.
+    Commit {
+        generation: u64,
+        options: GraphOptions,
+    },
+    /// Drop the candidate `generation`.
+    Discard { generation: u64 },
+    /// End the sandbox.
+    Shutdown,
+}
+
+/// A frame the sandbox sends the engine.
+#[derive(Debug, Serialize, Deserialize)]
+enum ShadowFrame {
+    /// The sandbox's setup ended in `init_ms` (its process, contexts, communicators, modules and
+    /// read-only weights), over `ranks` ranks: its baseline waits for the engine's `Grant`.
+    Loaded { init_ms: u64, ranks: usize },
+    /// The sandbox holds its baseline and verifies candidates: its suite computed for `suite_ms`
+    /// and stood held at its probe steps for `held_ms`.
+    Ready { suite_ms: u64, held_ms: u64 },
+    /// The candidate's modules are loaded and its probe forwards begin: the engine's watch moves
+    /// from the compile bound to the forward bound.
+    Executing,
+    /// The candidate's outcome.
+    Verified(Box<VerifyOutcome>),
+    /// A commit or a discard ended.
+    Ack,
+    /// A request failed: `poisoned` when the sandbox's device context may be faulted, after
+    /// which the sandbox ends and the engine starts another.
+    Failed { reason: String, poisoned: bool },
+}
+
+/// What verifying a candidate found ([`ShadowSandbox::verify`]): how its probe logits compare
+/// with the baseline's, the per-operator comparison of its changed functions when one ran, and
+/// the sandbox's verdict under the bounds the engine gave.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct VerifyOutcome {
+    pub(crate) metrics: ProbeMetrics,
+    pub(crate) operator: Option<OperatorCheck>,
+    pub(crate) verdict: Verdict,
+    /// Whether the verdict is a clean re-run's, after a first run refused the candidate only
+    /// marginally ([`judge::Judgement::marginal`]).
+    pub(crate) rechecked: bool,
+    /// The candidate's chosen token at each probe row, on the first rank that computes logits.
+    pub(crate) chosen: Vec<u32>,
+    /// The candidate's most likely tokens at each probe row.
+    pub(crate) candidates: Vec<Vec<u32>>,
+    /// The baseline's chosen token at each probe row.
+    pub(crate) baseline_chosen: Vec<u32>,
+    /// The baseline's most likely tokens at each probe row.
+    pub(crate) baseline_candidates: Vec<Vec<u32>>,
+    /// The wall time of the candidate's probe forwards, in milliseconds.
+    pub(crate) forward_ms: u64,
+}
+
+/// The sandbox's process as the engine holds it.
+struct ChildState {
+    child: Child,
+    pid: i32,
+    ipc: UnixStream,
+    /// The write end of the sandbox's lifeline: the sandbox ends once the engine does, which
+    /// closes it whatever way the engine ends.
+    _lifeline: OwnedFd,
+    stderr: Arc<Mutex<VecDeque<u8>>>,
+    /// The section of the engine's shared memory file the sandbox states its NCCL files in
+    /// (`service::shared_memory::ChildSection`); `None` in an engine its daemon passed no file.
+    section: Option<Arc<ChildSection>>,
+}
+
+impl ChildState {
+    /// Kills the sandbox's process group, reaps the sandbox and releases its NCCL files.
+    fn kill_and_reap(&mut self) {
+        kill_group(self.pid, self.section.as_deref());
+        let _ = self.child.kill();
+        self.reaped();
+    }
+
+    /// Reaps the sandbox, which has ended or was killed, and removes the NCCL files it stated as
+    /// its communicators formed: NCCL unlinks them only at a communicator's destroy, which a
+    /// sandbox never reaches, as it ends at once whether it was shut down, failed or killed.
+    fn reaped(&mut self) {
+        let _ = self.child.wait();
+        if let Some(section) = &self.section {
+            let removed = section.release();
+            if !removed.is_empty() {
+                tracing::info!(
+                    pid = self.pid,
+                    files = removed.len(),
+                    "removed the NCCL shared memory the shadow sandbox left"
+                );
+            }
+        }
+    }
+
+    /// The end of the sandbox's standard error, for a failure's report; empty when it wrote none.
+    fn stderr_tail(&self) -> String {
+        let held = service::lock(&self.stderr);
+        let bytes: Vec<u8> = held.iter().copied().collect();
+        let text = String::from_utf8_lossy(&bytes);
+        let text = text.trim();
+        if text.is_empty() {
+            return String::new();
+        }
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(1500)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("\n--- shadow sandbox stderr ---\n{tail}")
+    }
+}
+
+/// Where the engine's sandbox stands.
+enum Slot {
+    /// No sandbox runs: none was started, or the last one failed.
+    Empty,
+    /// A sandbox is starting, as process `pid` once it was spawned (zero before): its setup
+    /// runs.
+    Spawning { pid: i32 },
+    /// Sandbox `pid` is set up and computes its baseline whenever the engine grants it the GPUs
+    /// ([`Granting`]); the start's thread holds it until it is ready.
+    Baseline { pid: i32 },
+    /// A sandbox serves.
+    Ready(ChildState),
+    /// The engine ends while a sandbox starts: the start's thread kills and reaps it, releases
+    /// its NCCL files and closes the slot.
+    Closing,
+    /// The engine ends: no sandbox starts again, and none is left.
+    Closed,
+}
+
+/// The engine's handle on its sandbox (module documentation).
+pub(crate) struct ShadowSandbox {
+    spec: Mutex<ShadowSpec>,
+    /// The program each sandbox runs: this process's own image.
+    program: PathBuf,
+    /// The section of the engine's shared memory file each sandbox states its NCCL files in.
+    section: Option<Arc<ChildSection>>,
+    slot: Mutex<Slot>,
+    changed: Condvar,
+    /// The generation whose commit the engine took and whose outcome the sandbox has not been
+    /// told yet ([`Self::committing`]): the engine serves it from the commit on, so a
+    /// verification waits until the sandbox holds it as its baseline, or knows it rolled back.
+    resolving: Mutex<Option<u64>>,
+    /// Signalled when `resolving` clears.
+    resolved: Condvar,
+    /// The engine's grant of the GPUs to a sandbox that computes its baseline.
+    granting: Mutex<Granting>,
+}
+
+/// The engine's side of the grant ([`ShadowRequest::Grant`], [`ShadowRequest::Hold`]): the
+/// GPUs are the baseline's while every scheduler of the engine is idle, or while an update waits
+/// for the baseline. Only a sandbox whose baseline is pending is told, on the socket its start's
+/// thread lent ([`ShadowSandbox::attach`]); no other frame is written to that socket until the
+/// sandbox is ready, so a grant is never interleaved with a request.
+#[derive(Default)]
+struct Granting {
+    /// Whether every scheduler of the engine holds no request (`scheduler::Output::Idle`).
+    idle: bool,
+    /// Whether an update waits for the baseline ([`ShadowSandbox::ready`]).
+    forced: bool,
+    /// The socket of the sandbox whose baseline is pending; `None` while none is.
+    writer: Option<UnixStream>,
+    /// What that sandbox was last told: whether it holds the grant, and whether forced. A
+    /// sandbox starts held.
+    told: (bool, bool),
+}
+
+impl Granting {
+    /// Tells the sandbox whose baseline is pending of a change of the grant.
+    fn send(&mut self) {
+        let grant = self.idle || self.forced;
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
+        let told = (grant, grant && self.forced);
+        if told == self.told {
+            return;
+        }
+        let frame = match grant {
+            true => ShadowRequest::Grant {
+                forced: self.forced,
+            },
+            false => ShadowRequest::Hold,
+        };
+        match write_frame(writer, &frame) {
+            // Only a sandbox whose baseline is pending is told, so a change is logged at most a
+            // few times per sandbox.
+            Ok(()) => {
+                self.told = told;
+                tracing::info!(
+                    granted = grant,
+                    idle = self.idle,
+                    forced = self.forced,
+                    "the shadow sandbox's baseline grant changed"
+                );
+            }
+            // A sandbox that ended closed its socket, which the start's thread reads too.
+            Err(error) => {
+                tracing::debug!(error = %format!("{error:#}"), "the shadow sandbox was not told its grant");
+                self.writer = None;
+            }
+        }
+    }
+}
+
+impl ShadowSandbox {
+    /// Whether an engine of `launch` runs a sandbox: one that computes on devices from a
+    /// checkpoint's weights, every rank of whose worker groups lies on this host. An engine of
+    /// ranks on several hosts verifies no generation in a sandbox.
+    pub(crate) fn supported(launch: &EngineArgs) -> bool {
+        if launch.devices.is_empty() || launch.engine_config.load.format == "dummy" {
+            return false;
+        }
+        let groups = &launch.engine_config.parallel.worker_groups;
+        !groups.is_empty()
+            && groups
+                .iter()
+                .all(|group| group.ranks.iter().all(|rank| rank.host == launch.host))
+    }
+
+    /// Starts the sandbox of an engine of `launch` on a thread of its own, over the Storage
+    /// Server `storage`, computing the serving generation of graph options `serving`: the
+    /// engine serves meanwhile. `idle` states whether every scheduler of the engine holds no
+    /// request now; each change reaches [`Self::serving_idle`].
+    pub(crate) fn spawn(
+        launch: EngineArgs,
+        storage: StorageLaunch,
+        serving: GraphOptions,
+        idle: bool,
+    ) -> Arc<Self> {
+        let sandbox = Arc::new(Self {
+            spec: Mutex::new(ShadowSpec {
+                launch,
+                storage,
+                serving,
+            }),
+            // `/proc/self/exe` is this process's image even when its file was replaced on disk.
+            program: PathBuf::from("/proc/self/exe"),
+            section: ChildSection::of_this_process().map(Arc::new),
+            slot: Mutex::new(Slot::Empty),
+            changed: Condvar::new(),
+            resolving: Mutex::new(None),
+            resolved: Condvar::new(),
+            granting: Mutex::new(Granting {
+                idle,
+                ..Granting::default()
+            }),
+        });
+        Self::start(Arc::clone(&sandbox));
+        sandbox
+    }
+
+    /// Every scheduler of the engine holds no request (`idle`), or one holds a request again: a
+    /// sandbox whose baseline is pending is granted the GPUs, or held at its next probe step.
+    pub(crate) fn serving_idle(&self, idle: bool) {
+        let mut granting = service::lock(&self.granting);
+        granting.idle = idle;
+        granting.send();
+    }
+
+    /// An update waits for the baseline (`forced`), or no longer does: a baseline pending is
+    /// granted the GPUs whatever the load while one waits.
+    fn force(&self, forced: bool) {
+        let mut granting = service::lock(&self.granting);
+        granting.forced = forced;
+        granting.send();
+    }
+
+    /// Lends the grant `writer`, the socket of a sandbox whose baseline is pending, and tells it
+    /// the grant as it stands: the sandbox starts held.
+    fn attach(&self, writer: UnixStream) {
+        let mut granting = service::lock(&self.granting);
+        granting.writer = Some(writer);
+        granting.told = (false, false);
+        granting.send();
+    }
+
+    /// Ends the grant's hold on the socket it was lent: the sandbox is ready, or ended.
+    fn detach(&self) {
+        let mut granting = service::lock(&self.granting);
+        granting.writer = None;
+        granting.told = (false, false);
+    }
+
+    /// Starts a sandbox on a thread of its own, when none runs or starts: at the engine's start,
+    /// and after a sandbox failed.
+    fn start(sandbox: Arc<Self>) {
+        let started = std::thread::Builder::new()
+            .name("shadow-start".to_owned())
+            .spawn(move || {
+                {
+                    let mut slot = service::lock(&sandbox.slot);
+                    if !matches!(*slot, Slot::Empty) {
+                        return;
+                    }
+                    *slot = Slot::Spawning { pid: 0 };
+                }
+
+                let spec = service::lock(&sandbox.spec).clone();
+                let child = match sandbox.spawn_child(&spec) {
+                    Ok(child) => child,
+                    Err(error) => {
+                        tracing::warn!(error = %format!("{error:#}"), "the shadow sandbox did not start");
+                        let mut slot = service::lock(&sandbox.slot);
+                        *slot = match *slot {
+                            Slot::Closing | Slot::Closed => Slot::Closed,
+                            _ => Slot::Empty,
+                        };
+                        sandbox.changed.notify_all();
+                        return;
+                    }
+                };
+                {
+                    let mut slot = service::lock(&sandbox.slot);
+                    if matches!(*slot, Slot::Closing | Slot::Closed) {
+                        drop(slot);
+                        sandbox.close_started(child);
+                        return;
+                    }
+                    *slot = Slot::Spawning { pid: child.pid };
+                }
+                sandbox.attend(child);
+            });
+        if let Err(error) = started {
+            tracing::warn!(%error, "the shadow sandbox's start thread did not start");
+        }
+    }
+
+    /// Follows `child`, a sandbox the start's thread spawned, until it is ready or fails: its
+    /// setup within [`COMPILE_TIMEOUT`], then its baseline, which the grant paces
+    /// ([`Self::attach`]) and which has no bound of its own while it waits for idle GPUs. An
+    /// update that waits for it bounds it ([`Self::ready`]); a sandbox that ends meanwhile closes
+    /// its socket, which ends the wait.
+    fn attend(&self, mut child: ChildState) {
+        let pid = child.pid;
+        let loaded = wait_loaded(&mut child).and_then(|loaded| {
+            let writer = child
+                .ipc
+                .try_clone()
+                .context("lending the shadow sandbox's socket to its grant")?;
+            Ok((loaded, writer))
+        });
+        let (init_ms, ranks) = {
+            let mut slot = service::lock(&self.slot);
+            if matches!(*slot, Slot::Closing | Slot::Closed) {
+                drop(slot);
+                self.close_started(child);
+                return;
+            }
+            match loaded {
+                Ok(((init_ms, ranks), writer)) => {
+                    tracing::info!(
+                        pid,
+                        init_ms,
+                        ranks,
+                        "the shadow sandbox is set up: its baseline computes while no request \
+                         runs or waits, or once an update needs it"
+                    );
+                    *slot = Slot::Baseline { pid };
+                    self.changed.notify_all();
+                    drop(slot);
+                    self.attach(writer);
+                    (init_ms, ranks)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        pid,
+                        error = %format!("{error:#}"),
+                        "the shadow sandbox did not become ready"
+                    );
+                    child.kill_and_reap();
+                    *slot = Slot::Empty;
+                    self.changed.notify_all();
+                    return;
+                }
+            }
+        };
+
+        let ready = wait_baseline(&mut child, None);
+        self.detach();
+        let mut slot = service::lock(&self.slot);
+        if matches!(*slot, Slot::Closing | Slot::Closed) {
+            drop(slot);
+            self.close_started(child);
+            return;
+        }
+        match ready {
+            Ok((suite_ms, held_ms)) => {
+                tracing::info!(
+                    pid,
+                    init_ms,
+                    ranks,
+                    suite_ms,
+                    held_ms,
+                    "the shadow sandbox is ready"
+                );
+                *slot = Slot::Ready(child);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    pid,
+                    error = %format!("{error:#}"),
+                    "the shadow sandbox did not become ready"
+                );
+                child.kill_and_reap();
+                *slot = Slot::Empty;
+            }
+        }
+        self.changed.notify_all();
+    }
+
+    /// Starts a sandbox of `spec` ([`spawn_child`]).
+    fn spawn_child(&self, spec: &ShadowSpec) -> Result<ChildState> {
+        spawn_child(spec, &self.program, self.section.as_ref())
+    }
+
+    /// Ends the sandbox and closes the handle, whatever state the sandbox is in and whoever
+    /// else holds the handle: a serving sandbox is shut down, and killed when it does not end at
+    /// once; a starting one is killed, and the start's thread, which holds the handle until it
+    /// ends, reaps it, waited for within [`CLOSE_BOUND`]. Either way the NCCL files the sandbox
+    /// stated are removed once it was reaped ([`ChildState::reaped`]), and no sandbox starts
+    /// again.
+    ///
+    /// The engine's orderly close calls it before it reports `Stopped`: a sandbox left to run
+    /// past it is ended by its daemon's stop of the engine's session, by a signal no sandbox
+    /// outlives to remove anything, so only the daemon's release of the engine's file would
+    /// remove its files then. Dropping the handle closes it too.
+    pub(crate) fn close(&self) {
+        let mut slot = service::lock(&self.slot);
+        match std::mem::replace(&mut *slot, Slot::Closed) {
+            Slot::Ready(mut child) => {
+                drop(slot);
+                self.changed.notify_all();
+                let _ = write_frame(&mut child.ipc, &ShadowRequest::Shutdown);
+                let _ = child.ipc.shutdown(std::net::Shutdown::Both);
+                let deadline = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < deadline {
+                    if matches!(child.child.try_wait(), Ok(Some(_))) {
+                        child.reaped();
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                child.kill_and_reap();
+            }
+            Slot::Spawning { pid } | Slot::Baseline { pid } => {
+                *slot = Slot::Closing;
+                // The start's thread has not reaped `pid`: it reaps it only once it saw the slot
+                // closing.
+                kill_group(pid, self.section.as_deref());
+                self.changed.notify_all();
+                let (slot, _) = self
+                    .changed
+                    .wait_timeout_while(slot, CLOSE_BOUND, |slot| matches!(slot, Slot::Closing))
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if matches!(*slot, Slot::Closing) {
+                    tracing::warn!(
+                        pid,
+                        "the starting shadow sandbox was not reaped in time: its NCCL files are \
+                         left to the daemon's release"
+                    );
+                }
+            }
+            // A close that timed out leaves the start's thread to finish it.
+            Slot::Closing => *slot = Slot::Closing,
+            Slot::Empty | Slot::Closed => {}
+        }
+    }
+
+    /// Ends `child`, a sandbox the start's thread spawned once the handle was closing, and
+    /// closes the slot for the close that waits for it ([`Self::close`]).
+    fn close_started(&self, mut child: ChildState) {
+        child.kill_and_reap();
+        *service::lock(&self.slot) = Slot::Closed;
+        self.changed.notify_all();
+    }
+
+    /// Verifies candidate generation `generation` of graph options `stated` against the serving
+    /// generation of `serving` under `bounds` (module documentation): waits for a sandbox that is
+    /// starting, or starts one when none runs, then compiles and loads the candidate's modules
+    /// within [`COMPILE_TIMEOUT`] and runs its probe suite and comparisons within
+    /// `forward_timeout` (at least [`MIN_FORWARD_TIMEOUT`]). The outcome holds the sandbox's
+    /// verdict, a refusal among them.
+    ///
+    /// # Errors
+    ///
+    /// A sandbox that does not start; a candidate it refuses (a module that does not compile, a
+    /// model that does not load), which leaves it serving; or a sandbox that misses a bound,
+    /// crashes or faults on its device, which is killed and replaced in the background.
+    pub(crate) fn verify(
+        self: &Arc<Self>,
+        generation: u64,
+        (stated, serving): (GraphOptions, GraphOptions),
+        (bounds, forward_timeout): (ShadowBounds, Duration),
+    ) -> Result<VerifyOutcome> {
+        let forward_timeout = forward_timeout.max(MIN_FORWARD_TIMEOUT);
+        // A commit the engine took reaches the sandbox from the operations thread once its job
+        // ends, which a preparation that began after it may outrun: the candidate is judged
+        // against the generation the engine serves, so the sandbox hears of the commit first.
+        self.await_resolution();
+        let mut slot = self.ready()?;
+
+        let verified = (|| -> Result<VerifyOutcome> {
+            let Slot::Ready(child) = &mut *slot else {
+                bail!("the shadow sandbox is not running");
+            };
+            let request = ShadowRequest::Verify {
+                generation,
+                stated: Box::new(stated),
+                serving: Box::new(serving),
+                bounds,
+            };
+            write_frame(&mut child.ipc, &request).with_context(|| {
+                format!(
+                    "asking the shadow sandbox to verify generation {generation}{}",
+                    child.stderr_tail()
+                )
+            })?;
+
+            // The compile bound holds until the candidate's forwards begin, the forward bound
+            // after.
+            let first = read_frame_within(&mut child.ipc, COMPILE_TIMEOUT).map_err(|error| {
+                anyhow!(
+                    "the shadow sandbox did not compile and load generation {generation} within \
+                     {}s: {error:#}{}",
+                    COMPILE_TIMEOUT.as_secs(),
+                    child.stderr_tail()
+                )
+            })?;
+            let last = match first {
+                ShadowFrame::Executing => read_frame_within(&mut child.ipc, forward_timeout)
+                    .map_err(|error| {
+                        anyhow!(
+                            "the shadow sandbox's probe forwards of generation {generation} did \
+                             not end within {}s: {error:#}{}",
+                            forward_timeout.as_secs(),
+                            child.stderr_tail()
+                        )
+                    })?,
+                other => other,
+            };
+            match last {
+                ShadowFrame::Verified(outcome) => Ok(*outcome),
+                ShadowFrame::Failed {
+                    reason,
+                    poisoned: true,
+                } => Err(anyhow!(
+                    "the shadow sandbox faulted on generation {generation}: {reason}{}",
+                    child.stderr_tail()
+                )),
+                ShadowFrame::Failed {
+                    reason,
+                    poisoned: false,
+                } => Err(Refused(reason).into()),
+                other => bail!("the shadow sandbox answered a verification with {other:?}"),
+            }
+        })();
+
+        // A candidate the sandbox refused leaves it serving; any other failure leaves it in an
+        // unknown state, and another replaces it.
+        if let Err(error) = &verified
+            && error.downcast_ref::<Refused>().is_none()
+        {
+            self.replace(slot, generation, error);
+        }
+        verified
+    }
+
+    /// Makes the candidate `generation` of graph options `options`, which committed, the
+    /// sandbox's baseline, and the options the next sandbox starts from; ends the wait
+    /// [`Self::committing`] began for it.
+    pub(crate) fn commit(self: &Arc<Self>, generation: u64, options: GraphOptions) {
+        service::lock(&self.spec).serving = options.clone();
+        let request = ShadowRequest::Commit {
+            generation,
+            options,
+        };
+        self.acknowledged(&request, generation);
+        self.settled(generation);
+    }
+
+    /// Drops the candidate `generation`: its preparation failed, or it was rolled back. Ends the
+    /// wait [`Self::committing`] began for it.
+    pub(crate) fn discard(self: &Arc<Self>, generation: u64) {
+        self.acknowledged(&ShadowRequest::Discard { generation }, generation);
+        self.settled(generation);
+    }
+
+    /// The engine took the commit of `generation`, whose job ends on the operations thread:
+    /// until the sandbox is told its outcome ([`Self::commit`], [`Self::discard`] or
+    /// [`Self::settled`]), every verification waits, so none runs against the baseline the
+    /// commit replaces.
+    pub(crate) fn committing(&self, generation: u64) {
+        *service::lock(&self.resolving) = Some(generation);
+    }
+
+    /// Ends the wait [`Self::committing`] began for `generation`, whatever its outcome: a
+    /// commit or a rollback that failed faults the engine, and nothing waits on it any more.
+    pub(crate) fn settled(&self, generation: u64) {
+        let mut resolving = service::lock(&self.resolving);
+        if *resolving == Some(generation) {
+            *resolving = None;
+            self.resolved.notify_all();
+        }
+    }
+
+    /// Waits until no commit the engine took is unknown to the sandbox.
+    fn await_resolution(&self) {
+        let mut resolving = service::lock(&self.resolving);
+        while resolving.is_some() {
+            resolving = self
+                .resolved
+                .wait(resolving)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
+    /// Sends `request` and waits for its acknowledgement; a sandbox that does not acknowledge
+    /// is replaced, since it no longer holds the baseline the engine serves.
+    fn acknowledged(self: &Arc<Self>, request: &ShadowRequest, generation: u64) {
+        let mut slot = service::lock(&self.slot);
+        let Slot::Ready(child) = &mut *slot else {
+            return;
+        };
+        let answered = write_frame(&mut child.ipc, request)
+            .and_then(|()| read_frame_within(&mut child.ipc, REPLY_TIMEOUT));
+        match answered {
+            Ok(ShadowFrame::Ack) => {}
+            Ok(other) => {
+                let error = anyhow!("the shadow sandbox answered {request:?} with {other:?}");
+                self.replace(slot, generation, &error);
+            }
+            Err(error) => self.replace(slot, generation, &error),
+        }
+    }
+
+    /// The slot once a sandbox serves and holds its baseline. The update that asks needs the
+    /// baseline now: a sandbox whose baseline waits for idle GPUs is granted them whatever the
+    /// load ([`Self::force`]), a starting one is waited for, and one is started when none runs.
+    ///
+    /// # Errors
+    ///
+    /// A closed sandbox, one that does not start, or one whose baseline the grant does not bring
+    /// within [`COMPILE_TIMEOUT`], which is killed (its start's thread reaps it).
+    fn ready(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
+        self.force(true);
+        let ready = self.baseline();
+        self.force(false);
+        ready
+    }
+
+    /// The slot once a sandbox holds its baseline ([`Self::ready`]), the grant forced.
+    fn baseline(&self) -> Result<std::sync::MutexGuard<'_, Slot>> {
+        let mut slot = service::lock(&self.slot);
+        let mut granted_at: Option<Instant> = None;
+        loop {
+            // The sandbox whose baseline is pending; `None` while a sandbox's setup runs.
+            let pending = match *slot {
+                Slot::Spawning { .. } => None,
+                Slot::Baseline { pid } => Some(pid),
+                _ => break,
+            };
+            slot = match pending {
+                // The start's thread bounds the setup.
+                None => self
+                    .changed
+                    .wait(slot)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                // The baseline computes under the forced grant from the first time this
+                // verification finds it pending.
+                Some(pid) => {
+                    let since = *granted_at.get_or_insert_with(Instant::now);
+                    let left = COMPILE_TIMEOUT.saturating_sub(since.elapsed());
+                    if left.is_zero() {
+                        // Its socket ends with it, and the start's thread reaps it.
+                        kill_group(pid, self.section.as_deref());
+                        bail!(
+                            "the shadow sandbox did not compute its baseline within {}s of an \
+                             update's grant",
+                            COMPILE_TIMEOUT.as_secs()
+                        );
+                    }
+                    self.changed
+                        .wait_timeout(slot, left)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+        match &*slot {
+            Slot::Closing | Slot::Closed => bail!("the shadow sandbox is closed"),
+            Slot::Ready(_) => Ok(slot),
+            Slot::Empty | Slot::Spawning { .. } | Slot::Baseline { .. } => {
+                let spec = service::lock(&self.spec).clone();
+                let mut child = self
+                    .spawn_child(&spec)
+                    .context("starting the shadow sandbox")?;
+                // An update waits: the baseline computes at once, under the same bound.
+                let ready = wait_loaded(&mut child).and_then(|(init_ms, ranks)| {
+                    write_frame(&mut child.ipc, &ShadowRequest::Grant { forced: true })
+                        .context("granting the shadow sandbox's baseline")?;
+                    let (suite_ms, held_ms) = wait_baseline(&mut child, Some(COMPILE_TIMEOUT))?;
+                    Ok((init_ms, ranks, suite_ms, held_ms))
+                });
+                match ready {
+                    Ok((init_ms, ranks, suite_ms, held_ms)) => {
+                        tracing::info!(
+                            pid = child.pid,
+                            init_ms,
+                            ranks,
+                            suite_ms,
+                            held_ms,
+                            "the shadow sandbox is ready"
+                        );
+                        *slot = Slot::Ready(child);
+                        Ok(slot)
+                    }
+                    Err(error) => {
+                        child.kill_and_reap();
+                        Err(error)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Kills the sandbox `slot` holds after `error` and starts another in the background.
+    fn replace(
+        self: &Arc<Self>,
+        mut slot: std::sync::MutexGuard<'_, Slot>,
+        generation: u64,
+        error: &anyhow::Error,
+    ) {
+        if let Slot::Ready(mut dead) = std::mem::replace(&mut *slot, Slot::Empty) {
+            dead.kill_and_reap();
+        }
+        drop(slot);
+        tracing::warn!(
+            generation,
+            error = %format!("{error:#}"),
+            "the shadow sandbox is replaced"
+        );
+        Self::start(Arc::clone(self));
+    }
+}
+
+impl Drop for ShadowSandbox {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// A candidate the sandbox refused before computing it: it still serves.
+#[derive(Debug)]
+struct Refused(String);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "the shadow sandbox refused the candidate: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// Kills the process group the sandbox `pid` leads (`spawn_child`), the sandbox and the compilers
+/// it started, unless `pid` names none (zero). The group is stopped first, and `section` states
+/// the NCCL files the sandbox holds then: a sandbox killed while NCCL forms one of its
+/// communicators holds files it never stated, which the reaper's release then removes too.
+fn kill_group(pid: i32, section: Option<&ChildSection>) {
+    if pid <= 0 {
+        return;
+    }
+    // SAFETY: `pid` leads the sandbox's process group, which its reaper has not reaped yet.
+    unsafe { libc::kill(-pid, libc::SIGSTOP) };
+    if let Some(section) = section
+        && let Err(error) = section.state_held_by(pid)
+    {
+        tracing::warn!(pid, %error, "the NCCL files the shadow sandbox holds were not stated");
+    }
+    // SAFETY: as above; a stopped process is killed all the same.
+    unsafe { libc::kill(-pid, libc::SIGKILL) };
+}
+
+/// Waits for a started sandbox's `Loaded`, within [`COMPILE_TIMEOUT`]: the sandbox's ranks
+/// loaded and opened. Returns its setup's time and its ranks.
+fn wait_loaded(child: &mut ChildState) -> Result<(u64, usize)> {
+    match read_frame_within(&mut child.ipc, COMPILE_TIMEOUT) {
+        Ok(ShadowFrame::Loaded { init_ms, ranks }) => Ok((init_ms, ranks)),
+        Ok(ShadowFrame::Failed { reason, .. }) => bail!(
+            "the shadow sandbox did not start: {reason}{}",
+            child.stderr_tail()
+        ),
+        Ok(other) => bail!("the shadow sandbox started with {other:?}"),
+        Err(error) => bail!(
+            "the shadow sandbox was not set up within {}s: {error:#}{}",
+            COMPILE_TIMEOUT.as_secs(),
+            child.stderr_tail()
+        ),
+    }
+}
+
+/// Waits for a set-up sandbox's `Ready`, its baseline computed, within `timeout`, or for as long
+/// as it runs without one. Returns the time its suite computed and the time it stood held.
+fn wait_baseline(child: &mut ChildState, timeout: Option<Duration>) -> Result<(u64, u64)> {
+    let read = match timeout {
+        Some(timeout) => read_frame_within(&mut child.ipc, timeout),
+        None => read_frame(&mut child.ipc),
+    };
+    match read {
+        Ok(ShadowFrame::Ready { suite_ms, held_ms }) => Ok((suite_ms, held_ms)),
+        Ok(ShadowFrame::Failed { reason, .. }) => bail!(
+            "the shadow sandbox's baseline failed: {reason}{}",
+            child.stderr_tail()
+        ),
+        Ok(other) => bail!("the shadow sandbox answered its baseline with {other:?}"),
+        Err(error) => bail!(
+            "the shadow sandbox did not compute its baseline: {error:#}{}",
+            child.stderr_tail()
+        ),
+    }
+}
+
+/// Starts the sandbox of `spec` as `PROGRAM engine --shadow-worker SPEC --shadow-ipc IPC
+/// --lifeline LIFELINE`, `program` being the engine's own image, as the leader of a process group
+/// of its own, so killing the group ends the compilers it started too. Its lifeline is a pipe
+/// whose write end this process keeps: the sandbox ends once this process does, however it ends.
+/// It states its NCCL files in `section` ([`ChildSection`]), which it inherits.
+fn spawn_child(
+    spec: &ShadowSpec,
+    program: &Path,
+    section: Option<&Arc<ChildSection>>,
+) -> Result<ChildState> {
+    let encoded = service::msgpack::encode(spec).context("encoding the sandbox's specification")?;
+    let spec_file = sealed_file(&encoded).context("writing the sandbox's specification")?;
+    let (ipc, theirs) = UnixStream::pair().context("making the sandbox's socket pair")?;
+
+    let service::Lifeline {
+        read: lifeline_read,
+        write: lifeline_write,
+    } = service::Lifeline::new().context("making the sandbox's lifeline")?;
+
+    let inherited = [
+        spec_file.as_raw_fd(),
+        theirs.as_raw_fd(),
+        lifeline_read.as_raw_fd(),
+    ];
+    let mut command = Command::new(program);
+    if let Some(section) = section {
+        section.inherit(&mut command);
+    }
+    command
+        .arg("engine")
+        .arg("--shadow-worker")
+        .arg(inherited[0].to_string())
+        .arg("--shadow-ipc")
+        .arg(inherited[1].to_string())
+        .arg("--lifeline")
+        .arg(inherited[2].to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    // SAFETY: the closure calls only async-signal-safe functions (`setpgid`, `fcntl`).
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setpgid(0, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            for descriptor in inherited {
+                let flags = libc::fcntl(descriptor, libc::F_GETFD);
+                if flags < 0
+                    || libc::fcntl(descriptor, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().context("spawning the shadow sandbox")?;
+    let pid = i32::try_from(child.id()).unwrap_or(0);
+    drop((spec_file, theirs, lifeline_read));
+
+    // The sandbox's standard error is kept, its tail quoted by a failure.
+    let stderr = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL)));
+    if let Some(mut pipe) = child.stderr.take() {
+        let kept = Arc::clone(&stderr);
+        let reader = std::thread::Builder::new()
+            .name("shadow-stderr".to_owned())
+            .spawn(move || {
+                let mut buffer = [0_u8; 4096];
+                while let Ok(read) = pipe.read(&mut buffer) {
+                    if read == 0 {
+                        break;
+                    }
+                    // Forward what the sandbox logs to this process's own standard error too.
+                    let _ = std::io::stderr().write_all(&buffer[..read]);
+                    let mut held = service::lock(&kept);
+                    for &byte in &buffer[..read] {
+                        if held.len() >= STDERR_TAIL {
+                            held.pop_front();
+                        }
+                        held.push_back(byte);
+                    }
+                }
+            });
+        if let Err(error) = reader {
+            tracing::warn!(%error, "the shadow sandbox's stderr reader did not start");
+        }
+    }
+
+    tracing::info!(pid, "started the shadow sandbox");
+    Ok(ChildState {
+        child,
+        pid,
+        ipc,
+        _lifeline: lifeline_write,
+        stderr,
+        section: section.cloned(),
+    })
+}
+
+/// A sealed anonymous memory file holding `bytes`, positioned at its start.
+fn sealed_file(bytes: &[u8]) -> Result<OwnedFd> {
+    service::sealed_memfd(c"evoserve-shadow-spec", bytes).context("creating sealed shadow spec")
+}
+
+/// Writes `value` as one frame: its length, four bytes little-endian, then its MessagePack.
+fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+    let payload = service::msgpack::encode(value).context("encoding a sandbox frame")?;
+    let length = u32::try_from(payload.len()).context("a sandbox frame past 4 GiB")?;
+    stream.write_all(&length.to_le_bytes())?;
+    stream.write_all(&payload)?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Reads one frame ([`write_frame`]).
+fn read_frame<T: for<'de> Deserialize<'de>>(stream: &mut UnixStream) -> Result<T> {
+    let mut header = [0_u8; 4];
+    stream.read_exact(&mut header)?;
+    let length = u32::from_le_bytes(header) as usize;
+    if length == 0 || length > MAX_FRAME {
+        bail!("a sandbox frame of {length} bytes");
+    }
+    let mut payload = vec![0_u8; length];
+    stream.read_exact(&mut payload)?;
+    service::msgpack::decode(&payload).context("decoding a sandbox frame")
+}
+
+/// Reads one frame within `timeout`.
+fn read_frame_within<T: for<'de> Deserialize<'de>>(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> Result<T> {
+    stream.set_read_timeout(Some(timeout))?;
+    let read = read_frame(stream);
+    let _ = stream.set_read_timeout(None);
+    read
+}

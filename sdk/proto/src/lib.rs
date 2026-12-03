@@ -62,7 +62,7 @@ pub mod process {
 /// The versions of the engine interface this build speaks: the process and request messages an
 /// engine exchanges with its daemon and a daemon with its members (this crate's schemas), and
 /// those a daemon's hot restart hands its successor inside its handoff (the records and events of
-/// the responses in flight, `backends/daemon/src/node/handoff.rs`).
+/// the responses in flight, `backends/daemon/src/node/handoff/`).
 ///
 /// A peer states the window in its hello and the daemon serves it in the newest version both
 /// speak ([`agree`]), refusing a peer whose window shares none with a typed refusal that names
@@ -88,7 +88,6 @@ pub mod process {
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
 pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, HANDOVER);
 
-// NAME-PENDING: `FETCH`.
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
 /// `FetchResponse`), instead of whole within its `HandleBytes`, which a table larger than a
@@ -129,7 +128,6 @@ pub const MODULES_BY_DIGEST: u32 = 23;
 /// connection agreed on an earlier version is handed no series, and its packages read none.
 pub const SERIES: u32 = 24;
 
-// NAME-PENDING: `JOBS`.
 /// The version of the engine interface in which the leader daemon holds the records of background
 /// requests (video jobs): a handler's response may ask for an operation on them
 /// (`HandledBytes::job`: create, retrieve, list, cancel, content), which the daemon serves from
@@ -145,7 +143,6 @@ pub const JOBS: u32 = 25;
 /// agreed on an earlier version asks for none, and its packages' dials fail.
 pub const CONNECTIONS: u32 = 26;
 
-// NAME-PENDING: `UPDATE_TAGS`.
 /// The version of the engine interface in which every generation command names the update that
 /// sends it (`Prepare`, `Switch`, `Commit`, `Rollback`: `update`) and every report such a command
 /// causes echoes it (`Prepared`, `PrepareFailed`, `Switched`, `RolledBack`: `update`), so that an
@@ -154,7 +151,6 @@ pub const CONNECTIONS: u32 = 26;
 /// flight.
 pub const UPDATE_TAGS: u32 = 27;
 
-// NAME-PENDING: `MEDIA_REQUESTS`.
 /// The version of the engine interface in which a request may be a media generation request
 /// (`Request::media`, `MediaRequest`): the record a model's processor lowered from a video
 /// request, its conditions' containers carried with its `Submit` as descriptors (one host) or
@@ -163,7 +159,6 @@ pub const UPDATE_TAGS: u32 = 27;
 /// answers every video request `501`.
 pub const MEDIA_REQUESTS: u32 = 28;
 
-// NAME-PENDING: `METRICS`.
 /// The version of the engine interface in which the daemon hands a `HandleBytes` no rows of its
 /// observation store and reads none of its request: the handler of every request reads what it
 /// needs through cursors (`Fetch`), over the tables the request's listener admits (`stats` and
@@ -175,7 +170,6 @@ pub const MEDIA_REQUESTS: u32 = 28;
 /// the store's rows never cross whole within a request (`HandleBytes::events_json`, reserved).
 pub const METRICS: u32 = 29;
 
-// NAME-PENDING: `TRIAL_SERIES`.
 /// The version of the engine interface in which an update's trial thresholds and comparison
 /// tolerance are the `trial` controller package's own parameters (`packages/controllers/trial`):
 /// the leader daemon publishes a trial's readings as the deployment's series
@@ -187,7 +181,6 @@ pub const METRICS: u32 = 29;
 /// preparation's comparison by its default tolerance.
 pub const TRIAL_SERIES: u32 = 30;
 
-// NAME-PENDING: `LEASES`.
 /// The version of the engine interface in which a member daemon runs the deployment's processes
 /// under a lease the leader grants it (Gray and Cheriton's leases): the leader's welcome states the
 /// lease (`process::Welcome::lease_ms`), the member sends a heartbeat every tenth of it
@@ -198,7 +191,6 @@ pub const TRIAL_SERIES: u32 = 30;
 /// whose connection agreed on an earlier version stay in doubt for as long as the leader serves.
 pub const LEASES: u32 = 31;
 
-// NAME-PENDING: `TARGET_LOST`.
 /// The version of the engine interface in which the leader daemon asks an engine's controllers
 /// what a target engine lost once an epoch update's switch began makes of the update
 /// (`ReadTargetLost`, answered by `TargetLostStated`: `evoserve::controller::TargetLost`), as it
@@ -207,7 +199,6 @@ pub const LEASES: u32 = 31;
 /// target rolls its update back.
 pub const TARGET_LOST: u32 = 32;
 
-// NAME-PENDING: `GENERATIONS`.
 /// The version of the engine interface in which the daemon numbers the generation a `Prepare`
 /// asks for (`process::Prepare::generation`): one past the number of the update that sends it,
 /// the same for every engine of the update. Updates are numbered in increasing order and never
@@ -219,7 +210,6 @@ pub const TARGET_LOST: u32 = 32;
 /// earlier version, numbers it one past every number it prepared or executes.
 pub const GENERATIONS: u32 = 33;
 
-// NAME-PENDING: `HANDLER_SPANS`.
 /// The version of the engine interface in which an engine's spans may be of the `handler`
 /// process (`service::span::Process::Handler`): the stages its protocol handlers and processors
 /// run for a request (`parse`, `fetch`, `template`, `tokenize`, `preprocess`, `detokenize`,
@@ -393,16 +383,14 @@ const MESSAGE_BYTES: usize = 64 << 20;
 /// to the envelope. A read takes as many pages as its spans fill.
 pub const SPAN_PAGE_BYTES: usize = MESSAGE_BYTES / 2;
 
-// NAME-PENDING: `FETCH_MAX_BYTES`.
 /// The bytes of rows one response to a fetch of a cursor carries (`FetchResponse::rows`): half of
 /// what a message takes, which leaves the rest to the envelope. A row longer than that still goes
 /// alone, so a cursor always moves on.
 pub const FETCH_MAX_BYTES: usize = MESSAGE_BYTES / 2;
 
-// NAME-PENDING: `FETCH_MAX_ROWS`.
 /// The rows one response to a fetch of a cursor carries at most (`FetchResponse::rows`), as SQL's
-/// `FETCH FORWARD n` and JDBC's fetch size bound a cursor's batch by rows. The handler that reads
-/// a cursor gets its whole budget back with each batch (`registry::rearm_budget`), so what it may
+/// `FETCH FORWARD n` and JDBC's fetch size bound a cursor's batch by rows. The handler that reads a
+/// cursor gets its whole budget back with each batch (`registry::replenish_budget`), so what it may
 /// do with one batch is bounded per row: at the 20 billion instructions of a model module's call
 /// (`registry::Budget::MODEL`), a batch of this many rows leaves each row about 600,000, eight
 /// times what a `GROUP BY name, labels` over the per-expert counter's rows takes (about 70,000 a

@@ -12,10 +12,10 @@
 //! Every interaction is a loan ([`Input::Lend`]): what (share, whole, right to rearrange), to whom
 //! ([`Holder`]), until when ([`Term`]). A loan ends only in two ways (Rule 3): its borrower's
 //! return ([`Loan::returned`], or [`Loan::rearranged`] for a decision's answer), or evidence that
-//! the borrower has ended, which only the lender's side constructs ([`Watch::exited`] from a local
-//! process's exit status, [`Fence::revoked`] from a completed revocation, [`Watch::expired`] for
-//! a plugin call that ended without an answer). A timeout ([`Watch::timed_out`]) is a report: it
-//! ends nothing and asks for the borrower to be fenced ([`Fence`]).
+//! the borrower has ended, which only the lender's side constructs ([`Reaper::exited`] from a local
+//! process's exit status, [`Revocation::revoked`] from a completed revocation, [`Reaper::expired`]
+//! for a plugin call that ended without an answer). A timeout ([`Reaper::suspected`]) is a report:
+//! it ends nothing and asks for the borrower to be fenced ([`Revocation`]).
 //!
 //! Two transitions follow from a borrower's end without return. A loan of the whole that ends this
 //! way leaves the content undefined, from which it can only be rewritten or recomputed (lent whole
@@ -42,13 +42,13 @@
 //!
 //! # Only the ledger permits a loan's effects
 //!
-//! A [`Loan`], a [`Watch`] and a [`Fence`] are values only the ledger constructs (their fields are
-//! private and they have no public constructor) and are not `Clone`. A borrower acts only under a
-//! loan it was handed ([`Loan::act`]) and answers it only by consuming it, and the lender's side
-//! reports a borrower's end only by consuming the watch or fence of that loan, so nobody can end a
-//! loan they were not handed, nor end one twice. The ledger still checks every answer against its
-//! tables (a replayed trace may present one out of order, or after the loan ended) and refuses
-//! what answers nothing ([`Refusal`]).
+//! A [`Loan`], a [`Reaper`] and a [`Revocation`] are values only the ledger constructs (their
+//! fields are private and they have no public constructor) and are not `Clone`. A borrower acts
+//! only under a loan it was handed ([`Loan::authorize`]) and answers it only by consuming it, and
+//! the lender's side reports a borrower's end only by consuming the watch or fence of that loan, so
+//! nobody can end a loan they were not handed, nor end one twice. The ledger still checks every
+//! answer against its tables (a replayed trace may present one out of order, or after the loan
+//! ended) and refuses what answers nothing ([`Error`]).
 //!
 //! A backend that forges a loan does not compile:
 //!
@@ -75,10 +75,10 @@
 //!
 //! ```compile_fail,E0382
 //! use evoserve_core::Machine;
-//! use evoserve_core::ledger::{Access, Holder, Input, Kind, Ledger, Output, Term};
+//! use evoserve_core::ledger::{Access, Holder, Input, ObjectType, Ledger, Output, Term};
 //!
 //! let mut ledger = Ledger::new(vec![(0, 1)]);
-//! ledger.take(Input::Draw { quota: 0, resource: 1, kind: Kind::Page, amount: 1 });
+//! ledger.take(Input::Draw { quota: 0, resource: 1, kind: ObjectType::Page, amount: 1 });
 //! ledger.take(Input::Lend {
 //!     holder: Holder::Backend(0),
 //!     term: Term::Completion,
@@ -101,7 +101,7 @@
 //! ```
 //! use std::collections::VecDeque;
 //! use evoserve_core::ledger::{
-//!     Access, Content, Element, Holder, Input, Kind, Ledger, Output, Term,
+//!     Access, Value, Carrier, Holder, Input, ObjectType, Ledger, Output, Term,
 //! };
 //! use evoserve_core::machine::{Backend, run};
 //!
@@ -115,7 +115,7 @@
 //!         match output {
 //!             Output::Lent(loan) => {
 //!                 for &(page, _) in loan.items() {
-//!                     self.events.push_back(loan.act(page, Access::Whole));
+//!                     self.events.push_back(loan.authorize(page, Access::Whole));
 //!                 }
 //!                 // The batch completed: its loan returns.
 //!                 self.events.push_back(loan.returned());
@@ -134,8 +134,8 @@
 //! let mut ledger = Ledger::new(vec![(0, 8)]);
 //! let mut device = Device {
 //!     events: VecDeque::from([
-//!         Input::Draw { quota: 0, resource: 1, kind: Kind::Page, amount: 1 },
-//!         Input::Draw { quota: 0, resource: 2, kind: Kind::Page, amount: 1 },
+//!         Input::Draw { quota: 0, resource: 1, kind: ObjectType::Page, amount: 1 },
+//!         Input::Draw { quota: 0, resource: 2, kind: ObjectType::Page, amount: 1 },
 //!         Input::Lend {
 //!             holder: Holder::Backend(0),
 //!             term: Term::Completion,
@@ -148,7 +148,7 @@
 //! run(&mut ledger, &mut device);
 //!
 //! assert_eq!(device.wrote, [1, 2]);
-//! assert_eq!(ledger.record(1).map(|r| r.content), Some(Element::Excl(Content::Written)));
+//! assert_eq!(ledger.record(1).map(|r| r.content), Some(Carrier::Excl(Value::Written)));
 //! assert_eq!(ledger.refusals(), 0);
 //! ```
 
@@ -160,11 +160,11 @@ pub mod theorems;
 #[cfg(test)]
 mod tests;
 
-pub use algebra::{Element, WHOLE};
+pub use algebra::{Carrier, WHOLE};
 pub use machine::{
-    Action, Evidence, Expiry, Fence, Input, Ledger, Loan, Output, Rearrangement, Refusal, Return,
-    Timeout, Watch,
+    Action, Error, Evidence, Expiry, Input, Ledger, Loan, Output, Reaper, Rearrangement, Return,
+    Revocation, Timeout,
 };
 pub use model::{
-    Access, Content, Fragment, Generation, Holder, Kind, Quota, QuotaId, Record, ResourceId, Term,
+    Access, Auth, Fragment, Generation, Holder, ObjectId, ObjectType, Quota, QuotaId, Term, Value,
 };

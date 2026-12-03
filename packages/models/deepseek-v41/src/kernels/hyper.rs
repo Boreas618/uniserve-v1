@@ -865,7 +865,8 @@ impl Kernel<AllReduceHcPostReduceNormQuant> for AllReduceHcPostReduceNormQuantKe
         let mut reduced = if f_is_f32 {
             a.f.to_dtype(DType::Bf16)?
         } else {
-            a.f.contiguous()?
+            // Fresh storage: the all-reduce below writes in place, and `f` is a read operand.
+            a.f.duplicate()?
         };
         call::<AllReduce>(AllReduceArgs {
             axis: a.axis,
@@ -960,7 +961,8 @@ impl Kernel<AllReduceHcPostReduceNorm> for AllReduceHcPostReduceNormKernel {
         let mut reduced = if f_is_f32 {
             a.f.to_dtype(DType::Bf16)?
         } else {
-            a.f.contiguous()?
+            // Fresh storage: the all-reduce below writes in place, and `f` is a read operand.
+            a.f.duplicate()?
         };
         call::<AllReduce>(AllReduceArgs {
             axis: a.axis,
@@ -1058,7 +1060,8 @@ impl Kernel<AllReduceHcPost> for AllReduceHcPostKernel {
         let mut reduced = if f_is_f32 {
             a.f.to_dtype(DType::Bf16)?
         } else {
-            a.f.contiguous()?
+            // Fresh storage: the all-reduce below writes in place, and `f` is a read operand.
+            a.f.duplicate()?
         };
         call::<AllReduce>(AllReduceArgs {
             axis: a.axis,

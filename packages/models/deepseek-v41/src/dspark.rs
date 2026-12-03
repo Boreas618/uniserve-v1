@@ -300,8 +300,10 @@ impl DraftBlock {
     fn new(config: &Config, weights: Weights<'_>, mesh: &DeviceMesh, stage: usize) -> Result<Self> {
         let eps = config.rms_norm_eps;
         let hidden = config.hidden_size;
-        let experts = config.dspark_n_routed_experts.unwrap_or(128);
-        let top = config.dspark_num_experts_per_tok.unwrap_or(3);
+        let (experts, top) = (
+            config.dspark_n_routed_experts,
+            config.dspark_num_experts_per_tok,
+        );
         Ok(Self {
             attn_connection: Connection::new(&weights, "hc_attn", config.hc_mult, hidden)?,
             attn_norm: RmsNorm::new(weights.at("attn_norm"), hidden, eps)?,
@@ -495,7 +497,7 @@ impl Dspark {
     ) -> Result<Self> {
         let rule = acceptance.by_choices()?;
         let rates = &acceptance.rates;
-        let n_layers = config.num_nextn_predict_layers.unwrap_or(0);
+        let n_layers = config.num_nextn_predict_layers;
         if n_layers != 3 {
             return Err(Error::new(format!(
                 "DSpark drafter expects 3 MTP layers, got {n_layers}"
@@ -514,7 +516,7 @@ impl Dspark {
             .collect::<Result<Vec<_>>>()?;
 
         let hidden = config.hidden_size;
-        let markov_rank = config.dspark_markov_rank.unwrap_or(256);
+        let markov_rank = config.dspark_markov_rank;
         let markov_head = mtp2.at("markov_head");
         let markov = Markov::new(
             (markov_head.at("embed"), markov_head.at("head")),
@@ -536,7 +538,7 @@ impl Dspark {
             norm,
             markov,
             target_layers,
-            noise_token_id: config.dspark_noise_token_id.unwrap_or(128799) as usize,
+            noise_token_id: config.dspark_noise_token_id as usize,
             hidden_size: hidden,
             eps,
             rates,

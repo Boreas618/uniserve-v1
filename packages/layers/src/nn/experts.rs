@@ -96,7 +96,37 @@ pub struct Routes<'a> {
     pub norm: (&'a Tensor, f32),
 }
 
+/// Borrowed NVFP4 routed-expert stacks in [`Nvfp4FusedMoe`] layout (`up_gate` in
+/// [`Nvfp4FusedMoe::UP_GATE`] / [`Nvfp4FusedMoe::UP_GATE_SCALES`], `down` in
+/// [`Nvfp4FusedMoe::DOWN`] / [`Nvfp4FusedMoe::DOWN_SCALES`]), shared with open-time fused packers
+/// so they never load a second copy of the checkpoint's routed experts.
+#[derive(Clone, Copy)]
+pub struct Nvfp4Stacks<'a> {
+    pub up_gate: &'a Encoded,
+    pub down: &'a Encoded,
+    pub hidden_scale: &'a Tensor,
+    pub gated_scale: &'a Tensor,
+}
+
 impl Stacks {
+    /// The NVFP4 stacks when this block holds NVFP4 routed experts.
+    pub fn nvfp4(&self) -> Option<Nvfp4Stacks<'_>> {
+        match self {
+            Self::Nvfp4 {
+                up_gate,
+                down,
+                hidden_scale,
+                gated_scale,
+            } => Some(Nvfp4Stacks {
+                up_gate,
+                down,
+                hidden_scale,
+                gated_scale,
+            }),
+            _ => None,
+        }
+    }
+
     /// A tensor of the stacks, whose device every field lies on.
     pub fn tensor(&self) -> &Tensor {
         match self {

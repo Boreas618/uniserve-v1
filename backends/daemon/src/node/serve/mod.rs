@@ -368,13 +368,7 @@ pub(crate) async fn run_resumed(resumed: Resumed, shutdown: CancellationToken) -
 
 /// Runs a node started with `start` on `listener` and `command`, binding its admin Unix socket in
 /// `start.instance`, and serving `first`.
-#[cfg_attr(
-    not(test),
-    allow(
-        dead_code,
-        reason = "test helper binding the admin socket in the instance dir"
-    )
-)]
+#[cfg(test)]
 pub(crate) async fn run(
     start: Start,
     listener: Listener,

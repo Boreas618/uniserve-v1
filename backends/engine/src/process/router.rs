@@ -555,8 +555,8 @@ impl Router {
         let mut schedule = Stub::<dyn evoserve::schedule::Schedule, Fault>::new(&mut call);
         let answer = Brand::new(|brand| {
             let batches = schedule.pick(
-                brand.lend(vec![request]),
-                brand.lend(groups),
+                brand.lease(vec![request]),
+                brand.lease(groups),
                 budget.clone(),
             );
             batches
@@ -565,9 +565,9 @@ impl Router {
                     let work = batch
                         .work
                         .into_iter()
-                        .map(|work| (brand.index(work.request), work.tokens))
+                        .map(|work| (brand.integer(work.request), work.tokens))
                         .collect();
-                    (brand.index(batch.group), work)
+                    (brand.integer(batch.group), work)
                 })
                 .collect::<Vec<_>>()
         });

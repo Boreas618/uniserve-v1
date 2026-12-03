@@ -3,7 +3,17 @@
 //! request's tokens of the step, as tensor expressions over the step's offsets and lengths, so a
 //! captured graph reads no host value for them.
 
+use evoserve::compute::{self, Arg, Grid, Source};
+
 use crate::prelude::*;
+
+const COLUMNS_CUDA: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("columns_build.py", "columns/columns_build.py"),
+        evoserve::kernel_file!("columns.cu", "columns/columns.cu"),
+    ],
+    module: "columns_build",
+};
 
 /// One element of `value`, `[1]`, in `like`'s element type when it is I64 or U32 and I32
 /// otherwise: an integer constant of a tensor expression, exact where a scalar operand would
@@ -16,37 +26,6 @@ pub fn int(value: i64, like: &Tensor) -> Result<Tensor> {
         _ => DType::I32,
     };
     like.full(&[1], dtype, value)
-}
-
-/// The tokens `0 .. tokens` as I32, computed on the device.
-fn arange(tokens: usize, like: &Tensor) -> Result<Tensor> {
-    like.arange(tokens, DType::I32)
-}
-
-/// For each of `tokens` packed tokens, the entry of `offsets` (`[entries + 1]` U32 packed
-/// offsets) it lies in, clamped to the last entry, with the entry's first token and the first
-/// token past it: `(entry, first, end)`, `[tokens]` each, the entry U32 and the bounds I32.
-fn entries_of(offsets: &Tensor, tokens: usize) -> Result<(Tensor, Tensor, Tensor)> {
-    use evoserve::primitives::Binary::{Ge, Minimum};
-
-    let entries = offsets.len() - 1;
-    let offsets = offsets.to_dtype(DType::I32)?;
-    let token = arange(tokens, &offsets)?;
-
-    // A token lies in the entry whose end is the first past it: the count of ends at or before
-    // it.
-    let ends = offsets.narrow(0, 1, entries)?;
-    let entry = token
-        .reshape(&[tokens, 1])?
-        .binary(&ends.reshape(&[1, entries])?, Ge)?
-        .to_dtype(DType::I32)?
-        .sum(1)?
-        .binary(&int(entries as i64 - 1, &offsets)?, Minimum)?
-        .to_dtype(DType::U32)?;
-
-    let first = offsets.narrow(0, 0, entries)?.take(&entry, 0)?;
-    let end = ends.take(&entry, 0)?;
-    Ok((entry, first, end))
 }
 
 /// The per-token columns a step's layers read.
@@ -73,27 +52,73 @@ impl Columns {
     /// whose entries have seen `lengths` tokens each (`[entries]`, the appended context's past
     /// half).
     pub fn new(offsets: &Tensor, lengths: &Tensor, tokens: usize) -> Result<Self> {
-        use evoserve::primitives::Binary::{Add, Lt, Maximum, Sub};
+        Self::build(offsets, lengths, None, tokens)
+    }
 
-        let token = arange(tokens, offsets)?;
+    /// Like [`Self::new`], masking `live` to zero for any entry whose `queries[e] == 0`
+    /// (chained drafter passes where padding rows carry unit spans in `offsets`).
+    pub fn with_queries(
+        offsets: &Tensor,
+        lengths: &Tensor,
+        queries: &Tensor,
+        tokens: usize,
+    ) -> Result<Self> {
+        Self::build(offsets, lengths, Some(queries), tokens)
+    }
 
-        // An entry has seen `lengths` tokens, its new ones the last of them.
-        let (entry, first, end) = entries_of(offsets, tokens)?;
-        let seen = lengths.to_dtype(DType::I32)?.take(&entry, 0)?;
-        let position = seen
-            .binary(&end, Sub)?
-            .binary(&token, Add)?
-            .scalar(Maximum, 0.0)?;
-        let index = token.binary(&first, Sub)?.scalar(Maximum, 0.0)?;
+    fn build(
+        offsets: &Tensor,
+        lengths: &Tensor,
+        queries: Option<&Tensor>,
+        tokens: usize,
+    ) -> Result<Self> {
+        let entries = offsets
+            .len()
+            .checked_sub(1)
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "columns: offsets of length {}, at least 2 expected",
+                    offsets.len()
+                ))
+            })?;
+        let offsets = offsets.contiguous()?;
+        let lengths = lengths.contiguous()?;
+        let has_queries = usize::from(queries.is_some());
+        let queries_buf = match queries {
+            Some(q) => q.contiguous()?,
+            None => lengths.narrow(0, 0, lengths.len())?,
+        };
 
-        // A token past the state's last entry is padding: its request keeps no state.
-        let (state_entry, state_first, state_end) = entries_of(offsets, tokens)?;
-        let live = token.binary(&state_end, Lt)?;
-        let leading = token.binary(&state_first, Sub)?.scalar(Maximum, 0.0)?;
-        let trailing = state_end
-            .binary(&token, Sub)?
-            .binary(&int(1, &token)?, Sub)?;
+        let mut entry = Tensor::temporary(&[tokens], DType::U32);
+        let mut position = Tensor::temporary(&[tokens], DType::I32);
+        let mut live = Tensor::temporary(&[tokens], DType::U8);
+        let mut leading = Tensor::temporary(&[tokens], DType::I32);
+        let mut trailing = Tensor::temporary(&[tokens], DType::I32);
 
+        if tokens > 0 {
+            let module = compute::module(COLUMNS_CUDA, &[])?;
+            compute::launch(
+                &module,
+                Grid::linear(tokens.div_ceil(128)),
+                &mut [
+                    Arg::Read(&offsets),
+                    Arg::Read(&lengths),
+                    Arg::Read(&queries_buf),
+                    Arg::Write(&mut entry),
+                    Arg::Write(&mut position),
+                    Arg::Write(&mut live),
+                    Arg::Write(&mut leading),
+                    Arg::Write(&mut trailing),
+                    Arg::from(tokens),
+                    Arg::from(entries),
+                    Arg::from(has_queries),
+                ],
+            )?;
+        }
+
+        let state_entry = entry.narrow(0, 0, tokens)?;
+        let index = leading.narrow(0, 0, tokens)?;
         Ok(Self {
             entry,
             position,

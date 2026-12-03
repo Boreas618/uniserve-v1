@@ -379,6 +379,8 @@ struct FormatResult {
     finished: bool,
     failed: bool,
     live: bool,
+    /// Whether the formatting wrote bytes to the connection.
+    wrote: bool,
 }
 
 /// Formats a response's next bytes with `op` (`EngineOp::FormatEvents` of a compute response's
@@ -434,6 +436,7 @@ async fn send_format_with(
                 if let Some(body) = body.filter(|_| !failed) {
                     response.extend_from_slice(body);
                 }
+                let wrote = !response.is_empty();
                 let live = if response.is_empty() {
                     conns.is_live(conn_id)
                 } else {
@@ -467,6 +470,7 @@ async fn send_format_with(
                     finished,
                     failed,
                     live,
+                    wrote: wrote && live,
                 });
             }
             Err(error)
@@ -1157,6 +1161,11 @@ async fn run_compute_loop(
     };
 
     if streamed {
+        // How long the stream waits for its next event before its handler keeps the connection
+        // alive (`server_config.stream_keep_alive`, none for zero): only once the response wrote
+        // its head, which the response head's deadline governs until then.
+        let keep_alive = Some(leader.server_config().stream_keep_alive).filter(|d| !d.is_zero());
+        let mut wrote = false;
         let mut lookahead: Option<(u32, u64, Event)> =
             buffered.drain(..).next().and_then(|timed| {
                 let choice = timed.choice;
@@ -1180,10 +1189,37 @@ async fn run_compute_loop(
             }
             let (choice, at_ns, ev) = match lookahead.take() {
                 Some(next) => next,
-                None => match next_event(&mut choices, &mut pause_rx, head_deadline, &mut spoke)
-                    .await
+                None => match next_event(
+                    &mut choices,
+                    &mut pause_rx,
+                    head_deadline,
+                    keep_alive.filter(|_| wrote),
+                    &mut spoke,
+                )
+                .await
                 {
                     NextEvent::Event(Some((choice, ev))) => (choice, clock::now_unix_nanos(), ev),
+                    NextEvent::Idle => {
+                        // No event to format: the engine formats the handler's keep-alive.
+                        let op = crate::engine::client::EngineOp::FormatEvents {
+                            session,
+                            events: Vec::new(),
+                        };
+                        let Some(formatted) =
+                            send_format(&leader, &recorder, &conns, conn_id, op, trace).await
+                        else {
+                            choices.cancel();
+                            conns.close_connection(conn_id);
+                            recorder.requests().ended(true);
+                            return;
+                        };
+                        session = formatted.session;
+                        if !formatted.live {
+                            choices.cancel();
+                            return;
+                        }
+                        continue;
+                    }
                     NextEvent::Event(None) => return,
                     NextEvent::Cancelled => {
                         cancelled(&mut choices, &conns);
@@ -1245,6 +1281,7 @@ async fn run_compute_loop(
                 return;
             };
             session = formatted.session;
+            wrote |= formatted.wrote;
             if formatted.finished {
                 // End every open choice when the handler finishes the response (whether normally,
                 // early on a protocol stop condition, or on failure).
@@ -1268,7 +1305,9 @@ async fn run_compute_loop(
         let mut artifact: Option<std::sync::Arc<dyn proto::request::ArtifactMedia>> = None;
         loop {
             let (choice, ev) =
-                match next_event(&mut choices, &mut pause_rx, head_deadline, &mut spoke).await {
+                match next_event(&mut choices, &mut pause_rx, head_deadline, None, &mut spoke)
+                    .await
+                {
                     NextEvent::Event(Some(next)) => next,
                     NextEvent::Event(None) => break,
                     NextEvent::Cancelled => {
@@ -1284,6 +1323,8 @@ async fn run_compute_loop(
                         send_timeout_504(&conns);
                         return;
                     }
+                    // A response that is one document waits without a keep-alive.
+                    NextEvent::Idle => continue,
                 };
             if !conns.is_live(conn_id) {
                 choices.cancel();
@@ -1338,28 +1379,41 @@ enum NextEvent {
     Paused(tokio::sync::oneshot::Sender<Option<StreamHandoff>>),
     /// The response head's deadline passed first.
     Expired,
+    /// The stream waited its keep-alive without an event.
+    Idle,
     /// The peer of the connection the response is delivered on asked to end it
     /// ([`ConnectionManager::peer_spoke`]).
     Cancelled,
 }
 
 /// Waits for the next event of `choices` until the response head's `deadline` (none once the
-/// head left), unless an exec's pause (`pause`) comes first: a pause is answered before any event
-/// already waiting, so the response stops at the boundary it reached. The peer of a response
-/// delivered elsewhere asking to end it (`spoke`) comes before any event too.
+/// head left), and at most `keep_alive` when one is stated, unless an exec's pause (`pause`)
+/// comes first: a pause is answered before any event already waiting, so the response stops at
+/// the boundary it reached. The peer of a response delivered elsewhere asking to end it
+/// (`spoke`) comes before any event too.
 async fn next_event(
     choices: &mut Choices,
     pause: &mut PauseRx,
     deadline: Option<tokio::time::Instant>,
+    keep_alive: Option<Duration>,
     spoke: &mut std::pin::Pin<&mut (impl std::future::Future<Output = ()> + ?Sized)>,
 ) -> NextEvent {
     let event = async {
+        let next = async {
+            match keep_alive {
+                Some(keep_alive) => match tokio::time::timeout(keep_alive, choices.recv()).await {
+                    Ok(next) => NextEvent::Event(next),
+                    Err(_) => NextEvent::Idle,
+                },
+                None => NextEvent::Event(choices.recv().await),
+            }
+        };
         match deadline {
-            Some(deadline) => match tokio::time::timeout_at(deadline, choices.recv()).await {
-                Ok(next) => NextEvent::Event(next),
+            Some(deadline) => match tokio::time::timeout_at(deadline, next).await {
+                Ok(next) => next,
                 Err(_) => NextEvent::Expired,
             },
-            None => NextEvent::Event(choices.recv().await),
+            None => next.await,
         }
     };
     tokio::select! {
@@ -1454,7 +1508,11 @@ mod tests {
     ) -> (evoserve_core::connections::ConnId, UnixStream) {
         let (server, client) = UnixStream::pair().unwrap();
         let id = conns
-            .accept_stream(Either::Right(server), shutdown.clone())
+            .accept_stream_on(
+                crate::connections::CLIENT_LISTENER,
+                Either::Right(server),
+                shutdown.clone(),
+            )
             .unwrap();
         (id, client)
     }

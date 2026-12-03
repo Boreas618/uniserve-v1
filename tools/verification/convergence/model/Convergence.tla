@@ -43,7 +43,12 @@
 (*   content (the seed of the epoch that computed it and the prefix).      *)
 (*   Requests are routed to the epoch their replica serves and keep it     *)
 (*   (E3); a drain ends a request or migrates it to the target, which with *)
-(*   `in_flight = keep` reads its committed page as it is.                 *)
+(*   `in_flight = keep` reads its committed page as it is. A drain that    *)
+(*   lends (`lend`: the target holds its pages in other regions and keeps  *)
+(*   the requests' state) holds each running request's page for its       *)
+(*   continuation to import, which returns it; the lend's lease may end    *)
+(*   first, and the continuation then reads what was committed. Hazard     *)
+(*   `LendReleased`: the lent page is not held.                            *)
 (* - Replicas: each follows the epoch the daemon routes to, one at a time  *)
 (*   (E4), and takes a role, which only selects what it takes (E1).        *)
 (* - The operator and the leader: apply the plan's updates one after       *)
@@ -96,7 +101,7 @@ VARIABLES
     hellos,     \* events not yet taken by the daemon: hellos, reports and exits, each in order
     reports,
     exits,
-    eng,        \* each launch: [life, gst, gen, next, numbered, whole, shrink, helloed, update];
+    eng,        \* each launch: [life, gst, gen, next, numbered, whole, shrink, lend, helloed, update];
                 \* `numbered` the highest generation number it prepared or executes
     faults,     \* faults, losses and failed captures still possible
     asks,       \* each executor's effects to carry out, in the order asked
@@ -151,7 +156,7 @@ Init ==
                             [] Info[l].kind = "standby" -> "parked"
                             [] OTHER -> "absent",
                  gst |-> "steady", gen |-> 1, next |-> 0, numbered |-> 1, whole |-> FALSE,
-                 shrink |-> FALSE, helloed |-> FALSE, update |-> 0]]
+                 shrink |-> FALSE, lend |-> FALSE, helloed |-> FALSE, update |-> 0]]
     /\ faults = Faults
     /\ asks = [x \in Executors |-> << >>]
     /\ replies = << >>
@@ -304,9 +309,10 @@ RetainWeights ==
 (* Effects carried out: each executor performs the effect at the head of  *)
 (* its queue, and its end queues to the daemon.                           *)
 (***************************************************************************)
-\* The requests a stopped or lost process held end; their pages stay their epoch's.
+\* The requests a stopped or lost process held end, those it lent among them; their pages stay
+\* their epoch's.
 EndRequests(env, l) ==
-    LET qs == {q \in Requests : env.req[q].st = "running" /\ env.req[q].engine = l}
+    LET qs == {q \in Requests : env.req[q].st \in {"running", "lent"} /\ env.req[q].engine = l}
         pg == env.pages
     IN [env EXCEPT
           !.req = [q \in Requests |-> IF q \in qs THEN [env.req[q] EXCEPT !.st = "done"] ELSE env.req[q]],
@@ -536,7 +542,7 @@ Receive(l) ==
                     /\ Report(l, [k |-> "serving", g |-> e.gen])
                     /\ UNCHANGED <<stream, graph, released, switching, pages>>
                [] m.k = "drain" /\ e.life = "serving" ->
-                    /\ eng' = [eng EXCEPT ![l].life = "draining", ![l].shrink = m.shrink]
+                    /\ eng' = [eng EXCEPT ![l].life = "draining", ![l].shrink = m.shrink, ![l].lend = m.lend]
                     /\ UNCHANGED <<reports, stream, graph, released, switching, pages>>
                [] m.k = "grow" ->
                     \* The world's scheduler node grows its regions on every host its ranks are on
@@ -668,7 +674,9 @@ Park(l) ==
 (* A drain: requests end or migrate; with `shrink` the engine gives back  *)
 (* the memory its ended requests freed, one release at a time.            *)
 (***************************************************************************)
-Holds(l) == \E q \in Requests : req[q].st = "running" /\ req[q].engine = l
+\* A request the engine lent is still its own until its continuation imported it or the lend's
+\* lease ended, so a drain ends only once its lends did (`Serving::drained`).
+Holds(l) == \E q \in Requests : req[q].st \in {"running", "lent"} /\ req[q].engine = l
 Owned(l) == LET h == Info[l].host
             IN IF h \in DOMAIN pages THEN {k \in DOMAIN pages[h] : Info[l].epoch \in pages[h][k].owners} ELSE {}
 
@@ -744,34 +752,49 @@ Beside(r) ==
             i \in {j \in DOMAIN d.u.nodes : Info[d.u.nodes[j].launch].replica = r}}
     ELSE {}
 
+\* What a request under way wrote into its page: what its epoch computes, or, for a request
+\* that kept another epoch's state, that state followed by what it computed.
+Written(x) == IF x.keep THEN Mixed ELSE Content(x.epoch)
+
 \* A request arrives at the replica's routed epoch, or with a part share at the epoch beside it:
 \* its prompt reuses a page cached under its key or is computed into a page of the epoch's
 \* storage. A request a drain migrated arrives again as a new request; with `in_flight = keep` it
-\* reads its committed page as it is and writes what follows into a page of its own.
+\* reads its committed page as it is, or, lent, imports the page its lender holds for it, and
+\* writes what follows into a page of its own. The import, and a continuation that recomputes
+\* instead, returns the lent page to its lender's storage.
 ArriveAt(q, r, e) ==
-    LET keep == req[q].st = "migrating" /\ ~d.u.recompute
-    IN /\ req[q].st \in {"idle", "migrating"}
+    LET x == req[q]
+        lent == x.st = "lent"
+        keep == x.st \in {"migrating", "lent"} /\ ~d.u.recompute
+        \* The pages once a lent page is returned; its key stays what the lender published.
+        back == IF lent THEN [pages EXCEPT ![x.host][x.page].holder = 0] ELSE pages
+    IN /\ x.st \in {"idle", "migrating", "lent"}
        /\ \E l \in EnginesOf(r, e) :
              LET h == Info[l].host
-                 was == req[q].epoch
+                 was == x.epoch
              IN /\ eng[l].life = "serving" /\ h \in DOMAIN pages
                 /\ late' = (late \/ l \in RolledTargets)
                 /\ IF keep
                    THEN \E k \in Free(h, e) :
-                          \* The committed page is read where its key still names one.
-                          /\ misread' = (misread \/ \E c \in Cached(h, Content(was)) : pages[h][c].content # Content(was))
-                          /\ pages' = [pages EXCEPT ![h][k].holder = q, ![h][k].content = Mixed, ![h][k].key = None]
+                          \* A lent page is read where the lender holds it, still the request's; a
+                          \* committed one where its key still names one.
+                          /\ misread' = (misread \/ IF lent
+                                                    THEN pages[x.host][x.page].holder # q
+                                                         \/ pages[x.host][x.page].content # Written(x)
+                                                    ELSE \E c \in Cached(h, Content(was)) :
+                                                           pages[h][c].content # Content(was))
+                          /\ pages' = [back EXCEPT ![h][k].holder = q, ![h][k].content = Mixed, ![h][k].key = None]
                           /\ req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e, engine |-> l,
                                                         host |-> h, page |-> k, keep |-> TRUE, was |-> was]]
                    ELSE \/ \E k \in Cached(h, Content(e)) :
                              /\ e \in pages[h][k].owners
                              /\ misread' = (misread \/ pages[h][k].content # Content(e))
-                             /\ pages' = [pages EXCEPT ![h][k].holder = q]
+                             /\ pages' = [back EXCEPT ![h][k].holder = q]
                              /\ req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e, engine |-> l,
                                                            host |-> h, page |-> k, keep |-> FALSE, was |-> was]]
                         \/ \E k \in Free(h, e) :
                              /\ UNCHANGED misread
-                             /\ pages' = [pages EXCEPT ![h][k].holder = q, ![h][k].content = Content(e), ![h][k].key = None]
+                             /\ pages' = [back EXCEPT ![h][k].holder = q, ![h][k].content = Content(e), ![h][k].key = None]
                              /\ req' = [req EXCEPT ![q] = [st |-> "running", replica |-> r, epoch |-> e, engine |-> l,
                                                            host |-> h, page |-> k, keep |-> FALSE, was |-> was]]
     /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, rolled>>
@@ -800,14 +823,28 @@ Finish(q) ==
                                                          THEN None ELSE Content(x.epoch)]
        /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, misread, late, rolled>>
 
-\* The drain's deadline ends a request as migratable, its page committed under its key; the
-\* daemon resubmits it to the epoch that serves.
+\* The drain's deadline ends a request as migratable, its page committed under its key, or, by a
+\* drain that lends, lent: its page stays held for its continuation to import. The daemon
+\* resubmits it to the epoch that serves. Hazard `LendReleased`: the lent page is not held.
 Migrate(q) ==
     LET x == req[q]
     IN /\ x.st = "running" /\ eng[x.engine].life = "draining" /\ ~d.u.complete
+       /\ IF eng[x.engine].lend
+          THEN /\ req' = [req EXCEPT ![q].st = "lent"]
+               /\ pages' = IF "LendReleased" \in Hazards THEN [pages EXCEPT ![x.host][x.page].holder = 0]
+                           ELSE pages
+          ELSE /\ req' = [req EXCEPT ![q].st = "migrating"]
+               /\ pages' = [pages EXCEPT ![x.host][x.page].holder = 0,
+                                         ![x.host][x.page].key = IF x.keep THEN None ELSE Content(x.epoch)]
+       /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, misread, late, rolled>>
+
+\* A lend's lease ends before its continuation imported it: the lender returns the page, the
+\* request ends evicted with nothing more committed, and its continuation reads what was.
+LendEnds(q) ==
+    LET x == req[q]
+    IN /\ x.st = "lent"
        /\ req' = [req EXCEPT ![q].st = "migrating"]
-       /\ pages' = [pages EXCEPT ![x.host][x.page].holder = 0,
-                                 ![x.host][x.page].key = IF x.keep THEN None ELSE Content(x.epoch)]
+       /\ pages' = [pages EXCEPT ![x.host][x.page].holder = 0]
        /\ UNCHANGED <<daemonVars, engineVars, effectVars, batchVars, route, served, role, misread, late, rolled>>
 
 (***************************************************************************)
@@ -849,7 +886,7 @@ Next ==
           Receive(l) \/ PrepareEnds(l) \/ Fault(l) \/ Lose(l) \/ Greet(l) \/ Park(l) \/ Undeliver(l)
           \/ GiveBack(l) \/ Drained(l) \/ Run(l) \/ \E b \in Buckets : Install(l, b)
     \/ \E w \in Worlds : SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w) \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
-    \/ \E q \in Requests : Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
+    \/ \E q \in Requests : Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q) \/ \E r \in Replicas : Arrive(q, r)
     \/ \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
 
 Spec == Init /\ [][Next]_vars

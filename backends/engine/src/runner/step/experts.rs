@@ -139,7 +139,7 @@ pub(crate) struct Member {
     /// states, ids, weights, combined and live.
     regions: [Tensor; 5],
     /// The rows per rank of the union's middle capture class (`moe_config.beside_rows`,
-    /// [`classes`]).
+    /// module documentation, capacity classes).
     beside: u32,
     /// The transport, once the members created it; owns its pinned C-ABI host-group link and
     /// retains an `Arc<HostGroup>` clone for as long as the transport or any view lease lives.
@@ -153,7 +153,7 @@ impl Member {
     /// `join` submits a
     /// join batch to the worker of every other member; the batch states the phase the
     /// asking member serves and its group is the hook's to address. `beside` is the rows per
-    /// rank of the union's middle capture class ([`classes`]).
+    /// rank of the union's middle capture class (module documentation, capacity classes).
     ///
     /// # Errors
     ///
@@ -259,7 +259,8 @@ impl Member {
         self.shape.max_tokens
     }
 
-    /// The rows per rank of the union's middle capture class ([`classes`]).
+    /// The rows per rank of the union's middle capture class (module documentation, capacity
+    /// classes).
     pub(crate) const fn beside(&self) -> u32 {
         self.beside
     }

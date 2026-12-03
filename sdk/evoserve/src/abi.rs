@@ -43,11 +43,11 @@ pub const INVOKE: &str = "evoserve_invoke";
 /// `(handle: u32, interface: u32, interface_len: u32, method: u32, input: u32, len: u32) -> i64`.
 pub const OBJECT: &str = "object";
 
-// NAME-PENDING: startup
 /// The import that names the service of an interface the base lent the instance when it started
-/// (the device, the clock, the scheduler's queue), which the instance holds until it ends:
-/// `(interface: u32, interface_len: u32) -> i64`, the handle, or [`FAILED`] when the base lent the
-/// instance none.
+/// (the device, the clock, the scheduler's queue), which the instance holds until it ends, as a
+/// Zircon process takes the handles it was started with (`zx_take_startup_handle`):
+/// `(interface: u32, interface_len: u32) -> i64`, the handle, or [`FAILED`] when the base lent
+/// the instance none.
 pub const STARTUP: &str = "startup";
 
 /// The import that calls a method of the implementation of an interface mounted at the path
@@ -103,7 +103,6 @@ pub enum Argument {
     /// content after the call is no part of the call's result, so two kernels of the call agree
     /// whatever each leaves there.
     Clobber(u32),
-    // NAME-PENDING: Borrow
     /// An object of another interface than a tensor's that the kernel reads (`Access::Read`),
     /// such as the checkpoint a `load` kernel reads: lent on to a kernel of another instance for
     /// its call like a tensor.
@@ -126,6 +125,8 @@ pub mod allocator {
     pub const DEALLOCATE: u32 = 1;
     /// [`crate::allocator::Allocator::migrate`].
     pub const MIGRATE: u32 = 2;
+    /// [`crate::allocator::Allocator::room`].
+    pub const ROOM: u32 = 3;
 }
 
 /// The function a registration names to dispatch the base's calls to its implementation in wasm32:
