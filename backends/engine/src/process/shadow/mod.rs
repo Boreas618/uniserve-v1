@@ -1,8 +1,10 @@
 //! The engine's resident shadow sandbox: a process of its own in which a generation update is
 //! verified before anything of it reaches the serving engine.
 //!
-//! An engine whose ranks all lie on its host starts the sandbox once it serves
-//! ([`ShadowSandbox::spawn`]): the same executable, as `evoserve engine --shadow-worker`, which
+//! An engine whose ranks all lie on its host starts the sandbox once its own start ended, and
+//! ends that start only once the sandbox holds its baseline ([`ShadowSandbox::spawn`],
+//! [`ShadowSandbox::baseline_ready`]), so a deployment that converged to the engine serves with
+//! no sandbox setup or baseline suite left to compute beside its requests: the same executable, as `evoserve engine --shadow-worker`, which
 //! loads every rank of the engine through the engine's own start ([`super::ranks::load_ranks`]
 //! onto `Backing::Shadow`, then [`super::ranks::open_shadow_ranks`]), so its communicators, their
 //! symmetric buffers, its expert union and its content context are the engine's, whatever the
@@ -20,10 +22,12 @@
 //!
 //! The baseline's suite computes only while the engine grants it the GPUs. Without MPS the
 //! engine's and the sandbox's contexts time-slice every device they share, so a suite computed
-//! beside served requests slows their steps. The sandbox's setup (its process, contexts,
-//! communicators, modules and the read-only weights) runs as soon as the engine serves and ends
-//! with [`ShadowFrame::Loaded`]; its baseline then passes each probe step only under the engine's
-//! grant ([`worker::Grant`]): `ShadowRequest::Grant` while every scheduler of the engine holds no request
+//! beside served requests slows their steps. At the engine's start the grant is forced: the
+//! engine serves nothing yet, and its start ends once the baseline exists. A sandbox started
+//! while the engine serves (after one failed, or by a standby that gave its device memory back
+//! while it parked) is paced instead. The sandbox's setup (its process, contexts,
+//! communicators, modules and the read-only weights) ends with [`ShadowFrame::Loaded`]; its
+//! baseline then passes each probe step only under the engine's grant ([`worker::Grant`]): `ShadowRequest::Grant` while every scheduler of the engine holds no request
 //! (`scheduler::Output::Idle`), or once an update needs the baseline ([`ShadowSandbox::verify`]),
 //! which then pays the suite as it pays its candidate's; `ShadowRequest::Hold` once a request
 //! arrives, which stops the suite before its next step. A step a request interrupts runs to its
@@ -366,7 +370,8 @@ impl ShadowSandbox {
 
     /// Starts the sandbox of an engine of `launch` on a thread of its own, over the Storage
     /// Server `storage`, computing the serving generation of graph options `serving`: the
-    /// engine serves meanwhile. `idle` states whether every scheduler of the engine holds no
+    /// engine goes on meanwhile, and waits for the baseline where it must
+    /// ([`Self::baseline_ready`]). `idle` states whether every scheduler of the engine holds no
     /// request now; each change reaches [`Self::serving_idle`].
     pub(crate) fn spawn(
         launch: EngineArgs,
@@ -429,19 +434,22 @@ impl ShadowSandbox {
     }
 
     /// Starts a sandbox on a thread of its own, when none runs or starts: at the engine's start,
-    /// and after a sandbox failed.
+    /// and after a sandbox failed. The slot is spawning from the call on, so a wait for the
+    /// baseline that follows at once ([`Self::baseline_ready`]) waits for this start rather than
+    /// spawning another.
     fn start(sandbox: Arc<Self>) {
+        {
+            let mut slot = service::lock(&sandbox.slot);
+            if !matches!(*slot, Slot::Empty) {
+                return;
+            }
+            *slot = Slot::Spawning { pid: 0 };
+        }
+        let starting = Arc::clone(&sandbox);
         let started = std::thread::Builder::new()
             .name("shadow-start".to_owned())
             .spawn(move || {
-                {
-                    let mut slot = service::lock(&sandbox.slot);
-                    if !matches!(*slot, Slot::Empty) {
-                        return;
-                    }
-                    *slot = Slot::Spawning { pid: 0 };
-                }
-
+                let sandbox = starting;
                 let spec = service::lock(&sandbox.spec).clone();
                 let child = match sandbox.spawn_child(&spec) {
                     Ok(child) => child,
@@ -469,6 +477,11 @@ impl ShadowSandbox {
             });
         if let Err(error) = started {
             tracing::warn!(%error, "the shadow sandbox's start thread did not start");
+            let mut slot = service::lock(&sandbox.slot);
+            if matches!(*slot, Slot::Spawning { pid: 0 }) {
+                *slot = Slot::Empty;
+            }
+            sandbox.changed.notify_all();
         }
     }
 
@@ -778,6 +791,20 @@ impl ShadowSandbox {
             }
             Err(error) => self.replace(slot, generation, &error),
         }
+    }
+
+    /// Waits until the sandbox holds its baseline, its suite granted the GPUs whatever the load
+    /// ([`Self::ready`]): what an engine does before its start ends, so the sandbox's setup and
+    /// its baseline suite run before the engine serves, and none of it computes beside the
+    /// requests the engine serves once the deployment converged to it.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::ready`]: a closed sandbox, one that does not start, or one whose baseline does
+    /// not compute within [`COMPILE_TIMEOUT`]. The engine serves without it then, and the next
+    /// update starts another.
+    pub(crate) fn baseline_ready(&self) -> Result<()> {
+        self.ready().map(drop)
     }
 
     /// The slot once a sandbox serves and holds its baseline. The update that asks needs the
