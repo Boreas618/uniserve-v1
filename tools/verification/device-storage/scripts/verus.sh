@@ -12,6 +12,7 @@ verus_check "${VERUS_LOGS:-$REPO_ROOT/artifacts/verification/device-storage}/ver
     --verify-module device_storage::spec::proofs \
     --verify-module device_storage::spec::steps \
     --verify-module device_storage::ops \
+    --verify-module device_storage::ops::collections \
     --verify-module device_storage::actions \
     --verify-module device_storage::claims \
     --verify-module device_storage::derivations \
