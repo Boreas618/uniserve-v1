@@ -2506,6 +2506,12 @@ mxfp8_warp_splitk_sm100(
   EVOSERVE_PDL_CONSTANT(w_sc_ptr);
   EVOSERVE_PDL_CONSTANT(width);
   EVOSERVE_PDL_CONSTANT(depth);
+  if constexpr (FUSE_QNORM) {
+    // The fused q-LoRA RMSNorm passes its gain (`q_norm`, a model parameter) in `a_sc_ptr` and
+    // reads it through the read-only path before the wait; the other variants pass the step's
+    // activation scales there, which they read only after the wait.
+    EVOSERVE_PDL_CONSTANT(a_sc_ptr);
+  }
   static_assert(OUTPUT_TILE == 16 || OUTPUT_TILE == 32, "OUTPUT_TILE must be 16 or 32");
   static_assert(TOKEN_TILE == 8 || TOKEN_TILE == 16, "TOKEN_TILE must be 8 or 16");
   static_assert(K_TILE == 256 || K_TILE == 512, "K_TILE must be 256 or 512");
