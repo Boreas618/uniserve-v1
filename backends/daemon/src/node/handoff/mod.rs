@@ -1150,26 +1150,33 @@ pub(crate) async fn resume_handoff(
         warn!(%reason, "the next image refused the handoff; this image goes on as it was");
         let handoff: Handoff =
             service::msgpack::decode_lenient(&encoded).context("decoding the handoff")?;
-        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began, None))
+        let bound = Bound {
+            network: None,
+            moved: None,
+        };
+        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began, bound))
             .await
             .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
     }
     // A handoff this image cannot read whole is refused as one it reads and does not accept, so
     // the previous image goes on serving in either case.
-    let admitted = service::msgpack::decode_lenient::<Handoff>(&encoded)
-        .context("decoding the handoff")
-        .and_then(|handoff| {
-            accepts(&handoff)?;
-            let network = bind_network(&handoff)?;
-            Ok((handoff, network))
-        });
+    let admitted = async {
+        let handoff: Handoff =
+            service::msgpack::decode_lenient(&encoded).context("decoding the handoff")?;
+        accepts(&handoff)?;
+        let network = bind_network(&handoff)?;
+        let moved = bind_moved_client_listener(&handoff.address, &handoff.config).await?;
+        anyhow::Ok((handoff, network, moved))
+    }
+    .await;
     match admitted {
-        Ok((handoff, network)) => {
+        Ok((handoff, network, moved)) => {
             info!(
                 elapsed_ms = began.elapsed().as_millis() as u64,
                 "this image accepts the handoff"
             );
-            Box::pin(restore(handoff, taken, shutdown, None, began, network))
+            let bound = Bound { network, moved };
+            Box::pin(restore(handoff, taken, shutdown, None, began, bound))
                 .await
                 .map(|resumed| ResumedNode::Leader(Box::new(resumed)))
         }
@@ -1462,16 +1469,27 @@ fn accepts(handoff: &Handoff) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Goes on with what `handoff` passed on: `network` is the sockets a leader that began to lead
-/// several nodes bound for them ([`bind_network`]), with the endpoint members join at.
+/// The sockets this image bound while it accepted the handoff, before it took any descriptor, so
+/// a socket that cannot be bound refuses the handoff and the previous image goes on serving.
+struct Bound {
+    /// The sockets a leader that began to lead several nodes bound for them, with the endpoint
+    /// members join at ([`bind_network`]).
+    network: Option<(supervision::Network, service::Endpoint)>,
+    /// The client listener at the address the options this image serves with state, when they
+    /// state another than the one the exec handed over ([`bind_moved_client_listener`]).
+    moved: Option<Listener>,
+}
+
+/// Goes on with what `handoff` passed on, with the sockets this image `bound` as it accepted it.
 async fn restore(
     handoff: Handoff,
     mut taken: Vec<Option<OwnedFd>>,
     shutdown: &CancellationToken,
     refused: Option<String>,
     began: std::time::Instant,
-    network: Option<(supervision::Network, service::Endpoint)>,
+    bound: Bound,
 ) -> anyhow::Result<Resumed> {
+    let Bound { network, moved } = bound;
     let elapsed_ms = || began.elapsed().as_millis() as u64;
     let Handoff {
         config,
@@ -1487,7 +1505,6 @@ async fn restore(
         service,
         service_descriptors,
         listener,
-        address,
         admin,
         command,
         commanded,
@@ -1523,8 +1540,7 @@ async fn restore(
         _ => None,
     };
 
-    let listener_resumed =
-        resume_client_listener(listener, &address, &config.admin_config, &mut taken).await?;
+    let listener_resumed = resume_client_listener(listener, moved, &mut taken)?;
     let admin = resume_listener(admin, &mut taken).context("resuming the admin socket")?;
     let command = crate::connections::command::Listener::resume(
         resume_listener(command, &mut taken).context("resuming the command's socket")?,
@@ -1697,30 +1713,46 @@ async fn restore(
     })
 }
 
-/// The client listener the exec handed over, bound at `bound_at`; or, when the options this image
-/// serves with state another address (`stated`), a listener bound there instead.
-async fn resume_client_listener(
+/// The client listener the exec handed over; or `moved`, the one this image bound at the address
+/// its options state, in its place, closing the handed-over one.
+fn resume_client_listener(
     listener: Indexed<(ListenerHandoff, usize)>,
-    bound_at: &AdminConfig,
-    stated: &AdminConfig,
+    moved: Option<Listener>,
     taken: &mut [Option<OwnedFd>],
 ) -> anyhow::Result<Listener> {
     let resumed = resume_listener(listener, taken).context("resuming the client listener")?;
+    Ok(moved.unwrap_or(resumed))
+}
+
+/// The client listener bound at the address the configuration `printed` states, when it states
+/// another than `bound_at`, the one the exec handed over; `None` when they are the same.
+///
+/// The handed-over listener stays open while this one binds, so an address that overlaps it,
+/// such as the same port on another host address, cannot be bound and refuses the handoff: such a
+/// move takes two updates, through a port no listener holds.
+///
+/// # Errors
+///
+/// Fails when the configuration does not read or the stated address cannot be bound.
+async fn bind_moved_client_listener(
+    bound_at: &AdminConfig,
+    printed: &str,
+) -> anyhow::Result<Option<Listener>> {
+    let stated = read_config(printed)?.admin_config;
     let address = |admin: &AdminConfig| (admin.host.clone(), admin.port, admin.uds.clone());
-    if address(bound_at) == address(stated) {
-        return Ok(resumed);
+    if address(bound_at) == address(&stated) {
+        return Ok(None);
     }
 
-    drop(resumed);
-    let moved = Listener::bind(stated)
+    let moved = Listener::bind(&stated)
         .await
-        .with_context(|| format!("binding the client listener at {:?}", address(stated)))?;
+        .with_context(|| format!("binding the client listener at {:?}", address(&stated)))?;
     info!(
         host = stated.host,
         port = stated.port,
-        "the client listener moved to the address the options state"
+        "the client listener moves to the address the options state"
     );
-    Ok(moved)
+    Ok(Some(moved))
 }
 
 /// Each replica the exec handed over with its engine's control connection resumed from the

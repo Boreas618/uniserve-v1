@@ -564,3 +564,41 @@ fn a_refused_handoff_is_the_previous_images_own_with_the_refusal_stated() {
     });
     assert_eq!(entries, expected);
 }
+
+/// The client listener moves to the address the options this image serves with state while the
+/// image accepts the handoff, before it takes any descriptor: an address no listener holds is
+/// bound, the address the exec handed over binds nothing, and an address another socket holds
+/// fails, which refuses the handoff, so the previous image goes on serving where it was.
+#[tokio::test]
+async fn a_client_address_that_cannot_be_bound_refuses_the_handoff() {
+    let bound_at = AdminConfig {
+        host: "127.0.0.1".to_owned(),
+        port: 1,
+        ..AdminConfig::default()
+    };
+    let printed =
+        |port: u16| format!("model = \"m\"\n[admin_config]\nhost = \"127.0.0.1\"\nport = {port}\n");
+
+    let unmoved = bind_moved_client_listener(&bound_at, &printed(1))
+        .await
+        .unwrap();
+    assert!(unmoved.is_none());
+
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_port = held.local_addr().unwrap().port();
+    let Err(refused) = bind_moved_client_listener(&bound_at, &printed(held_port)).await else {
+        panic!("a port another socket holds is bound");
+    };
+    assert!(
+        format!("{refused:#}").contains("binding the client listener"),
+        "{refused:#}"
+    );
+
+    // A port no listener holds: the one `held` frees.
+    drop(held);
+    let moved = bind_moved_client_listener(&bound_at, &printed(held_port))
+        .await
+        .unwrap()
+        .expect("a moved address is bound");
+    assert_eq!(moved.endpoint().unwrap().port(), Some(held_port));
+}
