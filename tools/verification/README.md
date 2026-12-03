@@ -76,7 +76,7 @@ Each model takes its neighbours as an environment that meets stated assumptions.
 | V1: a GPU write to a read-only VMM mapping faults the context and leaves the mapped bytes unchanged | Engine memory isolation | External: CUDA driver / GPU | `backends/platform/tests/it/v1_readonly.rs` (device test on GB200) | Tested |
 | W1: wasm instances reach the base only through registered imports (no WASI); fuel exhaustion or epoch expiry traps within bound | Package sandbox | External: wasmtime runtime | `backends/engine/tests/it/obligations.rs` (`w1_*`), `backends/registry` tests | Tested |
 | O1: descriptors passed across processes refer to the same memory; daemon `exec` preserves open descriptors | Daemon state handover | External: OS kernel | Daemon `exec` tests (E3, E13) | Tested |
-| J1: toolchain compile subprocesses terminate within wall-time/memory caps and cannot write outside their working directory | Compile backend | External: OS / toolchain | `backends/compile/src/jobs.rs` (`j1_*` tests) | Tested |
+| Toolchain confinement: a toolchain child (a compile job or a root crate's build) ends within its time and memory limits and writes files only in its working directories | Compile backend | External: OS / toolchain | `backends/compile/tests/confinement.rs` and `backends/compile/src/jobs.rs` (`escaping_workspace_paths_are_rejected`) | Tested |
 
 ### Liveness
 
@@ -95,4 +95,4 @@ Each model takes its neighbours as an environment that meets stated assumptions.
 
 Every liveness property also assumes weak fairness of each component's enabled steps (and strong fairness of a crossing coming due, which `BufferPool::settle` provides, and of `AcceptCommit` in `Connections`) plus time progression so deadlines and leases expire.
 
-No inter-model assumption is left undischarged: every inter-model **safety** assumption is now **Proved** in both TLAPS and in-place Verus on shipped `core/src/`, and every inter-model **liveness** assumption is **Checked** by symmetry-free TLC. All assumptions outside the verified core are named explicitly (`A6`–`A9`, `T1`–`T4`, `M1`, `K1`, `V1`, `W1`, `O1`, `J1`) with their tests or external environment boundaries.
+No inter-model assumption is left undischarged: every inter-model **safety** assumption is now **Proved** in both TLAPS and in-place Verus on shipped `core/src/`, and every inter-model **liveness** assumption is **Checked** by symmetry-free TLC. All assumptions outside the verified core are named explicitly (`A6`–`A9`, `T1`–`T4`, `M1`, `K1`, `V1`, `W1`, `O1`, and toolchain confinement) with their tests or external environment boundaries.

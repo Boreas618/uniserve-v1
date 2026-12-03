@@ -26,7 +26,6 @@ use super::events::Event;
 use super::stats::Labels;
 use super::{event_row, write_stat_row_json};
 
-// NAME-PENDING: `Cursor`, `Cursor::fetch`.
 /// A cursor over the rows of an observation table ([`super::Store::cursor`]).
 pub struct Cursor {
     core: Arc<Core>,

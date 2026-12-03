@@ -31,13 +31,13 @@
 //!
 //! A shared arena may be full of the other epoch's pages when an instance first names it, so
 //! `allocator::held` delivers them a batch at a time (`evoserve::allocator::FETCH_MAX_PAGES`),
-//! and the batch that first delivers pages to a call re-arms the call's budget
-//! (`registry::rearm_budget`): the fuel bounds an instance's work per batch of pages it learns,
+//! and the batch that first delivers pages to a call replenishes the call's budget
+//! (`registry::replenish_budget`): the fuel bounds an instance's work per batch of pages it learns,
 //! as it bounds a call's work per question, whatever the arena holds. A batch a call reads again
-//! re-arms nothing, so every call still ends within a budget per page the arena holds.
+//! replenishes nothing, so every call still ends within a budget per page the arena holds.
 //!
 //! The fuel a call is given scales with the work the host asks of it in the same way: one
-//! schedule's fuel for every [`CALL_ITEMS`] items the call names, and one at least. An item of
+//! schedule's fuel for every [`FETCH_SIZE`] items the call names, and one at least. An item of
 //! `allocate` is a demand, of `deallocate` a page; `migrate` may move any page held, so its items
 //! are its unplaced demands and every page held in the queue pair's arenas. A step that admits
 //! prompts of many thousands of tokens names thousands of demands, and requests that end together
@@ -77,16 +77,15 @@ use super::types::Fault;
 const INTERFACE: &str = "Allocator";
 const KEY: &str = "allocator";
 
-// NAME-PENDING: `CALL_ITEMS`; the batch size of a fetch (`FETCH FORWARD n`,
-// `evoserve::allocator::FETCH_MAX_PAGES`).
-/// The items (demands, pages, or an arena's granules) a call is given one schedule's fuel for
+/// The fetch size of a call's fuel (JDBC's `fetchSize`, the `n` of SQL's `FETCH FORWARD n`): the
+/// items (demands, pages, or an arena's granules) a call is given one schedule's fuel for
 /// (`scheduler_config.schedule_fuel`). At the 10,000,000 instructions of the default, a call's
 /// share is about 19,500 an item, four times the most the built-in `slab` spends on one through
 /// the built-in packages' module over an 87.5 GB arena of Qwen3.6-35B-A3B's pages (about 5,000 a
 /// demand of an admission, 3,300 a demand of a decode step, 1,700 a page given back), and a
 /// migration over that arena takes about 10,000,000 with 109,000 pages held, under one budget
 /// per this many of them.
-const CALL_ITEMS: u64 = 512;
+const FETCH_SIZE: u64 = 512;
 
 /// The memory an allocator's instance may grow to: its indexes over every arena's pages.
 const MEMORY: usize = 256 << 20;
@@ -108,7 +107,7 @@ struct Places {
     owners: BTreeMap<(u32, u64), OwnerId>,
     /// The call being served's reach in each arena's held places: the byte after the first byte
     /// of the last page a batch delivered it. A batch from there on delivers pages the call has
-    /// not read, and re-arms its budget; one from before it delivers none it has not read.
+    /// not read, and replenishes its budget; one from before it delivers none it has not read.
     fetched: BTreeMap<u32, u64>,
 }
 
@@ -184,7 +183,7 @@ impl AllocatorHostObject for Host {
             let reach = places.fetched.entry(arena).or_default();
             if from >= *reach {
                 *reach = last.offset.saturating_add(1);
-                registry::rearm_budget();
+                registry::replenish_budget();
             }
         }
 
@@ -647,7 +646,7 @@ impl Allocator {
     /// Method `method` of the serving instance on `arguments`, which name `items` items of work
     /// and, by their demands or pages, the arenas `named` (with `every`, a migration, which may
     /// rank the places of every arena), under a share of its mount point and one fuel for every
-    /// [`CALL_ITEMS`] of its items and the granules of the arenas it may index
+    /// [`FETCH_SIZE`] of its items and the granules of the arenas it may index
     /// ([`Self::arena_items`]); its failure, or a reply that does not decode, is the instance's
     /// fault.
     fn call<A: serde::Serialize, R: serde::de::DeserializeOwned>(
@@ -664,7 +663,7 @@ impl Allocator {
         lock(&self.host.0).fetched.clear();
         self.called = true;
         let items = (items as u64).saturating_add(self.arena_items(named, every));
-        let budgets = items.div_ceil(CALL_ITEMS).max(1);
+        let budgets = items.div_ceil(FETCH_SIZE).max(1);
         self.registry.set_fuel(self.fuel.saturating_mul(budgets));
         let output = self.registry.lease(INTERFACE, KEY, method, &input);
         self.registry.set_fuel(self.fuel);

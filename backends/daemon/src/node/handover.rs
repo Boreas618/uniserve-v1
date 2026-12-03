@@ -68,11 +68,13 @@ pub(crate) struct HandoverJob {
     pub(crate) record: Vec<u8>,
     pub(crate) media: Option<(String, Vec<u8>)>,
     pub(crate) started_ns: Option<u64>,
-    pub(crate) stream: Option<crate::leader::jobs::JobStream>,
+    pub(crate) stream: Option<crate::leader::jobs::ResumeToken>,
 }
 
 /// Serializes `jobs` for cross-host leader handover by copying their media bytes.
-pub(crate) fn serialize_handover_jobs(kept: Vec<crate::leader::jobs::Kept>) -> Vec<HandoverJob> {
+pub(crate) fn serialize_handover_jobs(
+    kept: Vec<crate::leader::jobs::SavedJob>,
+) -> Vec<HandoverJob> {
     kept.into_iter()
         .map(|job| HandoverJob {
             record: prost::Message::encode_to_vec(&job.record),
@@ -85,10 +87,10 @@ pub(crate) fn serialize_handover_jobs(kept: Vec<crate::leader::jobs::Kept>) -> V
         .collect()
 }
 
-/// Rebuilds [`crate::leader::jobs::Kept`] records from a cross-host [`HandoverPayload`].
+/// Rebuilds [`crate::leader::jobs::SavedJob`] records from a cross-host [`HandoverPayload`].
 pub(crate) fn restore_handover_jobs(
     handed: Vec<HandoverJob>,
-) -> anyhow::Result<Vec<crate::leader::jobs::Kept>> {
+) -> anyhow::Result<Vec<crate::leader::jobs::SavedJob>> {
     handed
         .into_iter()
         .map(|job| {
@@ -105,7 +107,7 @@ pub(crate) fn restore_handover_jobs(
                 }
                 None => None,
             };
-            Ok(crate::leader::jobs::Kept {
+            Ok(crate::leader::jobs::SavedJob {
                 record,
                 media,
                 started_ns: job.started_ns,
@@ -281,7 +283,7 @@ pub(crate) fn build_adopted_leader(
     updates: Arc<Updater>,
     epoch_records: &Arc<crate::epoch::Epochs>,
     recorder: &Recorder,
-    jobs: Vec<crate::leader::jobs::Kept>,
+    jobs: Vec<crate::leader::jobs::SavedJob>,
     adapters: std::collections::BTreeMap<String, Adapter>,
     admissions_paused: bool,
     start_monitoring: bool,

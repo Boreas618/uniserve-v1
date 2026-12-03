@@ -6,12 +6,12 @@
 //! builds the same crate the same way and finds cargo's products in the same cache.
 //!
 //! A build runs the package's own code natively (its build scripts and procedural macros, and
-//! whatever its cargo configuration names), so cargo runs as a toolchain child
-//! ([`compile::child`], backend assumption J1): it writes only its own target directory and the
-//! lockfile of the crate's workspace, reads every file but the base's sealing key, and every
-//! process of it is killed once it runs past [`BUILD_TIMEOUT`] or holds more than its share of
-//! the host's memory ([`build_memory`]). The compiled code of the module it builds is kept in a
-//! cache directory outside the target directory, which the build therefore cannot write.
+//! whatever its cargo configuration names), so cargo runs as a toolchain child ([`compile::child`],
+//! the toolchain confinement assumption): it writes only its own target directory and the lockfile
+//! of the crate's workspace, reads every file but the base's sealing key, and every process of it
+//! is killed once it runs past [`BUILD_TIMEOUT`] or holds more than its share of the host's memory
+//! ([`build_memory`]). The compiled code of the module it builds is kept in a cache directory
+//! outside the target directory, which the build therefore cannot write.
 //!
 //! Beside the module the same build makes its device slice ([`Module::slice`]): the program
 //! slice of the module whose criterion is its device-side registrations, built from the same
@@ -29,10 +29,10 @@ use compile::child::{Outcome, Sink};
 use crate::instance::Module;
 use crate::{Error, Result};
 
-/// The wall-clock limit of one build of a root crate (J1): a build of the built-in packages from
-/// nothing takes well under a minute on a host of many cores, and a deployment's crate with
-/// dependencies of its own some minutes on one of few. A build that runs past it fails, and so
-/// does the engine start it is part of.
+/// The wall-clock limit of one build of a root crate (toolchain confinement): a build of the
+/// built-in packages from nothing takes well under a minute on a host of many cores, and a
+/// deployment's crate with dependencies of its own some minutes on one of few. A build that runs
+/// past it fails, and so does the engine start it is part of.
 pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 /// The host memory a build leaves free for serving.

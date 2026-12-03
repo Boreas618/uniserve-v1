@@ -401,8 +401,8 @@ pub const FETCH_MAX_BYTES: usize = MESSAGE_BYTES / 2;
 
 // NAME-PENDING: `FETCH_MAX_ROWS`.
 /// The rows one response to a fetch of a cursor carries at most (`FetchResponse::rows`), as SQL's
-/// `FETCH FORWARD n` and JDBC's fetch size bound a cursor's batch by rows. The handler that reads
-/// a cursor gets its whole budget back with each batch (`registry::rearm_budget`), so what it may
+/// `FETCH FORWARD n` and JDBC's fetch size bound a cursor's batch by rows. The handler that reads a
+/// cursor gets its whole budget back with each batch (`registry::replenish_budget`), so what it may
 /// do with one batch is bounded per row: at the 20 billion instructions of a model module's call
 /// (`registry::Budget::MODEL`), a batch of this many rows leaves each row about 600,000, eight
 /// times what a `GROUP BY name, labels` over the per-expert counter's rows takes (about 70,000 a

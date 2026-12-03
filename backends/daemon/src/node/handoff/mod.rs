@@ -301,8 +301,7 @@ struct Handoff {
     descriptors: Vec<RawFd>,
 }
 
-// NAME-PENDING: `JobHandoff`, `MediaHandoff`.
-/// One job record as an exec hands it over ([`crate::leader::jobs::Kept`]): the record, the
+/// One job record as an exec hands it over ([`crate::leader::jobs::SavedJob`]): the record, the
 /// media it holds by the index of its shared memory's descriptor, and where a running job's
 /// stream stopped.
 #[derive(Debug, Serialize, Deserialize)]
@@ -314,7 +313,7 @@ struct JobHandoff {
     #[serde(default)]
     started_ns: Option<u64>,
     #[serde(default)]
-    stream: Option<crate::leader::jobs::JobStream>,
+    stream: Option<crate::leader::jobs::ResumeToken>,
 }
 
 /// A medium handed over by descriptor: its media type, its descriptor's index and its length.
@@ -329,7 +328,7 @@ struct MediaHandoff {
 /// descriptor of its own in `descriptors`: the descriptor the medium maps, or, for bytes no
 /// descriptor holds, a sealed copy of them.
 fn hand_jobs(
-    kept: Vec<crate::leader::jobs::Kept>,
+    kept: Vec<crate::leader::jobs::SavedJob>,
     descriptors: &mut Descriptors,
 ) -> anyhow::Result<Vec<JobHandoff>> {
     use proto::request::ArtifactMedia as _;
@@ -372,7 +371,7 @@ fn hand_jobs(
 fn taken_jobs(
     handed: Vec<JobHandoff>,
     taken: &mut [Option<OwnedFd>],
-) -> anyhow::Result<Vec<crate::leader::jobs::Kept>> {
+) -> anyhow::Result<Vec<crate::leader::jobs::SavedJob>> {
     handed
         .into_iter()
         .map(|job| {
@@ -390,7 +389,7 @@ fn taken_jobs(
                 }
                 None => None,
             };
-            Ok(crate::leader::jobs::Kept {
+            Ok(crate::leader::jobs::SavedJob {
                 record,
                 media,
                 started_ns: job.started_ns,
@@ -518,7 +517,7 @@ pub(crate) async fn exec(
     let (streams, _streams_paused) = active_streams.pause(&connections).await;
     connections.flush_outbound().await;
     // Then the drivers of the running jobs, whose records go over with their streams.
-    let jobs = leader.jobs().pause().await;
+    let jobs = leader.jobs().save().await;
     let _jobs_paused = JobsPaused::new(Arc::clone(&leader));
 
     // What can fail without having handed anything over.
