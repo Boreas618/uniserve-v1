@@ -573,7 +573,7 @@ DERIVED_NOTE = (
 
 def summary_md(results: dict) -> str:
     """Write the summary's Markdown from the results."""
-    lines = ["# Serving cost of the ownership checks (E2)", "", INTRODUCTION]
+    lines = ["# Serving cost of the ownership checks", "", INTRODUCTION]
 
     rows = []
     for system, points in results["systems"].items():

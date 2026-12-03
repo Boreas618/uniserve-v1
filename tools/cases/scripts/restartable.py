@@ -32,19 +32,30 @@ SITE = {
     "sglang": CASES_WORK / "envs/sglang-0.5.23/lib/python3.12/site-packages",
 }
 
+# The edits a change applies or reverts, by name:
+# - `shorter-drafts`: one draft token fewer per step (vLLM 2 speculative tokens;
+#   SGLang 2 steps and 3 draft tokens);
+# - `graph-sizes`: other captured graph sizes (vLLM's largest capture 256;
+#   SGLang's largest decode batch 128);
+# - `fp8-drafter`: the drafter quantized to FP8;
+# - `concurrency-128`: at most 128 running requests;
+# - `drafter-source`, `verify-source`, `scheduler-source`, `sampler-source`: a
+#   line appended to the source of the drafter's model, the draft verification,
+#   the scheduler or the sampler (`SOURCE_EDITS`).
+
 # The source edits: per system, the file a line is appended to.
 SOURCE_EDITS = {
     "vllm": {
-        "E2": "vllm/model_executor/models/qwen3_5_mtp.py",
-        "E4": "vllm/v1/worker/gpu/spec_decode/rejection_sampler.py",
-        "E6": "vllm/v1/core/sched/scheduler.py",
-        "E7": "vllm/v1/worker/gpu/sample/sampler.py",
+        "drafter-source": "vllm/model_executor/models/qwen3_5_mtp.py",
+        "verify-source": "vllm/v1/worker/gpu/spec_decode/rejection_sampler.py",
+        "scheduler-source": "vllm/v1/core/sched/scheduler.py",
+        "sampler-source": "vllm/v1/worker/gpu/sample/sampler.py",
     },
     "sglang": {
-        "E2": "sglang/srt/models/qwen3_5_mtp.py",
-        "E4": "sglang/kernels/ops/speculative/eagle.py",
-        "E6": "sglang/srt/managers/scheduler.py",
-        "E7": "sglang/srt/layers/sampler.py",
+        "drafter-source": "sglang/srt/models/qwen3_5_mtp.py",
+        "verify-source": "sglang/kernels/ops/speculative/eagle.py",
+        "scheduler-source": "sglang/srt/managers/scheduler.py",
+        "sampler-source": "sglang/srt/layers/sampler.py",
     },
 }
 MARKER = (
@@ -58,9 +69,9 @@ def command(system, port, edits):
     if system == "vllm":
         speculative = {
             "method": "mtp",
-            "num_speculative_tokens": 2 if "E1" in edits else 3,
+            "num_speculative_tokens": 2 if "shorter-drafts" in edits else 3,
         }
-        if "E5" in edits:
+        if "fp8-drafter" in edits:
             speculative["quantization"] = "fp8"
         args = [
             str(SCRIPTS / "vllm-serve.sh"),
@@ -68,15 +79,15 @@ def command(system, port, edits):
             "--speculative-config",
             json.dumps(speculative),
         ]
-        if "E3" in edits:
+        if "graph-sizes" in edits:
             args += [
                 "--compilation-config",
                 json.dumps({"max_cudagraph_capture_size": 256}),
             ]
-        if "E8" in edits:
+        if "concurrency-128" in edits:
             args += ["--max-num-seqs", "128"]
         return args
-    steps, drafts = (2, 3) if "E1" in edits else (3, 4)
+    steps, drafts = (2, 3) if "shorter-drafts" in edits else (3, 4)
     args = [
         str(SCRIPTS / "sglang-serve.sh"),
         str(port),
@@ -89,11 +100,11 @@ def command(system, port, edits):
         "--speculative-num-draft-tokens",
         str(drafts),
     ]
-    if "E3" in edits:
+    if "graph-sizes" in edits:
         args += ["--cuda-graph-max-bs-decode", "128"]
-    if "E5" in edits:
+    if "fp8-drafter" in edits:
         args += ["--speculative-draft-model-quantization", "fp8"]
-    if "E8" in edits:
+    if "concurrency-128" in edits:
         args += ["--max-running-requests", "128"]
     return args
 

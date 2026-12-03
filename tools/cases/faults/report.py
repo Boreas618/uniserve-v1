@@ -1,13 +1,14 @@
 """Measures one point of the fault experiment from its evidence.
 
 `python3 report.py RUN POINT [--control BUNDLE] --json OUT.json --markdown
-OUT.md` reads, under the run directory `RUN` (`artifacts/ownership/e5/<run>`),
-the point's harness bundle (`POINT/requests.jsonl`, `POINT/timeline.json`,
-each change's `E5-CYCLE` or `E5-KILL` line, which the harness keeps as the
-change's output), its deployment's log (`server-logs/POINT.log`), its samples
-(`samples-POINT.jsonl`, and for a remote point `peer-samples-POINT.jsonl`) and
-the control bundle, and writes the point's measurements and pass criteria
-(protocol.md sections 5 to 7) as JSON and Markdown:
+OUT.md` reads, under the run directory `RUN`
+(`artifacts/ownership/faults/<run>`), the point's harness bundle
+(`POINT/requests.jsonl`, `POINT/timeline.json`, each change's `FAULT-CYCLE` or
+`FAULT-KILL` line, which the harness keeps as the change's output), its
+deployment's log (`server-logs/POINT.log`), its samples (`samples-POINT.jsonl`,
+and for a remote point `peer-samples-POINT.jsonl`) and the control bundle, and
+writes the point's measurements and pass criteria (protocol.md sections 5 to 7)
+as JSON and Markdown:
 
 - per fault: its instant, the fallback the log states around it, its recovery
   (the longest gap between token arrivals over its window) and its
@@ -43,8 +44,8 @@ assert _SPEC is not None and _SPEC.loader is not None
 updates = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(updates)
 
-CYCLE = "E5-CYCLE "
-KILL = "E5-KILL "
+CYCLE = "FAULT-CYCLE "
+KILL = "FAULT-KILL "
 
 #: Every request's output, in tokens.
 OUTPUT_TOKENS = 256
@@ -700,7 +701,7 @@ def summarize(root: Path) -> str:
             results[point] = measure(root / "runs", point, control)
     (root / "results.json").write_text(json.dumps(results, indent=1) + "\n")
     parts = [
-        "# Faults (E5)",
+        "# Faults",
         "",
         "Protocol: `tools/cases/faults/protocol.md`. Qwen3.6-35B-A3B on GB200; "
         "written by `tools/cases/faults/report.py --summary` from "

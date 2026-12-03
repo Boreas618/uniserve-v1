@@ -3,7 +3,7 @@
 """Writes the deployment packages of the composition experiment.
 
 `python3 packages.py TREE OUT` writes `OUT/single`, `OUT/role` and
-`OUT/tenant` (protocol.md section 3): three packages named `e4-composition`
+`OUT/tenant` (protocol.md section 3): three packages named `composition`
 with the same options and the same `[dependencies]` on the tree `TREE`'s
 crates, each starting from the tree's `Cargo.lock`, which differ only in the
 schedule their `main` mounts:
@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import env  # noqa: E402
 
 #: The deployment's name: every package of the experiment names the same one.
-NAME = "e4-composition"
+NAME = "composition"
 
 #: The pinned checkpoint of the end-to-end tests, read from the Hugging Face
 #: cache's snapshot directory.

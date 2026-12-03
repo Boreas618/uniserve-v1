@@ -1,5 +1,5 @@
-//! The pass of a timeline run in which a process was stopped (`check-stop`):
-//! case E2 stops the host's Storage Server with `SIGSTOP` and continues it with
+//! The pass of a timeline run in which a process was stopped (`check-stop`),
+//! such as the host's Storage Server, with `SIGSTOP` and continued with
 //! `SIGCONT`, against a control of the same load without the signals.
 //!
 //! A stop window runs from a `SIGSTOP` change's signal to the next `SIGCONT` to
@@ -467,7 +467,7 @@ pub fn render(report: &Value) -> String {
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut lines = vec![
-        format!("# E2, the process stopped: {name}"),
+        format!("# The process stopped: {name}"),
         String::new(),
         format!(
             "Run `{run}` against the control `{}`. Verdict: **{}**.",
