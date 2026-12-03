@@ -89,11 +89,23 @@ class Settings:
     compile_cache: Path | None = None
 
 
+# The compile roots this session states, by shared cache
+# (:func:`compile_roots`).
+_COMPILE_ROOTS: dict[Path, dict[str, Any]] = {}
+
+
 def compile_roots(cache: Path) -> dict[str, Any]:
     """The ``compile_config`` of a deployment of this session under the
     run's shared compile cache `cache` (``--compile-cache``): a writable root
     of the session's own there, named by this host and process, and every
     other session's root there read-only.
+
+    The roots are read once per session and cache: a deployment the session
+    states again (a restart of the same package, a rollback to it) states the
+    same ``compile_config``, so its package is the one its revision records
+    and the daemon serves that revision again instead of a new one. A root
+    another session creates later is therefore not read by this session, which
+    compiles what it lacks into its own root.
 
     A writable root's modules are sealed under the key of the cache directory
     whose engines publish them, and a module that key does not verify is
@@ -107,12 +119,22 @@ def compile_roots(cache: Path) -> dict[str, Any]:
     case's second host serves the same paths on its own storage, which is
     why `cache` lies on this host's own storage.
     """  # noqa: D205
-    own = cache / f"{os.uname().nodename}-{os.getpid()}"
-    own.mkdir(parents=True, exist_ok=True)
-    others = sorted(
-        str(root) for root in cache.iterdir() if root.is_dir() and root != own
-    )
-    return {"writable_root": str(own), "read_only_roots": others}
+    roots = _COMPILE_ROOTS.get(cache)
+    if roots is None:
+        own = cache / f"{os.uname().nodename}-{os.getpid()}"
+        own.mkdir(parents=True, exist_ok=True)
+        others = sorted(
+            str(root)
+            for root in cache.iterdir()
+            if root.is_dir() and root != own
+        )
+        roots = {"writable_root": str(own), "read_only_roots": others}
+        _COMPILE_ROOTS[cache] = roots
+
+    return {
+        "writable_root": roots["writable_root"],
+        "read_only_roots": list(roots["read_only_roots"]),
+    }
 
 
 def free_port() -> int:
