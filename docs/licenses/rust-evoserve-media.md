@@ -4,7 +4,7 @@
 
 The `evoserve-media` executable of the `evoserve-media` distribution, built with the `vendored` feature that links the FFmpeg and libx264 it builds; the component as a whole is GPL-3.0-or-later (`backends/media/package/NOTICE`). FFmpeg and libx264 are C libraries, not crates: `docs/licenses.md` lists them.
 
-164 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 109 linked, 55 used only by the build.
+165 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 109 linked, 56 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -43,6 +43,7 @@ The `evoserve-media` executable of the `evoserve-media` distribution, built with
 | errno | 0.3.14 | MIT OR Apache-2.0 | crates.io | linked |  |
 | evoserve | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve | linked |  |
 | evoserve-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
+| evoserve-identity | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve/identity | build |  |
 | evoserve-macros | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve/macros | build |  |
 | fastrand | 2.4.1 | Apache-2.0 OR MIT | crates.io | linked |  |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | crates.io | linked |  |
