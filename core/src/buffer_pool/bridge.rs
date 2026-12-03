@@ -11,8 +11,9 @@
 //!   [`crate::Machine::take`].
 //! - Every such state's projection satisfies P1 isolation ([`spec::spec_p1_isolation`]) and P2
 //!   integrity apart from its pin clause ([`spec_p2_integrity_except_pins`])
-//!   (`lemma_inv_refines_spec_isolation`), and every pin names a cached unit
-//!   ([`spec_p2_pins_cached`], `lemma_inv_refines_spec_pins_cached`), also invoked by every
+//!   (`lemma_inv_refines_spec_isolation`), and its pin clause apart from validity: a pin names a
+//!   cached unit and its owner's group exists ([`spec_p2_pins_except_validity`],
+//!   `lemma_inv_refines_spec_pins_except_validity`), also invoked by every
 //!   [`crate::Machine::take`].
 //! - Every such state's projection satisfies P5 trial visibility
 //!   ([`spec::spec_p5_trial_visibility`]): an owner pins a device copy only when its session
@@ -1482,11 +1483,16 @@ pub open spec fn spec_p2_integrity_except_pins(s: SpecPoolState) -> bool {
         }
 }
 
-/// The cached part of P2's pin clause: every `Shared` owner-table entry names a cached unit.
-pub open spec fn spec_p2_pins_cached(s: SpecPoolState) -> bool {
+/// P2's pin clause apart from validity: every `Shared` owner-table entry names a cached unit,
+/// and its owner's group has a memory.
+pub open spec fn spec_p2_pins_except_validity(s: SpecPoolState) -> bool {
     forall|o: SpecOwner, c: u8, p: u32|
         #[trigger] s.table.dom().contains((o, c, p)) ==> match s.table[(o, c, p)] {
-            SpecTableEntry::Shared(u) => spec::spec_is_cached(s, u),
+            SpecTableEntry::Shared(u) => {
+                &&& spec::spec_is_cached(s, u)
+                &&& s.ogroup.dom().contains(o)
+                &&& s.group_memory.dom().contains(s.ogroup[o])
+            }
             _ => true,
         }
 }
@@ -2524,23 +2530,33 @@ impl BufferPool {
         lemma_one_bits_below(m, 64);
     }
 
-    /// The projection of every pool satisfying [`BufferPool::inv`] obeys the cached part of P2's
-    /// pin clause ([`spec_p2_pins_cached`]). Invoked by every [`crate::Machine::take`].
-    pub proof fn lemma_inv_refines_spec_pins_cached(&self)
+    /// The projection of every pool satisfying [`BufferPool::inv`] with no session part-way
+    /// through `close` obeys P2's pin clause apart from validity
+    /// ([`spec_p2_pins_except_validity`]): a pin names a cached unit, and the pinning owner's group
+    /// exists (`sessions_meta_wf`). Invoked by every [`crate::Machine::take`].
+    pub proof fn lemma_inv_refines_spec_pins_except_validity(&self)
         requires
             self.inv(),
+            self.closing_idle(),
         ensures
-            spec_p2_pins_cached(self.spec_view()),
+            spec_p2_pins_except_validity(self.spec_view()),
     {
         let s = self.spec_view();
         assert forall|o: SpecOwner, c: u8, p: u32| #[trigger] s.table.dom().contains((o, c, p))
             implies match s.table[(o, c, p)] {
-                SpecTableEntry::Shared(u) => spec::spec_is_cached(s, u),
+                SpecTableEntry::Shared(u) => {
+                    &&& spec::spec_is_cached(s, u)
+                    &&& s.ogroup.dom().contains(o)
+                    &&& s.group_memory.dom().contains(s.ogroup[o])
+                }
                 _ => true,
             }
         by {
             if s.table[(o, c, p)] is Shared {
                 self.lemma_spec_pin_cached(o, c, p);
+                let _ = self.lemma_table_block(o, c, p);
+                assert(self.owners.map_view().dom().contains(o));
+                assert(self.groups.map_view().dom().contains((o.0, self.owners.map_view()[o].group)));
             }
         };
     }
