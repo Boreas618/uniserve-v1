@@ -22,7 +22,7 @@
 //! | `Forget` | `Request::Detach` (none for a lent owner); the entry leaves | — |
 //! | `Fault` | the schedule's fault ([`Scheduler::schedule_failed`]) | — |
 //!
-//! The pool's questions to the queue pair's allocator (`Completion::Ask`) are answered by the
+//! The pool's questions to the queue pair's allocator (`Completion::Upcall`) are answered by the
 //! allocator host ([`super::allocator`]).
 //!
 //! Arrivals wait in the scheduler's queue of immutable inputs until a group has a slot: a request
@@ -1466,7 +1466,7 @@ impl Scheduler {
     /// the end of a lend.
     fn unsolicited(&mut self, completion: Completion) {
         let answers = match completion {
-            Completion::Ask {
+            Completion::Upcall {
                 question,
                 migrate,
                 demands,

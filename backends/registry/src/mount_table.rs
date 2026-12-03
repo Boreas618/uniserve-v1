@@ -26,8 +26,8 @@ use std::collections::HashMap;
 
 use evoserve_core::Machine;
 use evoserve_core::ledger::{
-    Access, Content, Element, Holder, Input, Kind, Ledger, Loan, Output, Refusal, ResourceId, Term,
-    Watch,
+    Access, Carrier, Error, Holder, Input, Ledger, Loan, ObjectId, ObjectType, Output, Reaper,
+    Term, Value,
 };
 
 /// The one quota every mount point is drawn from: a mount point is a name, not an amount of
@@ -43,7 +43,7 @@ pub struct MountTable {
     /// The permission map: every mount point's record and every share lent out of it.
     permission_map: Ledger,
     /// The mount point of each `(interface, path)`.
-    points: HashMap<(String, String), ResourceId>,
+    points: HashMap<(String, String), ObjectId>,
     /// The `(interface, path)` of each mount point, by its number.
     paths: Vec<(String, String)>,
 }
@@ -58,7 +58,7 @@ pub struct MountTable {
 #[derive(Debug)]
 pub struct Lease {
     loan: Loan,
-    watch: Watch,
+    watch: Reaper,
     implementation: u64,
 }
 
@@ -95,12 +95,7 @@ impl MountTable {
     ///
     /// The permission map's refusal, which changes nothing: a share of the mount point is lent
     /// (a decision is in progress at it), or its covering depth is exhausted.
-    pub fn mount(
-        &mut self,
-        interface: &str,
-        path: &str,
-        implementation: u64,
-    ) -> Result<(), Refusal> {
+    pub fn mount(&mut self, interface: &str, path: &str, implementation: u64) -> Result<(), Error> {
         let point = self.point(interface, path)?;
         self.take(Input::Mount {
             point,
@@ -116,7 +111,7 @@ impl MountTable {
     ///
     /// The permission map's refusal, which changes nothing: a share of the mount point is lent,
     /// or nothing is mounted there.
-    pub fn unmount(&mut self, interface: &str, path: &str) -> Result<Option<u64>, Refusal> {
+    pub fn unmount(&mut self, interface: &str, path: &str) -> Result<Option<u64>, Error> {
         let point = self.known(interface, path)?;
         self.take(Input::Unmount { point })?;
         Ok(self.at(point))
@@ -136,9 +131,9 @@ impl MountTable {
     ///
     /// The permission map's refusal: nothing is mounted there, or a call of the implementation
     /// mounted there expired and the mount point waits to fall back.
-    pub fn lease(&mut self, interface: &str, path: &str) -> Result<Lease, Refusal> {
+    pub fn lease(&mut self, interface: &str, path: &str) -> Result<Lease, Error> {
         let point = self.known(interface, path)?;
-        let implementation = self.at(point).ok_or(Refusal::NotLendable(point))?;
+        let implementation = self.at(point).ok_or(Error::NotLendable(point))?;
         self.permission_map.take(Input::Lend {
             holder: Holder::Implementation(implementation),
             term: Term::Call,
@@ -152,9 +147,9 @@ impl MountTable {
         while let Some(output) = self.permission_map.next() {
             match output {
                 Output::Lent(lent) => loan = Some(lent),
-                Output::Watch(watched) => watch = Some(watched),
+                Output::Reaper(watched) => watch = Some(watched),
                 Output::Refused(why) => refusal = Some(why),
-                Output::Fence(_) | Output::Allowed(_) | Output::Mounted { .. } => {}
+                Output::Revocation(_) | Output::Allowed(_) | Output::Mounted { .. } => {}
             }
         }
         match (loan, watch, refusal) {
@@ -164,7 +159,7 @@ impl MountTable {
                 implementation,
             }),
             (_, _, Some(why)) => Err(why),
-            _ => Err(Refusal::NotLendable(point)),
+            _ => Err(Error::NotLendable(point)),
         }
     }
 
@@ -198,16 +193,16 @@ impl MountTable {
     }
 
     /// The mount point of `path` of `interface`, drawn on first use.
-    fn point(&mut self, interface: &str, path: &str) -> Result<ResourceId, Refusal> {
+    fn point(&mut self, interface: &str, path: &str) -> Result<ObjectId, Error> {
         let key = (interface.to_owned(), path.to_owned());
         if let Some(&point) = self.points.get(&key) {
             return Ok(point);
         }
-        let point = self.paths.len() as ResourceId;
+        let point = self.paths.len() as ObjectId;
         self.take(Input::Draw {
             quota: QUOTA,
             resource: point,
-            kind: Kind::MountPoint,
+            kind: ObjectType::MountPoint,
             amount: 1,
         })?;
         self.points.insert(key.clone(), point);
@@ -216,23 +211,23 @@ impl MountTable {
     }
 
     /// The mount point of `path` of `interface`, which must exist.
-    fn known(&self, interface: &str, path: &str) -> Result<ResourceId, Refusal> {
+    fn known(&self, interface: &str, path: &str) -> Result<ObjectId, Error> {
         self.points
             .get(&(interface.to_owned(), path.to_owned()))
             .copied()
-            .ok_or(Refusal::UnknownResource(ResourceId::MAX))
+            .ok_or(Error::UnknownResource(ObjectId::MAX))
     }
 
     /// The implementation mount point `point` names.
-    fn at(&self, point: ResourceId) -> Option<u64> {
+    fn at(&self, point: ObjectId) -> Option<u64> {
         match self.permission_map.record(point)?.content {
-            Element::Frac(_, Content::Named(implementation)) => Some(implementation),
+            Carrier::Frac(_, Value::Named(implementation)) => Some(implementation),
             _ => None,
         }
     }
 
     /// Applies `input` and reads its outputs: the mount points it made fall back, or its refusal.
-    fn take(&mut self, input: Input) -> Result<Vec<Revealed>, Refusal> {
+    fn take(&mut self, input: Input) -> Result<Vec<Revealed>, Error> {
         self.permission_map.take(input);
         let mut revealed = Vec::new();
         let mut refusal = None;
@@ -247,7 +242,10 @@ impl MountTable {
                     }
                 }
                 Output::Refused(why) => refusal = Some(why),
-                Output::Lent(_) | Output::Watch(_) | Output::Fence(_) | Output::Allowed(_) => {}
+                Output::Lent(_)
+                | Output::Reaper(_)
+                | Output::Revocation(_)
+                | Output::Allowed(_) => {}
             }
         }
         match refusal {
@@ -287,12 +285,9 @@ mod tests {
         assert_eq!(table.outstanding(2), 1);
         assert_eq!(
             table.mount(SCHEDULE, "schedule", 3),
-            Err(Refusal::NotWhole(0))
+            Err(Error::NotWhole(0))
         );
-        assert_eq!(
-            table.unmount(SCHEDULE, "schedule"),
-            Err(Refusal::NotWhole(0))
-        );
+        assert_eq!(table.unmount(SCHEDULE, "schedule"), Err(Error::NotWhole(0)));
 
         assert!(table.returned(lease).is_empty());
         assert_eq!(table.outstanding(2), 0);

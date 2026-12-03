@@ -619,7 +619,7 @@ impl Request {
 
     pub(super) fn encode_part_d(&self, id: RequestId, record: &mut Vec<u8>)
         requires
-            matches!(*self, Self::Grow {.. } | Self::Answer {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. }),
+            matches!(*self, Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. }),
         ensures
             final(record)@ =~= old(record)@ + spec_encode_request(id, *self),
     {
@@ -631,7 +631,7 @@ impl Request {
                 push_u64_le(record, *stamp);
                 push_items(record, items.as_slice());
             }
-            Self::Answer { question, offsets, moves } => {
+            Self::Reply { question, offsets, moves } => {
                 let ghost base = record@;
                 record.push(22);
                 push_u64_le(record, *question);
@@ -683,7 +683,7 @@ impl Request {
             | Self::Resize {.. }
             | Self::Replicate {.. }
             | Self::Import {.. } => self.encode_part_c(id, record),
-            Self::Grow {.. } | Self::Answer {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. } => {
+            Self::Grow {.. } | Self::Reply {.. } | Self::Moved {.. } | Self::Instance | Self::Lease {.. } => {
                 self.encode_part_d(id, record)
             }
         }
@@ -1409,7 +1409,7 @@ impl Request {
         let moves = reader.moves()?;
         let ghost r3 = reader.rem();
         let ghost b3 = b2 + spec_encode_moves(moves@);
-        let decoded = DecodedRequest::Ready(Self::Answer { question, offsets, moves });
+        let decoded = DecodedRequest::Ready(Self::Reply { question, offsets, moves });
         proof {
             lemma_seq_step(b2, spec_encode_moves(moves@), r3, r2);
             assert(b0 + r0 == b3 + r3);

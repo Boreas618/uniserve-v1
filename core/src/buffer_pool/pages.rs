@@ -15,7 +15,7 @@
 //! | --- | --- |
 //! | `Grow` | [`arena::Input::Step`] to the ledger that holds the group's arenas, whichever session's queue pair asks: one page set per item, the pages of the blocks the item's owner does not hold yet, placed whole or not at all |
 //! | `Lease` | [`arena::Input::Lease`] to the ledger that holds the arena, once the session maps every arena of it ([`BufferPool::lease`]) |
-//! | `Pin` of a paged block's key, or the `Clone` that copies it | [`arena::Input::Pin`] of its page set to the ledger that holds it, which makes it unmovable unless the queue pair holds the lease; neither takes a block a page of which another queue pair's workers move ([`arena::Arenas::foreign_move`]) |
+//! | `Pin` of a paged block's key, or the `Clone` that copies it | [`arena::Input::Pin`] of its page set to the ledger that holds it, which makes it unmovable unless the queue pair holds the lease; neither takes a block a page of which another queue pair's workers move ([`arena::Arenas::isolated`]) |
 //! | an answer made by consuming [`Allocate`] or [`Migrate`], a move's end by consuming [`Move`] | the ledger's own [`arena::Allocate::answer`], [`arena::Migrate::answer`], [`arena::Move::finished`] |
 //! | the drop of a paged block's last reference ([`BufferPool::reclaim`]) | [`arena::Input::Release`] of its pages, its readers having ended |
 //! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
@@ -28,17 +28,17 @@
 //! An arena region has one ledger, whichever sessions name it: an epoch's standby, a target of
 //! its layout, its relaunch and the previous epoch at a rollback all name the serving epoch's
 //! arena. The ledger is made at the admission of the first session that names the arena, under
-//! its scheduler's queue pair, the name every page set placed there records ([`Paged::ledger`]).
-//! The ledger's lease is held by one queue pair at a time, the lessee: its allocator answers
-//! every question, learns every free place and names every move, and the pool sends those
-//! tokens to it. A session admitted while an open session's queue pair holds the lease maps the
-//! arena; it is granted the lease at its admission once the lessee's session closed, and takes
-//! it by `Lease` when it is promoted; the ledger outlives a lessee's session that closes while
-//! such a session is open, even holding nothing. Its steps are placed by the lessee's allocator meanwhile,
-//! and the ledger makes their blocks unmovable, as it makes every block live when a lease
-//! passes and every block another queue pair pins or copies (`arena::Input::Pin`): only the
-//! tables of the lessee's workers are repointed at a move's end. For the same reason no queue
-//! pair pins or copies a block a page of which another queue pair's workers move.
+//! its scheduler's queue pair, the name every page set placed there records
+//! ([`PageTable::ledger`]). The ledger's lease is held by one queue pair at a time, the lessee: its
+//! allocator answers every question, learns every free place and names every move, and the pool
+//! sends those tokens to it. A session admitted while an open session's queue pair holds the lease
+//! maps the arena; it is granted the lease at its admission once the lessee's session closed, and
+//! takes it by `Lease` when it is promoted; the ledger outlives a lessee's session that closes
+//! while such a session is open, even holding nothing. Its steps are placed by the lessee's
+//! allocator meanwhile, and the ledger makes their blocks unmovable, as it makes every block live
+//! when a lease passes and every block another queue pair pins or copies (`arena::Input::Pin`):
+//! only the tables of the lessee's workers are repointed at a move's end. For the same reason no
+//! queue pair pins or copies a block a page of which another queue pair's workers move.
 //!
 //! The ledger's `Place` records the pages in their blocks and completes the `Grow` item with
 //! [`Completion::Place`]; `Repointed` repoints a block's record; `Shortage` gives up the set's
@@ -53,8 +53,8 @@
 //! allocator was asked, and a reply that names no held token cannot become an input:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::buffer_pool::{Answer, Input};
-//! let forged = Input::Answer(Answer { owner: (1, 0), input: todo!(), vacated: Vec::new() });
+//! use evoserve_core::buffer_pool::{Reply, Input};
+//! let forged = Input::Reply(Reply { owner: (1, 0), input: todo!(), vacated: Vec::new() });
 //! ```
 
 use vstd::prelude::*;
@@ -95,8 +95,7 @@ verus! {
 /// shapes, are there once the set is placed (empty before), each a place in the arena or, after
 /// a move to a tier, the tier.
 #[derive(Debug)]
-// NAME-PENDING: `Paged`; `PageTable` (Linux mm page tables; vLLM `block_table`), `Mapping` (Linux `struct address_space` `mapping`).
-pub(crate) struct Paged {
+pub(crate) struct PageTable {
     pub(crate) ledger: QueueId,
     pub(crate) arena: u8,
     pub(crate) set: usize,
@@ -105,7 +104,6 @@ pub(crate) struct Paged {
 
 /// A page set a ledger was asked to place, and what its placement completes. It holds one
 /// reference to each of its blocks until it is placed or short.
-// NAME-PENDING: `Placing`; `PendingFault` (the fault an L4 pager has not yet resolved, Liedtke 1995), `Outstanding` (NVMe outstanding commands, NVM Express Base Specification).
 pub(crate) struct Placing {
     /// The queue pair and the request whose completion waits for it.
     pub(crate) queue: QueueId,
@@ -130,7 +128,6 @@ pub(crate) enum Continuation {
 
 /// What a ledger's output asks of the pool itself: the outputs the pool carries out are
 /// forwarded to its backend as they leave the ledger.
-// NAME-PENDING: `Effect` (algebraic effects and handlers, Plotkin and Pretnar, ESOP 2009); `Upcall` (Clark, SOSP 1985).
 pub(crate) enum Effect {
     /// The page set `set` is placed at `pages`, in demand order.
     Placed { set: usize, pages: Vec<Page> },
@@ -143,7 +140,6 @@ pub(crate) enum Effect {
 /// The question `allocate`, put to a queue pair's allocator. Answering it consumes it
 /// ([`Allocate::answer`]).
 #[derive(Debug, PartialEq, Eq)]
-// NAME-PENDING: `Allocate` (Linux mm `alloc_pages`; the allocator's `allocate`); `FaultQuestion` (L4 pager protocol).
 pub struct Allocate {
     /// The ledger that asked: its name in the pool.
     ledger: QueueId,
@@ -153,7 +149,6 @@ pub struct Allocate {
 /// The question `migrate`, put to a queue pair's allocator. Answering it consumes it
 /// ([`Migrate::answer`]).
 #[derive(Debug, PartialEq, Eq)]
-// NAME-PENDING: `Migrate` (Linux mm/migrate.c `migrate_pages`); `Compact` (Linux mm/compaction.c).
 pub struct Migrate {
     /// The ledger that asked: its name in the pool.
     ledger: QueueId,
@@ -163,7 +158,6 @@ pub struct Migrate {
 /// A copy of a page to `to`, then the repointing of the tables that name it; reporting its end
 /// consumes it ([`Move::finished`]).
 #[derive(Debug, PartialEq, Eq)]
-// NAME-PENDING: `Move`; `Migration` (Linux mm/migrate.c, `struct migration_target_control`).
 pub struct Move {
     /// The ledger whose move it is: its name in the pool, by which the move's end reaches it
     /// whoever holds its lease by then.
@@ -176,8 +170,7 @@ pub struct Move {
 /// queue pair whose ledger asked. `vacated` are the places a page passes through within one
 /// answer's moves ([`Migrate::answer`]): never written, they return to the allocator at once.
 #[derive(Debug, PartialEq, Eq)]
-// NAME-PENDING: `Answer`; `Reply` (seL4 reply capability, `seL4_Reply`; L4 IPC reply, Liedtke 1995).
-pub struct Answer {
+pub struct Reply {
     /// The ledger the answer is an input of.
     ledger: QueueId,
     /// The queue pair whose allocator answered, or whose workers ended the move.
@@ -188,7 +181,6 @@ pub struct Answer {
 
 /// A context class as a `Grow` derives its demands: its number, how it grows, its page shapes
 /// `(bytes, alignment)`, and the arena region of the step's group.
-// NAME-PENDING: `Shape` (NumPy `ndarray.shape`); `KVCacheSpec` (vLLM v1).
 pub(crate) struct Shape {
     /// The ledger that holds the arena region and leases it to the step's queue pair.
     pub(crate) ledger: QueueId,
@@ -2198,7 +2190,7 @@ impl BufferPool {
     {
         let class = shape.class;
         let pages = &shape.pages;
-        let paged = Paged { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
+        let paged = PageTable { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
         // The owner's table and the placement each hold the block.
         let bid = self.alloc_paged_block(class, valid, paged);
         let mut tabled = false;
@@ -2658,7 +2650,7 @@ impl BufferPool {
         {
             let ghost pre_blocks = blocks@;
             let ghost pre_listed = listed@;
-            let paged = Paged { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
+            let paged = PageTable { ledger: shape.ledger, arena: shape.region, set, pages: Vec::new() };
             let bid = self.alloc_paged_block(class, valid, paged);
             // The caller holds the block with no ownership of its own: a copy's write.
             self.disown_block(bid);
@@ -2952,7 +2944,7 @@ impl BufferPool {
 
     /// The end of an allocator's question or of a move, made by consuming its token: given to
     /// the ledger of the queue pair whose allocator was asked.
-    pub fn answered(&mut self, answer: Answer)
+    pub fn answered(&mut self, answer: Reply)
         requires
             old(self).inv(),
         ensures
@@ -2997,7 +2989,7 @@ impl BufferPool {
     /// Gives up the pages of paged block `block` to its ledger: its last reference is gone, and
     /// every step that may read it ended (the pool waited for their stamps), so its bytes are
     /// due at once; the input that gave them up returns them ([`Self::return_due`]).
-    pub(crate) fn release_pages(&mut self, paged: Option<Paged>)
+    pub(crate) fn release_pages(&mut self, paged: Option<PageTable>)
         requires
             old(self).inv(),
         ensures
@@ -3294,7 +3286,7 @@ impl Allocate {
 
     /// The question as its queue-pair completion states it.
     pub fn stated(&self) -> Completion {
-        Completion::Ask {
+        Completion::Upcall {
             question: self.id(),
             migrate: false,
             demands: self.demands().iter().map(arena::Demand::stated).collect(),
@@ -3305,7 +3297,7 @@ impl Allocate {
     /// The allocator's offsets for the demands, in order: answering consumes the question.
     pub fn answer(self, offsets: Vec<Option<u64>>) -> super::Input {
         let owner = self.owner();
-        super::Input::Answer(Answer {
+        super::Input::Reply(Reply {
             ledger: self.ledger,
             owner,
             input: self.question.answer(offsets),
@@ -3332,7 +3324,7 @@ impl Migrate {
 
     /// The question as its queue-pair completion states it.
     pub fn stated(&self) -> Completion {
-        Completion::Ask {
+        Completion::Upcall {
             question: self.id(),
             migrate: true,
             demands: self.unplaced().iter().map(arena::Demand::stated).collect(),
@@ -3345,7 +3337,7 @@ impl Migrate {
     pub fn answer(self, moves: Vec<(Page, Location)>) -> super::Input {
         let owner = self.owner();
         let (copies, vacated) = composed(moves);
-        super::Input::Answer(Answer {
+        super::Input::Reply(Reply {
             ledger: self.ledger,
             owner,
             input: self.question.answer(copies),
@@ -3448,7 +3440,7 @@ impl Move {
             .into_iter()
             .map(|(group, sequence)| (owner.0, group, sequence))
             .collect();
-        super::Input::Answer(Answer {
+        super::Input::Reply(Reply {
             ledger: self.ledger,
             owner,
             input: self.inner.finished(ok, after),

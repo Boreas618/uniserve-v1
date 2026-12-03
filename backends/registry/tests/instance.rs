@@ -702,14 +702,14 @@ fn pick(
     let mut schedule = Stub::<dyn evoserve::schedule::Schedule, Failure>::new(&mut call);
     let batches = Brand::new(|brand| {
         let groups = vec![Group::new(0, 1024, Vec::new())];
-        let batches = schedule.pick(brand.lend(requests), brand.lend(groups), budget);
+        let batches = schedule.pick(brand.lease(requests), brand.lease(groups), budget);
         batches
             .into_iter()
             .map(|batch| {
                 batch
                     .work
                     .into_iter()
-                    .map(|work| (waiting[brand.index(work.request)], work.tokens.get()))
+                    .map(|work| (waiting[brand.integer(work.request)], work.tokens.get()))
                     .collect()
             })
             .collect()

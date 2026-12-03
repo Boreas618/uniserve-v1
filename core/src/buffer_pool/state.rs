@@ -4524,7 +4524,7 @@ impl BufferPool {
     }
 
     /// Checks that the pages a paged block records are live pages of its page set in its ledger.
-    fn check_paged(&self, bid: BlockId, paged: &super::pages::Paged) -> Result<(), String>
+    fn check_paged(&self, bid: BlockId, paged: &super::pages::PageTable) -> Result<(), String>
         requires
             self.inv(),
     {

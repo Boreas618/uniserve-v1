@@ -463,12 +463,11 @@ impl Scheduler {
         }
     }
 
-    // NAME-PENDING: `Scheduler::candidates`.
     /// The candidates of the step's decision, each ascending: the ready requests (stated positions
     /// waiting, a step to spare in their window, room on the group their next step may run on)
     /// and the groups with room for a batch. Which of them compute, and how much, is the
-    /// schedule's answer ([`Scheduler::decide`]).
-    pub fn candidates(&self) -> (res: (Vec<RequestId>, Vec<GroupId>))
+    /// schedule's answer ([`Scheduler::dispatch`]).
+    pub fn runnable(&self) -> (res: (Vec<RequestId>, Vec<GroupId>))
         requires
             self.inv(),
         ensures

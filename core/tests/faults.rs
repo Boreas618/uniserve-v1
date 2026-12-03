@@ -97,7 +97,7 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
     // a request with a stated step and room in its window. A missing group or request, zero
     // tokens and a request twice are not answers a schedule can give.
     let mut sched = two_requests(8);
-    assert_eq!(sched.candidates(), (vec![1, 2], vec![0, 1]));
+    assert_eq!(sched.runnable(), (vec![1, 2], vec![0, 1]));
 
     // What no type states is refused whole: more tokens than the model stated, more than the
     // budget.
@@ -119,7 +119,7 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
         ),
     ];
     for (sched, plan, expected_fault) in refused {
-        sched.decide(|requests, groups| named(requests, groups, plan));
+        sched.dispatch(|requests, groups| named(requests, groups, plan));
         assert_eq!(sched.next(), Some(SchedOutput::Fault(expected_fault)));
         assert_eq!(sched.next(), None);
         // State is completely untouched after every refused answer.
@@ -147,10 +147,10 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
     );
 
     for _ in 0..2 {
-        sched.decide(|requests, groups| named(requests, groups, &[]));
+        sched.dispatch(|requests, groups| named(requests, groups, &[]));
         assert_eq!(sched.next(), None);
     }
-    sched.decide(|requests, groups| named(requests, groups, &[]));
+    sched.dispatch(|requests, groups| named(requests, groups, &[]));
     assert_eq!(
         sched.next(),
         Some(SchedOutput::Fault(Fault::Stalled {
@@ -168,7 +168,7 @@ fn faulty_schedules_rejected_and_stalled_schedule_unregisters_to_builtin() {
     );
 
     // Built-in `arrival` now picks the waiting requests cleanly with zero failed requests.
-    sched.decide(|requests, groups| named(requests, groups, &[(0, &[(1, 3), (2, 2)])]));
+    sched.dispatch(|requests, groups| named(requests, groups, &[(0, &[(1, 3), (2, 2)])]));
     assert!(matches!(sched.next(), Some(SchedOutput::Launch(_))));
 }
 
@@ -599,7 +599,7 @@ fn answered(s: &mut Serving, outputs: Vec<ServOutput>, positions: u32) -> Vec<Se
 
 /// The step's decision answered with `plan` on group 0.
 fn decided(s: &mut Serving, plan: &[(RequestId, u32)]) -> Vec<ServOutput> {
-    s.decide(|requests, groups| named(requests, groups, &[(0, plan)]));
+    s.dispatch(|requests, groups| named(requests, groups, &[(0, plan)]));
     s.check().unwrap();
     evoserve_core::machine::drain(s)
 }

@@ -82,7 +82,7 @@ fn arena_records_round_trip() {
                 (OwnerId(5), vec![(0, 64)]),
             ],
         },
-        Request::Answer {
+        Request::Reply {
             question: 11,
             offsets: vec![Some(0), None, Some(u64::MAX)],
             moves: vec![(page, Location::Page(page)), (page, Location::Tier(2))],
@@ -116,7 +116,7 @@ fn arena_records_round_trip() {
         copy_of: Some(Location::Page(page)),
     };
     let completions = [
-        Completion::Ask {
+        Completion::Upcall {
             question: 11,
             migrate: false,
             demands: vec![
@@ -128,7 +128,7 @@ fn arena_records_round_trip() {
             ],
             held: Some(vec![page]),
         },
-        Completion::Ask {
+        Completion::Upcall {
             question: 12,
             migrate: true,
             demands: Vec::new(),

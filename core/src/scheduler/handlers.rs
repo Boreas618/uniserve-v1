@@ -462,7 +462,7 @@ impl Scheduler {
         self.remove_request(request);
     }
 
-    /// Applies `batches`, the answer of the step's decision ([`Scheduler::decide`]), whose form
+    /// Applies `batches`, the answer of the step's decision ([`Scheduler::dispatch`]), whose form
     /// the decision's candidates give it: the numeric checks refuse it whole, or the watchdog
     /// judges the step and its batches launch under the decision's step.
     #[verifier::spinoff_prover]
