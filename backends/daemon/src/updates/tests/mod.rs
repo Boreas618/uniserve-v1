@@ -635,6 +635,28 @@ fn every_engine_acknowledges_before_the_phase_moves() {
     assert_eq!(deployment.engines.engine(PREVIOUS).generation(), 1);
 }
 
+/// An update's status states how many times its engines opened a model to prepare its
+/// generation, summed over the engines, and a later update counts its own opens alone.
+#[test]
+fn an_updates_status_sums_the_model_opens_its_engines_prepared_with() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.generation(1, 2, LONG);
+    deployment.engines.engine(PREVIOUS).open_models(3);
+    deployment.engines.engine(SECOND).open_models(2);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(deployment.status()["opens"], 5);
+    assert!(deployment.updater.commit().is_some());
+    deployment.run();
+    assert_eq!(deployment.status()["opens"], 5);
+
+    deployment.engines.engine(PREVIOUS).open_models(0);
+    let update = deployment.generation(2, 1, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.status()["phase"], "trial");
+    assert_eq!(deployment.status()["opens"], 0);
+}
+
 /// A fault on trial rolls the update back: the engine that went back by
 /// itself is not commanded again, the record returns to the previous modules
 /// and the target is unavailable with the first failure.

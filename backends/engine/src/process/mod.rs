@@ -505,6 +505,9 @@ struct Prepared {
     sources: Option<Arc<ops::compute::Sources>>,
     /// What the generation's kernels compute with ([`crate::modules::numerics`]).
     numerics: Numerics,
+    /// How many times a model was opened to prepare the generation: by the shadow sandbox to
+    /// verify it and by this process's ranks to stage it.
+    opens: u64,
 }
 
 /// Has `shaped`, a generation's graph options and bounds, name the checkpoint its schedulers ask
@@ -3242,7 +3245,7 @@ impl MainProcess {
             if let Some(markers) = crate::profiling::markers::Markers::installed() {
                 markers.place(generation, Arc::clone(&next_probes));
             }
-            let mut resolve = || -> Result<Vec<String>> {
+            let mut resolve = || -> Result<Verification> {
                 if let Some(options) = options.as_mut() {
                     let serving_probes = crate::probes::device(
                         &serving_options.builtins,
@@ -3259,8 +3262,11 @@ impl MainProcess {
                     (&serving_options, &engine_config),
                 )
             };
-            let uncompared = match resolve() {
-                Ok(uncompared) => uncompared,
+            let Verification {
+                uncompared,
+                opens: verified_opens,
+            } = match resolve() {
+                Ok(verification) => verification,
                 Err(error) => {
                     if let Some(peer_modules) = peer_modules.as_ref() {
                         peer_modules.finish_early(generation, Err(format!("{error:#}")));
@@ -3273,6 +3279,9 @@ impl MainProcess {
                 }
             };
 
+            // The models this process opens for the generation: its binding counts every open
+            // of a rank's model, and the preparation is the only one that opens any while it runs.
+            let opened_before = binding.opens();
             let prepared = generation::kernels(
                 &workers,
                 (generation, options.as_ref()),
@@ -3293,11 +3302,13 @@ impl MainProcess {
                     .context("building the generation's device slices")?;
                 let numerics = crate::modules::numerics((&builtins, package.as_ref()), &slices);
                 generation::ready_first(route.as_ref(), &workers, generation)?;
+                let opens = verified_opens + (binding.opens() - opened_before);
                 let prepared = Prepared {
                     schedule,
                     shaped,
                     sources,
                     numerics,
+                    opens,
                 };
                 Ok((prepared, uncompared))
             });
@@ -3644,6 +3655,7 @@ impl MainProcess {
                     // A rollback or a drain discarded the update while it was prepared.
                     return self.discard(generation);
                 }
+                let opens = prepared.opens;
                 self.prepared = Some(prepared);
                 self.report(lifecycle::report(proto::process::report::Kind::Prepared(
                     proto::process::Prepared {
@@ -3653,6 +3665,7 @@ impl MainProcess {
                         // the record of the revision that converges.
                         module_keys: crate::modules::kernels::loaded_keys(),
                         update,
+                        opens,
                     },
                 )));
             }
@@ -4431,7 +4444,8 @@ impl MainProcess {
 /// probe compares the tokens each side chose. Nothing to verify for a generation of the serving
 /// options (other probes alone). Returns what of the generation went unverified, with the
 /// reason: the whole generation for an engine that runs no sandbox (its ranks lie on several
-/// hosts, or its weights are no checkpoint's), which the `Prepared` report states.
+/// hosts, or its weights are no checkpoint's), which the `Prepared` report states, and the opens
+/// of a model the sandbox took to verify it.
 ///
 /// # Errors
 ///
@@ -4443,14 +4457,17 @@ fn verify(
     (generation, options): (u64, Option<&generation::Options>),
     bound: Duration,
     (serving, config): (&proto::config::GraphOptions, &proto::config::EngineConfig),
-) -> Result<Vec<String>> {
+) -> Result<Verification> {
     let Some(options) = options else {
-        return Ok(Vec::new());
+        return Ok(Verification::default());
     };
     let Some(sandbox) = sandbox else {
-        return Ok(vec![format!(
-            "generation {generation}: the engine runs no shadow sandbox to verify it in"
-        )]);
+        return Ok(Verification {
+            uncompared: vec![format!(
+                "generation {generation}: the engine runs no shadow sandbox to verify it in"
+            )],
+            opens: 0,
+        });
     };
     let outcome = sandbox.verify(
         generation,
@@ -4522,7 +4539,21 @@ fn verify(
         sandbox.discard(generation);
         return Err(error);
     }
-    Ok(Vec::new())
+    Ok(Verification {
+        uncompared: Vec::new(),
+        opens: outcome.opens,
+    })
+}
+
+/// What [`verify`] found of a generation the shadow sandbox did not refuse.
+#[derive(Default)]
+struct Verification {
+    /// What of the generation went unverified, each with the reason; empty when the sandbox
+    /// verified it, or it had nothing to verify.
+    uncompared: Vec<String>,
+    /// How many times the sandbox opened a model to verify the generation
+    /// ([`shadow::VerifyOutcome::opens`]).
+    opens: u64,
 }
 
 /// Judges a generation the shadow sandbox passed by the controllers the serving generation's

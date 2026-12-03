@@ -189,6 +189,10 @@ pub(crate) struct VerifyOutcome {
     pub(crate) baseline_candidates: Vec<Vec<u32>>,
     /// The wall time of the candidate's probe forwards, in milliseconds.
     pub(crate) forward_ms: u64,
+    /// How many times the sandbox opened a model for the candidate, over every rank, meta opens
+    /// included: none for a candidate of the serving modules with other kernel sources, which
+    /// replaces modules in the serving model.
+    pub(crate) opens: u64,
 }
 
 /// The sandbox's process as the engine holds it.

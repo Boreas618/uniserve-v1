@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// How an update a change started committed ([`Node::follow_update`]).
+pub(super) struct Followed {
+    /// Whether it committed in its program form: a swap of the modules' host code alone.
+    pub(super) program: bool,
+    /// When the update was first seen switching, or on trial past its switch; `None` for an
+    /// update that committed with no switch seen.
+    pub(super) switched: Option<Instant>,
+    /// How many times its engines opened a model to prepare its generation
+    /// (`proto::admin::UpdateReport::opens`).
+    pub(super) opens: u64,
+}
+
 impl Node {
     /// Coordinates all connected member daemons to `fexecve` in place into this leader's own
     /// executable and sysroot. If any member fails or refuses, rolls back every member that
@@ -532,22 +544,27 @@ impl Node {
     }
 
     /// Waits for the update `id` a change started to end, following its phases (`phases`): `Ok`
-    /// with whether it committed in its program form (a swap of the modules' host code alone), or
-    /// why it did not commit. When the command that submitted the change ends first (`held`), the
-    /// update rolls back.
+    /// with how it committed ([`Followed`]), or why it did not commit. When the command that
+    /// submitted the change ends first (`held`), the update rolls back.
     pub(super) async fn follow_update(
         leader: &Leader,
         id: u64,
         phases: &mut tokio::sync::watch::Receiver<Option<(u64, Phase)>>,
         held: Option<&CancellationToken>,
-    ) -> Result<bool, ChangeError> {
+    ) -> Result<Followed, ChangeError> {
+        let mut switched = None;
         loop {
             phases.borrow_and_update();
             match leader.update_phase(id) {
                 Some(Phase::Committed) => {
-                    return Ok(leader.update_status().is_some_and(|update| {
-                        update.update == id && update.change == proto::admin::ChangeForm::Program
-                    }));
+                    let status = leader.update_status().filter(|update| update.update == id);
+                    return Ok(Followed {
+                        program: status.as_ref().is_some_and(|update| {
+                            update.change == proto::admin::ChangeForm::Program
+                        }),
+                        switched,
+                        opens: status.map_or(0, |update| update.opens),
+                    });
                 }
                 Some(Phase::RolledBack | Phase::Abandoned) | None => {
                     let reason = leader
@@ -559,7 +576,12 @@ impl Node {
                         );
                     return Err(ChangeError::new(reason));
                 }
-                Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
+                Some(Phase::Preparing) => {}
+                // The switch begins the update's serving of its generation: the first phase seen
+                // past the preparation marks it.
+                Some(Phase::Switching | Phase::Trial) => {
+                    switched.get_or_insert_with(Instant::now);
+                }
             }
             let interrupted = async {
                 match held {

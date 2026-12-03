@@ -50,6 +50,8 @@ pub struct Engine {
     /// The update its last generation command named, which the reports of its generation
     /// echo (`proto::UPDATE_TAGS`).
     update: u64,
+    /// How many times its preparations state they opened a model (`Prepared.opens`).
+    opens: u64,
 }
 
 impl Engine {
@@ -68,6 +70,7 @@ impl Engine {
     fn new(launch_generation: u64, lifecycle: EngineState) -> Self {
         Self {
             update: 0,
+            opens: 0,
             launch_generation,
             lifecycle,
             generation: 1,
@@ -133,6 +136,11 @@ impl Engine {
     /// The engine's next `Prepare` fails with `reason`, and nothing changes.
     pub fn refuse_prepare(&mut self, reason: &str) {
         self.prepare_refusal = Some(reason.to_owned());
+    }
+
+    /// The engine's preparations state they opened a model `opens` times.
+    pub fn open_models(&mut self, opens: u64) {
+        self.opens = opens;
     }
 
     /// The engine's acknowledgements of `Promote` and `Drain` wait until
@@ -211,6 +219,7 @@ impl Engine {
                             uncompared: Vec::new(),
                             module_keys: Vec::new(),
                             update: prepare.update,
+                            opens: self.opens,
                         }))]
                     }
                 }
@@ -424,6 +433,7 @@ mod tests {
                 uncompared: Vec::new(),
                 module_keys: Vec::new(),
                 update: 0,
+                opens: 0,
             }))
         );
         assert_eq!(engine.generation(), 1, "serving is untouched");

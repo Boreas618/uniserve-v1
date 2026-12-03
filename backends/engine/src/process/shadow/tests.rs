@@ -1061,6 +1061,7 @@ fn an_update_grants_a_pending_baseline_the_gpus_under_load() {
         baseline_chosen: Vec::new(),
         baseline_candidates: Vec::new(),
         forward_ms: 0,
+        opens: 0,
     };
     write_frame(&mut sandbox_end, &ShadowFrame::Executing).unwrap();
     write_frame(&mut sandbox_end, &ShadowFrame::Verified(Box::new(outcome))).unwrap();
@@ -1367,6 +1368,7 @@ fn a_verification_after_a_commit_is_judged_against_the_committed_generation() {
                         baseline_chosen: Vec::new(),
                         baseline_candidates: Vec::new(),
                         forward_ms: 0,
+                        opens: 0,
                     };
                     write_frame(&mut sandbox_end, &ShadowFrame::Executing).unwrap();
                     write_frame(&mut sandbox_end, &ShadowFrame::Verified(Box::new(outcome)))

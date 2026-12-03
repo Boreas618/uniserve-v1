@@ -853,6 +853,11 @@ message Prepared {
   // takes by itself, the update it was switching for. 0 on a connection of an
   // earlier version.
   uint64 update = 4;
+  // How many times a model was opened to prepare the generation: by the
+  // engine's shadow sandbox to verify it and by the engine's ranks to stage
+  // it, meta opens included. A generation of the serving modules with other
+  // kernel sources opens none.
+  uint64 opens = 5;
 }
 
 message PrepareFailed {
