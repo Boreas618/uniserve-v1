@@ -2919,6 +2919,371 @@ impl BufferPool {
         Ok((cw, sw))
     }
 
+    /// Counts per-block worker-copy read refs (`wrd`), remote-put write refs (`put`), and fill-copy
+    /// write refs (`cfl`) across `self.copies`.
+    fn count_copies_extra_roles(&self) -> (res: Result<(Vec<u32>, Vec<u32>, Vec<u32>), String>)
+        requires
+            self.struct_inv(),
+        ensures
+            match res {
+                Ok((wrd, put, cfl)) => {
+                    &&& wrd@.len() == self.blocks@.len()
+                    &&& put@.len() == self.blocks@.len()
+                    &&& cfl@.len() == self.blocks@.len()
+                    &&& counts_match(wrd@, |bid: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_worker_read_refs(bid)))
+                    &&& counts_match(put@, |bid: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_put_write_refs(bid)))
+                    &&& counts_match(cfl@, |bid: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_fill_write_refs(bid)))
+                }
+                Err(_) => true,
+            },
+    {
+        let n = self.blocks.len();
+        let mut wrd = zero_counts(n);
+        let mut put = zero_counts(n);
+        let mut cfl = zero_counts(n);
+        proof {
+            self.copies.lemma_wf_lens();
+            assert(self.copies.vals_spec().subrange(0, 0) =~= Seq::<Vec<Copy>>::empty());
+            lemma_counts_match_ext(wrd@, |_b: BlockId| 0nat, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, 0), super::f_copy_list_worker_read_refs(b)));
+            lemma_counts_match_ext(put@, |_b: BlockId| 0nat, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, 0), super::f_copy_list_put_write_refs(b)));
+            lemma_counts_match_ext(cfl@, |_b: BlockId| 0nat, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, 0), super::f_copy_list_fill_write_refs(b)));
+        }
+        let mut cpi: usize = 0;
+        while cpi < self.copies.len()
+            invariant
+                self.struct_inv(),
+                0 <= cpi <= self.copies.keys_spec().len(),
+                wrd@.len() == n,
+                put@.len() == n,
+                cfl@.len() == n,
+                counts_match(wrd@, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, cpi as int), super::f_copy_list_worker_read_refs(b))),
+                counts_match(put@, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, cpi as int), super::f_copy_list_put_write_refs(b))),
+                counts_match(cfl@, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, cpi as int), super::f_copy_list_fill_write_refs(b))),
+            decreases self.copies.keys_spec().len() - cpi,
+        {
+            let list = self.copies.val_at(cpi);
+            let ghost wrd_pref = |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, cpi as int), super::f_copy_list_worker_read_refs(b));
+            let ghost put_pref = |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, cpi as int), super::f_copy_list_put_write_refs(b));
+            let ghost cfl_pref = |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, cpi as int), super::f_copy_list_fill_write_refs(b));
+            proof {
+                assert(list@.subrange(0, 0) =~= Seq::<Copy>::empty());
+                lemma_counts_match_ext(wrd@, wrd_pref, |b: BlockId| wrd_pref(b) + seq_sum(list@.subrange(0, 0), super::f_copy_worker_read_refs(b)));
+                lemma_counts_match_ext(put@, put_pref, |b: BlockId| put_pref(b) + seq_sum(list@.subrange(0, 0), super::f_copy_put_write_refs(b)));
+                lemma_counts_match_ext(cfl@, cfl_pref, |b: BlockId| cfl_pref(b) + seq_sum(list@.subrange(0, 0), super::f_copy_fill_write_refs(b)));
+            }
+            let mut cpj: usize = 0;
+            while cpj < list.len()
+                invariant
+                    0 <= cpj <= list@.len(),
+                    wrd@.len() == n,
+                    put@.len() == n,
+                    cfl@.len() == n,
+                    counts_match(wrd@, |b: BlockId| wrd_pref(b) + seq_sum(list@.subrange(0, cpj as int), super::f_copy_worker_read_refs(b))),
+                    counts_match(put@, |b: BlockId| put_pref(b) + seq_sum(list@.subrange(0, cpj as int), super::f_copy_put_write_refs(b))),
+                    counts_match(cfl@, |b: BlockId| cfl_pref(b) + seq_sum(list@.subrange(0, cpj as int), super::f_copy_fill_write_refs(b))),
+                decreases list@.len() - cpj,
+            {
+                let cp = &list[cpj];
+                let ghost pre_wf = |b: BlockId| wrd_pref(b) + seq_sum(list@.subrange(0, cpj as int), super::f_copy_worker_read_refs(b));
+                let ghost pre_pf = |b: BlockId| put_pref(b) + seq_sum(list@.subrange(0, cpj as int), super::f_copy_put_write_refs(b));
+                let ghost pre_ff = |b: BlockId| cfl_pref(b) + seq_sum(list@.subrange(0, cpj as int), super::f_copy_fill_write_refs(b));
+                let ghost next_wf = |b: BlockId| wrd_pref(b) + seq_sum(list@.subrange(0, (cpj + 1) as int), super::f_copy_worker_read_refs(b));
+                let ghost next_pf = |b: BlockId| put_pref(b) + seq_sum(list@.subrange(0, (cpj + 1) as int), super::f_copy_put_write_refs(b));
+                let ghost next_ff = |b: BlockId| cfl_pref(b) + seq_sum(list@.subrange(0, (cpj + 1) as int), super::f_copy_fill_write_refs(b));
+                let is_worker = cp.deadline.is_none() && match cp.to {
+                    Target::Owner { .. }
+                    | Target::Entry { remote: false, .. }
+                    | Target::Slot { .. } => true,
+                    Target::Entry { remote: true, .. }
+                    | Target::Import { .. }
+                    | Target::Memory { .. } => false,
+                };
+                if is_worker {
+                    let mut ri: usize = 0;
+                    proof {
+                        assert(cp.reads@.subrange(0, 0) =~= Seq::<BlockId>::empty());
+                        lemma_counts_match_ext(wrd@, pre_wf, |b: BlockId| pre_wf(b) + super::bid_seq_count(cp.reads@.subrange(0, 0), b));
+                    }
+                    while ri < cp.reads.len()
+                        invariant
+                            0 <= ri <= cp.reads@.len(),
+                            wrd@.len() == n,
+                            counts_match(wrd@, |b: BlockId| pre_wf(b) + super::bid_seq_count(cp.reads@.subrange(0, ri as int), b)),
+                        decreases cp.reads@.len() - ri,
+                    {
+                        let rbid = cp.reads[ri];
+                        let ghost pre_wrd = wrd@;
+                        let ghost rf0 = |b: BlockId| pre_wf(b) + super::bid_seq_count(cp.reads@.subrange(0, ri as int), b);
+                        let ghost rf1 = |b: BlockId| pre_wf(b) + super::bid_seq_count(cp.reads@.subrange(0, (ri + 1) as int), b);
+                        count_inc(&mut wrd, rbid)?;
+                        proof {
+                            assert(cp.reads@.subrange(0, ri as int).push(rbid) =~= cp.reads@.subrange(0, (ri + 1) as int));
+                            assert forall|b: BlockId| #[trigger] rf1(b) == rf0(b) + (if b == rbid { 1nat } else { 0nat }) by {
+                                lemma_seq_sum_push(cp.reads@.subrange(0, ri as int), rbid, super::f_bid_count(b));
+                            };
+                            lemma_counts_match_inc(pre_wrd, wrd@, rbid, rf0, rf1);
+                        }
+                        ri = ri + 1;
+                    }
+                    proof {
+                        assert(cp.reads@.subrange(0, cp.reads@.len() as int) =~= cp.reads@);
+                        assert(list@.subrange(0, cpj as int).push(*cp) =~= list@.subrange(0, (cpj + 1) as int));
+                        assert forall|b: BlockId| #[trigger] next_wf(b) == pre_wf(b) + super::bid_seq_count(cp.reads@.subrange(0, cp.reads@.len() as int), b) by {
+                            lemma_seq_sum_push(list@.subrange(0, cpj as int), *cp, super::f_copy_worker_read_refs(b));
+                        };
+                        lemma_counts_match_ext(wrd@, |b: BlockId| pre_wf(b) + super::bid_seq_count(cp.reads@.subrange(0, cp.reads@.len() as int), b), next_wf);
+                    }
+                } else {
+                    proof {
+                        assert(list@.subrange(0, cpj as int).push(*cp) =~= list@.subrange(0, (cpj + 1) as int));
+                        assert(!super::is_worker_copy(*cp));
+                        assert forall|b: BlockId| #[trigger] pre_wf(b) == next_wf(b) by {
+                            lemma_seq_sum_push(list@.subrange(0, cpj as int), *cp, super::f_copy_worker_read_refs(b));
+                        };
+                        lemma_counts_match_ext(wrd@, pre_wf, next_wf);
+                    }
+                }
+                // A remote-store write counts whatever its fill flag: the image's fill-copy check
+                // rejects a filling `Put` separately.
+                let is_put = match cp.to {
+                    Target::Entry { remote: true, .. } => true,
+                    _ => false,
+                };
+                if is_put {
+                    let ghost pre_put = put@;
+                    count_inc(&mut put, cp.write)?;
+                    proof {
+                        assert(list@.subrange(0, cpj as int).push(*cp) =~= list@.subrange(0, (cpj + 1) as int));
+                        assert forall|b: BlockId| #[trigger] next_pf(b) == pre_pf(b) + (if b == cp.write { 1nat } else { 0nat }) by {
+                            lemma_seq_sum_push(list@.subrange(0, cpj as int), *cp, super::f_copy_put_write_refs(b));
+                        };
+                        lemma_counts_match_inc(pre_put, put@, cp.write, pre_pf, next_pf);
+                    }
+                } else {
+                    proof {
+                        assert(list@.subrange(0, cpj as int).push(*cp) =~= list@.subrange(0, (cpj + 1) as int));
+                        assert forall|b: BlockId| #[trigger] pre_pf(b) == next_pf(b) by {
+                            lemma_seq_sum_push(list@.subrange(0, cpj as int), *cp, super::f_copy_put_write_refs(b));
+                        };
+                        lemma_counts_match_ext(put@, pre_pf, next_pf);
+                    }
+                }
+                if cp.fill {
+                    let ghost pre_cfl = cfl@;
+                    count_inc(&mut cfl, cp.write)?;
+                    proof {
+                        assert(list@.subrange(0, cpj as int).push(*cp) =~= list@.subrange(0, (cpj + 1) as int));
+                        assert forall|b: BlockId| #[trigger] next_ff(b) == pre_ff(b) + (if b == cp.write { 1nat } else { 0nat }) by {
+                            lemma_seq_sum_push(list@.subrange(0, cpj as int), *cp, super::f_copy_fill_write_refs(b));
+                        };
+                        lemma_counts_match_inc(pre_cfl, cfl@, cp.write, pre_ff, next_ff);
+                    }
+                } else {
+                    proof {
+                        assert(list@.subrange(0, cpj as int).push(*cp) =~= list@.subrange(0, (cpj + 1) as int));
+                        assert forall|b: BlockId| #[trigger] pre_ff(b) == next_ff(b) by {
+                            lemma_seq_sum_push(list@.subrange(0, cpj as int), *cp, super::f_copy_fill_write_refs(b));
+                        };
+                        lemma_counts_match_ext(cfl@, pre_ff, next_ff);
+                    }
+                }
+                cpj = cpj + 1;
+            }
+            proof {
+                let w_end = |b: BlockId| wrd_pref(b) + seq_sum(list@.subrange(0, list@.len() as int), super::f_copy_worker_read_refs(b));
+                let p_end = |b: BlockId| put_pref(b) + seq_sum(list@.subrange(0, list@.len() as int), super::f_copy_put_write_refs(b));
+                let f_end = |b: BlockId| cfl_pref(b) + seq_sum(list@.subrange(0, list@.len() as int), super::f_copy_fill_write_refs(b));
+                let next_w = |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, (cpi + 1) as int), super::f_copy_list_worker_read_refs(b));
+                let next_p = |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, (cpi + 1) as int), super::f_copy_list_put_write_refs(b));
+                let next_f = |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, (cpi + 1) as int), super::f_copy_list_fill_write_refs(b));
+                assert(list@.subrange(0, list@.len() as int) =~= list@);
+                assert(self.copies.vals_spec().subrange(0, cpi as int).push(*list) =~= self.copies.vals_spec().subrange(0, (cpi + 1) as int));
+                assert forall|b: BlockId| #[trigger] w_end(b) == next_w(b) by {
+                    lemma_seq_sum_push(self.copies.vals_spec().subrange(0, cpi as int), *list, super::f_copy_list_worker_read_refs(b));
+                };
+                assert forall|b: BlockId| #[trigger] p_end(b) == next_p(b) by {
+                    lemma_seq_sum_push(self.copies.vals_spec().subrange(0, cpi as int), *list, super::f_copy_list_put_write_refs(b));
+                };
+                assert forall|b: BlockId| #[trigger] f_end(b) == next_f(b) by {
+                    lemma_seq_sum_push(self.copies.vals_spec().subrange(0, cpi as int), *list, super::f_copy_list_fill_write_refs(b));
+                };
+                lemma_counts_match_ext(wrd@, w_end, next_w);
+                lemma_counts_match_ext(put@, p_end, next_p);
+                lemma_counts_match_ext(cfl@, f_end, next_f);
+            }
+            cpi = cpi + 1;
+        }
+        proof {
+            assert(self.copies.vals_spec().subrange(0, self.copies.vals_spec().len() as int) =~= self.copies.vals_spec());
+            lemma_counts_match_ext(wrd@, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, self.copies.vals_spec().len() as int), super::f_copy_list_worker_read_refs(b)), |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_worker_read_refs(b)));
+            lemma_counts_match_ext(put@, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, self.copies.vals_spec().len() as int), super::f_copy_list_put_write_refs(b)), |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_put_write_refs(b)));
+            lemma_counts_match_ext(cfl@, |b: BlockId| seq_sum(self.copies.vals_spec().subrange(0, self.copies.vals_spec().len() as int), super::f_copy_list_fill_write_refs(b)), |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_fill_write_refs(b)));
+        }
+        Ok((wrd, put, cfl))
+    }
+
+    /// Validates `sessions_meta_wf` (with `ghost_closing == None`) on a restored pool image.
+    fn validate_sessions_meta(&self) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+            self.ghost_closing@ is None,
+        ensures
+            res.is_ok() ==> super::sessions_meta_wf(
+                self.sessions.map_view(),
+                self.trial.map_view(),
+                self.groups.map_view(),
+                self.owners.map_view(),
+                self.copies.map_view(),
+                self.imports.dom_spec(),
+                self.ghost_closing@,
+            ),
+    {
+        let mut si: usize = 0;
+        while si < self.sessions.len()
+            invariant
+                self.struct_inv(),
+                0 <= si <= self.sessions.keys_spec().len(),
+                forall|a: int| 0 <= a < si ==> self.trial.dom_spec().contains(#[trigger] self.sessions.vals_spec()[a]),
+            decreases self.sessions.keys_spec().len() - si,
+        {
+            let epoch = *self.sessions.val_at(si);
+            if self.trial.find(&epoch).is_none() {
+                return Err("a session epoch is missing from the trial table".to_owned());
+            }
+            si = si + 1;
+        }
+        let mut gi: usize = 0;
+        while gi < self.groups.len()
+            invariant
+                self.struct_inv(),
+                0 <= gi <= self.groups.keys_spec().len(),
+                forall|a: int| 0 <= a < gi ==> self.sessions.dom_spec().contains((#[trigger] self.groups.keys_spec()[a]).0),
+            decreases self.groups.keys_spec().len() - gi,
+        {
+            let client = self.groups.key_at(gi).0;
+            if self.sessions.find(&client).is_none() {
+                return Err("a group belongs to no open session".to_owned());
+            }
+            gi = gi + 1;
+        }
+        let mut oi: usize = 0;
+        while oi < self.owners.len()
+            invariant
+                self.struct_inv(),
+                0 <= oi <= self.owners.keys_spec().len(),
+                forall|a: int| 0 <= a < oi ==> {
+                    let k = #[trigger] self.owners.keys_spec()[a];
+                    &&& self.sessions.dom_spec().contains(k.0)
+                    &&& self.groups.dom_spec().contains((k.0, self.owners.vals_spec()[a].group))
+                },
+            decreases self.owners.keys_spec().len() - oi,
+        {
+            let client = self.owners.key_at(oi).0;
+            let group = self.owners.val_at(oi).group;
+            if self.sessions.find(&client).is_none() || self.groups.find(&(client, group)).is_none() {
+                return Err("an owner belongs to no open session or live group".to_owned());
+            }
+            oi = oi + 1;
+        }
+        let mut ti: usize = 0;
+        while ti < self.copies.len()
+            invariant
+                self.struct_inv(),
+                0 <= ti <= self.copies.keys_spec().len(),
+                forall|a: int, ci: int|
+                    0 <= a < ti
+                        && 0 <= ci < (#[trigger] self.copies.vals_spec()[a])@.len()
+                        && super::is_worker_copy((#[trigger] self.copies.vals_spec()[a]@[ci]))
+                    ==> {
+                        let task = self.copies.keys_spec()[a];
+                        &&& self.sessions.dom_spec().contains(task.0.0)
+                        &&& !self.imports.dom_spec().contains(task)
+                        &&& forall|k: int| 0 <= k < self.copies.vals_spec()[a]@.len()
+                            ==> (#[trigger] self.copies.vals_spec()[a]@[k]).deadline.is_none()
+                    },
+            decreases self.copies.keys_spec().len() - ti,
+        {
+            let task = *self.copies.key_at(ti);
+            let list = self.copies.val_at(ti);
+            let mut has_worker = false;
+            let mut all_none = true;
+            let mut ci: usize = 0;
+            while ci < list.len()
+                invariant
+                    0 <= ci <= list@.len(),
+                    !has_worker ==> forall|k: int| 0 <= k < ci ==> !super::is_worker_copy(#[trigger] list@[k]),
+                    all_none ==> forall|k: int| 0 <= k < ci ==> (#[trigger] list@[k]).deadline.is_none(),
+                decreases list@.len() - ci,
+            {
+                let cp = &list[ci];
+                if cp.deadline.is_some() {
+                    all_none = false;
+                }
+                let is_worker = cp.deadline.is_none() && match cp.to {
+                    Target::Owner { .. }
+                    | Target::Entry { remote: false, .. }
+                    | Target::Slot { .. } => true,
+                    Target::Entry { remote: true, .. }
+                    | Target::Import { .. }
+                    | Target::Memory { .. } => false,
+                };
+                if is_worker {
+                    has_worker = true;
+                }
+                ci = ci + 1;
+            }
+            if has_worker {
+                if self.sessions.find(&task.0.0).is_none()
+                    || self.imports.find(&task).is_some()
+                    || !all_none
+                {
+                    return Err("a worker copy violates session or deadline metadata".to_owned());
+                }
+            }
+            ti = ti + 1;
+        }
+        proof {
+            self.sessions.lemma_wf_lens();
+            self.groups.lemma_wf_lens();
+            self.owners.lemma_wf_lens();
+            self.copies.lemma_wf_lens();
+            assert forall|c: ClientId| #[trigger] self.sessions.dom_spec().contains(c)
+                implies self.trial.dom_spec().contains(self.sessions.map_view()[c])
+            by {
+                let a = choose|a: int| 0 <= a < self.sessions.keys_spec().len() && self.sessions.keys_spec()[a] == c;
+                self.sessions.lemma_map_view_at(a);
+            };
+            assert forall|k: (ClientId, GroupId)| #[trigger] self.groups.dom_spec().contains(k)
+                implies self.sessions.dom_spec().contains(k.0)
+            by {
+                let a = choose|a: int| 0 <= a < self.groups.keys_spec().len() && self.groups.keys_spec()[a] == k;
+                assert(self.groups.keys_spec()[a] == k);
+            };
+            assert forall|k: (ClientId, OwnerId)| #[trigger] self.owners.dom_spec().contains(k) implies {
+                &&& self.sessions.dom_spec().contains(k.0)
+                &&& (self.ghost_closing@ != Some(k.0)
+                    ==> self.groups.dom_spec().contains((k.0, self.owners.map_view()[k].group)))
+            } by {
+                let a = choose|a: int| 0 <= a < self.owners.keys_spec().len() && self.owners.keys_spec()[a] == k;
+                self.owners.lemma_map_view_at(a);
+            };
+            assert forall|task: (super::QueueId, crate::storage::RequestId), ci: int|
+                self.copies.dom_spec().contains(task)
+                    && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
+                    && super::is_worker_copy((#[trigger] self.copies.map_view()[task]@[ci]))
+            implies {
+                &&& self.sessions.dom_spec().contains(task.0.0)
+                &&& !self.imports.dom_spec().contains(task)
+                &&& forall|k: int| 0 <= k < self.copies.map_view()[task]@.len()
+                    ==> (#[trigger] self.copies.map_view()[task]@[k]).deadline.is_none()
+            } by {
+                let a = choose|a: int| 0 <= a < self.copies.keys_spec().len() && self.copies.keys_spec()[a] == task;
+                self.copies.lemma_map_view_at(a);
+            };
+        }
+        Ok(())
+    }
+
     /// Validates `cache_entries_wf`, `deferred_commits_wf`, `owners_priv_valid_wf`, and `memories_indices_wf`.
     fn validate_roles_wf_cache_deferred(&self, pr: &Vec<u32>) -> (res: Result<(), String>)
         requires
@@ -3478,6 +3843,7 @@ impl BufferPool {
         requires
             self.struct_inv(),
             self.refs_balanced(),
+            self.ghost_closing@ is None,
             super::ghost_held_empty_map(self.ghost_held@),
             super::ghost_held_empty_map(self.ghost_priv@),
             super::ghost_held_empty_map(self.ghost_commit@),
@@ -3499,12 +3865,14 @@ impl BufferPool {
             );
         }
         let (cw, sw) = self.count_copies_roles()?;
+        let (wrd, put, cfl) = self.count_copies_extra_roles()?;
 
         let mut bid: usize = 0;
         while bid < n
             invariant
                 self.struct_inv(),
                 n == self.blocks@.len(),
+                self.ghost_closing@ is None,
                 super::ghost_held_empty_map(self.ghost_held@),
                 super::ghost_held_empty_map(self.ghost_priv@),
                 super::ghost_held_empty_map(self.ghost_commit@),
@@ -3517,6 +3885,9 @@ impl BufferPool {
                 hld@.len() == n,
                 cw@.len() == n,
                 sw@.len() == n,
+                wrd@.len() == n,
+                put@.len() == n,
+                cfl@.len() == n,
                 counts_match(cd@, |b: BlockId| seq_sum(self.cache.vals_spec(), super::f_entry_device_refs(b))),
                 counts_match(ch@, |b: BlockId| seq_sum(self.cache.vals_spec(), super::f_entry_host_refs(b))),
                 counts_match(sl@, |b: BlockId| seq_sum(self.owners.vals_spec(), super::f_owner_slot_refs(b))),
@@ -3526,6 +3897,9 @@ impl BufferPool {
                 counts_match(hld@, |b: BlockId| seq_sum(self.holds.vals_spec(), super::f_vec_bid_refs(b))),
                 counts_match(cw@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_priv_write_refs(b))),
                 counts_match(sw@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_slot_write_refs(b))),
+                counts_match(wrd@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_worker_read_refs(b))),
+                counts_match(put@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_put_write_refs(b))),
+                counts_match(cfl@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_fill_write_refs(b))),
                 0 <= bid <= n,
                 forall|b: BlockId| (b as int) < bid ==> #[trigger] super::block_roles_ok_fields(
                     self.cache.vals_spec(),
@@ -3549,6 +3923,9 @@ impl BufferPool {
             let v_hld = hld[bid];
             let v_cw = cw[bid];
             let v_sw = sw[bid];
+            let v_wrd = wrd[bid];
+            let v_put = put[bid];
+            let v_cfl = cfl[bid];
             if v_cd > 1 || v_ch > 1 || v_cd + v_ch > 1
                 || v_sl > 1 || v_pr > 1 || v_cw > 1 || v_sl + v_pr + v_cw > 1
                 || v_sw > 1 || v_dc > 1
@@ -3557,6 +3934,8 @@ impl BufferPool {
                 || (v_hld > 0 && v_ch != 1)
                 || (v_sw > 0 && (v_pr > 0 || v_cw > 0 || v_dc > 0))
                 || (v_dc > 0 && (v_sl > 0 || v_cw > 0 || v_sw > 0))
+                || ((v_pr > 0 || v_cw > 0 || v_dc > 0) && v_wrd > 0)
+                || (v_cw > 0 && (v_put > 0 || v_cfl > 0))
             {
                 return Err("the image violates block role isolation".to_owned());
             }
@@ -3570,6 +3949,9 @@ impl BufferPool {
                 assert(count_matches_at(hld@, |b: BlockId| seq_sum(self.holds.vals_spec(), super::f_vec_bid_refs(b)), bid));
                 assert(count_matches_at(cw@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_priv_write_refs(b)), bid));
                 assert(count_matches_at(sw@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_slot_write_refs(b)), bid));
+                assert(count_matches_at(wrd@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_worker_read_refs(b)), bid));
+                assert(count_matches_at(put@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_put_write_refs(b)), bid));
+                assert(count_matches_at(cfl@, |b: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_fill_write_refs(b)), bid));
                 assert(super::held_at(self.ghost_held@, bid) == 0);
                 assert(super::held_at(self.ghost_priv@, bid) == 0);
                 assert(super::held_at(self.ghost_commit@, bid) == 0);
@@ -3611,6 +3993,9 @@ impl BufferPool {
                     assert(count_matches_at(hld@, |x: BlockId| seq_sum(self.holds.vals_spec(), super::f_vec_bid_refs(x)), b));
                     assert(count_matches_at(cw@, |x: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_priv_write_refs(x)), b));
                     assert(count_matches_at(sw@, |x: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_slot_write_refs(x)), b));
+                    assert(count_matches_at(wrd@, |x: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_worker_read_refs(x)), b));
+                    assert(count_matches_at(put@, |x: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_put_write_refs(x)), b));
+                    assert(count_matches_at(cfl@, |x: BlockId| seq_sum(self.copies.vals_spec(), super::f_copy_list_fill_write_refs(x)), b));
                     assert(super::held_at(self.ghost_held@, b) == 0);
                     assert(super::held_at(self.ghost_priv@, b) == 0);
                     assert(super::held_at(self.ghost_commit@, b) == 0);
@@ -3619,6 +4004,7 @@ impl BufferPool {
         }
         self.validate_roles_wf_cache_deferred(&pr)?;
         self.validate_roles_wf_copies(&cd, &ch)?;
+        self.validate_sessions_meta()?;
         Ok(())
     }
 

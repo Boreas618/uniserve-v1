@@ -166,6 +166,8 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -183,6 +185,8 @@ impl BufferPool {
     {
         while self.quota.len() <= space as usize
             invariant
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
@@ -210,6 +214,8 @@ impl BufferPool {
             idx < old(self).quota@.len(),
             offset as int + bytes as int <= u64::MAX as int,
         ensures
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -1911,6 +1917,12 @@ impl BufferPool {
             super::keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
+            forall|t: (QueueId, crate::storage::RequestId)| #[trigger] final(self).copies.dom_spec().contains(t) ==> (
+                old(self).copies.dom_spec().contains(t)
+                && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
+            ),
     {
         let mut sets: Vec<u64> = Vec::new();
         let mut i: usize = 0;
@@ -1938,6 +1950,9 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.copies == old(self).copies,
                 0 <= k <= sets@.len(),
             decreases sets@.len() - k,
         {
@@ -1985,6 +2000,9 @@ impl BufferPool {
                         super::keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
+                        self.groups == old(self).groups,
+                        self.owners == old(self).owners,
+                        self.copies == old(self).copies,
                         0 <= b <= placing.blocks@.len(),
                         forall|bid: BlockId| #[trigger] held_at(old(self).ghost_priv@, bid)
                             <= held_at(old(self).ghost_held@, bid),
@@ -2043,6 +2061,12 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
+                forall|t: (QueueId, crate::storage::RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                    old(self).copies.dom_spec().contains(t)
+                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                ),
                 0 <= g <= groups@.len(),
             decreases groups@.len() - g,
         {
@@ -2374,21 +2398,34 @@ impl BufferPool {
     }
 
     /// A session of an engine epoch, while one is open.
-    pub fn session(&self, epoch: u64) -> Option<ClientId>
+    pub fn session(&self, epoch: u64) -> (res: Option<ClientId>)
         requires
             self.inv(),
+        ensures
+            res.is_none() ==> self.epoch_unopened(epoch),
     {
         let mut i: usize = 0;
         while i < self.sessions.len()
             invariant
                 self.inv(),
                 0 <= i <= self.sessions.keys_spec().len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] self.sessions.vals_spec()[j]) != epoch,
             decreases self.sessions.keys_spec().len() - i,
         {
             if *self.sessions.val_at(i) == epoch {
                 return Some(*self.sessions.key_at(i));
             }
             i = i + 1;
+        }
+        proof {
+            self.sessions.lemma_wf_lens();
+            assert forall|c: ClientId| #[trigger] self.sessions.dom_spec().contains(c)
+                implies self.sessions.map_view()[c] != epoch
+            by {
+                let idx = choose|idx: int|
+                    0 <= idx < self.sessions.keys_spec().len() && self.sessions.keys_spec()[idx] == c;
+                self.sessions.lemma_map_view_at(idx);
+            };
         }
         None
     }
@@ -2551,10 +2588,37 @@ impl BufferPool {
             final(self).regions@.len() == old(self).regions@.len(),
     {
         self.classes_insert(client, classes.0, classes.1);
-        self.sessions_insert(client, epoch);
-        if self.trial_find(epoch).is_none() {
-            let _ = self.trial.insert(epoch, trial);
+        let ghost pre_trial = self.trial.map_view();
+        let found = self.trial_find(epoch);
+        match found {
+            Some(_) => {
+                proof {
+                    let idx = found.unwrap();
+                    assert(self.trial.keys_spec()[idx as int] == epoch);
+                    assert(self.trial.dom_spec().contains(epoch));
+                }
+            }
+            None => {
+                let _ = self.trial.insert(epoch, trial);
+                proof {
+                    // A new epoch only adds a trial flag: every open session's epoch keeps its
+                    // flag, so `sessions_meta_wf` still holds.
+                    assert(self.trial.map_view().dom() =~= self.trial.dom_spec());
+                    assert(pre_trial.dom().subset_of(self.trial.map_view().dom()));
+                    assert(self.trial.map_view().dom().contains(epoch));
+                    assert(super::sessions_meta_wf(
+                        self.sessions.map_view(),
+                        self.trial.map_view(),
+                        self.groups.map_view(),
+                        self.owners.map_view(),
+                        self.copies.map_view(),
+                        self.imports.dom_spec(),
+                        self.ghost_closing@,
+                    ));
+                }
+            }
         }
+        self.sessions_insert(client, epoch);
         let ghost orig_groups = groups@;
         super::util::vec_reverse(&mut groups);
         proof {
@@ -2568,6 +2632,7 @@ impl BufferPool {
         while groups.len() > 0
             invariant
                 self.inv(),
+                self.sessions.dom_spec().contains(client),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
                 held_eq(self.ghost_priv@, old(self).ghost_priv@),
                 held_eq(self.ghost_commit@, old(self).ghost_commit@),
@@ -2588,7 +2653,9 @@ impl BufferPool {
     pub fn end(&mut self, client: ClientId)
         requires
             old(self).inv(),
+            old(self).closing_idle(),
         ensures
+            final(self).closing_idle(),
             final(self).inv(),
             super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs_of_others(*old(self), *final(self), client),
@@ -2630,7 +2697,9 @@ impl BufferPool {
     pub fn close(&mut self, client: ClientId)
         requires
             old(self).inv(),
+            old(self).closing_idle(),
         ensures
+            final(self).closing_idle(),
             final(self).inv(),
             super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs_of_others(*old(self), *final(self), client),
@@ -2646,14 +2715,30 @@ impl BufferPool {
                 self.ghost_priv@ == old(self).ghost_priv@,
                 self.ghost_commit@ == old(self).ghost_commit@,
                 super::keeps_outputs(*old(self), *self),
+                self.copies == old(self).copies,
                 0 <= ci <= self.copies.keys_spec().len(),
+                forall|a: int| 0 <= a < ci && (#[trigger] self.copies.keys_spec()[a]).0.0 == client
+                    ==> mine@.contains((self.copies.keys_spec()[a].0, self.copies.keys_spec()[a].1.0)),
             decreases self.copies.keys_spec().len() - ci,
         {
             let (q, rid) = *self.copies.key_at(ci);
             if q.0 == client {
+                proof {
+                    crate::collections::lemma_seq_push_contains(mine@, (q, rid.0));
+                }
                 mine.push((q, rid.0));
             }
             ci = ci + 1;
+        }
+        proof {
+            assert forall|task: (QueueId, crate::storage::RequestId)|
+                #[trigger] self.copies.dom_spec().contains(task) && task.0.0 == client
+                implies mine@.contains((task.0, task.1.0))
+            by {
+                let a = choose|a: int|
+                    0 <= a < self.copies.keys_spec().len() && self.copies.keys_spec()[a] == task;
+                assert(self.copies.keys_spec()[a].0.0 == client);
+            };
         }
         sort_task_keys(&mut mine);
         let mut mi: usize = 0;
@@ -2666,7 +2751,23 @@ impl BufferPool {
                 super::keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+                forall|t: (QueueId, crate::storage::RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                    old(self).copies.dom_spec().contains(t)
+                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                ),
+                forall|task: (QueueId, crate::storage::RequestId)|
+                    #[trigger] old(self).copies.dom_spec().contains(task) && task.0.0 == client
+                    ==> mine@.contains((task.0, task.1.0)),
                 0 <= mi <= mine@.len(),
+                forall|m: int, j: int|
+                    #![trigger mine@[m], self.copies.map_view()[(mine@[m].0, crate::storage::RequestId(mine@[m].1))]@[j]]
+                    0 <= m < mi
+                        && self.copies.dom_spec().contains((mine@[m].0, crate::storage::RequestId(mine@[m].1)))
+                        && 0 <= j < self.copies.map_view()[(mine@[m].0, crate::storage::RequestId(mine@[m].1))]@.len()
+                    ==> !super::is_worker_copy(
+                        self.copies.map_view()[(mine@[m].0, crate::storage::RequestId(mine@[m].1))]@[j],
+                    ),
             decreases mine@.len() - mi,
         {
             let task = (mine[mi].0, crate::storage::RequestId(mine[mi].1));
@@ -2676,12 +2777,17 @@ impl BufferPool {
             } else {
                 match self.copies_find(task) {
                     Some(cidx) => {
+                        proof {
+                            self.copies.lemma_map_view_at(cidx as int);
+                        }
                         let list = self.copies.val_at(cidx);
                         let mut all_none = true;
                         let mut k: usize = 0;
                         while k < list.len()
                             invariant
                                 0 <= k <= list@.len(),
+                                all_none ==> forall|z: int| 0 <= z < k ==> (#[trigger] list@[z]).deadline.is_none(),
+                                !all_none ==> exists|z: int| 0 <= z < list@.len() && list@[z].deadline.is_some(),
                             decreases list@.len() - k,
                         {
                             if list[k].deadline.is_some() {
@@ -2700,7 +2806,37 @@ impl BufferPool {
             } else if self.responses_remove(task).is_some() {
                 self.stopped.push_back(task);
             }
+            proof {
+                assert forall|j: int|
+                    self.copies.dom_spec().contains(task)
+                        && 0 <= j < (#[trigger] self.copies.map_view()[task])@.len()
+                implies !super::is_worker_copy(self.copies.map_view()[task]@[j]) by {
+                    if super::is_worker_copy(self.copies.map_view()[task]@[j]) {
+                        assert(!run_by_worker);
+                        assert(!self.imports.dom_spec().contains(task));
+                        assert(forall|z: int| 0 <= z < self.copies.map_view()[task]@.len()
+                            ==> (#[trigger] self.copies.map_view()[task]@[z]).deadline.is_none());
+                    }
+                };
+                assert((mine@[mi as int].0, crate::storage::RequestId(mine@[mi as int].1)) == task);
+            }
             mi = mi + 1;
+        }
+        proof {
+            assert forall|task: (QueueId, crate::storage::RequestId), j: int|
+                #![trigger self.copies.map_view()[task]@[j]]
+                self.copies.dom_spec().contains(task)
+                    && task.0.0 == client
+                    && 0 <= j < self.copies.map_view()[task]@.len()
+            implies !super::is_worker_copy(self.copies.map_view()[task]@[j]) by {
+                assert(old(self).copies.dom_spec().contains(task));
+                assert(mine@.contains((task.0, task.1.0)));
+                let m = choose|m: int| 0 <= m < mine@.len() && mine@[m] == (task.0, task.1.0);
+                assert((mine@[m].0, crate::storage::RequestId(mine@[m].1)) == task);
+                assert(!super::is_worker_copy(
+                    self.copies.map_view()[(mine@[m].0, crate::storage::RequestId(mine@[m].1))]@[j],
+                ));
+            };
         }
 
         let mut group_ids: Vec<GroupId> = Vec::new();
@@ -2713,23 +2849,46 @@ impl BufferPool {
                 held_eq(self.ghost_commit@, old(self).ghost_commit@),
                 super::keeps_outputs(*old(self), *self),
                 0 <= gi <= self.groups.keys_spec().len(),
+                forall|a: int| 0 <= a < gi && (#[trigger] self.groups.keys_spec()[a]).0 == client
+                    ==> group_ids@.contains(self.groups.keys_spec()[a].1),
             decreases self.groups.keys_spec().len() - gi,
         {
             if self.groups.key_at(gi).0 == client {
+                proof {
+                    crate::collections::lemma_seq_push_contains(group_ids@, self.groups.keys_spec()[gi as int].1);
+                }
                 group_ids.push(self.groups.key_at(gi).1);
             }
             gi = gi + 1;
         }
+        let ghost pre_closing = *self;
+        proof {
+            assert forall|g: GroupId| #[trigger] self.groups.dom_spec().contains((client, g))
+                implies group_ids@.contains(g)
+            by {
+                let a = choose|a: int|
+                    0 <= a < self.groups.keys_spec().len() && self.groups.keys_spec()[a] == (client, g);
+                assert(self.groups.keys_spec()[a].0 == client);
+            };
+            self.ghost_closing = Ghost(Some(client));
+        }
+        let ghost pre_gj = *self;
         let mut gj: usize = 0;
         while gj < group_ids.len()
             invariant
+                self.ghost_closing@ == Some(client),
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
                 held_eq(self.ghost_priv@, old(self).ghost_priv@),
                 held_eq(self.ghost_commit@, old(self).ghost_commit@),
-                super::keeps_outputs(*old(self), *self),
+                super::keeps_outputs(pre_gj, *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.copies == pre_gj.copies,
+                self.groups.dom_spec().subset_of(pre_gj.groups.dom_spec()),
+                forall|g: GroupId| #[trigger] pre_gj.groups.dom_spec().contains((client, g))
+                    ==> group_ids@.contains(g),
+                forall|m: int| 0 <= m < gj ==> !self.groups.dom_spec().contains((client, group_ids@[m])),
                 0 <= gj <= group_ids@.len(),
             decreases group_ids@.len() - gj,
         {
@@ -2775,9 +2934,11 @@ impl BufferPool {
                     invariant
                         self.inv(),
                         held_eq(self.ghost_priv@, old(self).ghost_priv@),
-                        super::keeps_outputs(*old(self), *self),
+                        super::keeps_outputs(pre_gj, *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
+                        self.copies == pre_gj.copies,
+                        self.groups.dom_spec() =~= pre_rm.groups.dom_spec().remove((client, group_ids@[gj as int])),
                         forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b)
                             <= held_at(old(self).ghost_held@, b),
                         forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b)
@@ -2812,34 +2973,67 @@ impl BufferPool {
             }
             gj = gj + 1;
         }
+        proof {
+            assert forall|g: GroupId| !self.groups.dom_spec().contains((client, g)) by {
+                if self.groups.dom_spec().contains((client, g)) {
+                    assert(pre_gj.groups.dom_spec().contains((client, g)));
+                    assert(group_ids@.contains(g));
+                    let m = choose|m: int| 0 <= m < group_ids@.len() && group_ids@[m] == g;
+                    assert(!self.groups.dom_spec().contains((client, group_ids@[m])));
+                }
+            };
+        }
 
         let mut owner_ids: Vec<crate::storage::OwnerId> = Vec::new();
         let mut oi: usize = 0;
         while oi < self.owners.len()
             invariant
+                self.ghost_closing@ == Some(client),
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
                 held_eq(self.ghost_priv@, old(self).ghost_priv@),
                 held_eq(self.ghost_commit@, old(self).ghost_commit@),
-                super::keeps_outputs(*old(self), *self),
+                super::keeps_outputs(pre_gj, *self),
                 0 <= oi <= self.owners.keys_spec().len(),
+                forall|a: int| 0 <= a < oi && (#[trigger] self.owners.keys_spec()[a]).0 == client
+                    ==> owner_ids@.contains(self.owners.keys_spec()[a].1),
             decreases self.owners.keys_spec().len() - oi,
         {
             if self.owners.key_at(oi).0 == client {
+                proof {
+                    crate::collections::lemma_seq_push_contains(owner_ids@, self.owners.keys_spec()[oi as int].1);
+                }
                 owner_ids.push(self.owners.key_at(oi).1);
             }
             oi = oi + 1;
         }
+        let ghost pre_oj = *self;
+        proof {
+            assert forall|o: crate::storage::OwnerId| #[trigger] self.owners.dom_spec().contains((client, o))
+                implies owner_ids@.contains(o)
+            by {
+                let a = choose|a: int|
+                    0 <= a < self.owners.keys_spec().len() && self.owners.keys_spec()[a] == (client, o);
+                assert(self.owners.keys_spec()[a].0 == client);
+            };
+        }
         let mut oj: usize = 0;
         while oj < owner_ids.len()
             invariant
+                self.ghost_closing@ == Some(client),
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
                 held_eq(self.ghost_priv@, old(self).ghost_priv@),
                 held_eq(self.ghost_commit@, old(self).ghost_commit@),
-                super::keeps_outputs(*old(self), *self),
+                super::keeps_outputs(pre_gj, *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == pre_oj.groups,
+                self.copies == pre_gj.copies,
+                self.owners.dom_spec().subset_of(pre_oj.owners.dom_spec()),
+                forall|o: crate::storage::OwnerId| #[trigger] pre_oj.owners.dom_spec().contains((client, o))
+                    ==> owner_ids@.contains(o),
+                forall|m: int| 0 <= m < oj ==> !self.owners.dom_spec().contains((client, owner_ids@[m])),
                 0 <= oj <= owner_ids@.len(),
             decreases owner_ids@.len() - oj,
         {
@@ -2887,9 +3081,12 @@ impl BufferPool {
                         self.inv(),
                         held_eq(self.ghost_priv@, old(self).ghost_priv@),
                         held_eq(self.ghost_commit@, old(self).ghost_commit@),
-                        super::keeps_outputs(*old(self), *self),
+                        super::keeps_outputs(pre_gj, *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
+                        self.groups == pre_oj.groups,
+                        self.copies == pre_gj.copies,
+                        self.owners.dom_spec() =~= pre_rm.owners.dom_spec().remove((client, owner_id)),
                         0 <= bi <= blocks@.len(),
                         forall|b: BlockId| #[trigger] held_at(old(self).ghost_priv@, b)
                             <= held_at(old(self).ghost_held@, b),
@@ -2930,6 +3127,24 @@ impl BufferPool {
                 }
             }
             oj = oj + 1;
+        }
+        proof {
+            assert forall|o: crate::storage::OwnerId| !self.owners.dom_spec().contains((client, o)) by {
+                if self.owners.dom_spec().contains((client, o)) {
+                    assert(pre_oj.owners.dom_spec().contains((client, o)));
+                    assert(owner_ids@.contains(o));
+                    let m = choose|m: int| 0 <= m < owner_ids@.len() && owner_ids@[m] == o;
+                    assert(!self.owners.dom_spec().contains((client, owner_ids@[m])));
+                }
+            };
+            assert(super::keeps_outputs(pre_gj, *self));
+            let ghost closed = *self;
+            // The close is over: the pool is idle again, and its outputs extend the ones it had.
+            self.ghost_closing = Ghost(None);
+            assert(super::keeps_outputs(*old(self), *self)) by {
+                assert(super::keeps_outputs(*old(self), pre_closing));
+                assert(super::keeps_outputs(pre_gj, closed));
+            };
         }
 
         self.close_ledgers(client, &group_ids);
@@ -3199,7 +3414,29 @@ impl BufferPool {
         };
         if on_trial && self.session(epoch).is_none() {
             if let Some(idx) = self.trial_find(epoch) {
+                proof {
+                    self.trial.lemma_map_view_at(idx as int);
+                }
+                let ghost pre = *self;
                 let _ = self.trial.remove_at(idx);
+                proof {
+                    // No session is of `epoch`, so every session's epoch stays on record.
+                    assert forall|c: ClientId| #[trigger] self.sessions.map_view().dom().contains(c)
+                        implies self.trial.map_view().dom().contains(self.sessions.map_view()[c])
+                    by {
+                        assert(pre.sessions.dom_spec().contains(c));
+                        assert(pre.sessions.map_view()[c] != epoch);
+                    };
+                    assert(super::sessions_meta_wf(
+                        self.sessions.map_view(),
+                        self.trial.map_view(),
+                        self.groups.map_view(),
+                        self.owners.map_view(),
+                        self.copies.map_view(),
+                        self.imports.dom_spec(),
+                        self.ghost_closing@,
+                    ));
+                }
             }
             self.sweep();
             self.return_due();

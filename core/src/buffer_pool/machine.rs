@@ -294,6 +294,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).ghost_closing@ == old(self).ghost_closing@,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -322,6 +323,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).ghost_closing@ == old(self).ghost_closing@,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -346,6 +348,7 @@ impl BufferPool {
         }
         while reversed.len() > 0
             invariant
+                self.ghost_closing@ == old(self).ghost_closing@,
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
