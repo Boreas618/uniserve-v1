@@ -26,12 +26,13 @@ fn evicted(harness: &Harness) -> Vec<Key> {
     evicts.flatten().collect()
 }
 
-/// A request that grows past the free pages of its arena is answered `Shortage`, and the blocks
-/// an ended request published, which no request holds, give way: the scheduler evicts them by
-/// key, and the short request grows into their room and runs to its end; the request that
-/// published them ended as it would have, and the reports count the blocks evicted.
+/// A request that grows past the free pages of its arena takes the room of the blocks an ended
+/// request published, which no request holds: the page reserve evicts them by key ahead of the
+/// request's steps, so no `Grow` is answered `Shortage`, and the request runs to its end; the
+/// request that published them ended as it would have, and the reports count the blocks
+/// evicted.
 #[test]
-fn a_shortage_evicts_published_blocks_no_request_holds_and_the_request_runs_on() {
+fn a_request_growing_past_the_free_pages_takes_the_room_of_unheld_blocks_without_a_shortage() {
     // Ten blocks of four positions: the first request leaves three published, and the second
     // needs nine.
     let mut harness = Deployment::tokens().kv_units(10).build();
@@ -45,13 +46,7 @@ fn a_shortage_evicts_published_blocks_no_request_holds_and_the_request_runs_on()
 
     let growing = harness.submit(token(2, 5, 30));
     harness.settle(300);
-    let short = harness.responses().into_iter().any(|response| {
-        matches!(
-            response,
-            (Request::Grow { .. }, Completion::Shortage { .. })
-        )
-    });
-    assert!(short, "its pages found no room");
+    assert_eq!(shortages(&harness), 0, "{}", harness.summary());
     let victims = evicted(&harness);
     assert!(!victims.is_empty());
     assert!(victims.iter().all(|key| keys.contains(key)), "{victims:?}");
@@ -69,8 +64,8 @@ fn a_shortage_evicts_published_blocks_no_request_holds_and_the_request_runs_on()
 }
 
 /// A deployment that caches no prefixes leaves nothing of an ended request in the arena: the
-/// request that the case above finds short (nine blocks of ten, three of them cached) takes its
-/// pages at once, and the pool answers no `Grow` with `Shortage` and evicts nothing.
+/// request of the case above (nine blocks of ten, three of them cached there) takes its pages at
+/// once, and the pool answers no `Grow` with `Shortage` and evicts nothing.
 #[test]
 fn without_prefix_caching_an_ended_request_leaves_no_block_a_later_request_finds_short() {
     let mut harness = Deployment::tokens().kv_units(10).build();
@@ -611,6 +606,43 @@ fn a_decode_through_a_cache_full_of_unheld_blocks_is_never_short() {
     );
 }
 
+/// The page reserve keeps the room every step may place, its whole token budget included, so
+/// that steps of long prompts never fall short in a cache full of unheld blocks. The arena holds
+/// 256 blocks of four positions and a step 64 tokens (16 blocks) and at most eight requests;
+/// prompts of 400 positions, each prefilled in seven chunks of a whole step's tokens, run
+/// beside decoding requests after ended requests filled the arena with blocks no request holds.
+/// Every `Grow` is placed: the room is made ahead of the steps, never by a shortage's relief.
+#[test]
+fn steps_of_long_prompts_through_a_cache_full_of_unheld_blocks_are_never_short() {
+    let mut harness = Deployment::tokens().kv_units(256).build();
+    fill_with_unheld_blocks(&mut harness, 36);
+    assert_eq!(shortages(&harness), 0, "{}", harness.summary());
+
+    let mut stream = Vec::new();
+    for round in 0..3 {
+        let base = 100 + 10 * round;
+        stream.push(harness.submit(token(base, 400, 8)));
+        stream.push(harness.submit(token(base + 1, 6, 24)));
+        stream.push(harness.submit(token(base + 2, 9, 16)));
+        harness.run_until(2000, |harness| {
+            stream.iter().all(|id| harness.terminal(*id).is_some())
+        });
+    }
+
+    for id in &stream {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    assert_eq!(shortages(&harness), 0, "{}", harness.summary());
+    assert!(
+        !evicted(&harness).is_empty(),
+        "the reserve evicted cached blocks"
+    );
+}
+
 /// A model with a recurrent state places, at each block a decode crosses, the appended block
 /// and the checkpoint the step writes: the reserve keeps room for both classes, so a request
 /// decoding through an arena that unheld cached blocks and checkpoints fill is never short.
@@ -653,10 +685,9 @@ fn the_reserve_evicts_the_blocks_released_longest_ago_first() {
     harness.run_until(300, |harness| harness.terminal(short).is_some());
     let short_keys = harness.committed(harness.owner(short, A).unwrap());
     harness.run_until(800, |harness| harness.terminal(long).is_some());
-    assert!(evicted(&harness).is_empty(), "{}", harness.summary());
 
-    // A request growing into the full arena makes the reserve evict: the short request's
-    // blocks first.
+    // The long request's decode and then a request growing into the full arena make the
+    // reserve evict: the short request's blocks first.
     let growing = harness.submit(token(3, 4, 60));
     harness.run_until(800, |harness| harness.terminal(growing).is_some());
     assert!(harness.finished_with(growing, FinishReason::MaxTokens));

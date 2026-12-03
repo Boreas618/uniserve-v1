@@ -9,8 +9,8 @@
 //! and the evicted pages are placeable only after the next batch completes, so the device waits
 //! for the host. The reserve makes that room earlier, after a step is formed, while the steps in
 //! flight run: per group and context class it keeps at least the pages the steps that may be
-//! placed before the next refill take ([`Scheduler::refill`]'s low watermark), and refills to
-//! twice that by evicting the blocks no request holds that were released longest ago. It decides
+//! placed before its evictions return take ([`Scheduler::refill`]'s low watermark), and refills
+//! to it by evicting the blocks no request holds that were released longest ago. It decides
 //! nothing a schedule decides: it never preempts a request or evicts a held block, it evicts no
 //! block that the cache's least-recently-used order across the classes of an arena would not
 //! evict first (superseded decode checkpoints aside, `Blocks::supersede`), and what it leaves
@@ -48,11 +48,6 @@ impl Reserve {
     }
 }
 
-/// The largest share of an arena a class's high watermark takes: one sixteenth of its bytes. A
-/// step bound larger than that (a small arena under a large step budget) keeps the reserve to
-/// it, and a step that outgrows it falls short and is relieved as without a reserve.
-const RESERVE_SHARE: u64 = 16;
-
 /// One context class's room on a group, in blocks.
 struct ClassRoom {
     class: u8,
@@ -60,31 +55,32 @@ struct ClassRoom {
     pages: Vec<((u64, u64), u64)>,
     arena: u32,
     block_bytes: u64,
-    /// The blocks one step may place ([`Scheduler::step_blocks`]).
-    step: u64,
-    /// The arena's bytes.
-    arena_bytes: u64,
-}
-
-impl ClassRoom {
-    /// The low watermark: the blocks `horizon` steps may place, at most half of the class's
-    /// share of its arena ([`RESERVE_SHARE`]).
-    fn low(&self, horizon: u64) -> u64 {
-        let share = self.arena_bytes / RESERVE_SHARE / self.block_bytes.max(1);
-        self.step.saturating_mul(horizon).min(share / 2)
-    }
+    /// The low watermark: the blocks the steps placed before the refill's evictions return may
+    /// place ([`Scheduler::steps_blocks`] of the refill's horizon).
+    low: u64,
 }
 
 impl Scheduler {
     /// Keeps each group's page reserve after a step is formed: per context class, the blocks the
     /// allocator places now without a move (`Allocator::room`) and the evicted blocks on their
-    /// way back, against the low watermark of the blocks the steps in flight and the next one
-    /// may place (one step's bound times the group's queue depth plus one). Below it, the
-    /// blocks no request holds that were released longest ago are evicted to twice the low
-    /// watermark, in one batch: one machine pass and one `Evict` for the batch.
+    /// way back, against the low watermark, the blocks the steps formed before this refill's
+    /// evictions return may place: the next steps of the group, as many as its queue depth and
+    /// one more ([`Scheduler::steps_blocks`]). Below it, the blocks no request holds that were
+    /// released longest ago are evicted to the watermark, in one batch: one machine pass and one
+    /// `Evict` for the batch.
+    ///
+    /// The refill is the earliest point at which an eviction reaches the pool ahead of the
+    /// `Grow`s it makes room for. The queue pair holds every `Evict` behind the releases still
+    /// being stamped (`Pair::submit`), whose stamps return only with the executor's next
+    /// submission, so that a block a request just gave up is evicted rather than refused as
+    /// still held. An eviction issued when a step's `Grow`s are formed would reach the pool
+    /// after them and could not serve that step. The watermark therefore covers every step
+    /// placed before the refill's evictions return, and a step falls short only in a true
+    /// overload, or where a class needs another class's bytes, which the shortage's relief
+    /// decides (`Scheduler::relieve`).
     ///
     /// An allocator that does not count room is read by the free bytes of its arena. A step whose
-    /// arenas hold well over every class's high watermark in free bytes asks nothing, so the
+    /// arenas hold four times every class's watermark in free bytes asks nothing, so the
     /// allocator is crossed into only once the cache runs near full.
     pub(in crate::scheduler) fn refill(&mut self) {
         self.blocks.seed();
@@ -98,34 +94,33 @@ impl Scheduler {
             return;
         };
         let completed = group.submitted.saturating_sub(u64::from(group.in_flight));
-        let horizon = u64::try_from(group.config.queue_depth.max(1)).unwrap_or(1) + 1;
-        let classes = self.class_rooms(index);
+        let horizon = group.config.queue_depth.max(1) + 1;
+        let classes = self.class_rooms(index, horizon);
         if classes.is_empty() {
             return;
         }
 
-        // Nothing to ask while each arena's free bytes cover twice every class's high watermark
-        // there: no size can lack room then, whatever the allocator's runs.
-        let mut high_bytes: HashMap<u32, u64> = HashMap::new();
+        // Nothing to ask while each arena's free bytes cover four times every class's watermark
+        // there: the free bytes then hold the watermark's pages whatever the allocator's runs.
+        let mut low_bytes: HashMap<u32, u64> = HashMap::new();
         for class in &classes {
-            let high = class.low(horizon).saturating_mul(2);
-            *high_bytes.entry(class.arena).or_default() += high.saturating_mul(class.block_bytes);
+            *low_bytes.entry(class.arena).or_default() +=
+                class.low.saturating_mul(class.block_bytes);
         }
-        let near_full = high_bytes.iter().any(|(&arena, &high)| {
+        let near_full = low_bytes.iter().any(|(&arena, &low)| {
             let (held, size) = self.allocator.usage(arena);
-            size.saturating_sub(held) < high.saturating_mul(2)
+            size.saturating_sub(held) < low.saturating_mul(4)
         });
         if !near_full {
             return;
         }
 
-        // The allocator's room for every page size of every class, counted to the high
-        // watermark's pages.
+        // The allocator's room for every page size of every class, counted to the watermark's
+        // pages.
         let mut sizes: Vec<Room> = Vec::new();
         for class in &classes {
-            let high = class.low(horizon).saturating_mul(2);
             for &((bytes, align), count) in &class.pages {
-                let enough = high.saturating_mul(count);
+                let enough = class.low.saturating_mul(count);
                 match sizes.iter_mut().find(|size| {
                     (size.arena, size.bytes, size.align) == (class.arena, bytes, align)
                 }) {
@@ -154,10 +149,7 @@ impl Scheduler {
 
         let mut evict: Vec<(u8, usize)> = Vec::new();
         for class in &classes {
-            let low = class.low(horizon);
-            if low == 0 {
-                continue;
-            }
+            let low = class.low;
             let room = match &counted {
                 // A block needs each of its page sizes: its room is the scarcest of them.
                 Some(counted) => class
@@ -179,7 +171,7 @@ impl Scheduler {
             let returning = self.reserve.returning((index, class.class), completed) as u64;
             let available = room.saturating_add(returning);
             if available < low {
-                let wanted = low.saturating_mul(2).saturating_sub(available);
+                let wanted = low - available;
                 evict.push((class.class, usize::try_from(wanted).unwrap_or(usize::MAX)));
             }
         }
@@ -252,8 +244,8 @@ impl Scheduler {
     }
 
     /// The context classes group `index` places pages of, with their page sizes, arena, block
-    /// bytes and the blocks one step may place.
-    fn class_rooms(&self, index: usize) -> Vec<ClassRoom> {
+    /// bytes and the blocks the next `horizon` steps may place.
+    fn class_rooms(&self, index: usize, horizon: usize) -> Vec<ClassRoom> {
         let mut classes: Vec<u8> = self.contexts.clone();
         classes.sort_unstable();
         classes.dedup();
@@ -269,15 +261,13 @@ impl Scheduler {
                         None => pages.push((page, 1)),
                     }
                 }
-                let step = self.step_blocks(index, class) as u64;
-                let (_, arena_bytes) = self.allocator.usage(arena);
-                (step > 0 && !pages.is_empty()).then_some(ClassRoom {
+                let low = self.steps_blocks(index, class, horizon) as u64;
+                (low > 0 && !pages.is_empty()).then_some(ClassRoom {
                     class,
                     pages,
                     arena,
                     block_bytes,
-                    step,
-                    arena_bytes,
+                    low,
                 })
             })
             .collect()
