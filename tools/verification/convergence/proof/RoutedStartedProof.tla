@@ -687,8 +687,29 @@ LEMMA RouteNext ==
             /\ eng' = e.env.eng
             /\ UNCHANGED <<d, reports>>
       BY DEF Perform, daemonVars
+    \* The performed effect leaves its executor's queue; every other queue stays.
     <2>4. AsksRestart(asks')
-      BY <1>0, <2>2, <2>3 DEF AsksRestart, TypeInv, AsksOK
+      <3>1. DOMAIN asks = Executors
+        BY <1>0 DEF TypeInv, AsksOK
+      <3>2. AsksRestart(asks)
+        BY <1>0
+      <3> SUFFICES ASSUME NEW y \in Executors, NEW i \in 1..Len(asks'[y]), asks'[y][i].k = "restart"
+                   PROVE  asks'[y][i].replica \in DOMAIN Restarts
+        BY DEF AsksRestart
+      <3>3. CASE y = x
+        <4>1. asks'[y] = Tail(asks[x])
+          BY <2>3, <3>1, <3>3
+        <4>2. i + 1 \in 1..Len(asks[x]) /\ asks'[y][i] = asks[x][i + 1]
+          BY <2>2, <4>1
+        <4> QED
+          BY <3>2, <4>2 DEF AsksRestart
+      <3>4. CASE y # x
+        <4>1. asks'[y] = asks[y]
+          BY <2>3, <3>1, <3>4
+        <4> QED
+          BY <3>2, <4>1 DEF AsksRestart
+      <3> QED
+        BY <3>3, <3>4
     <2>5. DoneFactNext([k |-> "done", ticket |-> m.ticket, effect |-> EffectOf(m), outcome |-> e.o])
       <3> SUFFICES ASSUME e.o.k = "started"
                    PROVE  DoneFactNext([k |-> "done", ticket |-> m.ticket, effect |-> EffectOf(m), outcome |-> e.o])

@@ -435,23 +435,16 @@ def test_block_bindings_on_two_hosts_release_cancelled_requests(
     payloads = _payloads(shapes)
 
     # The reading host's Transfer Server reads each crossing product from
-    # the writing host's memory through NIXL: both hosts' calibrations time
-    # those READs, and without one a Storage Server's Transfer Server copies
-    # over no path.
-    calibration = deployments.calibration(reads=True)
+    # the writing host's memory through NIXL: each host's Storage Server of a
+    # deployment over two hosts times those READs in its host's own
+    # calibration.
     with (
         deployments.serve(
             merged(_options(workers, 2, shapes), two_hosts(peer_host)),
             serving=False,
-            calibration=calibration,
             **packages.minimax_h3(repository),
         ) as server,
-        deployments.follower(
-            peer_host,
-            server,
-            calibration=calibration,
-            reads=True,
-        ),
+        deployments.follower(peer_host, server),
     ):
         _exercise(server, payloads, shapes, tmp_path)
 

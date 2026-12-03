@@ -505,6 +505,7 @@ mod tests {
                 links: links(4),
                 ends: Vec::new(),
                 task_ns: None,
+                reads: Vec::new(),
                 contexts: Vec::new(),
                 tasks: Vec::new(),
             }),
