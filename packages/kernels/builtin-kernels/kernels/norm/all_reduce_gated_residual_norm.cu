@@ -44,6 +44,9 @@
 //   covering BS=8/16/32/64 Attn & FFN): 0 global NVSwitch barriers, early `launch_dependents`,
 //   256-bit `v4.u64` Stage-1 peer-unicast pushes into `bt_peers`, owner canonical 0..NRanks-1 FP32
 //   reduce + `multimem.st` Stage-2 broadcast, pipelined zero-barrier GRN with inline L1/L2-hot clears.
+//   With a shared expert, `rows % NRanks == 0` and pairs enough to fill the multiprocessors, each
+//   owner adds its token's normalized shared sum into the branch sum before Stage 2
+//   (`kCombine`), which then broadcasts one row a token.
 // - Path 3/4 (Fallback One-Shot `<= 1 MiB` / Barrier Two-Shot `> 18 MiB` or non-pow2 ranks):
 //   unchanged fallback preserving full prefill and arbitrary rank-count coverage.
 //
@@ -59,6 +62,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <type_traits>
 
 #include "all_reduce_gated_residual_norm.h"
 
@@ -375,6 +379,16 @@ __device__ __forceinline__ void st_relaxed_gpu_nz_u4(uint4* p) {
   asm volatile("st.relaxed.gpu.global.v4.b32 [%0], {%1,%1,%1,%1};"
                ::"l"(p), "r"(kNegZero2)
                : "memory");
+}
+
+__device__ __forceinline__ void st_relaxed_gpu_u64(uint64_t* p, uint64_t v) {
+  asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" ::"l"(p), "l"(v) : "memory");
+}
+
+__device__ __forceinline__ uint64_t ld_relaxed_gpu_u64(const uint64_t* p) {
+  uint64_t v;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+  return v;
 }
 
 __device__ __forceinline__ void multimem_st_u4(uint4* p, uint4 v) {
@@ -1180,7 +1194,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
 // `skip_publish != 0` because the preceding `combine_normed_bt` pushed peer rows directly from
 // registers), owner canonical `0..NRanks-1` FP32 reduce + `multimem.st` Stage-2 broadcast, and
 // pipelined zero-barrier GRN with inline L1/L2-hot clears.
-template <int NRanks, bool kShared, bool kSkipPublish>
+template <int NRanks, bool kShared, bool kSkipPublish, bool kCombine>
 __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf16(
     const void* partial_ptr,
     const float* __restrict__ shared_weight,
@@ -1245,12 +1259,22 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
   const int64_t slot_off = static_cast<int64_t>(slot) * kBtSlotBytes;
 
   // Stage 1 + Stage 2 in a lexical block so their registers are dead before Stage 3 GRN.
+  //
+  // `kCombine`: a boundary with a shared expert whose rows fill whole rank groups (`rows %
+  // NRanks == 0`, the host's choice) owns the branch row `t` and the shared row `rows + t` of
+  // each token on one rank, `pairs = rows / NRanks` local rows apart. Its owner then reduces
+  // both, normalizes the shared sum, adds it into the branch sum exactly as Stage 3 would
+  // (`branch = bf16_rn(branch + bf16_rn(rms_norm(shared) * shared_weight))`) and broadcasts that
+  // one row, so Stage 2 moves half the bytes and Stage 3 reads one row a token. The host splits
+  // the pairs, not the rows, over the CTAs (`launch`).
+  static_assert(kShared || !kCombine, "an owner-combined boundary has a shared expert");
   {
     uint4* uc_slot = reinterpret_cast<uint4*>(static_cast<char*>(bt_unicast) + slot_off);
     uint4* mc_stage2 =
         reinterpret_cast<uint4*>(static_cast<char*>(bt_multicast) + slot_off) + kBtOutOffsetU4;
     const uint4* src_u4 = reinterpret_cast<const uint4*>(partial_ptr);
-    const int64_t bt_ctas = owned_rows << split_shift;
+    const int32_t pairs = static_cast<int32_t>(rows >> kRankShift);
+    const int64_t bt_ctas = (kCombine ? static_cast<int64_t>(pairs) : owned_rows) << split_shift;
     const int32_t sx = bid & (split_x - 1);
     const int32_t col_base = sx << chunk_shift;
     const int32_t lr_step = static_cast<int32_t>(gridDim.x) >> split_shift;
@@ -1263,11 +1287,11 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
         char* peers_slot = static_cast<char*>(bt_peers) + slot_off;
         const bool aligned_32 =
             ((reinterpret_cast<uintptr_t>(src_u4) & 31u) == 0u) && ((row_u4 & 1) == 0);
-        if (aligned_32 && chunk_shift >= 1) {
-          const int32_t chunk_u8_shift = chunk_shift - 1;
-          const int32_t chunk_u8 = 1 << chunk_u8_shift;
-          const int32_t total_pushes_u8 = (NRanks - 1) << chunk_u8_shift;
-          for (int32_t lr = lr_start; lr < owned_rows32; lr += lr_step) {
+        auto push_lr = [&](int32_t lr) {
+          if (aligned_32 && chunk_shift >= 1) {
+            const int32_t chunk_u8_shift = chunk_shift - 1;
+            const int32_t chunk_u8 = 1 << chunk_u8_shift;
+            const int32_t total_pushes_u8 = (NRanks - 1) << chunk_u8_shift;
             for (int idx = tid; idx < total_pushes_u8; idx += kWideThreads) {
               const int p_i = idx >> chunk_u8_shift;
               const int col_u4 = col_base + ((idx & (chunk_u8 - 1)) << 1);
@@ -1284,10 +1308,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
                 }
               }
             }
-          }
-        } else {
-          const int32_t total_pushes = (NRanks - 1) << chunk_shift;
-          for (int32_t lr = lr_start; lr < owned_rows32; lr += lr_step) {
+          } else {
+            const int32_t total_pushes = (NRanks - 1) << chunk_shift;
             for (int idx = tid; idx < total_pushes; idx += kWideThreads) {
               const int p_i = idx >> chunk_shift;
               const int col_u4 = col_base + (idx & (chunk_u4 - 1));
@@ -1306,31 +1328,120 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
               }
             }
           }
+        };
+        if constexpr (kCombine) {
+          // Both local rows of each pair: its shared row first, then its branch row.
+          for (int32_t p = lr_start; p < pairs; p += lr_step) {
+            push_lr(pairs + p);
+            push_lr(p);
+          }
+        } else {
+          for (int32_t lr = lr_start; lr < owned_rows32; lr += lr_step) {
+            push_lr(lr);
+          }
         }
       }
 
       // Phase 2: Poll incoming peer lanes, canonical FP32 reduce, `multimem.st` Stage-2 broadcast,
       // and clear consumed Stage-1 slots inline while hot in L1/L2 (zero `__syncthreads()` needed
-      // because only `tid` reads and clears this `(lr, col_u4)`). When `kShared && kSkipPublish`,
-      // iterate `lr` from high to low so shared rows (pre-pushed before routed combine) broadcast
-      // first, matching `grn_row_bt_1024<true>` polling `sh_stage2` first.
+      // because only `tid` reads and clears this `(lr, col_u4)`).
       const int32_t col_u4 = col_base + tid;
-      if (tid < chunk_u4 && col_u4 < row_u4 && lr_start < owned_rows32) {
-        auto reduce_one_lr = [&](int32_t lr) {
+      const bool active = tid < chunk_u4 && col_u4 < row_u4;
+      // The local row `lr`'s canonical sum over the ranks, its consumed Stage-1 entries cleared.
+      auto reduce_lr = [&](int32_t lr) {
+        const int64_t tok_self = (static_cast<int64_t>(lr) << kRankShift) | rank;
+        const uint4 x_self =
+            scrub_neg_zero_u4(ld_global_cs_u4(src_u4 + tok_self * row_u4 + col_u4));
+        const uint4 rf = bt_poll_reduce_canonical<NRanks>(
+            x_self, uc_slot, rank32, kBtInLaneU4, static_cast<int64_t>(lr) * row_u4 + col_u4);
+#pragma unroll
+        for (int i = 0; i < NRanks - 1; ++i) {
+          const int pr = (rank32 + 1 + i) & (NRanks - 1);
+          st_relaxed_gpu_nz_u4(
+              uc_slot + static_cast<int64_t>(pr) * kBtInLaneU4 +
+              static_cast<int64_t>(lr) * row_u4 + col_u4);
+        }
+        return rf;
+      };
+      if constexpr (kCombine) {
+        __shared__ float s_sum[kWideWarps];
+        __shared__ float s_total;
+        // The `split_x` CTAs of a pair exchange their shares of the shared row's sum of squares
+        // through this rank's own Stage-1 lane, which no peer writes: `[pair][split]` words of
+        // `(seq << 32) | f32 bits`, the sequence telling this call's words from those an earlier
+        // call left in the ring slot and from the buffer's `0x8000` fill.
+        uint64_t* sums =
+            reinterpret_cast<uint64_t*>(uc_slot + static_cast<int64_t>(rank32) * kBtInLaneU4);
+        const uint32_t tag = static_cast<uint32_t>(seq);
+        const float inv_hidden = 1.0f / static_cast<float>(hidden);
+        for (int32_t p = lr_start; p < pairs; p += lr_step) {
+          // The shared row (pushed first by its producer) and its share of the sum of squares,
+          // summed over the CTA as Stage 3 sums a whole row: one CTA a row is Stage 3's order.
+          // Held packed (4 registers) across the pair's exchange.
+          uint4 rs = make_uint4(0u, 0u, 0u, 0u);
+          float ss = 0.0f;
+          if (active) {
+            rs = reduce_lr(pairs + p);
+            float sh[8];
+            unpack_bf16x8(rs, sh);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              ss = fmaf(sh[i], sh[i], ss);
+            }
+          }
+          float total = block_reduce_sum<kWideWarps>(ss, s_sum, warp, lane);
+          if (split_x > 1) {
+            if (tid == 0) {
+              uint64_t* pair_sums = sums + static_cast<int64_t>(p) * split_x;
+              st_relaxed_gpu_u64(
+                  pair_sums + sx,
+                  (static_cast<uint64_t>(tag) << 32) | __float_as_uint(total));
+              // Every CTA of the pair adds the shares in split order: one sum on all of them.
+              float sum = 0.0f;
+              for (int32_t j = 0; j < split_x; ++j) {
+                uint64_t word = ld_relaxed_gpu_u64(pair_sums + j);
+                while (static_cast<uint32_t>(word >> 32) != tag) {
+                  word = ld_relaxed_gpu_u64(pair_sums + j);
+                }
+                sum += __uint_as_float(static_cast<uint32_t>(word));
+              }
+              s_total = sum;
+            }
+            __syncthreads();
+            total = s_total;
+          }
+          const float sh_inv = rsqrtf(total * inv_hidden + eps);
+          if (active) {
+            const uint4 rb = reduce_lr(p);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&rb);
+            const __nv_bfloat162* s2 = reinterpret_cast<const __nv_bfloat162*>(&rs);
+            const float2* sw2 = reinterpret_cast<const float2*>(shared_weight + (col_u4 << 3));
+            float fed[8];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              const float2 bf = __bfloat1622float2(b2[i]);
+              const float2 sf = __bfloat1622float2(s2[i]);
+              const float2 sw = __ldg(sw2 + i);
+              const float sh_n0 = __bfloat162float(__float2bfloat16_rn((sf.x * sh_inv) * sw.x));
+              const float sh_n1 = __bfloat162float(__float2bfloat16_rn((sf.y * sh_inv) * sw.y));
+              fed[2 * i + 0] = __bfloat162float(__float2bfloat16_rn(bf.x + sh_n0));
+              fed[2 * i + 1] = __bfloat162float(__float2bfloat16_rn(bf.y + sh_n1));
+            }
+            const int64_t tok_br = (static_cast<int64_t>(p) << kRankShift) | rank;
+            multimem_st_u4(
+                mc_stage2 + tok_br * row_u4 + col_u4, scrub_neg_zero_u4(pack_bf16x8(fed)));
+          }
+          // `s_sum` and `s_total` serve the next pair.
+          __syncthreads();
+        }
+      } else if (active && lr_start < owned_rows32) {
+        // When `kShared && kSkipPublish`, iterate `lr` from high to low so shared rows
+        // (pre-pushed before routed combine) broadcast first, matching `grn_row_bt_1024<true>`
+        // polling `sh_stage2` first.
+        auto broadcast_lr = [&](int32_t lr) {
           const int64_t tok_self = (static_cast<int64_t>(lr) << kRankShift) | rank;
           if (tok_self < total_rows) {
-            const uint4 x_self =
-                scrub_neg_zero_u4(ld_global_cs_u4(src_u4 + tok_self * row_u4 + col_u4));
-            const uint4 rf = bt_poll_reduce_canonical<NRanks>(
-                x_self, uc_slot, rank32, kBtInLaneU4, static_cast<int64_t>(lr) * row_u4 + col_u4);
-            multimem_st_u4(mc_stage2 + tok_self * row_u4 + col_u4, rf);
-#pragma unroll
-            for (int i = 0; i < NRanks - 1; ++i) {
-              const int pr = (rank32 + 1 + i) & (NRanks - 1);
-              st_relaxed_gpu_nz_u4(
-                  uc_slot + static_cast<int64_t>(pr) * kBtInLaneU4 +
-                  static_cast<int64_t>(lr) * row_u4 + col_u4);
-            }
+            multimem_st_u4(mc_stage2 + tok_self * row_u4 + col_u4, reduce_lr(lr));
           }
         };
         if constexpr (kShared && kSkipPublish) {
@@ -1339,17 +1450,16 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
             lr_last += lr_step;
           }
           for (int32_t lr = lr_last; lr >= lr_start; lr -= lr_step) {
-            reduce_one_lr(lr);
+            broadcast_lr(lr);
           }
         } else {
           for (int32_t lr = lr_start; lr < owned_rows32; lr += lr_step) {
-            reduce_one_lr(lr);
+            broadcast_lr(lr);
           }
         }
       }
     }
   }
-
   uint4* uc_stage2 =
       reinterpret_cast<uint4*>(static_cast<char*>(bt_unicast) + slot_off) + kBtOutOffsetU4;
 
@@ -1376,10 +1486,18 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
       const int64_t row_off = r * hidden;
       __nv_bfloat16* cap_row =
           captured_ptr != nullptr ? (captured_ptr + r * captured_row_stride) : nullptr;
-      grn_row_bt_1024<kShared>(
-          uc_stage2 + br_idx, uc_stage2 + (rows + r) * row_u4 + tid, pw_ci, ki, shared_weight,
-          residual_ptr + row_off, next_weight, next_ptr + row_off, cap_row, valid_col, col, warp,
-          lane, inv_hidden, eps, s_warp);
+      // An owner-combined boundary broadcasts each token's branch row with its shared row added.
+      if constexpr (kCombine) {
+        grn_row_bt_1024<false>(
+            uc_stage2 + br_idx, nullptr, pw_ci, ki, shared_weight, residual_ptr + row_off,
+            next_weight, next_ptr + row_off, cap_row, valid_col, col, warp, lane, inv_hidden, eps,
+            s_warp);
+      } else {
+        grn_row_bt_1024<kShared>(
+            uc_stage2 + br_idx, uc_stage2 + (rows + r) * row_u4 + tid, pw_ci, ki, shared_weight,
+            residual_ptr + row_off, next_weight, next_ptr + row_off, cap_row, valid_col, col,
+            warp, lane, inv_hidden, eps, s_warp);
+      }
       if (r + gridDim.x < rows) {
         __syncthreads();
       }
@@ -1846,8 +1964,16 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
   }
   if (bt_eligible) {
     const int32_t row_u4 = static_cast<int32_t>(call->hidden >> 3);
+    // The owner-combined boundary (`kCombine`) splits each pair of a token's branch and
+    // shared rows over the CTAs, every other boundary each owned row. It halves the Stage-2
+    // bytes but runs each pair's two reductions in turn on its CTAs, so it serves only pairs
+    // that fill the multiprocessors with at most two CTAs a pair, where the broadcast's bytes
+    // bound the call; fewer pairs keep the shorter latency of reducing both rows side by side.
+    const int64_t pairs = call->rows / call->ranks;
+    const bool combine = has_shared && call->rows % call->ranks == 0 && (pairs << 2) > sms;
+    const int64_t units = combine ? pairs : owned_rows;
     int32_t split_shift = 0;
-    while (split_shift < 3 && (owned_rows << (split_shift + 1)) <= sms &&
+    while (split_shift < 3 && (units << (split_shift + 1)) <= sms &&
            (row_u4 >> (split_shift + 1)) >= 64) {
       ++split_shift;
     }
@@ -1857,35 +1983,26 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
     while ((1 << chunk_shift) < min_chunk) {
       ++chunk_shift;
     }
-    int64_t grid_need = owned_rows << split_shift;
+    int64_t grid_need = units << split_shift;
     if (call->rows > grid_need) {
       grid_need = call->rows;
     }
     const int bt_grid = grid_need < sms ? static_cast<int>(grid_need) : sms;
     const bool bt_skip = (skip_publish == 2);
-    auto kernel = bt_skip
-                      ? (has_shared
-                             ? (call->ranks == 2
-                                    ? evoserve_ar_grn_bt_twoshot_bf16<2, true, true>
-                                    : (call->ranks == 4
-                                           ? evoserve_ar_grn_bt_twoshot_bf16<4, true, true>
-                                           : evoserve_ar_grn_bt_twoshot_bf16<8, true, true>))
-                             : (call->ranks == 2
-                                    ? evoserve_ar_grn_bt_twoshot_bf16<2, false, true>
-                                    : (call->ranks == 4
-                                           ? evoserve_ar_grn_bt_twoshot_bf16<4, false, true>
-                                           : evoserve_ar_grn_bt_twoshot_bf16<8, false, true>)))
-                      : (has_shared
-                             ? (call->ranks == 2
-                                    ? evoserve_ar_grn_bt_twoshot_bf16<2, true, false>
-                                    : (call->ranks == 4
-                                           ? evoserve_ar_grn_bt_twoshot_bf16<4, true, false>
-                                           : evoserve_ar_grn_bt_twoshot_bf16<8, true, false>))
-                             : (call->ranks == 2
-                                    ? evoserve_ar_grn_bt_twoshot_bf16<2, false, false>
-                                    : (call->ranks == 4
-                                           ? evoserve_ar_grn_bt_twoshot_bf16<4, false, false>
-                                           : evoserve_ar_grn_bt_twoshot_bf16<8, false, false>)));
+    // The kernel for the call's ranks, its producer's publish and its boundary.
+    auto pick = [&](auto shared, auto skip, auto combined) {
+      constexpr bool kS = decltype(shared)::value;
+      constexpr bool kP = decltype(skip)::value;
+      constexpr bool kC = decltype(combined)::value;
+      return call->ranks == 2   ? evoserve_ar_grn_bt_twoshot_bf16<2, kS, kP, kC>
+             : call->ranks == 4 ? evoserve_ar_grn_bt_twoshot_bf16<4, kS, kP, kC>
+                                : evoserve_ar_grn_bt_twoshot_bf16<8, kS, kP, kC>;
+    };
+    using Yes = std::true_type;
+    using No = std::false_type;
+    auto kernel = combine  ? (bt_skip ? pick(Yes{}, Yes{}, Yes{}) : pick(Yes{}, No{}, Yes{}))
+                  : has_shared ? (bt_skip ? pick(Yes{}, Yes{}, No{}) : pick(Yes{}, No{}, No{}))
+                               : (bt_skip ? pick(No{}, Yes{}, No{}) : pick(No{}, No{}, No{}));
     cudaError_t status = launch_pdl(
         kernel, bt_grid, kWideThreads, stream,
         static_cast<const void*>(branch_base), shared_w, post_w, gate_w, res_f32, next_w,
