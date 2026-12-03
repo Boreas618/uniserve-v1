@@ -9,7 +9,7 @@ The formal verification of the engine's handle tables and registry ([Model packa
 | `model/` | `Registry.tla`: registry tables and generations (`regTable`, `usedRegs`, `retiredRegs`, `removedEntries`, `servingReg`, `prevReg`, `trialReg`, `updatePhase`), step boundaries and active calls (`stepActive`, `stepReg`, `stepCallRegs`, `stepDispatches`, `inCall`, `callTarget`), and per-instance handle tables (`htable`: object, interface, extent, access, term; `lastReach`). Eleven hazards switched on by name in `Hazards`: `NoEndCallClean`, `DeriveOwned`, `SkipHandleCheck`, `DeriveOutOfRange`, `SkipAccessCheck`, `SkipAliasCheck`, `DoubleWriteLend`, `DeriveEscalate`, `MidStepSwitch`, `CallRemoved`, `UnregisterWipeAll`. `RegistryTrace.tla`: trace-alignment harness checking JSONL runs of `evoserve-core` (`Registry`, `Binding`, `Handles`) as behaviours of `Registry` |
 | `properties/` | `RegistrySafety.tla`: R1 (`R1_LentBound`, `R1_ExtentWithin`, `R1_ReachValid`), R2 (`R2_WriteAccess`, `R2_NoAlias`, `R2_ExclusiveWriter`, `R2_SharedReadOnly`), R3 (`R3_StepSingleRegistry`), R4 (`R4_NoRemovedCall`), and R5 (`R5_UnregisterFallback`); `RegistryLiveness.tla`: `CallEnds`, `StepEnds`, `TrialDecides`, `PrepareCompletes` under `FairSpec`; `RegistryWitness.tla`: 11 reachability witnesses; `properties.toml` |
 | `proof/` | `RegistryInductive.tla` (`IndInv`, `Design`, `Sizes`), `RegistryProof.tla` (`FiniteMax`, `BestPathProp`, `BestPathUnique`, `PopTopProps`, initiation, safety implication), `RegistryStep.tla` (inductive step for every action, `Spec => []Safety`, `Spec => R5_UnregisterFallback`) |
-| `scripts/` | `tlc.sh`, `prove.sh`, `verus.sh` (verifies shipped `core/src/{handles,registry}.rs` and `core/src/registry/` in place), `suite.sh` (`design`, `hazards`, `witnesses`, `liveness`, `verus`, `trace`, `bidirectional`, `rust-hazards`), `trace.py`, `z3-capped.sh` |
+| `scripts/` | `tlc.sh`, `prove.sh`, `verus.sh` (verifies shipped `core/src/{handles,registry}.rs` and `core/src/{handles,registry}/` in place), `suite.sh` (`design`, `hazards`, `witnesses`, `liveness`, `verus`, `trace`, `bidirectional`, `rust-hazards`), `trace.py`, `z3-capped.sh` |
 | `log.md` | Every run with its prediction written beforehand and its recorded outcome |
 
 | Property | States | Established |
@@ -31,7 +31,7 @@ The formal verification of the engine's handle tables and registry ([Model packa
 ## Running the checks
 
 ```bash
-tools/verification/registry/scripts/verus.sh                     # in-place Verus proof of core/src/{handles,registry}.rs and core/src/registry/
+tools/verification/registry/scripts/verus.sh                     # in-place Verus proof of core/src/{handles,registry}.rs and core/src/{handles,registry}/
 tools/verification/registry/scripts/prove.sh                     # TLAPS proof (562 obligations)
 tools/verification/registry/scripts/suite.sh                     # design, hazards, witnesses, liveness, verus, trace, bidirectional, rust-hazards
 tools/verification/registry/scripts/suite.sh hazards witnesses liveness verus bidirectional rust-hazards
