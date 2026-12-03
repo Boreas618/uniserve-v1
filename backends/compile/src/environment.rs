@@ -42,8 +42,10 @@ pub(crate) const UV: &str = "uv";
 const DIRECTORY: &str = ".venv";
 
 /// The file in the environment's directory that records the lock the environment was last
-/// brought to: the SHA-256 of the project's `uv.lock`, in hexadecimal.
-const SYNCED_LOCK: &str = "evoserve-synced-lock";
+/// brought to and found complete at: the SHA-256 of the project's `uv.lock`, in hexadecimal. It
+/// is written only once every installed distribution holds every file its `RECORD` states
+/// ([`incomplete`]), so an environment that records the project's lock is whole.
+const COMPLETE_LOCK: &str = "evoserve-complete-lock";
 
 /// The file in the project that a process holds an exclusive lock of while it decides whether to
 /// sync the environment and syncs it. It lies beside the environment's directory rather than in
@@ -69,17 +71,31 @@ impl Environment {
     /// whose wheel states a platform tag uv does not count as the host's (NVIDIA's aarch64
     /// cuSPARSELt wheel states `manylinux2014_sbsa`), and a process that lists the environment's
     /// distributions while another's sync reinstalls one finds a distribution with no metadata.
-    /// A sync therefore runs only for a lock the environment does not record ([`SYNCED_LOCK`]),
+    /// A sync therefore runs only for a lock the environment does not record ([`COMPLETE_LOCK`]),
     /// and the decision and the sync run under an exclusive lock of [`SYNC_LOCK`], which a
     /// process holds on every host that shares the sysroot (`flock`, coherent across a cluster
     /// file system mounted with it).
     ///
+    /// A sync that ends before uv does (its process killed with the start that ran it) leaves
+    /// distributions whose metadata is in place and whose files are not all there, and uv counts
+    /// a distribution whose metadata is in place as installed: the next `uv sync` succeeds over
+    /// them. So uv's success is not what the record states. After the sync the environment's
+    /// distributions are checked against their `RECORD`s ([`incomplete`]); each one that lacks a
+    /// file is installed again (`--reinstall-package`), and the lock is recorded only once none
+    /// lacks one.
+    ///
     /// # Errors
     ///
     /// [`Error::Toolchain`] naming why there is no environment: the project's lock cannot be
-    /// read or held, uv cannot be run, its sync fails, with what uv said, or the record of the
-    /// synced lock cannot be written.
+    /// read or held, uv cannot be run, its sync fails, with what uv said, a distribution is
+    /// still incomplete after it is installed again, or the record of the lock cannot be
+    /// written.
     pub fn sync(sysroot: &Path) -> Result<Self> {
+        Self::sync_with(sysroot, Path::new(UV))
+    }
+
+    /// [`Self::sync`] with the uv executable `uv`.
+    fn sync_with(sysroot: &Path, uv: &Path) -> Result<Self> {
         let project = sysroot.join(PROJECT);
         let directory = project.join(DIRECTORY);
         let environment = Self {
@@ -113,7 +129,7 @@ impl Environment {
                 ))
             })?;
 
-        let record = directory.join(SYNCED_LOCK);
+        let record = directory.join(COMPLETE_LOCK);
         let recorded = std::fs::read_to_string(&record).ok();
         if recorded.as_deref().map(str::trim) == Some(digest.as_str()) {
             drop(guard);
@@ -123,30 +139,62 @@ impl Environment {
         // The project's own `.venv`, whatever environment the caller runs in: `uv run` names its
         // own project's environment in `VIRTUAL_ENV`, and `UV_PROJECT_ENVIRONMENT` would move
         // this project's.
-        let synced = Command::new(UV)
-            .args(["sync", "--locked", "--project"])
-            .arg(&project)
-            .env_remove("VIRTUAL_ENV")
-            .env_remove("UV_PROJECT_ENVIRONMENT")
-            .output()
-            .map_err(|error| {
-                missing(format!(
-                    "the compile environment cannot be created: {UV} cannot be run ({error}); \
-                     install uv"
-                ))
-            })?;
-        if !synced.status.success() {
-            return Err(missing(format!(
-                "{UV} sync --locked --project {} failed with {}: {}",
-                project.display(),
-                synced.status,
-                String::from_utf8_lossy(&synced.stderr).trim()
-            )));
+        let sync = |reinstall: &[String]| -> Result<()> {
+            let synced = Command::new(uv)
+                .args(["sync", "--locked", "--project"])
+                .arg(&project)
+                .args(
+                    reinstall
+                        .iter()
+                        .flat_map(|name| ["--reinstall-package", name.as_str()]),
+                )
+                .env_remove("VIRTUAL_ENV")
+                .env_remove("UV_PROJECT_ENVIRONMENT")
+                .output()
+                .map_err(|error| {
+                    missing(format!(
+                        "the compile environment cannot be created: {} cannot be run ({error}); \
+                         install uv",
+                        uv.display()
+                    ))
+                })?;
+            if !synced.status.success() {
+                return Err(missing(format!(
+                    "{} sync --locked --project {} failed with {}: {}",
+                    uv.display(),
+                    project.display(),
+                    synced.status,
+                    String::from_utf8_lossy(&synced.stderr).trim()
+                )));
+            }
+            Ok(())
+        };
+        sync(&[])?;
+
+        // A distribution an interrupted sync left without some of its files is installed again,
+        // once; one still incomplete after that is an environment uv cannot make whole.
+        let partial = incomplete(&directory);
+        if !partial.is_empty() {
+            tracing::warn!(
+                distributions = ?partial,
+                "the compile environment holds distributions without all their files; \
+                 installing them again"
+            );
+            sync(&partial)?;
+            let partial = incomplete(&directory);
+            if !partial.is_empty() {
+                return Err(missing(format!(
+                    "the compile environment {} holds distributions without all the files \
+                     their RECORD states after they were installed again: {}",
+                    directory.display(),
+                    partial.join(", ")
+                )));
+            }
         }
 
         // Written whole before it is named, so a reader finds either no record or the complete
         // digest.
-        let written = directory.join(format!("{SYNCED_LOCK}.{}", std::process::id()));
+        let written = directory.join(format!("{COMPLETE_LOCK}.{}", std::process::id()));
         std::fs::write(&written, &digest)
             .and_then(|()| std::fs::rename(&written, &record))
             .map_err(|error| {
@@ -478,6 +526,93 @@ fn version(entry: &Entry<String>) -> &str {
     }
 }
 
+/// The names of the distributions installed in the environment `directory` that do not hold
+/// all their files, in the order their metadata directories sort: each `*.dist-info` directory
+/// of the environment's `lib/<python>/site-packages` that lacks its `INSTALLER` (the file uv
+/// writes once a distribution's files are in place) or its `RECORD`, or one of whose `RECORD`
+/// rows names a path that is not there. A distribution is named as its `METADATA` names it, or
+/// else by its directory's name before the version.
+///
+/// A row's size is not compared: distributions install files at the same path (a top-level
+/// `build_backend.py`), the one installed last holding it, so a whole environment holds files
+/// of other sizes than an earlier distribution's `RECORD` states. A file a sync was copying when
+/// it ended is of the distribution whose `INSTALLER` is not yet written.
+fn incomplete(directory: &Path) -> Vec<String> {
+    let lib = directory.join("lib");
+    let site_packages = std::fs::read_dir(&lib)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join("site-packages"))
+        .filter(|path| path.is_dir());
+
+    let mut partial = Vec::new();
+    for site_packages in site_packages {
+        let mut metadata: Vec<PathBuf> = std::fs::read_dir(&site_packages)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "dist-info")
+            })
+            .collect();
+        metadata.sort();
+
+        for dist_info in metadata {
+            let whole = dist_info.join("INSTALLER").is_file()
+                && std::fs::read_to_string(dist_info.join("RECORD"))
+                    .is_ok_and(|record| record.lines().all(|row| holds(&site_packages, row)));
+            if !whole {
+                partial.push(distribution(&dist_info));
+            }
+        }
+    }
+    partial
+}
+
+/// Whether the environment holds the path the `RECORD` row `row` (`path,hash,size`, the path
+/// relative to `site_packages` and quoted when it holds a comma) states.
+fn holds(site_packages: &Path, row: &str) -> bool {
+    if row.trim().is_empty() {
+        return true;
+    }
+    // The hash and the size hold no comma, so the path is what precedes the last two.
+    let Some(path) = row.rsplitn(3, ',').nth(2) else {
+        return false;
+    };
+    let path = match path
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+    {
+        Some(quoted) => quoted.replace("\"\"", "\""),
+        None => path.to_owned(),
+    };
+    std::fs::symlink_metadata(site_packages.join(path)).is_ok()
+}
+
+/// The name the distribution of the metadata directory `dist_info` is installed by: its
+/// `METADATA`'s `Name`, or the directory's name before its version.
+fn distribution(dist_info: &Path) -> String {
+    let named = std::fs::read_to_string(dist_info.join("METADATA"))
+        .ok()
+        .and_then(|metadata| {
+            metadata
+                .lines()
+                .take_while(|line| !line.is_empty())
+                .find_map(|line| line.strip_prefix("Name:"))
+                .map(|name| name.trim().to_owned())
+        });
+    named.unwrap_or_else(|| {
+        let stem = dist_info
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        stem.split('-').next().unwrap_or_default().to_owned()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,5 +720,80 @@ mod tests {
             base.identities().for_kind(Kind::Triton),
             triton_changed.identities().for_kind(Kind::Triton)
         );
+    }
+
+    /// A sysroot whose compile environment an interrupted sync left: the distribution `pkg`'s
+    /// metadata is in place, and of the files its `RECORD` states, `pkg/kernels.py` is not there
+    /// and its `INSTALLER` is not written. `uv` stands in for uv at the process boundary: a sync
+    /// changes nothing over a distribution whose metadata is in place, as uv's does, and a sync
+    /// that names `pkg` to install again writes its files when `reinstalls` holds.
+    fn interrupted(root: &Path, reinstalls: bool) -> (PathBuf, PathBuf) {
+        let sysroot = root.join("sysroot");
+        let project = sysroot.join(PROJECT);
+        let site_packages = project.join(".venv/lib/python3.12/site-packages");
+        let dist_info = site_packages.join("pkg-1.0.dist-info");
+        std::fs::create_dir_all(&dist_info).unwrap();
+        std::fs::create_dir_all(site_packages.join("pkg")).unwrap();
+        std::fs::write(project.join("uv.lock"), "stand-in lock\n").unwrap();
+        std::fs::write(
+            dist_info.join("METADATA"),
+            "Metadata-Version: 2.4\nName: pkg\n\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dist_info.join("RECORD"),
+            "pkg/__init__.py,sha256=a,5\npkg/kernels.py,sha256=b,7\n\
+             pkg-1.0.dist-info/METADATA,,\npkg-1.0.dist-info/RECORD,,\n",
+        )
+        .unwrap();
+        std::fs::write(site_packages.join("pkg/__init__.py"), "init\n").unwrap();
+
+        let install = if reinstalls {
+            format!(
+                "printf 'kernel\\n' > {kernels}\nprintf 'uv\\n' > {installer}\n",
+                kernels = site_packages.join("pkg/kernels.py").display(),
+                installer = dist_info.join("INSTALLER").display(),
+            )
+        } else {
+            String::new()
+        };
+        let uv = root.join("uv");
+        let script = format!(
+            "#!/bin/sh\nfor argument; do\n    if [ \"$argument\" = --reinstall-package ]; then\n\
+             {install}        exit 0\n    fi\ndone\nexit 0\n"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::write(&uv, script).unwrap();
+            std::fs::set_permissions(&uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        (sysroot, uv)
+    }
+
+    #[test]
+    fn a_distribution_an_interrupted_sync_left_without_its_files_is_installed_again() {
+        let root = tempfile::tempdir().unwrap();
+        let (sysroot, uv) = interrupted(root.path(), true);
+
+        Environment::sync_with(&sysroot, &uv).unwrap();
+
+        let project = sysroot.join(PROJECT);
+        let kernels = project.join(".venv/lib/python3.12/site-packages/pkg/kernels.py");
+        assert_eq!(std::fs::read_to_string(kernels).unwrap(), "kernel\n");
+        let recorded = std::fs::read_to_string(project.join(".venv").join(COMPLETE_LOCK)).unwrap();
+        let lock = std::fs::read(project.join("uv.lock")).unwrap();
+        assert_eq!(recorded, hex(&Sha256::digest(&lock)));
+    }
+
+    #[test]
+    fn an_environment_that_stays_incomplete_records_no_lock_and_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let (sysroot, uv) = interrupted(root.path(), false);
+
+        let error = Environment::sync_with(&sysroot, &uv).unwrap_err();
+
+        assert!(error.to_string().contains("pkg"), "{error}");
+        let record = sysroot.join(PROJECT).join(".venv").join(COMPLETE_LOCK);
+        assert!(!record.exists());
     }
 }

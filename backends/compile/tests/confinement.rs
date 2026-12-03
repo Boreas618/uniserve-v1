@@ -78,7 +78,7 @@ fn tree(root: &Path) -> PathBuf {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    std::fs::write(project.join(".venv/evoserve-synced-lock"), digest).unwrap();
+    std::fs::write(project.join(".venv/evoserve-complete-lock"), digest).unwrap();
 
     let executable = |path: PathBuf, text: &str| {
         use std::os::unix::fs::PermissionsExt as _;
