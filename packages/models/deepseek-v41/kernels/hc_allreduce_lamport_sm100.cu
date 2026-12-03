@@ -176,11 +176,14 @@ bool is_aligned_32(const void* ptr) {
   return (reinterpret_cast<uintptr_t>(ptr) & 31u) == 0u;
 }
 
+// The current device's multiprocessor count, read once per device; `0` when the device or its
+// attribute cannot be read, which the launch refuses: the grids below are sized to keep every
+// CTA co-resident, which only the device's own count guarantees.
 int cached_sm_count() {
   static std::atomic<int> counts[64]{};
   int device = 0;
   if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 64) {
-    return 64;
+    return 0;
   }
   int cached = counts[device].load(std::memory_order_relaxed);
   if (cached > 0) {
@@ -192,7 +195,7 @@ int cached_sm_count() {
     counts[device].store(sms, std::memory_order_relaxed);
     return sms;
   }
-  return 64;
+  return 0;
 }
 
 // Match `cudaSharedmemCarveoutMaxShared` (`228 KiB` SMEM / `28 KiB` L1D on `sm_100a`) across
@@ -4106,6 +4109,10 @@ int32_t launch_impl(evoserve_dsv41_lamport_call* call, cudaStream_t stream) {
   if (call->rows_or_count <= 0) return 0;
 
   const int sms = cached_sm_count();
+  if (sms <= 0) {
+    return fail_msg(call->error, sizeof(call->error),
+                    "dsv41_lamport cannot read the device's multiprocessor count");
+  }
   const int max_co_resident_2 = std::min<int>(kArrivalStride, 2 * sms);
   const int64_t base_op = call->op & kOpMask;
   const int64_t flags64 = call->op & ~kOpMask;

@@ -965,6 +965,9 @@ int refuse(evoserve_all_reduce_argmax_call* call, const char* message) {
   return 1;
 }
 
+// The device's multiprocessor count, read once; `0` when it cannot be read, which the launch
+// refuses: the grid is sized to keep every CTA co-resident, which only the device's own count
+// guarantees.
 int cached_sm_count() {
   static std::atomic<int> cached{0};
   int count = cached.load(std::memory_order_relaxed);
@@ -978,7 +981,7 @@ int cached_sm_count() {
     cached.store(count, std::memory_order_relaxed);
     return count;
   }
-  return 64;
+  return 0;
 }
 
 template <typename T>
@@ -1160,6 +1163,9 @@ int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
   }
 
   const int sm_count = cached_sm_count();
+  if (sm_count <= 0) {
+    return refuse(call, "all_reduce_argmax cannot read the device's multiprocessor count");
+  }
   const int max_ctas = (sm_count < kArrivalStride) ? sm_count : kArrivalStride;
 
   // Choose power-of-two `splits` in `[1, kMaxSplits]` for small batches so all SMs participate

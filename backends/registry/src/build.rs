@@ -38,17 +38,22 @@ pub const BUILD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// The host memory a build leaves free for serving.
 const BUILD_RESERVE: u64 = 8 << 30;
 
-/// The memory limit of a build when the host's available memory cannot be read.
-const BUILD_MEMORY_UNMEASURED: u64 = 8 << 30;
-
 /// The memory limit of one build of a root crate: half of what the host has available beyond
-/// [`BUILD_RESERVE`] when the build starts, as a module and its device slice build at once; a
-/// fixed [`BUILD_MEMORY_UNMEASURED`] when the host's memory cannot be read.
-fn build_memory() -> u64 {
-    match compile::child::available_memory() {
-        Some(available) => (available.saturating_sub(BUILD_RESERVE) / 2).max(1 << 30),
-        None => BUILD_MEMORY_UNMEASURED,
-    }
+/// [`BUILD_RESERVE`] when the build starts, as a module and its device slice build at once.
+///
+/// # Errors
+///
+/// [`Error::Load`] when the host's available memory (`MemAvailable` of `/proc/meminfo`) cannot
+/// be read: no limit then keeps the build within what serving leaves it, so it does not start.
+fn build_memory() -> Result<u64> {
+    let available = compile::child::available_memory().ok_or_else(|| {
+        Error::Load(
+            "the host's available memory (`MemAvailable` of `/proc/meminfo`) cannot be read, \
+             which bounds a build's memory"
+                .to_owned(),
+        )
+    })?;
+    Ok((available.saturating_sub(BUILD_RESERVE) / 2).max(1 << 30))
 }
 
 /// POSIX shell `build.rustc-wrapper` script that remaps each compiled wasm32 crate's own
@@ -341,7 +346,7 @@ fn binary(
     let rustflags = rustflags_config(image);
     let wrapper = rustc_wrapper_config(target)?;
 
-    let mut child = compile::cargo::child(directory, BUILD_TIMEOUT, build_memory())
+    let mut child = compile::cargo::child(directory, BUILD_TIMEOUT, build_memory()?)
         .map_err(|error| Error::Load(format!("building {}: {error}", directory.display())))?
         .current_dir(directory)
         .args(["build", "--release", "--offline", "--quiet"])
