@@ -20,6 +20,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -194,6 +195,8 @@ __device__ __forceinline__ void gemv_bf16_impl(
     int64_t w_stride,
     int64_t out_stride,
     float alpha) {
+    // The weight, a model parameter no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(weight);
     static_assert(kM == 0 || kM == 1 || kM == 4, "kM must be 0, 1, or 4");
     static_assert(
         kRowsPerCta == 1 || kRowsPerCta == 2 || kRowsPerCta == 4,
@@ -425,6 +428,8 @@ __device__ __forceinline__ void gemm_lowm8_bf16_impl(
     int64_t w_stride,
     int64_t out_stride,
     float alpha) {
+    // The weight, a model parameter no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(weight);
     if (m <= 0 || n <= 0 || k <= 0) {
         return;
     }

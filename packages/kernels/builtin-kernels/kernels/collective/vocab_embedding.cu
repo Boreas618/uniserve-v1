@@ -24,6 +24,7 @@
 #include <exception>
 
 #include "vocab_embedding.h"
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -345,6 +346,8 @@ __global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_kernel(
     int64_t table_rows,
     int64_t vocab,
     int32_t tiles_per_row) {
+  // The embedding table is a model parameter, which no kernel of a step writes.
+  EVOSERVE_PDL_CONSTANT(table_ptr);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int64_t row_u4 = kOutBf16 ? (hidden >> 3) : (hidden >> 2);
@@ -469,6 +472,8 @@ __global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_lamport_ker
     int64_t table_rows,
     int64_t vocab,
     int32_t tiles_per_row) {
+  // The embedding table is a model parameter, which no kernel of a step writes.
+  EVOSERVE_PDL_CONSTANT(table_ptr);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int64_t row_u4 = kOutBf16 ? (hidden >> 3) : (hidden >> 2);

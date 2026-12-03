@@ -27,57 +27,25 @@ GRN_SIGNATURE = {
 }
 
 KERNELS = {
-    "evoserve_rms_norm_bf16": (8, RMS_SIGNATURE, ("w",)),
-    "evoserve_gated_residual_norm_plain_w8_bf16": (8, GRN_SIGNATURE, ("next_weight",)),
-    "evoserve_gated_residual_norm_plain_w16_bf16": (16, GRN_SIGNATURE, ("next_weight",)),
-    "evoserve_gated_residual_norm_plain_w32_bf16": (32, GRN_SIGNATURE, ("next_weight",)),
-    "evoserve_gated_residual_norm_plain_w16c2_bf16": (16, GRN_SIGNATURE, ("next_weight",)),
-    "evoserve_gated_residual_norm_branch_w8_bf16": (
-        8,
-        GRN_SIGNATURE,
-        ("next_weight", "post_weight", "gate"),
-    ),
-    "evoserve_gated_residual_norm_branch_w16_bf16": (
-        16,
-        GRN_SIGNATURE,
-        ("next_weight", "post_weight", "gate"),
-    ),
-    "evoserve_gated_residual_norm_branch_w32_bf16": (
-        32,
-        GRN_SIGNATURE,
-        ("next_weight", "post_weight", "gate"),
-    ),
-    "evoserve_gated_residual_norm_branch_w16c2_bf16": (
-        16,
-        GRN_SIGNATURE,
-        ("next_weight", "post_weight", "gate"),
-    ),
-    "evoserve_gated_residual_norm_shared_w8_bf16": (
-        8,
-        GRN_SIGNATURE,
-        ("next_weight", "post_weight", "gate", "shared_weight"),
-    ),
-    "evoserve_gated_residual_norm_shared_w16_bf16": (
-        16,
-        GRN_SIGNATURE,
-        ("next_weight", "post_weight", "gate", "shared_weight"),
-    ),
-    "evoserve_gated_residual_norm_shared_w32_bf16": (
-        32,
-        GRN_SIGNATURE,
-        ("next_weight", "post_weight", "gate", "shared_weight"),
-    ),
-    "evoserve_gated_residual_norm_shared_w16c2_bf16": (
-        16,
-        GRN_SIGNATURE,
-        ("next_weight", "post_weight", "gate", "shared_weight"),
-    ),
+    "evoserve_rms_norm_bf16": (8, RMS_SIGNATURE),
+    "evoserve_gated_residual_norm_plain_w8_bf16": (8, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_plain_w16_bf16": (16, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_plain_w32_bf16": (32, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_plain_w16c2_bf16": (16, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_branch_w8_bf16": (8, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_branch_w16_bf16": (16, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_branch_w32_bf16": (32, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_branch_w16c2_bf16": (16, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_shared_w8_bf16": (8, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_shared_w16_bf16": (16, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_shared_w32_bf16": (32, GRN_SIGNATURE),
+    "evoserve_gated_residual_norm_shared_w16c2_bf16": (16, GRN_SIGNATURE),
 }
 
 
 def compile(request):
     name = str(request.field("KERNEL"))
-    warps, signature, constant = KERNELS[name]
+    warps, signature = KERNELS[name]
     unit = cuda.Unit(
         source=request.package / "rms_norm_cuda.cu",
         standard="c++20",
@@ -91,6 +59,5 @@ def compile(request):
             signature=signature,
             shared=0,
             pdl=True,
-            constant=constant,
         ),
     )

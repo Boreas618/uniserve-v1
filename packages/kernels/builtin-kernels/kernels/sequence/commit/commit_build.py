@@ -71,6 +71,5 @@ def compile(request):
             signature=signature,
             shared=0,
             pdl=True,
-            constant=(),
         ),
     )

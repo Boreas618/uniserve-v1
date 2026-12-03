@@ -38,10 +38,6 @@ ROPE_KV_SIGNATURE = {
     "eps": "fp32",
 }
 
-#: The rope/KV stage's RMSNorm gains, model parameters no kernel of a step
-#: writes, which the stage reads before its dependency wait.
-ROPE_KV_CONSTANT = ("q_weight", "k_weight")
-
 GATED_SCATTER_SIGNATURE = {
     "attended": "*bf16",
     "gate": "*bf16",
@@ -138,8 +134,6 @@ ROPE_KV_WRITE_MULTI_128_SIGNATURE = {
     "eps": "fp32",
 }
 
-ROPE_KV_WRITE_MULTI_CONSTANT = ("k_weights",)
-
 UNSTAGE_SIGNATURE = {
     "attended": "*bf16",
     "queries": "*u32",
@@ -176,20 +170,20 @@ _ROPE_WRITE_MULTI_128_BASES = (
     "bf16w_bf16kv",
 )
 
-#: Each kernel's warps, signature and constant pointer parameters.
+#: Each kernel's warps and signature. The rope/KV stages read their RMSNorm
+#: gains before their dependency wait, which the source declares
+#: (`EVOSERVE_PDL_CONSTANT`).
 KERNELS = {
-    "evoserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE, ROPE_KV_CONSTANT),
-    "evoserve_rope_kv_stage_256_bf16": (1, ROPE_KV_SIGNATURE, ROPE_KV_CONSTANT),
+    "evoserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE),
+    "evoserve_rope_kv_stage_256_bf16": (1, ROPE_KV_SIGNATURE),
     "evoserve_rope_kv_stage_256_w4_bf16": (
         4,
         ROPE_KV_SIGNATURE,
-        ROPE_KV_CONSTANT,
     ),
     **{
         f"evoserve_rope_kv_stage_128_{base}": (
             1,
             ROPE_KV_128_SIGNATURE,
-            ROPE_KV_CONSTANT,
         )
         for base in _ROPE_128_BASES
     },
@@ -197,7 +191,6 @@ KERNELS = {
         f"evoserve_rope_kv_stage_128_{base}_w4": (
             4,
             ROPE_KV_128_SIGNATURE,
-            ROPE_KV_CONSTANT,
         )
         for base in _ROPE_128_BASES
     },
@@ -205,7 +198,6 @@ KERNELS = {
         f"evoserve_rope_kv_stage_128_{base}_v16_w4": (
             4,
             ROPE_KV_128_SIGNATURE,
-            ROPE_KV_CONSTANT,
         )
         for base in _ROPE_128_BASES
     },
@@ -213,7 +205,6 @@ KERNELS = {
         f"evoserve_rope_kv_stage_128_owned_{base}": (
             1,
             ROPE_KV_128_OWNED_SIGNATURE,
-            ROPE_KV_CONSTANT,
         )
         for base in _ROPE_128_BASES
     },
@@ -221,7 +212,6 @@ KERNELS = {
         f"evoserve_rope_kv_stage_128_owned_{base}_w4": (
             4,
             ROPE_KV_128_OWNED_SIGNATURE,
-            ROPE_KV_CONSTANT,
         )
         for base in _ROPE_128_BASES
     },
@@ -229,7 +219,6 @@ KERNELS = {
         f"evoserve_rope_kv_stage_128_owned_{base}_v16_w4": (
             4,
             ROPE_KV_128_OWNED_SIGNATURE,
-            ROPE_KV_CONSTANT,
         )
         for base in _ROPE_128_BASES
     },
@@ -237,7 +226,6 @@ KERNELS = {
         f"evoserve_rope_kv_write_multi_128_{base}": (
             1,
             ROPE_KV_WRITE_MULTI_128_SIGNATURE,
-            ROPE_KV_WRITE_MULTI_CONSTANT,
         )
         for base in _ROPE_WRITE_MULTI_128_BASES
     },
@@ -245,7 +233,6 @@ KERNELS = {
         f"evoserve_rope_kv_write_multi_128_{base}_w4": (
             4,
             ROPE_KV_WRITE_MULTI_128_SIGNATURE,
-            ROPE_KV_WRITE_MULTI_CONSTANT,
         )
         for base in _ROPE_WRITE_MULTI_128_BASES
     },
@@ -253,21 +240,20 @@ KERNELS = {
         f"evoserve_rope_kv_write_multi_128_{base}_v16_w4": (
             4,
             ROPE_KV_WRITE_MULTI_128_SIGNATURE,
-            ROPE_KV_WRITE_MULTI_CONSTANT,
         )
         for base in _ROPE_WRITE_MULTI_128_BASES
     },
-    "evoserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE, ()),
-    "evoserve_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE, ()),
-    "evoserve_unstage_bf16": (1, UNSTAGE_SIGNATURE, ()),
-    "evoserve_unstage_w4_bf16": (4, UNSTAGE_SIGNATURE, ()),
-    "evoserve_unstage_inplace_bf16": (4, UNSTAGE_INPLACE_SIGNATURE, ()),
+    "evoserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE),
+    "evoserve_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE),
+    "evoserve_unstage_bf16": (1, UNSTAGE_SIGNATURE),
+    "evoserve_unstage_w4_bf16": (4, UNSTAGE_SIGNATURE),
+    "evoserve_unstage_inplace_bf16": (4, UNSTAGE_INPLACE_SIGNATURE),
 }
 
 
 def compile(request):
     name = str(request.field("KERNEL"))
-    warps, signature, constant = KERNELS[name]
+    warps, signature = KERNELS[name]
     definitions = {}
     if "ROPE_MODE" in request.fields:
         definitions["EVOSERVE_ROPE_MODE"] = int(request.fields["ROPE_MODE"])
@@ -286,6 +272,5 @@ def compile(request):
             warps=warps,
             signature=signature,
             pdl=True,
-            constant=constant,
         ),
     )

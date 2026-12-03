@@ -43,6 +43,7 @@
 
 #include "lamport.cuh"
 #include "markov_chain.h"
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -216,6 +217,10 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
     int32_t first,
     int32_t depths,
     int32_t vocab) {
+  // The embedding and the head are model parameters, which no kernel of a step writes: the head is
+  // read before the wait and both through the read-only path.
+  EVOSERVE_PDL_CONSTANT(embed);
+  EVOSERVE_PDL_CONSTANT(head);
   extern __shared__ __align__(16) uint8_t smem_raw[];
   auto& s = *reinterpret_cast<Smem<NT>*>(smem_raw);
 

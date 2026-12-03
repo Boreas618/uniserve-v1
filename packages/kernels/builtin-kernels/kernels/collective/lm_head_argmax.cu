@@ -35,6 +35,7 @@
 #include <exception>
 
 #include "lm_head_argmax.h"
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -369,6 +370,8 @@ __global__ void __launch_bounds__(kLocalThreads, 3) evoserve_lm_head_argmax_loca
     int32_t hidden,
     uint32_t rank_base,
     uint32_t vocab) {
+  // The LM head weight, a model parameter: its first tile is read before the dependency wait.
+  EVOSERVE_PDL_CONSTANT(weight);
   __shared__ uint64_t warp_keys[kLocalWarps][8];
   uint64_t cta_best = 0ULL;
   compute_cta_best<kLocalWarps, 1>(
@@ -436,6 +439,8 @@ __global__ void __launch_bounds__(kLamportThreads, 4) evoserve_lm_head_argmax_la
     int32_t hidden,
     uint32_t rank_base,
     uint32_t vocab) {
+  // The LM head weight, a model parameter: its first tile is read before the dependency wait.
+  EVOSERVE_PDL_CONSTANT(weight);
   constexpr int64_t kSlotKeys = static_cast<int64_t>(kLamportSlotBytes / sizeof(uint64_t));
   constexpr int64_t kLaneKeys = kSlotKeys / NRanks;
 

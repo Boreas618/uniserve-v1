@@ -25,6 +25,7 @@
 
 #include <climits>
 #include <cstdint>
+#include "evoserve_pdl.h"
 
 #if !defined(EVOSERVE_EXPERTS) || !defined(EVOSERVE_TOP) || !defined(EVOSERVE_WARPS)
 #error "the kernel's constants define EVOSERVE_EXPERTS, EVOSERVE_TOP and EVOSERVE_WARPS"
@@ -74,6 +75,8 @@ evoserve_topk_sigmoid(const void* scores, int score_kind, int64_t row_stride, in
                       int experts, int top, int renormalize, float scale, int rounded,
                       const float* __restrict__ bias, int32_t* ids, float* weights,
                       const int32_t* map, const int32_t* live, unsigned long long* load) {
+  // The selection bias, a model parameter no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(bias);
   // The iteration count is compiled in: a call of another expert count or a wider top-k would
   // reduce over part of the row or past the picks, so it traps rather than routing wrongly.
   if (experts != EVOSERVE_EXPERTS || top > EVOSERVE_TOP) {

@@ -12,6 +12,8 @@
 #include <math.h>
 #include <stdint.h>
 
+#include "evoserve_pdl.h"
+
 namespace {
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
@@ -283,6 +285,9 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_256_bf16
     int32_t span,
     int32_t centred,
     float eps) {
+    // The gains are model parameters, as the stage it copies declares them.
+    EVOSERVE_PDL_CONSTANT(q_weight);
+    EVOSERVE_PDL_CONSTANT(k_weight);
     (void)kv_heads;
     (void)head_dim;
     rope_kv_stage_256_warp(

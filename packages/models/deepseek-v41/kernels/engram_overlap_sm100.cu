@@ -32,6 +32,7 @@
 #include <cstdio>
 #include <mutex>
 #include <type_traits>
+#include "evoserve_pdl.h"
 
 typedef struct evoserve_engram_overlap_call {
   const void* hashes_ptr;
@@ -253,6 +254,21 @@ __global__ void __launch_bounds__(32) engram_lookup_all_sm100(
     int64_t num_layers,
     int64_t cols,
     int64_t dim) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(t0);
+  EVOSERVE_PDL_CONSTANT(s0);
+  EVOSERVE_PDL_CONSTANT(first0);
+  EVOSERVE_PDL_CONSTANT(t1);
+  EVOSERVE_PDL_CONSTANT(s1);
+  EVOSERVE_PDL_CONSTANT(first1);
+  EVOSERVE_PDL_CONSTANT(t2);
+  EVOSERVE_PDL_CONSTANT(s2);
+  EVOSERVE_PDL_CONSTANT(first2);
+  EVOSERVE_PDL_CONSTANT(t3);
+  EVOSERVE_PDL_CONSTANT(s3);
+  EVOSERVE_PDL_CONSTANT(first3);
+  EVOSERVE_PDL_CONSTANT(dim);
   const int64_t tok = static_cast<int64_t>(blockIdx.x);
   const int64_t col = static_cast<int64_t>(blockIdx.y);
   const int64_t layer = static_cast<int64_t>(blockIdx.z);
@@ -578,6 +594,10 @@ __global__ void __launch_bounds__(224, (BM == 64) ? 2 : 3) engram_wkv_publish_tc
     int64_t layer_slot,
     int64_t ranks) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(depth);
   static_assert(BM == 8 || BM == 16 || BM == 32 || BM == 64, "BM must be 8, 16, 32, or 64");
   static constexpr int STAGES = 3;
   static constexpr int ACC_COLS = (BM < 32) ? 32 : BM;
@@ -957,6 +977,9 @@ __global__ void __launch_bounds__(320, 3) engram_collect_gate_sm100(
     int64_t max_rows,
     int64_t layer_slot,
     float eps) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(q_weight_ptr);
+  EVOSERVE_PDL_CONSTANT(k_weight_ptr);
   static constexpr int DIM = 5120;
   static constexpr int WKV_OUT = (HC + 1) * DIM;
 
