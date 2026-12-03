@@ -276,7 +276,6 @@ impl Store {
         out
     }
 
-    // NAME-PENDING: `Store::cursor`.
     /// A cursor over the rows of `table` that `filter` admits, which reads them a bounded batch
     /// at a time ([`Cursor::fetch`]): over `stats`, the rows of the series the metrics `filter`
     /// names (every metric when empty) hold now, as [`write_stat_row_json`] writes a row; over

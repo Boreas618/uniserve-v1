@@ -26,7 +26,7 @@ pub use egress::{Egress, Unreachable};
 pub use evoserve::abi::{Argument, Level};
 pub use evoserve_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
 pub use instance::{
-    Budget, Entry, Instance, Module, Origin, PROBE, Span, rearm_budget, take_crossings,
+    Budget, Entry, Instance, Module, Origin, PROBE, Span, replenish_budget, take_crossings,
 };
 pub use mount_table::{Lease, MountTable};
 pub use objects::{

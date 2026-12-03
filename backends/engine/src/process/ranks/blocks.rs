@@ -438,7 +438,6 @@ fn names(declared: &[Block]) -> String {
         .join(", ")
 }
 
-// NAME-PENDING: `Partitioning`, `partitionings`.
 /// How a rank partitions the forwards of one function: the axes of the block that computes it,
 /// in the order the block declares them (`Partition::Mesh`), and per axis the collective group
 /// along it with the rank's place in it, `None` for an axis the block does not divide or a

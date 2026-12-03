@@ -53,7 +53,6 @@ impl<I: Interface + ?Sized + Send + 'static> NativeObject for RegisteredObject<I
     }
 }
 
-// NAME-PENDING: Koid
 /// The identity of an object a handle names, apart from the name (Zircon's kernel object id, the
 /// `koid` of `zx_info_handle_basic_t`): every handle that names the object, in the table of any
 /// instance, has the same while the object lives, and no other live object has it. A number
