@@ -25,6 +25,7 @@
 //! message, the next statistics second, or the buffer pool's ring of the queue pair's doorbell.
 
 mod allocator;
+mod chains;
 pub(crate) mod cost;
 mod entry;
 mod group;
@@ -455,6 +456,8 @@ pub struct Scheduler {
     layout_classes: Vec<runtime::Class>,
     /// The positions of a block of the appended contexts.
     block_size: usize,
+    /// The chain values of the waiting requests' prompts, hashed beside this thread.
+    chains: chains::Chains,
 
     /// This scheduler's end of its queue pair with the buffer pool.
     pair: Pair,
@@ -789,6 +792,7 @@ impl Scheduler {
             pending_carriers: HashSet::new(),
             layout_classes: layout.classes.clone(),
             block_size,
+            chains: chains::Chains::new(),
             pair: Pair::new(queue, arena_groups, shapes),
             seen: Signals::default(),
             allocator,

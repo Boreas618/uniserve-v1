@@ -55,6 +55,7 @@ fn arrive_with(s: &mut Serving, request: RequestId, inputs: Vec<Placeholder>) ->
         no_write: false,
         continues: false,
         import: None,
+        chain: None,
     }));
     settled(s)
 }

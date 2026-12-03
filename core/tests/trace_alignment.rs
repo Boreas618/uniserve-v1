@@ -3524,6 +3524,7 @@ impl ContextsDriver {
                 salt: Vec::new(),
                 skip_reading_prefix_cache: false,
                 no_write: false,
+                chain: None,
             });
             assert_eq!(
                 drain(&mut machine),
@@ -4186,6 +4187,7 @@ fn export_contexts_traces() {
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
         no_write: false,
+        chain: None,
     });
     assert_eq!(text.admit(1), 2);
     text.accept(CtxInput::Forget { request: 0 });
@@ -4571,6 +4573,7 @@ fn export_contexts_traces() {
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
         no_write: false,
+        chain: None,
     });
     assert_eq!(mtp.admit(0), 2);
     write_jsonl("context-layer", "pos_mtp_ahead_after", &mtp.lines);
@@ -4866,6 +4869,7 @@ fn shared_harness_replay_and_mutation_across_core_machines() {
             salt: Vec::new(),
             skip_reading_prefix_cache: false,
             no_write: false,
+            chain: None,
         },
         CtxInput::Admit { request: 0 },
         CtxInput::Pick {
@@ -4969,6 +4973,7 @@ fn serve_mixed_load(seed: u64) -> Vec<String> {
                 no_write: false,
                 continues: false,
                 import: None,
+                chain: None,
             }));
             next_id += 1;
         }
