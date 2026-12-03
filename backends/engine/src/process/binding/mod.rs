@@ -322,13 +322,23 @@ pub(crate) struct Replacement {
     loaded: bool,
 }
 
-pub(crate) use crate::memory::room::{Room, UpdateRoom};
+pub(crate) use crate::memory::room::{ProcessUse, Room, UpdateRoom};
 
 /// What one rank's process holds in its GPU's quota beside its pools and the Storage Server's
-/// storages, as `Item::Process`.
+/// storages, as `Item::Process`. The process's first rank on a device holds the device's figures
+/// and its other ranks there none, since NVML states the process whole.
 #[derive(Clone, Copy)]
 struct Reservation {
-    /// The process as measured when the rank started to serve.
+    /// The process as measured when the rank started to serve: the budget within which the
+    /// process keeps unreferenced module images for a re-attach
+    /// ([`WeightBinding::exceeding_reservation`]).
+    warm: u64,
+    /// What `Item::Process` reserves for the process now: the warm figure at first, raised to
+    /// what the process measures once a generation's preparation allocated its storages
+    /// ([`WeightBinding::charge_process`]), and set to what it measures once a commit, rollback
+    /// or discard released the superseded storages ([`WeightBinding::settle_process`]): the GPU's
+    /// quota counts what the process holds on the device through every generation update, and
+    /// a growth it cannot make room for fails the update instead of passing the quota unseen.
     process: u64,
 }
 
@@ -986,7 +996,7 @@ impl WeightBinding {
             let total = rank.device.memory_info()?.total;
             lock(&rank.graphs).set_limit(quota_limit(total, rank.fraction));
             if let Some(reservation) = reserved.get(index) {
-                self.reserve(&rank, reservation)?;
+                self.reserve(&rank, reservation.process)?;
             }
         }
         Ok(())
@@ -1078,12 +1088,16 @@ impl WeightBinding {
             .ranks
             .iter()
             .zip(measured)
-            .map(|(rank, process)| Reservation {
-                process: if counted.insert(lock(rank).device) {
+            .map(|(rank, process)| {
+                let process = if counted.insert(lock(rank).device) {
                     process
                 } else {
                     0
-                },
+                };
+                Reservation {
+                    warm: process,
+                    process,
+                }
             })
             .collect();
         for (rank, reservation) in self.ranks.iter().zip(&reservations) {
@@ -1096,7 +1110,7 @@ impl WeightBinding {
                 update_reserve = rank.update_reserve,
                 "the serving rank reserves its process's device storage"
             );
-            self.reserve(&rank, reservation)?;
+            self.reserve(&rank, reservation.process)?;
         }
 
         *reserved = reservations;
@@ -1110,42 +1124,178 @@ impl WeightBinding {
         self.ranks
             .iter()
             .zip(reserved.iter())
-            .map(|(rank, reservation)| (lock(rank).device, reservation.process))
+            .map(|(rank, reservation)| (lock(rank).device, reservation.warm))
             .collect()
     }
 
-    /// Each device on which this process now holds more beside its pools and the Storage
-    /// Server's storages than its ranks reserved there as their warm process
-    /// ([`Self::reserve_serving`]), with the bytes it holds and the bytes reserved: device memory
-    /// the GPU's quota does not count, which the process grew into after its ranks reserved, such
-    /// as kernel modules a generation loaded. Measured as the reservation was ([`measure`]), so
-    /// the caller measures at a quiescent batch boundary once deferred releases are flushed. None
-    /// before the ranks reserved, when no reservation states a budget.
+    /// The index of the first of this process's ranks on each of their devices: the rank whose
+    /// reservation holds the process's figures there ([`Reservation`]).
+    fn first_ranks(&self) -> BTreeMap<DeviceId, usize> {
+        let mut first = BTreeMap::new();
+        for (index, rank) in self.ranks.iter().enumerate() {
+            first.entry(lock(rank).device).or_insert(index);
+        }
+        first
+    }
+
+    /// The process measured on each device of its ranks ([`measure`]), with the device's
+    /// reservation; none before the ranks reserved. Measured on the calling thread, so the
+    /// caller measures once the storages it accounts for are allocated or released.
     ///
     /// # Errors
     ///
     /// When NVML cannot state the process's storage on a device.
-    pub(crate) fn exceeding_reservation(&self) -> Result<Vec<(DeviceId, u64, u64)>> {
-        // The reservation of a device is its first rank's figure: the others reserve none there.
-        let mut reserved: BTreeMap<DeviceId, u64> = BTreeMap::new();
-        for (device, process) in self.warm_processes() {
-            *reserved.entry(device).or_default() += process;
-        }
+    fn measure_reserved(&self) -> Result<Vec<(DeviceId, Reservation, u64)>> {
+        let reserved: Vec<(DeviceId, Reservation)> = {
+            let reservations = lock(&self.reserved);
+            self.first_ranks()
+                .into_iter()
+                .filter_map(|(device, index)| Some((device, *reservations.get(index)?)))
+                .collect()
+        };
         if reserved.is_empty() {
             return Ok(Vec::new());
         }
 
         let nvml = Nvml::init()?;
         let devices = self.device_pools();
-        let mut exceeding = Vec::new();
-        for (device, reservation) in reserved {
-            let (pools, unattributed) = devices.get(&device).cloned().unwrap_or_default();
-            let process = measure(&nvml, device, &pools, unattributed)?;
-            if process > reservation {
-                exceeding.push((device, process, reservation));
+        reserved
+            .into_iter()
+            .map(|(device, reservation)| {
+                let (pools, unattributed) = devices.get(&device).cloned().unwrap_or_default();
+                let process = measure(&nvml, device, &pools, unattributed)?;
+                Ok((device, reservation, process))
+            })
+            .collect()
+    }
+
+    /// Each device on which this process now holds more beside its pools and the Storage
+    /// Server's storages than its ranks reserved there as their warm process
+    /// ([`Self::reserve_serving`]), with the bytes it holds and the warm figure. The warm figure
+    /// is the budget for unreferenced module images a generation left: the process keeps them
+    /// for a re-attach only within it, and their bytes are charged in the GPU's quota with the
+    /// rest of the process ([`Self::settle_process`]). Measured as the reservation was
+    /// ([`measure`]), so the caller measures at a quiescent batch boundary once deferred releases
+    /// are flushed. None before the ranks reserved, when no reservation states a budget.
+    ///
+    /// # Errors
+    ///
+    /// When NVML cannot state the process's storage on a device.
+    pub(crate) fn exceeding_reservation(&self) -> Result<Vec<(DeviceId, u64, u64)>> {
+        Ok(self
+            .measure_reserved()?
+            .into_iter()
+            .filter(|(_, reservation, process)| *process > reservation.warm)
+            .map(|(device, reservation, process)| (device, process, reservation.warm))
+            .collect())
+    }
+
+    /// What the process holds on each GPU of its ranks, this process's then every peer's,
+    /// beside what its `Item::Process` reservation charges there now ([`ProcessUse`]): what a
+    /// generation's preparation measures once it allocated its storages, before it reports the
+    /// generation prepared (`crate::process::operations::charge_process`). None for a process
+    /// whose ranks have not reserved, which its first reservation measures whole.
+    ///
+    /// # Errors
+    ///
+    /// When NVML or the driver cannot state a device's figures, here or on a peer's host.
+    pub(crate) fn process_use(&self) -> Result<Vec<ProcessUse>> {
+        let responses = self.ask_peers(None, || DataOperation::ProcessUse)?;
+        let here = self.process_use_here();
+        let peers = collect_replies(responses, |reply| match reply {
+            OperatedReply::ProcessUse(uses) => Ok(uses),
+            other => Err(other),
+        });
+        let (mut uses, peers) = both(here, peers)?;
+        uses.extend(peers.into_iter().flatten());
+        Ok(uses)
+    }
+
+    /// [`Self::process_use`] of this process's ranks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::process_use`].
+    fn process_use_here(&self) -> Result<Vec<ProcessUse>> {
+        self.measure_reserved()?
+            .into_iter()
+            .map(|(device, reservation, measured)| {
+                Ok(ProcessUse {
+                    gpu: device.uuid()?.0,
+                    measured,
+                    charged: reservation.process,
+                })
+            })
+            .collect()
+    }
+
+    /// Reserves, on each GPU `processes` names by its identity, the bytes it states as the
+    /// `Item::Process` of the process whose ranks run there, this process's then every peer's.
+    /// An epoch's ranks on one GPU are threads of one process, so the GPU names the process.
+    /// The caller made the room a raise needs first (`crate::process::operations::make_room`).
+    ///
+    /// # Errors
+    ///
+    /// The quota's refusal of a reservation, or a device that cannot be read, here or on a peer's
+    /// host; the reservations made before it stand.
+    pub(crate) fn charge_process(&self, processes: &BTreeMap<[u8; 16], u64>) -> Result<()> {
+        let responses = self.ask_peers(None, || DataOperation::ChargeProcess {
+            processes: processes.clone(),
+        })?;
+        let here = self.charge_here(processes);
+        both(here, expect_unit(responses))?;
+        Ok(())
+    }
+
+    /// [`Self::charge_process`] of this process's ranks.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::charge_process`].
+    fn charge_here(&self, processes: &BTreeMap<[u8; 16], u64>) -> Result<()> {
+        let mut reserved = lock(&self.reserved);
+        for (device, index) in self.first_ranks() {
+            let Some(reservation) = reserved.get_mut(index) else {
+                continue;
+            };
+            let Some(&process) = processes.get(&device.uuid()?.0) else {
+                continue;
+            };
+            if process == reservation.process {
+                continue;
             }
+
+            tracing::info!(
+                device = device.0,
+                process,
+                charged = reservation.process,
+                warm = reservation.warm,
+                "the process's reservation in the GPU's quota follows what it measures"
+            );
+            self.reserve(&lock(&self.ranks[index]), process)?;
+            reservation.process = process;
         }
-        Ok(exceeding)
+        Ok(())
+    }
+
+    /// Sets this process's `Item::Process` on each device of its ranks to what it measures now:
+    /// at a quiescent batch boundary after a generation's commit, rollback or discard, once the
+    /// superseded generation's releases are flushed (`generation::reclaim_local`, which every
+    /// process of the epoch runs on its own ranks). The reservation falls by what those releases
+    /// freed, and the KV cache grows into the quota it gives back once the update ended. A
+    /// process that measures more than it reserved (storage it allocated after the generation's
+    /// preparation charged it) asks the quota for that, which refuses it past the limit.
+    ///
+    /// # Errors
+    ///
+    /// When NVML cannot state the process's storage, or the quota refuses the figure.
+    pub(crate) fn settle_process(&self) -> Result<()> {
+        let processes: BTreeMap<[u8; 16], u64> = self
+            .process_use_here()?
+            .into_iter()
+            .map(|process| (process.gpu, process.measured))
+            .collect();
+        self.charge_here(&processes)
     }
 
     /// States, at the end of an update (`ended`, which names it), the GPU's ledger beside the
@@ -1211,16 +1361,15 @@ impl WeightBinding {
         }
     }
 
-    /// States `reservation` as `rank`'s process in its GPU's quota.
-    fn reserve(&self, rank: &Rank, reservation: &Reservation) -> Result<()> {
+    /// States `process` bytes as `rank`'s process (`Item::Process`) in its GPU's quota.
+    fn reserve(&self, rank: &Rank, process: u64) -> Result<()> {
         let total = rank.device.memory_info()?.total;
-        let bytes = reservation.process;
 
         rank.client.reserve(
             rank.device,
             total,
             quota_limit(total, rank.fraction),
-            vec![(Item::Process, bytes)],
+            vec![(Item::Process, process)],
         )?;
         Ok(())
     }
@@ -1663,6 +1812,10 @@ impl WeightBinding {
             Op::SuspendGraphs => service::msgpack::encode(&self.suspend_graphs()?),
             Op::RestoreGraphs => service::msgpack::encode(&self.restore_graphs()?),
             Op::ReserveServing => service::msgpack::encode(&self.reserve_serving()?),
+            Op::ProcessUse => service::msgpack::encode(&self.process_use_here()?),
+            Op::ChargeProcess { processes } => {
+                service::msgpack::encode(&self.charge_here(&processes)?)
+            }
             Op::InstantiateGraphs => service::msgpack::encode(&self.instantiate_graphs()?),
             Op::CommitExperts { order } => service::msgpack::encode(&self.commit_experts(&order)?),
             Op::ServingOrder => {

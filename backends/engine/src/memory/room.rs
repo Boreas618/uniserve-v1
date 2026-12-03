@@ -94,6 +94,28 @@ impl UpdateRoom {
     }
 }
 
+/// What one process holds on one GPU beside its pools and the Storage Server's storages, beside
+/// what its `Item::Process` reservation charges for it in the GPU's quota now
+/// (`crate::process::binding::WeightBinding::process_use`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProcessUse {
+    /// The identity of the GPU.
+    pub gpu: [u8; 16],
+    /// The process's bytes on the GPU as NVML states them, its pools and the Storage Server's
+    /// storages taken out (`crate::process::binding::measure`).
+    pub measured: u64,
+    /// The bytes the process's reservation charges in the GPU's quota now.
+    pub charged: u64,
+}
+
+impl ProcessUse {
+    /// The bytes the process holds past what its reservation charges: the room the GPU's quota
+    /// must make before the reservation is raised to the measured figure. Zero within it.
+    pub(crate) fn growth(&self) -> u64 {
+        self.measured.saturating_sub(self.charged)
+    }
+}
+
 impl Room {
     /// The room of a device whose deployment's quota is `quota` and which has `free` bytes free,
     /// for a rank of `epoch`: what the quota leaves, what the device has free, and what other
