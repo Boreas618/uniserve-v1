@@ -290,6 +290,7 @@ fn a_calibration_of_an_earlier_format_is_measured_again() {
         crate::server::NODE,
         &settings,
         None,
+        None,
     )
     .unwrap();
     let measured = Calibration::read(&path).unwrap();
@@ -314,6 +315,7 @@ fn a_calibration_of_an_earlier_format_is_measured_again() {
         crate::server::helper(),
         crate::server::NODE,
         &settings,
+        None,
         None,
     )
     .unwrap();

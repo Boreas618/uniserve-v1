@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 
 use crate::timer::Timer;
 
-use ::storage::protocol::{Child, ChildListing, ContextBytes};
+use ::storage::protocol::{Child, ChildListing};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::time::Timespec;
 use serde::{Deserialize, Serialize};
@@ -375,31 +375,38 @@ pub struct Children {
 }
 
 impl Children {
-    /// The children of a server serving the node `node` with `settings`, run from `program`: the connector the
-    /// settings state, and the Transfer Server, the server's allocator of device storage, which
-    /// copies by the host's calibration: the record the settings name, measured again first when
-    /// it is stale ([`crate::transfer::Calibration::current`]), else the host's own record at
-    /// `host_record` ([`crate::transfer::Calibration::host_record`]), measured first when absent
-    /// or stale and the host's GPUs are idle ([`crate::transfer::Calibration::host`]); without
-    /// either it copies at stated conservative costs ([`crate::transfer::Calibration::untimed`]).
+    /// The children of a server serving the node `node` with `settings`, run from `program`: the
+    /// connector the settings state, and the Transfer Server, the server's allocator of device
+    /// storage, which copies by the host's calibration: the record the settings name, measured
+    /// again first when it is stale ([`crate::transfer::Calibration::current`]), else
+    /// `running`, the calibration the previous image's Transfer Server copied by (a server that
+    /// goes on after the daemon's exec), when it times every path from other hosts the settings'
+    /// deployment copies over ([`crate::transfer::Calibration::required`]), else the host's own
+    /// at `host_record`, measured first when absent or stale, with bounded copies while the
+    /// host's GPUs are busy ([`crate::transfer::Calibration::host`]). Every calibration times
+    /// the paths from other hosts the deployment copies over.
     ///
     /// # Errors
     ///
-    /// Fails when the calibration the settings name cannot be read or does not hold together,
-    /// or is of an earlier format and cannot be measured again.
+    /// Fails when the calibration cannot be read, does not hold together, or cannot be
+    /// measured: a server never copies by a cost it did not measure.
     pub fn of(
         program: Program,
         node: &str,
         settings: &::storage::Settings,
         host_record: Option<&Path>,
+        running: Option<crate::transfer::Calibration>,
     ) -> Result<Self, crate::Error> {
         let chunk = settings.server.transfer_chunk();
-        let calibration = match settings.server.transfer_calibration.as_deref() {
-            Some(path) => Some(crate::transfer::Calibration::current(
-                path, &program, chunk,
-            )?),
-            None => host_record
-                .and_then(|path| crate::transfer::Calibration::host(path, &program, chunk)),
+        let required = crate::transfer::Calibration::required(&settings.server);
+        let calibration = match (settings.server.transfer_calibration.as_deref(), running) {
+            (Some(path), _) => {
+                crate::transfer::Calibration::current(path, &program, chunk, &required)?
+            }
+            (None, Some(running)) if running.times(&required) => running,
+            (None, _) => {
+                crate::transfer::Calibration::host(host_record, &program, chunk, &required)?
+            }
         };
         Ok(Self {
             program,
@@ -530,26 +537,10 @@ impl Process {
         }
     }
 
-    /// Starts the Transfer Server again with `contexts`, the device storage its CUDA context
-    /// takes on each GPU as the running one measured it, when it runs by no calibration and was
-    /// given none: the server measures each GPU's context once.
-    pub(super) fn contexts_measured(&mut self, contexts: &[ContextBytes]) {
-        if let Some(Launch::Transfer(options)) = &mut self.launch
-            && options.calibration.is_none()
-            && options.contexts.is_none()
-            && !contexts.is_empty()
-        {
-            options.contexts = Some(contexts.to_vec());
-        }
-    }
-
-    /// The device storage of the Transfer Server's CUDA context on each GPU, as the server's
-    /// first Transfer Server measured it, for a Transfer Server that runs by no calibration.
-    pub(super) fn measured_contexts(&self) -> Option<&[ContextBytes]> {
+    /// The calibration the Transfer Server copies by, for a supervisor that runs one.
+    pub(super) fn calibration(&self) -> Option<&crate::transfer::Calibration> {
         match &self.launch {
-            Some(Launch::Transfer(options)) if options.calibration.is_none() => {
-                options.contexts.as_deref()
-            }
+            Some(Launch::Transfer(options)) => Some(&options.calibration),
             _ => None,
         }
     }

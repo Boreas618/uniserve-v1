@@ -222,8 +222,11 @@ use crate::runtime::{Open, Opened};
 /// reports, and a listing states, what each end of the host sustains over all of its links at once
 /// ([`EndBandwidth`], [`TransferListing::ends`]), which bounds a copy manifest's copies besides
 /// each link's bandwidth, and the fixed cost of one task the server timed
-/// ([`TransferListing::task_ns`]). Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 46);
+/// ([`TransferListing::task_ns`]). In version 47 the Transfer Server reports, and a listing states,
+/// the rate of READs from another host into each end of the host its calibration timed
+/// ([`ReadBandwidth`], [`TransferListing::reads`]), at which a copy manifest copies weights from
+/// another host's GPUs. Version 39 is the oldest spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 47);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -491,12 +494,15 @@ pub enum Request {
     /// states them: once after it connected, for every link within its host,
     /// and again for a link from another host once a task first copies over
     /// it. With the links within its host it reports what each end of its host sustains over
-    /// all of its links at once (`ends`, from version 46). The server keeps the latest report
-    /// of each link, each end and each GPU.
+    /// all of its links at once (`ends`, from version 46) and the rate of READs from another
+    /// host into each end its calibration timed (`reads`, from version 47). The server keeps
+    /// the latest report of each link, each end and each GPU.
     Measured {
         links: Vec<LinkBandwidth>,
         #[serde(default)]
         ends: Vec<EndBandwidth>,
+        #[serde(default)]
+        reads: Vec<ReadBandwidth>,
         contexts: Vec<ContextBytes>,
     },
     /// From the Transfer Server: task `task` copied `bytes` so far, and
