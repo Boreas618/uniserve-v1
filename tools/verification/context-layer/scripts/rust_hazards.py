@@ -54,7 +54,9 @@ if str(VERIF_DIR) not in sys.path:
     sys.path.insert(0, str(VERIF_DIR))
 import tool_paths  # noqa: E402
 
-shared_hazards = tool_paths.load_module("_ctx_haz_shared", VERIF_DIR / "rust_hazards.py")
+shared_hazards = tool_paths.load_module(
+    "_ctx_haz_shared", VERIF_DIR / "rust_hazards.py"
+)
 tlc_drive = tool_paths.load_module("_ctx_haz_tlc_drive", HERE / "tlc_drive.py")
 
 Mutation = shared_hazards.Mutation
@@ -171,11 +173,11 @@ HAZARDS: tuple[Hazard, ...] = (
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_tier.rs",
                 old=(
-                    '        if self.group_holds(g, &digest) {\n'
+                    "        if self.group_holds(g, &digest) {\n"
                     '            self.emit(Output::Rejected { reason: "reclaim: block held" });'
                 ),
                 new=(
-                    '        if false && self.group_holds(g, &digest) {\n'
+                    "        if false && self.group_holds(g, &digest) {\n"
                     '            self.emit(Output::Rejected { reason: "reclaim: block held" });'
                 ),
             ),
@@ -643,7 +645,9 @@ def build(
 
     harness_rs = tmp / "harness.rs"
     harness_rs.write_text(HARNESS_RS)
-    res = shared_hazards.compile_core_bin(harness_rs, tmp / "harness", lib, deps_tuple)
+    res = shared_hazards.compile_core_bin(
+        harness_rs, tmp / "harness", lib, deps_tuple
+    )
     if res.returncode != 0:
         return src / "lib.rs", f"harness compile failed:\n{res.stderr[-1500:]}"
     return src / "lib.rs", None
