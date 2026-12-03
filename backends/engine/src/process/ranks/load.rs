@@ -1172,7 +1172,9 @@ fn load_rank(
                 &experts,
                 (device, &kernels),
             )?;
-            store
+            // The order is what the sandbox gives back once a candidate of another model replaces
+            // this one (`process::shadow`).
+            let weights = store
                 .finish()
                 .context("recording the shadow rank's own weights")?;
 
@@ -1183,7 +1185,7 @@ fn load_rank(
                 model_runner,
                 client: Some(client),
                 store: Some(store),
-                weights: Vec::new(),
+                weights,
                 pool: None,
                 streams: Vec::new(),
                 keys,
