@@ -193,6 +193,11 @@ pub struct SpecPoolState {
     /// (`Region::memory`). A run of any other region lies in the memory of the group that holds
     /// it ([`spec_lies_in`]).
     pub region_memory: Map<u8, u8>,
+    /// Unit -> the region the block it names lies in. A block lies in the region of the unit that
+    /// names it, except a paged block: its pages lie in its arena and are not units, so it is
+    /// named by a unit of a run a crossing gave it, and lies in its arena. A block's device-cache
+    /// pair and the memory a pin of it must be valid in are by this region.
+    pub unit_region: Map<SpecUnit, u8>,
     /// Group -> host parts (`GroupParts`).
     pub group_parts: Map<SpecGroup, Set<u8>>,
     /// Owner -> epoch mapping (`OwnerEpoch`).
@@ -365,7 +370,7 @@ pub open spec fn spec_p1_isolation(s: SpecPoolState) -> bool {
 }
 
 /// P2 (Integrity): A committed/cached block is valid & immutable (never private, unique key,
-/// pins always point to cached blocks valid in the memory the pinned run lies in); deferred
+/// pins always point to cached blocks valid in the memory the pinned block lies in); deferred
 /// work holds its units until due.
 pub open spec fn spec_p2_integrity(s: SpecPoolState) -> bool {
     &&& forall|k1: Key, r1: u8, k2: Key, r2: u8|
@@ -381,7 +386,7 @@ pub open spec fn spec_p2_integrity(s: SpecPoolState) -> bool {
     &&& forall|k: Key, r: u8|
         #[trigger] s.cache.dom().contains((k, r)) ==> {
             let u = s.cache[(k, r)];
-            &&& u.0 == r
+            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
             &&& s.held.contains(u)
             &&& !s.free.contains(u)
             &&& !spec_is_private_table(s, u)
@@ -403,10 +408,10 @@ pub open spec fn spec_p2_integrity(s: SpecPoolState) -> bool {
                 &&& spec_is_cached(s, u)
                 &&& s.ogroup.dom().contains(o)
                 &&& s.group_memory.dom().contains(s.ogroup[o])
-                // The unit's region is `u.0`: a run of a region that lies in one memory is
-                // valid there, whichever group pins it.
+                // The pinned block lies in `unit_region[u]`: a block of a region that lies in one
+                // memory is valid there, whichever group pins it.
                 &&& s.valid.dom().contains(u)
-                &&& s.valid[u].contains(spec_lies_in(s, u.0, s.group_memory[s.ogroup[o]]))
+                &&& s.valid[u].contains(spec_lies_in(s, s.unit_region[u], s.group_memory[s.ogroup[o]]))
             }
             _ => true,
         }
@@ -593,7 +598,7 @@ pub open spec fn spec_inv(s: SpecPoolState) -> bool {
                 &&& s.ogroup.dom().contains(o)
                 &&& s.group_memory.dom().contains(s.ogroup[o])
                 &&& s.valid.dom().contains(u)
-                &&& s.valid[u].contains(spec_lies_in(s, u.0, s.group_memory[s.ogroup[o]]))
+                &&& s.valid[u].contains(spec_lies_in(s, s.unit_region[u], s.group_memory[s.ogroup[o]]))
                 &&& exists|k: Key, r: u8|
                     #[trigger] s.cache.dom().contains((k, r)) && s.cache[(k, r)] == u
                     && s.role.dom().contains(u) && s.role[u] == SpecRole::Shared(k)
@@ -603,7 +608,7 @@ pub open spec fn spec_inv(s: SpecPoolState) -> bool {
     // Cache entries match role, region, and validity
     &&& forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) ==> {
         let u = s.cache[(k, r)];
-        &&& u.0 == r
+        &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
         &&& s.held.contains(u)
         &&& s.role.dom().contains(u) && s.role[u] == SpecRole::Shared(k)
         &&& s.valid.dom().contains(u) && !s.valid[u].is_empty()
@@ -672,6 +677,7 @@ pub open spec fn spec_metadata_unchanged(pre: SpecPoolState, post: SpecPoolState
     &&& post.region_memory == pre.region_memory
     &&& post.group_parts == pre.group_parts
     &&& post.owner_epoch == pre.owner_epoch
+    &&& post.unit_region == pre.unit_region
 }
 
 /// `Attach(o, g)`: takes a free slot row `slot` for a new owner `o` in group `g`.
@@ -757,7 +763,7 @@ pub open spec fn spec_allocate(
 }
 
 /// `Pin(o, class, pos, k, r)`: pins a visible cached device copy in owner `o`'s table, valid in
-/// the memory its run lies in for `o`'s group.
+/// the memory its region `r` lies in for `o`'s group.
 pub open spec fn spec_pin(
     pre: SpecPoolState,
     post: SpecPoolState,
@@ -775,7 +781,7 @@ pub open spec fn spec_pin(
     &&& {
         let u = pre.cache[(k, r)];
         &&& pre.valid.dom().contains(u)
-        &&& pre.valid[u].contains(spec_lies_in(pre, u.0, pre.group_memory[pre.ogroup[o]]))
+        &&& pre.valid[u].contains(spec_lies_in(pre, r, pre.group_memory[pre.ogroup[o]]))
         &&& (!pre.vis_d.dom().contains((k, r)) || spec_visible(pre.vis_d[(k, r)], pre.owner_epoch[o]))
         &&& post.table =~= pre.table.insert((o, class, pos), SpecTableEntry::Shared(u))
     }
@@ -2221,7 +2227,7 @@ pub proof fn lemma_spec_inv_implies_safety(s: SpecPoolState)
     assert(spec_p2_integrity(s)) by {
         assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
             let u = s.cache[(k, r)];
-            &&& u.0 == r
+            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
             &&& s.held.contains(u)
             &&& !s.free.contains(u)
             &&& !spec_is_private_table(s, u)
@@ -2376,7 +2382,7 @@ proof fn lemma_pin_preserves_inv(
                     assert(pre.role[target] == SpecRole::Shared(k));
                     assert(pre.role[u] == SpecRole::Shared(kk));
                     assert(kk == k);
-                    assert(u.0 == reg && u.0 == rr);
+                    assert(pre.unit_region[u] == reg && pre.unit_region[u] == rr);
                     assert(rr == reg);
                     assert(spec_visible(pre.vis_d[(k, reg)], pre.owner_epoch[o]));
                 }
@@ -2595,7 +2601,7 @@ proof fn lemma_store_preserves_inv(
                     assert(pre.role[d] == SpecRole::Shared(k));
                     assert(pre.role[post.cache[(kk, rr)]] == SpecRole::Shared(kk));
                     assert(kk == k);
-                    assert(d.0 == reg && post.cache[(kk, rr)].0 == rr);
+                    assert(pre.unit_region[d] == reg && pre.unit_region[post.cache[(kk, rr)]] == rr);
                     assert(rr == reg);
                 }
             };

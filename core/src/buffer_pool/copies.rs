@@ -197,6 +197,14 @@ impl BufferPool {
                 _ => true,
             },
             super::copy_list_fill_disjoint(copies@),
+            // Every load fill has no deadline and the task's session sees the block it fills (P5).
+            forall|ci: int| 0 <= ci < copies@.len() && super::is_load_fill(#[trigger] copies@[ci])
+                ==> copies@[ci].deadline.is_none() && super::block_seen_map(
+                    old(self).cache.map_view(),
+                    old(self).sessions.map_view(),
+                    copies@[ci].write,
+                    task.0.0,
+                ),
             forall|i: int, k: (QueueId, RequestId), j: int|
                 #![trigger copies@[i], old(self).copies.map_view()[k]@[j]]
                 0 <= i < copies@.len()
@@ -379,6 +387,7 @@ impl BufferPool {
             forall|b: BlockId| #[trigger] held_at(old(self).ghost_commit@, b) + copy_refs(copy, b)
                 <= held_at(old(self).ghost_held@, b),
         ensures
+            forall|b: BlockId| #[trigger] super::device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
             final(self).inv(),
@@ -414,6 +423,10 @@ impl BufferPool {
                     == seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(b))
             },
     {
+        proof {
+            // The cache so far keeps every copy it had.
+            super::lemma_kept_refl(self.cache.map_view());
+        }
         if self.live(client, &copy) {
             self.disown_block(copy.write);
         }
@@ -457,6 +470,7 @@ impl BufferPool {
                 self.sessions == old(self).sessions,
                 self.imports == old(self).imports,
                 self.inv(),
+                forall|b: BlockId| #[trigger] super::device_copies_kept(old(self).cache.map_view(), self.cache.map_view(), b),
                 self.ghost_priv@ == target_gp,
                 self.ghost_commit@ == old(self).ghost_commit@,
                 keeps_pending_commits(*old(self), *self),
@@ -508,8 +522,10 @@ impl BufferPool {
             let ghost pre_step_gh = self.ghost_held@;
             let ghost pre_step_blocks = self.blocks@;
             let ghost pre_step_cache = self.cache.vals_spec();
+            let ghost pre_step_map = self.cache.map_view();
             self.reclaim(copy.reads[r]);
             proof {
+                super::lemma_kept_trans_all(old(self).cache.map_view(), pre_step_map, self.cache.map_view());
                 assert(copy.reads@.subrange(0, r + 1).drop_last() =~= copy.reads@.subrange(0, r as int));
                 assert(copy.reads@.subrange(0, r + 1).last() == copy.reads@[r as int]);
                 assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
@@ -545,6 +561,7 @@ impl BufferPool {
         let ghost pre_final_gh = self.ghost_held@;
         let ghost pre_final_blocks = self.blocks@;
         let ghost pre_final_cache = self.cache.vals_spec();
+        let ghost pre_final_map = self.cache.map_view();
         proof {
             assert(copy.reads@.subrange(0, copy.reads@.len() as int) =~= copy.reads@);
             assert(held_at(self.ghost_held@, copy.write) >= 1);
@@ -553,6 +570,7 @@ impl BufferPool {
         }
         self.reclaim(copy.write);
         proof {
+            super::lemma_kept_trans_all(old(self).cache.map_view(), pre_final_map, self.cache.map_view());
             assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b) >= 1 implies {
                 &&& (b as int) < self.blocks@.len()
                 &&& self.blocks@[b as int].is_some()
@@ -1141,6 +1159,8 @@ impl BufferPool {
                                     &&& (fid as int) < self.blocks@.len()
                                     &&& self.blocks@[fid as int].is_some()
                                     &&& seq_sum(self.cache.vals_spec(), f_entry_device_refs(fid)) == 1
+                                    // The loading session sees the device copy it fills (P5).
+                                    &&& super::block_seen_map(self.cache.map_view(), self.sessions.map_view(), fid, client)
                                 }
                                 None => true,
                             }
@@ -1156,6 +1176,9 @@ impl BufferPool {
             },
     {
         let my_maker = self.made_by(client);
+        proof {
+            super::lemma_made_by_visible(self.sessions.map_view(), self.trial.map_view(), client);
+        }
 
         let mut sources: Vec<(Key, BlockId, Option<BlockId>)> = Vec::new();
         let mut skip: Vec<BlockId> = Vec::new();
@@ -1164,6 +1187,7 @@ impl BufferPool {
         while ki < keys.len()
             invariant
                 self.inv(),
+                super::spec_visible_client(self.sessions.map_view(), my_maker, client),
                 0 <= ki <= keys@.len(),
                 forall|s: int|
                     #![trigger sources@[s]]
@@ -1177,6 +1201,8 @@ impl BufferPool {
                                 &&& (fid as int) < self.blocks@.len()
                                 &&& self.blocks@[fid as int].is_some()
                                 &&& seq_sum(self.cache.vals_spec(), f_entry_device_refs(fid)) == 1
+                                // The loading session sees the device copy it fills (P5).
+                                &&& super::block_seen_map(self.cache.map_view(), self.sessions.map_view(), fid, client)
                             }
                             None => true,
                         }
@@ -1240,9 +1266,11 @@ impl BufferPool {
                     0 <= di <= dev_len,
                 ensures
                     match dev_found {
-                        Some((bid, _)) => (bid as int) < self.blocks@.len()
+                        Some((bid, maker)) => (bid as int) < self.blocks@.len()
                             && self.blocks@[bid as int].is_some()
-                            && seq_sum(self.cache.vals_spec(), f_entry_device_refs(bid)) == 1,
+                            && seq_sum(self.cache.vals_spec(), f_entry_device_refs(bid)) == 1
+                            && (super::spec_visible_client(self.sessions.map_view(), maker, client)
+                                ==> super::block_seen_map(self.cache.map_view(), self.sessions.map_view(), bid, client)),
                         None => true,
                     },
                 decreases dev_len - di,
@@ -1277,6 +1305,9 @@ impl BufferPool {
                             bid,
                         ));
                         self.lemma_held_is_live(bid);
+                        if super::spec_visible_client(self.sessions.map_view(), maker, client) {
+                            super::lemma_seen_unique(self.cache, self.sessions.map_view(), cidx as int, di as int, client);
+                        }
                     }
                     dev_found = Some((bid, maker));
                     break;
@@ -1531,6 +1562,18 @@ impl BufferPool {
                 lemma_cached_reads_unowned(*self, copies@);
                 lemma_cached_fills_unowned(*self, copies@);
             }
+            proof {
+                // Each load fill writes a source's device copy, which the loading session sees (P5).
+                assert forall|ci: int| 0 <= ci < copies@.len() && super::is_load_fill(#[trigger] copies@[ci])
+                implies copies@[ci].deadline.is_none() && super::block_seen_map(
+                    self.cache.map_view(),
+                    self.sessions.map_view(),
+                    copies@[ci].write,
+                    client,
+                ) by {
+                    assert(sources@[ci].2 == Some(copies@[ci].write));
+                };
+            }
             self.hold_copies((queue, id), copies);
             self.apply(effects);
             return Ok(None);
@@ -1588,6 +1631,8 @@ impl BufferPool {
                             &&& (fid as int) < old(self).blocks@.len()
                             &&& old(self).blocks@[fid as int].is_some()
                             &&& seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(fid)) == 1
+                            // The loading session sees the device copy it fills (P5).
+                            &&& super::block_seen_map(old(self).cache.map_view(), old(self).sessions.map_view(), fid, queue.0)
                         }
                         None => true,
                     }
@@ -1725,6 +1770,18 @@ impl BufferPool {
             lemma_cached_reads_unowned(*self, copies@);
             lemma_cached_fills_unowned(*self, copies@);
         }
+        proof {
+            // Each load fill writes a source's device copy, which the loading session sees (P5).
+            assert forall|ci: int| 0 <= ci < copies@.len() && super::is_load_fill(#[trigger] copies@[ci])
+            implies copies@[ci].deadline.is_none() && super::block_seen_map(
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                copies@[ci].write,
+                client,
+            ) by {
+                assert(sources@[ci].2 == Some(copies@[ci].write));
+            };
+        }
         self.hold_copies((queue, id), copies);
         Ok(Some(Completion::Copy {
             group,
@@ -1814,10 +1871,12 @@ impl BufferPool {
                     _ => false,
                 }
                 &&& (cp.fill ==> seq_sum(final(self).cache.vals_spec(), f_entry_device_refs(cp.write)) == 1)
+                &&& (cp.fill ==> sources@[c].2 == Some(cp.write))
                 &&& (!cp.fill ==> (cp.write as int) < final(self).blocks@.len()
                     && final(self).blocks@[cp.write as int].is_some()
                     && final(self).blocks@[cp.write as int].unwrap().has_storage_spec())
             },
+            copies@.len() == sources@.len(),
             super::copy_list_fill_disjoint(copies@),
             forall|i: int, k: (QueueId, RequestId), j: int|
                 #![trigger copies@[i], final(self).copies.map_view()[k]@[j]]
@@ -3475,6 +3534,23 @@ impl BufferPool {
                 assert(copies@[k] == orig_copies[j]);
             };
         }
+        proof {
+            // Every load fill of the task's copies writes a device block the task's session sees
+            // (P5): the copies were in flight, and only the copies changed since.
+            assert forall|k: int| 0 <= k < copies@.len() && super::is_load_fill(#[trigger] copies@[k])
+            implies super::block_seen_map(self.cache.map_view(), self.sessions.map_view(), copies@[k].write, client)
+            by {
+                let j = orig_copies.len() - 1 - k;
+                assert(copies@[k] == orig_copies[j]);
+                if old(self).copies.dom_spec().contains((queue, copy)) {
+                    reveal(super::fills_visible_wf);
+                    assert(orig_copies == old(self).copies.map_view()[(queue, copy)]@);
+                    assert(super::is_load_fill(old(self).copies.map_view()[(queue, copy)]@[j]));
+                } else {
+                    assert(orig_copies.len() == 0);
+                }
+            };
+        }
         while copies.len() > 0
             invariant
                 self.inv(),
@@ -3491,6 +3567,8 @@ impl BufferPool {
                     == held_at(old(self).ghost_held@, b) + copy_list_refs(copies@, b),
                 forall|b: BlockId| #[trigger] held_at(self.ghost_priv@, b)
                     == held_at(old(self).ghost_priv@, b) + copy_list_priv_write_refs(copies@, b),
+                forall|k: int| 0 <= k < copies@.len() && super::is_load_fill(#[trigger] copies@[k])
+                    ==> super::block_seen_map(self.cache.map_view(), self.sessions.map_view(), copies@[k].write, client),
                 forall|k: int| 0 <= k < copies@.len() ==> {
                     let c = #[trigger] copies@[k];
                     &&& (c.fill ==> match c.to {
@@ -3561,6 +3639,11 @@ impl BufferPool {
             let ghost pre_iter_holds = self.holds.vals_spec();
             let ghost pre_iter_copies = self.copies.vals_spec();
             let ghost pre_iter_gc = self.ghost_commit@;
+            let ghost pre_iter_map = self.cache.map_view();
+            proof {
+                assert(pre_copies[pre_copies.len() - 1] == cp);
+                super::lemma_kept_refl(pre_iter_map);
+            }
             if ok {
                 let (comp, is_dup) = self.finish_one_copy(client, &cp, duplicate);
                 completion = comp;
@@ -3569,6 +3652,7 @@ impl BufferPool {
             let ghost pre_drop_cache = self.cache.vals_spec();
             let ghost pre_drop_blocks = self.blocks@;
             let ghost pre_drop_gh = self.ghost_held@;
+            let ghost pre_drop_map = self.cache.map_view();
             proof {
                 assert forall|b: BlockId|
                     (if copy_is_priv_write(cp) && b == cp.write {
@@ -3589,6 +3673,28 @@ impl BufferPool {
             }
             self.drop_copy(client, cp);
             proof {
+                // The remaining load fills' blocks keep their device copies (P5).
+                assert forall|k: int| 0 <= k < copies@.len() && super::is_load_fill(#[trigger] copies@[k])
+                implies super::block_seen_map(self.cache.map_view(), self.sessions.map_view(), copies@[k].write, client)
+                by {
+                    let c = copies@[k];
+                    assert(pre_copies[k] == c);
+                    if c.write == cp.write && copy_is_priv_write(cp) {
+                        assert(block_roles_ok_fields(
+                            pre_iter_cache,
+                            pre_iter_owners,
+                            pre_iter_groups,
+                            pre_iter_holds,
+                            pre_iter_copies,
+                            pre_iter_gh,
+                            pre_iter_gp,
+                            pre_iter_gc,
+                            cp.write,
+                        ));
+                    }
+                    super::lemma_kept_trans(pre_iter_map, pre_drop_map, self.cache.map_view(), c.write);
+                    super::lemma_seen_kept(pre_iter_map, self.cache.map_view(), self.sessions.map_view(), c.write, client);
+                };
                 assert forall|k: int| 0 <= k < copies@.len() implies {
                     let c = #[trigger] copies@[k];
                     &&& (c.fill ==> match c.to {
@@ -3683,7 +3789,24 @@ impl BufferPool {
                 _ => true,
             },
             copy_is_priv_write(*cp) ==> held_at(old(self).ghost_priv@, cp.write) == 1,
+            // The session of the loading queue pair sees the device copy a load fills (P5).
+            match cp.to {
+                Target::Owner { key: Some(_), .. } => cp.fill ==> super::block_seen_map(
+                    old(self).cache.map_view(),
+                    old(self).sessions.map_view(),
+                    cp.write,
+                    client,
+                ),
+                _ => true,
+            },
         ensures
+            final(self).sessions == old(self).sessions,
+            // Every device copy stays, except the one the block a private copy wrote may gain (P5).
+            forall|b: BlockId| (b != cp.write || !copy_is_priv_write(*cp)) ==> #[trigger] super::device_copies_kept(
+                old(self).cache.map_view(),
+                final(self).cache.map_view(),
+                b,
+            ),
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
             final(self).ghost_commit@ == old(self).ghost_commit@,
@@ -3715,6 +3838,10 @@ impl BufferPool {
                 })
             },
     {
+        proof {
+            // The cache so far keeps every copy it had.
+            super::lemma_kept_refl(self.cache.map_view());
+        }
         let memory = cp.memory;
         match cp.to {
             Target::Owner {
@@ -3736,8 +3863,16 @@ impl BufferPool {
                 };
                 let ghost mid_blocks = self.blocks@;
                 let ghost mid_cache = self.cache.vals_spec();
+                let ghost mid_map = self.cache.map_view();
                 self.attach_finished_held(client, owner, class, at, held);
                 proof {
+                    assert forall|b: BlockId| (b != cp.write || !copy_is_priv_write(*cp)) implies #[trigger] super::device_copies_kept(
+                        old(self).cache.map_view(),
+                        self.cache.map_view(),
+                        b,
+                    ) by {
+                        super::lemma_kept_trans(old(self).cache.map_view(), mid_map, self.cache.map_view(), b);
+                    };
                     assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b) >= 1 implies {
                         &&& (b as int) < self.blocks@.len()
                         &&& self.blocks@[b as int].is_some()
@@ -3840,9 +3975,13 @@ impl BufferPool {
             match held {
                 Held::Private(b) => held_at(old(self).ghost_priv@, b) >= 1
                     && old(self).blocks@[b as int].unwrap().valid.nonempty_spec(),
-                Held::Shared(b) => seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) == 1,
+                Held::Shared(b) => seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) == 1
+                    // `client`'s session sees the block's device copy (P5).
+                    && super::block_seen_map(old(self).cache.map_view(), old(self).sessions.map_view(), b, client),
             },
         ensures
+            final(self).sessions == old(self).sessions,
+            forall|b: BlockId| #[trigger] super::device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
             final(self).ghost_commit@ == old(self).ghost_commit@,
@@ -3872,6 +4011,10 @@ impl BufferPool {
                     == seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(b))
             },
     {
+        proof {
+            // The cache so far keeps every copy it had.
+            super::lemma_kept_refl(self.cache.map_view());
+        }
         if let Some(oidx) = self.owners_find(client, owner) {
             if (class as usize) < self.owners.val_at(oidx).tables.len() {
                 let ghost pre_owners = self.owners;
@@ -3888,8 +4031,10 @@ impl BufferPool {
                     }
                     let ghost pre_rec_blocks = self.blocks@;
                     let ghost pre_rec_cache = self.cache.vals_spec();
+                    let ghost pre_rec_map = self.cache.map_view();
                     self.reclaim(prev.block_id());
                     proof {
+                        super::lemma_kept_trans_all(old(self).cache.map_view(), pre_rec_map, self.cache.map_view());
                         assert forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b) >= 1 implies {
                             &&& (b as int) < self.blocks@.len()
                             &&& self.blocks@[b as int].is_some()
@@ -3945,7 +4090,15 @@ impl BufferPool {
             copy.fill ==> seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(copy.write)) == 1,
             !copy.fill ==> held_at(old(self).ghost_priv@, copy.write) >= 1
                 && old(self).blocks@[copy.write as int].unwrap().has_storage_spec(),
+            copy.fill ==> super::block_seen_map(
+                old(self).cache.map_view(),
+                old(self).sessions.map_view(),
+                copy.write,
+                client,
+            ),
         ensures
+            forall|b: BlockId| (b != copy.write || copy.fill) ==> #[trigger] super::device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
             final(self).ghost_commit@ == old(self).ghost_commit@,
@@ -3985,6 +4138,13 @@ impl BufferPool {
                 Held::Shared(b) => {
                     &&& b == copy.write
                     &&& seq_sum(final(self).cache.vals_spec(), f_entry_device_refs(b)) == 1
+                    // `client`'s session sees the block's one device copy (P5).
+                    &&& super::block_seen_map(
+                        final(self).cache.map_view(),
+                        final(self).sessions.map_view(),
+                        b,
+                        client,
+                    )
                     &&& (if copy.fill {
                         final(self).ghost_priv@ == old(self).ghost_priv@
                     } else {
@@ -3993,6 +4153,10 @@ impl BufferPool {
                 }
             },
     {
+        proof {
+            // The cache so far keeps every copy it had.
+            super::lemma_kept_refl(self.cache.map_view());
+        }
         let response = if duplicate {
             Completion::Duplicate
         } else {
@@ -4021,6 +4185,10 @@ impl BufferPool {
         self.set_block_valid(copy.write, Validity::In(memory));
         let region = self.block_region(copy.write);
         let maker = self.made_by(client);
+        proof {
+            // The copy this session makes is one it sees (P5).
+            super::lemma_made_by_visible(self.sessions.map_view(), self.trial.map_view(), client);
+        }
         let cidx = self.cache_ensure(key, class, 0);
         if self.entry_copy_in_at(cidx, region).is_some() {
             // R4: the key gained a device block meanwhile; this block stays private to the owner.
@@ -4044,7 +4212,17 @@ impl BufferPool {
                 assert(self.blocks@[copy.write as int].unwrap().region_spec() == region);
             };
         }
+        let ghost mid_map = self.cache.map_view();
         self.cache_push_device(cidx, copy.write, maker);
+        proof {
+            assert forall|b: BlockId| b != copy.write implies #[trigger] super::device_copies_kept(
+                old(self).cache.map_view(),
+                self.cache.map_view(),
+                b,
+            ) by {
+                super::lemma_kept_trans(old(self).cache.map_view(), mid_map, self.cache.map_view(), b);
+            };
+        }
         self.set_block_cached(copy.write, Some(key));
         (Held::Shared(copy.write), response, duplicate)
     }
@@ -4058,6 +4236,8 @@ impl BufferPool {
             copy.fill ==> seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(copy.write)) == 1,
             !copy.fill ==> held_at(old(self).ghost_priv@, copy.write) >= 1,
         ensures
+            final(self).sessions == old(self).sessions,
+            forall|b: BlockId| #[trigger] super::device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
             final(self).ghost_commit@ == old(self).ghost_commit@,
@@ -4088,6 +4268,10 @@ impl BufferPool {
                 &&& final(self).cache == old(self).cache
             },
     {
+        proof {
+            // The cache so far keeps every copy it had.
+            super::lemma_kept_refl(self.cache.map_view());
+        }
         let is_save = copy.reads.len() > 0 && self.block_class(copy.reads[0]).is_none();
         let response = if is_save {
             Completion::Saved
@@ -4126,7 +4310,11 @@ impl BufferPool {
         let cidx = self.cache_ensure(key, class, 0);
         if self.cache.val_at(cidx).host.is_none() {
             self.retain_block(copy.write);
+            let ghost mid_map = self.cache.map_view();
             self.cache_set_host(cidx, Some((copy.write, maker, written)));
+            proof {
+                super::lemma_kept_trans_all(old(self).cache.map_view(), mid_map, self.cache.map_view());
+            }
             self.set_block_cached(copy.write, Some(key));
             self.set_block_valid(copy.write, Validity::In(copy.memory));
         }

@@ -3552,6 +3552,921 @@ pub(crate) open spec fn sessions_meta_wf(
         }
 }
 
+/// Whether owner `o` pins block `bid`: one of its tables holds `bid` shared.
+pub(crate) open spec fn owner_pins(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    o: (ClientId, OwnerId),
+    bid: BlockId,
+) -> bool {
+    owners.dom().contains(o) && owner_shared_refs(owners[o], bid) > 0
+}
+
+/// Whether every owner that pins the block of device copy `copy` (its block and the epoch on
+/// trial that made it, if any) belongs to a session that sees the copy.
+pub(crate) open spec fn device_pins_visible(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    sessions: Map<ClientId, u64>,
+    copy: (BlockId, Option<u64>),
+) -> bool {
+    forall|o: (ClientId, OwnerId)|
+        #[trigger] owner_pins(owners, o, copy.0) ==> spec_visible_client(sessions, copy.1, o.0)
+}
+
+/// Whether `client`'s session sees every device copy of block `bid` in `cache`.
+pub(crate) open spec fn block_seen_spec(
+    cache: Seq<Entry>,
+    sessions: Map<ClientId, u64>,
+    bid: BlockId,
+    client: ClientId,
+) -> bool {
+    forall|ci: int, d: int|
+        0 <= ci < cache.len() && 0 <= d < cache[ci].device@.len()
+            && (#[trigger] cache[ci].device@[d]).0 == bid
+            ==> spec_visible_client(sessions, cache[ci].device@[d].1, client)
+}
+
+/// P5 pin visibility: a device copy that an epoch on trial made is pinned only by owners of
+/// sessions of that epoch, so no other epoch reads what the trial wrote before it commits.
+/// Opaque: a step that changes no owner, cache entry or session keeps it as is, and the lemmas
+/// below carry it over the steps that do.
+#[verifier::opaque]
+pub(crate) open spec fn pins_visible_wf(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+) -> bool {
+    forall|k: Key, d: int|
+        cache.dom().contains(k) && 0 <= d < cache[k].device@.len()
+            ==> device_pins_visible(owners, sessions, #[trigger] cache[k].device@[d])
+}
+
+/// [`pins_visible_wf`] carries over a change of the owners in which every pin of the new owners
+/// is a pin of the old ones or, for an owner of `client`, a pin of a block in `added` whose every
+/// device copy `client`'s session sees.
+pub(crate) proof fn lemma_pins_visible_owners(
+    pre: Map<(ClientId, OwnerId), Owner>,
+    post: Map<(ClientId, OwnerId), Owner>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    client: ClientId,
+    added: spec_fn(BlockId) -> bool,
+)
+    requires
+        pins_visible_wf(pre, cache, sessions),
+        forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(post, o, b)
+            ==> owner_pins(pre, o, b) || (o.0 == client && added(b)),
+        forall|k: Key, d: int|
+            cache.dom().contains(k) && 0 <= d < cache[k].device@.len()
+                && added((#[trigger] cache[k].device@[d]).0)
+                ==> spec_visible_client(sessions, cache[k].device@[d].1, client),
+    ensures
+        pins_visible_wf(post, cache, sessions),
+{
+    reveal(pins_visible_wf);
+    assert forall|k: Key, d: int|
+        cache.dom().contains(k) && 0 <= d < cache[k].device@.len()
+        implies device_pins_visible(post, sessions, #[trigger] cache[k].device@[d])
+    by {
+        let copy = cache[k].device@[d];
+        assert(device_pins_visible(pre, sessions, copy));
+        assert forall|o: (ClientId, OwnerId)| #[trigger] owner_pins(post, o, copy.0)
+            implies spec_visible_client(sessions, copy.1, o.0)
+        by {
+            if owner_pins(pre, o, copy.0) {
+            }
+        };
+    };
+}
+
+/// [`pins_visible_wf`] carries over a change of one owner, `key`, to `next` whose tables pin no
+/// block the old owner did not pin.
+pub(crate) proof fn lemma_pins_visible_owner_same(
+    pre: Map<(ClientId, OwnerId), Owner>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    key: (ClientId, OwnerId),
+    next: Owner,
+)
+    requires
+        pins_visible_wf(pre, cache, sessions),
+        pre.dom().contains(key),
+        forall|b: BlockId| #[trigger] owner_shared_refs(next, b) > 0
+            ==> owner_shared_refs(pre[key], b) > 0,
+    ensures
+        pins_visible_wf(pre.insert(key, next), cache, sessions),
+{
+    let post = pre.insert(key, next);
+    assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(post, o, b)
+        implies owner_pins(pre, o, b) || (o.0 == key.0 && (|_b: BlockId| false)(b))
+    by {
+        if o == key {
+            assert(owner_shared_refs(next, b) > 0);
+        }
+    };
+    lemma_pins_visible_owners(pre, post, cache, sessions, key.0, |_b: BlockId| false);
+}
+
+/// [`pins_visible_wf`] carries over a change of the device cache in which every device copy of
+/// the new cache is one of the old cache or one whose pinning owners all see it.
+pub(crate) proof fn lemma_pins_visible_cache(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    pre: Map<Key, Entry>,
+    post: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+)
+    requires
+        pins_visible_wf(owners, pre, sessions),
+        forall|k: Key, d: int|
+            post.dom().contains(k) && 0 <= d < post[k].device@.len()
+                ==> (exists|k2: Key, d2: int|
+                    pre.dom().contains(k2) && 0 <= d2 < pre[k2].device@.len()
+                        && #[trigger] pre[k2].device@[d2] == #[trigger] post[k].device@[d])
+                    || device_pins_visible(owners, sessions, post[k].device@[d]),
+    ensures
+        pins_visible_wf(owners, post, sessions),
+{
+    reveal(pins_visible_wf);
+    assert forall|k: Key, d: int|
+        post.dom().contains(k) && 0 <= d < post[k].device@.len()
+        implies device_pins_visible(owners, sessions, #[trigger] post[k].device@[d])
+    by {
+        if !device_pins_visible(owners, sessions, post[k].device@[d]) {
+            let (k2, d2) = choose|k2: Key, d2: int|
+                pre.dom().contains(k2) && 0 <= d2 < pre[k2].device@.len()
+                    && #[trigger] pre[k2].device@[d2] == post[k].device@[d];
+            assert(device_pins_visible(owners, sessions, pre[k2].device@[d2]));
+        }
+    };
+}
+
+/// [`pins_visible_wf`] carries over a change of one cache entry at `key` to `next` (or its
+/// removal) whose device copies are copies of the old entry or ones whose pinning owners all see
+/// them.
+pub(crate) proof fn lemma_pins_visible_entry(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    pre: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    key: Key,
+    next: Entry,
+)
+    requires
+        pins_visible_wf(owners, pre, sessions),
+        forall|d: int| 0 <= d < next.device@.len()
+            ==> (exists|d2: int| 0 <= d2 < pre[key].device@.len()
+                    && pre[key].device@[d2] == #[trigger] next.device@[d])
+                || device_pins_visible(owners, sessions, next.device@[d]),
+        pre.dom().contains(key) || forall|d: int| 0 <= d < next.device@.len()
+            ==> device_pins_visible(owners, sessions, #[trigger] next.device@[d]),
+    ensures
+        pins_visible_wf(owners, pre.insert(key, next), sessions),
+        pins_visible_wf(owners, pre.remove(key), sessions),
+{
+    reveal(pins_visible_wf);
+    let post = pre.insert(key, next);
+    assert forall|k: Key, d: int|
+        post.dom().contains(k) && 0 <= d < post[k].device@.len()
+        implies device_pins_visible(owners, sessions, #[trigger] post[k].device@[d])
+    by {
+        if k == key {
+            assert(post[k] == next);
+            if !device_pins_visible(owners, sessions, next.device@[d]) {
+                let d2 = choose|d2: int| 0 <= d2 < pre[key].device@.len()
+                    && pre[key].device@[d2] == #[trigger] next.device@[d];
+                assert(device_pins_visible(owners, sessions, pre[key].device@[d2]));
+            }
+        } else {
+            assert(post[k] == pre[k]);
+        }
+    };
+    let gone = pre.remove(key);
+    assert forall|k: Key, d: int|
+        gone.dom().contains(k) && 0 <= d < gone[k].device@.len()
+        implies device_pins_visible(owners, sessions, #[trigger] gone[k].device@[d])
+    by {
+        assert(gone[k] == pre[k]);
+    };
+}
+
+/// A block with at most one device-cache reference is the block of at most one device copy.
+pub(crate) proof fn lemma_device_copy_unique(cache: Seq<Entry>, bid: BlockId, c1: int, d1: int, c2: int, d2: int)
+    requires
+        seq_sum(cache, f_entry_device_refs(bid)) <= 1,
+        0 <= c1 < cache.len(),
+        0 <= c2 < cache.len(),
+        0 <= d1 < cache[c1].device@.len(),
+        0 <= d2 < cache[c2].device@.len(),
+        cache[c1].device@[d1].0 == bid,
+        cache[c2].device@[d2].0 == bid,
+    ensures
+        c1 == c2 && d1 == d2,
+{
+    lemma_seq_sum_at(cache[c1].device@, d1, f_device_refs(bid));
+    lemma_seq_sum_at(cache[c2].device@, d2, f_device_refs(bid));
+    if c1 != c2 {
+        if c1 < c2 {
+            crate::collections::lemma_seq_sum_two_at(cache, c1, c2, f_entry_device_refs(bid));
+        } else {
+            crate::collections::lemma_seq_sum_two_at(cache, c2, c1, f_entry_device_refs(bid));
+        }
+    } else if d1 != d2 {
+        if d1 < d2 {
+            crate::collections::lemma_seq_sum_two_at(cache[c1].device@, d1, d2, f_device_refs(bid));
+        } else {
+            crate::collections::lemma_seq_sum_two_at(cache[c1].device@, d2, d1, f_device_refs(bid));
+        }
+        lemma_seq_sum_at(cache, c1, f_entry_device_refs(bid));
+    }
+}
+
+/// A block with one device copy, at entry `cidx` position `d`, is seen by every session that
+/// sees that copy's maker.
+pub(crate) proof fn lemma_seen_unique(
+    cache: DenseMap<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    cidx: int,
+    d: int,
+    client: ClientId,
+)
+    requires
+        cache.wf(),
+        0 <= cidx < cache.keys_spec().len(),
+        0 <= d < cache.vals_spec()[cidx].device@.len(),
+        seq_sum(cache.vals_spec(), f_entry_device_refs(cache.vals_spec()[cidx].device@[d].0)) == 1,
+        spec_visible_client(sessions, cache.vals_spec()[cidx].device@[d].1, client),
+    ensures
+        block_seen_map(cache.map_view(), sessions, cache.vals_spec()[cidx].device@[d].0, client),
+{
+    cache.lemma_wf_lens();
+    let bid = cache.vals_spec()[cidx].device@[d].0;
+    assert forall|k: Key, e: int|
+        cache.map_view().dom().contains(k) && 0 <= e < cache.map_view()[k].device@.len()
+            && (#[trigger] cache.map_view()[k].device@[e]).0 == bid
+        implies spec_visible_client(sessions, cache.map_view()[k].device@[e].1, client)
+    by {
+        let c2 = choose|c: int| 0 <= c < cache.keys_spec().len() && cache.keys_spec()[c] == k;
+        cache.lemma_map_view_at(c2);
+        lemma_device_copy_unique(cache.vals_spec(), bid, cidx, d, c2, e);
+    };
+}
+
+/// The maker a session's epoch stamps on its copies is one that session sees.
+pub(crate) proof fn lemma_made_by_visible(sessions: Map<ClientId, u64>, trial: Map<u64, bool>, client: ClientId)
+    ensures
+        spec_visible_client(sessions, spec_made_by_client(sessions, trial, client), client),
+{
+}
+
+/// Whether `client`'s session sees every device copy of block `bid` in `cache` (keyed form).
+pub(crate) open spec fn block_seen_map(
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    bid: BlockId,
+    client: ClientId,
+) -> bool {
+    forall|k: Key, d: int|
+        cache.dom().contains(k) && 0 <= d < cache[k].device@.len()
+            && (#[trigger] cache[k].device@[d]).0 == bid
+            ==> spec_visible_client(sessions, cache[k].device@[d].1, client)
+}
+
+/// Whether copy `c` loads into a device block the cache already holds: a load fill, whose
+/// finish pins that block for the loading owner.
+pub(crate) open spec fn is_load_fill(c: Copy) -> bool {
+    c.fill && match c.to {
+        Target::Owner { key: Some(_), .. } => true,
+        _ => false,
+    }
+}
+
+/// Every device copy of `bid` in `post` is one `pre` already had, or carries no maker (every
+/// session sees it): moving from `pre` to `post` never hid a copy of `bid` from a session.
+#[verifier::opaque]
+pub(crate) open spec fn device_copies_kept(
+    pre: Map<Key, Entry>,
+    post: Map<Key, Entry>,
+    bid: BlockId,
+) -> bool {
+    forall|k: Key, d: int|
+        post.dom().contains(k) && 0 <= d < post[k].device@.len()
+            && (#[trigger] post[k].device@[d]).0 == bid
+            ==> post[k].device@[d].1 is None || exists|k2: Key, d2: int|
+                pre.dom().contains(k2) && 0 <= d2 < pre[k2].device@.len()
+                    && #[trigger] pre[k2].device@[d2] == post[k].device@[d]
+}
+
+/// Every in-flight load fill has no deadline and its task's session sees the device block it
+/// fills, so the pin its finish creates is visible (P5).
+#[verifier::opaque]
+pub(crate) open spec fn fills_visible_wf(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+) -> bool {
+    forall|t: (QueueId, RequestId), j: int|
+        copies.dom().contains(t) && 0 <= j < copies[t]@.len()
+            && is_load_fill(#[trigger] copies[t]@[j])
+            ==> copies[t]@[j].deadline.is_none()
+                && block_seen_map(cache, sessions, copies[t]@[j].write, t.0.0)
+}
+
+/// A session that saw every copy of `bid` still sees them once the cache only kept them.
+pub(crate) proof fn lemma_seen_kept(
+    pre: Map<Key, Entry>,
+    post: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    bid: BlockId,
+    client: ClientId,
+)
+    requires
+        block_seen_map(pre, sessions, bid, client),
+        device_copies_kept(pre, post, bid),
+    ensures
+        block_seen_map(post, sessions, bid, client),
+{
+    reveal(device_copies_kept);
+    assert forall|k: Key, d: int|
+        post.dom().contains(k) && 0 <= d < post[k].device@.len()
+            && (#[trigger] post[k].device@[d]).0 == bid
+        implies spec_visible_client(sessions, post[k].device@[d].1, client)
+    by {
+        if post[k].device@[d].1 is Some {
+            let (k2, d2) = choose|k2: Key, d2: int|
+                pre.dom().contains(k2) && 0 <= d2 < pre[k2].device@.len()
+                    && #[trigger] pre[k2].device@[d2] == post[k].device@[d];
+            assert(pre[k2].device@[d2].0 == bid);
+        }
+    };
+}
+
+/// [`device_copies_kept`] composes along a sequence of cache states.
+pub(crate) proof fn lemma_kept_trans(a: Map<Key, Entry>, b: Map<Key, Entry>, c: Map<Key, Entry>, bid: BlockId)
+    requires
+        device_copies_kept(a, b, bid),
+        device_copies_kept(b, c, bid),
+    ensures
+        device_copies_kept(a, c, bid),
+{
+    reveal(device_copies_kept);
+    assert forall|k: Key, d: int|
+        c.dom().contains(k) && 0 <= d < c[k].device@.len()
+            && (#[trigger] c[k].device@[d]).0 == bid
+        implies c[k].device@[d].1 is None || exists|k2: Key, d2: int|
+            a.dom().contains(k2) && 0 <= d2 < a[k2].device@.len()
+                && #[trigger] a[k2].device@[d2] == c[k].device@[d]
+    by {
+        if c[k].device@[d].1 is Some {
+            let (k1, d1) = choose|k1: Key, d1: int|
+                b.dom().contains(k1) && 0 <= d1 < b[k1].device@.len()
+                    && #[trigger] b[k1].device@[d1] == c[k].device@[d];
+            assert(b[k1].device@[d1].0 == bid);
+            let (k2, d2) = choose|k2: Key, d2: int|
+                a.dom().contains(k2) && 0 <= d2 < a[k2].device@.len()
+                    && #[trigger] a[k2].device@[d2] == b[k1].device@[d1];
+            assert(a[k2].device@[d2] == c[k].device@[d]);
+        }
+    };
+}
+
+/// [`device_copies_kept`] for every block composes along a sequence of cache states.
+pub(crate) proof fn lemma_kept_trans_all(a: Map<Key, Entry>, b: Map<Key, Entry>, c: Map<Key, Entry>)
+    requires
+        forall|bid: BlockId| #[trigger] device_copies_kept(a, b, bid),
+        forall|bid: BlockId| #[trigger] device_copies_kept(b, c, bid),
+    ensures
+        forall|bid: BlockId| #[trigger] device_copies_kept(a, c, bid),
+{
+    assert forall|bid: BlockId| #[trigger] device_copies_kept(a, c, bid) by {
+        lemma_kept_trans(a, b, c, bid);
+    };
+}
+
+/// An unchanged cache keeps every copy.
+pub(crate) proof fn lemma_kept_refl(m: Map<Key, Entry>)
+    ensures
+        forall|bid: BlockId| #[trigger] device_copies_kept(m, m, bid),
+{
+    reveal(device_copies_kept);
+    assert forall|bid: BlockId| #[trigger] device_copies_kept(m, m, bid) by {
+        assert forall|k: Key, d: int|
+            m.dom().contains(k) && 0 <= d < m[k].device@.len()
+                && (#[trigger] m[k].device@[d]).0 == bid
+            implies m[k].device@[d].1 is None || exists|k2: Key, d2: int|
+                m.dom().contains(k2) && 0 <= d2 < m[k2].device@.len()
+                    && #[trigger] m[k2].device@[d2] == m[k].device@[d]
+        by {
+            assert(m[k].device@[d] == m[k].device@[d]);
+        };
+    };
+}
+
+/// Replacing (or dropping) the entry at `key` by `next`, which drops the device copy at `at`
+/// or keeps every position (possibly clearing its maker), keeps every copy of every block. A
+/// new key must start with no device copy.
+pub(crate) proof fn lemma_cache_entry_kept(pre: Map<Key, Entry>, key: Key, next: Entry, at: Option<int>)
+    requires
+        pre.dom().contains(key) || next.device@.len() == 0,
+        pre.dom().contains(key) ==> match at {
+            Some(a) => 0 <= a < pre[key].device@.len() && next.device@ == pre[key].device@.remove(a),
+            None => next.device@.len() == pre[key].device@.len() && forall|q: int|
+                0 <= q < next.device@.len() ==> #[trigger] next.device@[q] == pre[key].device@[q]
+                    || next.device@[q].1 is None,
+        },
+    ensures
+        forall|bid: BlockId| #[trigger] device_copies_kept(pre, pre.insert(key, next), bid),
+        forall|bid: BlockId| #[trigger] device_copies_kept(pre, pre.remove(key), bid),
+{
+    reveal(device_copies_kept);
+    let post = pre.insert(key, next);
+    assert forall|bid: BlockId| #[trigger] device_copies_kept(pre, post, bid) by {
+        assert forall|k: Key, d: int|
+            post.dom().contains(k) && 0 <= d < post[k].device@.len()
+                && (#[trigger] post[k].device@[d]).0 == bid
+            implies post[k].device@[d].1 is None || exists|k2: Key, d2: int|
+                pre.dom().contains(k2) && 0 <= d2 < pre[k2].device@.len()
+                    && #[trigger] pre[k2].device@[d2] == post[k].device@[d]
+        by {
+            if k == key {
+                assert(post[k] == next);
+                if next.device@[d].1 is Some {
+                    match at {
+                        Some(a) => {
+                            if d < a {
+                                assert(pre[key].device@[d] == post[k].device@[d]);
+                            } else {
+                                assert(pre[key].device@[d + 1] == post[k].device@[d]);
+                            }
+                        }
+                        None => {
+                            assert(pre[key].device@[d] == post[k].device@[d]);
+                        }
+                    }
+                }
+            } else {
+                assert(pre[k].device@[d] == post[k].device@[d]);
+            }
+        };
+    };
+    let gone = pre.remove(key);
+    assert forall|bid: BlockId| #[trigger] device_copies_kept(pre, gone, bid) by {
+        assert forall|k: Key, d: int|
+            gone.dom().contains(k) && 0 <= d < gone[k].device@.len()
+                && (#[trigger] gone[k].device@[d]).0 == bid
+            implies gone[k].device@[d].1 is None || exists|k2: Key, d2: int|
+                pre.dom().contains(k2) && 0 <= d2 < pre[k2].device@.len()
+                    && #[trigger] pre[k2].device@[d2] == gone[k].device@[d]
+        by {
+            assert(pre[k].device@[d] == gone[k].device@[d]);
+        };
+    };
+}
+
+/// [`pins_visible_wf`] and [`fills_visible_wf`] carry over the swap-out, edit, swap-back pattern
+/// on the cache entry at `key` (then dropping the entry when `empty`), where the edit drops the
+/// device copy at `at` or keeps the device copies; every copy of every block is kept.
+pub(crate) proof fn lemma_cache_drop_visible(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    pre: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    key: Key,
+    blank: Entry,
+    next: Entry,
+    at: Option<int>,
+    empty: bool,
+    post: Map<Key, Entry>,
+)
+    requires
+        pins_visible_wf(owners, pre, sessions),
+        fills_visible_wf(copies, pre, sessions),
+        pre.dom().contains(key),
+        match at {
+            Some(a) => 0 <= a < pre[key].device@.len() && next.device@ == pre[key].device@.remove(a),
+            None => next.device@ == pre[key].device@,
+        },
+        post == if empty {
+            pre.insert(key, blank).insert(key, next).remove(key)
+        } else {
+            pre.insert(key, blank).insert(key, next)
+        },
+    ensures
+        pins_visible_wf(owners, post, sessions),
+        fills_visible_wf(copies, post, sessions),
+        forall|bid: BlockId| #[trigger] device_copies_kept(pre, post, bid),
+{
+    lemma_map_insert_twice(pre, key, blank, next);
+    lemma_pins_visible_device_remove(owners, pre, sessions, key, next, at);
+    lemma_cache_entry_kept(pre, key, next, at);
+    lemma_fills_visible_cache(copies, pre, post, sessions, None);
+}
+
+/// Pushing device copy `(bid, maker)` onto the entry at `key` keeps every copy of every other
+/// block.
+pub(crate) proof fn lemma_cache_push_kept(pre: Map<Key, Entry>, key: Key, next: Entry, bid: BlockId, maker: Option<u64>)
+    requires
+        pre.dom().contains(key),
+        next.device@ == pre[key].device@.push((bid, maker)),
+    ensures
+        forall|b: BlockId| b != bid ==> #[trigger] device_copies_kept(pre, pre.insert(key, next), b),
+{
+    reveal(device_copies_kept);
+    let post = pre.insert(key, next);
+    assert forall|b: BlockId| b != bid implies #[trigger] device_copies_kept(pre, post, b) by {
+        assert forall|k: Key, d: int|
+            post.dom().contains(k) && 0 <= d < post[k].device@.len()
+                && (#[trigger] post[k].device@[d]).0 == b
+            implies post[k].device@[d].1 is None || exists|k2: Key, d2: int|
+                pre.dom().contains(k2) && 0 <= d2 < pre[k2].device@.len()
+                    && #[trigger] pre[k2].device@[d2] == post[k].device@[d]
+        by {
+            if k == key {
+                assert(d < pre[key].device@.len());
+                assert(pre[key].device@[d] == post[k].device@[d]);
+            } else {
+                assert(pre[k].device@[d] == post[k].device@[d]);
+            }
+        };
+    };
+}
+
+/// [`fills_visible_wf`] carries over a cache change that keeps every copy of every block,
+/// except `except`, which no load fill writes.
+pub(crate) proof fn lemma_fills_visible_cache(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    pre: Map<Key, Entry>,
+    post: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    except: Option<BlockId>,
+)
+    requires
+        fills_visible_wf(copies, pre, sessions),
+        forall|bid: BlockId| Some(bid) != except ==> #[trigger] device_copies_kept(pre, post, bid),
+        forall|t: (QueueId, RequestId), j: int|
+            copies.dom().contains(t) && 0 <= j < copies[t]@.len()
+                && is_load_fill(#[trigger] copies[t]@[j])
+                ==> Some(copies[t]@[j].write) != except,
+    ensures
+        fills_visible_wf(copies, post, sessions),
+{
+    reveal(fills_visible_wf);
+    assert forall|t: (QueueId, RequestId), j: int|
+        copies.dom().contains(t) && 0 <= j < copies[t]@.len()
+            && is_load_fill(#[trigger] copies[t]@[j])
+        implies copies[t]@[j].deadline.is_none()
+            && block_seen_map(post, sessions, copies[t]@[j].write, t.0.0)
+    by {
+        lemma_seen_kept(pre, post, sessions, copies[t]@[j].write, t.0.0);
+    };
+}
+
+/// [`fills_visible_wf`] carries over a sessions change that keeps the session of every task
+/// with a load fill.
+pub(crate) proof fn lemma_fills_visible_sessions(
+    copies: Map<(QueueId, RequestId), Vec<Copy>>,
+    cache: Map<Key, Entry>,
+    pre: Map<ClientId, u64>,
+    post: Map<ClientId, u64>,
+)
+    requires
+        fills_visible_wf(copies, cache, pre),
+        forall|t: (QueueId, RequestId), j: int|
+            copies.dom().contains(t) && 0 <= j < copies[t]@.len()
+                && is_load_fill(#[trigger] copies[t]@[j])
+                && pre.dom().contains(t.0.0)
+                ==> post.dom().contains(t.0.0) && post[t.0.0] == pre[t.0.0],
+    ensures
+        fills_visible_wf(copies, cache, post),
+{
+    reveal(fills_visible_wf);
+    assert forall|t: (QueueId, RequestId), j: int|
+        copies.dom().contains(t) && 0 <= j < copies[t]@.len()
+            && is_load_fill(#[trigger] copies[t]@[j])
+        implies copies[t]@[j].deadline.is_none()
+            && block_seen_map(cache, post, copies[t]@[j].write, t.0.0)
+    by {
+        let bid = copies[t]@[j].write;
+        assert forall|k: Key, d: int|
+            cache.dom().contains(k) && 0 <= d < cache[k].device@.len()
+                && (#[trigger] cache[k].device@[d]).0 == bid
+            implies spec_visible_client(post, cache[k].device@[d].1, t.0.0)
+        by {
+            assert(spec_visible_client(pre, cache[k].device@[d].1, t.0.0));
+        };
+    };
+}
+
+/// [`fills_visible_wf`] carries over a copies change whose every load fill was already in
+/// flight for the same task.
+pub(crate) proof fn lemma_fills_visible_copies(
+    pre: Map<(QueueId, RequestId), Vec<Copy>>,
+    post: Map<(QueueId, RequestId), Vec<Copy>>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+)
+    requires
+        fills_visible_wf(pre, cache, sessions),
+        forall|t: (QueueId, RequestId), j: int|
+            post.dom().contains(t) && 0 <= j < post[t]@.len()
+                && is_load_fill(#[trigger] post[t]@[j])
+                ==> pre.dom().contains(t) && exists|j2: int|
+                    0 <= j2 < pre[t]@.len() && #[trigger] pre[t]@[j2] == post[t]@[j],
+    ensures
+        fills_visible_wf(post, cache, sessions),
+{
+    reveal(fills_visible_wf);
+    assert forall|t: (QueueId, RequestId), j: int|
+        post.dom().contains(t) && 0 <= j < post[t]@.len()
+            && is_load_fill(#[trigger] post[t]@[j])
+        implies post[t]@[j].deadline.is_none()
+            && block_seen_map(cache, sessions, post[t]@[j].write, t.0.0)
+    by {
+        let j2 = choose|j2: int| 0 <= j2 < pre[t]@.len() && #[trigger] pre[t]@[j2] == post[t]@[j];
+        assert(is_load_fill(pre[t]@[j2]));
+    };
+}
+
+/// [`fills_visible_wf`] carries over starting task `task` with `list`, whose load fills have
+/// no deadline and whose session sees the blocks they fill.
+pub(crate) proof fn lemma_fills_visible_insert(
+    pre: Map<(QueueId, RequestId), Vec<Copy>>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    task: (QueueId, RequestId),
+    list: Vec<Copy>,
+)
+    requires
+        fills_visible_wf(pre, cache, sessions),
+        forall|j: int| 0 <= j < list@.len() && is_load_fill(#[trigger] list@[j])
+            ==> list@[j].deadline.is_none()
+                && block_seen_map(cache, sessions, list@[j].write, task.0.0),
+    ensures
+        fills_visible_wf(pre.insert(task, list), cache, sessions),
+{
+    reveal(fills_visible_wf);
+}
+
+/// [`fills_visible_wf`] carries over ending task `task`.
+pub(crate) proof fn lemma_fills_visible_remove(
+    pre: Map<(QueueId, RequestId), Vec<Copy>>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    task: (QueueId, RequestId),
+)
+    requires
+        fills_visible_wf(pre, cache, sessions),
+    ensures
+        fills_visible_wf(pre.remove(task), cache, sessions),
+{
+    reveal(fills_visible_wf);
+}
+
+/// [`fills_visible_wf`] carries over taking the first copy off task `task`'s list.
+pub(crate) proof fn lemma_fills_visible_pop(
+    pre: Map<(QueueId, RequestId), Vec<Copy>>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    task: (QueueId, RequestId),
+    list: Vec<Copy>,
+)
+    requires
+        fills_visible_wf(pre, cache, sessions),
+        pre.dom().contains(task),
+        pre[task]@.len() > 0,
+        list@ == pre[task]@.remove(0),
+    ensures
+        fills_visible_wf(pre.insert(task, list), cache, sessions),
+{
+    reveal(fills_visible_wf);
+    let post = pre.insert(task, list);
+    assert forall|t: (QueueId, RequestId), j: int|
+        post.dom().contains(t) && 0 <= j < post[t]@.len()
+            && is_load_fill(#[trigger] post[t]@[j])
+        implies post[t]@[j].deadline.is_none()
+            && block_seen_map(cache, sessions, post[t]@[j].write, t.0.0)
+    by {
+        if t == task {
+            assert(post[t]@[j] == pre[task]@[j + 1]);
+        } else {
+            assert(post[t] == pre[t]);
+        }
+    };
+}
+
+/// [`fills_visible_wf`] carries over replacing task `task`'s list by one without load fills.
+pub(crate) proof fn lemma_fills_visible_no_fills(
+    pre: Map<(QueueId, RequestId), Vec<Copy>>,
+    cache: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    task: (QueueId, RequestId),
+    list: Vec<Copy>,
+)
+    requires
+        fills_visible_wf(pre, cache, sessions),
+        forall|j: int| 0 <= j < list@.len() ==> !is_load_fill(#[trigger] list@[j]),
+    ensures
+        fills_visible_wf(pre.insert(task, list), cache, sessions),
+{
+    reveal(fills_visible_wf);
+}
+
+/// The load fills of the copies of a well-formed pool write blocks with exactly one device copy.
+pub(crate) proof fn lemma_load_fill_refs(
+    copies: DenseMap<(QueueId, RequestId), Vec<Copy>>,
+    cache: Seq<Entry>,
+    t: (QueueId, RequestId),
+    j: int,
+)
+    requires
+        copies.wf(),
+        fill_copies_cache_wf(copies.vals_spec(), cache),
+        copies.map_view().dom().contains(t),
+        0 <= j < copies.map_view()[t]@.len(),
+        is_load_fill(copies.map_view()[t]@[j]),
+    ensures
+        seq_sum(cache, f_entry_device_refs(copies.map_view()[t]@[j].write)) == 1,
+{
+    copies.lemma_wf_lens();
+    let idx = choose|idx: int| 0 <= idx < copies.keys_spec().len() && copies.keys_spec()[idx] == t;
+    copies.lemma_map_view_at(idx);
+    assert(copies.vals_spec()[idx]@[j] == copies.map_view()[t]@[j]);
+}
+
+/// [`pins_visible_wf`] carries over pushing device copy `(bid, maker)`, which every owner that
+/// pins `bid` sees, onto the cache entry at `key`.
+pub(crate) proof fn lemma_pins_visible_push(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    pre: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    key: Key,
+    next: Entry,
+    bid: BlockId,
+    maker: Option<u64>,
+)
+    requires
+        pins_visible_wf(owners, pre, sessions),
+        pre.dom().contains(key),
+        next.device@ == pre[key].device@.push((bid, maker)),
+        device_pins_visible(owners, sessions, (bid, maker)),
+    ensures
+        pins_visible_wf(owners, pre.insert(key, next), sessions),
+{
+    assert forall|d: int| 0 <= d < next.device@.len()
+    implies (exists|d2: int| 0 <= d2 < pre[key].device@.len()
+            && pre[key].device@[d2] == #[trigger] next.device@[d])
+        || device_pins_visible(owners, sessions, next.device@[d])
+    by {
+        if d < pre[key].device@.len() {
+            assert(pre[key].device@[d] == next.device@[d]);
+        } else {
+            assert(next.device@[d] == (bid, maker));
+        }
+    };
+    lemma_pins_visible_entry(owners, pre, sessions, key, next);
+}
+
+/// Writing a map key twice leaves the second value: the swap-out, swap-back
+/// pattern on one cache entry equals one insert (or one remove when the
+/// entry is dropped afterwards).
+pub(crate) proof fn lemma_map_insert_twice<K, V>(m: Map<K, V>, k: K, a: V, b: V)
+    ensures
+        m.insert(k, a).insert(k, b) == m.insert(k, b),
+        m.insert(k, a).insert(k, b).remove(k) == m.remove(k),
+{
+    assert(m.insert(k, a).insert(k, b) =~= m.insert(k, b));
+    assert(m.insert(k, a).insert(k, b).remove(k) =~= m.remove(k));
+}
+
+/// [`pins_visible_wf`] carries over removing device copy `at` (or none) of the cache entry at
+/// `key`, leaving the entry as `next` or dropping it.
+pub(crate) proof fn lemma_pins_visible_device_remove(
+    owners: Map<(ClientId, OwnerId), Owner>,
+    pre: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    key: Key,
+    next: Entry,
+    at: Option<int>,
+)
+    requires
+        pins_visible_wf(owners, pre, sessions),
+        pre.dom().contains(key),
+        match at {
+            Some(a) => 0 <= a < pre[key].device@.len() && next.device@ == pre[key].device@.remove(a),
+            None => next.device@ == pre[key].device@,
+        },
+    ensures
+        pins_visible_wf(owners, pre.insert(key, next), sessions),
+        pins_visible_wf(owners, pre.remove(key), sessions),
+{
+    assert forall|q: int| 0 <= q < next.device@.len()
+    implies (exists|d2: int| 0 <= d2 < pre[key].device@.len()
+            && pre[key].device@[d2] == #[trigger] next.device@[q])
+        || device_pins_visible(owners, sessions, next.device@[q])
+    by {
+        match at {
+            Some(a) => {
+                if q < a {
+                    assert(pre[key].device@[q] == next.device@[q]);
+                } else {
+                    assert(pre[key].device@[q + 1] == next.device@[q]);
+                }
+            }
+            None => {
+                assert(pre[key].device@[q] == next.device@[q]);
+            }
+        }
+    };
+    lemma_pins_visible_entry(owners, pre, sessions, key, next);
+}
+
+/// An owner whose table at `class` loses entries pins no block it did not pin before.
+pub(crate) proof fn lemma_owner_table_shrink_pins(pre: Owner, next: Owner, class: int)
+    requires
+        0 <= class < pre.tables@.len(),
+        next.tables@ =~= pre.tables@.update(class, next.tables@[class]),
+        forall|b: BlockId|
+            owner_table_shared_refs(next.tables@[class]@, b) <= owner_table_shared_refs(pre.tables@[class]@, b),
+    ensures
+        forall|b: BlockId| #[trigger] owner_shared_refs(next, b) > 0 ==> owner_shared_refs(pre, b) > 0,
+{
+    assert forall|b: BlockId| #[trigger] owner_shared_refs(next, b) > 0 implies owner_shared_refs(pre, b) > 0 by {
+        lemma_seq_sum_update(pre.tables@, class, next.tables@[class], f_owner_table_shared_refs(b));
+    };
+}
+
+/// [`pins_visible_wf`] carries over sharing block `bid`, which no owner pinned and no device copy
+/// was of: its new device copy `(bid, maker)` is pushed onto the entry at `key`, and only owner
+/// `pinner`, whose session sees `maker`, may pin it.
+pub(crate) proof fn lemma_pins_visible_share(
+    pre_owners: Map<(ClientId, OwnerId), Owner>,
+    post_owners: Map<(ClientId, OwnerId), Owner>,
+    pre: Map<Key, Entry>,
+    sessions: Map<ClientId, u64>,
+    pinner: (ClientId, OwnerId),
+    key: Key,
+    next: Entry,
+    bid: BlockId,
+    maker: Option<u64>,
+)
+    requires
+        pins_visible_wf(pre_owners, pre, sessions),
+        forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(post_owners, o, b)
+            ==> owner_pins(pre_owners, o, b) || (o == pinner && b == bid),
+        forall|o: (ClientId, OwnerId)| !#[trigger] owner_pins(pre_owners, o, bid),
+        forall|k: Key, d: int|
+            pre.dom().contains(k) && 0 <= d < pre[k].device@.len()
+                ==> (#[trigger] pre[k].device@[d]).0 != bid,
+        spec_visible_client(sessions, maker, pinner.0),
+        pre.dom().contains(key),
+        next.device@ == pre[key].device@.push((bid, maker)),
+    ensures
+        pins_visible_wf(post_owners, pre.insert(key, next), sessions),
+{
+    let added = |b: BlockId| b == bid;
+    assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(post_owners, o, b)
+        implies owner_pins(pre_owners, o, b) || (o.0 == pinner.0 && added(b))
+    by {};
+    lemma_pins_visible_owners(pre_owners, post_owners, pre, sessions, pinner.0, added);
+    assert forall|o: (ClientId, OwnerId)| #[trigger] owner_pins(post_owners, o, bid)
+        implies spec_visible_client(sessions, maker, o.0)
+    by {
+        assert(!owner_pins(pre_owners, o, bid));
+    };
+    assert(device_pins_visible(post_owners, sessions, (bid, maker)));
+    lemma_pins_visible_push(post_owners, pre, sessions, key, next, bid, maker);
+}
+
+/// An owner pins every block that one of its tables holds shared.
+pub(crate) proof fn lemma_owner_pins_at(owner: Owner, cls: int, j: int, bid: BlockId)
+    requires
+        0 <= cls < owner.tables@.len(),
+        0 <= j < owner.tables@[cls]@.len(),
+        owner.tables@[cls]@[j].1 == Held::Shared(bid),
+    ensures
+        owner_shared_refs(owner, bid) > 0,
+{
+    lemma_seq_sum_at(owner.tables@[cls]@, j, f_held_shared_refs(bid));
+    lemma_seq_sum_at(owner.tables@, cls, f_owner_table_shared_refs(bid));
+}
+
+/// A pool-wide shared reference count of zero leaves no owner pinning the block.
+pub(crate) proof fn lemma_no_owner_pins(
+    owners: &DenseMap<(ClientId, OwnerId), Owner>,
+    o: (ClientId, OwnerId),
+    bid: BlockId,
+)
+    requires
+        owners.wf(),
+        seq_sum(owners.vals_spec(), f_owner_shared_refs(bid)) == 0,
+    ensures
+        !owner_pins(owners.map_view(), o, bid),
+{
+    if owners.dom_spec().contains(o) {
+        owners.lemma_wf_lens();
+        let i = choose|i: int| 0 <= i < owners.keys_spec().len() && owners.keys_spec()[i] == o;
+        owners.lemma_map_view_at(i);
+        lemma_seq_sum_at(owners.vals_spec(), i, f_owner_shared_refs(bid));
+    }
+}
+
 /// Every group's memory index and every region's dedicated memory index lies below `Memories::CAPACITY` (64).
 pub(crate) open spec fn memories_indices_wf(
     groups: Seq<Group>,
@@ -4713,6 +5628,11 @@ impl BufferPool {
         self.now
     }
 
+    /// Spec accessor for the per-client session epochs (`self.sessions`).
+    pub open(crate) spec fn sessions_spec(&self) -> DenseMap<ClientId, u64> {
+        self.sessions
+    }
+
     /// Spec accessor for the number of regions (`self.regions@.len()`).
     pub open(crate) spec fn num_regions_spec(&self) -> nat {
         self.regions@.len()
@@ -4854,6 +5774,8 @@ impl BufferPool {
             self.imports.dom_spec(),
             self.ghost_closing@,
         )
+        &&& pins_visible_wf(self.owners.map_view(), self.cache.map_view(), self.sessions.map_view())
+        &&& fills_visible_wf(self.copies.map_view(), self.cache.map_view(), self.sessions.map_view())
     }
 
     /// No session is part-way through `close` (between the removal of its groups and of its
@@ -4992,6 +5914,9 @@ impl BufferPool {
             ghost_closing: Ghost(None),
         };
         proof {
+            // An empty pool has no cache entries, so no device copy to check.
+            reveal(pins_visible_wf);
+            reveal(fills_visible_wf);
             res.lemma_new_refines_spec_safety();
         }
         res
@@ -5688,6 +6613,7 @@ impl BufferPool {
                 ==> (held_at(old(self).ghost_priv@, id) >= 1
                     || seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(id)) == 1),
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -5927,6 +6853,7 @@ impl BufferPool {
         requires
             old(self).struct_inv(),
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).struct_inv(),
             old(self).refs_balanced() ==> final(self).refs_balanced(),
             regions_covered(old(self).regions@, old(self).blocks@)
@@ -6869,6 +7796,7 @@ impl BufferPool {
             held_at(old(self).ghost_priv@, id) < held_at(old(self).ghost_held@, id),
             held_at(old(self).ghost_commit@, id) < held_at(old(self).ghost_held@, id),
         ensures
+            forall|b: BlockId| #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
             final(self).inv(),
             held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, id, 1)),
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -6896,6 +7824,10 @@ impl BufferPool {
                     == seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(b))
             },
     {
+        proof {
+            // The cache so far keeps every copy it had.
+            lemma_kept_refl(self.cache.map_view());
+        }
         proof {
             self.lemma_held_is_live(id);
         }
@@ -7392,6 +8324,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            res ==> forall|b: BlockId| #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
             final(self).sessions == old(self).sessions,
             final(self).imports == old(self).imports,
             final(self).inv(),
@@ -7477,106 +8410,10 @@ impl BufferPool {
         if dev_at.is_none() && !host_at {
             return false;
         }
-        // Mutate the cache entry via `swap_val` to avoid double-borrowing `self.cache`.
-        let ghost pre_cache = self.cache.vals_spec();
-        let ghost pre_entry = pre_cache[cidx as int];
-        let ghost pre_gh = self.ghost_held@;
-        let mut entry = Entry {
-            class: 0,
-            device: Vec::new(),
-            host: None,
-            tokens: 0,
-            remote: false,
-        };
-        self.cache.swap_val(cidx, &mut entry);
-        match dev_at {
-            Some(at) => {
-                let _ = entry.device.remove(at);
-            }
-            None => {
-                entry.host = None;
-            }
-        }
-        let empty = entry.device.len() == 0 && entry.host.is_none() && !entry.remote;
-        let ghost new_entry = entry;
-        self.cache.swap_val(cidx, &mut entry);
-        let ghost mid_cache = self.cache.vals_spec();
-        if empty {
-            let _ = self.cache.remove_at(cidx);
-        }
-        proof {
-            self.ghost_held = Ghost(held_inc(pre_gh, id, 1));
-            assert forall|bid: BlockId| #[trigger] block_refs_ok_fields(
-                self.blocks@,
-                self.ghost_held@,
-                self.cache.vals_spec(),
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                bid,
-            ) by {
-                assert(block_refs_ok_fields(
-                    self.blocks@,
-                    pre_gh,
-                    pre_cache,
-                    self.owners.vals_spec(),
-                    self.groups.vals_spec(),
-                    self.holds.vals_spec(),
-                    self.borrows.vals_spec(),
-                    self.placing.vals_spec(),
-                    self.copies.vals_spec(),
-                    bid,
-                ));
-                match dev_at {
-                    Some(at) => {
-                        lemma_seq_sum_remove(pre_entry.device@, at as int, f_device_refs(bid));
-                    }
-                    None => {}
-                }
-                assert(entry_refs(pre_entry, bid) == entry_refs(new_entry, bid) + (if bid == id { 1nat } else { 0nat }));
-                assert(mid_cache =~= pre_cache.update(cidx as int, new_entry));
-                lemma_seq_sum_update(pre_cache, cidx as int, new_entry, f_entry_refs(bid));
-                if empty {
-                    assert(entry_refs(new_entry, bid) == 0);
-                    lemma_seq_sum_swap_remove(mid_cache, cidx as int, f_entry_refs(bid));
-                }
-            };
-            let ghost dev_at_int: Option<int> = match dev_at {
-                Some(at) => Some(at as int),
-                None => None,
-            };
-            if dev_at_int.is_none() {
-                let (hm, he) = match pre_entry.host {
-                    Some((_, m, e)) => (m, e),
-                    None => arbitrary(),
-                };
-                assert(pre_entry.host == Some((id, hm, he)));
-            }
-            lemma_cache_remove_single_ref_preserves_roles_inv(
-                self.blocks@,
-                pre_cache,
-                mid_cache,
-                self.cache.vals_spec(),
-                cidx as int,
-                pre_entry,
-                new_entry,
-                dev_at_int,
-                empty,
-                self.owners.vals_spec(),
-                self.groups.vals_spec(),
-                self.holds.vals_spec(),
-                self.borrows.vals_spec(),
-                self.placing.vals_spec(),
-                self.copies.vals_spec(),
-                pre_gh,
-                self.ghost_held@,
-                self.ghost_priv@,
-                self.ghost_commit@,
-                id,
-            );
+        // The cache's copy of `id` is the block's only reference: it leaves the cache (the
+        // entry has that copy, so the eviction always finds it).
+        if self.cache_evict_at(cidx, dev_at).is_none() {
+            return false;
         }
         self.set_block_cached(id, None);
         true
@@ -7742,6 +8579,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -8049,6 +8887,7 @@ impl BufferPool {
             old(self).inv(),
             idx < old(self).regions@.len(),
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -8162,6 +9001,9 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            // Every device copy stays (P5).
+            forall|b: BlockId| #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -8185,6 +9027,10 @@ impl BufferPool {
                 && seq_sum(final(self).cache.vals_spec(), f_entry_host_refs(b))
                     == seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(b)),
     {
+        proof {
+            // The cache so far keeps every copy it had.
+            lemma_kept_refl(self.cache.map_view());
+        }
         let ghost pre_cache = self.cache.vals_spec();
         proof {
             self.cache.lemma_wf_lens();
@@ -8271,6 +9117,26 @@ impl BufferPool {
                     };
                 };
                 assert(self.cache.vals_spec()[idx as int] == new_e);
+
+                // The new entry has no device copies, so pin visibility only
+                // concerns the copies already in the map.
+                assert(new_e.device@.len() == 0);
+                lemma_pins_visible_entry(
+                    self.owners.map_view(),
+                    old(self).cache.map_view(),
+                    self.sessions.map_view(),
+                    key,
+                    new_e,
+                );
+                assert(self.cache.map_view() =~= old(self).cache.map_view().insert(key, new_e));
+                lemma_cache_entry_kept(old(self).cache.map_view(), key, new_e, None);
+                lemma_fills_visible_cache(
+                    self.copies.map_view(),
+                    old(self).cache.map_view(),
+                    self.cache.map_view(),
+                    self.sessions.map_view(),
+                    None,
+                );
             }
         }
         idx
@@ -8295,6 +9161,7 @@ impl BufferPool {
             final(self).blocks@ == old(self).blocks@,
     {
         let ghost pre_cache = self.cache.vals_spec();
+        let ghost pre_map = self.cache.map_view();
         let ghost pre_e = pre_cache[eidx as int];
         let mut entry = Entry {
             class: 0,
@@ -8303,11 +9170,27 @@ impl BufferPool {
             tokens: 0,
             remote: false,
         };
+        let ghost blank = entry;
         self.cache.swap_val(eidx, &mut entry);
         entry.remote = true;
         let ghost new_e = entry;
         self.cache.swap_val(eidx, &mut entry);
         proof {
+            // The device copies are unchanged: every pin stays visible (P5).
+            let key = old(self).cache.keys_spec()[eidx as int];
+            old(self).cache.lemma_map_view_at(eidx as int);
+            lemma_cache_drop_visible(
+                self.owners.map_view(),
+                self.copies.map_view(),
+                pre_map,
+                self.sessions.map_view(),
+                key,
+                blank,
+                new_e,
+                None,
+                false,
+                self.cache.map_view(),
+            );
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.blocks@,
                 self.ghost_held@,
@@ -8407,6 +9290,7 @@ impl BufferPool {
 
     /// Appends a device copy `(bid, maker)` to `self.cache` at `cidx`, transferring 1 reference
     /// from `ghost_held` and 1 private token from `ghost_priv` into `self.cache`.
+    #[verifier::spinoff_prover]
     pub(crate) fn cache_push_device(&mut self, cidx: usize, bid: BlockId, maker: Option<u64>)
         requires
             old(self).inv(),
@@ -8424,6 +9308,7 @@ impl BufferPool {
                         != old(self).blocks@[bid as int].unwrap().region_spec()
                 },
         ensures
+            forall|b: BlockId| b != bid ==> #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
             final(self).inv(),
             held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, bid, 1)),
             held_eq(final(self).ghost_priv@, held_dec(old(self).ghost_priv@, bid, 1)),
@@ -8441,7 +9326,14 @@ impl BufferPool {
             final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
             final(self).blocks@ == old(self).blocks@,
+            final(self).sessions == old(self).sessions,
+            // The pushed copy is the block's one device copy.
+            forall|k: Key, d: int|
+                final(self).cache.dom_spec().contains(k) && 0 <= d < final(self).cache.map_view()[k].device@.len()
+                    && (#[trigger] final(self).cache.map_view()[k].device@[d]).0 == bid
+                    ==> final(self).cache.map_view()[k].device@[d].1 == maker,
     {
+        let ghost pre_map = self.cache.map_view();
         let ghost pre_cache = self.cache.vals_spec();
         let ghost pre_entry = pre_cache[cidx as int];
         let ghost pre_gh = self.ghost_held@;
@@ -8640,6 +9532,71 @@ impl BufferPool {
                 };
             };
         }
+        proof {
+            // A block held privately is pinned by no owner, so its new device copy is visible to
+            // every pinning owner (P5).
+            let key = old(self).cache.keys_spec()[cidx as int];
+            old(self).cache.lemma_map_view_at(cidx as int);
+            self.cache.lemma_map_view_at(cidx as int);
+            assert(self.cache.map_view() =~= pre_map.insert(key, new_entry));
+            assert(new_entry.device@ == pre_map[key].device@.push((bid, maker)));
+            assert(block_roles_ok_fields(
+                pre_cache,
+                self.owners.vals_spec(),
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                pre_gh,
+                pre_gp,
+                self.ghost_commit@,
+                bid,
+            ));
+            assert forall|o: (ClientId, OwnerId)| !#[trigger] owner_pins(self.owners.map_view(), o, bid) by {
+                lemma_no_owner_pins(&self.owners, o, bid);
+            };
+            assert(device_pins_visible(self.owners.map_view(), self.sessions.map_view(), (bid, maker)));
+            lemma_pins_visible_push(
+                self.owners.map_view(),
+                pre_map,
+                self.sessions.map_view(),
+                key,
+                new_entry,
+                bid,
+                maker,
+            );
+
+            // No load fill writes `bid`, which had no device copy, so every load fill stays
+            // visible (P5).
+            lemma_cache_push_kept(pre_map, key, new_entry, bid, maker);
+            assert(seq_sum(pre_cache, f_entry_device_refs(bid)) == 0);
+            assert forall|t: (QueueId, RequestId), j: int|
+                self.copies.map_view().dom().contains(t) && 0 <= j < self.copies.map_view()[t]@.len()
+                    && is_load_fill(#[trigger] self.copies.map_view()[t]@[j])
+            implies Some(self.copies.map_view()[t]@[j].write) != Some(bid)
+            by {
+                lemma_load_fill_refs(self.copies, pre_cache, t, j);
+            };
+            lemma_fills_visible_cache(
+                self.copies.map_view(),
+                pre_map,
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                Some(bid),
+            );
+            self.cache.lemma_wf_lens();
+            assert(seq_sum(self.cache.vals_spec(), f_entry_device_refs(bid)) == 1);
+            let last = pre_map[key].device@.len() as int;
+            assert(self.cache.vals_spec()[cidx as int].device@[last] == (bid, maker));
+            assert forall|k: Key, d: int|
+                self.cache.dom_spec().contains(k) && 0 <= d < self.cache.map_view()[k].device@.len()
+                    && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
+            implies self.cache.map_view()[k].device@[d].1 == maker
+            by {
+                let c2 = choose|c: int| 0 <= c < self.cache.keys_spec().len() && self.cache.keys_spec()[c] == k;
+                self.cache.lemma_map_view_at(c2);
+                lemma_device_copy_unique(self.cache.vals_spec(), bid, cidx as int, last, c2, d);
+            };
+        }
     }
 
     /// Sets the host copy of `self.cache` at `cidx` (previously `None`), transferring 1 reference
@@ -8659,6 +9616,8 @@ impl BufferPool {
                 None => true,
             },
         ensures
+            final(self).sessions == old(self).sessions,
+            forall|b: BlockId| #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
             final(self).inv(),
             match host {
                 Some((hid, _, _)) => held_eq(final(self).ghost_held@, held_dec(old(self).ghost_held@, hid, 1))
@@ -8685,6 +9644,7 @@ impl BufferPool {
             final(self).blocks@ == old(self).blocks@,
     {
         let ghost pre_cache = self.cache.vals_spec();
+        let ghost pre_map = self.cache.map_view();
         let ghost pre_entry = pre_cache[cidx as int];
         let ghost pre_gh = self.ghost_held@;
         let ghost pre_gp = self.ghost_priv@;
@@ -8695,11 +9655,27 @@ impl BufferPool {
             tokens: 0,
             remote: false,
         };
+        let ghost blank = entry;
         self.cache.swap_val(cidx, &mut entry);
         entry.host = host;
         let ghost new_entry = entry;
         self.cache.swap_val(cidx, &mut entry);
         proof {
+            // The device copies are unchanged: every pin stays visible (P5).
+            let key = old(self).cache.keys_spec()[cidx as int];
+            old(self).cache.lemma_map_view_at(cidx as int);
+            lemma_cache_drop_visible(
+                self.owners.map_view(),
+                self.copies.map_view(),
+                pre_map,
+                self.sessions.map_view(),
+                key,
+                blank,
+                new_entry,
+                None,
+                false,
+                self.cache.map_view(),
+            );
             match host {
                 Some((hid, _, _)) => {
                     self.ghost_held = Ghost(held_dec(pre_gh, hid, 1));
@@ -8886,10 +9862,18 @@ impl BufferPool {
                     && (b as int) < old(self).blocks@.len()
                     && old(self).blocks@[b as int].is_some()
                     && old(self).blocks@[b as int].unwrap().valid.nonempty_spec(),
-                Held::Shared(b) => seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) == 1,
+                Held::Shared(b) => seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b)) == 1
+                    // The owner's session sees the block's device copy (P5).
+                    && block_seen_map(
+                        old(self).cache.map_view(),
+                        old(self).sessions.map_view(),
+                        b,
+                        old(self).owners.keys_spec()[oidx as int].0,
+                    ),
             },
         ensures
             final(self).inv(),
+            final(self).sessions == old(self).sessions,
             forall|b: BlockId| #[trigger] held_at(final(self).ghost_held@, b)
                 + (if held.block_id_spec() == b { 1nat } else { 0nat })
                 == held_at(old(self).ghost_held@, b)
@@ -9051,6 +10035,30 @@ impl BufferPool {
                 pos,
                 held,
             );
+            // A pin the insert adds is of a block whose device copy the owner's session sees.
+            let added = |b: BlockId| held == Held::Shared(b);
+            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
+                implies owner_pins(pre_owners_map, o, b) || (o.0 == okey.0 && added(b))
+            by {
+                if o == okey {
+                    lemma_seq_sum_update(
+                        pre_owner.tables@,
+                        class as int,
+                        new_owner.tables@[class as int],
+                        f_owner_table_shared_refs(b),
+                    );
+                } else {
+                    assert(self.owners.map_view()[o] == pre_owners_map[o]);
+                }
+            };
+            lemma_pins_visible_owners(
+                pre_owners_map,
+                self.owners.map_view(),
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                okey.0,
+                added,
+            );
         }
         prev
     }
@@ -9092,6 +10100,19 @@ impl BufferPool {
         let ghost new_owner = owner;
         self.owners.swap_val(oidx, &mut owner);
         proof {
+            // The tables are unchanged: no pin is added (P5).
+            assert(pins_visible_wf(self.owners.map_view(), self.cache.map_view(), self.sessions.map_view())) by {
+                old(self).owners.lemma_map_view_at(oidx as int);
+                assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+                assert(new_owner.tables == pre_owners_map[okey].tables);
+                lemma_pins_visible_owner_same(
+                    pre_owners_map,
+                    self.cache.map_view(),
+                    self.sessions.map_view(),
+                    okey,
+                    new_owner,
+                );
+            };
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                 self.blocks@,
                 self.ghost_held@,
@@ -9170,7 +10191,21 @@ impl BufferPool {
             assert(pre_owners_map[okey] == pre_owner) by {
                 old(self).owners.lemma_map_view_at(oidx as int);
             };
-            assert(owner_tables_wf(self.owners.map_view()));
+            assert(owner_tables_wf(self.owners.map_view())) by {
+                let post = self.owners.map_view();
+                assert forall|o: (ClientId, OwnerId), cls: int|
+                    post.dom().contains(o) && 0 <= cls < post[o].tables@.len()
+                    implies table_sorted(#[trigger] post[o].tables@[cls]@)
+                by {
+                    if o == okey {
+                        assert(post[o].tables == pre_owners_map[okey].tables);
+                    } else {
+                        assert(post[o] == pre_owners_map[o]);
+                    }
+                    assert(pre_owners_map.dom().contains(o));
+                    assert(table_sorted(pre_owners_map[o].tables@[cls]@));
+                };
+            };
             assert(deferred_commits_wf(
                 self.groups.vals_spec(),
                 self.owners.vals_spec(),
@@ -9337,6 +10372,21 @@ impl BufferPool {
         let ghost pre_gh = self.ghost_held@;
         let res = self.owners.remove(&(client, owner));
         proof {
+            // Removing an owner removes only its pins (P5).
+            let none = |_b: BlockId| false;
+            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
+                implies owner_pins(pre_owners_map, o, b) || (o.0 == client && none(b))
+            by {
+                assert(self.owners.map_view()[o] == pre_owners_map[o]);
+            };
+            lemma_pins_visible_owners(
+                pre_owners_map,
+                self.owners.map_view(),
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                client,
+                none,
+            );
             reveal(crate::collections::dense_remove_vals_spec);
             if res.is_some() {
                 let o = res.unwrap();
@@ -10122,6 +11172,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -10168,6 +11219,7 @@ impl BufferPool {
         requires
             old(self).inv(),
             old(self).trial.dom_spec().contains(epoch),
+            !old(self).sessions.dom_spec().contains(client),
         ensures
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
@@ -10183,7 +11235,29 @@ impl BufferPool {
             final(self).trial == old(self).trial,
             final(self).sessions.map_view() =~= old(self).sessions.map_view().insert(client, epoch),
     {
+        let ghost pre_sessions = self.sessions.map_view();
         let _ = self.sessions.insert(client, epoch);
+        proof {
+            // A client without a session pins no device copy an epoch on trial made (P5), so its
+            // new epoch leaves every pin visible.
+            reveal(pins_visible_wf);
+            let sm = self.sessions.map_view();
+            assert(pre_sessions.dom() =~= old(self).sessions.dom_spec());
+            assert forall|k: Key, d: int|
+                self.cache.map_view().dom().contains(k) && 0 <= d < self.cache.map_view()[k].device@.len()
+            implies device_pins_visible(self.owners.map_view(), sm, #[trigger] self.cache.map_view()[k].device@[d])
+            by {
+                let copy = self.cache.map_view()[k].device@[d];
+                assert(device_pins_visible(self.owners.map_view(), pre_sessions, copy));
+                assert forall|o: (ClientId, OwnerId)| #[trigger] owner_pins(self.owners.map_view(), o, copy.0)
+                    implies spec_visible_client(sm, copy.1, o.0)
+                by {
+                    assert(spec_visible_client(pre_sessions, copy.1, o.0));
+                };
+            };
+            // Every existing session keeps its epoch, so every load fill stays visible.
+            lemma_fills_visible_sessions(self.copies.map_view(), self.cache.map_view(), pre_sessions, sm);
+        }
     }
 
     pub(crate) fn sessions_remove(&mut self, client: ClientId)
@@ -10235,6 +11309,37 @@ impl BufferPool {
                     assert(!pre.groups.dom_spec().contains((client, k.1)));
                 }
             };
+            // No owner of `client` remains, so every pin's session is kept (P5).
+            reveal(pins_visible_wf);
+            assert forall|k: Key, d: int|
+                self.cache.map_view().dom().contains(k) && 0 <= d < self.cache.map_view()[k].device@.len()
+            implies device_pins_visible(self.owners.map_view(), sm, #[trigger] self.cache.map_view()[k].device@[d])
+            by {
+                let copy = self.cache.map_view()[k].device@[d];
+                assert(device_pins_visible(self.owners.map_view(), pre.sessions.map_view(), copy));
+                assert forall|o: (ClientId, OwnerId)| #[trigger] owner_pins(self.owners.map_view(), o, copy.0)
+                    implies spec_visible_client(sm, copy.1, o.0)
+                by {
+                    if o.0 == client {
+                        assert(!pre.owners.dom_spec().contains((client, o.1)));
+                    }
+                    assert(spec_visible_client(pre.sessions.map_view(), copy.1, o.0));
+                };
+            };
+            // A load fill is a worker copy and `client` has none, so every task with a load fill
+            // keeps its session.
+            assert forall|t: (QueueId, RequestId), j: int|
+                pre.copies.map_view().dom().contains(t) && 0 <= j < pre.copies.map_view()[t]@.len()
+                    && is_load_fill(#[trigger] pre.copies.map_view()[t]@[j])
+                    && pre.sessions.map_view().dom().contains(t.0.0)
+                implies sm.dom().contains(t.0.0) && sm[t.0.0] == pre.sessions.map_view()[t.0.0]
+            by {
+                reveal(fills_visible_wf);
+                if t.0.0 == client {
+                    assert(is_worker_copy(pre.copies.map_view()[t]@[j]));
+                }
+            };
+            lemma_fills_visible_sessions(self.copies.map_view(), self.cache.map_view(), pre.sessions.map_view(), sm);
             assert forall|k: (ClientId, OwnerId)| #[trigger] self.owners.map_view().dom().contains(k)
                 implies sm.dom().contains(k.0)
             by {
@@ -10465,6 +11570,14 @@ impl BufferPool {
                 _ => true,
             },
             copy_list_fill_disjoint(copies@),
+            // Every load fill has no deadline and the task's session sees the block it fills (P5).
+            forall|ci: int| 0 <= ci < copies@.len() && is_load_fill(#[trigger] copies@[ci])
+                ==> copies@[ci].deadline.is_none() && block_seen_map(
+                    old(self).cache.map_view(),
+                    old(self).sessions.map_view(),
+                    copies@[ci].write,
+                    task.0.0,
+                ),
             forall|i: int, k: (QueueId, RequestId), j: int|
                 #![trigger copies@[i], old(self).copies.map_view()[k]@[j]]
                 0 <= i < copies@.len()
@@ -10704,6 +11817,8 @@ impl BufferPool {
                     }
                 };
             };
+            lemma_fills_visible_insert(pre, self.cache.map_view(), self.sessions.map_view(), task, ins_cs);
+            assert(self.copies.map_view() =~= pre.insert(task, ins_cs));
         }
     }
 
@@ -10944,6 +12059,10 @@ impl BufferPool {
                     }
                 };
             };
+            // The list only lost its first copy: every load fill stays visible (P5).
+            old(self).copies.lemma_map_view_at(cidx as int);
+            lemma_fills_visible_pop(pre_copies_map, self.cache.map_view(), self.sessions.map_view(), tkey, new_list);
+            assert(self.copies.map_view() =~= pre_copies_map.insert(tkey, new_list));
         }
         (copy, last)
     }
@@ -11165,6 +12284,9 @@ impl BufferPool {
                     };
                 };
             }
+            // The task's copies leave: every remaining load fill stays visible (P5).
+            lemma_fills_visible_remove(pre_map, self.cache.map_view(), self.sessions.map_view(), task);
+            assert(self.copies.map_view() =~= pre_map.remove(task));
         }
         res
     }
@@ -12695,6 +13817,28 @@ impl BufferPool {
         let _ = self.owners.insert((client, owner), new_owner);
         proof {
             reveal(crate::collections::dense_insert_vals_spec);
+            // The new owner's tables are empty: it pins nothing (P5).
+            let none = |_b: BlockId| false;
+            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
+                implies owner_pins(pre_owners_map, o, b) || (o.0 == client && none(b))
+            by {
+                if o == (client, owner) {
+                    assert forall|c: int| 0 <= c < ins_o.tables@.len() implies
+                        f_owner_table_shared_refs(b)(#[trigger] ins_o.tables@[c]) == 0
+                    by {};
+                    lemma_seq_sum_zero(ins_o.tables@, f_owner_table_shared_refs(b));
+                } else {
+                    assert(self.owners.map_view()[o] == pre_owners_map[o]);
+                }
+            };
+            lemma_pins_visible_owners(
+                pre_owners_map,
+                self.owners.map_view(),
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                client,
+                none,
+            );
             self.ghost_held = Ghost(held_dec(pre_gh, block_id, 1));
             self.ghost_priv = Ghost(held_dec(pre_gp, block_id, 1));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
@@ -13372,8 +14516,38 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
             final(self).groups == old(self).groups,
+            // The copy that leaves is the one at `dev_at` (the host copy when `None`); only the
+            // cache changes.
+            dev_at.is_some() || old(self).cache.vals_spec()[cidx as int].host.is_some() ==> res.is_some(),
+            match res {
+                Some(left) => {
+                    &&& left == match dev_at {
+                        Some(at) => old(self).cache.vals_spec()[cidx as int].device@[at as int].0,
+                        None => old(self).cache.vals_spec()[cidx as int].host.unwrap().0,
+                    }
+                    &&& held_at(old(self).ghost_held@, left) == 0
+                }
+                None => true,
+            },
+            forall|b: BlockId| res != Some(b) ==>
+                seq_sum(final(self).cache.vals_spec(), f_entry_device_refs(b))
+                    == seq_sum(old(self).cache.vals_spec(), f_entry_device_refs(b))
+                && seq_sum(final(self).cache.vals_spec(), f_entry_host_refs(b))
+                    == seq_sum(old(self).cache.vals_spec(), f_entry_host_refs(b)),
+            forall|b: BlockId| #[trigger] device_copies_kept(old(self).cache.map_view(), final(self).cache.map_view(), b),
+            final(self).blocks@ == old(self).blocks@,
+            final(self).regions@ == old(self).regions@,
+            final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
     {
+        proof {
+            // The cache so far keeps every copy it had.
+            lemma_kept_refl(self.cache.map_view());
+        }
         let ghost pre_cache = self.cache.vals_spec();
+        let ghost pre_map = self.cache.map_view();
         let ghost pre_entry = pre_cache[cidx as int];
         let ghost pre_gh = self.ghost_held@;
         let mut entry = Entry {
@@ -13383,6 +14557,7 @@ impl BufferPool {
             tokens: 0,
             remote: false,
         };
+        let ghost blank = entry;
         self.cache.swap_val(cidx, &mut entry);
         let left: BlockId = match dev_at {
             Some(at) => entry.device.remove(at).0,
@@ -13392,6 +14567,7 @@ impl BufferPool {
                     self.cache.swap_val(cidx, &mut entry);
                     proof {
                         assert(self.cache.vals_spec() =~= pre_cache);
+                        assert(self.cache.map_view() == old(self).cache.map_view());
                     }
                     return None;
                 }
@@ -13403,6 +14579,27 @@ impl BufferPool {
         let ghost mid_cache = self.cache.vals_spec();
         if empty {
             let _ = self.cache.remove_at(cidx);
+        }
+        proof {
+            // Every device copy the entry keeps is one it had: every pin and every load fill
+            // stays visible (P5).
+            let key = old(self).cache.keys_spec()[cidx as int];
+            old(self).cache.lemma_map_view_at(cidx as int);
+            lemma_cache_drop_visible(
+                self.owners.map_view(),
+                self.copies.map_view(),
+                pre_map,
+                self.sessions.map_view(),
+                key,
+                blank,
+                new_entry,
+                match dev_at {
+                    Some(at) => Some(at as int),
+                    None => None,
+                },
+                empty,
+                self.cache.map_view(),
+            );
         }
         proof {
             self.ghost_held = Ghost(held_inc(pre_gh, left, 1));
@@ -13671,7 +14868,9 @@ impl BufferPool {
             match res {
                 Some(bid) => (bid as int) < self.blocks@.len()
                     && self.blocks@[bid as int].is_some()
-                    && seq_sum(self.cache.vals_spec(), f_entry_device_refs(bid)) == 1,
+                    && seq_sum(self.cache.vals_spec(), f_entry_device_refs(bid)) == 1
+                    // The block's one device copy is one `client`'s session sees (P5).
+                    && block_seen_map(self.cache.map_view(), self.sessions.map_view(), bid, client),
                 None => true,
             },
     {
@@ -13728,6 +14927,15 @@ impl BufferPool {
                         bid,
                     ));
                     self.lemma_held_is_live(bid);
+                    assert forall|k: Key, d: int|
+                        self.cache.map_view().dom().contains(k) && 0 <= d < self.cache.map_view()[k].device@.len()
+                            && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
+                        implies spec_visible_client(self.sessions.map_view(), self.cache.map_view()[k].device@[d].1, client)
+                    by {
+                        let c2 = choose|c: int| 0 <= c < self.cache.keys_spec().len() && self.cache.keys_spec()[c] == k;
+                        self.cache.lemma_map_view_at(c2);
+                        lemma_device_copy_unique(self.cache.vals_spec(), bid, cidx as int, i as int, c2, d);
+                    };
                 }
                 return Some(bid);
             }
@@ -13770,6 +14978,13 @@ impl BufferPool {
                 self.cache == old(self).cache,
                 keeps_outputs(*old(self), *self),
                 0 <= ki <= keys@.len(),
+                self.sessions == old(self).sessions,
+                forall|j: int| 0 <= j < blocks@.len() ==> block_seen_map(
+                    old(self).cache.map_view(),
+                    old(self).sessions.map_view(),
+                    #[trigger] blocks@[j],
+                    client,
+                ),
                 blocks@.len() == ki,
                 forall|j: int| 0 <= j < blocks@.len() ==> {
                     &&& (blocks@[j] as int) < self.blocks@.len()
@@ -13849,6 +15064,13 @@ impl BufferPool {
                     &&& seq_sum(self.cache.vals_spec(), f_entry_device_refs(blocks@[j])) == 1
                 },
                 0 <= bi <= blocks@.len(),
+                self.sessions == old(self).sessions,
+                forall|j: int| 0 <= j < blocks@.len() ==> block_seen_map(
+                    old(self).cache.map_view(),
+                    old(self).sessions.map_view(),
+                    #[trigger] blocks@[j],
+                    client,
+                ),
                 forall|b: BlockId| #[trigger] held_at(self.ghost_held@, b)
                     == held_at(start_gh, b) + bid_seq_count(blocks@.subrange(0, bi as int), b),
             decreases blocks@.len() - bi,
@@ -14180,6 +15402,53 @@ impl BufferPool {
                         }
                     };
                 };
+                // Every new pin is of a block whose one device copy the pinning session sees.
+                assert(pins_visible_wf(self.owners.map_view(), self.cache.map_view(), self.sessions.map_view())) by {
+                    let added = |b: BlockId| blocks@.contains(b);
+                    assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+                    assert(blocks@.subrange(0, blocks@.len() as int) =~= blocks@);
+                    assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
+                        implies owner_pins(pre_owners_map, o, b) || (o.0 == client && added(b))
+                    by {
+                        if o == (client, owner) {
+                            if (class as int) < pre_owner.tables@.len() {
+                                assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
+                                lemma_seq_sum_update(
+                                    pre_owner.tables@,
+                                    class as int,
+                                    new_owner.tables@[class as int],
+                                    f_owner_table_shared_refs(b),
+                                );
+                                if !blocks@.contains(b) {
+                                    assert forall|j: int| 0 <= j < blocks@.len() implies
+                                        f_bid_count(b)(#[trigger] blocks@[j]) == 0
+                                    by {};
+                                    lemma_seq_sum_zero(blocks@, f_bid_count(b));
+                                }
+                            } else {
+                                assert(new_owner == pre_owner);
+                            }
+                        } else {
+                            assert(self.owners.map_view()[o] == pre_owners_map[o]);
+                        }
+                    };
+                    assert forall|k: Key, d: int|
+                        self.cache.map_view().dom().contains(k) && 0 <= d < self.cache.map_view()[k].device@.len()
+                            && added((#[trigger] self.cache.map_view()[k].device@[d]).0)
+                    implies spec_visible_client(self.sessions.map_view(), self.cache.map_view()[k].device@[d].1, client)
+                    by {
+                        let j = choose|j: int| 0 <= j < blocks@.len() && blocks@[j] == self.cache.map_view()[k].device@[d].0;
+                        assert(block_seen_map(old(self).cache.map_view(), old(self).sessions.map_view(), blocks@[j], client));
+                    };
+                    lemma_pins_visible_owners(
+                        pre_owners_map,
+                        self.owners.map_view(),
+                        self.cache.map_view(),
+                        self.sessions.map_view(),
+                        client,
+                        added,
+                    );
+                };
             }
         }
 
@@ -14373,6 +15642,33 @@ impl BufferPool {
         let ghost new_owner = found;
         self.owners.swap_val(oidx, &mut found);
         proof {
+            // Releasing positions only removes pins (P5).
+            let okey = self.owners.keys_spec()[oidx as int];
+            old(self).owners.lemma_map_view_at(oidx as int);
+            assert(pre_owners_map[okey] == pre_owner);
+            assert(self.owners.map_view() =~= pre_owners_map.insert(okey, new_owner));
+            assert forall|b: BlockId| #[trigger] owner_shared_refs(new_owner, b) > 0
+                implies owner_shared_refs(pre_owners_map[okey], b) > 0
+            by {
+                if (class as int) < pre_owner.tables@.len() {
+                    assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
+                    lemma_seq_sum_update(
+                        pre_owner.tables@,
+                        class as int,
+                        new_owner.tables@[class as int],
+                        f_owner_table_shared_refs(b),
+                    );
+                } else {
+                    assert(new_owner == pre_owner);
+                }
+            };
+            lemma_pins_visible_owner_same(
+                pre_owners_map,
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                okey,
+                new_owner,
+            );
             self.ghost_held = Ghost(held_map_add(
                 pre_gh,
                 |b: BlockId| seq_sum(removed@, |h: Held| if h.block_id_spec() == b { 1nat } else { 0nat }),
@@ -16372,6 +17668,8 @@ impl BufferPool {
             old(self).blocks@[block as int].unwrap().valid.nonempty_spec(),
             old(self).blocks@[block as int].unwrap().has_storage_spec(),
             cidx < old(self).cache.keys_spec().len(),
+            // The owner's session sees the new device copy (P5).
+            spec_visible_client(old(self).sessions.map_view(), maker, client),
             forall|d: int|
                 0 <= d < old(self).cache.vals_spec()[cidx as int].device@.len() ==> {
                     let ob = (#[trigger] old(self).cache.vals_spec()[cidx as int].device@[d]).0;
@@ -16483,6 +17781,96 @@ impl BufferPool {
         let ghost new_entry = entry;
         self.cache.swap_val(cidx, &mut entry);
         proof {
+            // The block was neither pinned nor a device copy; its one new pin is the sharing
+            // owner's, whose session sees its new device copy (P5).
+            let pre_map = old(self).cache.map_view();
+            let key = old(self).cache.keys_spec()[cidx as int];
+            old(self).cache.lemma_map_view_at(cidx as int);
+            self.cache.lemma_map_view_at(cidx as int);
+            assert(self.cache.map_view() =~= pre_map.insert(key, new_entry));
+            assert(block_roles_ok_fields(
+                pre_cache,
+                pre_owners,
+                self.groups.vals_spec(),
+                self.holds.vals_spec(),
+                self.copies.vals_spec(),
+                pre_gh,
+                self.ghost_priv@,
+                pre_gc,
+                block,
+            ));
+            assert forall|o: (ClientId, OwnerId)| !#[trigger] owner_pins(pre_owners_map, o, block) by {
+                lemma_no_owner_pins(&old(self).owners, o, block);
+            };
+            assert forall|k: Key, d: int|
+                pre_map.dom().contains(k) && 0 <= d < pre_map[k].device@.len()
+            implies (#[trigger] pre_map[k].device@[d]).0 != block
+            by {
+                let c2 = choose|c: int| 0 <= c < old(self).cache.keys_spec().len() && old(self).cache.keys_spec()[c] == k;
+                old(self).cache.lemma_map_view_at(c2);
+                if pre_map[k].device@[d].0 == block {
+                    lemma_seq_sum_at(pre_cache[c2].device@, d, f_device_refs(block));
+                    lemma_seq_sum_at(pre_cache, c2, f_entry_device_refs(block));
+                }
+            };
+            assert forall|o: (ClientId, OwnerId), b: BlockId| #[trigger] owner_pins(self.owners.map_view(), o, b)
+                implies owner_pins(pre_owners_map, o, b) || (o == (client, owner) && b == block)
+            by {
+                if let Some((oidx, new_owner)) = new_owner_ghost {
+                    self.owners.lemma_map_view_at(oidx as int);
+                    assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+                    assert(pre_owners_map[(client, owner)] == pre_owners[oidx as int]);
+                    if o == (client, owner) {
+                        if (class as int) < pre_owners[oidx as int].tables@.len() {
+                            assert(new_owner.tables@ =~= pre_owners[oidx as int].tables@.update(
+                                class as int,
+                                new_owner.tables@[class as int],
+                            ));
+                            lemma_seq_sum_update(
+                                pre_owners[oidx as int].tables@,
+                                class as int,
+                                new_owner.tables@[class as int],
+                                f_owner_table_shared_refs(b),
+                            );
+                        } else {
+                            assert(new_owner == pre_owners[oidx as int]);
+                        }
+                    } else {
+                        assert(self.owners.map_view()[o] == pre_owners_map[o]);
+                    }
+                } else {
+                    assert(self.owners.map_view() == pre_owners_map);
+                }
+            };
+            lemma_pins_visible_share(
+                pre_owners_map,
+                self.owners.map_view(),
+                pre_map,
+                self.sessions.map_view(),
+                (client, owner),
+                key,
+                new_entry,
+                block,
+                maker,
+            );
+            // No load fill writes `block`, which had no device copy, so every load fill stays
+            // visible (P5).
+            lemma_cache_push_kept(pre_map, key, new_entry, block, maker);
+            assert(seq_sum(pre_cache, f_entry_device_refs(block)) == 0);
+            assert forall|t: (QueueId, RequestId), j: int|
+                self.copies.map_view().dom().contains(t) && 0 <= j < self.copies.map_view()[t]@.len()
+                    && is_load_fill(#[trigger] self.copies.map_view()[t]@[j])
+            implies Some(self.copies.map_view()[t]@[j].write) != Some(block)
+            by {
+                lemma_load_fill_refs(old(self).copies, pre_cache, t, j);
+            };
+            lemma_fills_visible_cache(
+                self.copies.map_view(),
+                pre_map,
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                Some(block),
+            );
             if let Some((oidx, new_owner)) = new_owner_ghost {
                 self.owners.lemma_map_view_at(oidx as int);
                 assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
