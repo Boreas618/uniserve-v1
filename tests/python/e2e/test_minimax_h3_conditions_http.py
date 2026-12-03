@@ -3,9 +3,10 @@
 Serves the published Ulysses-4 deployments and sends the seed-42 requests
 of the conditioned workloads of the evaluation guide
 (``docs/minimax_h3/evaluation/workloads``):
-the official first-frame request (W3) on the base release's ``transformer``
-deployment and on a FastH3 DMD student of it, and the image-plus-audio (W4)
-and official video-plus-audio (W5) reference requests on the
+the official first-frame request (``fl2va-8s``) on the base release's
+``transformer`` deployment and on a FastH3 DMD student of it, and the
+image-plus-audio (``ref2va-image-voice-5s``) and official video-plus-audio
+(``ref2va-video-voice-5s``) reference requests on the
 ``transformer_ref`` deployment, with the base release's reference DiT and
 with a FastH3 OmniRef export.
 An OmniRef deployment that states a smaller condition capacity than the
@@ -141,7 +142,7 @@ FIRST_FRAME_OPTIONS: dict[str, Any] = {
 def test_base_first_frame_request(
     deployments: Deployments, repository: Path, inputs: Path, tmp_path: Path
 ) -> None:
-    request = _request(repository, "w3", inputs)
+    request = _request(repository, "fl2va-8s", inputs)
     with (
         _serve(
             deployments,
@@ -170,9 +171,9 @@ def test_fasth3_first_frame_request(
     deployments: Deployments, repository: Path, inputs: Path, tmp_path: Path
 ) -> None:
     """A FastH3 DMD student serves its partition's keyframe requests."""
-    request = _request(repository, "w3", inputs)
+    request = _request(repository, "fl2va-8s", inputs)
     # The student generates 16:9 at 768p; eight seconds and a 2048-token
-    # prompt capacity admit W3, and the deployment provisions the two
+    # prompt capacity admit `fl2va-8s`, and the deployment provisions the two
     # keyframes a request may bring in tiles of their own.
     with (
         _serve(
@@ -198,9 +199,9 @@ def test_fasth3_first_frame_request(
 def _reference_requests(
     server: Server, requests: dict[str, dict[str, Any]], directory: Path
 ) -> None:
-    """Send W4 and W5 (`requests`, by workload) to the reference deployment
-    `server`; each serves complete media whose denoising steps replay
-    captured graphs.
+    """Send ``ref2va-image-voice-5s`` and ``ref2va-video-voice-5s`` (`requests`,
+    by workload) to the reference deployment `server`; each serves complete
+    media whose denoising steps replay captured graphs.
     """  # noqa: D205
     with media.api(server) as api:
         video = api.get("/v1/capabilities").json()["video"]["model"]
@@ -241,7 +242,8 @@ def test_base_reference_requests(
     deployments: Deployments, repository: Path, inputs: Path, tmp_path: Path
 ) -> None:
     requests = {
-        name: _request(repository, name, inputs) for name in ("w4", "w5")
+        name: _request(repository, name, inputs)
+        for name in ("ref2va-image-voice-5s", "ref2va-video-voice-5s")
     }
     with _serve(
         deployments,
@@ -276,7 +278,8 @@ def test_omniref_reference_requests(
     # The OmniRef export reads the parts it omits from the Hugging Face
     # cache at the base revision it pins.
     requests = {
-        name: _request(repository, name, inputs) for name in ("w4", "w5")
+        name: _request(repository, name, inputs)
+        for name in ("ref2va-image-voice-5s", "ref2va-video-voice-5s")
     }
     with _serve(
         deployments,
@@ -289,13 +292,14 @@ def test_omniref_reference_requests(
         _reference_requests(server, requests, tmp_path)
 
 
-# The image-plus-audio request (W4) packs 7,808 condition rows on OmniRef when
-# references are enlarged to the released pipeline's encoding size: its
-# 2560x1440 reference image, enlarged to a 2048-pixel short edge, fills 57
-# whole 128-row tiles (7,296 rows of video latents) and the five-second voice
-# four (two tracks of 207 rows, 414 rows of audio latents). This deployment
-# states a 7,680-row condition capacity: each of W4's condition products fits
-# it and their packed rows do not. W4's image without its voice fits.
+# The image-plus-audio request (`ref2va-image-voice-5s`) packs 7,808 condition
+# rows on OmniRef when references are enlarged to the released pipeline's
+# encoding size: its 2560x1440 reference image, enlarged to a 2048-pixel short
+# edge, fills 57 whole 128-row tiles (7,296 rows of video latents) and the
+# five-second voice four (two tracks of 207 rows, 414 rows of audio latents).
+# This deployment states a 7,680-row condition capacity: each of
+# `ref2va-image-voice-5s`'s condition products fits it and their packed rows do
+# not. `ref2va-image-voice-5s`'s image without its voice fits.
 SMALL_CAPACITY_OPTIONS: dict[str, Any] = {
     "mm_processor_kwargs": {"enlarge_references": True},
     "max_model_len": 8192,
@@ -311,10 +315,10 @@ SMALL_CAPACITY_OPTIONS: dict[str, Any] = {
 def test_omniref_refuses_conditions_above_capacity(
     deployments: Deployments, repository: Path, inputs: Path, tmp_path: Path
 ) -> None:
-    # Each of W4's condition products fits its bound, and the server counts
-    # its conditions in the denoiser's tiles and refuses it; the deployment
-    # then serves its image-only form.
-    packed = _request(repository, "w4", inputs)
+    # Each of `ref2va-image-voice-5s`'s condition products fits its bound, and
+    # the server counts its conditions in the denoiser's tiles and refuses it;
+    # the deployment then serves its image-only form.
+    packed = _request(repository, "ref2va-image-voice-5s", inputs)
     image_only = {
         **packed,
         "input_references": packed["input_references"][:1],

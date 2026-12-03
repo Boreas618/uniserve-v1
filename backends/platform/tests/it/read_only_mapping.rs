@@ -1,4 +1,4 @@
-//! The device test of the read-only mapping assumption (V1 of `tools/verification/README.md`):
+//! The device test of the read-only mapping assumption (`tools/verification/README.md`):
 //!
 //! A write by a CUDA kernel into a read-only VMM mapping (`Protection::ReadOnly`) fails its
 //! CUDA context with an illegal address error and leaves every physical byte untouched, while
@@ -23,13 +23,13 @@ const KERNELS: &[u8] = include_bytes!("fixtures/kernels.ptx");
 /// the device context reports an illegal memory access without altering the shared bytes.
 #[test]
 #[ignore = "child helper invoked by writing_a_read_only_shared_block_faults_and_keeps_bytes"]
-fn v1_fault_writer_child() {
-    let Ok(raw_fd_str) = std::env::var("EVOSERVE_V1_FD") else {
+fn fault_writer_child() {
+    let Ok(raw_fd_str) = std::env::var("EVOSERVE_FAULT_WRITER_FD") else {
         return;
     };
     let raw_fd: i32 = raw_fd_str.parse().expect("valid inherited fd");
-    let bytes: usize = std::env::var("EVOSERVE_V1_BYTES")
-        .expect("EVOSERVE_V1_BYTES")
+    let bytes: usize = std::env::var("EVOSERVE_FAULT_WRITER_BYTES")
+        .expect("EVOSERVE_FAULT_WRITER_BYTES")
         .parse()
         .expect("valid byte length");
 
@@ -112,19 +112,19 @@ fn writing_a_read_only_shared_block_faults_and_keeps_bytes() {
     let status = Command::new(exe)
         .args([
             "--exact",
-            "v1_readonly::v1_fault_writer_child",
+            "read_only_mapping::fault_writer_child",
             "--ignored",
             "--nocapture",
         ])
-        .env("EVOSERVE_V1_FD", child_fd.to_string())
-        .env("EVOSERVE_V1_BYTES", granularity.to_string())
+        .env("EVOSERVE_FAULT_WRITER_FD", child_fd.to_string())
+        .env("EVOSERVE_FAULT_WRITER_BYTES", granularity.to_string())
         .status()
-        .expect("spawn V1 fault writer child");
+        .expect("spawn the fault writer child");
     // SAFETY: parent closes its duplicated copy after child exits.
     unsafe { libc::close(child_fd) };
     assert!(
         status.success(),
-        "V1 fault writer child did not observe the expected illegal-address fault: {status}"
+        "the fault writer child did not observe the expected illegal-address fault: {status}"
     );
 
     // Verify every physical byte in the shared block is completely untouched in the parent's

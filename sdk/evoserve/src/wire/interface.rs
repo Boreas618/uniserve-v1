@@ -279,7 +279,6 @@ pub fn unknown(interface: &str, method: u32) -> Error {
 /// A decision's answer as it crosses the module boundary: each pick crosses as the position of
 /// its candidate in the order the candidates were lent across it.
 pub trait Answer<'s>: Sized {
-    // NAME-PENDING: `Answer`.
     /// The picks a stub turns positions back into, one table per kind of candidate the decision
     /// lends, in the order of the method's parameters: each entry is a candidate's pick until an
     /// answer names it.
@@ -300,13 +299,11 @@ pub trait Answer<'s>: Sized {
     fn decode(wire: Self::Wire, lent: &mut Self::Lent) -> Result<Self>;
 }
 
-// NAME-PENDING: `position`.
 /// The position `pick` names in the decision of `brand`, as it crosses the boundary.
 pub fn position<'s, T>(brand: &Brand<'s>, pick: Pick<'s, T>) -> u32 {
     u32::try_from(brand.index(pick)).unwrap_or(u32::MAX)
 }
 
-// NAME-PENDING: `picked`.
 /// The pick of the candidate at `position` of `lent`, taken from it: the stub's check of an
 /// answer's range and uniqueness.
 ///
@@ -327,7 +324,6 @@ pub fn picked<'s, T>(lent: &mut [Option<Pick<'s, T>>], position: u32) -> Result<
         .ok_or_else(|| Error::new(format!("the answer names candidate {position} twice")))
 }
 
-// NAME-PENDING: `mounted` (a Linux mount point: the implementation mounted at a path).
 /// Lends a decision on to the implementation of `I` mounted at the path that covers `key`: the
 /// composition of decisions. `decide` is handed that implementation's
 /// stub, the same one the base calls a package's implementation through, so the candidates it
@@ -365,7 +361,6 @@ pub fn mounted<I: Interface + ?Sized, R>(
 /// the encoded value returned or the call's failure.
 type Call<'a, E> = dyn FnMut(u32, &[u8]) -> std::result::Result<Vec<u8>, E> + 'a;
 
-// NAME-PENDING: `Stub`.
 /// The host's implementation of a decision interface `I`: a package's implementation in its
 /// instance, called through `call` (the method's index and its encoded arguments, to the
 /// encoded value the implementation returned, or the call's failure, which includes the

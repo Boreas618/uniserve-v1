@@ -298,14 +298,12 @@ pub trait ObservationObject: Send {
     /// from the daemon for the call. The `stats` table itself is read through cursors
     /// ([`Self::fetch_stats`]).
     fn stats_snapshot(&self, names: &[String]) -> Result<Vec<u8>>;
-    // NAME-PENDING: `fetch_stats`.
     /// Returns the next rows of the `stats` cursor `cursor` as a JSON array, an empty one once the
     /// cursor read every row. The first fetch of a cursor number within a request declares it
     /// over the metrics `names` (every metric when empty); a later fetch of it reads on, its
     /// `names` ignored. Each fetch is a message of rows at most, each series' rows read at one
     /// instant, so a table of any size is read whole.
     fn fetch_stats(&self, cursor: u32, names: &[String]) -> Result<Vec<u8>>;
-    // NAME-PENDING: `fetch_events`.
     /// Returns the next rows of the `events` cursor `cursor` as a JSON array, an empty one once
     /// the cursor read every row: as [`Self::fetch_stats`], its first fetch declaring it over the
     /// event `kinds` (every kind when empty), the events appended up to then and the spans the

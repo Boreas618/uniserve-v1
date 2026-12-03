@@ -1012,7 +1012,6 @@ pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::startup()?.stats_snapshot(names)
 }
 
-// NAME-PENDING: `fetch_stats`.
 /// Fetches the next rows of the cursor `cursor` over the daemon's `stats` observation table, as
 /// a JSON array, empty once it read every row; its first fetch declares it over the metrics
 /// `names` (every metric when empty).
@@ -1020,7 +1019,6 @@ pub fn fetch_stats(cursor: u32, names: &[String]) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::startup()?.fetch_stats(cursor, names)
 }
 
-// NAME-PENDING: `fetch_events`.
 /// Fetches the next rows of the cursor `cursor` over the daemon's `events` observation table, as
 /// a JSON array, empty once it read every row; its first fetch declares it over the event `kinds`
 /// (every kind when empty).
