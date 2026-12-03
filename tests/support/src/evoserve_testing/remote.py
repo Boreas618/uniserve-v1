@@ -26,6 +26,8 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 
+from evoserve_testing.retire import KILLED_S
+
 #: ssh's options: no password prompt, and its own messages limited to
 #: errors, so a command's output is the command's alone.
 SSH_OPTIONS = ("-o", "BatchMode=yes", "-o", "LogLevel=ERROR")
@@ -127,6 +129,25 @@ class RemoteHost:
             timeout=COMMAND_S,
             check=True,
         )
+
+    def retire(self, runtime: str, *, bound_s: float) -> list[int]:
+        """Retire what runs there under the runtime directory `runtime`
+        (:func:`evoserve_testing.retire.retire`, run there by the host's
+        ``python3``) and return the processes that were still running.
+
+        Raises:
+            subprocess.CalledProcessError: When a process or a GPU claim
+                outlived the retirement, with the reason in its output.
+        """  # noqa: D205
+        script = Path(__file__).with_name("retire.py")
+        output = self.run(
+            "python3",
+            str(script),
+            runtime,
+            str(bound_s),
+            timeout_s=bound_s + 2 * KILLED_S + COMMAND_S,
+        )
+        return [int(pid) for pid in output.split()]
 
     @contextmanager
     def runtime_directory(self) -> Iterator[str]:
