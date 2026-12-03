@@ -7,12 +7,15 @@
 //! or a byte count). Writing one is a clock read and three stores into the writer's own ring:
 //! no lock is taken and nothing is allocated.
 //!
-//! **Rings.** Each thread writes the ring it claimed at its first record ([`begin`], [`end`],
-//! [`member`], [`bytes`]), which it releases when it exits for the next thread to claim, so a
-//! process holds as many rings as it ran threads at once. A ring keeps its last [`Ring::capacity`] records and overwrites the
-//! oldest; a reader copies every ring without stopping its writer ([`records`]) and drops the
-//! records its writer overwrote meanwhile. Each ring carries the place its records come from
-//! ([`Label`]: a worker's group and rank, a scheduler's index).
+//! **Rings.** Each thread writes two rings, one for the stages of a request's arrival and one for
+//! the stages that repeat as requests progress ([`Retention`]), each claimed at the thread's first
+//! record of its stages ([`begin`], [`end`], [`member`], [`bytes`]) and released when the thread
+//! exits for the next thread to claim, so a process holds at most two rings per thread it ran at
+//! once. A ring keeps its last [`Ring::capacity`] records and overwrites the oldest, so a
+//! request's arrival is overwritten only by later arrivals, never by the steps and tokens of the
+//! requests beside it; a reader copies every ring without stopping its writer ([`records`]) and
+//! drops the records its writer overwrote meanwhile. Each ring carries the place its records come
+//! from ([`Label`]: a worker's group and rank, a scheduler's index).
 //!
 //! **Spans.** A process turns its records into [`Span`]s itself ([`spans`]), naming each stage,
 //! so a reader of another build reads its spans by name. A begin pairs with the
@@ -28,7 +31,7 @@
 //! message of its interface takes, and the end the next page starts from. A process reads its
 //! rings again for each page, so a page holds what its rings keep then.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -36,8 +39,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::lock;
 
-/// The records a thread's ring holds: 1 MiB of records, the last tens of thousands of stages a
-/// thread passed through.
+/// The records each of a thread's rings holds: 1 MiB of records, the last tens of thousands of
+/// stages of its [`Retention`] the thread passed through.
 pub const THREAD_RECORDS: usize = 1 << 16;
 
 /// The points a record can name: 14 bits.
@@ -106,9 +109,39 @@ pub enum Owner {
     Submission,
 }
 
-/// Declares the stages: each with its point, its name, its process and what its id names.
+/// Which of its thread's two rings keeps a stage's records.
+///
+/// A request passes the stages of its arrival once, while the stages of its progress repeat
+/// with every step, batch and piece of output of every request a thread serves: a scheduler that
+/// forms batches of 64 requests writes a membership record per request per batch, thousands a
+/// second, and a ring that held both kinds would overwrite a request's arrival within seconds,
+/// before its first token or the end of a read's `span_window`. Each kind has a ring of its own,
+/// so a thread's arrival ring holds its last `THREAD_RECORDS / 2` arrival stages however many
+/// progress records the thread writes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Retention {
+    /// A stage a request passes on its way to its first step: its receipt, parsing, rendering,
+    /// tokenizing, media, routing, hand-over, enqueuing and admission, and a P/D handoff.
+    Arrival,
+    /// A stage that repeats as requests progress: each step, batch, growth, piece of output and
+    /// question or request of the buffer pool.
+    Progress,
+}
+
+impl Retention {
+    /// The index of the thread's ring of this retention.
+    const fn index(self) -> usize {
+        match self {
+            Self::Arrival => 0,
+            Self::Progress => 1,
+        }
+    }
+}
+
+/// Declares the stages: each with its point, its name, its process, what its id names and which
+/// of its thread's rings keeps its records.
 macro_rules! stages {
-    ($($(#[$doc:meta])* $stage:ident = $point:literal, $name:literal, $process:ident, $owner:ident;)*) => {
+    ($($(#[$doc:meta])* $stage:ident = $point:literal, $name:literal, $process:ident, $owner:ident, $retention:ident;)*) => {
         /// A stage a request or a batch passes through, as the process that runs it records it.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u16)]
@@ -141,6 +174,13 @@ macro_rules! stages {
                 }
             }
 
+            /// Which of its thread's rings keeps the stage's records.
+            pub fn retention(self) -> Retention {
+                match self {
+                    $(Self::$stage => Retention::$retention,)*
+                }
+            }
+
             /// The stage at `point`, if one is.
             pub fn of(point: u16) -> Option<Self> {
                 match point {
@@ -155,98 +195,98 @@ macro_rules! stages {
 stages! {
     /// The daemon received the request: from the handler call of the bytes that complete it
     /// until its handler answered what to do with it.
-    Receive = 1, "receive", Daemon, Request;
+    Receive = 1, "receive", Daemon, Request, Arrival;
     /// The handler framed, parsed and validated the request.
-    Parse = 2, "parse", Handler, Request;
+    Parse = 2, "parse", Handler, Request, Arrival;
     /// The processor rendered the chat template.
-    Template = 3, "template", Handler, Request;
+    Template = 3, "template", Handler, Request, Arrival;
     /// The handler tokenized one piece of the prompt.
-    Tokenize = 4, "tokenize", Handler, Request;
+    Tokenize = 4, "tokenize", Handler, Request, Arrival;
     /// The processor read one of the request's media from its bytes: probed it for its format
     /// and size, or decoded it.
-    Fetch = 5, "fetch", Handler, Request;
+    Fetch = 5, "fetch", Handler, Request, Arrival;
     /// The handler placed the request's media for the model's encoders.
-    Preprocess = 6, "preprocess", Handler, Request;
+    Preprocess = 6, "preprocess", Handler, Request, Arrival;
     /// The daemon chose the replica and scheduler of the request.
-    Route = 7, "route", Daemon, Request;
+    Route = 7, "route", Daemon, Request, Arrival;
     /// The daemon passed the request to its engine, until the engine accepted it.
-    Submit = 8, "submit", Daemon, Request;
+    Submit = 8, "submit", Daemon, Request, Arrival;
     /// The handler decoded and parsed one run of a choice's engine events into its outputs.
-    Detokenize = 9, "detokenize", Handler, Request;
+    Detokenize = 9, "detokenize", Handler, Request, Progress;
     /// The handler assembled one piece of the response: a streamed chunk or the document.
-    Assemble = 10, "assemble", Handler, Request;
+    Assemble = 10, "assemble", Handler, Request, Progress;
     /// The daemon wrote one formatted piece of the response to the client's connection.
-    Send = 11, "send", Daemon, Request;
+    Send = 11, "send", Daemon, Request, Progress;
     /// The main process received the request, until its scheduler took it.
-    Enqueue = 32, "enqueue", Scheduler, Request;
+    Enqueue = 32, "enqueue", Scheduler, Request, Arrival;
     /// The scheduler admitted the request: from the waiting queue to a slot and its cache.
-    Admit = 33, "admit", Scheduler, Request;
+    Admit = 33, "admit", Scheduler, Request, Arrival;
     /// One call of the scheduling program for the step that forms the batch.
-    Schedule = 34, "schedule", Scheduler, Batch;
+    Schedule = 34, "schedule", Scheduler, Batch, Progress;
     /// The scheduler formed the batch; each member's [`Mark::Member`] record joins it.
-    Batch = 35, "batch", Scheduler, Batch;
+    Batch = 35, "batch", Scheduler, Batch, Progress;
     /// The step's placement, before its formation: from the step's decision asking the buffer
     /// pool for the pages its rows write until the pool placed every one and the step launched.
-    Place = 36, "place", Scheduler, Batch;
+    Place = 36, "place", Scheduler, Batch, Progress;
     /// One request's growth for a step: from its reservation's `Grow` until the pool's placement
     /// or shortage of it was read.
-    Grow = 37, "grow", Scheduler, Request;
+    Grow = 37, "grow", Scheduler, Request, Progress;
     /// The scheduler's answer to one of the buffer pool's questions to its allocator: from reading
     /// the question until the answer was submitted, with the bytes of the pages it asks for. The
     /// schedule is served before the allocator is called, within it.
-    Answer = 38, "answer", Scheduler, Question;
+    Answer = 38, "answer", Scheduler, Question, Progress;
     /// The scheduler's application of a batch's outputs: the rows' tokens, commits and events,
     /// and the requests they submit. The loop reads no completion of the buffer pool meanwhile.
-    Output = 39, "output", Scheduler, Batch;
+    Output = 39, "output", Scheduler, Batch, Progress;
     /// The scheduler's read of one completion of the buffer pool: the record taken from the
     /// completion queue and decoded, the request it answers found, and what it maps passed to
     /// the executor; by the request's number on the queue pair.
-    Read = 40, "read", Scheduler, Submission;
+    Read = 40, "read", Scheduler, Submission, Progress;
     /// The scheduler's application of one completion it read: the machine's input and every
     /// output it performs, and the requests those submit; by the request's number.
-    Respond = 41, "respond", Scheduler, Submission;
+    Respond = 41, "respond", Scheduler, Submission, Progress;
     /// A batch in its group's queue: from its formation until the scheduler submitted it to the
     /// executor, once fewer of the group's batches than its queue depth were in flight and no
     /// row of it waited for a pin's or a clone's answer.
-    Queued = 42, "queued", Scheduler, Batch;
+    Queued = 42, "queued", Scheduler, Batch, Progress;
     /// The serving machine's taking of a launched step's end: its rows' outcomes, as the
     /// application of the last of its batches' outputs gives them.
-    Finish = 43, "finish", Scheduler, Batch;
+    Finish = 43, "finish", Scheduler, Batch, Progress;
     /// The performing of every output the machine gave for that step's end: its commits,
     /// publishes, releases, events and the requests they submit.
-    Perform = 44, "perform", Scheduler, Batch;
+    Perform = 44, "perform", Scheduler, Batch, Progress;
     /// The worker copied the batch's inputs from the host to the device.
-    CopyIn = 64, "copy_in", Worker, Batch;
+    CopyIn = 64, "copy_in", Worker, Batch, Progress;
     /// The worker launched the batch's graph or its eager forward.
-    Launch = 65, "launch", Worker, Batch;
+    Launch = 65, "launch", Worker, Batch, Progress;
     /// The worker copied the batch's outputs from the device to the host.
-    CopyOut = 66, "copy_out", Worker, Batch;
+    CopyOut = 66, "copy_out", Worker, Batch, Progress;
     /// The worker's host work on the batch's outputs: sampled tokens, stop conditions, logprobs.
-    Postprocess = 67, "postprocess", Worker, Batch;
+    Postprocess = 67, "postprocess", Worker, Batch, Progress;
     /// The batch's step on the device, between its step markers.
-    Step = 68, "step", Worker, Batch;
+    Step = 68, "step", Worker, Batch, Progress;
     /// The batch in its worker's queue: from its submission until the worker took it, behind
     /// the jobs submitted before it.
-    Wait = 69, "wait", Worker, Batch;
+    Wait = 69, "wait", Worker, Batch, Progress;
     /// The worker's work on the batch ahead of its launch: the moves it carries out, the table
     /// changes it writes and the copies it starts with the batch.
-    Prepare = 70, "prepare", Worker, Batch;
+    Prepare = 70, "prepare", Worker, Batch, Progress;
     /// Within `prepare`, the table changes written to every runner of the rank: the per-page
     /// state of the pages placed since reset and the changed table rows written.
-    Tables = 71, "tables", Worker, Batch;
+    Tables = 71, "tables", Worker, Batch, Progress;
     /// A prefill-to-decode handoff: the buffer pool copied the request's blocks into its decode
     /// group's memory, with the bytes it copied.
-    Handoff = 96, "handoff", Storage, Request;
+    Handoff = 96, "handoff", Storage, Request, Arrival;
     /// One of the buffer pool's questions to a scheduler's allocator: from the pool stating it on
     /// the scheduler's queue pair until it took the reply, with the bytes of the pages it asks
     /// for. A queue pair has one question open at a time, so the questions of a step's placement
     /// follow one another.
-    Question = 97, "question", Storage, Question;
+    Question = 97, "question", Storage, Question, Progress;
     /// A request in the buffer pool: from the pool taking it from its submission queue until the
     /// pool wrote its completion, held meanwhile behind its owner's earlier requests, behind the
     /// pool's questions, or (a stamped request) until its group's `completed` word reaches its
     /// stamp. A request the pool completes with no completion makes no span.
-    Held = 98, "held", Storage, Submission;
+    Held = 98, "held", Storage, Submission, Progress;
 }
 
 impl Stage {
@@ -338,6 +378,8 @@ pub struct Ring {
     label: AtomicU64,
     /// Whether a thread writes the ring; a thread ring that is free waits for the next thread.
     claimed: AtomicBool,
+    /// The stages a thread keeps in it, for a thread's ring; `None` for a ring no thread claims.
+    retention: Option<Retention>,
 }
 
 /// Every ring of the process, which [`records`] reads.
@@ -348,11 +390,22 @@ impl Ring {
     /// process's rings. Its storage is zeroed by the allocator, so the pages of a ring that has
     /// not wrapped yet are not taken.
     pub fn new(capacity: usize, label: Label) -> Arc<Self> {
+        Self::registered(capacity, label, None)
+    }
+
+    /// A thread's ring of the stages of `retention`, of the place `label`, claimed by the thread
+    /// that creates it.
+    fn thread(retention: Retention, label: Label) -> Arc<Self> {
+        Self::registered(THREAD_RECORDS, label, Some(retention))
+    }
+
+    fn registered(capacity: usize, label: Label, retention: Option<Retention>) -> Arc<Self> {
         let ring = Arc::new(Self {
             slots: zeroed(2 * capacity.max(1)),
             head: AtomicU64::new(0),
             label: AtomicU64::new(label.word()),
             claimed: AtomicBool::new(true),
+            retention,
         });
         lock(&RINGS).push(Arc::clone(&ring));
         ring
@@ -435,22 +488,31 @@ fn zeroed(words: usize) -> Box<[AtomicU64]> {
     unsafe { zeroed.assume_init() }
 }
 
-/// The ring a thread writes, claimed at its first record and freed as the thread exits.
-struct Claim(OnceCell<Arc<Ring>>);
+/// The rings a thread writes, one of each [`Retention`], each claimed at the thread's first
+/// record of its stages and freed as the thread exits.
+struct Claim {
+    /// The thread's ring of each retention, by [`Retention::index`].
+    rings: [OnceCell<Arc<Ring>>; 2],
+    /// The place of the thread's records ([`label`]), which a ring it claims later takes too.
+    label: Cell<Label>,
+}
 
 impl Claim {
-    fn ring(&self) -> &Arc<Ring> {
-        self.0.get_or_init(|| {
+    /// The thread's ring of `retention`: a free ring of that retention another thread released,
+    /// or a new one.
+    fn ring(&self, retention: Retention) -> &Arc<Ring> {
+        self.rings[retention.index()].get_or_init(|| {
+            let label = self.label.get();
             let free = lock(&RINGS)
                 .iter()
-                .find(|ring| ring.capacity() == THREAD_RECORDS && ring.try_claim())
+                .find(|ring| ring.retention == Some(retention) && ring.try_claim())
                 .cloned();
             match free {
                 Some(ring) => {
-                    ring.label(Label::None);
+                    ring.label(label);
                     ring
                 }
-                None => Ring::new(THREAD_RECORDS, Label::None),
+                None => Ring::thread(retention, label),
             }
         })
     }
@@ -458,14 +520,19 @@ impl Claim {
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        if let Some(ring) = self.0.get() {
+        for ring in self.rings.iter().filter_map(OnceCell::get) {
             ring.release();
         }
     }
 }
 
 thread_local! {
-    static CLAIM: Claim = const { Claim(OnceCell::new()) };
+    static CLAIM: Claim = const {
+        Claim {
+            rings: [OnceCell::new(), OnceCell::new()],
+            label: Cell::new(Label::None),
+        }
+    };
 }
 
 /// The host's `CLOCK_REALTIME`, in nanoseconds since the Unix epoch.
@@ -477,42 +544,51 @@ pub fn now() -> u64 {
         .saturating_add(u64::try_from(time.tv_nsec).unwrap_or(0))
 }
 
-/// Writes `record` into the calling thread's ring. A thread that is exiting, whose ring was
-/// released, writes nothing.
-fn write(record: Record) {
-    let _ = CLAIM.try_with(|claim| claim.ring().write(&record));
+/// Writes `record` into the calling thread's ring of `retention`. A thread that is exiting,
+/// whose rings were released, writes nothing.
+fn write(retention: Retention, record: Record) {
+    let _ = CLAIM.try_with(|claim| claim.ring(retention).write(&record));
 }
 
 /// `stage` of `id` begins now.
 pub fn begin(stage: Stage, id: u64) {
-    write(Record {
-        time: now(),
-        id,
-        point: stage.point(),
-        mark: Mark::Begin,
-    });
+    write(
+        stage.retention(),
+        Record {
+            time: now(),
+            id,
+            point: stage.point(),
+            mark: Mark::Begin,
+        },
+    );
 }
 
 /// `stage` of `id` ends now.
 pub fn end(stage: Stage, id: u64) {
-    write(Record {
-        time: now(),
-        id,
-        point: stage.point(),
-        mark: Mark::End,
-    });
+    write(
+        stage.retention(),
+        Record {
+            time: now(),
+            id,
+            point: stage.point(),
+            mark: Mark::End,
+        },
+    );
 }
 
 /// `stage` of `id` ran from `start` to `end`, nanoseconds of [`now`]: a stage whose owner was
 /// known only once it ended, such as the scheduling of a step whose batches it formed.
 pub fn interval(stage: Stage, id: u64, start: u64, end: u64) {
     for (time, mark) in [(start, Mark::Begin), (end, Mark::End)] {
-        write(Record {
-            time,
-            id,
-            point: stage.point(),
-            mark,
-        });
+        write(
+            stage.retention(),
+            Record {
+                time,
+                id,
+                point: stage.point(),
+                mark,
+            },
+        );
     }
 }
 
@@ -527,27 +603,39 @@ pub fn pool_id(session: u32, number: u64) -> u64 {
 /// The request of trace id `request` is a member of batch `batch`: written by the scheduler as
 /// it forms the batch, between the batch's [`Stage::Batch`] begin and end.
 pub fn member(request: u64, batch: u64) {
-    write(Record {
-        time: batch,
-        id: request,
-        point: Stage::Batch.point(),
-        mark: Mark::Member,
-    });
+    write(
+        Stage::Batch.retention(),
+        Record {
+            time: batch,
+            id: request,
+            point: Stage::Batch.point(),
+            mark: Mark::Member,
+        },
+    );
 }
 
 /// The next end of `stage` of `id` this thread writes moved `bytes`.
 pub fn bytes(stage: Stage, id: u64, bytes: u64) {
-    write(Record {
-        time: bytes,
-        id,
-        point: stage.point(),
-        mark: Mark::Bytes,
-    });
+    write(
+        stage.retention(),
+        Record {
+            time: bytes,
+            id,
+            point: stage.point(),
+            mark: Mark::Bytes,
+        },
+    );
 }
 
-/// Names the place of the calling thread's records.
+/// Names the place of the calling thread's records, in each ring it holds and each it claims
+/// later.
 pub fn label(label: Label) {
-    let _ = CLAIM.try_with(|claim| claim.ring().label(label));
+    let _ = CLAIM.try_with(|claim| {
+        claim.label.set(label);
+        for ring in claim.rings.iter().filter_map(OnceCell::get) {
+            ring.label(label);
+        }
+    });
 }
 
 thread_local! {
@@ -1070,7 +1158,7 @@ mod tests {
         let ring_of = || {
             std::thread::spawn(|| {
                 begin(Stage::Receive, 1);
-                CLAIM.with(|claim| Arc::as_ptr(claim.ring()) as usize)
+                CLAIM.with(|claim| Arc::as_ptr(claim.ring(Retention::Arrival)) as usize)
             })
             .join()
             .unwrap()
@@ -1082,6 +1170,36 @@ mod tests {
 
         // Other tests' threads may hold rings meanwhile; a ring is reused when one is free.
         assert!(first == second || second == third || lock(&RINGS).len() == rings);
+    }
+
+    /// A request's arrival stays readable however many progress records its thread writes after
+    /// it: a scheduler that admits a request and then applies the outputs of more batches than a
+    /// ring holds still yields the request's admission, at the place the thread named before it
+    /// recorded anything.
+    #[test]
+    fn a_request_s_arrival_outlives_its_thread_s_progress() {
+        // A trace id no other test of the process names: the rings are the process's.
+        let trace = (now() % IDS).max(1);
+        std::thread::spawn(move || {
+            label(Label::Scheduler(5));
+            begin(Stage::Admit, trace);
+            end(Stage::Admit, trace);
+            let applied = now();
+            for batch in 0..THREAD_RECORDS as u64 {
+                interval(Stage::Output, batch, applied, applied);
+            }
+        })
+        .join()
+        .unwrap();
+
+        let admissions: Vec<Span> = spans(&records())
+            .into_iter()
+            .filter(|span| span.request == Some(trace))
+            .collect();
+        assert_eq!(admissions.len(), 1, "{admissions:?}");
+        assert_eq!(admissions[0].name, stage("admit"));
+        assert_eq!(admissions[0].label, Label::Scheduler(5));
+        assert!(admissions[0].start <= admissions[0].end);
     }
 
     /// A begin pairs with the next end of the same id and point in time order, whichever ring
