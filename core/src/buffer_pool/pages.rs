@@ -1657,6 +1657,18 @@ impl BufferPool {
         let ghost new_owner = found;
         self.owners.swap_val(oidx, &mut found);
         proof {
+            // Taking out a private entry removes no pin (P5).
+            assert(pre_owners_map[(client, owner)] == pre_owner);
+            assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+            assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
+            super::lemma_owner_table_shrink_pins(pre_owner, new_owner, class as int);
+            super::lemma_pins_visible_owner_same(
+                pre_owners_map,
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                (client, owner),
+                new_owner,
+            );
             assert(_removed == Some(Held::Private(bid)));
             self.ghost_held = Ghost(held_inc(pre_gh, bid, 1));
             assert forall|b: BlockId| #[trigger] block_refs_ok_fields(

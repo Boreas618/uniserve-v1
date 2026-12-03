@@ -11,14 +11,23 @@
 //!   [`crate::Machine::take`].
 //! - Every such state's projection satisfies P1 isolation ([`spec::spec_p1_isolation`]) and P2
 //!   integrity apart from its pin clause ([`spec_p2_integrity_except_pins`])
-//!   (`lemma_inv_refines_spec_isolation`), also invoked by every [`crate::Machine::take`].
+//!   (`lemma_inv_refines_spec_isolation`), and its pin clause apart from validity: a pin names a
+//!   cached unit and its owner's group exists ([`spec_p2_pins_except_validity`],
+//!   `lemma_inv_refines_spec_pins_except_validity`), also invoked by every
+//!   [`crate::Machine::take`].
+//! - Every such state's projection satisfies P5 trial visibility
+//!   ([`spec::spec_p5_trial_visibility`]): an owner pins a device copy only when its session
+//!   sees the copy's maker (`lemma_inv_refines_spec_visibility`), also invoked by every
+//!   [`crate::Machine::take`].
 //! - The memory the code places a run in, [`BufferPool::lies_in_spec`], is the one the model
 //!   names, [`spec::spec_lies_in`] (`lemma_lies_in_refines`).
 //!
 //! The projection states the regions and the memory of each region that lies in one, owners, slots, host copies, trial, `completed` words,
-//! epochs, and capacity words; it does not project owner tables, device copies, validity,
-//! deferred work, copies, or tasks (they project to empty), and its unit roles are only `Free`
-//! and `Retired`. `KvCore`'s inductive invariant [`spec::spec_inv`] therefore does not hold of
+//! epochs, capacity words, owner tables, device copies with their makers, validity, and the
+//! region each named block lies in (`unit_region`: a paged block lies in its arena, which holds
+//! no units, so its device-cache pair is by its arena while a unit of its runs names it); it does
+//! not project deferred work, copies, or tasks (they project to empty), and its unit roles are
+//! only `Free` and `Retired`. `KvCore`'s inductive invariant [`spec::spec_inv`] therefore does not hold of
 //! the projection of a pool that holds blocks, and the model's per-action refinement lemmas do
 //! not apply to it: a block of the pool has several units and runs where the model's has one,
 //! and one handler is a path of several model steps (a load of several keys, an open's `Grow`
@@ -531,7 +540,8 @@ pub(crate) open spec fn spec_group_parts_union(parts: Seq<super::Memories>) -> S
     }
 }
 
-/// Spec helper: whether `cache[k].device` holds a live unit-run block whose first run lies in `r`.
+/// Spec helper: whether `cache[k].device` holds a live unit-run block that lies in `r`
+/// (`region_spec`: its arena for a paged block, its first run's region otherwise).
 pub(crate) open spec fn spec_cache_has_region(
     blocks: Seq<Option<Block>>,
     device: Seq<(usize, Option<u64>)>,
@@ -543,7 +553,7 @@ pub(crate) open spec fn spec_cache_has_region(
             (bid as int) < blocks.len()
                 && blocks[bid as int].is_some()
                 && blocks[bid as int].unwrap().runs@.len() > 0
-                && blocks[bid as int].unwrap().runs@[0].region == r
+                && blocks[bid as int].unwrap().region_spec() == r
         })
 }
 
@@ -630,7 +640,7 @@ pub(crate) open spec fn spec_entry_device_dom(
             && blocks[bid as int].is_some()
             && blocks[bid as int].unwrap().runs@.len() > 0
         {
-            prev.insert((k, blocks[bid as int].unwrap().runs@[0].region))
+            prev.insert((k, blocks[bid as int].unwrap().region_spec()))
         } else {
             prev
         }
@@ -815,13 +825,13 @@ proof fn lemma_entry_device_dom_member(
                 (bid as int) < blocks.len()
                     && blocks[bid as int].is_some()
                     && blocks[bid as int].unwrap().runs@.len() > 0
-                    && blocks[bid as int].unwrap().runs@[0].region == kr.1
+                    && blocks[bid as int].unwrap().region_spec() == kr.1
             });
         assert(dev[d] == prefix[d]);
     } else {
         let bid = dev.last().0;
         assert(dev[n - 1] == dev.last());
-        assert(kr == (k, blocks[bid as int].unwrap().runs@[0].region));
+        assert(kr == (k, blocks[bid as int].unwrap().region_spec()));
     }
 }
 
@@ -861,6 +871,62 @@ proof fn lemma_all_cache_dom_member(
     }
 }
 
+/// A device copy at `d` of a block with runs puts `(k, region it lies in)` in the entry's
+/// projected domain.
+proof fn lemma_entry_device_dom_has(
+    k: Key,
+    dev: Seq<(usize, Option<u64>)>,
+    blocks: Seq<Option<Block>>,
+    d: int,
+)
+    requires
+        0 <= d < dev.len(),
+        spec_block_live(blocks, dev[d].0),
+    ensures
+        spec_entry_device_dom(k, dev, blocks).contains((k, blocks[dev[d].0 as int].unwrap().region_spec())),
+    decreases dev.len(),
+{
+    if d < dev.len() - 1 {
+        assert(dev.drop_last()[d] == dev[d]);
+        lemma_entry_device_dom_has(k, dev.drop_last(), blocks, d);
+    } else {
+        assert(dev.last() == dev[d]);
+    }
+}
+
+/// An entry's projected `(key, region)` pair is in the projected domain of the whole cache.
+proof fn lemma_all_cache_dom_has(
+    cache: &crate::collections::DenseMap<Key, super::Entry>,
+    n: int,
+    blocks: Seq<Option<Block>>,
+    ci: int,
+    kr: (Key, u8),
+)
+    requires
+        cache.wf(),
+        0 <= ci < n <= cache.keys_spec().len(),
+        spec_entry_device_dom(cache.keys_spec()[ci], cache.vals_spec()[ci].device@, blocks).contains(kr),
+    ensures
+        spec_all_cache_dom(
+            cache.keys_spec().subrange(0, n),
+            cache.vals_spec().subrange(0, n),
+            blocks,
+        ).contains(kr),
+    decreases n,
+{
+    cache.lemma_wf_lens();
+    let ks = cache.keys_spec().subrange(0, n);
+    let vs = cache.vals_spec().subrange(0, n);
+    assert(ks.drop_last() =~= cache.keys_spec().subrange(0, n - 1));
+    assert(vs.drop_last() =~= cache.vals_spec().subrange(0, n - 1));
+    if ci < n - 1 {
+        lemma_all_cache_dom_has(cache, n - 1, blocks, ci, kr);
+    } else {
+        assert(ks.last() == cache.keys_spec()[ci]);
+        assert(vs.last() == cache.vals_spec()[ci]);
+    }
+}
+
 /// Spec helper: live block owning unit `u` in `blocks`, if any.
 pub(crate) open spec fn spec_unit_block_exists(blocks: Seq<Option<Block>>, u: SpecUnit) -> bool {
     exists|bid: int|
@@ -885,7 +951,7 @@ pub open spec fn spec_kv_conserved(s: SpecPoolState) -> bool {
     &&& forall|k: Key, r: u8|
         #[trigger] s.cache.dom().contains((k, r)) ==> {
             let u = s.cache[(k, r)];
-            &&& u.0 == r
+            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
             &&& s.held.contains(u)
             &&& !s.free.contains(u)
             &&& s.valid.dom().contains(u)
@@ -1005,7 +1071,7 @@ impl BufferPool {
                             (bid as int) < self.blocks@.len()
                                 && self.blocks@[bid as int].is_some()
                                 && self.blocks@[bid as int].unwrap().runs@.len() > 0
-                                && self.blocks@[bid as int].unwrap().runs@[0].region == r
+                                && self.blocks@[bid as int].unwrap().region_spec() == r
                         });
                     let bid = dev[d].0;
                     let r0 = self.blocks@[bid as int].unwrap().runs@[0];
@@ -1041,7 +1107,7 @@ impl BufferPool {
                             (bid as int) < self.blocks@.len()
                                 && self.blocks@[bid as int].is_some()
                                 && self.blocks@[bid as int].unwrap().runs@.len() > 0
-                                && self.blocks@[bid as int].unwrap().runs@[0].region == r
+                                && self.blocks@[bid as int].unwrap().region_spec() == r
                         });
                     dev[d].1
                 },
@@ -1078,6 +1144,18 @@ impl BufferPool {
             region_memory: Map::new(
                 reg_dom.filter(|r: u8| self.regions@[r as int].memory_spec().is_some()),
                 |r: u8| self.regions@[r as int].memory_spec().unwrap(),
+            ),
+            // The region the block a held unit belongs to lies in: a paged block's arena, the
+            // region of its first run for any other block.
+            unit_region: Map::new(
+                held,
+                |u: SpecUnit| {
+                    let bid = choose|bid: int|
+                        0 <= bid < self.blocks@.len()
+                            && (#[trigger] self.blocks@[bid]).is_some()
+                            && spec_runs_units(self.blocks@[bid].unwrap().runs@).contains(u);
+                    self.blocks@[bid].unwrap().region_spec()
+                },
             ),
             group_parts: Map::new(
                 self.groups.dom_spec(),
@@ -1291,7 +1369,7 @@ impl BufferPool {
 
         assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
             let u = s.cache[(k, r)];
-            &&& u.0 == r
+            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
             &&& s.held.contains(u)
             &&& !s.free.contains(u)
             &&& s.valid.dom().contains(u)
@@ -1306,10 +1384,11 @@ impl BufferPool {
                     (bid as int) < self.blocks@.len()
                         && self.blocks@[bid as int].is_some()
                         && self.blocks@[bid as int].unwrap().runs@.len() > 0
-                        && self.blocks@[bid as int].unwrap().runs@[0].region == r
+                        && self.blocks@[bid as int].unwrap().region_spec() == r
                 });
             let bid = dev[d].0;
             self.lemma_block_first_unit_in_held(bid);
+            self.lemma_first_region(bid);
         };
 
         assert forall|k: Key| #[trigger] s.hcache.dom().contains(k) implies {
@@ -1382,7 +1461,7 @@ pub open spec fn spec_p2_integrity_except_pins(s: SpecPoolState) -> bool {
     &&& forall|k: Key, r: u8|
         #[trigger] s.cache.dom().contains((k, r)) ==> {
             let u = s.cache[(k, r)];
-            &&& u.0 == r
+            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
             &&& s.held.contains(u)
             &&& !s.free.contains(u)
             &&& !spec::spec_is_private_table(s, u)
@@ -1401,6 +1480,20 @@ pub open spec fn spec_p2_integrity_except_pins(s: SpecPoolState) -> bool {
     &&& forall|d: SpecDeferred|
         #[trigger] s.deferred.contains(d) ==> {
             forall|u: SpecUnit| #[trigger] d.units.contains(u) ==> s.held.contains(u) && !s.free.contains(u)
+        }
+}
+
+/// P2's pin clause apart from validity: every `Shared` owner-table entry names a cached unit,
+/// and its owner's group has a memory.
+pub open spec fn spec_p2_pins_except_validity(s: SpecPoolState) -> bool {
+    forall|o: SpecOwner, c: u8, p: u32|
+        #[trigger] s.table.dom().contains((o, c, p)) ==> match s.table[(o, c, p)] {
+            SpecTableEntry::Shared(u) => {
+                &&& spec::spec_is_cached(s, u)
+                &&& s.ogroup.dom().contains(o)
+                &&& s.group_memory.dom().contains(s.ogroup[o])
+            }
+            _ => true,
         }
 }
 
@@ -1776,6 +1869,28 @@ impl BufferPool {
         self.lemma_unit_block_unique(bid, b as int, u);
     }
 
+    /// The projected region of a live block's first unit is the region the block lies in.
+    proof fn lemma_first_region(&self, b: BlockId)
+        requires
+            self.inv(),
+            spec_block_live(self.blocks@, b),
+        ensures
+            self.spec_view().unit_region.dom().contains(spec_block_first(self.blocks@, b)),
+            self.spec_view().unit_region[spec_block_first(self.blocks@, b)]
+                == self.blocks@[b as int].unwrap().region_spec(),
+    {
+        let u = spec_block_first(self.blocks@, b);
+        self.lemma_block_first_unit_in_held(b);
+        assert(0 <= b < self.blocks@.len()
+            && (#[trigger] self.blocks@[b as int]).is_some()
+            && spec_runs_units(self.blocks@[b as int].unwrap().runs@).contains(u));
+        let bid = choose|bid: int|
+            0 <= bid < self.blocks@.len()
+                && (#[trigger] self.blocks@[bid]).is_some()
+                && spec_runs_units(self.blocks@[bid].unwrap().runs@).contains(u);
+        self.lemma_unit_block_unique(bid, b as int, u);
+    }
+
     /// The block behind a projected owner-table entry, and the table position that holds it.
     proof fn lemma_table_block(&self, o: SpecOwner, c: u8, p: u32) -> (bid: BlockId)
         requires
@@ -1819,9 +1934,14 @@ impl BufferPool {
             self.cache.dom_spec().contains(k),
             spec_block_live(self.blocks@, bid),
             self.spec_view().cache[(k, r)] == spec_block_first(self.blocks@, bid),
-            spec_block_first(self.blocks@, bid).0 == r,
+            self.blocks@[bid as int].unwrap().region_spec() == r,
             self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
             super::entry_device_refs(self.cache.map_view()[k], bid) >= 1,
+            // The projected visibility is the maker of that block's device copy.
+            exists|d: int|
+                0 <= d < self.cache.map_view()[k].device@.len()
+                    && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
+                    && self.spec_view().vis_d[(k, r)] == self.cache.map_view()[k].device@[d].1,
     {
         assert(self.cache.keys_spec().subrange(0, self.cache.keys_spec().len() as int) =~= self.cache.keys_spec());
         assert(self.cache.vals_spec().subrange(0, self.cache.vals_spec().len() as int) =~= self.cache.vals_spec());
@@ -1833,7 +1953,7 @@ impl BufferPool {
                 (bid as int) < self.blocks@.len()
                     && self.blocks@[bid as int].is_some()
                     && self.blocks@[bid as int].unwrap().runs@.len() > 0
-                    && self.blocks@[bid as int].unwrap().runs@[0].region == r
+                    && self.blocks@[bid as int].unwrap().region_spec() == r
             });
         let bid = dev[d].0;
         lemma_seq_sum_at(dev, d, super::f_device_refs(bid));
@@ -1844,6 +1964,7 @@ impl BufferPool {
         let ci = choose|i: int| 0 <= i < self.cache.keys_spec().len() && self.cache.keys_spec()[i] == k;
         self.cache.lemma_map_view_at(ci);
         assert(self.cache.vals_spec()[ci].device@[d].0 == bid);
+        assert(self.spec_view().vis_d[(k, r)] == dev[d].1);
         bid
     }
 
@@ -2052,6 +2173,79 @@ impl BufferPool {
         self.lemma_shared_ref(o, c, p, b);
     }
 
+    /// P2 pin clause, cached part: a projected `Shared` owner-table entry names the unit of a
+    /// device-cache pair `(k, r)`, where `r` is the region the pinned block lies in.
+    ///
+    /// A pinned block has exactly one device-cache reference (`block_roles_ok_fields`), so some
+    /// entry `k` holds it, and the projection has `(k, r)`. The entry's blocks lie in distinct
+    /// regions (`cache_entries_wf`), so the projection's choice at `(k, r)` is this block.
+    proof fn lemma_spec_pin_cached(&self, o: SpecOwner, c: u8, p: u32)
+        requires
+            self.inv(),
+            self.spec_view().table.dom().contains((o, c, p)),
+            self.spec_view().table[(o, c, p)] is Shared,
+        ensures
+            spec::spec_is_cached(self.spec_view(), self.spec_view().table[(o, c, p)]->Shared_0),
+            self.spec_view().unit_region.dom().contains(self.spec_view().table[(o, c, p)]->Shared_0),
+    {
+        let s = self.spec_view();
+        let b = self.lemma_table_block(o, c, p);
+        let u = spec_block_first(self.blocks@, b);
+        self.lemma_shared_ref(o, c, p, b);
+        assert(super::block_roles_ok_fields(
+            self.cache.vals_spec(),
+            self.owners.vals_spec(),
+            self.groups.vals_spec(),
+            self.holds.vals_spec(),
+            self.copies.vals_spec(),
+            self.ghost_held@,
+            self.ghost_priv@,
+            self.ghost_commit@,
+            b,
+        ));
+
+        // The entry `k`, at dense index `ci`, holds `b` at device position `d`.
+        let vals = self.cache.vals_spec();
+        crate::collections::lemma_seq_sum_pos(vals, super::f_entry_device_refs(b));
+        let ci = choose|i: int| 0 <= i < vals.len() && super::f_entry_device_refs(b)(#[trigger] vals[i]) > 0;
+        let dev = vals[ci].device@;
+        crate::collections::lemma_seq_sum_pos(dev, super::f_device_refs(b));
+        let d = choose|i: int| 0 <= i < dev.len() && super::f_device_refs(b)(#[trigger] dev[i]) > 0;
+        assert(dev[d].0 == b);
+        self.cache.lemma_wf_lens();
+        let k = self.cache.keys_spec()[ci];
+        self.cache.lemma_map_view_at(ci);
+        let r = self.blocks@[b as int].unwrap().region_spec();
+
+        // `(k, r)` is in the projected device cache.
+        lemma_entry_device_dom_has(k, dev, self.blocks@, d);
+        lemma_all_cache_dom_has(&self.cache, vals.len() as int, self.blocks@, ci, (k, r));
+        assert(self.cache.keys_spec().subrange(0, vals.len() as int) =~= self.cache.keys_spec());
+        assert(vals.subrange(0, vals.len() as int) =~= vals);
+        assert(s.cache.dom().contains((k, r)));
+
+        // The projection's choice at `(k, r)` is `b`: every other block of the entry lies elsewhere.
+        let b2 = self.lemma_cache_block(k, r);
+        let d2 = choose|i: int|
+            0 <= i < self.cache.map_view()[k].device@.len()
+                && (#[trigger] self.cache.map_view()[k].device@[i]).0 == b2
+                && s.vis_d[(k, r)] == self.cache.map_view()[k].device@[i].1;
+        assert(dev[d2].0 == b2);
+        if b2 != b {
+            assert(super::cache_entries_wf(vals, self.blocks@));
+            if d < d2 {
+                assert(self.blocks@[dev[d].0 as int].unwrap().region_spec()
+                    != self.blocks@[dev[d2].0 as int].unwrap().region_spec());
+            } else {
+                assert(self.blocks@[dev[d2].0 as int].unwrap().region_spec()
+                    != self.blocks@[dev[d].0 as int].unwrap().region_spec());
+            }
+        }
+        assert(s.cache[(k, r)] == u);
+        assert(s.table[(o, c, p)]->Shared_0 == u);
+        self.lemma_first_region(b);
+    }
+
     /// A privately held projected unit is neither cached nor pinned.
     proof fn lemma_spec_private_exclusive(&self, u: SpecUnit)
         requires
@@ -2122,11 +2316,14 @@ impl BufferPool {
             !spec::spec_is_copy_target(self.spec_view(), self.spec_view().cache[(k, r)]),
             self.spec_view().valid.dom().contains(self.spec_view().cache[(k, r)]),
             !self.spec_view().valid[self.spec_view().cache[(k, r)]].is_empty(),
+            self.spec_view().unit_region.dom().contains(self.spec_view().cache[(k, r)]),
+            self.spec_view().unit_region[self.spec_view().cache[(k, r)]] == r,
     {
         let s = self.spec_view();
         let u = s.cache[(k, r)];
         let b = self.lemma_cache_block(k, r);
         self.lemma_first_valid(b);
+        self.lemma_first_region(b);
         lemma_validity_nonempty(self.blocks@[b as int].unwrap().valid);
         assert(spec::spec_is_cached(s, u));
         if spec::spec_is_private_table(s, u) {
@@ -2218,7 +2415,7 @@ impl BufferPool {
         };
         assert forall|k: Key, r: u8| #[trigger] s.cache.dom().contains((k, r)) implies {
             let u = s.cache[(k, r)];
-            &&& u.0 == r
+            &&& s.unit_region.dom().contains(u) && s.unit_region[u] == r
             &&& s.held.contains(u)
             &&& !s.free.contains(u)
             &&& !spec::spec_is_private_table(s, u)
@@ -2236,6 +2433,72 @@ impl BufferPool {
             &&& s.valid.dom().contains(u)
         } by {
             self.lemma_spec_hcache_entry_integrity(k);
+        };
+    }
+
+    /// P5 pin clause for one pin of one device-cache entry: an owner pinning the unit of a device
+    /// copy that an epoch on trial made is of a session of that epoch (`pins_visible_wf`).
+    proof fn lemma_spec_pin_visible(&self, k: Key, r: u8, o: SpecOwner, c: u8, p: u32)
+        requires
+            self.inv(),
+            self.spec_view().cache.dom().contains((k, r)),
+            self.spec_view().vis_d[(k, r)].is_some(),
+            self.spec_view().table.dom().contains((o, c, p)),
+            self.spec_view().table[(o, c, p)] == SpecTableEntry::Shared(self.spec_view().cache[(k, r)]),
+        ensures
+            self.spec_view().owner_epoch.dom().contains(o),
+            self.spec_view().owner_epoch[o] == self.spec_view().vis_d[(k, r)].unwrap(),
+    {
+        let s = self.spec_view();
+        let b = self.lemma_cache_block(k, r);
+        let b2 = self.lemma_table_block(o, c, p);
+        self.lemma_first_injective(b, b2);
+        let dev = self.cache.map_view()[k].device@;
+        let d = choose|d: int|
+            0 <= d < dev.len() && (#[trigger] dev[d]).0 == b && s.vis_d[(k, r)] == dev[d].1;
+        let owners = self.owners.map_view();
+        assert(super::table_sorted(owners[o].tables@[c as int]@));
+        lemma_owner_shared_ref(owners[o], c, p, b);
+        assert(super::owner_pins(owners, o, b));
+        assert(self.cache.map_view().dom().contains(k));
+        reveal(super::pins_visible_wf);
+        assert(super::device_pins_visible(owners, self.sessions.map_view(), dev[d]));
+        assert(super::spec_visible_client(self.sessions.map_view(), dev[d].1, o.0));
+    }
+
+    /// P5 (trial visibility) holds of the projection of every pool satisfying
+    /// [`BufferPool::inv`]: an owner pins a device copy that an epoch on trial made only while its
+    /// session is of that epoch. The projection has no copies or tasks, so P5's clauses about them
+    /// hold of it vacuously.
+    pub proof fn lemma_inv_refines_spec_visibility(&self)
+        requires
+            self.inv(),
+        ensures
+            spec::spec_p5_trial_visibility(self.spec_view()),
+    {
+        let s = self.spec_view();
+        assert forall|k: Key, r: u8|
+            #[trigger] s.cache.dom().contains((k, r))
+                && s.vis_d.dom().contains((k, r))
+                && s.vis_d[(k, r)].is_some()
+        implies {
+            let u = s.cache[(k, r)];
+            let maker = s.vis_d[(k, r)].unwrap();
+            &&& forall|o: SpecOwner, cls: u8, pos: u32|
+                #[trigger] s.table.dom().contains((o, cls, pos))
+                    && s.table[(o, cls, pos)] == SpecTableEntry::Shared(u)
+                    ==> s.owner_epoch.dom().contains(o) && s.owner_epoch[o] == maker
+            &&& forall|cp: SpecCopy|
+                #[trigger] s.copies.contains(cp) && cp.read == u ==> cp.epoch == maker
+        } by {
+            let u = s.cache[(k, r)];
+            assert forall|o: SpecOwner, cls: u8, pos: u32|
+                #[trigger] s.table.dom().contains((o, cls, pos))
+                    && s.table[(o, cls, pos)] == SpecTableEntry::Shared(u)
+            implies s.owner_epoch.dom().contains(o) && s.owner_epoch[o] == s.vis_d[(k, r)].unwrap()
+            by {
+                self.lemma_spec_pin_visible(k, r, o, cls, pos);
+            };
         };
     }
 
@@ -2265,6 +2528,37 @@ impl BufferPool {
         }
         assert(self.lies_in_spec(region, Memories::one_spec(g)) == Memories::one_spec(m));
         lemma_one_bits_below(m, 64);
+    }
+
+    /// The projection of every pool satisfying [`BufferPool::inv`] with no session part-way
+    /// through `close` obeys P2's pin clause apart from validity
+    /// ([`spec_p2_pins_except_validity`]): a pin names a cached unit, and the pinning owner's group
+    /// exists (`sessions_meta_wf`). Invoked by every [`crate::Machine::take`].
+    pub proof fn lemma_inv_refines_spec_pins_except_validity(&self)
+        requires
+            self.inv(),
+            self.closing_idle(),
+        ensures
+            spec_p2_pins_except_validity(self.spec_view()),
+    {
+        let s = self.spec_view();
+        assert forall|o: SpecOwner, c: u8, p: u32| #[trigger] s.table.dom().contains((o, c, p))
+            implies match s.table[(o, c, p)] {
+                SpecTableEntry::Shared(u) => {
+                    &&& spec::spec_is_cached(s, u)
+                    &&& s.ogroup.dom().contains(o)
+                    &&& s.group_memory.dom().contains(s.ogroup[o])
+                }
+                _ => true,
+            }
+        by {
+            if s.table[(o, c, p)] is Shared {
+                self.lemma_spec_pin_cached(o, c, p);
+                let _ = self.lemma_table_block(o, c, p);
+                assert(self.owners.map_view().dom().contains(o));
+                assert(self.groups.map_view().dom().contains((o.0, self.owners.map_view()[o].group)));
+            }
+        };
     }
 
     /// Concrete-to-abstract isolation bridge: the projection of every pool satisfying
