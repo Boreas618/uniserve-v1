@@ -824,7 +824,7 @@ impl SymmetricHeap {
             // (`Communicator::destroy`).
             unsafe {
                 self.lender
-                    .lease(DeviceRange::new(DevicePtr::from_address(address), bytes))
+                    .lease_symmetric(DeviceRange::new(DevicePtr::from_address(address), bytes))
             }
         };
         let local_lease = if local_bytes == 0 {
