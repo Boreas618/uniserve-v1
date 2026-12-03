@@ -101,6 +101,9 @@ pub type Start = Box<dyn FnOnce(&EngineArgs) -> Result<Engine> + Send>;
 /// Outcome produced by a background job and applied on the control thread.
 enum Completed {
     Started(Box<Result<Engine>>),
+    /// The shadow sandbox the start began holds its baseline, or failed to
+    /// ([`shadow::ShadowSandbox::baseline_ready`]).
+    Shadowed(Result<()>),
     Suspended(std::result::Result<(), crate::worker::Error>),
     Opened(Result<()>),
     LoadModules {
@@ -2433,6 +2436,7 @@ impl MainProcess {
     fn apply_completed(&mut self, completed: Completed) {
         match completed {
             Completed::Started(started) => self.started(*started),
+            Completed::Shadowed(shadowed) => self.shadowed(shadowed),
             Completed::Suspended(Ok(())) => self.park(),
             Completed::Suspended(Err(error)) => {
                 let reason = format!("suspending the graph storage: {error}");
@@ -2919,6 +2923,40 @@ impl MainProcess {
             return;
         }
 
+        // The resident shadow sandbox starts now, and the start ends once it holds its
+        // baseline: its setup and its suite run before the engine serves, on GPUs it does not
+        // serve on yet, so the deployment converges to an engine with nothing of the sandbox
+        // left to compute beside its requests. A standby that gives its device memory back while
+        // it parks starts its sandbox once it serves (`opened`).
+        let suspends = self.launch.parked()
+            && self.launch.standby_storage == proto::request::StandbyStorage::Suspended;
+        if !suspends {
+            self.spawn_shadow();
+        }
+        if let Some(sandbox) = self.shadow.clone() {
+            return self.serial(Box::new(move || {
+                Completed::Shadowed(sandbox.baseline_ready())
+            }));
+        }
+        self.start_ended();
+    }
+
+    /// The sandbox the start began holds its baseline, or failed: the engine serves without one
+    /// then, and the next update starts another ([`shadow::ShadowSandbox::verify`]).
+    fn shadowed(&mut self, shadowed: Result<()>) {
+        if let Err(error) = shadowed {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "the shadow sandbox holds no baseline at the engine's start"
+            );
+        }
+        if self.lifecycle == Lifecycle::Starting {
+            self.start_ended();
+        }
+    }
+
+    /// The start ended, the shadow sandbox with it: the engine parks, or opens admission.
+    fn start_ended(&mut self) {
         if !self.launch.parked() {
             return self.open_admission();
         }
@@ -2991,10 +3029,16 @@ impl MainProcess {
         self.release();
         self.grow_kept();
 
-        // The resident shadow sandbox starts once the engine serves, beside it: every later
-        // generation update is verified there before it reaches the engine (`shadow`). Its
-        // setup runs at once; its baseline suite waits until no request runs or waits, or until
-        // an update needs it.
+        // A standby that parked without its device memory starts its sandbox now, beside the
+        // requests it serves: its baseline suite waits until no request runs or waits, or
+        // until an update needs it.
+        self.spawn_shadow();
+    }
+
+    /// Starts the resident shadow sandbox, where every later generation update is verified
+    /// before it reaches the engine (`shadow`), when none is held: for an engine that schedules
+    /// its own ranks, all on this host.
+    fn spawn_shadow(&mut self) {
         if self.shadow.is_none()
             && self
                 .engine
