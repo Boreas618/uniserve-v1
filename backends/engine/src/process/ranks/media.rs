@@ -192,6 +192,7 @@ impl ModelRunner {
                 self.checkpoint(),
                 self.base(),
                 crate::process::video::serves(config),
+                &config.chat,
             )),
             Modules::of(&config.builtins, config.package.as_ref()),
         )

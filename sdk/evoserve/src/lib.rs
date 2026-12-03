@@ -718,13 +718,83 @@ mod boundary {
     }
 
     /// A conversation to render, as JSON: `messages` as the client sent them; `tools`, the tools
-    /// the model may call, absent when it may call none; `chat_template_kwargs`, the deployment's
-    /// template arguments with the request's over them; `reasoning_effort`; and
+    /// the model may call, absent when it may call none; `chat_template_kwargs`, the request's
+    /// template arguments, which a processor binds over the deployment's
+    /// ([`ChatOptions::template_kwargs`]); `reasoning_effort`; and
     /// `add_generation_prompt` and `continue_final_message`, how the prompt ends after the
     /// conversation, absent when the request states none.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
     pub struct Messages {
         json: Vec<u8>,
+    }
+
+    /// The shape a chat template takes message `content` in (`chat_config.template_content_format`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ContentFormat {
+        /// Content is one string.
+        String,
+        /// Content is a list of typed parts, as OpenAI states it.
+        OpenAi,
+        /// String content stays a string and a list stays a list.
+        Preserve,
+    }
+
+    /// Whether a chat processor parses a completion's reasoning apart from its content
+    /// (`chat_config.reasoning_parser`).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum ReasoningParser {
+        /// The model's reasoning format splits `reasoning_content` from `content`.
+        #[default]
+        Auto,
+        /// Nothing is parsed as reasoning: the reasoning delimiters and what they enclose are
+        /// content.
+        None,
+    }
+
+    /// How the deployment renders and parses its chat requests (`chat_config`), which a chat
+    /// processor reads when it opens (`Checkpoint::chat`).
+    #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+    pub struct ChatOptions {
+        /// The Jinja source of the chat template every request renders with, in place of the
+        /// checkpoint's own; `None` renders the checkpoint's.
+        pub template: Option<String>,
+        /// Keyword arguments bound into every render, beneath a request's own
+        /// `chat_template_kwargs` of the same name. They cross the boundary as one JSON
+        /// document, since the boundary's encoding (postcard) does not describe itself and so
+        /// cannot carry a JSON value of any shape.
+        #[serde(with = "json_object")]
+        pub template_kwargs: serde_json::Map<String, serde_json::Value>,
+        /// The shape message content renders in; `None` detects it from the template.
+        pub content_format: Option<ContentFormat>,
+        /// Whether completions are parsed into reasoning and content.
+        pub reasoning_parser: ReasoningParser,
+    }
+
+    /// A JSON object as a field encodes it: its JSON text, its names in order, so that equal
+    /// objects encode alike (an engine configuration's identity hashes the text).
+    mod json_object {
+        use std::collections::BTreeMap;
+
+        use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+        pub(super) fn serialize<S: Serializer>(
+            object: &serde_json::Map<String, serde_json::Value>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            let ordered: BTreeMap<&String, &serde_json::Value> = object.iter().collect();
+            serde_json::to_string(&ordered)
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer)
+        }
+
+        pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<serde_json::Map<String, serde_json::Value>, D::Error> {
+            let text = String::deserialize(deserializer)?;
+            serde_json::from_str(&text).map_err(serde::de::Error::custom)
+        }
     }
 
     impl Messages {

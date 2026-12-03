@@ -376,7 +376,7 @@ pub struct Config {
     pub kv_events_config: proto::config::KvEventsConfig,
     #[reload(daemon)]
     pub logging_config: LoggingConfig,
-    #[reload(daemon)]
+    #[reload(epoch)]
     pub chat_config: ChatConfig,
     #[reload(epoch)]
     pub video_config: VideoConfig,
@@ -602,6 +602,46 @@ impl Default for UpdateConfig {
     }
 }
 
+/// The chat options the epoch's processors read (`evoserve::checkpoint::Checkpoint::chat`):
+/// `chat_config` with its template as its text, read here from a template file, so every engine
+/// of the epoch renders the template the leader read, wherever it runs, and no engine reads a
+/// file of the configuration.
+///
+/// # Errors
+///
+/// A template file that does not read.
+fn chat(config: &ChatConfig) -> anyhow::Result<evoserve::processor::ChatOptions> {
+    use evoserve::processor::{ChatOptions, ContentFormat};
+
+    let template = match &config.template {
+        None => None,
+        Some(proto::config::ChatTemplateSource::Inline(source)) => Some(source.clone()),
+        Some(proto::config::ChatTemplateSource::File(path)) => Some(
+            std::fs::read_to_string(path)
+                .with_context(|| format!("reading `chat_config.template` {}", path.display()))?,
+        ),
+    };
+
+    Ok(ChatOptions {
+        template,
+        template_kwargs: config
+            .template_kwargs
+            .iter()
+            .flatten()
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect(),
+        content_format: config.template_content_format.map(|format| match format {
+            ChatTemplateContentFormat::String => ContentFormat::String,
+            ChatTemplateContentFormat::OpenAi => ContentFormat::OpenAi,
+            ChatTemplateContentFormat::Preserve => ContentFormat::Preserve,
+        }),
+        reasoning_parser: match config.reasoning_parser {
+            ReasoningParser::Auto => evoserve::processor::ReasoningParser::Auto,
+            ReasoningParser::None => evoserve::processor::ReasoningParser::None,
+        },
+    })
+}
+
 /// The configuration this deployment's epoch engines are built from.
 ///
 /// The engines' build is the one this daemon's image starts with this daemon's sysroot
@@ -677,6 +717,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
         speculative: config.speculative_config.clone(),
         video: config.video_config.clone(),
         processor_options: config.mm_processor_kwargs.clone(),
+        chat: chat(&config.chat_config)?,
         profiling: config.profiling_config.clone(),
         kv_events: config.kv_events_config.clone(),
         package: config.package.clone(),

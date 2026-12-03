@@ -165,13 +165,15 @@ impl ChatEngine {
     /// Checkpoints that serve only pre-tokenized `prompt_token_ids` requests may omit
     /// `tokenizer.json`; when `tokenizer.json` is present and unreadable, the load error is
     /// recorded and surfaced to text-tokenizing callers. A deployment that serves `video` lends
-    /// its processors the checkpoint's vocabulary ([`Processors::new`]).
+    /// its processors the checkpoint's vocabulary ([`Processors::new`]), and every processor
+    /// renders and parses as the deployment's `chat` options state.
     pub(super) fn load(
         checkpoint_dir: &Path,
         base: Option<&Path>,
         video: bool,
         configured_max_model_len: u32,
         _configured_eos: &[u32],
+        chat: &evoserve::processor::ChatOptions,
     ) -> Self {
         let config_text = read_optional(checkpoint_dir, CONFIG);
         let tokenizer_config_text = read_optional(checkpoint_dir, TOKENIZER_CONFIG);
@@ -220,7 +222,7 @@ impl ChatEngine {
         Self {
             tokenizer,
             tokenizer_error,
-            processors: Processors::new(checkpoint_dir, base, video),
+            processors: Processors::new(checkpoint_dir, base, video, chat),
             generation_config,
             max_model_len,
             max_token_id,

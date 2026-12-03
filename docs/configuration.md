@@ -662,15 +662,17 @@ With `endpoint` stated, each scheduler states which pages of the model's first f
 
 ### `chat_config`
 
-**Destination: host layer.**
+**Destination: build config.**
+
+Every chat processor reads these options as it opens (`evoserve::checkpoint::Checkpoint::chat`; the built-in families' processors through `chat::Chat`), so a change builds a new epoch. A template file is read when the configuration resolves, on the leader's host, and an unreadable one refuses the configuration.
 
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `template` | The checkpoint's | The chat template, read exactly as written: `{ file = "/path/chat.jinja" }` names a file of Jinja source, `{ inline = "..." }` states the source itself. Unset, the checkpoint's own template renders, read where its family's checkpoints keep it: its standalone `chat_template.jinja`, else the `chat_template` of its `tokenizer_config.json`, for Qwen3-MoE, whose releases keep it in the field and later exports in the file alone; the file alone for Qwen3.6 and Qwen3.8 Flash Next, whose checkpoints all publish it |
-| `template_kwargs` | Unset | Keyword arguments bound into every chat-template render |
+| `template_kwargs` | Unset | Keyword arguments bound into every chat-template render, beneath a request's own `chat_template_kwargs` of the same name |
 | `template_content_format` | `"auto"` | How message content renders: `string` or `openai`; `auto` detects it from the template, keeping each message's own shape for a template that reads both |
-| `reasoning_parser` | `"auto"` | `auto` splits `reasoning` from `content`; `none` streams reasoning delimiters as content |
+| `reasoning_parser` | `"auto"` | `auto` splits `reasoning_content` from `content` in the model's reasoning format; `none` parses no reasoning: the reasoning delimiters and what they enclose stream as content |
 
 A chat family that takes images (Qwen3.6-35B-A3B, BF16 and NVFP4) serves `image_url` parts given as base64 `data:` URIs (a part of another URL is refused), through the vision tower its configuration declares (`vision_config`): every deployment serves a declared tower, and a checkpoint that declares one without its weights or its processor files (`preprocessor_config.json`, `video_preprocessor_config.json`) is refused at load. Each image is sized by the processor's rule (`smart_resize` to whole 32-pixel merged tokens within the processor's pixel bounds, its EXIF orientation applied) and takes as many cache tokens as merged tokens, which count against `max_model_len` and, with the prompt, against `max_num_batched_tokens`. The rank holds eight images' features at once, each slot sized for the largest image the processor admits, so a request reads at most eight images. Every other family refuses an image part with `unsupported feature image_input`.
 

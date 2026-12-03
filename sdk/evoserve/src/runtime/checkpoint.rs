@@ -104,6 +104,17 @@ impl Checkpoint {
         acceptance
     }
 
+    /// How the deployment renders and parses chat requests (`chat_config`), which a chat
+    /// processor reads when it opens: the template in place of the checkpoint's, the template's
+    /// arguments, the shape of message content and whether reasoning is parsed.
+    ///
+    /// # Errors
+    ///
+    /// A checkpoint lent to a model rather than a processor, which states no chat options.
+    pub fn chat(&self) -> Result<crate::processor::ChatOptions> {
+        base::checkpoint_chat(self.id)
+    }
+
     /// The checkpoint's weights in the model's default compute element type `dtype`.
     pub fn weights(&self, dtype: DType) -> Weights<'_> {
         Weights {
