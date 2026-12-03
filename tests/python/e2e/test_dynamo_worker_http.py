@@ -820,7 +820,13 @@ def test_dynamos_kv_router_scores_the_worker_by_its_kv_events(
     namespace = f"dynamo-{uuid.uuid4().hex[:8]}"
     store = Etcd(etcd)
     events = free_port()
-    with worker(deployments, repository, etcd, namespace, events=events) as (
+    # The router's TCP response server, which the worker dials back with the
+    # routed request's response stream: pinned, and listed in its egress.
+    responses = f"127.0.0.1:{free_port()}"
+    response_host, _, response_port = responses.rpartition(":")
+    with worker(
+        deployments, repository, etcd, namespace, responses, events=events
+    ) as (
         server,
         _,
     ):
@@ -881,6 +887,8 @@ def test_dynamos_kv_router_scores_the_worker_by_its_kv_events(
                 "ETCD_ENDPOINTS": f"http://{etcd}",
                 "DYN_DISCOVERY_BACKEND": "etcd",
                 "DYN_REQUEST_PLANE": "tcp",
+                "DYN_TCP_RESPONSE_STREAM_HOST": response_host,
+                "DYN_TCP_RESPONSE_STREAM_PORT": response_port,
             },
             capture_output=True,
             text=True,
