@@ -292,7 +292,7 @@ impl Run {
 
     /// Adds a request that writes nothing to the prefix cache.
     fn add_no_write(&mut self, home: usize, prompt: &[Token]) -> usize {
-        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: Vec::new(), skip_reading_prefix_cache: false, no_write: true });
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: Vec::new(), skip_reading_prefix_cache: false, no_write: true, chain: None });
         match outs.first() {
             Some(Output::Added { request }) => {
                 self.salts.insert(*request, Vec::new());
@@ -304,7 +304,7 @@ impl Run {
 
     /// Adds a request of isolation key `salt`.
     fn add_salted(&mut self, home: usize, prompt: &[Token], salt: &[u8]) -> usize {
-        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec(), skip_reading_prefix_cache: false, no_write: false });
+        let outs = self.take(Input::AddRequest { home, prompt: prompt.to_vec(), inputs: Vec::new(), salt: salt.to_vec(), skip_reading_prefix_cache: false, no_write: false, chain: None });
         match outs.first() {
             Some(Output::Added { request }) => {
                 self.salts.insert(*request, salt.to_vec());

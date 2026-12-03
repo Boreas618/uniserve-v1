@@ -363,6 +363,7 @@ pub fn landed(machine: &mut Contexts, prompt: Vec<u32>) -> usize {
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
         no_write: false,
+        chain: None,
     };
     step(machine, input);
     step(machine, ContextInput::Admit { request });
@@ -457,6 +458,7 @@ pub fn arrive(
         import: None,
         // A fresh arrival: it continues no request another engine generated for.
         continues: false,
+        chain: None,
     }));
     settled(machine)
 }

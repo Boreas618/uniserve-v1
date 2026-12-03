@@ -152,7 +152,7 @@ use std::collections::BTreeMap;
 use vstd::prelude::*;
 
 use crate::collections::{DenseMap, FifoQueue};
-pub use crate::contexts::Placeholder;
+pub use crate::contexts::{Chained, Placeholder};
 use crate::contexts::{
     BlockKey, ContextDecl, Contexts, Input as CtxInput, KeyForm, Output as CtxOutput, RequestState,
 };
@@ -208,6 +208,10 @@ pub struct Arrival {
     /// request imports the positions past the prefix it maps as one step that host computed
     /// ([`Import`]); `None` computes the prompt here.
     pub import: Option<usize>,
+    /// The chain values of the prompt under `salt` (with `inputs`), computed beforehand off the
+    /// thread that steps this machine ([`Chained`]): registering a long prompt then hashes
+    /// none of its blocks' chain values. `None`, or one of another record, is computed here.
+    pub chain: Option<Chained>,
 }
 
 /// Why a request's record ended.

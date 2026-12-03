@@ -94,6 +94,19 @@ impl Scheduler {
             return;
         }
         entry.ended = false;
+        // The prompt's chain values are hashed beside this thread while the request waits, under
+        // the key root of the first group that may be its home. A request with images takes its
+        // inputs' rows once its home is chosen, and one homed elsewhere has another root: the
+        // machine hashes those records itself.
+        let first_home = (0..self.groups.len()).find(|&index| self.homes_request(index, id));
+        if let Some(home) = first_home.filter(|_| entry.images.is_empty()) {
+            let salt = salt(&self.key_root(home), &entry.input);
+            let cache = &self.cache;
+            self.chains
+                .hash(id, salt, entry.prompt.clone(), self.block_size, |held| {
+                    cache.contains_key(held)
+                });
+        }
         self.cache.insert(id, entry);
         self.waiting.push_back(id);
     }
@@ -375,6 +388,7 @@ impl Scheduler {
                 .lend
                 .as_ref()
                 .map(|lend| (lend.tokens as usize).min(entry.prompt.len())),
+            chain: self.chains.take(id),
         };
         self.groups[home].held += 1;
         self.homes.insert(id, home);

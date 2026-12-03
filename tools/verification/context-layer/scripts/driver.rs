@@ -836,7 +836,7 @@ impl Driver {
                     .find(|&i| self.m.requests()[i].state == RequestState::Free)
                     .unwrap_or_else(|| panic!("{ctx}: no free Rust slot"));
                 self.expect(
-                    Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write },
+                    Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write, chain: None },
                     vec![Output::Added { request: s2 }],
                     ctx,
                 );
@@ -994,7 +994,7 @@ fn main() {
             let skip_reading_prefix_cache = d.skips[r];
             let no_write = d.no_writes[r];
             d.expect(
-                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write },
+                Input::AddRequest { home, prompt, inputs: Vec::new(), salt, skip_reading_prefix_cache, no_write, chain: None },
                 vec![Output::Added { request: r }],
                 &ctx0,
             );

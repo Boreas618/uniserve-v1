@@ -21,6 +21,7 @@
 
 use vstd::prelude::*;
 
+use crate::collections::TableKey;
 use crate::key::{Digest, Key, page_key};
 #[cfg(verus_keep_ghost)]
 use crate::key::{spec_len_prefixed, spec_page_key_input, spec_u64_to_le_bytes};
@@ -555,6 +556,187 @@ pub(crate) fn snap_digest(
     }
     let none: Vec<Token> = Vec::new();
     final_digest(ver, c, KeyForm::Snapshot, &chain[d / b], none.as_slice())
+}
+
+/// A request's record with the chain values of every block prefix of it under its isolation key
+/// (`spec_chain`), computed where the request waits for its admission, off the thread whose
+/// machine admits it: an admission of a long prompt then hashes none of its blocks' chain
+/// values. Only [`Chained::new`] makes one, so every value holds the chain of its own record
+/// (its type invariant), which the layer checks against the record it registers.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Chained {
+    salt: Vec<u8>,
+    prompt: Vec<Token>,
+    inputs: Vec<Placeholder>,
+    block_size: usize,
+    chain: Vec<Key>,
+}
+
+impl Chained {
+    /// The chain holds the value of every block prefix of the record (`chain_of`).
+    #[verifier::type_invariant]
+    closed spec fn wf(&self) -> bool {
+        &&& self.block_size >= 1
+        &&& self.chain@.len() == (self.prompt@.len() as int) / (self.block_size as int) + 1
+        &&& forall|j: int| 0 <= j < self.chain@.len() ==> (#[trigger] self.chain@[j]).0@
+            == spec_chain(self.salt@, self.prompt@, self.inputs@, j as nat, self.block_size as nat)
+    }
+
+    /// The chain values under `salt` of the record `prompt` with placeholders `inputs` in
+    /// blocks of `block_size` positions; `None` for blocks of no position.
+    pub fn new(salt: Vec<u8>, prompt: Vec<Token>, inputs: Vec<Placeholder>, block_size: usize) -> (res: Option<Self>) {
+        if block_size == 0 {
+            return None;
+        }
+        let chain = chain_of(salt.as_slice(), prompt.as_slice(), inputs.as_slice(), block_size);
+        Some(Chained { salt, prompt, inputs, block_size, chain })
+    }
+
+    /// The chain values, when they are those of the record `prompt` with placeholders `inputs`
+    /// under `salt` in blocks of `b` positions; `None` for another record (and the chain is
+    /// dropped).
+    pub(crate) fn chain_of(self, salt: &[u8], prompt: &[Token], inputs: &[Placeholder], b: usize) -> (res: Option<Vec<Key>>)
+        ensures
+            match res {
+                Some(chain) => {
+                    &&& b >= 1
+                    &&& chain@.len() == (prompt@.len() as int) / (b as int) + 1
+                    &&& forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@
+                        == spec_chain(salt@, prompt@, inputs@, j as nat, b as nat)
+                },
+                None => true,
+            },
+    {
+        proof {
+            use_type_invariant(&self);
+        }
+        if self.block_size != b || !same_bytes(self.salt.as_slice(), salt) || !same_tokens(self.prompt.as_slice(), prompt)
+            || !same_inputs(self.inputs.as_slice(), inputs)
+        {
+            return None;
+        }
+        Some(self.chain)
+    }
+}
+
+impl Clone for Chained {
+    fn clone(&self) -> (res: Self) {
+        proof {
+            use_type_invariant(self);
+        }
+        Chained {
+            salt: copied(&self.salt),
+            prompt: copied(&self.prompt),
+            inputs: copied(&self.inputs),
+            block_size: self.block_size,
+            chain: copied(&self.chain),
+        }
+    }
+}
+
+/// A copy of `v`, element by element.
+fn copied<T: Copy>(v: &Vec<T>) -> (res: Vec<T>)
+    ensures
+        res@ == v@,
+{
+    let mut res: Vec<T> = Vec::with_capacity(v.len());
+    let mut i: usize = 0;
+    while i < v.len()
+        invariant
+            i <= v@.len(),
+            res@ == v@.subrange(0, i as int),
+        decreases v@.len() - i,
+    {
+        res.push(v[i]);
+        i = i + 1;
+    }
+    proof {
+        assert(res@ =~= v@);
+    }
+    res
+}
+
+/// Whether `a` and `b` hold the same bytes.
+fn same_bytes(a: &[u8], b: &[u8]) -> (res: bool)
+    ensures
+        res ==> a@ == b@,
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            a@.len() == b@.len(),
+            i <= a@.len(),
+            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a@.len() - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(a@ =~= b@);
+    }
+    true
+}
+
+/// Whether `a` and `b` hold the same tokens.
+fn same_tokens(a: &[Token], b: &[Token]) -> (res: bool)
+    ensures
+        res ==> a@ == b@,
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            a@.len() == b@.len(),
+            i <= a@.len(),
+            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a@.len() - i,
+    {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(a@ =~= b@);
+    }
+    true
+}
+
+/// Whether `a` and `b` hold the same placeholders.
+fn same_inputs(a: &[Placeholder], b: &[Placeholder]) -> (res: bool)
+    ensures
+        res ==> a@ == b@,
+{
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len()
+        invariant
+            a@.len() == b@.len(),
+            i <= a@.len(),
+            forall|j: int| 0 <= j < i ==> a@[j] == b@[j],
+        decreases a@.len() - i,
+    {
+        let x = &a[i];
+        let y = &b[i];
+        if x.function != y.function || x.offset != y.offset || x.length != y.length || !x.digest.key_eq(&y.digest) {
+            return false;
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(a@ =~= b@);
+    }
+    true
 }
 
 } // verus!

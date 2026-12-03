@@ -5,6 +5,8 @@ use vstd::prelude::*;
 use crate::collections::{DenseMap, FifoQueue, TableKey};
 use crate::key::Key;
 
+use super::keys::Chained;
+
 verus! {
 
 /// Token identifier in a request's token sequence.
@@ -274,6 +276,10 @@ pub enum Input {
         salt: Vec<u8>,
         skip_reading_prefix_cache: bool,
         no_write: bool,
+        /// The chain values of the record computed beforehand, off the thread that steps the
+        /// layer ([`Chained`]); the layer computes them itself when absent or when they are of
+        /// another record or block size.
+        chain: Option<Chained>,
     },
     /// Admit waiting request `request`, mapping the deepest prefix all contexts reach.
     Admit { request: usize },
@@ -820,6 +826,7 @@ impl Clone for Input {
                 salt,
                 skip_reading_prefix_cache,
                 no_write,
+                chain,
             } => Self::AddRequest {
                 home: *home,
                 prompt: prompt.clone(),
@@ -827,6 +834,7 @@ impl Clone for Input {
                 salt: salt.clone(),
                 skip_reading_prefix_cache: *skip_reading_prefix_cache,
                 no_write: *no_write,
+                chain: chain.clone(),
             },
             Self::Admit { request } => Self::Admit { request: *request },
             Self::Pick { request, bound } => Self::Pick {
