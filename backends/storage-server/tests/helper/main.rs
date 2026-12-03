@@ -190,6 +190,7 @@ fn stand_in_transfer(channel: OwnedFd) -> anyhow::Result<()> {
             bytes_per_second: 1 << 30,
         }],
         ends: Vec::new(),
+        reads: Vec::new(),
         contexts: Vec::new(),
     };
     client.submit(&measured, &[])?;

@@ -10,22 +10,17 @@
 //! configurations, requests or byte encodings.
 //!
 //! It is also the server's allocator of device storage, so a server that
-//! serves GPUs always runs one, whether or not a calibration names its paths.
+//! serves GPUs always runs one.
 //!
 //! It copies by its host's calibration ([`calibration`]), which the
-//! calibration step measured and the server gives it: the GPUs it copies on,
-//! the bandwidth and per-copy cost of every link (each GPU's own storage, each
-//! pair of GPUs, each GPU to and from host storage, and host storage to
-//! itself), the device storage its context takes on each GPU, and the rate of
-//! copies from other hosts. A server whose settings name no calibration gives
-//! it none: it then serves every GPU the driver shows, with the device storage
-//! its bare context takes on each, which the first Transfer Server of the
-//! server measures when it starts and the server gives every later one
-//! ([`Options::contexts`]), and states no path, so every copy fails naming its
-//! path. When it starts it finds its GPUs among those the driver shows
-//! ([`devices`]), connects as [`Role::Transfer`] and reports the links and the
-//! contexts ([`Request::Measured`]); it creates no context to start but to
-//! measure the contexts it was not given. It holds a GPU's context only while
+//! calibration step measured when the server started and the server gives it:
+//! the GPUs it copies on, the bandwidth and per-copy cost of every link (each
+//! GPU's own storage, each pair of GPUs, each GPU to and from host storage,
+//! and host storage to itself), the device storage its context takes on each
+//! GPU, and the rate of copies from other hosts. When it starts it finds its
+//! GPUs among those the driver shows ([`devices`]), connects as
+//! [`Role::Transfer`] and reports the links, the ends, the READ rates and the
+//! contexts ([`Request::Measured`]); it creates no context to start. It holds a GPU's context only while
 //! it has work on the GPU, reserved in the GPU's quotas at the context's bytes
 //! meanwhile ([`contexts`]). It runs the server's tasks ([`Event::Task`]): every move
 //! goes to the copy thread of its link and of what runs its copies ([`copy
@@ -110,8 +105,8 @@ use std::time::Duration;
 
 use ::storage::client::Client;
 use ::storage::protocol::{
-    Allocation, ContextBytes, Event, FabricHandle, Link, LinkEnd, Move, Priority, Registration,
-    Request, Response, Role, TaskFailure, TaskStatus,
+    Allocation, Event, FabricHandle, Link, LinkEnd, Move, Priority, Registration, Request,
+    Response, Role, TaskFailure, TaskStatus,
 };
 use ::storage::settings::Transports;
 use platform::{DeviceId, PhysicalAllocation};
@@ -148,28 +143,16 @@ pub struct Options {
     /// The node the server serves, by its name in the deployment (an entry of its `hosts`, which
     /// every node resolves): the other nodes' Transfer Engines reach this one there.
     pub node: String,
-    /// The host's calibration: the GPUs to copy on (the CUDA driver loads only when it states
-    /// one), the device storage the context takes on each, and the cost of every path. `None`
-    /// for a server whose settings name no calibration: the Transfer Server then serves every
-    /// GPU the driver shows ([`Options::contexts`]) and states no path, so every copy fails
-    /// naming its path.
-    pub calibration: Option<Calibration>,
-    /// Without a calibration, the device storage the Transfer Server's bare CUDA context takes
-    /// on each GPU it serves, as the server's first Transfer Server measured it when it started;
-    /// `None` until then, so that one measures every GPU the driver shows. The server measures
-    /// each GPU once: a Transfer Server started while deployments hold the GPUs' quotas does not
-    /// create contexts the quotas do not reserve. Unused with a calibration, which states its own.
-    pub contexts: Option<Vec<ContextBytes>>,
+    /// The host's calibration, measured when the server started: the GPUs to copy on (the
+    /// CUDA driver loads only when it states one), the device storage the context takes on
+    /// each, and the cost of every path it copies over; a copy over a path it does not state
+    /// fails, naming the path.
+    pub calibration: Calibration,
 }
 
 impl Options {
-    /// The options of a server serving with `settings` and the host's `calibration`, none when
-    /// its settings name none.
-    pub fn of(
-        settings: &::storage::ServerSettings,
-        node: &str,
-        calibration: Option<Calibration>,
-    ) -> Self {
+    /// The options of a server serving with `settings` and the host's `calibration`.
+    pub fn of(settings: &::storage::ServerSettings, node: &str, calibration: Calibration) -> Self {
         Self {
             chunk: settings.transfer_chunk(),
             progress: settings.transfer_progress(),
@@ -180,52 +163,20 @@ impl Options {
                 .contains(&evoserve::kv::Transport::Mooncake),
             node: node.to_owned(),
             calibration,
-            contexts: None,
         }
     }
 }
 
 use crate::Error;
 
-/// Find the GPUs to serve (the calibrated ones, else every GPU the driver shows), say hello on
-/// `channel`, the connection its Storage Server made for it, and run the server's tasks until it
-/// closes the connection.
+/// Find the GPUs to serve (the calibrated ones), say hello on `channel`, the connection its
+/// Storage Server made for it, and run the server's tasks until it closes the connection.
 ///
 /// # Errors
 ///
-/// Fails when the driver does not show a calibrated GPU, a context given none cannot be
-/// measured, or the server cannot be reached.
+/// Fails when the driver does not show a calibrated GPU or the server cannot be reached.
 pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error> {
-    let calibration = match &options.calibration {
-        Some(calibration) => calibration.clone(),
-        None => {
-            let contexts = match &options.contexts {
-                Some(contexts) => contexts.clone(),
-                None => calibration::measure::contexts()?,
-            };
-            // The pairs whose destination's copy engines reach the source, as the calibration
-            // step times them.
-            let uuids: Vec<[u8; 16]> = contexts.iter().map(|context| context.gpu).collect();
-            let shown = Gpus::of(&uuids)?;
-            let mut peers = Vec::new();
-            for gpu in shown.iter() {
-                for peer in shown.iter() {
-                    if peer.device != gpu.device && peer.readers.contains(&gpu.device) {
-                        peers.push((peer.uuid, gpu.uuid));
-                    }
-                }
-            }
-            tracing::warn!(
-                peers = peers.len(),
-                "the host has no transfer calibration timed on idle GPUs: the Transfer Server \
-                 copies within each GPU, between peer GPUs and between each GPU and host storage \
-                 at stated conservative costs, over no other path, until a later start measures \
-                 the host on idle GPUs"
-            );
-            Calibration::untimed(contexts, &peers)
-        }
-    };
-    let calibration = Arc::new(calibration);
+    let calibration = Arc::new(options.calibration.clone());
     let uuids: Vec<[u8; 16]> = calibration.gpus.iter().map(|context| context.gpu).collect();
     let gpus = Gpus::of(&uuids)?;
     let reserved = reserved(&gpus, &calibration)?;
@@ -314,6 +265,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
     let measured = Request::Measured {
         links: calibration.bandwidths(),
         ends: calibration.ends.clone(),
+        reads: calibration.reads(),
         contexts: calibration.gpus.clone(),
     };
     server.send(&mut client, &measured)?;
@@ -363,6 +315,7 @@ pub fn run(channel: service::Connection, options: &Options) -> Result<(), Error>
             let measured = Request::Measured {
                 links,
                 ends: Vec::new(),
+                reads: Vec::new(),
                 contexts: Vec::new(),
             };
             server.send(&mut client, &measured)?;
