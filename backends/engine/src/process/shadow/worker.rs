@@ -3,7 +3,7 @@
 //! compiles, runs and stages each candidate generation ([`Session`]).
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
@@ -68,6 +68,10 @@ struct ShadowRank {
     runner: StepRunner,
     kernels: Arc<ops::Generation>,
     keys: Keys,
+    /// The weights the serving model's load reached, in its order, each with whether the model
+    /// writes it after the load: what a candidate of another model adds to the store beside
+    /// them, and what a commit of one no longer serves ([`weights_beside`]).
+    serving: Vec<(nn::WeightKey, bool)>,
     /// Whether the difference kernels of the layouts the probe steps write are loaded.
     differences: bool,
     /// Whether this rank's worker-group communicator holds symmetric buffer support, checked before
@@ -224,7 +228,7 @@ fn remodel_rank(
         (rank.device, &kernels),
     )
     .map_err(|error| Failure::poisoned(format!("opening the candidate's model: {error:#}")))?;
-    rank.store.finish().map_err(|error| {
+    let order = rank.store.finish().map_err(|error| {
         Failure::poisoned(format!("recording the candidate's own weights: {error}"))
     })?;
 
@@ -256,13 +260,19 @@ fn remodel_rank(
         kernels,
         keys,
         changed,
-        replacement: Some((model, *runner, region)),
+        replacement: Some((model, *runner, region, order)),
     })
 }
 
-/// A candidate of another model on a rank: its model, the runner over it, and the region the
-/// runner computes in when the rank's own is too small for it.
-type Replacement = (Arc<PackageModel>, StepRunner, Option<(Arc<Storage>, usize)>);
+/// A candidate of another model on a rank: its model, the runner over it, the region the
+/// runner computes in when the rank's own is too small for it, and the weights its load reached
+/// in its order ([`WeightStore::finish`]).
+type Replacement = (
+    Arc<PackageModel>,
+    StepRunner,
+    Option<(Arc<Storage>, usize)>,
+    Vec<(nn::WeightKey, bool)>,
+);
 
 /// What a candidate makes of one rank: its generation, the kernels its probe steps launch, the
 /// functions it changes, and for a candidate of another model the model, its runner and the
@@ -414,11 +424,13 @@ pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
                 }
                 Err(failure) => Some(failure),
             },
-            ShadowRequest::Discard { generation } => {
-                session.discard(generation);
-                write_frame(&mut ipc, &ShadowFrame::Ack)?;
-                None
-            }
+            ShadowRequest::Discard { generation } => match session.discard(generation) {
+                Ok(()) => {
+                    write_frame(&mut ipc, &ShadowFrame::Ack)?;
+                    None
+                }
+                Err(failure) => Some(failure),
+            },
             ShadowRequest::Shutdown => {
                 let _ = std::io::stderr().flush();
                 // SAFETY: ends the process at once: its device contexts and the read-only
@@ -786,6 +798,7 @@ impl Session {
                 .device()
                 .context("a shadow rank serves no device")?;
             let store = rank.store.context("a shadow rank holds no weight store")?;
+            let serving = rank.weights;
             let Loaded::Text(text) = rank.loaded;
             let symmetric = text
                 .group
@@ -810,6 +823,7 @@ impl Session {
                 runner,
                 kernels: rank.kernels,
                 keys: rank.keys,
+                serving,
                 differences: false,
                 symmetric,
                 baseline: None,
@@ -856,7 +870,7 @@ impl Session {
         bounds: &ShadowBounds,
         ipc: &mut UnixStream,
     ) -> std::result::Result<VerifyOutcome, Failure> {
-        self.discard_staged();
+        self.discard_staged()?;
         let sources = Arc::new(
             crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
                 .map_err(|error| Failure::clean(format!("reading the kernel sources: {error}")))?,
@@ -1048,7 +1062,7 @@ impl Session {
         let compiler = Arc::clone(&self.compiler);
         let buckets = &self.plan.buckets;
 
-        let outcomes = std::thread::scope(|scope| {
+        let outcomes: Vec<std::result::Result<Candidate, Failure>> = std::thread::scope(|scope| {
             let handles: Vec<_> = self
                 .ranks
                 .iter_mut()
@@ -1084,6 +1098,19 @@ impl Session {
                 })
                 .collect()
         });
+        if outcomes.iter().any(Result::is_err) {
+            // A rank whose candidate loaded while another failed gives back the weights its
+            // load added: no candidate of this generation is staged to serve from them.
+            for (rank, outcome) in self.ranks.iter().zip(&outcomes) {
+                if let Ok(Candidate {
+                    replacement: Some((.., order)),
+                    ..
+                }) = outcome
+                {
+                    forget_weights(rank, weights_beside(order, &rank.serving))?;
+                }
+            }
+        }
         match collect_rank_results(outcomes) {
             Ok(candidates) => Ok(candidates),
             Err(failure) => {
@@ -1256,7 +1283,7 @@ impl Session {
             rank.keys = candidate.keys;
             rank.baseline = outputs;
             rank.differences = false;
-            if let Some((model, runner, region)) = candidate.replacement {
+            if let Some((model, runner, region, order)) = candidate.replacement {
                 rank.model = model;
                 rank.runner = runner;
                 if let Some((region, bytes)) = region {
@@ -1264,6 +1291,10 @@ impl Session {
                     rank.region_bytes = bytes;
                 }
                 rank.store.commit_tables();
+                // The weights only the replaced model read are given back with it.
+                let released = weights_beside(&rank.serving, &order);
+                rank.serving = order;
+                forget_weights(rank, released)?;
             }
             Forward::graphs(&rank.runner).serve_eagerly(Arc::clone(&rank.kernels));
         }
@@ -1290,25 +1321,38 @@ impl Session {
     }
 
     /// Drops the staged candidate `generation`.
-    fn discard(&mut self, generation: u64) {
+    ///
+    /// # Errors
+    ///
+    /// A weight its load added that the store did not give back ([`forget_weights`]).
+    fn discard(&mut self, generation: u64) -> std::result::Result<(), Failure> {
         if self
             .staged
             .as_ref()
             .is_some_and(|staged| staged.generation == generation)
         {
-            self.discard_staged();
+            self.discard_staged()?;
         }
+        Ok(())
     }
 
-    /// Drops whatever candidate is staged, the tables its model wrote and the modules only it
-    /// loaded.
-    fn discard_staged(&mut self) {
-        if self.staged.take().is_some() {
-            for rank in &self.ranks {
+    /// Drops whatever candidate is staged, the weights its load added, the tables its model
+    /// wrote and the modules only it loaded.
+    ///
+    /// # Errors
+    ///
+    /// A weight its load added that the store did not give back ([`forget_weights`]).
+    fn discard_staged(&mut self) -> std::result::Result<(), Failure> {
+        if let Some(staged) = self.staged.take() {
+            for (rank, candidate) in self.ranks.iter().zip(staged.candidates) {
+                if let Some((.., order)) = candidate.replacement {
+                    forget_weights(rank, weights_beside(&order, &rank.serving))?;
+                }
                 rank.store.release_tables();
             }
             self.release_unused();
         }
+        Ok(())
     }
 
     /// Unloads every module no generation the sandbox holds references any more (a dropped
@@ -1327,6 +1371,57 @@ impl Session {
             "the shadow sandbox released the modules it no longer uses"
         );
     }
+}
+
+/// The weights of `order` the model of `kept` does not read, the tables a model writes aside
+/// (their storage is the store's tables'): what a load of `order` added beside a model that
+/// serves from `kept`, or what a model of `kept` that replaced one of `order` no longer serves.
+fn weights_beside(
+    order: &[(nn::WeightKey, bool)],
+    kept: &[(nn::WeightKey, bool)],
+) -> Vec<nn::WeightKey> {
+    let mut seen: HashSet<&nn::WeightKey> = kept
+        .iter()
+        .filter(|(_, writable)| !*writable)
+        .map(|(key, _)| key)
+        .collect();
+    // A load may reach a weight more than once; each is given back once.
+    order
+        .iter()
+        .filter(|(key, writable)| !*writable && seen.insert(key))
+        .map(|(key, _)| key.clone())
+        .collect()
+}
+
+/// Gives back `weights` of `rank`'s store: a read-only store holds the weights the serving
+/// epoch did not retain (a candidate's derived and converted weights) in device storage of this
+/// process alone, so a weight no model of the sandbox reads is released here or never. The
+/// storage is freed once the last tensor over it (a dropped candidate's model) is gone.
+///
+/// # Errors
+///
+/// A poisoned failure when the store does not give them back: the sandbox would hold device
+/// storage it no longer accounts for, so it ends, and the engine starts another.
+fn forget_weights(
+    rank: &ShadowRank,
+    weights: Vec<nn::WeightKey>,
+) -> std::result::Result<(), Failure> {
+    if weights.is_empty() {
+        return Ok(());
+    }
+    let count = weights.len();
+    rank.store.forget(&weights).map_err(|error| {
+        Failure::poisoned(format!(
+            "giving back {count} weights no model of the sandbox reads on {}: {error}",
+            rank.device
+        ))
+    })?;
+    tracing::info!(
+        device = rank.device.0,
+        weights = count,
+        "the shadow sandbox gave back the weights no model of it reads"
+    );
+    Ok(())
 }
 
 /// Compiles `missing` through the compile cache with `compiler` and loads them on `device`: a
@@ -1392,7 +1487,7 @@ fn compare_rank(
     // A candidate of another model computes the step with its own runner, over the slot state
     // and cache the serving runner's steps left.
     let runner = match candidate.replacement.as_mut() {
-        Some((model, runner, region)) => {
+        Some((model, runner, region, _)) => {
             if let Some((region, _)) = region {
                 reset_region(region, &rank.stream)?;
             }
@@ -1441,7 +1536,7 @@ fn run_suites(
                     let kernels = Arc::clone(&candidate.kernels);
                     scope.spawn(move || {
                         let (runner, region) = match candidate.replacement.as_mut() {
-                            Some((_, runner, region)) => (
+                            Some((_, runner, region, _)) => (
                                 runner,
                                 region.as_ref().map_or(&rank.region, |(region, _)| region),
                             ),
