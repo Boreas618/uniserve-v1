@@ -158,6 +158,11 @@ pub struct UpdateReport {
     /// The serving epoch's steps against their baseline while the target prepares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfers: Option<StepTime>,
+    /// How many times the update's engines opened a model to prepare its generation, their
+    /// shadow sandboxes' opens included, as their `Prepared` reports state them: none for a
+    /// generation of the serving modules with other kernel sources.
+    #[serde(default)]
+    pub opens: u64,
 }
 
 /// Average step time and throughput of one epoch over a span.

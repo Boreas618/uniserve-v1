@@ -144,9 +144,13 @@ fn remodel_rank(
         ProfileRole::Follower(_) | ProfileRole::Solo => None,
     };
 
+    // A rank that adopts the lead's profile opens the model once, on its device; any other opens
+    // it over meta weights first, to profile it.
+    let mut opens = 1;
     let (profile, keys) = if let Some(shared) = adopted {
         (shared.profile, shared.keys)
     } else {
+        opens += 1;
         // The kernels the model's opening launches are keyed by the candidate's sources.
         let profiled = (|| -> std::result::Result<(ShadowProfile, Keys), Failure> {
             let opening = ops::Context::meta(None);
@@ -257,6 +261,7 @@ fn remodel_rank(
         keys,
         changed,
         replacement: Some((model, *runner, region)),
+        opens,
     })
 }
 
@@ -272,6 +277,8 @@ struct Candidate {
     keys: Keys,
     changed: Vec<String>,
     replacement: Option<Replacement>,
+    /// How many times the rank opened a model to make the candidate, meta opens included.
+    opens: u64,
 }
 
 /// A verified candidate, kept until it commits or is discarded: its kernel sources, each rank's
@@ -873,6 +880,7 @@ impl Session {
             && candidates
                 .iter()
                 .any(|candidate| !candidate.changed.is_empty());
+        let opens = candidates.iter().map(|candidate| candidate.opens).sum();
 
         write_frame(ipc, &ShadowFrame::Executing)
             .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
@@ -916,6 +924,7 @@ impl Session {
             baseline_chosen,
             baseline_candidates,
             forward_ms,
+            opens,
         })
     }
 
@@ -1009,6 +1018,7 @@ impl Session {
                             keys: relabeled(&rank.keys, &replaced),
                             changed: replaced_paths(&rank.keys, &replaced),
                             replacement: None,
+                            opens: 0,
                         })
                     })
                 })
