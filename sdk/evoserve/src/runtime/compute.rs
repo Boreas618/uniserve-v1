@@ -185,7 +185,14 @@ pub fn module(source: Source, constants: &[Constant]) -> Result<Module> {
     })
 }
 
-/// Launches a compiled kernel over `grid`.
+/// Launches a compiled kernel over `grid`, as the rank's own work.
+///
+/// # Errors
+///
+/// The base's refusal, among them an argument in a [`collective::Symmetric`] buffer: the
+/// other ranks read and write that memory, so a kernel that takes it meets them and is launched
+/// as a collective of their axis ([`collective::launch`], [`collective::start`]).
+/// [`start`] refuses one alike.
 pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<()> {
     base::launch(module.id, grid.extents(), &listed(arguments))
 }
