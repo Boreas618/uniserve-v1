@@ -4,9 +4,8 @@ use evoserve::checkpoint::DRAFTER;
 use evoserve::progress::Rule;
 use layers::nn::dspark::{self, Drafter};
 use layers::nn::{
-    AR_GRN_STAGING, Attention, Embedding, Head, Heads, Linear, Moe, Partial, Rotary, Rotation,
-    Routing, RowLinear, Scoring, StackedNames, UngatedMlp, attention_context, distribution, sample,
-    symmetric_staging_or_temp,
+    Attention, Embedding, Head, Heads, Linear, Moe, Partial, Rotary, Rotation, Routing, RowLinear,
+    Scoring, StackedNames, UngatedMlp, attention_context, distribution, sample,
 };
 use layers::ops::{
     Accept, AcceptArgs, AllReduceGatedResidualNorm, AllReduceGatedResidualNormArgs,
@@ -512,22 +511,7 @@ impl Model for Ergo {
                 false => (None, &mut batch.contexts.global),
             };
 
-            let attended = match layer.attention.over() {
-                Some(axis) => {
-                    let mut buf = symmetric_staging_or_temp(
-                        axis,
-                        AR_GRN_STAGING,
-                        input.len(),
-                        input.width(),
-                        input.dtype(),
-                    )?;
-                    let over = layer
-                        .attention
-                        .forward_into(&input, rope, context, layer.slot, &mut buf)?;
-                    Partial::new(buf, over)
-                }
-                None => layer.attention.forward(&input, rope, context, layer.slot)?,
-            };
+            let attended = layer.attention.forward(&input, rope, context, layer.slot)?;
             input = boundary_partial(
                 attended,
                 None,
@@ -549,20 +533,7 @@ impl Model for Ergo {
 
             input = match &layer.feed_forward {
                 FeedForward::Dense(mlp) => {
-                    let fed = match mlp.over() {
-                        Some(axis) => {
-                            let mut buf = symmetric_staging_or_temp(
-                                axis,
-                                AR_GRN_STAGING,
-                                input.len(),
-                                input.width(),
-                                input.dtype(),
-                            )?;
-                            let over = mlp.forward_into(&input, &mut buf)?;
-                            Partial::new(buf, over)
-                        }
-                        None => mlp.forward(&input)?,
-                    };
+                    let fed = mlp.forward(&input)?;
                     boundary_partial(
                         fed,
                         None,
@@ -586,13 +557,7 @@ impl Model for Ergo {
                             // (eliminating local HBM round-trips and overlapping 2-tray NVSwitch
                             // flight with `combine_normed` compute).
                             let tokens = input.len();
-                            let both = symmetric_staging_or_temp(
-                                axis,
-                                AR_GRN_STAGING,
-                                2 * tokens,
-                                hidden,
-                                input.dtype(),
-                            )?;
+                            let both = Tensor::temporary(&[2 * tokens, hidden], input.dtype());
                             let publish_mode = {
                                 let mut fed_slot = both.narrow(0, 0, tokens)?;
                                 let mut shared_slot = both.narrow(0, tokens, tokens)?;
