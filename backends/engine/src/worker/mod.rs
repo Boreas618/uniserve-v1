@@ -202,6 +202,7 @@ use crate::runner::graphs::{Graph, Launches};
 use crate::runner::{GraphOptions, Runner};
 
 use self::capture::{Capturer, Key, Readiness};
+pub(crate) use self::capture::{Rehearsals, Turn};
 
 /// The copies one batch started: the request of each, in the order they were queued, with
 /// whether it was issued; and the runners, by index, that were passed copies, whose copies the
@@ -459,8 +460,9 @@ pub(crate) enum Job {
     /// stamped with the number of the last job the rank launched.
     Stamp(Vec<Request>),
     /// Hand every bucket the runners state and have no graph of to the capture thread, under
-    /// the serving generation: the warm-up.
-    Capture,
+    /// the serving generation, which rehearses them in the worker's turn among the process's
+    /// workers before it captures them: the warm-up.
+    Capture(Turn),
     /// Begin preparing a generation beside the serving one on every runner and hand its buckets
     /// to the capture thread, the most replayed first; with a reshape, a generation of other
     /// graph options, whose runners capture every bucket of their shapes under them; with a
@@ -534,7 +536,7 @@ impl Job {
             Self::Pass { .. } => c"evoserve.worker.pass",
             Self::Map { .. } => c"evoserve.worker.map",
             Self::Stamp(_) => c"evoserve.worker.stamp",
-            Self::Capture => c"evoserve.worker.capture",
+            Self::Capture(_) => c"evoserve.worker.capture",
             Self::Prepare(..) => c"evoserve.worker.prepare",
             Self::Captured { .. } => c"evoserve.worker.captured",
             Self::SwitchBuckets(..) => c"evoserve.worker.switch_buckets",
@@ -574,7 +576,7 @@ impl std::fmt::Display for Job {
                 "applying and stamping {} requests",
                 requests.len()
             ),
-            Self::Capture => formatter.write_str("warming up: capturing the runners' buckets"),
+            Self::Capture(_) => formatter.write_str("warming up: capturing the runners' buckets"),
             Self::Prepare(next, _) => write!(formatter, "preparing generation {}", next.number()),
             Self::Captured {
                 generation, key, ..
@@ -957,14 +959,16 @@ impl Worker {
     }
 
     /// Warms the runners up: hands every bucket they state to the capture thread under the
-    /// serving generation ([`Job::Capture`]). The submission completes once every bucket's
-    /// graph is installed, and fails with the first capture that failed.
+    /// serving generation ([`Job::Capture`]), which rehearses them in `turn`, the worker's turn
+    /// among the process's workers ([`Rehearsals`]), and captures them once every worker of the
+    /// process rehearsed. The submission completes once every bucket's graph is installed, and
+    /// fails with the first rehearsal or capture that failed.
     ///
     /// # Errors
     ///
     /// Once the queue is closed.
-    pub(crate) fn warm_up(&self) -> Result<Submission> {
-        let capture = self.queue.submit(Job::Capture)?;
+    pub(crate) fn warm_up(&self, turn: Turn) -> Result<Submission> {
+        let capture = self.queue.submit(Job::Capture(turn))?;
         Ok(self.readiness.wait(self.first, None).joined(vec![capture]))
     }
 
