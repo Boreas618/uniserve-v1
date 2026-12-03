@@ -231,15 +231,13 @@ impl Region {
     /// Appends `next`, a box of the same tensor the weight holds right after this region,
     /// when the two are one Cartesian product in row-major order: they differ along one axis
     /// only, every axis before it holds one index in both, and `next`'s run continues this
-    /// region's runs along it. Returns whether `next` was appended.
-    fn extend(&mut self, next: &Self) -> bool {
+    /// region's runs along it. Returns the axis `next` was appended along, `None` when it was
+    /// not.
+    pub(super) fn extend(&mut self, next: &Self) -> Option<usize> {
         if next.tensor != self.tensor || next.extents != self.extents {
-            return false;
+            return None;
         }
-        let Some(axis) = (0..self.runs.len()).find(|&axis| self.runs[axis] != next.runs[axis])
-        else {
-            return false;
-        };
+        let axis = (0..self.runs.len()).find(|&axis| self.runs[axis] != next.runs[axis])?;
         let local = self.local();
         let joins = (0..self.runs.len()).all(|other| {
             if other == axis {
@@ -249,7 +247,7 @@ impl Region {
             one && (other > axis || local[other] == 1)
         });
         if !joins {
-            return false;
+            return None;
         }
 
         // A run that continues the last one merges with it.
@@ -259,7 +257,7 @@ impl Region {
             Some((last, held)) if *last + *held == start => *held += count,
             _ => runs.push((start, count)),
         }
-        true
+        Some(axis)
     }
 }
 
@@ -282,23 +280,66 @@ impl fmt::Display for Region {
     }
 }
 
-/// The regions a weight holds, in order, of the contiguous element ranges `ranges` it is read as:
-/// each range `(tensor, extents, elements)` a run of the row-major elements of a tensor of those
-/// extents. Consecutive boxes that are one Cartesian product are one region ([`Region::extend`]),
-/// so a column block read row by row is one region, as the rows of a whole tensor are.
-pub(crate) fn regions(
-    ranges: impl IntoIterator<Item = (String, Vec<u64>, std::ops::Range<u64>)>,
-) -> Vec<Region> {
+/// A strided run of a tensor's row-major elements that a weight is read as: `rows` ranges of
+/// `len` elements of the tensor `tensor` of `extents`, the first from element `first` and each
+/// `stride` elements after the one before (`stride >= len` when `rows > 1`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ElementRun<'t> {
+    pub(crate) tensor: &'t str,
+    pub(crate) extents: &'t [u64],
+    pub(crate) first: u64,
+    pub(crate) len: u64,
+    pub(crate) rows: u64,
+    pub(crate) stride: u64,
+}
+
+/// The regions a weight holds, in order, of the element runs `runs` it is read as: the row-major
+/// boxes of every row of every run, in order, consecutive boxes that are one Cartesian product
+/// being one region ([`Region::extend`]), so a column block read row by row is one region, as the
+/// rows of a whole tensor are.
+///
+/// The work is in the regions and runs the result holds, not in the rows read: once a row's one
+/// box joined the region before along the axis the run's stride steps (the stride is one index
+/// of that axis), every following row until that axis's last index is the same box one index
+/// further along it, which joins the same way, so those rows only lengthen the region's last run
+/// along that axis. A tensor-parallel rank's column block of a matrix of any height is computed
+/// in a few steps; a block whose rows wrap past the stepped axis's extent takes a step a wrap.
+pub(crate) fn regions<'t>(runs: impl IntoIterator<Item = ElementRun<'t>>) -> Vec<Region> {
     let mut regions: Vec<Region> = Vec::new();
-    for (tensor, extents, elements) in ranges {
-        for (start, counts) in row_major_boxes(&extents, elements.start, elements.end) {
-            let next = Region::of_box(&tensor, &extents, &start, &counts);
-            if let Some(last) = regions.last_mut()
-                && last.extend(&next)
-            {
+    for run in runs {
+        let mut row = 0;
+        while row < run.rows {
+            let first = run.first + row * run.stride;
+            let boxes = row_major_boxes(run.extents, first, first + run.len);
+            let mut joined = None;
+            for (start, counts) in &boxes {
+                let next = Region::of_box(run.tensor, run.extents, start, counts);
+                joined = regions.last_mut().and_then(|last| last.extend(&next));
+                if joined.is_none() {
+                    regions.push(next);
+                }
+            }
+            row += 1;
+
+            let [(start, counts)] = boxes.as_slice() else {
+                continue;
+            };
+            let Some(axis) = joined else {
+                continue;
+            };
+            if counts[axis] != 1 || run.extents[axis + 1..].iter().product::<u64>() != run.stride {
                 continue;
             }
-            regions.push(next);
+            // The rows that stay below the axis's extent each add one index to the last run along
+            // it, which the join just ended at this row's index.
+            let following = (run.extents[axis] - 1 - start[axis]).min(run.rows - row);
+            if let Some((_, held)) = regions
+                .last_mut()
+                .and_then(|last| last.runs[axis].last_mut())
+            {
+                *held += following;
+                row += following;
+            }
         }
     }
     regions

@@ -15,7 +15,7 @@
 //! by the fingerprints of the whole model, so all compute the same source
 //! epoch.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -279,6 +279,38 @@ pub fn merge_peers<E>(
     }))
 }
 
+/// The keys of the shared tensors the selected `epochs` of `deployment` retain on the GPU `gpu`
+/// of the host `listing` lists.
+///
+/// A weight retained there under the record a rank on that GPU loads it by is mapped by that
+/// load as it is retained: it needs no copy, and no manifest has to be read to know it. A rank
+/// takes these out before it computes a copy manifest, so the manifest covers only the weights
+/// no epoch retains on its GPU, and an epoch whose weights did not change reads none.
+pub fn retained_on(
+    listing: &Listing,
+    deployment: &str,
+    epochs: Option<&[u64]>,
+    gpu: Gpu,
+) -> HashSet<Key> {
+    let on = Location::Device { gpu };
+    listing
+        .tensors
+        .iter()
+        .filter(|tensor| tensor.location == on && retained(tensor, deployment, epochs))
+        .map(|tensor| tensor.key)
+        .collect()
+}
+
+/// Whether the selected `epochs` of `deployment` retain `tensor`, shared, as a source of
+/// another epoch's weights.
+fn retained(tensor: &TensorListing, deployment: &str, epochs: Option<&[u64]>) -> bool {
+    tensor.access == Sharing::Shared
+        && tensor.retainers.iter().any(|retainer| {
+            retainer.scope.deployment == deployment
+                && epochs.is_none_or(|epochs| epochs.contains(&retainer.epoch))
+        })
+}
+
 /// Extracts source ranks per GPU from `tensors` and their manifest texts (`read`). When
 /// `remote_endpoint` is `Some(endpoint)`, every chunk of each storage on GPU `gpu` is bound as
 /// [`Binding::Remote`] at `endpoint` and `Location::Device { gpu }`.
@@ -290,17 +322,13 @@ fn ranks_from_tensors<E>(
     mut read: impl FnMut(Key) -> Result<Option<String>, E>,
     remote_endpoint: Option<&str>,
 ) -> Result<Vec<Rank>, E> {
-    let retains = |tensor: &TensorListing| {
-        tensor.access == Sharing::Shared
-            && tensor.retainers.iter().any(|retainer| {
-                retainer.scope.deployment == deployment
-                    && epochs.is_none_or(|epochs| epochs.contains(&retainer.epoch))
-            })
-    };
     // The GPUs holding each chunk, and the manifests.
     let mut held: HashMap<Key, BTreeSet<Gpu>> = HashMap::new();
     let mut manifests = BTreeSet::new();
-    for tensor in tensors.iter().filter(|tensor| retains(tensor)) {
+    for tensor in tensors
+        .iter()
+        .filter(|tensor| retained(tensor, deployment, epochs))
+    {
         match tensor.location {
             Location::Device { gpu } => {
                 held.entry(tensor.key).or_default().insert(gpu);

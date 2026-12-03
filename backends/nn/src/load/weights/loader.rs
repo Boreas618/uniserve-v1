@@ -5,12 +5,12 @@ use std::fmt;
 
 use tensor::{DType, Shape, Tensor};
 
-use super::super::checkpoint::{Checkpoint, FileIdentity, Span, TensorLocation};
+use super::super::checkpoint::{Checkpoint, FileIdentity, Run, TensorLocation};
 use super::super::shards::{dim, last, numel};
 use super::layout::{arrange, check_arrange, conversion, convert, from_f32, host_bytes, to_f32};
 use super::store::{
-    Layout, PartBlock, Provenance, Region, RetainedWeights, WeightKey, WeightSource, regions,
-    stored_bytes,
+    ElementRun, Layout, PartBlock, Provenance, Region, RetainedWeights, WeightKey, WeightSource,
+    regions, stored_bytes,
 };
 use crate::error::{Error, Result};
 
@@ -150,16 +150,18 @@ impl<'a> WeightLoader<'a> {
         // on every load, over every store and whether or not the store holds the key, and only
         // the copy waits for the publish.
         // Every bound is checked against the length the header states for each tensor, which is
-        // the length of the payload slice a device load copies from.
+        // the length of the payload slice a device load copies from. The runs, the bounds and
+        // the key take time in the runs, not in the rows they read: a store that holds the key
+        // (a meta load, a weight retained already) visits no row.
         let checkpoint = self.checkpoint;
-        let spans = spans_in(source, &names, &|name| checkpoint.tensor(name))?;
+        let runs = runs_in(source, &names, &|name| checkpoint.tensor(name))?;
         let key = WeightKey {
             files,
             dtype,
             layout,
             tensors: names.clone(),
             shape: shape.clone(),
-            regions: span_regions(&spans)?,
+            regions: run_regions(&runs)?,
             provenance: None,
         };
         if source_dtype != dtype {
@@ -181,10 +183,7 @@ impl<'a> WeightLoader<'a> {
         let expected = numel(shape)
             .checked_mul(element)
             .ok_or_else(|| Error::weight(name, "the weight's bytes overflow"))?;
-        let read = spans
-            .iter()
-            .map(|(_, range)| range.len() as u64)
-            .sum::<u64>();
+        let read = runs.iter().map(|run| run.bytes() as u64).sum::<u64>();
 
         // A conversion keeps the element count and changes its width.
         let converted = read / source_element * element;
@@ -205,7 +204,7 @@ impl<'a> WeightLoader<'a> {
             return Ok((weight, key));
         }
         let weight = self.publish_with(&key, &held_shape, |loader| {
-            let bytes = loader.gather(&spans)?;
+            let bytes = loader.gather(&runs)?;
 
             // The region's own bytes, before any conversion: one read, which this load was
             // doing anyway, so the check costs no second pass over the shard.
@@ -626,9 +625,9 @@ impl<'a> WeightLoader<'a> {
         Ok(dtype)
     }
 
-    /// The payload bytes of `spans`, concatenated in order ([`Checkpoint::gather`]).
-    pub(crate) fn gather(&self, spans: &[Span<'_>]) -> Result<Vec<u8>> {
-        self.checkpoint.gather(spans)
+    /// The payload bytes of `runs`, concatenated in order ([`Checkpoint::gather`]).
+    pub(crate) fn gather(&self, runs: &[Run<'_>]) -> Result<Vec<u8>> {
+        self.checkpoint.gather(runs)
     }
 }
 
@@ -668,35 +667,51 @@ fn extents(shape: &Shape) -> Vec<u64> {
     shape.dims().iter().map(|extent| *extent as u64).collect()
 }
 
-/// The regions of the checkpoint tensors `spans` read, in their order ([`regions`]): each span
-/// a run of its tensor's row-major elements.
+/// The regions of the checkpoint tensors `runs` read, in their order ([`regions`]): each run
+/// rows of its tensor's row-major elements.
 ///
 /// # Errors
 ///
-/// When a span's tensor has no whole-byte element, or a span is not whole elements of it.
-fn span_regions(spans: &[Span<'_>]) -> Result<Vec<Region>> {
-    let mut ranges = Vec::with_capacity(spans.len());
-    for (location, range) in spans {
+/// When a run's tensor has no whole-byte element, or a run is not whole elements of it.
+fn run_regions(runs: &[Run<'_>]) -> Result<Vec<Region>> {
+    let mut elements = Vec::with_capacity(runs.len());
+    for run in runs {
+        let location = run.location;
         let element = ops::abi::bytes(location.dtype).ok_or_else(|| {
             Error::weight(
                 &location.tensor,
                 format!("{} has no whole-byte size", ops::abi::name(location.dtype)),
             )
         })?;
-        let (start, end) = (range.start as u64, range.end as u64);
-        if !start.is_multiple_of(element) || !end.is_multiple_of(element) {
+        let (start, len, stride) = (run.start as u64, run.len as u64, run.stride as u64);
+        let whole = [start, len, stride]
+            .iter()
+            .all(|bytes| bytes.is_multiple_of(element));
+        if !whole {
             return Err(Error::weight(
                 &location.tensor,
-                format!("bytes {start}..{end} are no whole elements of {element} bytes"),
+                format!(
+                    "rows of {len} bytes from byte {start} every {stride} bytes are no whole \
+                     elements of {element} bytes"
+                ),
             ));
         }
-        ranges.push((
-            location.tensor.clone(),
-            extents(&location.shape),
-            start / element..end / element,
-        ));
+        elements.push((location, start / element, len / element, stride / element));
     }
-    Ok(regions(ranges))
+    let extents: Vec<Vec<u64>> = runs
+        .iter()
+        .map(|run| extents(&run.location.shape))
+        .collect();
+    Ok(regions(elements.iter().zip(runs).zip(&extents).map(
+        |((&(location, first, len, stride), run), extents)| ElementRun {
+            tensor: &location.tensor,
+            extents,
+            first,
+            len,
+            rows: run.rows as u64,
+            stride,
+        },
+    )))
 }
 
 /// `tensor`, which a store returned for `key`, checked to be `shape` elements of the key's type.
@@ -738,15 +753,15 @@ pub(crate) fn source_names(source: &WeightSource) -> Vec<String> {
     }
 }
 
-/// The byte ranges `source` names, in its logical order, over the tensors `locate` finds: the
+/// The runs of bytes `source` names, in its logical order, over the tensors `locate` finds: the
 /// checkpoint's own, or the decoded matrices a weight-only NVFP4 read gathers from.
 ///
 /// Every bound is checked against the length each location states.
-fn spans_in<'l>(
+fn runs_in<'l>(
     source: &WeightSource,
     names: &[String],
     locate: &dyn Fn(&str) -> Option<&'l TensorLocation>,
-) -> Result<Vec<Span<'l>>> {
+) -> Result<Vec<Run<'l>>> {
     let element_of = |name: &str, location: &TensorLocation| {
         ops::abi::bytes(location.dtype).ok_or_else(|| {
             Error::weight(
@@ -783,7 +798,7 @@ fn spans_in<'l>(
                 ));
             }
 
-            Ok(vec![(location, begin..end)])
+            Ok(vec![Run::contiguous(location, begin..end)])
         }
 
         WeightSource::Strided {
@@ -810,15 +825,19 @@ fn spans_in<'l>(
             }
 
             let rows = numel(shape) / row.max(1);
-            row_spans(tensor, location, element, (*start, rows, row, *row_stride))
+            Ok(
+                row_run(tensor, location, element, (*start, rows, row, *row_stride))?
+                    .into_iter()
+                    .collect(),
+            )
         }
 
         WeightSource::Blocks { parts, .. } => {
-            let mut spans = Vec::new();
+            let mut runs = Vec::with_capacity(parts.len());
             for (name, block) in parts {
-                spans.extend(block_spans(locate, name, block)?);
+                runs.extend(block_run(locate, name, block)?);
             }
-            fused(spans, names)
+            fused(runs, names)
         }
 
         WeightSource::Parts {
@@ -826,15 +845,15 @@ fn spans_in<'l>(
             block: Some(block),
             ..
         } => {
-            let mut spans = Vec::new();
+            let mut runs = Vec::with_capacity(parts.len());
             for name in parts {
-                spans.extend(block_spans(locate, name, block)?);
+                runs.extend(block_run(locate, name, block)?);
             }
-            fused(spans, names)
+            fused(runs, names)
         }
 
         WeightSource::Parts { parts, .. } => {
-            let mut spans = Vec::with_capacity(parts.len());
+            let mut runs = Vec::with_capacity(parts.len());
             let mut part_shape: Option<&Shape> = None;
 
             for name in parts {
@@ -866,30 +885,31 @@ fn spans_in<'l>(
 
                 let to = usize::try_from(stored_bytes(location))
                     .map_err(|_| Error::weight(name, "a part is past usize::MAX"))?;
-                spans.push((location, 0..to));
+                runs.push(Run::contiguous(location, 0..to));
             }
-            fused(spans, names)
+            fused(runs, names)
         }
     }
 }
 
-/// `spans`, the parts of a fused weight, refused when no part holds a byte.
-fn fused<'l>(spans: Vec<Span<'l>>, names: &[String]) -> Result<Vec<Span<'l>>> {
-    if spans.iter().all(|(_, range)| range.is_empty()) {
+/// `runs`, the parts of a fused weight, refused when no part holds a byte.
+fn fused<'l>(runs: Vec<Run<'l>>, names: &[String]) -> Result<Vec<Run<'l>>> {
+    if runs.iter().all(|run| run.bytes() == 0) {
         return Err(Error::weight(
             &names.join("+"),
             "a fused weight has no part",
         ));
     }
-    Ok(spans)
+    Ok(runs)
 }
 
-/// The byte ranges of `block`'s rows in the checkpoint tensor `name`, checked against its length.
-fn block_spans<'a>(
+/// The run of `block`'s rows in the checkpoint tensor `name`, checked against its length; `None`
+/// for a block of no row.
+fn block_run<'a>(
     locate: &dyn Fn(&str) -> Option<&'a TensorLocation>,
     name: &str,
     block: &PartBlock,
-) -> Result<Vec<Span<'a>>> {
+) -> Result<Option<Run<'a>>> {
     let location = locate(name).ok_or_else(|| Error::MissingTensor(name.to_owned()))?;
     let element = ops::abi::bytes(location.dtype).ok_or_else(|| {
         Error::weight(
@@ -907,7 +927,7 @@ fn block_spans<'a>(
         ));
     }
 
-    row_spans(
+    row_run(
         name,
         location,
         element,
@@ -915,47 +935,49 @@ fn block_spans<'a>(
     )
 }
 
-/// The byte ranges of `rows` rows of `columns` elements of `location` (the tensor `name`, of
+/// The run of `rows` rows of `columns` elements of `location` (the tensor `name`, of
 /// `element`-byte elements), the first row at element `start` and each `row_stride` elements
-/// after the one before; checked against the tensor's length.
+/// after the one before; checked against the tensor's length. `None` for no row.
 ///
-/// Rows that lie back to back (`row_stride == columns`) are one range. Every load computes its
-/// weights' spans, a meta load included, and a rank's profile run makes many meta loads at
-/// once: a stack of whole tensors (a table stored as hundreds of shards of millions of rows) is
-/// then a range a tensor, not 24 bytes of span a row. Rows apart from each other are a range
-/// a row, which the reads coalesce ([`crate::load::reads`]).
-fn row_spans<'a>(
+/// Rows that lie back to back (`row_stride == columns`) are one contiguous row of the run. The
+/// rows are checked through the last one, which lies furthest: the check costs the same for a
+/// block of millions of rows as for one row.
+fn row_run<'a>(
     name: &str,
     location: &'a TensorLocation,
     element: u64,
     (start, rows, columns, row_stride): (u64, u64, u64, u64),
-) -> Result<Vec<Span<'a>>> {
-    let length = stored_bytes(location);
-    let range = |first_row: u64, last_row: u64| -> Result<Span<'a>> {
-        let first = (start + first_row * row_stride) * element;
-        let last = (start + last_row * row_stride + columns) * element;
-        let (Ok(from), Ok(to)) = (usize::try_from(first), usize::try_from(last)) else {
-            return Err(Error::weight(name, "a row is past usize::MAX"));
-        };
-        if to as u64 > length {
-            return Err(Error::weight(
-                name,
-                format!(
-                    "rows {first_row}..={last_row} (bytes {from}..{to}) reach past the tensor's \
-                     {length} bytes"
-                ),
-            ));
-        }
-        Ok((location, from..to))
+) -> Result<Option<Run<'a>>> {
+    if rows == 0 {
+        return Ok(None);
+    }
+    let (rows, columns, row_stride) = match row_stride == columns {
+        true => (1, rows * columns, rows * columns),
+        false => (rows, columns, row_stride),
     };
 
-    if rows == 0 {
-        return Ok(Vec::new());
+    let length = stored_bytes(location);
+    let first = start * element;
+    let end = (start + (rows - 1) * row_stride + columns) * element;
+    if end > length {
+        return Err(Error::weight(
+            name,
+            format!(
+                "{rows} rows of {columns} elements from element {start} every {row_stride} \
+                 (bytes {first}..{end}) reach past the tensor's {length} bytes"
+            ),
+        ));
     }
-    if row_stride == columns {
-        return Ok(vec![range(0, rows - 1)?]);
-    }
-    (0..rows).map(|row| range(row, row)).collect()
+    let bytes = |value: u64| {
+        usize::try_from(value).map_err(|_| Error::weight(name, "a row is past usize::MAX"))
+    };
+    Ok(Some(Run {
+        location,
+        start: bytes(first)?,
+        len: bytes(columns * element)?,
+        rows: bytes(rows)?,
+        stride: bytes(row_stride * element)?,
+    }))
 }
 
 /// The class the constants a module computes are filed under: the producer of their retained
@@ -1231,25 +1253,48 @@ mod tests {
         assert_eq!(tail.len(), 64, "a SHA-256 digest in hexadecimal");
     }
 
-    /// The elements `elements` of `tensor` of `extents`, as a read names them.
-    fn range(
-        tensor: &str,
-        extents: &[u64],
-        elements: Range<u64>,
-    ) -> (String, Vec<u64>, Range<u64>) {
-        (tensor.to_owned(), extents.to_vec(), elements)
+    /// The run of `rows` rows of `len` elements of `tensor` of `extents`, the first from element
+    /// `first` and each `stride` elements after the one before.
+    fn run<'t>(
+        tensor: &'t str,
+        extents: &'t [u64],
+        (first, len, rows, stride): (u64, u64, u64, u64),
+    ) -> ElementRun<'t> {
+        ElementRun {
+            tensor,
+            extents,
+            first,
+            len,
+            rows,
+            stride,
+        }
+    }
+
+    /// The contiguous elements `elements` of `tensor` of `extents`: a run of one row.
+    fn range<'t>(tensor: &'t str, extents: &'t [u64], elements: Range<u64>) -> ElementRun<'t> {
+        let len = elements.end - elements.start;
+        run(tensor, extents, (elements.start, len, 1, len))
     }
 
     #[test]
-    fn a_column_block_read_row_by_row_is_one_region() {
-        // Columns 4..8 of a [3, 8] tensor, one read a row, as a row-parallel shard reads them.
-        let rows = (0..3).map(|row| range("o", &[3, 8], row * 8 + 4..row * 8 + 8));
+    fn a_column_block_of_any_height_is_one_region() {
+        // Columns 4..8 of a [3, 8] tensor, as a row-parallel shard reads them.
         assert_eq!(
-            regions(rows),
+            regions([run("o", &[3, 8], (4, 4, 3, 8))]),
             vec![Region {
                 tensor: "o".to_owned(),
                 extents: vec![3, 8],
                 runs: vec![vec![(0, 3)], vec![(4, 4)]],
+            }]
+        );
+
+        // Columns 1152..1728 of every row of a [7168, 2304] expert matrix: one region.
+        assert_eq!(
+            regions([run("w2", &[7168, 2304], (1152, 576, 7168, 2304))]),
+            vec![Region {
+                tensor: "w2".to_owned(),
+                extents: vec![7168, 2304],
+                runs: vec![vec![(0, 7168)], vec![(1152, 576)]],
             }]
         );
 
@@ -1261,6 +1306,31 @@ mod tests {
                 extents: vec![8, 4],
                 runs: vec![vec![(2, 4)], vec![(0, 4)]],
             }]
+        );
+    }
+
+    #[test]
+    fn a_column_block_across_a_stack_is_one_region_an_entry() {
+        // Columns 2..4 of every row of a [3, 2, 4] stack: the rows wrap past each entry's two.
+        assert_eq!(
+            regions([run("s", &[3, 2, 4], (2, 2, 6, 4))]),
+            vec![
+                Region {
+                    tensor: "s".to_owned(),
+                    extents: vec![3, 2, 4],
+                    runs: vec![vec![(0, 1)], vec![(0, 2)], vec![(2, 2)]],
+                },
+                Region {
+                    tensor: "s".to_owned(),
+                    extents: vec![3, 2, 4],
+                    runs: vec![vec![(1, 1)], vec![(0, 2)], vec![(2, 2)]],
+                },
+                Region {
+                    tensor: "s".to_owned(),
+                    extents: vec![3, 2, 4],
+                    runs: vec![vec![(2, 1)], vec![(0, 2)], vec![(2, 2)]],
+                },
+            ]
         );
     }
 
@@ -1305,5 +1375,152 @@ mod tests {
                 Region::whole("b", &[2, 4]),
             ]
         );
+    }
+
+    /// The row-major index of every element `region` holds, in its local order: the Cartesian
+    /// product of its runs, the last axis fastest.
+    fn elements(region: &Region) -> Vec<u64> {
+        let axes: Vec<Vec<u64>> = region
+            .runs
+            .iter()
+            .map(|runs| {
+                runs.iter()
+                    .flat_map(|&(start, count)| start..start + count)
+                    .collect()
+            })
+            .collect();
+        let mut indices = vec![0_u64];
+        for (axis, held) in axes.iter().enumerate() {
+            let extent = region.extents[axis];
+            indices = indices
+                .iter()
+                .flat_map(|outer| held.iter().map(move |index| outer * extent + index))
+                .collect();
+        }
+        indices
+    }
+
+    /// The specification of a read's regions, row by row: each row's elements, a contiguous
+    /// row-major range, are the boxes of its partial first index, its whole indices and its
+    /// partial last index along the first axis, each partial one the boxes of its range of the
+    /// axes after; every box joins the last region when the two are one Cartesian product
+    /// ([`Region::extend`]) and is a region of its own otherwise.
+    fn specified(extents: &[u64], read: &[(u64, u64)]) -> Vec<Region> {
+        fn boxes(
+            extents: &[u64],
+            (from, to): (u64, u64),
+            prefix: &[u64],
+            out: &mut Vec<Vec<(u64, u64)>>,
+        ) {
+            if from >= to {
+                return;
+            }
+            let Some((_, inner)) = extents.split_first() else {
+                out.push(prefix.iter().map(|index| (*index, 1)).collect());
+                return;
+            };
+            let size: u64 = inner.iter().product();
+            let flush = |whole: &mut Option<(u64, u64)>, out: &mut Vec<Vec<(u64, u64)>>| {
+                if let Some(run) = whole.take() {
+                    let mut held: Vec<(u64, u64)> =
+                        prefix.iter().map(|index| (*index, 1)).collect();
+                    held.push(run);
+                    held.extend(inner.iter().map(|extent| (0, *extent)));
+                    out.push(held);
+                }
+            };
+            let mut whole: Option<(u64, u64)> = None;
+            let mut index = from / size;
+            while index * size < to {
+                let (begin, end) = (index * size, index * size + size);
+                let (lo, hi) = (from.max(begin), to.min(end));
+                if lo == begin && hi == end {
+                    // Whole indices after one another are one box.
+                    match &mut whole {
+                        Some((_, count)) => *count += 1,
+                        None => whole = Some((index, 1)),
+                    }
+                } else {
+                    flush(&mut whole, out);
+                    let mut at = prefix.to_vec();
+                    at.push(index);
+                    boxes(inner, (lo - begin, hi - begin), &at, out);
+                }
+                index += 1;
+            }
+            flush(&mut whole, out);
+        }
+
+        let mut regions: Vec<Region> = Vec::new();
+        for &(from, to) in read {
+            let mut row = Vec::new();
+            boxes(extents, (from, to), &[], &mut row);
+            for held in row {
+                let next = Region {
+                    tensor: "t".to_owned(),
+                    extents: extents.to_vec(),
+                    runs: held.into_iter().map(|run| vec![run]).collect(),
+                };
+                if regions
+                    .last_mut()
+                    .and_then(|last| last.extend(&next))
+                    .is_none()
+                {
+                    regions.push(next);
+                }
+            }
+        }
+        regions
+    }
+
+    /// Over every strided run of every small tensor: the regions hold exactly the elements the
+    /// run reads, in its order, and are the ones its rows specify (so the key a read is
+    /// retained under does not depend on how many rows the computation visits).
+    #[test]
+    fn the_regions_of_a_run_are_its_elements_as_its_rows_specify() {
+        let shapes: [&[u64]; 7] = [
+            &[5],
+            &[3, 4],
+            &[4, 1, 3],
+            &[2, 3, 4],
+            &[1, 4],
+            &[3, 1],
+            &[2, 2, 2, 2],
+        ];
+        for extents in shapes {
+            let total: u64 = extents.iter().product();
+            for first in 0..total {
+                for len in 1..=total - first {
+                    for stride in len..=total {
+                        let rows_max = (total - first - len) / stride + 1;
+                        for rows in 1..=rows_max {
+                            let read: Vec<u64> = (0..rows)
+                                .flat_map(|row| {
+                                    let at = first + row * stride;
+                                    at..at + len
+                                })
+                                .collect();
+                            let held = regions([run("t", extents, (first, len, rows, stride))]);
+                            let what = format!(
+                                "{extents:?}: {rows} rows of {len} from {first} every {stride}"
+                            );
+
+                            let concatenated: Vec<u64> = held.iter().flat_map(elements).collect();
+                            assert_eq!(concatenated, read, "{what}: {held:?}");
+                            for region in &held {
+                                assert!(
+                                    region.runs.iter().all(|runs| !runs.is_empty()),
+                                    "{what}: {region:?}"
+                                );
+                            }
+                            let rows_read: Vec<(u64, u64)> = (0..rows)
+                                .map(|row| (first + row * stride, first + row * stride + len))
+                                .collect();
+                            assert_eq!(held, specified(extents, &rows_read), "{what}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

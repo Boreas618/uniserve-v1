@@ -8,7 +8,10 @@
 //! ([`storage::manifest::weights::sources`]). The manifest computed from the two
 //! ([`Manifest::compute`]), with the rank's own GPU as its target, says per weight:
 //!
-//! - mapped: a source retains the weight's record on this GPU already, and the load maps it;
+//! - mapped: a source retains the weight's record on this GPU already, and the load maps it.
+//!   The host's listing says so ([`storage::manifest::weights::retained_on`]) before any manifest
+//!   is read: the copy manifest is computed over the other weights alone, so its cost follows the
+//!   weights that move, and an epoch whose weights did not change computes none;
 //! - copied: every byte of the weight comes from copies of source chunks, which the Storage
 //!   Server performs into storage it creates for the weight and publishes, read-only, under the
 //!   weight's record only once every copy landed ([`storage::Client::derive`]); the load then
@@ -80,6 +83,16 @@ pub(crate) fn derive(
     let client = store.client();
     let gpu = store.gpu();
 
+    let listing = client.call(
+        "listing the host's weights for their derivation",
+        |client| client.list(),
+    )?;
+    // What the deployment's epochs retain on this GPU under its own record the load maps as it
+    // is: such a weight is mapped without a manifest, so the copy manifest is computed over the
+    // remaining weights alone, and an epoch whose weights did not change reads no manifest.
+    let retained =
+        storage::manifest::weights::retained_on(&listing, client.deployment(), None, gpu);
+
     // The weights a derivation may produce, each once, in the load's order.
     let mut seen = BTreeSet::new();
     let mut targets: Vec<(&WeightKey, Key, storage::manifest::Storage)> = Vec::new();
@@ -91,6 +104,10 @@ pub(crate) fn derive(
         if !seen.insert(record) {
             continue;
         }
+        if retained.contains(&record) {
+            outcome.mapped += 1;
+            continue;
+        }
         if let Ok(storage) = manifest::storage(key, record) {
             targets.push((key, record, storage));
         }
@@ -99,10 +116,6 @@ pub(crate) fn derive(
         return Ok(outcome);
     }
 
-    let listing = client.call(
-        "listing the host's weights for their derivation",
-        |client| client.list(),
-    )?;
     let fingerprints = manifest::fingerprints(targets.iter().map(|(key, ..)| *key));
     // Reading a manifest's host bytes retains them for the rank's epoch; that retention ends
     // with the derivation.
@@ -165,7 +178,7 @@ pub(crate) fn derive(
     })?;
 
     let (derivable, mapped) = derivable(&plan, targets.len());
-    outcome.mapped = mapped.len();
+    outcome.mapped += mapped.len();
 
     // The weights the checkpoint gives: those with a region no source holds (absent) or one a
     // source holds over no path the host's transfer calibration states (unreachable), as the
