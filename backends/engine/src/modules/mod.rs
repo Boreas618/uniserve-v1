@@ -445,40 +445,183 @@ fn held(package: &proto::config::Package) -> nn::Result<bool> {
     Ok(tree.is_some_and(|tree| tree.contains_key(&manifest)))
 }
 
-/// The key of `package`'s build lock, staging root and Cargo target directory: a 64-bit FNV-1a
-/// hex digest of the root crate's name (`[package].name` of its manifest, read from this node's
-/// copy of the source or else from its directory), and of its directory when the manifest states
-/// none. Every directory of one deployment's package (the deployment is its name) builds in one
-/// target directory, so a package applied from another directory compiles its own crate alone and
-/// reuses every dependency the deployment built before; the built-in packages and a deployment's
-/// package, of other names, compile concurrently without contending on one lock.
+/// The key of `package`'s build lock, staging root and Cargo target directory: the SHA-256, as
+/// 32 hexadecimal digits, of where the build reads its source (this node's copy of it or the
+/// package's directory), the root crate's name and the source directories of its dependencies
+/// ([`dependency_roots`]), read from the copy when the node holds one and else from the
+/// directory.
+///
+/// Every package directory whose root crate builds on one checkout of its dependencies (one SDK
+/// tree, say) shares their key, so a live operator's candidates, each a directory of its own,
+/// compile the dependencies once and each candidate after the first compiles its root crate
+/// alone: the build removes the root crate's units before it compiles ([`registry::clean_root`]),
+/// as a unit another directory's root crate left passes for this one's. Two checkouts never
+/// share a key: Cargo names a path package's units by its path relative to its workspace's root
+/// and judges them fresh by the modification times of the files their dep-info lists, so a
+/// target directory two checkouts shared would serve units of one as the other's, a module built
+/// from one checkout's SDK macros and another's types. A copy staged on this node and the
+/// directory it was read from are two checkouts too, of one layout. The directories name the
+/// trees the build reads, not their contents: an edit leaves the key as it is, and Cargo
+/// rebuilds what changed. The built-in packages and a deployment's package, on other
+/// dependencies or of other names, compile concurrently under locks of their own.
 fn package_key(package: &proto::config::Package) -> String {
     let directory = Path::new(&package.directory);
-    let copied = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
-    let manifest = compile::package::copy::tree(&package.digest)
+    let manifest = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
+    let copy = compile::package::copy::tree(&package.digest)
         .ok()
         .flatten()
-        .and_then(|tree| tree.get(&copied).copied())
-        .and_then(|digest| compile::package::copy::object(&digest).ok())
-        .or_else(|| fs::read(directory.join("Cargo.toml")).ok());
-    let name = manifest
+        .filter(|tree| tree.contains_key(&manifest));
+    match copy {
+        // The copy holds every manifest the build reads by its path on the host that read the
+        // source, the paths its staging root mirrors ([`resolve_source_dir`]).
+        Some(tree) => build_key(
+            "copy",
+            directory,
+            |path| {
+                let digest = tree.get(path.to_str()?)?;
+                compile::package::copy::object(digest).ok()
+            },
+            normalized,
+        ),
+        None => build_key(
+            "directory",
+            directory,
+            |path| fs::read(path).ok(),
+            |path| path.canonicalize().unwrap_or_else(|_| normalized(path)),
+        ),
+    }
+}
+
+/// The key of a build ([`package_key`]) that reads its source from `source` (`copy` or
+/// `directory`), of the root crate in `directory`, its manifests read by `read` and its
+/// directories placed by `place` ([`dependency_roots`]).
+fn build_key(
+    source: &str,
+    directory: &Path,
+    read: impl Fn(&Path) -> Option<Vec<u8>>,
+    place: impl Fn(&Path) -> PathBuf,
+) -> String {
+    use sha2::Digest as _;
+
+    let name = read(&place(directory).join("Cargo.toml"))
         .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|text| text.parse::<toml::Table>().ok())
-        .and_then(|table| {
-            table
-                .get("package")?
-                .get("name")?
-                .as_str()
-                .map(|name| format!("package {name}"))
-        })
-        .unwrap_or_else(|| format!("directory {}", package.directory));
+        .and_then(|table| Some(table.get("package")?.get("name")?.as_str()?.to_owned()))
+        .unwrap_or_default();
 
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in name.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    // Each field ends in a zero byte, which no path or crate name holds.
+    let mut hash = sha2::Sha256::new();
+    for field in [source.as_bytes(), name.as_bytes()] {
+        hash.update(field);
+        hash.update([0]);
     }
-    format!("{hash:016x}")
+    for root in dependency_roots(directory, read, place) {
+        hash.update(root.as_os_str().as_encoded_bytes());
+        hash.update([0]);
+    }
+    hash.finalize()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The source directories of the dependencies a build of the root package in `directory`
+/// resolves: every path package it reaches through `path` dependencies (normal, development,
+/// build and target-specific ones, and those its workspace states or patches), transitively, and
+/// the workspace root of each, the nearest directory at or above a package whose manifest states
+/// a `[workspace]`; but not the root package's own directory, which is the root's workspace root
+/// too when the root states its own workspace. Each is placed by `place` (canonical on the file
+/// system, lexically normal in a copy); `read` reads a manifest by its path and yields nothing
+/// for one that is not there.
+fn dependency_roots(
+    directory: &Path,
+    read: impl Fn(&Path) -> Option<Vec<u8>>,
+    place: impl Fn(&Path) -> PathBuf,
+) -> BTreeSet<PathBuf> {
+    let manifest = |directory: &Path| -> Option<toml::Table> {
+        let bytes = read(&directory.join("Cargo.toml"))?;
+        String::from_utf8(bytes).ok()?.parse().ok()
+    };
+
+    let root = place(directory);
+    let mut roots = BTreeSet::new();
+    let mut pending = vec![root.clone()];
+    while let Some(package) = pending.pop() {
+        if !roots.insert(package.clone()) {
+            continue;
+        }
+        let Some(table) = manifest(&package) else {
+            continue;
+        };
+        pending.extend(
+            path_dependencies(&table)
+                .into_iter()
+                .map(|path| place(&package.join(path))),
+        );
+
+        // The workspace a package belongs to states the dependencies it inherits and patches.
+        let workspace = package.ancestors().find_map(|ancestor| {
+            let table = manifest(ancestor)?;
+            table
+                .contains_key("workspace")
+                .then(|| (ancestor.to_path_buf(), table))
+        });
+        if let Some((workspace, table)) = workspace {
+            pending.extend(
+                path_dependencies(&table)
+                    .into_iter()
+                    .map(|path| place(&workspace.join(path))),
+            );
+            pending.push(workspace);
+        }
+    }
+    roots.remove(&root);
+    roots
+}
+
+/// The `path` of every dependency a manifest `table` states, relative to its directory: under
+/// `[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, each `[target.*]` table of
+/// them, `[workspace.dependencies]` and each `[patch.*]`.
+fn path_dependencies(table: &toml::Table) -> Vec<PathBuf> {
+    const KINDS: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
+
+    let mut lists: Vec<&toml::Value> = KINDS.iter().filter_map(|kind| table.get(*kind)).collect();
+    if let Some(targets) = table.get("target").and_then(toml::Value::as_table) {
+        for target in targets.values() {
+            lists.extend(KINDS.iter().filter_map(|kind| target.get(*kind)));
+        }
+    }
+    if let Some(workspace) = table.get("workspace") {
+        lists.extend(workspace.get("dependencies"));
+    }
+    if let Some(patches) = table.get("patch").and_then(toml::Value::as_table) {
+        lists.extend(patches.values());
+    }
+
+    lists
+        .into_iter()
+        .filter_map(toml::Value::as_table)
+        .flat_map(toml::Table::values)
+        .filter_map(|dependency| dependency.get("path")?.as_str())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// `path` with its `.` components dropped and each `..` taking off the component before it,
+/// without reading the file system: how a path of a copy, which names no file on this host, is
+/// placed.
+fn normalized(path: &Path) -> PathBuf {
+    let mut placed = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                placed.pop();
+            }
+            other => placed.push(other),
+        }
+    }
+    placed
 }
 
 /// Acquires the cross-process build lock for the package identified by `key` under `cache`.
@@ -553,7 +696,9 @@ fn record_slice(package: &proto::config::Package, digest: &str) {
 /// builds nor compiles a module an earlier one loaded. A module built here is built with its
 /// device slice (`registry::Module::slice`), at once, and the slice's digest is kept beside the
 /// cached `.wasm`. Each package builds under the lock, staging root and Cargo target directory of
-/// its name ([`package_key`]), so `builtins` and a deployment package build concurrently.
+/// its root crate's name and its dependencies' checkout ([`package_key`]), its root crate's units
+/// removed first, so `builtins` and a deployment package build concurrently, the candidates of
+/// one checkout compile its dependencies once, and no two checkouts share a build.
 ///
 /// # Errors
 ///
@@ -618,6 +763,8 @@ pub(crate) fn module(package: &proto::config::Package) -> nn::Result<Module> {
     // building it beside the module costs no time beyond the module's own build.
     let directory = service::logging::timed("stage", || resolve_source_dir(package, &cache, &key))?;
     let target = cache.join("targets").join(&key);
+    service::logging::timed("clean", || registry::clean_root(&directory, &target))
+        .map_err(refused)?;
     let mut module =
         service::logging::timed("build", || Module::build(&directory, &target, &cache))
             .map_err(refused)?;
@@ -730,6 +877,7 @@ pub fn slice(package: Option<&proto::config::Package>) -> nn::Result<Option<Stri
 
     let directory = resolve_source_dir(package, &cache, &key)?;
     let target = cache.join("targets").join(&key);
+    registry::clean_root(&directory, &target).map_err(refused)?;
     let digest =
         service::logging::timed("slice", || Module::build_slice(&directory, &target, &cache))
             .map_err(refused)?;
@@ -809,6 +957,321 @@ pub(crate) fn computes_alike(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Writes the files `files` (path relative to `root`, text) under `root`.
+    fn write_tree(root: &Path, files: &[(&str, &str)]) {
+        for (path, text) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+    }
+
+    /// The package of the root crate in `directory`, read from the directory itself.
+    fn package_in(directory: &Path) -> proto::config::Package {
+        proto::config::Package {
+            directory: directory.to_string_lossy().into_owned(),
+            digest: String::new(),
+            kernels: proto::config::Kernels::new(),
+        }
+    }
+
+    /// A checkout of an SDK in `root`: the crate `evoserve` in `sdk`, which depends by path on
+    /// the macros crate in `macros`.
+    fn sdk_checkout(root: &Path) {
+        write_tree(
+            root,
+            &[
+                (
+                    "sdk/Cargo.toml",
+                    "[package]\nname = 'evoserve'\n[dependencies]\nmacros = { path = '../macros' }\n",
+                ),
+                ("sdk/src/lib.rs", ""),
+                ("macros/Cargo.toml", "[package]\nname = 'macros'\n"),
+                ("macros/src/lib.rs", ""),
+            ],
+        );
+    }
+
+    /// A deployment's package in `directory`, a crate of its own workspace named `deployment`,
+    /// that depends on the SDK crate in `sdk` by its absolute path.
+    fn candidate(directory: &Path, sdk: &Path) -> proto::config::Package {
+        let manifest = format!(
+            "[package]\nname = 'deployment'\n[dependencies]\nevoserve = {{ path = '{}' }}\n\
+             [workspace]\n",
+            sdk.display()
+        );
+        write_tree(
+            directory,
+            &[("Cargo.toml", &manifest), ("src/main.rs", "fn main() {}\n")],
+        );
+        package_in(directory)
+    }
+
+    /// The package directories of the candidates built on one checkout of their dependencies
+    /// share their key, so they share the dependencies' units; two checkouts do not, and an edit
+    /// of a checkout's sources or of a candidate's keeps the key.
+    #[test]
+    fn candidates_on_one_checkout_share_a_key_and_two_checkouts_do_not() {
+        let host = tempfile::tempdir().unwrap();
+        let first = host.path().join("first");
+        let second = host.path().join("second");
+        sdk_checkout(&first);
+        sdk_checkout(&second);
+        let one = candidate(&host.path().join("candidates/one"), &first.join("sdk"));
+        let two = candidate(&host.path().join("candidates/two"), &first.join("sdk"));
+        let other = candidate(&host.path().join("candidates/other"), &second.join("sdk"));
+
+        let key = package_key(&one);
+        assert_eq!(key, package_key(&two));
+        assert_ne!(key, package_key(&other));
+
+        write_tree(
+            host.path(),
+            &[
+                (
+                    "candidates/one/src/main.rs",
+                    "fn main() { evoserve::run(); }\n",
+                ),
+                ("first/macros/src/lib.rs", "pub fn edited() {}\n"),
+            ],
+        );
+        assert_eq!(key, package_key(&one));
+    }
+
+    /// The directories of a copy's build are read from the copy's manifests by their paths:
+    /// the dependencies the root package's workspace states, those they reach by path, and the
+    /// workspace's root, which lies above the root package.
+    #[test]
+    fn a_copys_build_resolves_its_workspace_and_its_path_dependencies() {
+        let manifests: HashMap<PathBuf, &str> = [
+            (
+                "/tree/Cargo.toml",
+                "[workspace]\nmembers = ['pkg']\n[workspace.dependencies]\n\
+                 evoserve = { path = 'sdk/evoserve' }\n",
+            ),
+            (
+                "/tree/pkg/Cargo.toml",
+                "[package]\nname = 'p'\n[dependencies]\nevoserve = { workspace = true }\n",
+            ),
+            (
+                "/tree/sdk/evoserve/Cargo.toml",
+                "[package]\nname = 'evoserve'\n[target.'cfg(unix)'.dependencies]\n\
+                 macros = { path = '../macros' }\n",
+            ),
+            (
+                "/tree/sdk/macros/Cargo.toml",
+                "[package]\nname = 'macros'\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(path, text)| (PathBuf::from(path), text))
+        .collect();
+
+        let roots = dependency_roots(
+            Path::new("/tree/pkg"),
+            |path| manifests.get(path).map(|text| text.as_bytes().to_vec()),
+            normalized,
+        );
+        let expected: BTreeSet<PathBuf> = ["/tree", "/tree/sdk/evoserve", "/tree/sdk/macros"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+        assert_eq!(roots, expected);
+    }
+
+    /// The build products of `package` in the user's package cache (its target directory, its
+    /// staging root and its lock), removed when this is dropped: a case's packages lie in a
+    /// temporary directory, so no later build reuses them.
+    struct Products(String);
+
+    impl Drop for Products {
+        fn drop(&mut self) {
+            let cache = service::cache_directory().unwrap().join("packages");
+            let _ = fs::remove_dir_all(cache.join("targets").join(&self.0));
+            let _ = fs::remove_dir_all(cache.join("staging").join(&self.0));
+            let _ = fs::remove_file(cache.join("locks").join(format!("{}.build.lock", self.0)));
+        }
+    }
+
+    /// A procedural macro crate's source whose `marker!()` places `variant` (nine bytes) in the
+    /// custom section `marker` of the module that calls it.
+    fn marker_macro(variant: &str) -> String {
+        format!(
+            "#[proc_macro]\n\
+             pub fn marker(_: proc_macro::TokenStream) -> proc_macro::TokenStream {{\n\
+             \"#[used] #[unsafe(link_section = \\\"marker\\\")] \
+             static MARKER: [u8; 9] = *b\\\"{variant}\\\";\".parse().unwrap()\n\
+             }}\n"
+        )
+    }
+
+    /// The `main.rs` of a root crate that calls `marker!()` and holds `items`: it exports what
+    /// the base binds of a module and states this base's interface identity, so its module loads
+    /// and slices with no SDK built.
+    fn marker_main(items: &str) -> String {
+        format!(
+            "marker::marker!();\n\
+             {items}\n\
+             #[used]\n\
+             #[unsafe(link_section = \"{}\")]\n\
+             static IDENTITY: [u8; 64] = *b\"{}\";\n\
+             #[unsafe(no_mangle)]\n\
+             extern \"C\" fn evoserve_alloc(_len: usize) -> usize {{ 0 }}\n\
+             #[unsafe(no_mangle)]\n\
+             extern \"C\" fn evoserve_free(_pointer: usize, _len: usize) {{}}\n\
+             #[unsafe(no_mangle)]\n\
+             extern \"C\" fn evoserve_invoke(_: u32, _: u32, _: u32, _: u32, _: u32) -> u64 {{ 0 }}\n\
+             fn main() {{}}\n",
+            evoserve::abi::IDENTITY_SECTION,
+            evoserve::abi::IDENTITY
+        )
+    }
+
+    /// The manifest of a package named `name`, followed by `rest`.
+    fn manifest(name: &str, rest: &str) -> String {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{rest}")
+    }
+
+    /// Whether `module`'s bytes hold `bytes`.
+    fn carries(module: &Module, bytes: &[u8]) -> bool {
+        module
+            .bytes()
+            .windows(bytes.len())
+            .any(|window| window == bytes)
+    }
+
+    /// Two source trees of one layout, whose root crates share a name and differ only in the
+    /// procedural macro of a path dependency (two checkouts of the SDK at two revisions), build
+    /// two modules, each of its own tree's macro. Cargo names the units of both trees alike and
+    /// the second tree's files are older than the first tree's build, so a build of the second
+    /// that reused a unit of the first would carry the first tree's macro.
+    #[test]
+    fn two_source_trees_of_one_layout_build_apart() {
+        let trees = tempfile::tempdir().unwrap();
+
+        // A workspace of the root crate `app` and the macro crate `sdk/macros` it depends on.
+        let write = |name: &str, variant: &str| {
+            let root = trees.path().join(name);
+            write_tree(
+                &root,
+                &[
+                    (
+                        "Cargo.toml",
+                        "[workspace]\nmembers = [\"app\", \"sdk/macros\"]\nresolver = \"3\"\n",
+                    ),
+                    (
+                        "sdk/macros/Cargo.toml",
+                        &manifest("marker", "[lib]\nproc-macro = true\n"),
+                    ),
+                    ("sdk/macros/src/lib.rs", &marker_macro(variant)),
+                    (
+                        "app/Cargo.toml",
+                        &manifest(
+                            "two-trees-app",
+                            "[dependencies]\nmarker = { path = \"../sdk/macros\" }\n",
+                        ),
+                    ),
+                    ("app/src/main.rs", &marker_main("")),
+                ],
+            );
+            package_in(&root.join("app"))
+        };
+
+        // The second tree is written first, so each of its files is older than the first
+        // tree's build.
+        let second = write("second", "variant-b");
+        let first = write("first", "variant-a");
+        let _products = [package_key(&first), package_key(&second)].map(Products);
+
+        let built = module(&first).expect("the first tree builds");
+        assert!(carries(&built, b"variant-a") && !carries(&built, b"variant-b"));
+        let built = module(&second).expect("the second tree builds");
+        assert!(
+            carries(&built, b"variant-b") && !carries(&built, b"variant-a"),
+            "the second tree's module carries its own macro's variant"
+        );
+    }
+
+    /// Two candidates of a deployment, package directories of one crate name on one checkout of
+    /// their dependency, build their own modules, and the second compiles its root crate alone:
+    /// every unit of the dependency the first build left is kept as it was. The second
+    /// candidate's files are older than the first's build, so a build that took the first's
+    /// root crate for the second's would carry the first's module.
+    #[test]
+    fn candidates_on_one_checkout_compile_only_their_root_crate() {
+        let host = tempfile::tempdir().unwrap();
+        let macros = host.path().join("checkout/macros");
+        write_tree(
+            &macros,
+            &[
+                (
+                    "Cargo.toml",
+                    &manifest("marker", "[lib]\nproc-macro = true\n[workspace]\n"),
+                ),
+                ("src/lib.rs", &marker_macro("checkout1")),
+            ],
+        );
+        // Each candidate's directory is named apart from the bytes its module carries, which a
+        // path the module records could otherwise hold.
+        let write = |name: &str, marker: &str| {
+            let directory = host.path().join(name);
+            let dependency = format!(
+                "[dependencies]\nmarker = {{ path = \"{}\" }}\n[workspace]\n",
+                macros.display()
+            );
+            let section = format!(
+                "#[used]\n#[unsafe(link_section = \"candidate\")]\n\
+                 static CANDIDATE: [u8; 11] = *b\"{marker}\";\n"
+            );
+            write_tree(
+                &directory,
+                &[
+                    ("Cargo.toml", &manifest("deployment", &dependency)),
+                    ("src/main.rs", &marker_main(&section)),
+                ],
+            );
+            package_in(&directory)
+        };
+        let second = write("two", "candidate-2");
+        let first = write("one", "candidate-1");
+        let key = package_key(&first);
+        assert_eq!(key, package_key(&second));
+        let _products = Products(key.clone());
+
+        // The units of the dependency, a procedural macro built for the host, in the module's
+        // and the slice's target directories, each with its modification time.
+        let target = service::cache_directory()
+            .unwrap()
+            .join("packages/targets")
+            .join(&key);
+        let dependency_units = || {
+            let mut units = Vec::new();
+            for deps in [
+                target.join("release/deps"),
+                target.join("slice/release/deps"),
+            ] {
+                for entry in fs::read_dir(&deps).unwrap().flatten() {
+                    let modified = entry.metadata().unwrap().modified().unwrap();
+                    units.push((entry.path(), modified));
+                }
+            }
+            units.sort();
+            units
+        };
+
+        let built = module(&first).expect("the first candidate builds");
+        assert!(carries(&built, b"candidate-1") && carries(&built, b"checkout1"));
+        let units = dependency_units();
+        assert!(!units.is_empty());
+
+        let built = module(&second).expect("the second candidate builds");
+        assert!(
+            carries(&built, b"candidate-2") && !carries(&built, b"candidate-1"),
+            "the second candidate's module is built from its own root crate"
+        );
+        assert_eq!(units, dependency_units());
+    }
 
     /// The process keeps a module only while something holds it: at a generation boundary a
     /// module a generation still holds stays this process's (handed over by its digest alone, it
