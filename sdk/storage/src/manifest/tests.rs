@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::records::{Location, Sharing};
 use crate::transfer::{
-    EndBandwidth, Link, LinkEnd, Listing, Region, Retainer, TensorListing, TransferListing,
+    EndBandwidth, Link, LinkEnd, Listing, ReadBandwidth, Region, Retainer, TensorListing,
+    TransferListing,
 };
 
 use super::*;
@@ -1555,6 +1556,7 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
             links: links(2),
             ends: Vec::new(),
             task_ns: None,
+            reads: Vec::new(),
             contexts: Vec::new(),
             tasks: Vec::new(),
         }),
@@ -1641,6 +1643,7 @@ fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
             links: links(2),
             ends: Vec::new(),
             task_ns: None,
+            reads: Vec::new(),
             contexts: Vec::new(),
             tasks: Vec::new(),
         }),
@@ -1776,18 +1779,22 @@ fn peer_weight_manifests_bind_remote_chunks_and_plan_over_stated_cross_host_link
         );
     }
 
-    // Without cross-host links in `links`, adding conservative links lets the planner schedule
-    // cross-host copies whose bound spans target `Region::Remote`.
+    // Without cross-host links in `links`, a link at the READ rate the calibration timed into
+    // the target lets the planner schedule cross-host copies whose bound spans target
+    // `Region::Remote`; a target into which no READ was timed gets none.
+    let reads = [ReadBandwidth {
+        destination: LinkEnd::Device { gpu: gpu(1) },
+        bytes_per_second: 46_000_000_000,
+    }];
     let mut measured = Vec::new();
-    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(1)]);
+    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(2)], &reads);
+    assert!(measured.is_empty());
+    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(1)], &reads);
     assert_eq!(measured.len(), 1);
-    assert_eq!(
-        measured[0].bytes_per_second,
-        weights::REMOTE_GPU_BYTES_PER_SECOND
-    );
+    assert_eq!(measured[0].bytes_per_second, 46_000_000_000);
     // Calling `add_remote_links` again does not duplicate or overwrite an already-stated link.
     measured[0].bytes_per_second = 400_000_000_000;
-    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(1)]);
+    weights::add_remote_links(&mut measured, &[gpu(0)], &[gpu(1)], &reads);
     assert_eq!(measured.len(), 1);
     assert_eq!(measured[0].bytes_per_second, 400_000_000_000);
 

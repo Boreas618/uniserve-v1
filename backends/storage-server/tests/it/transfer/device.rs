@@ -156,8 +156,9 @@ fn a_derived_tensor_holds_its_rows_once_its_copies_landed() {
     }
 }
 
-/// A server whose settings name no transfer calibration copies within each of its GPUs:
-/// a worker derives a tensor on the GPU its source lies on.
+/// A server whose settings name no transfer calibration and that keeps no record of the host
+/// measures the host when it starts and copies within each of its GPUs by it: a worker derives
+/// a tensor on the GPU its source lies on.
 #[test]
 #[ignore = "requires a CUDA device"]
 fn a_server_without_a_calibration_derives_within_a_gpu() {
@@ -168,6 +169,7 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
             crate::server::helper(),
             crate::server::NODE,
             &settings,
+            None,
             None,
         )
         .unwrap(),
@@ -211,14 +213,15 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
 }
 
 /// A server whose settings name no calibration uses the host's own record. While a process
-/// holds a context on a GPU, it times nothing and writes no record: its Transfer Server copies
-/// at the stated costs, which its listing states. Once the GPUs are idle, the next start
-/// measures the host into the record, and the start after reads it as it is.
+/// holds a context on a GPU, it writes no record: it measures the host with bounded copies, and
+/// its Transfer Server copies by that measurement, which its listing states. Once the GPUs are
+/// idle, the next start measures the host into the record, and the start after reads it as it
+/// is.
 #[test]
 #[ignore = "requires a CUDA device"]
-fn a_server_naming_no_calibration_measures_the_host_on_idle_gpus_alone() {
+fn a_server_naming_no_calibration_writes_the_host_record_on_idle_gpus_alone() {
     use storage_server::transfer::Calibration;
-    use storage_server::transfer::calibration::{FORMAT, HOST, WITHIN_GPU};
+    use storage_server::transfer::calibration::FORMAT;
 
     let directory = tempfile::tempdir().unwrap();
     let record = directory.path().join("evoserve/transfer-calibration.json");
@@ -234,6 +237,7 @@ fn a_server_naming_no_calibration_measures_the_host_on_idle_gpus_alone() {
             crate::server::NODE,
             &settings,
             Some(record),
+            None,
         )
         .unwrap()
     };
@@ -272,15 +276,11 @@ fn a_server_naming_no_calibration_measures_the_host_on_idle_gpus_alone() {
         assert!(!record.exists(), "a busy host was timed");
         let server = Running::with_children(Some(children));
         let transfer = stated(&server.socket);
-        assert_eq!(
-            rate(&transfer, &gpu, &gpu),
-            Some(WITHIN_GPU.bytes_per_second)
-        );
-        assert_eq!(
-            rate(&transfer, &LinkEnd::Host, &gpu),
-            Some(HOST.bytes_per_second)
-        );
-        assert!(transfer.ends.is_empty());
+        for (source, destination) in [(&gpu, &gpu), (&LinkEnd::Host, &gpu), (&gpu, &LinkEnd::Host)]
+        {
+            assert!(rate(&transfer, source, destination).is_some_and(|rate| rate > 0));
+        }
+        assert!(!transfer.ends.is_empty());
     }
     platform::reclaim::flush().unwrap();
 
@@ -290,8 +290,7 @@ fn a_server_naming_no_calibration_measures_the_host_on_idle_gpus_alone() {
     assert_eq!(measured.format, FORMAT);
     let server = Running::with_children(Some(measuring));
     let transfer = stated(&server.socket);
-    let timed = rate(&transfer, &LinkEnd::Host, &gpu).unwrap();
-    assert_ne!(timed, HOST.bytes_per_second);
+    assert!(rate(&transfer, &LinkEnd::Host, &gpu).is_some_and(|rate| rate > 0));
     assert!(!transfer.ends.is_empty());
     drop(server);
 

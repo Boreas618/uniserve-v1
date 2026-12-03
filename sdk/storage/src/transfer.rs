@@ -316,6 +316,17 @@ pub struct EndBandwidth {
     pub duplex: u64,
 }
 
+/// The rate of NIXL READs from another host into one end of this host, host storage or a GPU,
+/// as its host's calibration timed them through the host's RDMA ports (`calibrate --reads`).
+/// A copy manifest copies a weight from another host's GPU into a GPU here at this rate until
+/// the Transfer Server reported the rate of a copy over that link itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReadBandwidth {
+    pub destination: LinkEnd,
+    /// Bytes per second of READs long enough that their fixed cost does not count.
+    pub bytes_per_second: u64,
+}
+
 /// A range of storage a Transfer Server registered with its NIXL agent, as a
 /// peer's READ names it: NIXL finds the registration in the agent's
 /// metadata by the range's key, address and length.
@@ -654,6 +665,11 @@ pub struct TransferListing {
     /// it did (from version 46). A task pays it once however many links it copies over.
     #[serde(default)]
     pub task_ns: Option<u64>,
+    /// The rate of NIXL READs from another host into each end of its host, as its host's
+    /// calibration states it; empty until it reported them, and for a host whose deployment
+    /// spans no other host (from version 47).
+    #[serde(default)]
+    pub reads: Vec<ReadBandwidth>,
     /// The device storage its CUDA context takes on each GPU it uses.
     pub contexts: Vec<ContextBytes>,
     /// The tasks it runs.

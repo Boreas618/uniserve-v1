@@ -57,7 +57,7 @@ pub(crate) fn transfer_child_of(
         transfer: Some(storage_server::transfer::Options::of(
             settings,
             node,
-            Some(calibration),
+            calibration,
         )),
     }
 }
@@ -472,7 +472,7 @@ pub(crate) fn stand_in_transfer() -> Children {
         transfer: Some(storage_server::transfer::Options::of(
             &settings,
             NODE,
-            Some(crate::transfer::calibration(crate::transfer::Paths::HOST)),
+            crate::transfer::calibration(crate::transfer::Paths::HOST),
         )),
     }
 }

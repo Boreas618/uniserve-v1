@@ -150,13 +150,13 @@ impl StorageServer {
         settings: ::storage::Settings,
         listen_tcp: bool,
     ) -> Self {
-        // A test's server never measures or writes the user's own record of the host: with
-        // none named, its Transfer Server copies at the stated conservative costs.
-        let children = storage_server::Children::of(program, NODE, &settings, None).unwrap();
+        // A test's server never writes the user's own record of the host: with none named, it
+        // measures the host with bounded copies when it starts and copies by that measurement.
+        let children = storage_server::Children::of(program, NODE, &settings, None, None).unwrap();
         let server = Self::serve(Some(children), settings, listen_tcp);
 
-        // The Transfer Server connects once it has measured each GPU's bare context, and states
-        // those contexts in its first report, which the listing shows.
+        // The Transfer Server connects and states the context its calibration measured on each
+        // GPU in its first report, which the listing shows.
         let mut operator =
             storage::Client::connect(&server.socket, storage::Role::Operator).unwrap();
         let deadline = std::time::Instant::now() + LONG;

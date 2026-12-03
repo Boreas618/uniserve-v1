@@ -171,6 +171,8 @@ pub(super) struct Transfers {
     links: Vec<LinkBandwidth>,
     /// What each end of this host sustains over all of its links at once.
     ends: Vec<EndBandwidth>,
+    /// The rate of READs from another host into each end of this host its calibration timed.
+    reads: Vec<::storage::protocol::ReadBandwidth>,
     /// The fixed cost of one task, in nanoseconds, as the server timed it once the connected
     /// Transfer Server reported its links ([`Server::time_task`]).
     task_ns: Option<u64>,
@@ -247,6 +249,7 @@ impl Transfers {
             given: BTreeSet::new(),
             links: Vec::new(),
             ends: Vec::new(),
+            reads: Vec::new(),
             task_ns: None,
             timed: false,
             contexts: Vec::new(),
@@ -453,6 +456,7 @@ impl Server {
             Request::Measured {
                 links,
                 ends,
+                reads,
                 contexts,
             } => {
                 self.transfers.measured = true;
@@ -472,6 +476,16 @@ impl Server {
                         None => known.push(measured.clone()),
                     }
                 }
+                let known = &mut self.transfers.reads;
+                for measured in reads {
+                    match known
+                        .iter_mut()
+                        .find(|entry| entry.destination == measured.destination)
+                    {
+                        Some(entry) => entry.clone_from(measured),
+                        None => known.push(measured.clone()),
+                    }
+                }
                 // The links within the host arrive once a Transfer Server connected: time one
                 // task through it, over host storage, which every calibration states.
                 let host = Link {
@@ -482,9 +496,6 @@ impl Server {
                     self.transfers.timed = true;
                     self.time_task();
                 }
-                // A Transfer Server that runs by no calibration measured its contexts when it
-                // started: every later one is given them, so none measures again.
-                self.transfers.process.contexts_measured(contexts);
                 let known = &mut self.transfers.contexts;
                 for context in contexts {
                     tracing::info!(
@@ -1529,6 +1540,7 @@ impl Server {
         self.transfers.releasing.clear();
         self.transfers.links.clear();
         self.transfers.ends.clear();
+        self.transfers.reads.clear();
         self.transfers.task_ns = None;
         self.transfers.timed = false;
         self.transfers.contexts.clear();
@@ -1812,6 +1824,7 @@ impl Server {
             links: self.transfers.links.clone(),
             ends: self.transfers.ends.clone(),
             task_ns: self.transfers.task_ns,
+            reads: self.transfers.reads.clone(),
             contexts: self.transfers.contexts.clone(),
             tasks: self
                 .transfers
