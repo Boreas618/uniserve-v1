@@ -105,7 +105,7 @@ mod tests {
 "#;
 
 fn identity_of(text: &str) -> String {
-    identity([("src/abi.rs", text)]).unwrap_or_else(|error| panic!("{error}"))
+    identity([("src/abi.rs", text)], &[]).unwrap_or_else(|error| panic!("{error}"))
 }
 
 #[test]
@@ -169,15 +169,25 @@ fn spacing_and_commas_that_change_the_syntax_are_told_apart() {
 
 #[test]
 fn identity_covers_every_source_by_its_path() {
-    let one = identity([("src/a.rs", "pub struct A;"), ("src/b.rs", "pub struct B;")]).unwrap();
-    let reordered =
-        identity([("src/b.rs", "pub struct B;"), ("src/a.rs", "pub struct A;")]).unwrap();
-    let moved = identity([
-        ("src/a.rs", "pub struct A; pub struct B;"),
-        ("src/b.rs", ""),
-    ])
+    let one = identity(
+        [("src/a.rs", "pub struct A;"), ("src/b.rs", "pub struct B;")],
+        &[],
+    )
     .unwrap();
-    let without = identity([("src/a.rs", "pub struct A;")]).unwrap();
+    let reordered = identity(
+        [("src/b.rs", "pub struct B;"), ("src/a.rs", "pub struct A;")],
+        &[],
+    )
+    .unwrap();
+    let moved = identity(
+        [
+            ("src/a.rs", "pub struct A; pub struct B;"),
+            ("src/b.rs", ""),
+        ],
+        &[],
+    )
+    .unwrap();
+    let without = identity([("src/a.rs", "pub struct A;")], &[]).unwrap();
 
     assert_eq!(one, reordered);
     assert_ne!(one, moved);
@@ -186,6 +196,6 @@ fn identity_covers_every_source_by_its_path() {
 
 #[test]
 fn a_source_that_does_not_parse_is_refused_by_path() {
-    let error = identity([("src/broken.rs", "pub struct {")]).unwrap_err();
+    let error = identity([("src/broken.rs", "pub struct {")], &[]).unwrap_err();
     assert_eq!(error.path, "src/broken.rs");
 }

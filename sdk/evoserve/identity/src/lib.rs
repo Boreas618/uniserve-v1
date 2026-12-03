@@ -7,7 +7,10 @@
 //! bodies define the boundary as much as signatures do (an import's caller packs the arguments
 //! the base unpacks, a `#[interface]` proxy encodes what the base decodes), so the identity
 //! covers every token the crate compiles from, and two crates whose compiled code could differ
-//! never share it.
+//! never share it. The items of its path dependencies that it reaches (`evoserve-core`'s
+//! `decision`, `Access`, `storage::Medium`, and what those reach) compile into every module as
+//! well and cross the boundary as the crate's own do, so the identity covers them too, derived
+//! from the paths the crate states ([`Dependency`]).
 //!
 //! What cannot reach compiled code is left out, so an edit of it keeps the identity, and every
 //! module built against the crate keeps running on every base built from it:
@@ -23,8 +26,12 @@
 //! Each source is reduced to its canonical tokens, written one after another as the lexer would
 //! read them back (an identifier, a literal or a group followed by a space, a punctuation
 //! character followed by one unless it joins the next, as `->` and `'a` do), and the identity is
-//! the SHA-256 of every source's path and canonical tokens, in the order of their paths.
+//! the SHA-256 of every source's path and canonical tokens, in the order of their paths, followed
+//! by each dependency's sources' paths and the canonical tokens of their reached items.
 
+mod dependency;
+
+use std::collections::BTreeSet;
 use std::fmt;
 
 use proc_macro2::{Delimiter, Spacing, TokenStream, TokenTree};
@@ -32,57 +39,70 @@ use quote::ToTokens;
 use sha2::{Digest, Sha256};
 use syn::visit_mut::{self, VisitMut};
 
+pub use dependency::Dependency;
+
 /// The first word of an attribute's path that only documents the code or configures lints or
 /// formatting, none of which reaches compiled code.
 const INERT_ATTRIBUTES: &[&str] = &[
     "doc", "allow", "expect", "warn", "deny", "forbid", "must_use", "clippy", "rustfmt",
 ];
 
-/// A source that does not parse as a Rust file: its path and the parser's error.
+/// What keeps the identity from being derived: the source or the reference `path` names, and
+/// why.
 #[derive(Debug)]
 pub struct Error {
     pub path: String,
-    pub cause: syn::Error,
+    pub reason: String,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            formatter,
-            "{} does not parse as Rust: {}",
-            self.path, self.cause
-        )
+        write!(formatter, "{} {}", self.path, self.reason)
     }
 }
 
 impl std::error::Error for Error {}
 
 /// The identity of the crate whose Rust sources are `sources`, each as its path in the crate
-/// (`/`-separated, the same on every host) and its text, in any order: 64 lowercase hexadecimal
-/// digits.
+/// (`/`-separated, the same on every host) and its text, in any order, and of the items of its
+/// path `dependencies` it reaches ([`Dependency`]): 64 lowercase hexadecimal digits.
 ///
 /// # Errors
 ///
-/// [`Error`] for the first source, in the order of their paths, that does not parse.
+/// [`Error`] for the first source, in the order of their paths, that does not parse, and for a
+/// dependency's source that does not lex, module that no source holds, or item the crate names
+/// and the dependency lacks.
 pub fn identity<'a>(
     sources: impl IntoIterator<Item = (&'a str, &'a str)>,
+    dependencies: &[Dependency<'a>],
 ) -> Result<String, Error> {
     let mut sources: Vec<(&str, &str)> = sources.into_iter().collect();
     sources.sort_unstable_by_key(|&(path, _)| path);
+    let mut dependencies: Vec<&Dependency<'a>> = dependencies.iter().collect();
+    dependencies.sort_unstable_by_key(|dependency| dependency.name);
 
-    // Each source folds in as its path and its canonical tokens, each preceded by its length in
-    // bytes, so no two sequences of sources run together into the same bytes.
     let mut hasher = Sha256::new();
+    let mut references = vec![BTreeSet::new(); dependencies.len()];
     for (path, text) in sources {
-        let tokens = canonical(text).map_err(|cause| Error {
+        let stream = canonical(text).map_err(|cause| Error {
             path: path.to_owned(),
-            cause,
+            reason: format!("does not parse as Rust: {cause}"),
         })?;
+        for (dependency, found) in dependencies.iter().zip(&mut references) {
+            dependency::references(stream.clone(), dependency.name, found);
+        }
 
-        hasher.update((path.len() as u64).to_le_bytes());
-        hasher.update(path.as_bytes());
-        hasher.update((tokens.len() as u64).to_le_bytes());
-        hasher.update(tokens.as_bytes());
+        let mut tokens = String::with_capacity(text.len());
+        write_tokens(stream, &mut tokens);
+        fold(&mut hasher, path, &tokens);
+    }
+
+    // The items each dependency holds that the sources reach fold in after the sources, each
+    // source of a dependency under the dependency's name, its reached items in their order.
+    for (dependency, found) in dependencies.iter().zip(&references) {
+        for (path, tokens) in dependency::reached(dependency, found)? {
+            fold(&mut hasher, &format!("{}/{path}", dependency.name), &tokens);
+        }
     }
 
     Ok(hasher
@@ -92,15 +112,21 @@ pub fn identity<'a>(
         .collect())
 }
 
-/// The canonical tokens of the Rust file `text`: its tokens without its test-only items, the
-/// optional trailing separators of its lists and its inert attributes.
-fn canonical(text: &str) -> syn::Result<String> {
+/// Folds one source into `hasher`: its path and its canonical tokens, each preceded by its
+/// length in bytes, so no two sequences of sources run together into the same bytes.
+fn fold(hasher: &mut Sha256, path: &str, tokens: &str) {
+    hasher.update((path.len() as u64).to_le_bytes());
+    hasher.update(path.as_bytes());
+    hasher.update((tokens.len() as u64).to_le_bytes());
+    hasher.update(tokens.as_bytes());
+}
+
+/// The tokens of the Rust file `text` without its test-only items and the optional trailing
+/// separators of its lists; [`write_tokens`] leaves out its inert attributes as it writes them.
+fn canonical(text: &str) -> syn::Result<TokenStream> {
     let mut file = syn::parse_file(text)?;
     Canonical.visit_file_mut(&mut file);
-
-    let mut tokens = String::with_capacity(text.len());
-    write_tokens(file.into_token_stream(), &mut tokens);
-    Ok(tokens)
+    Ok(file.into_token_stream())
 }
 
 /// Removes from a parsed file what its compiled code does not depend on and its formatting
@@ -299,6 +325,11 @@ impl VisitMut for Canonical {
 /// are read off its tokens whatever kind of item it is.
 fn test_only(item: &impl ToTokens) -> bool {
     let tokens: Vec<TokenTree> = item.to_token_stream().into_iter().collect();
+    test_only_tokens(&tokens)
+}
+
+/// Whether one of the outer attributes the item `tokens` begins with is `#[cfg(test)]`.
+fn test_only_tokens(tokens: &[TokenTree]) -> bool {
     tokens
         .as_chunks::<2>()
         .0
