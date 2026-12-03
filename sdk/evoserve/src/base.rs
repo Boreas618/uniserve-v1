@@ -768,6 +768,12 @@ pub fn launch_along(axis: Axis, module: u32, grid: [u64; 3], arguments: &[Argume
     Proxy::<dyn ModuleObject>::new(module).launch_along(axis.code(), grid, arguments)
 }
 
+/// Starts `module` over `grid` with `arguments` beside the forward as a collective of the ranks
+/// of `axis`; the value names it to [`finish`].
+pub fn start_along(axis: Axis, module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32> {
+    Proxy::<dyn ModuleObject>::new(module).start_along(axis.code(), grid, arguments)
+}
+
 /// Copies `from` into `to`.
 pub fn copy(to: u32, from: u32) -> Result<()> {
     Proxy::<dyn TensorObject>::new(to).copy_from(from)

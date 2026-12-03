@@ -172,6 +172,10 @@ pub trait ModuleObject: Send {
     /// Starts the module beside the forward, which goes on at once (`compute::start`), and
     /// returns what `Device::finish` is given to order the forward after it.
     fn start(&self, grid: [u64; 3], arguments: &[Argument]) -> Result<u32>;
+    /// Starts the module beside the forward as a collective of the ranks of axis `axis`
+    /// (`collective::start`): issued where the base issues the axis's collectives, and not at all
+    /// where it issues none. Returns what `Device::finish` is given, as `start` does.
+    fn start_along(&self, axis: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32>;
 }
 
 /// The runner backend: capturing prepared shapes into graphs, executing steps, and exposing
