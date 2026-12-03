@@ -33,7 +33,7 @@
 [[defect]]
 id = "U01"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.1, finding 1"
+reference = "EvoServe core audit, finding 1"
 class = "a refused step's progress advanced"
 rule = "Conservation"
 act = "Base code advances requests' progress and launches a step the core scheduler refused."
@@ -49,7 +49,7 @@ tests = ["doc:audit::u01", "test:audit::u01_a_step_the_core_refuses_launches_not
 [[defect]]
 id = "U02"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.1, finding 2"
+reference = "EvoServe core audit, finding 2"
 class = "blocks of a rolled-back kernel stay readable"
 rule = "Shares"
 act = "Base code names published blocks without the version of the kernels that wrote them, so blocks of a rolled-back version are read by later versions."
@@ -64,7 +64,7 @@ tests = ["test:audit::u02_a_replaced_version_s_blocks_are_never_mapped_again"]
 [[defect]]
 id = "U03"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.1, finding 3"
+reference = "EvoServe core audit, finding 3"
 class = "a view with more access, range or term than its source"
 rule = "Shares"
 act = "A model's code derives from a tensor lent for reading a view it writes, keeps after the call, or hands to another module instance."
@@ -72,13 +72,13 @@ baseline = "silent"
 baseline_evidence = "`view_as` built a new contiguous tensor from the source's address without bounds and without holding its storage, `copy_from` bound a read-only source as the package's own writable tensor (backends/engine/src/package/host/launch.rs:263-298, :721-765), and one handle table numbered the built-in and deployment modules' handles sequentially with reuse (core/src/handles.rs:389-425)."
 now = "ledger-refusal"
 fault = "Handles: Fault::ReadOnly for a write through a view of a read-only source; Fault::NoHandle for the view after its call returned, for a stale number, and for another module instance"
-now_evidence = "Views are derived through `Handles::derive` with no more access than their source and the same hold (core/src/handles.rs:1339; backends/engine/src/package/host.rs:60-70, host/shape.rs:250-256); every instance has its own entries and numbers carry a generation (ca6abc08f, 2c18eeb7e). A view's byte range is checked by the engine's tensor layout (ae365bd6f), a backend check; the range as part of the ledger's handle is II.7 item 1."
+now_evidence = "Views are derived through `Handles::derive` with no more access than their source and the same hold (core/src/handles.rs:1339; backends/engine/src/package/host.rs:60-70, host/shape.rs:250-256); every instance has its own entries and numbers carry a generation (ca6abc08f, 2c18eeb7e). A view's byte range is checked by the engine's tensor layout (ae365bd6f), a backend check; the range as part of the ledger's handle is not built."
 tests = ["test:audit::u03_a_view_has_no_more_access_or_term_than_its_source_and_belongs_to_one_instance"]
 
 [[defect]]
 id = "U04"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.1, finding 4"
+reference = "EvoServe core audit, finding 4"
 class = "a timed-out remote copy treated as finished"
 rule = "Terms"
 act = "Base code reports a cross-host copy as ended when it timed out, so its pages are reused while the remote host can still write them."
@@ -93,7 +93,7 @@ tests = []
 [[defect]]
 id = "U05"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.1, finding 5"
+reference = "EvoServe core audit, finding 5"
 class = "a session opened or closed by a process that does not hold it"
 rule = "Conservation"
 act = "A local process that does not hold a deployment's claim opens or closes its buffer-pool session."
@@ -101,13 +101,13 @@ baseline = "silent"
 baseline_evidence = "Opening a session checked only that the connection was local, with the identity the client stated in its hello; closing checked neither (backends/storage-server/src/server/mod.rs:954-967, :970-976, :740-783)."
 now = "trusted-base"
 trusted = "Storage Server session admission: `Server::session_claim` refuses an open, grant or remote placement without the deployment's current claim, and a close from any connection but the opener's (backends/storage-server/src/server/mod.rs:1304)"
-now_evidence = "9c86a51fb. The ledger's `Input::Admit { client, open }` carries no claim (core/src/buffer_pool/machine.rs:41); the claim as a fragment the ledger checks is II.9 item 3."
+now_evidence = "9c86a51fb. The ledger's `Input::Admit { client, open }` carries no claim (core/src/buffer_pool/machine.rs:41); the claim as a fragment the ledger checks is not built."
 tests = []
 
 [[defect]]
 id = "U06"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.1, finding 6"
+reference = "EvoServe core audit, finding 6"
 class = "compiled plugin code replaced at build time"
 rule = "Conservation"
 act = "Native code run by a deployment's build writes the compiled module the engine loads."
@@ -121,7 +121,7 @@ tests = []
 [[defect]]
 id = "U07"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.1, finding 7"
+reference = "EvoServe core audit, finding 7"
 class = "positions no completed step wrote published"
 rule = "Shares"
 act = "Base code publishes as a shared prefix positions whose step failed or was discarded."
@@ -136,7 +136,7 @@ tests = ["doc:audit::u07", "test:audit::u07_positions_no_completed_step_wrote_ar
 [[defect]]
 id = "U08"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.1, finding 8"
+reference = "EvoServe core audit, finding 8"
 class = "a snapshot named for content it does not hold"
 rule = "Shares"
 act = "Base code publishes a recurrent-state snapshot under the key of a block boundary its content does not match (the state after 1,100 tokens as the state after 1,152)."
@@ -151,7 +151,7 @@ tests = ["doc:audit::u07"]
 [[defect]]
 id = "U09"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 9"
+reference = "EvoServe core audit, finding 9"
 class = "connection bytes read and written by two images"
 rule = "Conservation"
 act = "The old image's reader and writer go on reading and writing a connection's socket after the handover of an exec."
@@ -165,7 +165,7 @@ tests = []
 [[defect]]
 id = "U10"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 10"
+reference = "EvoServe core audit, finding 10"
 class = "a loan that never ends after a failed exec"
 rule = "Terms"
 act = "The daemon leaves the handover of an exec that failed unanswered, so the connection layer never resumes."
@@ -179,7 +179,7 @@ tests = []
 [[defect]]
 id = "U11"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 11"
+reference = "EvoServe core audit, finding 11"
 class = "a committed response dropped at an exec"
 rule = "Conservation"
 act = "The daemon leaves out of the handover a response stream that did not pause within a timeout, so no image writes its response."
@@ -193,7 +193,7 @@ tests = []
 [[defect]]
 id = "U12"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 12"
+reference = "EvoServe core audit, finding 12"
 class = "a refused commit carried out"
 rule = "Conservation"
 act = "The daemon consumes the received bytes of a commit the machine refused and starts their response stream."
@@ -207,7 +207,7 @@ tests = ["doc:audit::u12"]
 [[defect]]
 id = "U13"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 13"
+reference = "EvoServe core audit, finding 13"
 class = "a failed restart reported as a restart"
 rule = "Terms"
 act = "The daemon reports a relaunch under the previous instance's number when the start failed."
@@ -221,7 +221,7 @@ tests = ["doc:audit::u13"]
 [[defect]]
 id = "U14"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 14"
+reference = "EvoServe core audit, finding 14"
 class = "a program swap outside the update machine"
 rule = "Conservation"
 act = "Base code swaps a replica's host programs (schedule, handler, controller) without the update machine."
@@ -235,7 +235,7 @@ tests = ["doc:audit::u14"]
 [[defect]]
 id = "U15"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 15"
+reference = "EvoServe core audit, finding 15"
 class = "results of update commands never reported"
 rule = "Terms"
 act = "The backend that carries out the update machine's commands drops their results."
@@ -249,7 +249,7 @@ tests = ["doc:audit::u15"]
 [[defect]]
 id = "U16"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 16"
+reference = "EvoServe core audit, finding 16"
 class = "a lent block's entry written back to the device table"
 rule = "Shares"
 act = "Base code writes a device block-table entry for a block it lent for a P/D handoff after the lend."
@@ -265,7 +265,7 @@ tests = []
 [[defect]]
 id = "U17"
 source = "EvoServe audit"
-reference = "EvoServe core audit §4.2, finding 17"
+reference = "EvoServe core audit, finding 17"
 class = "device block table diverges from the ledger"
 rule = "Conservation"
 act = "The backend that writes the device block table drops the batch's pending changes when a write fails."
@@ -273,7 +273,7 @@ baseline = "silent"
 baseline_evidence = "The changes were taken before writing and lost on any error (backends/engine/src/worker/thread.rs:767-805, memory/tables/mod.rs:348-370)."
 now = "trusted-base"
 trusted = "The engine's table writer keeps every change stated until every runner wrote it (backends/engine/src/memory/tables/mod.rs:56, :344), the assumption that a backend performs each output"
-now_evidence = "2eabec431. Table changes as ledger outputs consumed by their write report are II.6 item 3."
+now_evidence = "2eabec431. Table changes as ledger outputs consumed by their write report are not built."
 tests = []
 
 # ---------------------------------------------------------------------------------------------
