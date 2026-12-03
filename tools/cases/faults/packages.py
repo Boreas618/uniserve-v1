@@ -3,7 +3,7 @@
 """Writes the deployment packages of the fault experiment.
 
 `python3 packages.py TREE OUT [--peer HOST --peer-gpu N]` writes, under
-`OUT`, the packages of protocol.md section 3, every one named `e5-faults`,
+`OUT`, the packages of protocol.md section 3, every one named `faults`,
 each starting from the tree `TREE`'s `Cargo.lock`:
 
 - `plugin/<kind>-<variant>`: the deployment on one GPU, default fuel. `base`
@@ -39,7 +39,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 import env  # noqa: E402
 
 #: The deployment's name: every package of the experiment names the same one.
-NAME = "e5-faults"
+NAME = "faults"
 
 #: The pinned checkpoint of the end-to-end tests, read from the Hugging Face
 #: cache's snapshot directory.

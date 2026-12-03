@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs one point of profiles.toml (protocol.md) from a fresh deployment start into
-# artifacts/ownership/e3/<group>/: the harness bundle <point>/, server-logs/<point>.log,
+# artifacts/ownership/updates/<group>/: the harness bundle <point>/, server-logs/<point>.log,
 # harness-<point>.log, host-start-<point>.txt and host-end-<point>.txt (host load,
 # memory, GPU processes, the commit and the binaries' digests).
 # Usage: run_point.sh POINT GROUP LIMIT_S. LIMIT_S bounds the whole run, the
@@ -20,9 +20,9 @@ port=18797
 # The cases' configuration (../scripts/env.sh); the profile reads these variables.
 source "$REPO/tools/cases/scripts/env.sh"
 export PATH
-out=$EVOSERVE_ARTIFACTS_DIR/ownership/e3/$group
-export E3_WORK=${E3_WORK:-$EVOSERVE_CASES_WORK/updates}
-export E3_PROMPTS=${E3_PROMPTS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
+out=$EVOSERVE_ARTIFACTS_DIR/ownership/updates/$group
+export UPDATES_WORK=${UPDATES_WORK:-$EVOSERVE_CASES_WORK/updates}
+export UPDATES_PROMPTS=${UPDATES_PROMPTS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
 export MAX_JOBS=8 CARGO_BUILD_JOBS=16
 gpu=${CUDA_VISIBLE_DEVICES:-0}
 export CUDA_VISIBLE_DEVICES=$gpu
@@ -31,9 +31,9 @@ if [ -e "$out/$point" ]; then
   echo "run_point.sh: $out/$point exists; move it out of the canonical path first" >&2
   exit 1
 fi
-if ! echo "4df00392c6b7ca488698f4cb31fb5dce29b948ad4d5cff00893e6a28caca0e83  $E3_PROMPTS" \
+if ! echo "4df00392c6b7ca488698f4cb31fb5dce29b948ad4d5cff00893e6a28caca0e83  $UPDATES_PROMPTS" \
     | sha256sum -c --quiet; then
-  echo "run_point.sh: $E3_PROMPTS is not the protocol's prompt set" >&2
+  echo "run_point.sh: $UPDATES_PROMPTS is not the protocol's prompt set" >&2
   exit 1
 fi
 
@@ -61,10 +61,10 @@ fi
 
 # The packages, written again byte for byte, and a state directory of the point's own,
 # so that the start finds no revision another point left.
-python3 "$HERE/packages.py" "$REPO" "$E3_WORK/packages" > /dev/null || exit 1
+python3 "$HERE/packages.py" "$REPO" "$UPDATES_WORK/packages" > /dev/null || exit 1
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-export E3_STATE=$E3_WORK/state/$point-$stamp
-mkdir -p "$E3_STATE" "$out"
+export UPDATES_STATE=$UPDATES_WORK/state/$point-$stamp
+mkdir -p "$UPDATES_STATE" "$out"
 
 host_state() {
   date -u +%FT%TZ
@@ -72,7 +72,7 @@ host_state() {
   echo "commit $(git -C "$REPO" rev-parse HEAD) $(git -C "$REPO" status --short | wc -l) modified"
   sha256sum "$REPO/target/release/evoserve" "$REPO/target/release/evoserve-download" \
     "$REPO"/target/release/evoserve-?val
-  echo "GPU $gpu, state $E3_STATE"
+  echo "GPU $gpu, state $UPDATES_STATE"
   uptime
   free -g
   nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
@@ -93,7 +93,7 @@ echo "exit status $status" >> "$out/harness-$point.log"
 # SIGTERM, then SIGKILL after a grace period.
 ours() {
   for pid in $(pgrep -f 'evoserve' 2>/dev/null); do
-    grep -qaF "$E3_STATE" "/proc/$pid/environ" 2>/dev/null && echo "$pid"
+    grep -qaF "$UPDATES_STATE" "/proc/$pid/environ" 2>/dev/null && echo "$pid"
   done
 }
 left=$(ours)

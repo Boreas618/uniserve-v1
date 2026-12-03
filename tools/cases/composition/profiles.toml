@@ -6,14 +6,14 @@ root = "../../.."
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK}/packages/single"]
+command = ["${COMPOSITION_BIN}/evoserve", "serve", "${COMPOSITION_WORK}/packages/single"]
 
 [servers.single.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
 XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
-XDG_STATE_HOME = "${E4_STATE}"
+XDG_STATE_HOME = "${COMPOSITION_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
 
@@ -21,14 +21,14 @@ CARGO_BUILD_JOBS = "16"
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK}/packages/role"]
+command = ["${COMPOSITION_BIN}/evoserve", "serve", "${COMPOSITION_WORK}/packages/role"]
 
 [servers.role.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
 XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
-XDG_STATE_HOME = "${E4_STATE}"
+XDG_STATE_HOME = "${COMPOSITION_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
 
@@ -36,14 +36,14 @@ CARGO_BUILD_JOBS = "16"
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${E4_BIN}/evoserve", "serve", "${E4_WORK}/packages/tenant"]
+command = ["${COMPOSITION_BIN}/evoserve", "serve", "${COMPOSITION_WORK}/packages/tenant"]
 
 [servers.tenant.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
 XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
-XDG_STATE_HOME = "${E4_STATE}"
+XDG_STATE_HOME = "${COMPOSITION_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
 
@@ -52,7 +52,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/alone.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/alone.jsonl"
 
 [benchmarks.alone.load]
 num_prompts = 16
@@ -73,7 +73,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.alone.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.calibration]
@@ -81,7 +81,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.calibration.load]
 num_prompts = 2400
@@ -102,7 +102,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.calibration.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.slice-single]
@@ -110,7 +110,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.slice-single.load]
 num_prompts = 200
@@ -130,7 +130,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.slice-single.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.slice-role]
@@ -138,7 +138,7 @@ server = "role"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.slice-role.load]
 num_prompts = 200
@@ -158,7 +158,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.slice-role.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.slice-tenant]
@@ -166,7 +166,7 @@ server = "tenant"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.slice-tenant.load]
 num_prompts = 200
@@ -186,7 +186,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.slice-tenant.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.single-low]
@@ -194,7 +194,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.single-low.load]
 num_prompts = 2400
@@ -214,7 +214,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.single-low.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.single-high]
@@ -222,7 +222,7 @@ server = "single"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.single-high.load]
 num_prompts = 2400
@@ -242,7 +242,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.single-high.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.role-low]
@@ -250,7 +250,7 @@ server = "role"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.role-low.load]
 num_prompts = 2400
@@ -270,7 +270,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.role-low.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.role-high]
@@ -278,7 +278,7 @@ server = "role"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.role-high.load]
 num_prompts = 2400
@@ -298,7 +298,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.role-high.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.tenant-low]
@@ -306,7 +306,7 @@ server = "tenant"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.tenant-low.load]
 num_prompts = 2400
@@ -326,7 +326,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.tenant-low.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [benchmarks.tenant-high]
@@ -334,7 +334,7 @@ server = "tenant"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${E4_ROWS}/tenants.jsonl"
+dataset_path = "${COMPOSITION_ROWS}/tenants.jsonl"
 
 [benchmarks.tenant-high.load]
 num_prompts = 2400
@@ -354,7 +354,7 @@ stream = true
 output_throughput = "higher"
 
 [benchmarks.tenant-high.provenance]
-experiment = "E4 composition"
+experiment = "composition"
 protocol = "tools/cases/composition/protocol.md"
 
 [suites]

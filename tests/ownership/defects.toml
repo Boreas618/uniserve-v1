@@ -23,7 +23,7 @@
 #   establish the part of the expected outcome the core already builds; for a trusted-base defect,
 #   the part an interface of the core types, beside the act itself, which compiles.
 #
-# `tools/ownership/e1.sh` runs every test and writes `artifacts/ownership/e1/results.json` and
+# `tools/ownership/defects.sh` runs every test and writes `artifacts/ownership/defects/results.json` and
 # `summary.md` from this table and the tests' outcomes.
 
 # ---------------------------------------------------------------------------------------------

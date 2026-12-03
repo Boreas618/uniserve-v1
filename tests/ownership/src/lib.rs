@@ -21,8 +21,8 @@
 //!   what it waits for, and a test shows the core part already built where there is one.
 //!
 //! The classification of all 46, with the outcome each would have had before the ownership
-//! work, is `defects.toml`; `tools/ownership/e1.sh` runs every test of this crate and writes
-//! `artifacts/ownership/e1/results.json` and `summary.md` from the classification and the
+//! work, is `defects.toml`; `tools/ownership/defects.sh` runs every test of this crate and writes
+//! `artifacts/ownership/defects/results.json` and `summary.md` from the classification and the
 //! tests' outcomes.
 //!
 //! The crate takes the core as a backend takes it, without the `verification` feature, so the

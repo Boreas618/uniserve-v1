@@ -1,7 +1,7 @@
 """Lines up the update phases of a point's processes with its token arrivals.
 
 `python3 phases.py BUNDLE SERVER_LOG [--gap-ms MS]` reads the harness bundle
-`BUNDLE` (its requests' token arrivals and each cycle's `E3-CYCLE` line) and
+`BUNDLE` (its requests' token arrivals and each cycle's `UPDATE-CYCLE` line) and
 the point's server log, whose daemon and engines log every phase of an update
 with its wall time and its end on `CLOCK_REALTIME`
 (`service::logging::phase`), and prints, cycle by cycle, each phase with its
@@ -27,7 +27,7 @@ PHASE = re.compile(
 #: Terminal colour sequences the log carries.
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
-CYCLE = "E3-CYCLE "
+CYCLE = "UPDATE-CYCLE "
 
 
 def phases_of(log: Path) -> list[tuple[str, str, int, int]]:

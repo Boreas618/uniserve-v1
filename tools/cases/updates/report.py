@@ -3,7 +3,7 @@
 `python3 report.py BUNDLE --control-base DIR [--control-kernel DIR]
 --json OUT.json --markdown OUT.md` reads the harness bundle `BUNDLE` of a
 scheduler or kernel point (`requests.jsonl`, `timeline.json`, `summary.json`,
-and each cycle's `E3-CYCLE` line, which the harness keeps as the change's
+and each cycle's `UPDATE-CYCLE` line, which the harness keeps as the change's
 output) and the control bundles, and writes the point's metrics and loss
 checks (protocol.md sections 4, 5, 7 and 12) as JSON and Markdown:
 
@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 
 #: The cycle line `cycle.py` prints.
-CYCLE = "E3-CYCLE "
+CYCLE = "UPDATE-CYCLE "
 
 #: The reference window's longest length and its distance before the cycle's
 #: first command, in nanoseconds (protocol.md section 4).
@@ -467,7 +467,7 @@ def markdown(result: dict[str, Any]) -> str:
     """The point's report: per-side statistics, steady state, loss, cycles."""
     validation = "passed" if result["harness_valid"] else "FAILED"
     lines = [
-        f"# E3 hot updates: {result['kind']} ({result['point']})",
+        f"# Hot updates: {result['kind']} ({result['point']})",
         "",
         f"Bundle `{result['bundle']}`; protocol "
         f"`tools/cases/updates/protocol.md`. {result['cycles_measured']} "

@@ -128,7 +128,7 @@ enum Command {
         #[arg(long, requires = "ttft_ms")]
         tpot_ms: Option<f64>,
     },
-    /// Case E6's pass of a timeline run of faults against its rows served alone.
+    /// The pass of a timeline run of faults against its rows served alone.
     CheckFaults {
         run: PathBuf,
         #[arg(long)]
@@ -140,7 +140,7 @@ enum Command {
         #[arg(long)]
         result: Option<PathBuf>,
     },
-    /// Case E2's pass of a timeline run that stopped a process.
+    /// The pass of a timeline run that stopped a process.
     CheckStop {
         run: PathBuf,
         #[arg(long)]

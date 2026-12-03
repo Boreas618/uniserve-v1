@@ -13,12 +13,12 @@
   killed (`kill.py`) once, `KILL_AT_S` into the load.
 
 Every point leaves the deployment without a request for `QUIET_S` after its
-warm-up and after its load (`load.quiet_s`), when what it holds at rest is
-read (`run_point.sh` samples it once a second). Paths come from the
-environment at run time (`run_point.sh` sets them): `E5_WORK` holds the
-packages and the deployment's caches, `E5_STATE` is the point's fresh state
-directory, `E5_PROMPTS` the prompt rows, `E5_BIN` the binaries under test,
-`E5_PEER` the second host and `E5_PEER_RUNTIME` its daemon's runtime
+warm-up and after its load (`load.quiet_s`), when what it holds at rest is read
+(`run_point.sh` samples it once a second). Paths come from the environment at
+run time (`run_point.sh` sets them): `FAULTS_WORK` holds the packages and the
+deployment's caches, `FAULTS_STATE` is the point's fresh state directory,
+`FAULTS_PROMPTS` the prompt rows, `FAULTS_BIN` the binaries under test,
+`FAULTS_PEER` the second host and `FAULTS_PEER_RUNTIME` its daemon's runtime
 directory.
 """
 
@@ -29,9 +29,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-WORK = "${E5_WORK}"
-PROMPTS = "${E5_PROMPTS}"
-EVOSERVE = "${E5_BIN}/evoserve"
+WORK = "${FAULTS_WORK}"
+PROMPTS = "${FAULTS_PROMPTS}"
+EVOSERVE = "${FAULTS_BIN}/evoserve"
 PORT = 18812
 
 #: The deployment's caches (its compile environment and modules, the module
@@ -104,7 +104,7 @@ def server(name: str, package: str) -> list[str]:
         'CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"',
         'HF_HUB_OFFLINE = "1"',
         f'XDG_CACHE_HOME = "{CACHE}/cache"',
-        'XDG_STATE_HOME = "${E5_STATE}"',
+        'XDG_STATE_HOME = "${FAULTS_STATE}"',
         'MAX_JOBS = "8"',
         'CARGO_BUILD_JOBS = "16"',
         "",
@@ -155,7 +155,7 @@ def point(
         'output_throughput = "higher"',
         "",
         f"[benchmarks.{name}.provenance]",
-        'experiment = "E5 faults"',
+        'experiment = "faults"',
         'protocol = "tools/cases/faults/protocol.md"',
         "",
     ]
@@ -206,9 +206,9 @@ def kill(target: str) -> list[list[str]]:
         "python3",
         "tools/cases/faults/kill.py",
         "--host",
-        "${E5_PEER}",
+        "${FAULTS_PEER}",
         "--marker",
-        "XDG_RUNTIME_DIR=${E5_PEER_RUNTIME}",
+        "XDG_RUNTIME_DIR=${FAULTS_PEER_RUNTIME}",
         "--pattern",
         TARGETS[target],
     ]

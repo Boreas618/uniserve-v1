@@ -5,7 +5,7 @@
 # `<system>-sweep`, its points on one server start). LIMIT_S bounds the run from the server's
 # start; at the limit the harness is stopped and the run is invalid.
 #
-# Writes artifacts/ownership/e2/<system>/<run>/: the harness bundle of each point (`<point>/`),
+# Writes artifacts/ownership/cost/<system>/<run>/: the harness bundle of each point (`<point>/`),
 # the server's log (`server-logs/`), harness.log, the resolved plan (plan.json), the build it
 # measures (build.txt), the host's state before and after (host-start.txt, host-end.txt: load,
 # memory, GPU processes), and for EvoServe its cost counters once a second (metrics.jsonl). The directory must not exist yet: earlier evidence is moved out of the
@@ -47,14 +47,14 @@ main() {
   # The EvoServe deployment's state, temporary files and compile cache, on the host's own disk: its
   # admin socket's path stays within the 108 bytes a Unix socket address holds.
   export EVOSERVE_COST_WORK=${EVOSERVE_COST_WORK:-$EVOSERVE_CASES_STATE/cost}
-  out=$EVOSERVE_ARTIFACTS_DIR/ownership/e2/$system/$run
+  out=$EVOSERVE_ARTIFACTS_DIR/ownership/cost/$system/$run
   if [ -e "$out" ]; then
     echo "run.sh: $out exists; move it out of the canonical path first" >&2
     exit 1
   fi
   # The inputs the run reads, checked before it waits for the host: the rows the profile names
   # under EVOSERVE_ARTIFACTS_DIR and the binaries.
-  for input in "$EVOSERVE_ARTIFACTS_DIR/ownership/e2/prompts/fixed-1024-1024.jsonl" \
+  for input in "$EVOSERVE_ARTIFACTS_DIR/ownership/cost/prompts/fixed-1024-1024.jsonl" \
     "$REPO/target/release/evoserve" "$REPO/target/release/evoserve-eval"; do
     if [ ! -s "$input" ]; then
       echo "run.sh: $input is missing" >&2

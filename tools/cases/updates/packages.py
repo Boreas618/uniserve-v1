@@ -1,7 +1,7 @@
 """Writes the deployment packages of the hot-update experiment.
 
 `python3 packages.py TREE OUT` writes `OUT/base`, `OUT/schedule` and
-`OUT/kernel` (protocol.md section 3): three packages named `e3-updates` with
+`OUT/kernel` (protocol.md section 3): three packages named `hot-updates` with
 the same options and the same `[dependencies]` on the tree `TREE`'s crates,
 each starting from the tree's `Cargo.lock`, which differ only in what their
 `main` registers. Running it again changes no byte it wrote before and keeps
@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 #: The deployment's name: every package of an update names the same one.
-NAME = "e3-updates"
+NAME = "hot-updates"
 
 #: The pinned checkpoint of the end-to-end tests (evoserve_testing.assets).
 MODEL = "Qwen/Qwen3.6-35B-A3B@345d467b117d1fd5eda9b879a5988de9ae5f47a7"

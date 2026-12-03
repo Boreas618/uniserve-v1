@@ -11,10 +11,10 @@ script (protocol.md):
   `LOW` and `HIGH` of the capacity, Poisson arrivals; only with `--capacity`.
 
 `<config>` is `single`, `role` or `tenant`, the package of `packages.py` the
-server serves. Paths come from the environment at run time (`run_point.sh`
-sets them): `E4_WORK` holds the packages and the deployment's caches,
-`E4_STATE` is the run's fresh state directory, `E4_ROWS` the rows' directory,
-`E4_BIN` the directory of the binaries under test.
+server serves. Paths come from the environment at run time (`run_point.sh` sets
+them): `COMPOSITION_WORK` holds the packages and the deployment's caches,
+`COMPOSITION_STATE` is the run's fresh state directory, `COMPOSITION_ROWS` the
+rows' directory, `COMPOSITION_BIN` the directory of the binaries under test.
 """
 
 from __future__ import annotations
@@ -25,9 +25,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-WORK = "${E4_WORK}"
-ROWS = "${E4_ROWS}"
-EVOSERVE = "${E4_BIN}/evoserve"
+WORK = "${COMPOSITION_WORK}"
+ROWS = "${COMPOSITION_ROWS}"
+EVOSERVE = "${COMPOSITION_BIN}/evoserve"
 PORT = 18811
 
 #: The deployment's caches (its compile environment and modules, the module
@@ -74,7 +74,7 @@ def server(config: str) -> list[str]:
         'CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"',
         'HF_HUB_OFFLINE = "1"',
         f'XDG_CACHE_HOME = "{CACHE}/cache"',
-        'XDG_STATE_HOME = "${E4_STATE}"',
+        'XDG_STATE_HOME = "${COMPOSITION_STATE}"',
         'MAX_JOBS = "8"',
         'CARGO_BUILD_JOBS = "16"',
         "",
@@ -124,7 +124,7 @@ def point(
         'output_throughput = "higher"',
         "",
         f"[benchmarks.{name}.provenance]",
-        'experiment = "E4 composition"',
+        'experiment = "composition"',
         'protocol = "tools/cases/composition/protocol.md"',
         "",
     ]
