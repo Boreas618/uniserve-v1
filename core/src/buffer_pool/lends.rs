@@ -1666,8 +1666,15 @@ impl BufferPool {
         }
         proof {
             assert(taken@.subrange(0, taken@.len() as int) =~= taken@);
-            assert forall|b: BlockId| super::copy_list_slot_write_refs(copies@, b) == 0 by {
+            assert forall|b: BlockId| super::copy_list_slot_write_refs(copies@, b) == 0
+                && super::copy_list_worker_read_refs(copies@, b) == 0
+                && super::copy_list_put_write_refs(copies@, b) == 0
+                && super::copy_list_fill_write_refs(copies@, b) == 0
+            by {
                 crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_slot_write_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_worker_read_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_put_write_refs(b));
+                crate::collections::lemma_seq_sum_zero(copies@, super::f_copy_fill_write_refs(b));
             };
             assert forall|b: BlockId| #[trigger] held_at(self.ghost_commit@, b) + copy_list_refs(copies@, b)
                 <= held_at(self.ghost_held@, b)
@@ -1689,7 +1696,16 @@ impl BufferPool {
         }
 
         let task = (queue, request);
+        let ghost ins_copies = copies@;
         self.hold_copies(task, copies);
+        proof {
+            assert forall|ci: int|
+                self.copies.dom_spec().contains(task)
+                    && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
+            implies !super::is_worker_copy(self.copies.map_view()[task]@[ci]) by {
+                assert(self.copies.map_view()[task]@ == ins_copies);
+            };
+        }
         self.imports_insert(
             task,
             Import {
