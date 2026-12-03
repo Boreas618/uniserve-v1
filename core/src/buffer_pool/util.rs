@@ -1797,13 +1797,18 @@ pub(crate) fn deadline_task_lt(a: (u64, ((u32, u16), u64)), b: (u64, ((u32, u16)
 }
 
 /// Insertion sort on `Vec<((u32, u16), u64)>` (tasks of one closing session).
-pub(crate) fn sort_task_keys(items: &mut Vec<((u32, u16), u64)>) {
+pub(crate) fn sort_task_keys(items: &mut Vec<((u32, u16), u64)>)
+    ensures
+        final(items)@.len() == old(items)@.len(),
+        forall|x: ((u32, u16), u64)| old(items)@.contains(x) <==> final(items)@.contains(x),
+{
     let n = items.len();
     let mut i: usize = 1;
     while i < n
         invariant
             items@.len() == n,
             1 <= i <= n || n == 0,
+            forall|x: ((u32, u16), u64)| old(items)@.contains(x) <==> items@.contains(x),
         decreases if n > i { n - i } else { 0 },
     {
         let mut j = i;
@@ -1811,12 +1816,38 @@ pub(crate) fn sort_task_keys(items: &mut Vec<((u32, u16), u64)>) {
             invariant
                 items@.len() == n,
                 0 <= j <= i < n,
+                forall|x: ((u32, u16), u64)| old(items)@.contains(x) <==> items@.contains(x),
             decreases j,
         {
+            let ghost pre = items@;
             let tmp = items[j - 1];
             let cur = items[j];
             items[j - 1] = cur;
             items[j] = tmp;
+            proof {
+                assert forall|x: ((u32, u16), u64)| pre.contains(x) <==> items@.contains(x) by {
+                    if pre.contains(x) {
+                        let k = choose|k: int| 0 <= k < pre.len() && pre[k] == x;
+                        if k == j - 1 {
+                            assert(items@[j as int] == x);
+                        } else if k == j as int {
+                            assert(items@[j - 1] == x);
+                        } else {
+                            assert(items@[k] == x);
+                        }
+                    }
+                    if items@.contains(x) {
+                        let k = choose|k: int| 0 <= k < items@.len() && items@[k] == x;
+                        if k == j - 1 {
+                            assert(pre[j as int] == x);
+                        } else if k == j as int {
+                            assert(pre[j - 1] == x);
+                        } else {
+                            assert(pre[k] == x);
+                        }
+                    }
+                };
+            }
             j = j - 1;
         }
         i = i + 1;

@@ -397,7 +397,10 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).blocks@ == old(self).blocks@,
     {
         let ghost pre_placing = self.placing.vals_spec();
@@ -496,6 +499,8 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).classes == old(self).classes,
@@ -748,6 +753,8 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).classes == old(self).classes,
@@ -819,6 +826,8 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).classes == old(self).classes,
@@ -859,7 +868,15 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).sessions == old(self).sessions,
+            final(self).imports.dom_spec().subset_of(old(self).imports.dom_spec()),
+            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
             final(self).copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+            forall|t: (QueueId, RequestId)| #[trigger] final(self).copies.dom_spec().contains(t) ==> (
+                old(self).copies.dom_spec().contains(t)
+                && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
+            ),
     {
         let mut rest = effects;
         while rest.len() > 0
@@ -871,7 +888,15 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.sessions == old(self).sessions,
+                self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
+                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
                 self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                    old(self).copies.dom_spec().contains(t)
+                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                ),
             decreases rest@.len(),
         {
             match rest.remove(0) {
@@ -896,7 +921,11 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
     {
         let placing = match self.placing_remove(set as u64) {
             Some(p) => p,
@@ -942,7 +971,11 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
                 self.copies == old(self).copies,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
                 self.ghost_priv@ == old(self).ghost_priv@,
                 self.ghost_commit@ == old(self).ghost_commit@,
                 0 <= i <= placing.blocks@.len(),
@@ -1037,7 +1070,10 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).blocks@ == old(self).blocks@,
     {
         let trace = match self.traces_get(task) {
@@ -1146,7 +1182,10 @@ impl BufferPool {
             final(self).now == old(self).now,
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).blocks@.len() == old(self).blocks@.len(),
     {
         if bid >= self.blocks.len() {
@@ -1243,7 +1282,11 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
     {
         let bid = match self.places.remove(&(from.arena, from.offset)) {
             Some(b) => b as usize,
@@ -1329,7 +1372,15 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).sessions == old(self).sessions,
+            final(self).imports.dom_spec().subset_of(old(self).imports.dom_spec()),
+            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
             final(self).copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+            forall|t: (QueueId, RequestId)| #[trigger] final(self).copies.dom_spec().contains(t) ==> (
+                old(self).copies.dom_spec().contains(t)
+                && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
+            ),
     {
         let mut i: usize = 0;
         while i < demands.len()
@@ -1341,7 +1392,15 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.sessions == old(self).sessions,
+                self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
+                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
                 self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                    old(self).copies.dom_spec().contains(t)
+                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                ),
                 0 <= i <= demands@.len(),
             decreases demands@.len() - i,
         {
@@ -1429,7 +1488,15 @@ impl BufferPool {
                                 keeps_outputs(*old(self), *self),
                                 self.now == old(self).now,
                                 self.regions@.len() == old(self).regions@.len(),
+                                self.groups == old(self).groups,
+                                self.sessions == old(self).sessions,
+                                self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
+                                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
                                 self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+                                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                                    old(self).copies.dom_spec().contains(t)
+                                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                                ),
                                 self.ghost_commit@ == pre_gc,
                                 forall|b: BlockId| #[trigger] held_at(pre_gp, b) <= held_at(after_rm, b),
                                 forall|b: BlockId| #[trigger] held_at(pre_gc, b) <= held_at(after_rm, b),
@@ -1477,7 +1544,15 @@ impl BufferPool {
                         keeps_outputs(*old(self), *self),
                         self.now == old(self).now,
                         self.regions@.len() == old(self).regions@.len(),
+                        self.groups == old(self).groups,
+                        self.sessions == old(self).sessions,
+                        self.imports.dom_spec().subset_of(old(self).imports.dom_spec()),
+                        self.owners.dom_spec() =~= old(self).owners.dom_spec(),
                         self.copies.dom_spec().subset_of(old(self).copies.dom_spec()),
+                        forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                            old(self).copies.dom_spec().contains(t)
+                            && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                        ),
                         held_eq(self.ghost_priv@, pre_gp),
                         self.ghost_commit@ == pre_gc,
                         0 <= k <= placing.blocks@.len(),
@@ -1548,6 +1623,10 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
+            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
             final(self).copies == old(self).copies,
     {
         let oidx = match self.owners_find(client, owner) {
@@ -1732,77 +1811,36 @@ impl BufferPool {
                     }
                 };
             };
-            assert(slot_copies_wf(self.copies.map_view(), self.owners.map_view())) by {
-                assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
-                assert forall|task: (QueueId, RequestId), ci: int|
-                    self.copies.dom_spec().contains(task)
-                        && 0 <= ci < (#[trigger] self.copies.map_view()[task])@.len()
-                implies {
-                    let cp = (#[trigger] self.copies.map_view()[task]@[ci]);
-                    match cp.to {
-                        super::Target::Slot { owner: ow } => {
-                            &&& !cp.fill
-                            &&& forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
-                                    ==> c2 == task.0.0 && o2 == ow
-                        }
-                        _ => true,
-                    }
-                } by {
-                    let cp = self.copies.map_view()[task]@[ci];
-                    match cp.to {
-                        super::Target::Slot { owner: ow } => {
-                            assert forall|c2: ClientId, o2: OwnerId|
-                                #![trigger self.owners.map_view()[(c2, o2)]]
-                                self.owners.dom_spec().contains((c2, o2))
-                                    && self.owners.map_view()[(c2, o2)].slot == cp.write
-                            implies c2 == task.0.0 && o2 == ow by {
-                                assert(pre_owners_map[(c2, o2)].slot == cp.write);
-                            };
-                        }
-                        _ => {}
-                    }
-                };
-            };
-            assert(owners_priv_valid_wf(self.owners.vals_spec(), self.blocks@)) by {
-                assert forall|oi: int, cls: int, j: int|
-                    0 <= oi < self.owners.vals_spec().len()
-                        && 0 <= cls < (#[trigger] self.owners.vals_spec()[oi]).tables@.len()
-                        && 0 <= j < (#[trigger] self.owners.vals_spec()[oi].tables@[cls])@.len()
-                implies match (#[trigger] self.owners.vals_spec()[oi].tables@[cls]@[j]).1 {
-                    Held::Private(b2) => (b2 as int) < self.blocks@.len()
-                        && self.blocks@[b2 as int].is_some()
-                        && self.blocks@[b2 as int].unwrap().valid.nonempty_spec(),
-                    Held::Shared(_) => true,
-                } by {
-                    if oi == oidx as int && cls == class as int {
-                        let pair = new_owner.tables@[class as int]@[j];
-                        let tbl_s = new_owner.tables@[class as int]@;
-                        assert(table_sorted(tbl_s));
-                        assert(table_lookup_spec(tbl_s, pair.0) == Some(pair.1)) by {
-                            assert(tbl_s[j] == pair);
-                            let idx_j = choose|m: int| 0 <= m < tbl_s.len() && tbl_s[m].0 == pair.0;
-                            if idx_j < j {
-                                assert(tbl_s[idx_j].0 < tbl_s[j].0);
-                            } else if j < idx_j {
-                                assert(tbl_s[j].0 < tbl_s[idx_j].0);
-                            }
-                        };
-                        assert(pair.0 != position);
-                        assert(table_lookup_spec(pre_owner.tables@[class as int]@, pair.0) == Some(pair.1));
-                        let pj = choose|m: int|
-                            0 <= m < pre_owner.tables@[class as int]@.len()
-                                && pre_owner.tables@[class as int]@[m].0 == pair.0;
-                        assert(pre_owner.tables@[class as int]@[pj].1 == pair.1);
-                    } else if oi == oidx as int {
-                        assert(self.owners.vals_spec()[oi].tables@[cls]@ == pre_owners[oi].tables@[cls]@);
-                    } else {
-                        assert(self.owners.vals_spec()[oi] == pre_owners[oi]);
-                    }
-                };
-            };
+            assert(self.owners.map_view() =~= pre_owners_map.insert((client, owner), new_owner));
+            super::lemma_slot_copies_wf_same_slot(
+                self.copies.map_view(),
+                pre_owners_map,
+                self.owners.map_view(),
+                (client, owner),
+                new_owner,
+            );
+            super::lemma_sessions_meta_wf_same_group(
+                self.sessions.map_view(),
+                self.trial.map_view(),
+                self.groups.map_view(),
+                pre_owners_map,
+                self.owners.map_view(),
+                self.copies.map_view(),
+                self.imports.dom_spec(),
+                self.ghost_closing@,
+                (client, owner),
+                new_owner,
+            );
+            assert(self.owners.vals_spec() =~= pre_owners.update(oidx as int, new_owner));
+            assert(new_owner.tables@ =~= pre_owner.tables@.update(class as int, new_owner.tables@[class as int]));
+            super::lemma_owners_priv_valid_wf_remove(
+                pre_owners,
+                self.owners.vals_spec(),
+                self.blocks@,
+                oidx as int,
+                class as int,
+                position,
+            );
         }
         self.disown_block(bid);
         self.reclaim(bid);
@@ -2535,6 +2573,8 @@ impl BufferPool {
             final(self).cache == old(self).cache,
             final(self).copies == old(self).copies,
             final(self).classes == old(self).classes,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).blocks@.len() >= old(self).blocks@.len(),
             forall|b: int| 0 <= b < old(self).blocks@.len() && old(self).blocks@[b].is_some()
                 ==> final(self).blocks@[b].is_some()
@@ -2622,6 +2662,8 @@ impl BufferPool {
                 self.cache == old(self).cache,
                 self.copies == old(self).copies,
                 self.classes == old(self).classes,
+                self.sessions == old(self).sessions,
+                self.imports == old(self).imports,
                 self.ghost_commit@ == old(self).ghost_commit@,
                 self.blocks@.len() >= old(self).blocks@.len(),
                 forall|x: int| 0 <= x < old(self).blocks@.len() && old(self).blocks@[x].is_some()
@@ -3002,6 +3044,8 @@ impl BufferPool {
             final(self).regions@ == old(self).regions@,
             final(self).groups == old(self).groups,
             final(self).copies == old(self).copies,
+            final(self).sessions == old(self).sessions,
+            final(self).imports == old(self).imports,
             final(self).owners == old(self).owners,
             final(self).cache == old(self).cache,
             final(self).blocks@ == old(self).blocks@,
@@ -3056,6 +3100,12 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).owners.dom_spec() =~= old(self).owners.dom_spec(),
+            forall|t: (QueueId, RequestId)| #[trigger] final(self).copies.dom_spec().contains(t) ==> (
+                old(self).copies.dom_spec().contains(t)
+                && final(self).copies.map_view()[t] == old(self).copies.map_view()[t]
+            ),
     {
         let mut queues: Vec<QueueId> = Vec::new();
         let mut i: usize = 0;
@@ -3081,6 +3131,12 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.owners.dom_spec() =~= old(self).owners.dom_spec(),
+                forall|t: (QueueId, RequestId)| #[trigger] self.copies.dom_spec().contains(t) ==> (
+                    old(self).copies.dom_spec().contains(t)
+                    && self.copies.map_view()[t] == old(self).copies.map_view()[t]
+                ),
                 0 <= k <= queues@.len(),
             decreases queues@.len() - k,
         {
@@ -3215,6 +3271,9 @@ impl BufferPool {
             keeps_outputs(*old(self), *final(self)),
             final(self).now == old(self).now,
             final(self).regions@.len() == old(self).regions@.len(),
+            final(self).groups == old(self).groups,
+            final(self).owners == old(self).owners,
+            final(self).copies == old(self).copies,
     {
         let mut queues: Vec<QueueId> = Vec::new();
         let mut q: usize = 0;
@@ -3251,6 +3310,9 @@ impl BufferPool {
                 keeps_outputs(*old(self), *self),
                 self.now == old(self).now,
                 self.regions@.len() == old(self).regions@.len(),
+                self.groups == old(self).groups,
+                self.owners == old(self).owners,
+                self.copies == old(self).copies,
                 0 <= r <= queues@.len(),
             decreases queues@.len() - r,
         {

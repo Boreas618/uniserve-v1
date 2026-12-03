@@ -3309,6 +3309,7 @@ impl BufferPool {
             ghost_held: Ghost(super::held_empty()),
             ghost_priv: Ghost(super::held_empty()),
             ghost_commit: Ghost(super::held_empty()),
+            ghost_closing: Ghost(None),
         };
         proof {
             assert(image.blocks_states().subrange(0, num_blocks as int) =~= image.blocks_states());
