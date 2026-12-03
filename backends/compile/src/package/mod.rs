@@ -658,7 +658,7 @@ impl Content {
 /// order, but the files of its `kernels` directory, then the manifest of each workspace those
 /// packages belong to that is no package of them, and the toolchain and cargo configuration files
 /// cargo and rustup read in the root package's directory and its parents, each the same way. A
-/// manifest is covered without the deployment's options ([`without_options`]). The files are
+/// manifest is covered without the deployment's options ([`bare_manifest`]). The files are
 /// returned by their absolute paths, the root package's under `directory`: a node of the
 /// deployment writes them at those paths under its copy of the source (`service::source_copy`)
 /// and builds the module there. A package outside the sysroot `sysroot`'s workspace that cargo
@@ -924,7 +924,10 @@ fn covering(covered: &BTreeMap<String, (u64, [u8; 32])>) -> String {
     hex(&hasher.finalize())
 }
 
-/// The manifest `manifest` as a module's digest covers it ([`without_options`]).
+/// The manifest `manifest` as a module's digest covers it and its module is built from it:
+/// without the deployment's options (`[package.metadata.evoserve]`), which cargo neither reads
+/// nor hands to a build, so a change of options alone is no change of the module and takes the
+/// effect its options state. The rest is the manifest's table as TOML, in its keys' order.
 fn bare_manifest(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
     let text = std::str::from_utf8(manifest).context("the manifest is not UTF-8")?;
     bare_bytes(toml::from_str(text).context("the manifest is not TOML")?)
@@ -1035,16 +1038,7 @@ fn workspace_manifest(directory: &Path) -> anyhow::Result<Option<PathBuf>> {
     Ok(None)
 }
 
-/// A package's manifest `manifest` as its module is built from it: without the deployment's
-/// options (`[package.metadata.evoserve]`), which cargo neither reads nor hands to a build, so a
-/// change of options alone is no change of the module and takes the effect its options state.
-/// The rest is the manifest's table as TOML, in its keys' order.
-#[cfg(test)]
-fn without_options(manifest: &[u8]) -> anyhow::Result<Vec<u8>> {
-    bare_manifest(manifest)
-}
-
-/// The manifest `table` as its module is built from it ([`without_options`]), as TOML.
+/// The manifest `table` as its module is built from it ([`bare_manifest`]), as TOML.
 fn bare_bytes(mut table: toml::Table) -> anyhow::Result<Vec<u8>> {
     if let Some(package) = table.get_mut("package").and_then(toml::Value::as_table_mut) {
         let empty_metadata = package
@@ -1149,13 +1143,13 @@ mod tests {
     /// Removing `[package.metadata.evoserve]` also removes an empty `[package.metadata]` table so
     /// manifests with and without metadata canonicalize identically.
     #[test]
-    fn without_options_prunes_empty_metadata() {
+    fn a_bare_manifest_prunes_empty_metadata() {
         let with_meta = b"[package]\nname = \"d\"\nversion = \"0.1.0\"\n\
                           [package.metadata.evoserve]\nmodel = \"m\"\n";
         let without_meta = b"[package]\nname = \"d\"\nversion = \"0.1.0\"\n";
         assert_eq!(
-            without_options(with_meta).unwrap(),
-            without_options(without_meta).unwrap()
+            bare_manifest(with_meta).unwrap(),
+            bare_manifest(without_meta).unwrap()
         );
     }
 }

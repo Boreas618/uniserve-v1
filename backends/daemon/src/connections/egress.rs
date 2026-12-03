@@ -364,7 +364,12 @@ mod tests {
     /// fails as the dial's stated outcome: neither leaves a dial outstanding.
     #[tokio::test]
     async fn a_refused_dial_is_an_outcome_and_leaves_no_dial_outstanding() {
-        let (listener, egress) = peer().await;
+        // A port this test holds bound without listening on it: a connection to it is refused,
+        // and while it stays bound no other socket of the host can take the port and accept the
+        // dial, which a port a closed listener freed does not guarantee.
+        let closed = tokio::net::TcpSocket::new_v4().unwrap();
+        closed.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let egress = vec![closed.local_addr().unwrap().to_string()];
         let manager = ConnectionManager::new(64 * 1024);
         let shutdown = CancellationToken::new();
 
@@ -373,8 +378,6 @@ mod tests {
             .await;
         assert!(outside.unwrap_err().contains("server_config.egress"));
 
-        // The port closes: the peer refuses the connection.
-        drop(listener);
         let refused = manager
             .dial(&egress[0], &egress, DIAL_TIMEOUT, shutdown.clone())
             .await;
