@@ -59,6 +59,7 @@ pub(super) fn vacant_request() -> (res: Request) {
         n: 0,
         group: 0,
         chain: Vec::new(),
+        digests: None,
         tab: Vec::new(),
         live: Vec::new(),
         steps: Vec::new(),
@@ -963,15 +964,16 @@ impl Contexts {
         }
 
         // The chain starts from the request's isolation key, so every key of its blocks covers it.
-        // The chain computed beforehand serves when it is of this record and block size;
-        // otherwise every block prefix is hashed here.
+        // The chain computed beforehand serves when it is of this record and block size, and its
+        // blocks' digests wait with the request for its admission; otherwise every block prefix
+        // is hashed here.
         let computed = match given {
-            Some(given) => given.chain_of(salt.as_slice(), prompt.as_slice(), inputs.as_slice(), self.block_size),
+            Some(given) => given.take(salt.as_slice(), prompt.as_slice(), inputs.as_slice(), self.block_size),
             None => None,
         };
-        let chain = match computed {
-            Some(chain) => chain,
-            None => chain_of(salt.as_slice(), prompt.as_slice(), inputs.as_slice(), self.block_size),
+        let (chain, digests) = match computed {
+            Some((chain, digests)) => (chain, Some(digests)),
+            None => (chain_of(salt.as_slice(), prompt.as_slice(), inputs.as_slice(), self.block_size), None),
         };
         if r < self.reqs.len() {
             // A free slot's tables are empty and of the layer's shape (`req_inv`): keep them and
@@ -985,6 +987,7 @@ impl Contexts {
             req.skip_reading_prefix_cache = skip_reading_prefix_cache;
             req.no_write = no_write;
             req.chain = chain;
+            req.digests = digests;
             req.group = home;
             self.reqs.set_and_swap(r, &mut req);
         } else {
@@ -1017,6 +1020,7 @@ impl Contexts {
                 n: 0,
                 group: home,
                 chain,
+                digests,
                 tab,
                 live,
                 steps: Vec::new(),

@@ -978,7 +978,8 @@ impl Contexts {
         // A waiting request holds no step and no cell (`req_inv`). It starts at the deepest
         // block-aligned depth every context reaches, and continues from the tails its group
         // holds inside the next block, if every context holds one.
-        let (d, memos) = self.start_depth(request);
+        let given = self.given_memos(request);
+        let (d, memos) = self.start_depth(request, given);
         let e = self.tail_end(request, d);
         let group = self.reqs[request].group;
         let ghost pre = *self;
@@ -994,15 +995,60 @@ impl Contexts {
         }
     }
 
-    /// `Start(r, g)` of waiting request `r` in its group `g`: the deepest block-aligned depth
-    /// inside its record that every context reaches, and the digests of the blocks of each
-    /// appended context its scan computed (`block_memos`), which mapping the blocks below it
-    /// reuses rather than hashing each block again.
-    fn start_depth(&self, r: usize) -> (res: (usize, Vec<Vec<Key>>))
+    /// The digests of the blocks of each context of waiting request `r` hashed with its chain
+    /// off the layer's thread (`Request::digests`), when they are still of its record and the
+    /// declaration; else one empty memo per context, and each block is hashed as it is reached.
+    fn given_memos(&self, r: usize) -> (memos: Vec<Vec<Key>>)
         requires
             self.wf(),
             (r as int) < self.reqs@.len(),
             self.reqs@[r as int].state == RequestState::Waiting,
+        ensures
+            block_memos(*self, self.reqs@[r as int].salt@, self.reqs@[r as int].rec@,
+                self.reqs@[r as int].inputs@, memos@),
+    {
+        let req = &self.reqs[r];
+        proof {
+            assert(self.config_wf());
+            assert(spec_chain_ok(self.reqs@[r as int], self.block_size as nat));
+            assert(req.chain@[0].0@ == spec_chain(req.salt@, req.rec@, req.inputs@, 0, self.block_size as nat));
+        }
+        let found = match &req.digests {
+            Some(digests) => digests.memos(self.ver, &self.decls, &req.chain[0], Ghost(req.salt@), req.rec.as_slice(),
+                req.inputs.as_slice(), self.block_size),
+            None => None,
+        };
+        match found {
+            Some(memos) => {
+                proof {
+                    assert forall|c: int| 0 <= c < memos@.len() implies block_memo(self.ver as nat, c as nat,
+                        self.decls@[c], req.salt@, req.rec@, req.inputs@, self.block_size as nat, (#[trigger] memos@[c])@)
+                    by {
+                        assert forall|i: int| 0 <= i < memos@[c]@.len() implies (#[trigger] memos@[c]@[i]).0@
+                            == spec_block_digest(self.ver as nat, c as nat, self.decls@[c].by_content,
+                                self.decls@[c].after as nat, req.salt@, req.rec@, req.inputs@, i, self.block_size as nat)
+                        by {
+                            assert(memos@[c]@[i] == memos@[c]@[i]);
+                        };
+                    };
+                }
+                memos
+            },
+            None => self.empty_memos(),
+        }
+    }
+
+    /// `Start(r, g)` of waiting request `r` in its group `g`: the deepest block-aligned depth
+    /// inside its record that every context reaches, and the digests of the blocks of each
+    /// appended context its scan computed or `given` held (`block_memos`), which mapping the
+    /// blocks below it reuses rather than hashing each block again.
+    fn start_depth(&self, r: usize, given: Vec<Vec<Key>>) -> (res: (usize, Vec<Vec<Key>>))
+        requires
+            self.wf(),
+            (r as int) < self.reqs@.len(),
+            self.reqs@[r as int].state == RequestState::Waiting,
+            block_memos(*self, self.reqs@[r as int].salt@, self.reqs@[r as int].rec@,
+                self.reqs@[r as int].inputs@, given@),
         ensures
             spec_start(*self, r as int, res.0 as int),
             block_memos(*self, self.reqs@[r as int].salt@, self.reqs@[r as int].rec@,
@@ -1027,7 +1073,7 @@ impl Contexts {
                 };
                 assert(spec_all_reach(s, r as int, g, 0));
             }
-            return (0, self.empty_memos());
+            return (0, given);
         }
 
         // The block-aligned depths inside the record are `0, b, ..., (depths - 1) * b`.
@@ -1048,6 +1094,7 @@ impl Contexts {
 
         let nc = self.decls.len();
         let ghost p = self.reqs@[r as int];
+        let mut given = given;
         let mut memos: Vec<Vec<Key>> = Vec::new();
         let mut c: usize = 0;
         while c < nc
@@ -1069,11 +1116,16 @@ impl Contexts {
                 memos@.len() == c,
                 forall|cc: int| 0 <= cc < c ==> block_memo(
                     s.ver as nat, cc as nat, s.decls@[cc], p.salt@, p.rec@, p.inputs@, b as nat, (#[trigger] memos@[cc])@),
+                given@.len() == nc,
+                forall|cc: int| c <= cc < nc ==> block_memo(
+                    s.ver as nat, cc as nat, s.decls@[cc], p.salt@, p.rec@, p.inputs@, b as nat, (#[trigger] given@[cc])@),
             decreases nc - c,
         {
             let ghost before = ok@;
             let appended = matches!(self.decls[c].kind, Kind::Append);
+            // The context's digests start from those given; the scan adds those it computes.
             let mut memo: Vec<Key> = Vec::new();
+            given.set_and_swap(c, &mut memo);
             if appended {
                 self.narrow_appended(r, c, depths, &mut ok, &mut memo);
             }
@@ -1204,7 +1256,8 @@ impl Contexts {
     /// (`scan_block`).
     fn narrow_appended(&self, r: usize, c: usize, depths: usize, ok: &mut Vec<bool>, memo: &mut Vec<Key>)
         requires
-            old(memo)@.len() == 0,
+            block_memo(self.ver as nat, c as nat, self.decls@[c as int], self.reqs@[r as int].salt@,
+                self.reqs@[r as int].rec@, self.reqs@[r as int].inputs@, self.block_size as nat, old(memo)@),
             self.wf(),
             (r as int) < self.reqs@.len(),
             self.reqs@[r as int].state != RequestState::Free,
@@ -1263,7 +1316,6 @@ impl Contexts {
                 } else {
                     old(ok)@[j]
                 },
-                memo@.len() <= k,
                 block_memo(s.ver as nat, c as nat, s.decls@[c as int], s.reqs@[r as int].salt@,
                     s.reqs@[r as int].rec@, s.reqs@[r as int].inputs@, b as nat, memo@),
             decreases depths - k,
@@ -1297,10 +1349,10 @@ impl Contexts {
     /// Looks up block `k` of appended context `c` of request `r` in the request's group:
     /// returns the block that decides the depths through `(k + 1) * b` (`missing_ok`) from the
     /// one that decides those through `k * b`. With an unbounded window and an unknown block
-    /// already found, no deeper depth is reached and no digest is computed.
+    /// already found, no deeper depth is reached and no digest is computed; a digest `memo`
+    /// holds is not computed again.
     fn scan_block(&self, r: usize, c: usize, k: usize, missing: Option<usize>, memo: &mut Vec<Key>) -> (res: Option<usize>)
         requires
-            old(memo)@.len() <= k,
             block_memo(self.ver as nat, c as nat, self.decls@[c as int], self.reqs@[r as int].salt@,
                 self.reqs@[r as int].rec@, self.reqs@[r as int].inputs@, self.block_size as nat, old(memo)@),
             (r as int) < self.reqs@.len(),
@@ -1323,7 +1375,6 @@ impl Contexts {
                 Some(m) => m <= k,
                 None => true,
             },
-            final(memo)@.len() <= k + 1,
             block_memo(self.ver as nat, c as nat, self.decls@[c as int], self.reqs@[r as int].salt@,
                 self.reqs@[r as int].rec@, self.reqs@[r as int].inputs@, self.block_size as nat, final(memo)@),
     {
@@ -1338,14 +1389,18 @@ impl Contexts {
         let req = &self.reqs[r];
         let decl = &self.decls[c];
         let rec = req.rec.as_slice();
-        let x = block_digest(self.ver, c, decl.by_content, decl.after, Ghost(req.salt@), rec, req.inputs.as_slice(), &req.chain, k, self.block_size);
+        let x = if k < memo.len() {
+            memo[k]
+        } else {
+            block_digest(self.ver, c, decl.by_content, decl.after, Ghost(req.salt@), rec, req.inputs.as_slice(), &req.chain, k, self.block_size)
+        };
         let known = self.shared[req.group].contains_key(&x);
         proof {
             lemma_block_known(*self, r as int, g, c as int, k as int, x);
             lemma_scan_step(*self, r as int, g, c as int, k, missing, known);
         }
-        // The scan computes the blocks' digests in order from block 0 until an unbounded
-        // window meets an unknown block, so the memo stays a prefix of the blocks.
+        // The scan reaches the blocks in order from block 0 until an unbounded window meets an
+        // unknown block, so the memo stays a prefix of the blocks.
         if memo.len() == k {
             memo.push(x);
         }
@@ -1601,6 +1656,7 @@ impl Contexts {
             n: 0,
             group: 0,
             chain: Vec::new(),
+            digests: None,
             tab: Vec::new(),
             live: Vec::new(),
             steps: Vec::new(),
@@ -1627,6 +1683,8 @@ impl Contexts {
             };
         }
 
+        // The digests hashed beforehand served this admission; a later one is of another record.
+        req.digests = None;
         let res = self.admit_cells(
             &mut req,
             d,

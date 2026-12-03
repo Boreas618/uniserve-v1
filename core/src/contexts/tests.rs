@@ -234,7 +234,7 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
     }
 }
 
-/// Adds a request whose chain values were hashed beforehand as `chain`.
+/// Adds a request whose chain values and block digests were hashed beforehand as `chain`.
 fn add_chained(m: &mut Contexts, prompt: Vec<Token>, chain: Option<Chained>) -> usize {
     let input = Input::AddRequest {
         home: 0,
@@ -251,8 +251,9 @@ fn add_chained(m: &mut Contexts, prompt: Vec<Token>, chain: Option<Chained>) -> 
     }
 }
 
-/// A request registered with its chain hashed beforehand maps the cached prefix of its own
-/// record; a chain of another record or block size is not taken for it.
+/// A request registered with its chain and block digests hashed beforehand maps the cached
+/// prefix of its own record, the same blocks a request hashed by the layer maps; ones of
+/// another record, block size or declaration are not taken for it.
 #[test]
 fn a_chain_hashed_beforehand_maps_only_its_own_record() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
@@ -260,20 +261,28 @@ fn a_chain_hashed_beforehand_maps_only_its_own_record() {
     let a = add(&mut m, 0, prompt.clone());
     admit_request(&mut m, a);
     assert_eq!(step(&mut m, a, 4, Vec::new()).published.len(), 2);
+    let hashed = add(&mut m, 0, prompt.clone());
+    let expected = admit_request(&mut m, hashed);
+    assert_eq!(expected.0, 4);
 
-    // The chain of the same record maps both published blocks.
-    let own = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2);
+    // The chain and digests of the same record map both published blocks, as hashing does.
+    let ver = m.version();
+    let decls = m.decls().to_vec();
+    let own = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, ver, &decls);
     let b = add_chained(&mut m, prompt.clone(), own);
-    assert_eq!(admit_request(&mut m, b).0, 4);
+    assert_eq!(admit_request(&mut m, b), expected);
 
-    // The chain of a record that shares no block, or of another block size, is hashed again
-    // from the record itself, which still maps the published blocks.
-    let other = Chained::new(Vec::new(), vec![9, 9, 9, 9, 9], Vec::new(), 2);
+    // Those of a record that shares no block, of another block size or of another declaration
+    // version are hashed again from the record itself, which still maps the published blocks.
+    let other = Chained::new(Vec::new(), vec![9, 9, 9, 9, 9], Vec::new(), 2, ver, &decls);
     let c = add_chained(&mut m, prompt.clone(), other);
-    assert_eq!(admit_request(&mut m, c).0, 4);
-    let wider = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 4);
-    let d = add_chained(&mut m, prompt, wider);
-    assert_eq!(admit_request(&mut m, d).0, 4);
+    assert_eq!(admit_request(&mut m, c), expected);
+    let wider = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 4, ver, &decls);
+    let d = add_chained(&mut m, prompt.clone(), wider);
+    assert_eq!(admit_request(&mut m, d), expected);
+    let stale = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2, ver + 1, &decls);
+    let e = add_chained(&mut m, prompt, stale);
+    assert_eq!(admit_request(&mut m, e), expected);
 }
 
 /// A request starts at the deepest block-aligned depth every context reaches: past the
