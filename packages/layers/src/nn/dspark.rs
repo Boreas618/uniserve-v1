@@ -44,8 +44,8 @@ use evoserve::progress::Drafting;
 use serde::Deserialize;
 
 use super::layers::{
-    AR_ADD_RMS_NORM_STAGING, Attention, Embedding, Head, Heads, Linear, Mlp, Partial, Placement,
-    RmsNorm, Rotary, attention_context, kv_split, symmetric_staging_or_temp,
+    Attention, Embedding, Head, Heads, Linear, Mlp, Partial, Placement, RmsNorm, Rotary,
+    attention_context, kv_split,
 };
 use crate::ops::{
     AllReduceArgmax, AllReduceArgmaxArgs, BlockSlots, BlockSlotsArgs, DraftBlock, DraftBlockArgs,
@@ -870,49 +870,16 @@ impl Drafter {
                 None => layer.input_norm.forward(&residual)?,
                 Some(fed) => layer.input_norm.add(fed, &mut residual)?,
             };
-            let attended = match layer.attention.over() {
-                Some(axis) => {
-                    let mut buf = symmetric_staging_or_temp(
-                        axis,
-                        AR_ADD_RMS_NORM_STAGING,
-                        tokens,
-                        normalized.width(),
-                        normalized.dtype(),
-                    )?;
-                    let over = layer.attention.forward_at_into(
-                        &normalized,
-                        Some((&cos, &sin)),
-                        context,
-                        index,
-                        &placement,
-                        &mut buf,
-                    )?;
-                    Partial::new(buf, over)
-                }
-                None => layer.attention.forward_at(
-                    &normalized,
-                    Some((&cos, &sin)),
-                    context,
-                    index,
-                    &placement,
-                )?,
-            };
+            let attended = layer.attention.forward_at(
+                &normalized,
+                Some((&cos, &sin)),
+                context,
+                index,
+                &placement,
+            )?;
             drop(normalized);
             let normalized = layer.post_norm.add(attended, &mut residual)?;
-            let fed = match layer.mlp.over() {
-                Some(axis) => {
-                    let mut buf = symmetric_staging_or_temp(
-                        axis,
-                        AR_ADD_RMS_NORM_STAGING,
-                        tokens,
-                        normalized.width(),
-                        normalized.dtype(),
-                    )?;
-                    let over = layer.mlp.forward_into(&normalized, &mut buf)?;
-                    Partial::new(buf, over)
-                }
-                None => layer.mlp.forward(&normalized)?,
-            };
+            let fed = layer.mlp.forward(&normalized)?;
             hidden = Some(fed);
         }
         drop(slots);

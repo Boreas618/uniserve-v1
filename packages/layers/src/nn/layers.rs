@@ -25,7 +25,7 @@ use crate::ops::{
 };
 use crate::quantization::{Quantization, Scheme};
 
-/// Descriptor of a named multicast symmetric buffer whose two-shot window occupies `[4 MiB, 28 MiB)`.
+/// Descriptor of a named multicast symmetric buffer of a fused all-reduce collective.
 #[derive(Clone, Copy)]
 pub struct SymmetricStaging {
     pub name: &'static str,
@@ -100,58 +100,6 @@ pub fn ar_grn_direct_publish_mode(axis: Axis, tokens: usize, hidden: usize) -> R
         return Ok(2);
     }
     Ok(0)
-}
-
-/// Symmetric staging descriptor for [`crate::ops::AllReduceAddRmsNorm`].
-pub const AR_ADD_RMS_NORM_STAGING: SymmetricStaging = SymmetricStaging {
-    name: "builtin-kernels/all_reduce_add_rms_norm",
-    region_bytes: 52 * 1024 * 1024 + 384,
-    local_bytes: 768,
-};
-
-/// Returns a writable `[rows, hidden]` BF16 view into `spec`'s two-shot unicast window
-/// (`[4 MiB, 28 MiB)`) when the immediately following fused multicast all-reduce will execute its
-/// two-shot path directly on it (`1 MiB < bytes <= 24 MiB` on SM90+), eliminating Step-1 staging
-/// copy traffic; otherwise allocates a normal temporary `[rows, hidden]` tensor.
-///
-/// Caller obligation: the returned tensor must be consumed by the matching fused all-reduce
-/// collective before any subsequent call reuses the same symmetric buffer, so the collective's
-/// exit barrier guarantees no peer rank still reads or writes this rank's unicast window.
-pub fn symmetric_staging_or_temp(
-    axis: Axis,
-    spec: SymmetricStaging,
-    rows: usize,
-    hidden: usize,
-    dtype: DType,
-) -> Result<Tensor> {
-    const MIB: usize = 1024 * 1024;
-    const TWO_SHOT_OFFSET: usize = 4 * MIB;
-    const TWO_SHOT_MIN: usize = MIB;
-    const TWO_SHOT_MAX: usize = 24 * MIB;
-
-    let bytes = rows.saturating_mul(hidden).saturating_mul(2);
-    if dtype == DType::Bf16
-        && hidden > 0
-        && hidden <= 8192
-        && hidden.is_multiple_of(8)
-        && bytes > TWO_SHOT_MIN
-        && bytes <= TWO_SHOT_MAX
-        && compute::properties()?.capability >= (9, 0)
-        && let Some(sym) = collective::symmetric(
-            axis,
-            spec.name,
-            spec.region_bytes,
-            spec.local_bytes,
-            collective::Fill::Zero,
-        )?
-    {
-        return sym
-            .unicast
-            .narrow(0, TWO_SHOT_OFFSET, bytes)?
-            .view_as(DType::Bf16)?
-            .reshape(&[rows, hidden]);
-    }
-    Ok(Tensor::temporary(&[rows, hidden], dtype))
 }
 
 /// A token embedding table, whole or split by vocabulary rows over the tensor axis.
@@ -1386,19 +1334,6 @@ impl Attention {
         Ok(Partial::new(out, over))
     }
 
-    /// Writes this rank's addend of [`Attention::forward`] directly into `out` (`[rows, hidden]`),
-    /// returning the axis the sum runs over.
-    pub fn forward_into(
-        &self,
-        x: &Tensor,
-        rope: Option<(&Tensor, &Tensor)>,
-        context: &mut Context,
-        layer: usize,
-        out: &mut Tensor,
-    ) -> Result<Option<Axis>> {
-        self.attend_into(x, rope, context, layer, None, out)
-    }
-
     /// [`Attention::forward`] of queries `placement` places in the context: a drafter's block,
     /// past the positions the step's own tokens take. `rope` holds the queries' own factors.
     ///
@@ -1416,20 +1351,6 @@ impl Attention {
         let mut out = Tensor::temporary(&[x.len(), self.output.features()], x.dtype());
         let over = self.attend_into(x, rope, context, layer, Some(placement), &mut out)?;
         Ok(Partial::new(out, over))
-    }
-
-    /// Writes this rank's addend of [`Attention::forward_at`] directly into `out`
-    /// (`[rows, hidden]`), returning the axis the sum runs over.
-    pub fn forward_at_into(
-        &self,
-        x: &Tensor,
-        rope: Option<(&Tensor, &Tensor)>,
-        context: &mut Context,
-        layer: usize,
-        placement: &Placement<'_>,
-        out: &mut Tensor,
-    ) -> Result<Option<Axis>> {
-        self.attend_into(x, rope, context, layer, Some(placement), out)
     }
 
     /// Writes the keys and values of `x`'s rows into the context at the step's own tokens'
@@ -1814,9 +1735,8 @@ impl Mlp {
         self.down.over()
     }
 
-    /// Writes this rank's addend of `down(silu(gate(x)) · up(x))` into `out`
-    /// (`[rows, hidden]` contiguous), returning the axis the sum runs over.
-    pub fn forward_into(&self, x: &Tensor, out: &mut Tensor) -> Result<Option<Axis>> {
+    /// This rank's addend of `down(silu(gate(x)) · up(x))`, a sum over the tensor axis.
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
         let both = self.gate_up.forward(x)?;
         let gate = both.narrow(1, 0, self.local_intermediate)?;
         let up = both.narrow(1, self.local_intermediate, self.local_intermediate)?;
@@ -1829,13 +1749,8 @@ impl Mlp {
         })?;
         drop((gate, up, both));
 
-        self.down.forward_into(&hidden, out)
-    }
-
-    /// This rank's addend of `down(silu(gate(x)) · up(x))`, a sum over the tensor axis.
-    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
         let mut out = Tensor::temporary(&[x.len(), self.down.features()], x.dtype());
-        let over = self.forward_into(x, &mut out)?;
+        let over = self.down.forward_into(&hidden, &mut out)?;
         Ok(Partial::new(out, over))
     }
 
@@ -1897,9 +1812,9 @@ impl UngatedMlp {
         self.down.over()
     }
 
-    /// Writes this rank's addend of `down(relu(up(x))²)` into `out` (contiguous `[rows, hidden]`),
-    /// returning the axis the sum runs over.
-    pub fn forward_into(&self, x: &Tensor, out: &mut Tensor) -> Result<Option<Axis>> {
+    /// This rank's addend of `down(relu(up(x))²)`, a sum over the tensor axis.
+    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
+        let mut out = Tensor::temporary(&[x.len(), self.down.features()], x.dtype());
         let up = self.up.forward(x)?;
         if let Some(weight) = self.down.transposed_weight() {
             call::<ActLinear>(ActLinearArgs {
@@ -1907,9 +1822,9 @@ impl UngatedMlp {
                 weight,
                 activation: activation::RELU2,
                 transposed: true,
-                out,
+                out: &mut out,
             })?;
-            return Ok(self.down.over());
+            return Ok(Partial::new(out, self.down.over()));
         }
         let unbound = Tensor::unbound();
         let mut activated = Tensor::unbound();
@@ -1921,13 +1836,7 @@ impl UngatedMlp {
             out: &mut activated,
         })?;
         drop(up);
-        self.down.forward_into(&activated, out)
-    }
-
-    /// This rank's addend of `down(relu(up(x))²)`, a sum over the tensor axis.
-    pub fn forward(&self, x: &Tensor) -> Result<Partial> {
-        let mut out = Tensor::temporary(&[x.len(), self.down.features()], x.dtype());
-        let over = self.forward_into(x, &mut out)?;
+        let over = self.down.forward_into(&activated, &mut out)?;
         Ok(Partial::new(out, over))
     }
 }
