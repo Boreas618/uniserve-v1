@@ -18,11 +18,12 @@
 //! (an entry of its `server_config.egress`), the address frontends reach it at, and its page
 //! size.
 //!
-//! Dynamo's event plane (each worker's KV events and loads, which KV-aware routers subscribe
-//! to) is not published: its publishers listen for subscribers, which no package can.
-//! [`wire`] states its messages.
+//! A worker whose [`Settings::events`] states a port publishes on Dynamo's event plane: each
+//! data-parallel rank's KV events and load, which Dynamo's KV-aware router subscribes to
+//! ([`events`]).
 
 pub mod etcd;
+pub mod events;
 pub mod plane;
 pub mod wire;
 pub mod worker;
@@ -244,9 +245,13 @@ pub fn register() {
 }
 
 /// Registers the request plane and the deployment's Dynamo worker of `settings`, which keeps the
-/// deployment registered in Dynamo's discovery and applies its planner's decisions.
+/// deployment registered in Dynamo's discovery and applies its planner's decisions, and, when
+/// the settings state a port for it, the worker's event plane.
 pub fn register_with(settings: Settings) {
     register();
+    if settings.events.is_some() {
+        evoserve::register::probe("dynamo.events", events::EventPlane::new(settings.clone()));
+    }
     evoserve::register::controller(worker::CONTROLLER, Worker::new(settings));
 }
 

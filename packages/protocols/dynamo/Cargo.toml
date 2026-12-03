@@ -13,6 +13,7 @@ serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
 evoserve.workspace = true
+kv-events.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]

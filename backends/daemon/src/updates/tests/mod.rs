@@ -433,6 +433,9 @@ fn names(commands: &[command::Kind]) -> Vec<&'static str> {
             command::Kind::Sent(_) => "sent",
             command::Kind::Received(_) => "received",
             command::Kind::HungUp(_) => "hung_up",
+            command::Kind::Listened(_) => "listened",
+            command::Kind::Accepted(_) => "accepted",
+            command::Kind::Unlistened(_) => "unlistened",
         })
         .collect()
 }

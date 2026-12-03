@@ -1018,6 +1018,28 @@ pub fn connection_close(connection: u32) -> Result<()> {
     Proxy::<dyn ConnectionObject>::new(connection).close()
 }
 
+/// Listens on `address` (`<host>:<port>`) for inbound connections, on the leader daemon's node
+/// (its `Connections` OS backend), and returns the listener's handle. An engine of the
+/// deployment that listens on an address another of its engines holds shares that listener, as
+/// an epoch's engines do while one succeeds the other; the listener closes once no engine holds
+/// it.
+pub fn listen(address: &str) -> Result<u32> {
+    Proxy::<dyn ConnectionObject>::startup()?.listen(address)
+}
+
+/// Takes one connection waiting on the listener handle `listener`, without waiting: a
+/// connection handle, read, written and closed as a dialed one, or `None` when none waits. An
+/// error states the listener no longer serves (released, or lost to the daemon's exec), which a
+/// package answers by listening again.
+pub fn listener_accept(listener: u32) -> Result<Option<u32>> {
+    Proxy::<dyn ConnectionObject>::new(listener).accept()
+}
+
+/// Releases the listener handle `listener`.
+pub fn listener_close(listener: u32) -> Result<()> {
+    Proxy::<dyn ConnectionObject>::new(listener).close()
+}
+
 /// Reads a JSON snapshot of the series the deployment exports at `/metrics`, in the schema of
 /// the daemon's `stats` observation table.
 pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {

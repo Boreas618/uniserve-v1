@@ -19,6 +19,7 @@
 
 pub mod command;
 mod egress;
+pub(crate) mod inbound;
 pub(crate) mod listener;
 pub(crate) mod ready;
 pub(crate) mod shm;
@@ -238,8 +239,9 @@ struct LiveConnection {
     /// The listener that accepted it; [`CLIENT_LISTENER`] for a dialed connection, which
     /// `dialed` names.
     listener: ListenerId,
-    /// The address a package dialed, for an outbound connection: its received bytes are read by
-    /// the package ([`ConnectionManager::receive`]), never handed to a handler.
+    /// The peer's address, for a connection a package owns: one it dialed, or one a package's
+    /// listener accepted ([`inbound`]). Its received bytes are read by the package
+    /// ([`ConnectionManager::receive`]), never handed to a handler.
     dialed: Option<String>,
     /// The peer of a dialed connection closed its side: the connection stays open until the
     /// package read every byte received before the close.
@@ -728,8 +730,20 @@ impl ConnectionManager {
     /// socket once the machine accepted it ([`Output::Accepted`]): its `Accept` settles the take.
     pub(crate) fn register(
         self: &Arc<Self>,
+        take: Take,
+        stream: Either<TcpStream, UnixStream>,
+        shutdown: CancellationToken,
+    ) -> io::Result<ConnId> {
+        self.register_owned(take, stream, None, shutdown)
+    }
+
+    /// [`Self::register`] for a connection whose bytes `package`, the peer's address when a
+    /// package's listener took it, states the package reads; `None` hands them to the handlers.
+    fn register_owned(
+        self: &Arc<Self>,
         mut take: Take,
         stream: Either<TcpStream, UnixStream>,
+        package: Option<String>,
         shutdown: CancellationToken,
     ) -> io::Result<ConnId> {
         let Some(grant) = take.grant.take() else {
@@ -761,7 +775,7 @@ impl ConnectionManager {
             &mut state,
             id,
             listener_id,
-            None,
+            package,
             unix,
             fd,
             stream,

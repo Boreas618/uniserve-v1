@@ -440,6 +440,9 @@ impl Failure {
             | Kind::Send(_)
             | Kind::Receive(_)
             | Kind::Hangup(_)
+            | Kind::Listen(_)
+            | Kind::Accept(_)
+            | Kind::Unlisten(_)
             | Kind::PrepareFailed(_) => None,
         }
     }
