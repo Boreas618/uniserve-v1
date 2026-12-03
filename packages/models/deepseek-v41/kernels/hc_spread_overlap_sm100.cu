@@ -15,6 +15,7 @@
 #include <mutex>
 
 #include "overlap_launch.cuh"
+#include "evoserve_pdl.h"
 
 
 
@@ -467,6 +468,11 @@ extern "C" __global__ void __launch_bounds__(kMixThreads, 3) hc_mix_bt4_sm100(
     int64_t tokens,
     int64_t width,
     int64_t chunk) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(fn_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
+  EVOSERVE_PDL_CONSTANT(chunk);
   hc_mix_body<4, 3, 1, 2>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
@@ -477,6 +483,11 @@ extern "C" __global__ void __launch_bounds__(kMixThreads, 3) hc_mix_bt8_sm100(
     int64_t tokens,
     int64_t width,
     int64_t chunk) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(fn_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
+  EVOSERVE_PDL_CONSTANT(chunk);
   hc_mix_body<8, 3, 1, 1>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
@@ -489,6 +500,11 @@ extern "C" __global__ void __launch_bounds__(kMix16Threads, 1) hc_mix_bt16_sm100
     int64_t tokens,
     int64_t width,
     int64_t chunk) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(fn_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
+  EVOSERVE_PDL_CONSTANT(chunk);
   hc_mix_body<16, 4, kMix16TokenGroups, 2>(x_ptr, fn_ptr, partial_ptr, tokens, width, chunk);
 }
 
@@ -568,6 +584,9 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_sm100(
     int64_t iterations,
     float norm_eps,
     float eps) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(scale_ptr);
+  EVOSERVE_PDL_CONSTANT(base_ptr);
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
@@ -627,6 +646,9 @@ extern "C" __global__ void __launch_bounds__(256) hc_mix_weights_warp_sm100(
     int64_t iterations,
     float norm_eps,
     float eps) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(scale_ptr);
+  EVOSERVE_PDL_CONSTANT(base_ptr);
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;

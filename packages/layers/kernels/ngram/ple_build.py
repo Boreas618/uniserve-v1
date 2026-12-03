@@ -9,7 +9,6 @@ def compile(request):
         source=request.package / "ple.cu",
         standard="c++20",
     )
-    constant: tuple[str, ...] = ()
     if kernel_name == "evoserve_ngram_context":
         signature = {
             "ids": "*u32",
@@ -45,14 +44,6 @@ def compile(request):
             "eos": "i64",
             "sharded": "i32",
         }
-        constant = (
-            "multipliers",
-            "vocab_sizes",
-            "offsets",
-            "table",
-            "lut",
-            "weight_scale",
-        )
         warps = 4
     elif kernel_name in (
         "evoserve_ple_gate_pre_conv_bf16",
@@ -72,7 +63,6 @@ def compile(request):
             "hidden": "i32",
             "eps": "fp32",
         }
-        constant = ("norm_key", "norm_query", "norm_conv")
         warps = 8
     elif kernel_name in (
         "evoserve_ple_post_conv_add_bf16",
@@ -99,6 +89,5 @@ def compile(request):
             warps=warps,
             signature=signature,
             pdl=True,
-            constant=constant,
         ),
     )

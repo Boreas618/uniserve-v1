@@ -32,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
+#include "evoserve_pdl.h"
 
 #ifndef EVOSERVE_DTYPE
 #define EVOSERVE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
@@ -250,6 +251,9 @@ extern "C" __global__ void gdn_recurrent_kernel(
     int32_t per_token,
     int32_t recurrent_tokens,
     int32_t tokens) {
+  // The model parameters, which no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(a_log_ptr);
+  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
   const int v_tile = static_cast<int>(blockIdx.x);
   const int head = static_cast<int>(blockIdx.y);
   const int row = static_cast<int>(blockIdx.z);
@@ -756,6 +760,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     int32_t z_stride_i32,
     float norm_eps,
     int32_t sigmoid_gate) {
+  // The model parameters, which no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(a_log_ptr);
+  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
+  EVOSERVE_PDL_CONSTANT(norm_weight_ptr);
   if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128) {
     constexpr int kNormWarps = 8;
     constexpr int kKPerWarp = kKeyDim / kNormWarps;  // 16
@@ -1164,6 +1172,11 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
     int32_t z_stride_i32,
     float norm_eps,
     int32_t sigmoid_gate) {
+  // The model parameters, which no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(conv_weight_ptr);
+  EVOSERVE_PDL_CONSTANT(a_log_ptr);
+  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
+  EVOSERVE_PDL_CONSTANT(norm_weight_ptr);
   if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128 &&
                 (kClusterV == 1 || kClusterV == 2 || kClusterV == 4) &&
                 (!kSmemState ||
@@ -2292,6 +2305,11 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
     int32_t z_stride_i32,
     float norm_eps,
     int32_t sigmoid_gate) {
+  // The model parameters, which no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(conv_weight_ptr);
+  EVOSERVE_PDL_CONSTANT(a_log_ptr);
+  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
+  EVOSERVE_PDL_CONSTANT(norm_weight_ptr);
   if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128 &&
                 (kClusterV == 1 || kClusterV == 2 || kClusterV == 4)) {
     constexpr int kNormWarps = 8;
@@ -3409,6 +3427,11 @@ gdn_conv_recurrent_norm_khead_kernel(
     int32_t z_stride_i32,
     float norm_eps,
     int32_t sigmoid_gate) {
+  // The model parameters, which no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(conv_weight_ptr);
+  EVOSERVE_PDL_CONSTANT(a_log_ptr);
+  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
+  EVOSERVE_PDL_CONSTANT(norm_weight_ptr);
   if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128 &&
                 (kValueHeads / kKeyHeads) == 2 && EVOSERVE_STATE_DTYPE == 0) {
     constexpr int kNormWarps = 8;

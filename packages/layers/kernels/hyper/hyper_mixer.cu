@@ -32,6 +32,7 @@
 #include <exception>
 
 #include "hyper_mixer.h"
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -135,6 +136,9 @@ __global__ void __launch_bounds__(128, 3) evoserve_hyper_mixer_small_kernel(
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     float eps) {
+  // The norm and down weights, model parameters: read before the dependency wait.
+  EVOSERVE_PDL_CONSTANT(norm_w);
+  EVOSERVE_PDL_CONSTANT(down_w);
   constexpr int kNormTiles = kHidden / (128 * 4);  // 5
 
   auto grid = cooperative_groups::this_grid();
@@ -398,6 +402,9 @@ __global__ void __launch_bounds__(256, 2) evoserve_hyper_mixer_large_kernel(
     __nv_bfloat16* __restrict__ out,
     int32_t tokens,
     float eps) {
+  // The norm and down weights, model parameters: read before the dependency wait.
+  EVOSERVE_PDL_CONSTANT(norm_w);
+  EVOSERVE_PDL_CONSTANT(down_w);
   constexpr int kSplits = 8;
   constexpr int kPerCta = kWidth / kSplits;  // 1280 = 20 chunks of 64
   constexpr int kLowStride = kRank + 16;

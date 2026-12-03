@@ -143,14 +143,6 @@ def compile(request):
                     "sigmoid_gate": "i32",
                 }
             )
-    # The model parameters the kernel reads, which no kernel of a step writes:
-    # the decay's logarithm and the time step's bias, and the fused kernels'
-    # RMSNorm gain and convolution weight.
-    constant = ["a_log_ptr", "dt_bias_ptr"]
-    if fused_norm:
-        constant.append("norm_weight_ptr")
-    if fused_conv:
-        constant.append("conv_weight_ptr")
     # FP32 `gdn_conv_recurrent_norm_smem_kernel` places its 64 KiB state matrix
     # in dynamic shared memory (`shared = key_dim * value_dim * 4`) so the
     # launcher raises `MaxDynamicSharedMemory` once at cubin load.
@@ -169,7 +161,6 @@ def compile(request):
             signature=signature,
             shared=shared,
             pdl=True,
-            constant=constant,
             num_ctas=cluster,
         ),
     )

@@ -13,6 +13,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -61,6 +62,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_rms_norm_bf16(
     int32_t columns,
     float eps,
     int32_t centred) {
+    // The gain, a model parameter no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(w);
     const int64_t row = static_cast<int64_t>(blockIdx.x);
     if (row >= rows) {
         return;
@@ -259,6 +262,15 @@ __device__ __forceinline__ void gated_residual_norm_impl(
         }
     }
 
+    // The gains and gates, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(next_weight);
+    if constexpr (kBranch) {
+        EVOSERVE_PDL_CONSTANT(post_weight);
+        EVOSERVE_PDL_CONSTANT(gate);
+    }
+    if constexpr (kShared) {
+        EVOSERVE_PDL_CONSTANT(shared_weight);
+    }
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -387,6 +399,15 @@ __device__ __forceinline__ void gated_residual_norm_chunked_impl(
         }
     }
 
+    // The gains and gates, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(next_weight);
+    if constexpr (kBranch) {
+        EVOSERVE_PDL_CONSTANT(post_weight);
+        EVOSERVE_PDL_CONSTANT(gate);
+    }
+    if constexpr (kShared) {
+        EVOSERVE_PDL_CONSTANT(shared_weight);
+    }
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

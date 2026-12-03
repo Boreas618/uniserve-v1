@@ -47,6 +47,7 @@
 #include <exception>
 
 #include "all_reduce_add_rms_norm.h"
+#include "evoserve_pdl.h"
 
 // GPU-wide + NVSwitch single-packet barrier.
 // Every CTA calls once its prior writes are complete; the final arriving CTA on
@@ -335,6 +336,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
     int32_t centred,
     int32_t arrival_stride,
     int32_t skip_publish) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -618,6 +621,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     int32_t centred,
     int32_t arrival_stride,
     int32_t skip_publish) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -1012,6 +1017,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     int32_t centred,
     int32_t arrival_stride,
     int32_t skip_publish) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -1333,6 +1340,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
     float eps,
     int32_t centred,
     int32_t arrival_stride) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1549,6 +1558,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
     float eps,
     int32_t centred,
     int32_t arrival_stride) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1685,6 +1696,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     int64_t hidden,
     float eps,
     int32_t centred) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1835,6 +1848,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     int64_t hidden,
     float eps,
     int32_t centred) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -2096,6 +2111,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_lamp
     int32_t centred,
     int32_t arrival_stride,
     int32_t skip_publish) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -2401,6 +2418,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
     float eps,
     int32_t centred,
     int32_t act) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int32_t bid = static_cast<int32_t>(blockIdx.x);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t row_u4 = static_cast<int32_t>(hidden >> 3);
@@ -2757,6 +2776,8 @@ __global__ void __launch_bounds__(kBlockThreads, 1) evoserve_ar_add_rms_norm_bt_
     int32_t centred,
     int32_t split_shift,
     int32_t chunk_shift) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int kRankShift = (NRanks == 2) ? 1 : (NRanks == 4) ? 2 : 3;
     constexpr int64_t kBtInLaneU4 = (kArnBtInBytes / NRanks) >> 4;
     constexpr int kWarps = kBlockThreads / 32;

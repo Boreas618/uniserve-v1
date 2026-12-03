@@ -35,6 +35,5 @@ def compile(request):
             },
             shared=0,
             pdl=True,
-            constant=(),
         ),
     )

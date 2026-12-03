@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "evoserve_pdl.h"
 
 #ifndef EVOSERVE_ROPE_MODE
 #define EVOSERVE_ROPE_MODE -1
@@ -329,6 +330,9 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
     int32_t slot_idx,
     int32_t head_idx,
     int32_t lane) {
+    // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(q_weight);
+    EVOSERVE_PDL_CONSTANT(k_weight);
     const int32_t col_base = lane << 3;
     const int32_t pair_lanes = pairs >> 3;
     const bool is_rot = lane < 2 * pair_lanes;
@@ -801,6 +805,9 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
     int32_t slot_idx,
     int32_t head_idx,
     int32_t lane) {
+    // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(q_weight);
+    EVOSERVE_PDL_CONSTANT(k_weight);
     const int32_t col_base = lane << 2;
     const bool is_q = head_idx < q_heads;
     const bool is_centred = resolve_centred(centred);
@@ -1134,6 +1141,9 @@ __device__ __forceinline__ void rope_kv_stage_128_v16_warp(
     int32_t head_idx,
     int32_t lane,
     int32_t half_in_warp) {
+    // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(q_weight);
+    EVOSERVE_PDL_CONSTANT(k_weight);
     const int32_t col_base = lane << 3;
     const bool is_q = head_idx < q_heads;
     const bool is_centred = resolve_centred(centred);
@@ -1405,6 +1415,8 @@ __device__ __forceinline__ void rope_kv_write_multi_128_warp(
     float eps,
     int32_t slot_idx,
     int32_t lane) {
+    // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(k_weights);
     const int32_t col_base = lane << 2;
     const bool is_centred = resolve_centred(centred);
 
@@ -1553,6 +1565,8 @@ __device__ __forceinline__ void rope_kv_write_multi_128_v16_warp(
     int32_t slot_idx,
     int32_t lane,
     int32_t half_in_warp) {
+    // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(k_weights);
     const int32_t col_base = lane << 3;
     const bool is_centred = resolve_centred(centred);
 
@@ -1952,6 +1966,9 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_bf16(
     int32_t span,
     int32_t centred,
     float eps) {
+    // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(q_weight);
+    EVOSERVE_PDL_CONSTANT(k_weight);
     (void)kv_heads;
     __shared__ float s_norm[512];
 
