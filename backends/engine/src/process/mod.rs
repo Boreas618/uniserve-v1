@@ -2710,6 +2710,20 @@ impl MainProcess {
         }
     }
 
+    /// States the GPU's ledger beside the driver's use on each device of the engine
+    /// (`WeightBinding::state_ledger`) once the update that `ended` names has: on the operations
+    /// thread, behind every job of the update and the cache's growth back into its room.
+    fn state_ledger(&mut self, ended: String) {
+        let Some(engine) = self.engine.as_ref() else {
+            return;
+        };
+        let binding = Arc::clone(&engine.binding);
+        self.serial(Box::new(move || {
+            binding.state_ledger(&ended);
+            Completed::Noop
+        }));
+    }
+
     /// Queues `job` on the operations thread, after every job queued before it.
     fn serial(&mut self, job: Job) {
         if self.operations.send(job).is_err() {
@@ -2985,6 +2999,9 @@ impl MainProcess {
         self.lifecycle = Lifecycle::Serving;
         self.announce(true);
         self.report(lifecycle::serving(self.launch.engine, self.generation));
+        // An epoch update ends for this engine once it serves; its predecessor's release follows
+        // on the daemon's side, which the next update's line counts.
+        self.state_ledger(format!("the start of engine {}", self.launch.engine));
         self.release();
         self.grow_kept();
 
@@ -3693,6 +3710,7 @@ impl MainProcess {
             Completed::Noop
         }));
         self.grow_after_update();
+        self.state_ledger(format!("the discard of generation {generation}"));
     }
 
     /// `Switch`: the prepared generation's schedule serves from one batch boundary of every
@@ -3937,6 +3955,7 @@ impl MainProcess {
             sandbox.commit(generation, self.options.clone());
         }
         self.grow_after_update();
+        self.state_ledger(format!("the commit of generation {generation}"));
         self.report(lifecycle::committed());
     }
 
@@ -4051,6 +4070,7 @@ impl MainProcess {
         // bounds.
         self.announce(true);
         self.grow_after_update();
+        self.state_ledger(format!("the rollback of generation {left} to {kept}"));
         self.report(lifecycle::tagged(lifecycle::rolled_back(reason), update));
     }
 
