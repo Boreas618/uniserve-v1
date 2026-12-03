@@ -12,10 +12,6 @@ use storage::runtime::{self, OwnerId};
 use super::Loading;
 use super::super::Scheduler;
 
-/// The low watermark of a shortage's relief: the blocks of each appended context a running request
-/// takes beyond its next step, which the relief frees ahead for it.
-const LOW_WATERMARK: usize = 1;
-
 /// The fewest unheld blocks a shortage's relief lends the schedule's `preempt`.
 const RELIEF_WINDOW: usize = 64;
 
@@ -554,9 +550,8 @@ impl Scheduler {
         lack
     }
 
-    /// The bytes per arena one step of group `index` may place: per class, the blocks of the step's
-    /// tokens and [`LOW_WATERMARK`] blocks per running request of an appended context, and a
-    /// checkpoint page per running request of an overwritten one.
+    /// The bytes per arena one step of group `index` may place: per context, the blocks of its
+    /// class one step may place ([`Scheduler::step_blocks`]).
     fn step_reserve(&self, index: usize) -> HashMap<u32, u64> {
         let mut reserve: HashMap<u32, u64> = HashMap::new();
         for &class in &self.contexts {
@@ -569,23 +564,82 @@ impl Scheduler {
         reserve
     }
 
-    /// The blocks of context class `class` one step of group `index` may place: the blocks of
-    /// the step's tokens and [`LOW_WATERMARK`] blocks per running request of an appended class,
-    /// a checkpoint page per running request of an overwritten one.
+    /// The blocks of context class `class` one step of group `index` may place
+    /// ([`Scheduler::steps_blocks`] of one step).
     pub(super) fn step_blocks(&self, index: usize, class: u8) -> usize {
-        let block = self.block_size.max(1);
-        let running = self
-            .groups
-            .get(index)
-            .map_or(0, |group| usize::try_from(group.held).unwrap_or(usize::MAX));
-        let tokens = usize::try_from(self.budget.tokens).unwrap_or(usize::MAX);
+        self.steps_blocks(index, class, 1)
+    }
+
+    /// The blocks of context class `class` the next `steps` steps of group `index` may place,
+    /// from the positions they may compute ([`Scheduler::steps_bounds`]).
+    ///
+    /// A request whose `t` positions over the steps start inside a block places at most
+    /// `ceil(t / block)` blocks of an appended class, at most one more than `t / block`; summed
+    /// over the requests, the steps place at most `ceil(tokens / block)` blocks and one per
+    /// request. A request places at most one page of an overwritten class per step (the
+    /// checkpoint it writes, or its live page on its first step).
+    pub(super) fn steps_blocks(&self, index: usize, class: u8, steps: usize) -> usize {
+        let (tokens, requests) = self.steps_bounds(index, steps);
         if self.overwritten.contains(&class) {
-            running
+            requests.saturating_mul(steps)
         } else {
             tokens
-                .div_ceil(block)
-                .saturating_add(LOW_WATERMARK.saturating_mul(running))
+                .div_ceil(self.block_size.max(1))
+                .saturating_add(requests)
         }
+    }
+
+    /// The most positions and requests the next `steps` steps of group `index` may compute.
+    ///
+    /// Each request that may join them (one the group runs, one waiting for a slot, one
+    /// preempted and waiting to resume) computes at most what is left of its prompt (a resumed
+    /// request's whole record), a chunk (`Budget::chunk`) per step, and a decode's token and
+    /// drafts per step. Every step computes at most the step's tokens (`Budget::tokens`) of at
+    /// most its calls (`Budget::calls`). A waiting request may start on any group, so each group
+    /// counts it.
+    fn steps_bounds(&self, index: usize, steps: usize) -> (usize, usize) {
+        let chunk = usize::try_from(self.budget.chunk).unwrap_or(usize::MAX);
+        let width = 1 + self.config.draft_tokens;
+        let prefill = chunk.saturating_mul(steps);
+        let decode = width.saturating_mul(steps);
+        // The positions a request computes over the steps: what is left of its prompt, at most
+        // the chunks of the steps, and a decode's positions in every step.
+        let positions = |prompt: usize, computed: usize| {
+            prompt
+                .saturating_sub(computed)
+                .min(prefill)
+                .saturating_add(decode)
+        };
+
+        let running = self
+            .homes
+            .iter()
+            .filter(|&(_, &home)| home == index)
+            .filter_map(|(request, _)| self.serving.view(request.0))
+            .map(|view| positions(view.prompt, view.computed));
+        let waiting = self
+            .waiting
+            .iter()
+            .filter_map(|request| self.cache.get(request))
+            .map(|entry| positions(entry.prompt.len(), 0));
+        let resuming = self
+            .preempted
+            .iter()
+            .filter_map(|request| self.serving.view(request.0))
+            .map(|view| positions(view.prompt, 0));
+
+        let (tokens, requests) = running
+            .chain(waiting)
+            .chain(resuming)
+            .fold((0usize, 0usize), |(tokens, requests), positions| {
+                (tokens.saturating_add(positions), requests + 1)
+            });
+        let budget = usize::try_from(self.budget.tokens).unwrap_or(usize::MAX);
+        let calls = self.budget.calls;
+        (
+            tokens.min(budget.saturating_mul(steps)),
+            requests.min(calls.saturating_mul(steps)),
+        )
     }
 
     /// `bytes` per arena, `count` times.
@@ -785,14 +839,17 @@ impl Scheduler {
 
     /// Whether room may still return to the scheduler's arenas: a batch is in flight, behind
     /// which the pages a release gave up retire; the pool owes a response, a release's or a
-    /// placement's among them; or blocks the pool kept wait to be evicted again
-    /// ([`Scheduler::kept`]). Each ends: the batches return, the pool answers, the kept blocks'
-    /// releases retire.
+    /// placement's among them; an eviction was granted and has not reached the pool, as the
+    /// page reserve's wait behind the releases being stamped (`Pair::evicting`); or blocks the
+    /// pool kept wait to be evicted again ([`Scheduler::kept`]). Each ends: the batches return,
+    /// the pool answers, the evictions are written, the kept blocks' releases retire.
     fn returning(&self) -> bool {
         self.groups
             .iter()
             .any(|group| group.in_flight > 0 || !group.queued.is_empty())
             || self.pair.owes()
+            || self.pair.evicting()
+            || !self.pending_evicts.is_empty()
             || !self.kept.is_empty()
     }
 
