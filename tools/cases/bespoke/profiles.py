@@ -5,7 +5,7 @@ The protocol is artifacts/cases/bespoke/protocol.md. `python3 profiles.py
 - Engine (a): Qwen3.6-35B-A3B suites (`evoserve-qwen-{tp1,mtp,tp4ep,tp1-module,
   mtp-module}` each at r4/r16/inf) plus extra-feature agreement points
   (`evoserve-qwen-f16`, `evoserve-qwen-chunked-delta`);
-- Engine (b): MiniMax-H3 W1 (`evoserve-h3-w1`) and FastH3 5/10/15 s
+- Engine (b): MiniMax-H3 t2va-5s (`evoserve-h3-t2va-5s`) and FastH3 5/10/15 s
   (`evoserve-fasth3-{5s,10s,15s}` + suite `evoserve-fasth3`);
 - Engine (c): DeepSeek-V4.1-Flash TP4 (`evoserve-dsv41-tp4-{r4,r16,inf}` +
   suite `evoserve-dsv41-tp4`, `evoserve-dsv41-tp4-c16`,
@@ -33,7 +33,7 @@ FIXED_512 = str(CASES_ARTIFACTS / "prompts/fixed-512.jsonl")
 SHAREGPT_512 = str(CASES_ARTIFACTS / "prompts/sharegpt-512.jsonl")
 
 VIDEO_POINTS = {
-    "sglang-h3-w1": "minimax-h3-ulysses4",
+    "sglang-h3-t2va-5s": "minimax-h3-ulysses4",
     "sglang-fasth3-5s": "fasth3-ulysses4",
     "sglang-fasth3-10s": "fasth3-ulysses4",
     "sglang-fasth3-15s": "fasth3-ulysses4",
