@@ -15,7 +15,7 @@
 (* A handoff between replicas is a lend of one owner's blocks and an       *)
 (* import of them into another owner's, of this pool or of another host's. *)
 (*                                                                         *)
-(* Each rule R1 to R11 of §9 is one guard, in force when its name is in    *)
+(* Each rule R1 to R11 is one guard, in force when its name is in          *)
 (* `Rules`; a configuration that leaves one out is that rule's mutation.   *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets

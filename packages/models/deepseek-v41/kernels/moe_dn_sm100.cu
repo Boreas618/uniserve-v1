@@ -768,7 +768,8 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
 
   if (warp == 4) {
     // Pure 1-thread `elect_one()` hardware TMA engine: zero `LDS`/`STS`, zero warp sync, zero
-    // `MEMBAR.ALL.CTA` on the normal hot path (identical discipline to `expert_up` `S2C3`).
+    // `MEMBAR.ALL.CTA` on the normal hot path (identical discipline to the packed `expert_up`,
+    // 2 stages at 3 CTAs/SM).
     if (elect_one()) {
       const uint64_t evict_norm = l2_evict_normal();
       int stage = 0;

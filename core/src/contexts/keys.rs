@@ -1,4 +1,4 @@
-//! R5: the SHA-256 chain keys of the context layer's shared blocks.
+//! The SHA-256 chain keys of the context layer's shared blocks.
 //!
 //! A request's record is chained block by block: `chain[0]` is the root of the request's
 //! isolation key (its salt: an adapter's identity, a client's cache salt) and `chain[k]` is
