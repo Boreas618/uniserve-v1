@@ -8,9 +8,10 @@
 - `kernel-slice`, `kernel-run`: 2 and 20 kernel cycles.
 
 Paths come from the environment at run time (`run_point.sh` sets them):
-`E3_WORK` holds the packages (`packages.py`) and the deployment's caches,
-`E3_STATE` is the point's fresh state directory, `E3_PROMPTS` the prompt rows.
-The profile's root is the repository, where the binaries and `cycle.py` lie.
+`UPDATES_WORK` holds the packages (`packages.py`) and the deployment's caches,
+`UPDATES_STATE` is the point's fresh state directory, `UPDATES_PROMPTS` the
+prompt rows. The profile's root is the repository, where the binaries and
+`cycle.py` lie.
 """
 
 from __future__ import annotations
@@ -20,8 +21,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 
-WORK = "${E3_WORK}"
-PROMPTS = "${E3_PROMPTS}"
+WORK = "${UPDATES_WORK}"
+PROMPTS = "${UPDATES_PROMPTS}"
 EVOSERVE = "target/release/evoserve"
 PORT = 18797
 
@@ -62,7 +63,7 @@ def server(name: str, package: str) -> list[str]:
         'HF_HUB_CACHE = "${HF_HUB_CACHE}"',
         'HF_HUB_OFFLINE = "1"',
         f'XDG_CACHE_HOME = "{WORK}/cache"',
-        'XDG_STATE_HOME = "${E3_STATE}"',
+        'XDG_STATE_HOME = "${UPDATES_STATE}"',
         'MAX_JOBS = "8"',
         'CARGO_BUILD_JOBS = "16"',
         "",
@@ -108,7 +109,7 @@ def point(
         'output_throughput = "higher"',
         "",
         f"[benchmarks.{name}.provenance]",
-        'experiment = "E3 hot updates"',
+        'experiment = "hot updates"',
         'protocol = "tools/cases/updates/protocol.md"',
         "",
     ]

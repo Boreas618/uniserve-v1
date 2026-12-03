@@ -28,7 +28,7 @@ directory:
   on the same server and to the plan's first cell's;
 - performance: one short fixed workload, a closed loop of 16 streams of 1024
   prompt tokens (the fixed rows of the ownership checks' cost measurement,
-  ``artifacts/ownership/e2/prompts/fixed-1024-1024.jsonl``) and 1024 greedy
+  ``artifacts/ownership/cost/prompts/fixed-1024-1024.jsonl``) and 1024 greedy
   output tokens with ``ignore_eos``, in three repetitions over distinct rows:
   output throughput per repetition, and TTFT, TPOT and ITL percentiles over
   all of them;
@@ -166,7 +166,7 @@ SERVED = "live"
 #: The fixed rows of the ownership checks' cost measurement, 1024 prompt
 #: tokens each, in the artifacts directory (``--artifacts``: it is git-ignored,
 #: so a worktree may hold none of its own).
-WORKLOAD_ROWS = "ownership/e2/prompts/fixed-1024-1024.jsonl"
+WORKLOAD_ROWS = "ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 #: The correctness prompts, their greedy length and the ranked tokens kept at
 #: each position.

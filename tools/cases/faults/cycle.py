@@ -8,13 +8,13 @@ its first call (packages.py); the change must converge with effect
 holds for `--hold-s` seconds, during which the plugin faults and the base
 falls back to the implementation it covered, and ends.
 
-It records when the command was spawned and each line it printed, stamped as
-it arrived (the host's `CLOCK_REALTIME`, nanoseconds), and the revision the
-command printed; the fault's instant and the fallback are read from the
-deployment's log afterwards (report.py). It prints one line,
-`E5-CYCLE <json>`, which the harness keeps in `timeline.json` with the change,
-and exits 0 when the change converged as a program, 1 otherwise (the harness
-then stops issuing the cycles that follow).
+It records when the command was spawned and each line it printed, stamped as it
+arrived (the host's `CLOCK_REALTIME`, nanoseconds), and the revision the command
+printed; the fault's instant and the fallback are read from the deployment's log
+afterwards (report.py). It prints one line, `FAULT-CYCLE <json>`, which the
+harness keeps in `timeline.json` with the change, and exits 0 when the change
+converged as a program, 1 otherwise (the harness then stops issuing the cycles
+that follow).
 """
 
 from __future__ import annotations
@@ -91,7 +91,7 @@ def main() -> None:
     if converged:
         time.sleep(args.hold_s)
     result = {**applied, "held_until": time.time_ns(), "converged": converged}
-    print("E5-CYCLE " + json.dumps(result), flush=True)
+    print("FAULT-CYCLE " + json.dumps(result), flush=True)
     sys.exit(0 if converged else 1)
 
 
