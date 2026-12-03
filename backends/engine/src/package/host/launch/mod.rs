@@ -33,6 +33,14 @@ use super::{
 /// (`TensorHost::tensor_normal`).
 const NOISE_THREADS: usize = 16;
 
+/// The name of every constant a package copies from the host into device storage while it opens
+/// (`TensorHost::copy`). A constant's key states its element type, its extents and the digest of
+/// its bytes ([`nn::Provenance`]), which identify its values; the handle the package copied into
+/// is the process's allocation order, which another parallel layout or model build shifts, so a
+/// name by it would make one constant a different weight in each of them and keep an epoch of
+/// another layout from mapping or copying it.
+const OPEN_CONSTANT: &str = "open.const";
+
 pub(super) fn axis_of(code: u32) -> Result<Axis, String> {
     Axis::of(code).ok_or_else(|| format!("no mesh axis has the code {code}"))
 }
@@ -596,7 +604,7 @@ impl TensorHost {
                     let published = self
                         .loader()?
                         .constant(
-                            &format!("open.const.{to}"),
+                            OPEN_CONSTANT,
                             to_dtype,
                             typed.shape(),
                             &bytes,
@@ -714,7 +722,7 @@ impl TensorHost {
             let bytes = read_bytes_of(&typed)?;
             let published = loader
                 .constant(
-                    &format!("open.const.{to}"),
+                    OPEN_CONSTANT,
                     element,
                     typed.shape(),
                     &bytes,

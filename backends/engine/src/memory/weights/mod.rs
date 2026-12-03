@@ -173,7 +173,8 @@ struct State {
     from_store: usize,
     /// How many weights this rank published.
     published: usize,
-    /// The bytes of the weights it published from its load's reads ([`WeightStore::publish`]).
+    /// The bytes of the weights it published from its load's checkpoint reads
+    /// ([`WeightStore::publish`]); a computed weight's bytes are not among them.
     checkpoint_bytes: u64,
     /// The bytes of the weights the Storage Server derived on its GPU for it from copies of
     /// weights the host's GPUs retain ([`super::derive`]).
@@ -1952,8 +1953,11 @@ impl RetainedWeights for WeightStore {
     }
 
     fn publish(&self, key: &WeightKey, shape: &Shape, bytes: &[u8]) -> nn::Result<Tensor> {
-        // The bytes a load publishes are the ones it read and converted from the checkpoint.
-        lock(&self.state).checkpoint_bytes += bytes.len() as u64;
+        // The bytes a load publishes are the ones it read and converted from the checkpoint,
+        // except a computed weight's (one with a provenance), which no checkpoint read gave.
+        if key.provenance.is_none() {
+            lock(&self.state).checkpoint_bytes += bytes.len() as u64;
+        }
         if let Some(layers) = self.offloaded(key) {
             let tensor = layers
                 .publish(key, shape, bytes)

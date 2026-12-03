@@ -19,7 +19,9 @@
 //!   the gather completed;
 //! - missing: a region no source holds (absent) or one no copy path the host's transfer
 //!   calibration states reaches (unreachable): the load reads the weight from the checkpoint,
-//!   as it would without a source, and the rank states how many and how many bytes.
+//!   as it would without a source, or computes a computed weight again (one the model computes
+//!   at its open, which an epoch of another layout may not have computed), and the rank states
+//!   how many and how many bytes, naming each weight it reads.
 //!
 //! Nothing else falls back to the checkpoint: a derivation the server refuses, or a conversion
 //! that fails, fails the rank's load with its first error.
@@ -186,12 +188,35 @@ pub(crate) fn derive(
             .map(|(.., storage)| storage.layout.bytes)
             .sum()
     };
-    if !absent.is_empty() {
+    // A computed weight (one with a provenance) no epoch holds is computed again by the load,
+    // which reads no checkpoint byte for it; a weight of checkpoint regions is read, and the
+    // rank names each.
+    let (computed, read): (BTreeSet<u32>, BTreeSet<u32>) =
+        absent.iter().copied().partition(|storage| {
+            targets
+                .get(*storage as usize)
+                .is_some_and(|(key, ..)| key.provenance.is_some())
+        });
+    if !read.is_empty() {
+        let names: Vec<String> = read
+            .iter()
+            .filter_map(|storage| targets.get(*storage as usize))
+            .map(|(key, ..)| key.tensors.join("+"))
+            .collect();
         tracing::info!(
             device = %store.device(),
-            weights = absent.len(),
-            bytes = bytes(&absent),
+            weights = read.len(),
+            bytes = bytes(&read),
+            names = %names.join(", "),
             "weights no epoch of the host holds are read from the checkpoint"
+        );
+    }
+    if !computed.is_empty() {
+        tracing::info!(
+            device = %store.device(),
+            weights = computed.len(),
+            bytes = bytes(&computed),
+            "computed weights no epoch of the host holds are computed again"
         );
     }
     if !unreachable.is_empty() {
