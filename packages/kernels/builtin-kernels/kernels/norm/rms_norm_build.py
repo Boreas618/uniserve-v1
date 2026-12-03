@@ -1,4 +1,4 @@
-"""Build module for vectorized single-CTA-per-row Blackwell PDL BF16 row-norm kernels."""
+"""Build module for the Blackwell PDL BF16 row-norm kernels, one CTA a row."""
 
 from evoserve_compile import cuda
 
