@@ -172,7 +172,7 @@ HAZARDS: tuple[Hazard, ...] = (
         "QuotaBound",
         (
             mutation(
-                "tensors.rs",
+                "tensors/puts.rs",
                 """                    let held = match rec.state {
                         StorageState::Allocated(StorageHolder::Proc(q)) => q == p,""",
                 """                    let held = match rec.state {

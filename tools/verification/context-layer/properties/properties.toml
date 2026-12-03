@@ -118,7 +118,7 @@ states = "A request's record grows by committed tokens only, each the token the 
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "RecordedSafe"
-verus = "core/src/contexts/ops_*.rs::lemma_*_preserves"
+verus = "core/src/contexts/{ops_*.rs,ops_commit/preservation.rs}::lemma_*_preserves"
 
 [[property]]
 id = "C12"
@@ -184,7 +184,7 @@ states = "A commit of a request of `NoWrite` publishes nothing: its group gains 
 status = "proved"
 proof = "proof/ContextStep.tla"
 theorem = "WriteAroundSafe"
-verus = "core/src/contexts/ops_commit.rs::lemma_commit_writes_around"
+verus = "core/src/contexts/ops_commit/preservation.rs::lemma_commit_writes_around"
 
 [[property]]
 id = "C18"
