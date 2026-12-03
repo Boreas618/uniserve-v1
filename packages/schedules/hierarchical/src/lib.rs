@@ -461,7 +461,7 @@ mod tests {
             let views = (0..6)
                 .map(|id| Request::new(RequestId(id), None))
                 .collect::<Vec<_>>();
-            let divided = divide(brand.lend(views), 2, |request| match request.id().0 % 3 {
+            let divided = divide(brand.lease(views), 2, |request| match request.id().0 % 3 {
                 2 => None,
                 part => Some(part as usize),
             });

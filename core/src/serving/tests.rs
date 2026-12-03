@@ -118,7 +118,7 @@ fn every<'s>(
 
 fn decide(s: &mut Serving, tokens: &[(RequestId, u32)]) -> Vec<Output> {
     let tokens: BTreeMap<RequestId, u32> = tokens.iter().copied().collect();
-    s.decide(|requests, groups| every(&tokens)(requests, groups));
+    s.dispatch(|requests, groups| every(&tokens)(requests, groups));
     settled(s)
 }
 
@@ -997,7 +997,7 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
 /// An answer that computes `tokens` of each listed request on group `group`, and the outputs it
 /// gives.
 fn decide_on(s: &mut Serving, group: GroupId, tokens: &[(RequestId, u32)]) -> Vec<Output> {
-    s.decide(|requests, groups| {
+    s.dispatch(|requests, groups| {
         let (pick, _) = groups
             .split()
             .into_iter()
@@ -1225,7 +1225,7 @@ fn a_request_moves_to_another_group_between_steps() {
 
     // The next step runs on group 1; an answer placing it on group 0 is refused.
     let _ = answer_next(&mut s, question, 1);
-    s.decide(|requests, groups| {
+    s.dispatch(|requests, groups| {
         let (group, _) = groups
             .split()
             .into_iter()
@@ -1242,7 +1242,7 @@ fn a_request_moves_to_another_group_between_steps() {
         o,
         Output::Fault(_)
     )));
-    s.decide(|requests, groups| {
+    s.dispatch(|requests, groups| {
         let (group, _) = groups
             .split()
             .into_iter()
@@ -2354,7 +2354,7 @@ fn a_deferred_row_launches_the_rest_and_rejoins_the_next_decision_once_placed() 
     // The next decision launches the row set aside before the schedule is asked, which then
     // finds request 2 in flight, no candidate of its decision.
     let mut lent: Vec<RequestId> = Vec::new();
-    s.decide(|requests, _| {
+    s.dispatch(|requests, _| {
         lent = requests.split().into_iter().map(|(_, id)| id).collect();
         Vec::new()
     });

@@ -258,7 +258,7 @@ pub fn stated_request(request: &Request, session: &str, of: &dyn Fn(ClientId) ->
                 .collect();
             format!("grow g={session}.g{} os={}", group.0, owners.join(","))
         }
-        Request::Answer { question, .. } => format!("answer q={question}"),
+        Request::Reply { question, .. } => format!("answer q={question}"),
         Request::Moved { id, ok, .. } => format!("moved m={id} ok={ok}"),
         Request::Instance => "instance".into(),
         Request::Lease { arena } => format!("lease a={arena}"),

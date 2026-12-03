@@ -303,7 +303,7 @@ pub trait Answer<'s>: Sized {
 // NAME-PENDING: `position`.
 /// The position `pick` names in the decision of `brand`, as it crosses the boundary.
 pub fn position<'s, T>(brand: &Brand<'s>, pick: Pick<'s, T>) -> u32 {
-    u32::try_from(brand.index(pick)).unwrap_or(u32::MAX)
+    u32::try_from(brand.integer(pick)).unwrap_or(u32::MAX)
 }
 
 // NAME-PENDING: `picked`.

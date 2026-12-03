@@ -392,12 +392,13 @@ pub enum Output {
         /// Every block the kept positions newly filled and every snapshot taken, under its key
         /// (`(context, index, key)`): the buffer pool commits the request's own pages there
         /// under the key. A block or snapshot whose key the group did not know is the layer's
-        /// shared block from now on; the pool makes its pages read-only shared ones (`V1`). One
-        /// whose key the group knows already is a duplicate: the pool keeps whichever copy it
-        /// still holds under the key, publishing the request's own when it holds none (another
-        /// session evicted it), else leaving the request's pages private. A duplicate block
-        /// stays the request's own cell until the request ends or its window passes it; a
-        /// duplicate snapshot's cell names the group's block, whose content it holds.
+        /// shared block from now on; the pool makes its pages read-only shared ones (the
+        /// read-only mapping assumption). One whose key the group knows already is a duplicate:
+        /// the pool keeps whichever copy it still holds under the key, publishing the request's
+        /// own when it holds none (another session evicted it), else leaving the request's pages
+        /// private. A duplicate block stays the request's own cell until the request ends or its
+        /// window passes it; a duplicate snapshot's cell names the group's block, whose content
+        /// it holds.
         published: Vec<(usize, usize, BlockKey)>,
         /// Cells the request no longer holds (`(context, index)`).
         released: Vec<(usize, usize)>,

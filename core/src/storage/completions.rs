@@ -234,7 +234,7 @@ impl Completion {
         requires
             matches!(
                 *self,
-                Self::Ask {.. } | Self::Place {.. } | Self::Move {.. } | Self::Freed {.. } | Self::Shortage {.. }
+                Self::Upcall {.. } | Self::Place {.. } | Self::Move {.. } | Self::Freed {.. } | Self::Shortage {.. }
                     | Self::Returned {.. }
             ),
         ensures
@@ -244,7 +244,7 @@ impl Completion {
         push_u64_le(record, id.0);
         let ghost base = record@;
         match self {
-            Self::Ask { question, migrate, demands, held } => {
+            Self::Upcall { question, migrate, demands, held } => {
                 record.push(22);
                 push_u64_le(record, *question);
                 record.push(if *migrate { 1 } else { 0 });
@@ -318,7 +318,7 @@ impl Completion {
             | Self::Listing {.. }
             | Self::Resized {.. }
             | Self::Replicated {.. } => self.encode_part_c(id, record),
-            Self::Ask {.. }
+            Self::Upcall {.. }
             | Self::Place {.. }
             | Self::Move {.. }
             | Self::Freed {.. }
@@ -589,7 +589,7 @@ impl Completion {
         let held = reader.held()?;
         let ghost r4 = reader.rem();
         let ghost b4 = b3 + spec_encode_held(held);
-        let comp = Self::Ask { question, migrate, demands, held };
+        let comp = Self::Upcall { question, migrate, demands, held };
         proof {
             lemma_seq_step(b3, spec_encode_held(held), r4, r3);
             assert(b0 + r0 == b4 + r4);

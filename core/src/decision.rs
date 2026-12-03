@@ -28,7 +28,7 @@
 //! The [`Brand`] value itself is the right to lend in its decision. The scope hands it to the
 //! code that opened the decision and to no one else: it is neither `Copy` nor `Clone`, and no
 //! candidate or pick gives it out. Only that code makes [`Candidates`] of the decision
-//! ([`Brand::lend`]) and reads back which candidate a pick names ([`Brand::index`]). The core
+//! ([`Brand::lease`]) and reads back which candidate a pick names ([`Brand::integer`]). The core
 //! opens the decisions about its own state and keeps their brands; a package's instance opens a
 //! decision of its own for the views a decision lent it across the module boundary, so that the
 //! implementation it calls is given candidates and returns picks of the same types.
@@ -57,7 +57,7 @@
 //!
 //! let mut kept = Vec::new();
 //! Brand::new(|brand| {
-//!     let candidates = brand.lend(vec!["a", "b"]);
+//!     let candidates = brand.lease(vec!["a", "b"]);
 //!     kept.extend(candidates.split());
 //! });
 //! ```
@@ -99,7 +99,7 @@
 //! use evoserve_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
-//!     let (pick, _) = brand.lend(vec![7_u64]).split().remove(0);
+//!     let (pick, _) = brand.lease(vec![7_u64]).split().remove(0);
 //!     let copy = pick.clone();
 //! });
 //! ```
@@ -110,7 +110,7 @@
 //! use evoserve_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
-//!     let (pick, _) = brand.lend(vec![7_u64]).split().remove(0);
+//!     let (pick, _) = brand.lease(vec![7_u64]).split().remove(0);
 //!     let answer = vec![(pick, 1_u32), (pick, 2_u32)];
 //! });
 //! ```
@@ -121,7 +121,7 @@
 //! use evoserve_core::decision::Brand;
 //!
 //! Brand::new(|brand| {
-//!     let candidates = brand.lend(vec![7_u64]);
+//!     let candidates = brand.lease(vec![7_u64]);
 //!     let first = candidates.split();
 //!     let second = candidates.split();
 //! });
@@ -161,12 +161,12 @@
 //! let requests = vec![10_u64, 11, 12];
 //! let groups = vec![0_u32, 1];
 //! let answer: Vec<(u32, Vec<u64>)> = Brand::new(|brand| {
-//!     let answer = choose(brand.lend(requests.clone()), brand.lend(groups.clone()));
+//!     let answer = choose(brand.lease(requests.clone()), brand.lease(groups.clone()));
 //!     answer
 //!         .into_iter()
 //!         .map(|(group, work)| {
-//!             let work = work.into_iter().map(|(pick, _)| requests[brand.index(pick)]);
-//!             (groups[brand.index(group)], work.collect())
+//!             let work = work.into_iter().map(|(pick, _)| requests[brand.integer(pick)]);
+//!             (groups[brand.integer(group)], work.collect())
 //!         })
 //!         .collect()
 //! });
@@ -192,7 +192,7 @@ pub struct Brand<'s> {
 /// The candidates of one decision, lent by the code that opened it.
 ///
 /// Each candidate is a view (`T`) of a resource the decision may rearrange, with its index in
-/// the decision: its position among the candidates lent together ([`Brand::lend`]), which
+/// the decision: its position among the candidates lent together ([`Brand::lease`]), which
 /// [`Candidates::partition`] keeps.
 pub struct Candidates<'s, T> {
     views: Vec<(usize, T)>,
@@ -209,7 +209,6 @@ pub struct Pick<'s, T> {
 }
 
 impl Brand<'_> {
-    // NAME-PENDING: `Brand::new` (GhostCell's `GhostToken::new`).
     /// Opens a decision and hands its brand to `decide`, whose result is the scope's.
     ///
     /// `decide` is generic over the brand's lifetime, so its result cannot name it: nothing of
@@ -234,12 +233,11 @@ impl<'s> Brand<'s> {
         Brand { invariant: PhantomData }
     }
 
-    // NAME-PENDING: `Brand::lend` (the operation `lend` of the ownership model).
     /// Lends `views` as candidates of this decision: candidate `i` is `views[i]`, at index `i`.
     ///
     /// A decision lends at most one set of candidates of each view type, so a pick's type names
     /// the set its index counts in.
-    pub fn lend<T>(&self, views: Vec<T>) -> (res: Candidates<'s, T>)
+    pub fn lease<T>(&self, views: Vec<T>) -> (res: Candidates<'s, T>)
         ensures
             res@.len() == views@.len(),
             forall|i: int| 0 <= i < views@.len() ==> {
@@ -286,10 +284,9 @@ impl<'s> Brand<'s> {
         Candidates { views: lent_views, brand: self.copy() }
     }
 
-    // NAME-PENDING: `Brand::index` (the core-side conversion of a returned pick).
     /// The index of the candidate `pick` names, in the set it was lent in. Only a pick of this
     /// decision is accepted: the brand makes any other a type error.
-    pub fn index<T>(&self, pick: Pick<'s, T>) -> (res: usize)
+    pub fn integer<T>(&self, pick: Pick<'s, T>) -> (res: usize)
         ensures
             res == pick.spec_index(),
     {
@@ -483,7 +480,9 @@ mod tests {
     #[test]
     fn a_split_names_each_candidate_once_and_partition_keeps_the_indices() {
         let indices = Brand::new(|brand| {
-            let (high, low) = brand.lend(vec![5_u32, 1, 7, 3]).partition(|view| *view > 4);
+            let (high, low) = brand
+                .lease(vec![5_u32, 1, 7, 3])
+                .partition(|view| *view > 4);
             assert_eq!(high.iter().copied().collect::<Vec<_>>(), [5, 7]);
             assert_eq!(low.iter().copied().collect::<Vec<_>>(), [1, 3]);
 
@@ -491,7 +490,7 @@ mod tests {
                 .split()
                 .into_iter()
                 .chain(low.split())
-                .map(|(pick, _)| brand.index(pick))
+                .map(|(pick, _)| brand.integer(pick))
                 .collect();
             indices.sort_unstable();
             indices

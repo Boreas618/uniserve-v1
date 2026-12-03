@@ -36,7 +36,7 @@
 //!   clamped to the step bound and the request's length (a resource limit), as the scheduler's
 //!   `Demand`. Every model reads the same facts: the prompt, the positions computed and in
 //!   flight, the tokens generated.
-//! - **The step's decision** ([`Serving::decide`]): the schedule answers with picks of the
+//! - **The step's decision** ([`Serving::dispatch`]): the schedule answers with picks of the
 //!   candidates the scheduler lends. An answer the scheduler refuses changes nothing. An accepted
 //!   one reserves each work's positions in `Contexts`, and each reservation is asked of the
 //!   buffer pool ([`Grow`]). Nothing launches yet.
@@ -426,7 +426,7 @@ pub enum Input {
     /// placed yet: the row is set aside with its `Grow` outstanding and its reserved positions
     /// kept, so the placed rows of the answer launch without waiting for it. Once the pool placed
     /// it, the rows set aside form the open answer at the start of the next decision, before the
-    /// schedule is asked ([`Serving::decide`]); a row the pool answered short is dropped and its
+    /// schedule is asked ([`Serving::dispatch`]); a row the pool answered short is dropped and its
     /// request asked again, as for any reservation. Refused unless the answer holds an unplaced
     /// reservation of `request` and at least one other row: a row is set aside once, and stays
     /// aside until the pool answers it. A scheduler gives it when a placement is withheld longer

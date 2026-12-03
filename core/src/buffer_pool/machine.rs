@@ -10,7 +10,7 @@
 //! in order via [`Machine::next`]. A revocation is a value only the pool makes ([`Revoke`]), and
 //! its answer only consuming it makes ([`Revoked`]); so are the allocator's questions
 //! ([`Allocate`], [`Migrate`]) and a move ([`Move`]), whose answer or end only consuming them
-//! makes ([`Answer`]).
+//! makes ([`Reply`]).
 //!
 //! The machine's steps are stated over [`PoolView`], the pool's abstraction: the design model's
 //! state ([`BufferPool::spec_view`]) and every output queued and not yet taken.
@@ -25,7 +25,7 @@ use crate::storage::{Completion, GroupId, Open, OwnerId, Page, Request, RequestI
 
 #[cfg(verus_keep_ghost)]
 use super::bridge::spec_kv_conserved;
-use super::pages::{Allocate, Answer, Migrate, Move};
+use super::pages::{Allocate, Migrate, Move, Reply};
 use super::spec::SpecPoolState;
 use super::{BufferPool, ClientId, LentBlocks, QueueId, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
@@ -113,7 +113,7 @@ pub enum Input {
     Revoked(Revoked),
     /// An allocator's answer to a question the pool asked, or the end of a move, made by consuming
     /// the token ([`Allocate::answer`], [`Migrate::answer`], [`Move::finished`]).
-    Answer(Answer),
+    Reply(Reply),
     /// Retire host region `region`, which no open session names ([`BufferPool::retire_region`]).
     RetireRegion(u8),
 }
@@ -149,9 +149,9 @@ pub enum Output {
     /// retired).
     Changed(bool),
     /// The question `allocate` to the allocator of [`Allocate::owner`], which the backend holds
-    /// until its answer ([`Completion::Ask`] on the queue pair).
+    /// until its answer ([`Completion::Upcall`] on the queue pair).
     Allocate(Allocate),
-    /// The question `migrate` to the allocator of [`Migrate::owner`] ([`Completion::Ask`]).
+    /// The question `migrate` to the allocator of [`Migrate::owner`] ([`Completion::Upcall`]).
     Migrate(Migrate),
     /// A move to carry out, which the backend holds until its end ([`Completion::Move`]).
     Move(Move),
@@ -271,7 +271,7 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         | Input::Lost { .. }
         | Input::CommitUpdate(_)
         | Input::RollBack(_)
-        | Input::Answer(_) => post.responses == pre.responses,
+        | Input::Reply(_) => post.responses == pre.responses,
     }
     &&& match input {
         Input::Tick(now) => post.kv.now == now && post.regions == pre.regions,
@@ -456,7 +456,7 @@ impl Machine for BufferPool {
                 let released = self.revoked(answer);
                 self.respond(Output::Changed(released));
             }
-            Input::Answer(answer) => self.answered(answer),
+            Input::Reply(answer) => self.answered(answer),
             Input::RetireRegion(region) => {
                 let retired = self.retire_region(region);
                 self.respond(Output::Changed(retired));

@@ -643,16 +643,15 @@ impl Machine for Serving {
 pub type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
 
 impl Serving {
-    // NAME-PENDING: `Serving::decide`.
     /// Lends the step's decision to `decide`, the schedule mounted at the scheduler's decision
     /// point: the ready requests and the groups with room, as the candidates of one decision
-    /// ([`Scheduler::candidates`]). An answer the scheduler refuses leaves as its fault and
+    /// ([`Scheduler::runnable`]). An answer the scheduler refuses leaves as its fault and
     /// changes nothing; an accepted one reserves its positions and asks the pool to place them,
     /// and its batches launch once every reservation is placed. While an answer waits for its
     /// placements no other decision is lent. The rows set aside from an earlier answer
     /// ([`Input::Defer`]) that the pool placed since form the open answer first, before the
     /// schedule is asked ([`Serving::rejoin`]).
-    pub fn decide<F>(&mut self, decide: F)
+    pub fn dispatch<F>(&mut self, decide: F)
     where
         F: for<'s> FnOnce(Candidates<'s, RequestId>, Candidates<'s, GroupId>) -> Answer<'s>,
     {
@@ -702,7 +701,7 @@ impl Serving {
         if self.pending.is_some() {
             return (Vec::new(), Vec::new());
         }
-        self.scheduler.candidates()
+        self.scheduler.runnable()
     }
 }
 
@@ -953,7 +952,9 @@ impl Serving {
             Some((_, planned)) => planned,
             None => &[],
         };
-        let rows = planned.iter().chain(self.aside.iter().map(|(_, row, _)| row));
+        let rows = planned
+            .iter()
+            .chain(self.aside.iter().map(|(_, row, _)| row));
         let mut seen: Vec<RequestId> = Vec::new();
         for row in rows {
             let request = row.row.request;

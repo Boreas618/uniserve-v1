@@ -1607,7 +1607,7 @@ impl Harness {
 fn responded_to(request: &runtime::Request) -> bool {
     !matches!(
         request,
-        runtime::Request::Answer { .. } | runtime::Request::Moved { .. }
+        runtime::Request::Reply { .. } | runtime::Request::Moved { .. }
     )
 }
 

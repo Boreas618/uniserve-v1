@@ -3,7 +3,7 @@
 //! questions.
 //!
 //! The pool asks the queue pair's allocator where each page of a step goes
-//! (`Completion::Ask`), and the scheduler answers with `Request::Answer`: `allocate(demands)`'s
+//! (`Completion::Upcall`), and the scheduler answers with `Request::Reply`: `allocate(demands)`'s
 //! offsets, or `migrate(demands)`'s moves when the pool asks it to make room. Places the pool
 //! learns are free (`Completion::Freed`) go to `deallocate`. The allocator holds no memory: the
 //! pool checks every answer against its own ledger, so a wrong answer costs a refusal or memory
@@ -332,7 +332,7 @@ impl Allocator {
         !self.registry.resolves_in_deployment(INTERFACE, KEY)
     }
 
-    /// The answer to the pool's question `question` over `demands` (`Completion::Ask`), each
+    /// The answer to the pool's question `question` over `demands` (`Completion::Upcall`), each
     /// demand's owner resolved to its request by `requests`: `migrate`'s moves when `migrate`,
     /// `allocate`'s offsets otherwise. `held`, stated to a new instance, replaces every place the
     /// host knows; when it changes them after the serving instance was called, a new instance of
@@ -381,7 +381,7 @@ impl Allocator {
         // `migrate(&[])`, so answer directly after applying any `held` snapshot above without
         // entering WebAssembly.
         if migrate && demands.is_empty() && self.uses_builtin() {
-            return Ok(vec![runtime::Request::Answer {
+            return Ok(vec![runtime::Request::Reply {
                 question,
                 offsets: Vec::new(),
                 moves: Vec::new(),
@@ -426,7 +426,7 @@ impl Allocator {
         };
         answers.insert(
             0,
-            runtime::Request::Answer {
+            runtime::Request::Reply {
                 question,
                 offsets,
                 moves,
@@ -785,9 +785,7 @@ mod tests {
     /// a fault of the serving allocator would add.
     fn offsets(answers: Vec<runtime::Request>) -> Vec<Option<u64>> {
         match answers.as_slice() {
-            [runtime::Request::Answer { offsets, moves, .. }] if moves.is_empty() => {
-                offsets.clone()
-            }
+            [runtime::Request::Reply { offsets, moves, .. }] if moves.is_empty() => offsets.clone(),
             other => panic!("one answer of offsets, and no new instance: {other:?}"),
         }
     }
@@ -959,7 +957,7 @@ mod tests {
                 .answer((question, true), &[], None, |_| None)
                 .expect("the built-in allocator answers");
             assert!(
-                matches!(answers.as_slice(), [runtime::Request::Answer { moves, .. }] if moves.is_empty()),
+                matches!(answers.as_slice(), [runtime::Request::Reply { moves, .. }] if moves.is_empty()),
                 "no move, and no new instance, after the grant to {slabs} slabs: {answers:?}"
             );
 
@@ -1112,7 +1110,7 @@ mod tests {
             .expect("empty migrate answers");
         assert_eq!(
             answers,
-            vec![runtime::Request::Answer {
+            vec![runtime::Request::Reply {
                 question: 1,
                 offsets: Vec::new(),
                 moves: Vec::new(),
@@ -1136,7 +1134,7 @@ mod tests {
             .expect("empty migrate with held snapshot");
         assert_eq!(
             answers,
-            vec![runtime::Request::Answer {
+            vec![runtime::Request::Reply {
                 question: 3,
                 offsets: Vec::new(),
                 moves: Vec::new(),

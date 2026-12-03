@@ -36,7 +36,7 @@ mod tasks;
 mod util;
 
 pub use machine::{Input, Output, PoolView, SpanEvent};
-pub use pages::{Allocate, Answer, Migrate, Move};
+pub use pages::{Allocate, Migrate, Move, Reply};
 
 use std::time::Duration;
 use vstd::prelude::*;
@@ -56,7 +56,7 @@ pub use lends::{ImportWork, LentBlocks, NamedPage, REVOKING, Revoke, Revoked};
 use arena::Arenas;
 #[cfg(verus_keep_ghost)]
 use image::{blocks_state, regions_state, same_state};
-use pages::{Paged, Placing};
+use pages::{PageTable, Placing};
 use region::{Region, Run};
 #[cfg(verus_keep_ghost)]
 use util::ranges_wf;
@@ -512,8 +512,8 @@ impl Validity {
 }
 
 /// A block's memory: the pages of a block of a class of the model's contexts, in the arena of
-/// its group ([`Paged`]); otherwise runs of units: one run for an encoder output, a trajectory or
-/// a host copy, one run per backing rank of a product, and one more in each memory a `Replicate`
+/// its group ([`PageTable`]); otherwise runs of units: one run for an encoder output, a trajectory
+/// or a host copy, one run per backing rank of a product, and one more in each memory a `Replicate`
 /// brought it to.
 pub struct Block {
     /// The session class it is a block of; `None` for a slot row.
@@ -522,7 +522,7 @@ pub struct Block {
     /// found in its entry by the region of its first run. None for a paged block.
     pub(crate) runs: Vec<Run>,
     /// Its pages, for a block of a class of the model's contexts.
-    pub(crate) paged: Option<Paged>,
+    pub(crate) paged: Option<PageTable>,
     /// The memories that hold the block's content, a bit each.
     pub(crate) valid: Validity,
     /// The key it is cached under, while an entry of the cache holds it.
@@ -1900,7 +1900,7 @@ impl BufferPool {
     {
         match self.block_page_set(id) {
             Some((ledger, set)) => match self.ledger_find(ledger) {
-                Some(lidx) => self.ledgers.val_at(lidx).foreign_move(set, queue),
+                Some(lidx) => self.ledgers.val_at(lidx).isolated(set, queue),
                 None => false,
             },
             None => false,
@@ -2881,7 +2881,7 @@ impl BufferPool {
 
     /// A paged block of class `class`, valid in `valid`, whose pages `paged` names: held by the
     /// owner's table and by its placement (`refs == 2`), private to the owner.
-    pub(crate) fn alloc_paged_block(&mut self, class: u8, valid: Validity, paged: Paged) -> (id: BlockId)
+    pub(crate) fn alloc_paged_block(&mut self, class: u8, valid: Validity, paged: PageTable) -> (id: BlockId)
         requires
             old(self).inv(),
         ensures
@@ -4114,8 +4114,8 @@ impl BufferPool {
                 Request::Detach { owner, after } => self.detach(queue, owner, &after),
                 Request::Grow { group, stamp, items } => self.grow(queue, id, group, stamp, items.as_slice()),
                 // An answer or a move's end reaches the pool only as the token it answers
-                // (`Input::Answer`): the Storage Server consumes the token it holds.
-                Request::Answer { .. } | Request::Moved { .. } => Err(Cause::Request),
+                // (`Input::Reply`): the Storage Server consumes the token it holds.
+                Request::Reply { .. } | Request::Moved { .. } => Err(Cause::Request),
                 Request::Instance => self.instance(queue),
                 Request::Lease { arena } => self.lease(queue, arena),
                 Request::Pin {
