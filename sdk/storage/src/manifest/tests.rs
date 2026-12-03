@@ -1615,6 +1615,48 @@ fn a_epochs_weight_manifests_are_sources_on_the_gpus_holding_all_their_chunks() 
 }
 
 #[test]
+fn the_keys_retained_on_a_gpu_are_the_shared_tensors_the_selected_epochs_hold_there() {
+    let host = Location::Host { numa_node: None };
+    let device = |index| Location::Device { gpu: gpu(index) };
+    let mut private = listed(Key([5; 32]), "weights", device(0), 1);
+    private.access = Sharing::Private;
+    let mut elsewhere = listed(Key([6; 32]), "weights", device(0), 1);
+    for retainer in &mut elsewhere.retainers {
+        retainer.scope.deployment = "other".into();
+    }
+    let listing = Listing {
+        tensors: vec![
+            listed(Key([1; 32]), "weights", device(0), 1),
+            listed(Key([2; 32]), "weights", device(0), 2),
+            // On another GPU, or in host storage: nothing a rank on GPU 0 maps.
+            listed(Key([3; 32]), "weights", device(1), 1),
+            listed(Key([4; 32]), weights::NAME, host, 1),
+            // A tensor its writer keeps private, and one another deployment retains.
+            private,
+            elsewhere,
+        ],
+        ..Default::default()
+    };
+
+    let keys = |epochs: Option<&[u64]>| {
+        let mut keys: Vec<Key> = weights::retained_on(&listing, "model", epochs, gpu(0))
+            .into_iter()
+            .collect();
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(None), vec![Key([1; 32]), Key([2; 32])]);
+    assert_eq!(keys(Some(&[1])), vec![Key([1; 32])]);
+    assert_eq!(
+        weights::retained_on(&listing, "model", None, gpu(1))
+            .into_iter()
+            .collect::<Vec<_>>(),
+        vec![Key([3; 32])]
+    );
+    assert!(weights::retained_on(&listing, "absent", None, gpu(0)).is_empty());
+}
+
+#[test]
 fn unchanged_fields_of_a_packed_weight_storage_remain_transfer_sources() {
     let packed = storage(vec![
         field("w/data", 0, &[128], vec![whole(128)], vec![1]),
