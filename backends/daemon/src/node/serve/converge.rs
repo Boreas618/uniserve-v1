@@ -161,12 +161,16 @@ impl Node {
                     address,
                     force: true,
                 };
+                let target = handoff::Target {
+                    image,
+                    sysroot: Some(sysroot),
+                    reading: handoff::Reading::Refused,
+                };
                 Box::pin(handoff::exec(
                     ctx,
                     None,
                     Next::Apply(submitted),
-                    image,
-                    Some(sysroot),
+                    target,
                     Some((own, None)),
                     connection,
                 ))
@@ -616,12 +620,16 @@ impl Node {
                     });
                 match prepared {
                     Ok((ctx, image)) => {
+                        let target = handoff::Target {
+                            image,
+                            sysroot: None,
+                            reading: handoff::Reading::Refused,
+                        };
                         Box::pin(handoff::exec(
                             ctx,
                             Some(config),
                             Next::Converge(change),
-                            image,
-                            None,
+                            target,
                             Some((prev_fd, prev_sysroot)),
                             connection,
                         ))
@@ -767,9 +775,10 @@ impl Node {
     }
 
     /// Executes `previous`, the image that executed this one, again with the current revision's
-    /// configuration, after a change this image was executed for did not converge. This image is
-    /// the one the handoff goes back to should `previous` refuse it, so the deployment goes on
-    /// either way.
+    /// configuration, after a change this image was executed for did not converge. `previous`
+    /// is executed only once it states that it reads the handoff (`handoff::Reading::Confirmed`),
+    /// and this image is the one the handoff goes back to should it not, so the deployment goes
+    /// on either way.
     pub(super) async fn execute_previous(&self, previous: handoff::Previous) {
         let (previous, sysroot, _within) = previous.into_parts();
         let current = self
@@ -804,12 +813,18 @@ impl Node {
             .and_then(|own| Ok((self.exec_context(&live)?, OwnedFd::from(own))));
         let executed = match prepared {
             Ok((ctx, own)) => {
+                // The previous image may be older than the fields this image writes and than
+                // the refusal of a handoff it cannot read, so it reads the handoff first.
+                let target = handoff::Target {
+                    image: previous,
+                    sysroot,
+                    reading: handoff::Reading::Confirmed,
+                };
                 Box::pin(handoff::exec(
                     ctx,
                     Some(current.config),
                     Next::Serve,
-                    previous,
-                    sysroot,
+                    target,
                     Some((own, None)),
                     None,
                 ))
