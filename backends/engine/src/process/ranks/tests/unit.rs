@@ -40,3 +40,35 @@ mod buckets_unit {
         );
     }
 }
+
+mod profile_share_unit {
+    use std::sync::Arc;
+
+    use crate::process::ranks::load::{LeadGuard, ProfileShare};
+
+    #[test]
+    fn profile_share_broadcasts_to_followers_and_wakes_on_early_lead_drop() {
+        let share = Arc::new(ProfileShare::<String>::new());
+        let followers: Vec<_> = (0..3)
+            .map(|_| {
+                let share = Arc::clone(&share);
+                std::thread::spawn(move || share.wait())
+            })
+            .collect();
+        let guard = LeadGuard::new(Arc::clone(&share));
+        guard.complete("shared-profile".to_owned());
+        for handle in followers {
+            assert_eq!(handle.join().unwrap().as_deref(), Ok("shared-profile"));
+        }
+
+        // Dropping LeadGuard without calling complete must wake waiting followers with an error.
+        let aborted = Arc::new(ProfileShare::<String>::new());
+        let waiting = {
+            let aborted = Arc::clone(&aborted);
+            std::thread::spawn(move || aborted.wait())
+        };
+        let guard = LeadGuard::new(Arc::clone(&aborted));
+        drop(guard);
+        assert!(waiting.join().unwrap().is_err());
+    }
+}

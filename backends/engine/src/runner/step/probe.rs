@@ -43,6 +43,22 @@ pub(crate) struct ShadowProfile {
     pub(crate) inputs: u64,
 }
 
+impl ShadowProfile {
+    /// This profile with `other`, the profile of other probe buckets of the same candidate on a
+    /// rank of the same launches: every bucket's launch table and every kernel of either, and
+    /// the furthest bytes either reached.
+    pub(crate) fn join(self, other: ShadowProfile) -> ShadowProfile {
+        let mut keys = self.keys;
+        keys.extend(other.keys);
+        ShadowProfile {
+            profiles: self.profiles.join(other.profiles),
+            keys,
+            peak: self.peak.max(other.peak),
+            inputs: self.inputs.max(other.inputs),
+        }
+    }
+}
+
 impl StepRunner {
     /// Starts request slots `slots` for a probe suite whose first step is `columns`: every slot
     /// table is zeroed on the runner's stream, as a fresh runner's are, and each slot starts with

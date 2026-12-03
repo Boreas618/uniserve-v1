@@ -629,6 +629,18 @@ pub(crate) fn loaded_keys() -> Vec<String> {
     })
 }
 
+/// Whether `error` is a launching context's refusal of a kernel whose module its generation did
+/// not load (`ops::Error::MissingModule`): what a model's opening under a generation that lacks
+/// one of its kernels' modules fails with, before that kernel launches. The refusal reaches the
+/// opening's caller through the model package's boundary, which carries it as text, so it is
+/// read from the error's message, with every cause it carries.
+pub(crate) fn missing_module(error: &dyn std::fmt::Display) -> bool {
+    format!("{error:#}").contains(MISSING_MODULE)
+}
+
+/// How `ops::Error::MissingModule`'s message begins.
+const MISSING_MODULE: &str = "the generation loaded no module ";
+
 /// The keys of the modules the calls of `keys` reached: each entry of a launch table is the path
 /// the call resolved to, its kernel's identity and the key of every module its launch reached
 /// (`ops::call`).

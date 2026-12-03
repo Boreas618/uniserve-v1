@@ -652,11 +652,7 @@ fn remodel(
         .collect();
     let models = match binding.load_models(workers, generation, &options.runners, &keyed) {
         Ok(models) => models,
-        Err(error)
-            if error
-                .to_string()
-                .contains("the generation loaded no module ") =>
-        {
+        Err(error) if crate::modules::kernels::missing_module(&error) => {
             tracing::info!(
                 generation,
                 %error,
