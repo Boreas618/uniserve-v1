@@ -159,9 +159,7 @@ def dsv41() -> None:
     """Writes Engine (c)'s deployments (`dsv41-tp4` and `dsv41-probes`)."""
     source = HERE.parents[2] / "tests" / "deployments" / "deepseek-v41"
     toml = (source / "Cargo.toml").read_text()
-    options = with_dsv41_env(
-        toml[toml.index("[package.metadata.evoserve]") :]
-    )
+    options = with_dsv41_env(toml[toml.index("[package.metadata.evoserve]") :])
     src_main = (source / "src" / "main.rs").read_text()
 
     variants = [
