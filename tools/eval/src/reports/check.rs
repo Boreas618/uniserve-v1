@@ -20,9 +20,9 @@
 //!    reads 0 in every server's store after the window (`server_metrics.json`;
 //!    a counter that never rose has no rows, a total of 0), and the replay
 //!    verdict is `pass`;
-//! 6. with the switch and a block size named (case E4): the target's first
-//!    admission of each prompt the predecessor served before the switch reports
-//!    as cached at least the prompt's whole blocks less its last token.
+//! 6. with the switch and a block size named: the target's first admission of
+//!    each prompt the predecessor served before the switch reports as cached at
+//!    least the prompt's whole blocks less its last token.
 //!
 //! The change's window runs from the first change's issue to the latest of every
 //! change's end and every deployment event (`timeline.json`'s `events`)
@@ -37,8 +37,8 @@
 //! apart; it agrees when it agrees with a control of a configuration it may have
 //! ended on.
 //!
-//! `check-faults` (case E6) holds every request not cancelled to its row's tokens
-//! served alone, and item 5.
+//! `check-faults` holds every request not cancelled to its row's tokens served
+//! alone, and item 5.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -426,7 +426,7 @@ pub(crate) fn invariants(
     Ok(item)
 }
 
-/// Item 6, case E4's: what the target found of the predecessor's. The
+/// Item 6: what the target found of the predecessor's. The
 /// predecessor served a prompt when a request of its row received a token
 /// before the switch was issued; the target serves from the switch's end until
 /// the next change's issue, and its first request of each such row must report
