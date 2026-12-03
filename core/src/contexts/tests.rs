@@ -232,6 +232,31 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
     }
 }
 
+/// A request starts at the deepest block-aligned depth every context reaches: past the
+/// overwritten context's only snapshot its appended blocks reach deeper, so it starts at that
+/// snapshot, neither deeper nor at 0.
+#[test]
+fn an_admission_starts_at_the_deepest_depth_every_context_reaches() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let prompt = vec![1, 2, 3, 4, 5, 6, 7, 8, 9];
+    let a = add(&mut m, 0, prompt.clone());
+    admit_request(&mut m, a);
+
+    // Positions 0..4 publish blocks 0 and 1 and the snapshot at 4; positions 4..8 publish
+    // blocks 2 and 3 and no snapshot.
+    let top = pick(&mut m, a, 4);
+    place(&mut m, a, top);
+    forward(&mut m, a, Vec::new());
+    assert_eq!(commit(&mut m, a, vec![1]).published.len(), 3);
+    assert_eq!(step(&mut m, a, 4, Vec::new()).published.len(), 2);
+
+    // The appended context reaches 8, the overwritten one only 4 (and 0).
+    let b = add(&mut m, 0, prompt);
+    let (prefix, mapped) = admit_request(&mut m, b);
+    assert_eq!(prefix, 4);
+    assert_eq!(mapped.len(), 3);
+}
+
 /// A request that writes nothing publishes nothing: the blocks its commits fill stay its own, a
 /// snapshot listed for it is refused, and a later request of its prompt maps nothing of it. It
 /// still maps what the cache holds.
