@@ -46,11 +46,8 @@ fn rdma_host(fabric: bool) -> Running {
         nixl_transports: Transports::Rdma,
         ..::storage::ServerSettings::default()
     };
-    let options = storage_server::transfer::Options::of(
-        &settings,
-        crate::server::NODE,
-        Some(calibration(paths)),
-    );
+    let options =
+        storage_server::transfer::Options::of(&settings, crate::server::NODE, calibration(paths));
     let server = Running::with_children(Some(Children {
         program: helper(),
         node: crate::server::NODE.to_owned(),
@@ -536,66 +533,89 @@ mod device {
         }
     }
 
-    /// A server whose settings name no transfer calibration runs its Transfer Server all the
-    /// same, the allocator of its device storage: a worker's device allocation is created on the
-    /// GPU, holds what the worker writes, and the Transfer Server lists the context it measured
-    /// there and no link but the GPU's to itself, which needs no calibration. A copy from
-    /// another host is refused, naming the path no calibration states, and writes nothing.
+    /// A server whose settings name no transfer calibration and that keeps no record of the
+    /// host measures the host when it starts, with bounded copies whatever holds its GPUs: its
+    /// Transfer Server, the allocator of its device storage, lists the context and the links it
+    /// measured on the GPU, and a worker's device allocation holds what the worker writes. Its
+    /// deployment spans one host, so its calibration times no READ from another host: such a
+    /// READ is refused, naming the path, and writes nothing. A server of a deployment over two
+    /// hosts times the READs into the GPU and host storage at its start, and lists their rates.
     #[test]
     #[ignore = "requires a CUDA device, a usable RDMA port and NIXL"]
-    fn a_server_without_a_calibration_creates_device_storage_and_copies_over_no_path() {
+    fn a_server_naming_no_calibration_measures_the_paths_its_deployment_copies_over() {
         let source_host = rdma_host(false);
         // The server's children as `serve` makes them from settings that name no calibration.
         let settings = ::storage::Settings::default();
         assert_eq!(settings.server.transfer_calibration, None);
         let destination_host = Running::with_children(Some(
-            storage_server::Children::of(helper(), crate::server::NODE, &settings, None).unwrap(),
+            storage_server::Children::of(helper(), crate::server::NODE, &settings, None, None)
+                .unwrap(),
         ));
         let [gpu] = gpus::<1>();
         let uuid = gpu.uuid().unwrap().0;
-
-        // Its Transfer Server connects and lists the context it measured on the GPU, and no
-        // link.
-        let mut destination_head = peer_head(&destination_host.socket);
-        let deadline = Instant::now() + std::time::Duration::from_secs(60);
-        let transfer = loop {
-            if let Some(transfer) = destination_head.list().unwrap().transfer
-                && transfer.contexts.iter().any(|context| context.gpu == uuid)
-            {
-                break transfer;
+        let within = ::storage::protocol::LinkEnd::Device { gpu: uuid };
+        let listed = |socket: &std::path::Path| {
+            let mut head = peer_head(socket);
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
+            loop {
+                if let Some(transfer) = head.list().unwrap().transfer
+                    && transfer.contexts.iter().any(|context| context.gpu == uuid)
+                {
+                    return transfer;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no Transfer Server listed a context on {gpu}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            assert!(
-                Instant::now() < deadline,
-                "no Transfer Server listed a context on {gpu}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
         };
+
+        // Its Transfer Server lists the context it measured on the GPU, the GPU's measured
+        // links to itself and to and from host storage, and no READ.
+        let transfer = listed(&destination_host.socket);
         assert!(
             transfer.contexts.iter().all(|context| context.bytes > 0),
             "{:?}",
             transfer.contexts
         );
-        let within = ::storage::protocol::LinkEnd::Device { gpu: uuid };
-        assert!(
-            transfer
-                .links
-                .iter()
-                .all(|listed| listed.link.source == listed.link.destination
-                    && matches!(
-                        listed.link.source,
-                        ::storage::protocol::LinkEnd::Device { .. }
-                    )),
-            "{:?}",
-            transfer.links
-        );
-        assert!(
-            transfer
-                .links
-                .iter()
-                .any(|listed| listed.link.source == within),
-            "{:?}",
-            transfer.links
-        );
+        for (source, destination) in [
+            (within.clone(), within.clone()),
+            (::storage::protocol::LinkEnd::Host, within.clone()),
+            (within.clone(), ::storage::protocol::LinkEnd::Host),
+        ] {
+            assert!(
+                transfer
+                    .links
+                    .iter()
+                    .any(|listed| listed.link.source == source
+                        && listed.link.destination == destination
+                        && listed.bytes_per_second > 0),
+                "{:?}",
+                transfer.links
+            );
+        }
+        assert!(transfer.reads.is_empty(), "{:?}", transfer.reads);
+
+        // A server of a deployment over two hosts times the READs into the GPU and host
+        // storage.
+        let mut spanning = ::storage::Settings::default();
+        spanning.server.peer_hosts = 1;
+        let reading = Running::with_children(Some(
+            storage_server::Children::of(helper(), crate::server::NODE, &spanning, None, None)
+                .unwrap(),
+        ));
+        let reads = listed(&reading.socket).reads;
+        for end in [within.clone(), ::storage::protocol::LinkEnd::Host] {
+            assert!(
+                reads
+                    .iter()
+                    .any(|read| read.destination == end && read.bytes_per_second > 0),
+                "{reads:?}"
+            );
+        }
+        drop(reading);
+        let mut destination_head = peer_head(&destination_host.socket);
         let granularity = DeviceAllocation::granularity(gpu).unwrap();
         const COPIED: usize = 1 << 20;
 
@@ -611,8 +631,8 @@ mod device {
             &[(record(gpu, granularity), &pattern(granularity, 5))],
         );
 
-        // The uncalibrated host creates its worker's device storage, which holds what the
-        // worker wrote into it.
+        // The host creates its worker's device storage, which holds what the worker wrote into
+        // it.
         let claim = destination_head
             .claim(Claimant::Head, 0, vec![scope("text", 0)], Vec::new())
             .unwrap();
@@ -1343,11 +1363,8 @@ mod device {
         };
         let calibration = crate::transfer::calibration(paths);
         let settings = ::storage::ServerSettings::default();
-        let options = storage_server::transfer::Options::of(
-            &settings,
-            crate::server::NODE,
-            Some(calibration),
-        );
+        let options =
+            storage_server::transfer::Options::of(&settings, crate::server::NODE, calibration);
         let server = crate::server::Running::with_children(Some(storage_server::Children {
             program: crate::server::helper(),
             node: crate::server::NODE.to_owned(),

@@ -106,7 +106,8 @@ pub struct Arguments {
     /// Time nothing while a process holds a context on a GPU the step would time, as NVML lists
     /// the GPUs' compute and graphics processes, and end with status [`BUSY`] without writing;
     /// on a host whose driver shows no GPU, time host storage alone. The Storage Server measures
-    /// the host's own record so (`Calibration::host`), never timing a busy host.
+    /// the host's own record so (`Calibration::host`), so that the record states uncontended
+    /// paths; on a busy host it times the paths again with bounded copies, without the flag.
     #[arg(long, conflicts_with = "host_only")]
     pub when_idle: bool,
 }
@@ -299,41 +300,6 @@ fn context_bytes(gpus: &Gpus) -> Result<Vec<ContextBytes>, platform::Error> {
             })
         })
         .collect()
-}
-
-/// The device storage a bare CUDA context takes on each GPU the driver shows, for a Transfer
-/// Server whose server's settings name no calibration: each GPU's primary context is retained,
-/// what NVML attributes to this process there measured, and the contexts released again. That
-/// Transfer Server only allocates in a GPU's context and copies nothing, so a bare context is
-/// what it holds. None when the driver cannot be loaded or shows no GPU: the Transfer Server
-/// then serves host storage alone.
-///
-/// # Errors
-///
-/// Fails when a shown GPU's context cannot be retained or measured.
-pub(crate) fn contexts() -> Result<Vec<ContextBytes>, Error> {
-    let gpus = match Gpus::shown() {
-        Ok(gpus) => gpus,
-        Err(error) => {
-            tracing::warn!(%error, "the driver shows no GPU: the Transfer Server serves host storage alone");
-            return Ok(Vec::new());
-        }
-    };
-    let held = gpus
-        .iter()
-        .map(|gpu| PrimaryContext::retain(gpu.device))
-        .collect::<Result<Vec<_>, _>>()?;
-    let contexts = context_bytes(&gpus)?;
-    drop(held);
-    platform::reclaim::flush()?;
-    for context in &contexts {
-        tracing::info!(
-            gpu = %platform::DeviceUuid(context.gpu),
-            bytes = context.bytes,
-            "measured the device storage of the Transfer Server's CUDA context"
-        );
-    }
-    Ok(contexts)
 }
 
 /// The measurement's storage on one GPU: two device allocations, a host buffer on the GPU's

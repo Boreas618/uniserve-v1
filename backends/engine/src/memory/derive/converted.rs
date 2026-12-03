@@ -665,8 +665,9 @@ mod tests {
                 storages: vec![remote],
             }],
         };
-        // Target host's Transfer Server always states its own GPU's within-GPU link, and
-        // `add_remote_links` adds the conservative cross-host link from the peer GPU.
+        // Target host's Transfer Server states its own GPU's within-GPU link, and
+        // `add_remote_links` adds the cross-host link from the peer GPU at the READ rate the
+        // target host's calibration timed into the target GPU.
         let mut links = vec![LinkBandwidth {
             link: Link {
                 source: LinkEnd::Device { gpu: gpu(1) },
@@ -674,7 +675,11 @@ mod tests {
             },
             bytes_per_second: 1_000_000_000_000,
         }];
-        storage::manifest::weights::add_remote_links(&mut links, &[gpu(0)], &[gpu(1)]);
+        let reads = [storage::protocol::ReadBandwidth {
+            destination: LinkEnd::Device { gpu: gpu(1) },
+            bytes_per_second: 46_000_000_000,
+        }];
+        storage::manifest::weights::add_remote_links(&mut links, &[gpu(0)], &[gpu(1)], &reads);
 
         let half = stack(&checkpoint, 32, 32);
         let record = storage::key::device_weight(&storage_key(&half), &gpu(1));

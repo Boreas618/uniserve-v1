@@ -250,21 +250,15 @@ def test_a_prefill_replica_hands_requests_off_to_a_decode_replica_across_hosts(
     reference: Decoded,
 ):
     # The decode replica's Transfer Server reads the prefill replica's pages
-    # on this host through NIXL: both hosts' calibrations time those READs.
-    calibration = deployments.calibration(reads=True)
+    # on this host through NIXL: each host's Storage Server of a deployment
+    # over two hosts times those READs in its host's own calibration.
     with (
         deployments.serve(
             merged(OPTIONS, _split(peer_host.name), two_hosts(peer_host)),
             serving=False,
-            calibration=calibration,
             **handoffs.schedule(repository),
         ) as server,
-        deployments.follower(
-            peer_host,
-            server,
-            calibration=calibration,
-            reads=True,
-        ),
+        deployments.follower(peer_host, server),
     ):
         decoded = _decoded(server.base_url)
         failed = handoffs.failed_imports(server, len(PROMPTS))
@@ -291,20 +285,13 @@ def test_replicas_over_two_hosts_import_from_the_segments_their_caches_grew(
     hosts' ranks: no import fails, and the responses are the undivided
     deployment's.
     """  # noqa: D205
-    calibration = deployments.calibration(reads=True)
     with (
         deployments.serve(
             merged(OPTIONS, _spanning(peer_host.name), two_hosts(peer_host)),
             serving=False,
-            calibration=calibration,
             **handoffs.schedule(repository),
         ) as server,
-        deployments.follower(
-            peer_host,
-            server,
-            calibration=calibration,
-            reads=True,
-        ),
+        deployments.follower(peer_host, server),
     ):
         _halve_slots(server)
         decoded = _decoded(server.base_url)

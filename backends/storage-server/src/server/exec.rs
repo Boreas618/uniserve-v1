@@ -35,7 +35,7 @@ use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use ::storage::protocol::{ContextBytes, Role, StorageRecord, VERSIONS};
+use ::storage::protocol::{Role, StorageRecord, VERSIONS};
 use ::storage::runtime;
 use evoserve_core::device_storage::{DeviceStorage, Image as LedgerImage};
 use serde::{Deserialize, Serialize};
@@ -166,11 +166,12 @@ struct State {
     task_totals: Vec<(String, Vec<::storage::protocol::TaskTotal>)>,
     /// The sessions with the buffer pools and the pools' images.
     sessions: SessionsHandoff,
-    /// The device storage of the Transfer Server's CUDA context on each GPU, as the server's
-    /// first Transfer Server measured it when it runs by no calibration: the next image's
-    /// Transfer Server is given them rather than measuring the GPUs again while deployments hold
-    /// their quotas.
-    transfer_contexts: Option<Vec<ContextBytes>>,
+    /// The calibration the Transfer Server copies by: the next image's Transfer Server copies
+    /// by it rather than measuring the host again while deployments serve on it, unless the
+    /// settings name a record or the deployment copies over a path from another host it does
+    /// not time ([`crate::Children::of`]).
+    #[serde(default)]
+    transfer_calibration: Option<crate::transfer::Calibration>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -322,6 +323,9 @@ impl Server {
         // The next image starts a connector and a Transfer Server of its own; the channels of
         // these end with them, and the Transfer Server's reservations with its connection.
         self.kv_storage.stop();
+        // The calibration the stopped Transfer Server copied by, which the next image's copies
+        // by (`State::transfer_calibration`); stopping the supervisor forgets its launch.
+        let transfer_calibration = self.transfers.process.calibration().cloned();
         if self.transfers.process.stop() {
             // What its process held ended with it: the copies it lost and its exposures'
             // registrations, which the buffer pools' lost parts and the revocations of borrows
@@ -405,11 +409,7 @@ impl Server {
                 .collect(),
             task_totals: self.transfers.task_totals(),
             sessions,
-            transfer_contexts: self
-                .transfers
-                .process
-                .measured_contexts()
-                .map(<[_]>::to_vec),
+            transfer_calibration,
         };
 
         let image = Image {
@@ -553,20 +553,19 @@ impl Server {
             .collect::<io::Result<Vec<_>>>()?;
         let sessions = Sessions::resume(handoff.sessions, queues, &handoff.settings.server)?;
         let shootdowns = ShootDowns::new(handoff.settings.server.shoot_down())?;
-        let mut children = program
+        let children = program
             .map(|program| {
                 let host_record = crate::transfer::Calibration::host_record();
-                crate::Children::of(program, &node, &handoff.settings, host_record.as_deref())
+                crate::Children::of(
+                    program,
+                    &node,
+                    &handoff.settings,
+                    host_record.as_deref(),
+                    handoff.transfer_calibration.take(),
+                )
             })
             .transpose()
             .map_err(io::Error::other)?;
-        // A Transfer Server that runs by no calibration goes on with the contexts the previous
-        // image's measured.
-        if let Some(transfer) = children.as_mut().map(|children| &mut children.transfer)
-            && transfer.calibration.is_none()
-        {
-            transfer.contexts = handoff.transfer_contexts;
-        }
         let (program, connector, transfer) =
             crate::child::supervisors(children, &handoff.settings.server)?;
         let mut server = Self {
@@ -1158,6 +1157,7 @@ mod tests {
                 &::storage::protocol::Request::Measured {
                     links: Vec::new(),
                     ends: Vec::new(),
+                    reads: Vec::new(),
                     contexts: vec![::storage::protocol::ContextBytes { gpu, bytes: 500 }],
                 },
                 &[],
