@@ -388,6 +388,9 @@ pub(crate) struct WeightBinding {
     reserved: Mutex<Vec<Reservation>>,
     /// What each rank's device maps, in rank order, as its owners publish it.
     gauges: Vec<Gauge>,
+    /// The bytes the driver stated in use on each device beyond what the GPU's ledger counted,
+    /// at the end of the last update ([`Self::state_ledger`]).
+    unaccounted: Mutex<BTreeMap<DeviceId, i64>>,
 }
 
 /// What one rank's device maps, published by the owners of that memory at each change, so the
@@ -720,6 +723,7 @@ impl WeightBinding {
             derived_stale: AtomicBool::new(false),
             poisoned: Mutex::new(None),
             reserved: Mutex::new(Vec::new()),
+            unaccounted: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1142,6 +1146,69 @@ impl WeightBinding {
             }
         }
         Ok(exceeding)
+    }
+
+    /// States, at the end of an update (`ended`, which names it), the GPU's ledger beside the
+    /// driver on each device of the ranks: the bytes every quota of the GPU counts
+    /// ([`StorageClient::gpu_ledger`]), the bytes the driver states in use (`cuMemGetInfo`), and
+    /// the bytes in use the ledger does not count. Every device allocation of every process on
+    /// the GPU is to be charged to its ledger, so the difference is a fixed cost of the device
+    /// (the driver's own), and an update after which it grew left device memory no one
+    /// accounts for: that update is named with a warning.
+    ///
+    /// The two figures are read one after the other while the device serves, so an allocation
+    /// charged between them shows as a passing difference that the next update's line
+    /// corrects; a leak stays.
+    pub(crate) fn state_ledger(&self, ended: &str) {
+        let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            devices
+                .entry(rank.device)
+                .or_insert_with(|| Arc::clone(&rank.client));
+        }
+
+        let mut unaccounted = lock(&self.unaccounted);
+        for (device, client) in devices {
+            let measured = client.gpu_ledger(device).and_then(|ledger| {
+                let info = device.memory_info()?;
+                Ok((ledger, info.total.saturating_sub(info.free)))
+            });
+            let (ledger, used) = match measured {
+                Ok(measured) => measured,
+                Err(error) => {
+                    tracing::warn!(
+                        device = device.0,
+                        ended,
+                        %error,
+                        "the GPU's ledger and the driver's use were not read at an update's end"
+                    );
+                    continue;
+                }
+            };
+            let difference = used as i64 - ledger as i64;
+            let grown = unaccounted
+                .insert(device, difference)
+                .map(|before| difference - before);
+            tracing::info!(
+                device = device.0,
+                ended,
+                ledger,
+                used,
+                difference,
+                grown,
+                "the GPU's ledger beside the driver's use at an update's end"
+            );
+            if let Some(grown) = grown.filter(|grown| *grown > 0) {
+                tracing::warn!(
+                    device = device.0,
+                    ended,
+                    grown,
+                    difference,
+                    "the device memory the GPU's ledger does not count grew over this update"
+                );
+            }
+        }
     }
 
     /// States `reservation` as `rank`'s process in its GPU's quota.

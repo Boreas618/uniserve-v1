@@ -644,6 +644,28 @@ impl StorageClient {
         Ok((self.of_deployment(gpu, usage.quotas), usage.host))
     }
 
+    /// The bytes the ledger counts on the GPU of `device`: every reservation of every quota of
+    /// the GPU, each deployment's and the Transfer Server's, whichever epoch holds it.
+    ///
+    /// # Errors
+    ///
+    /// When the GPU states no identity, or the Storage Server does not answer.
+    pub(crate) fn gpu_ledger(&self, device: DeviceId) -> Result<u64> {
+        let mut state = lock(&self.state);
+        let gpu = state.gpu(device)?;
+        let usage = state
+            .client
+            .usage(vec![gpu])
+            .map_err(|error| storage_error("reading the GPU's quotas", error))?;
+
+        Ok(usage
+            .quotas
+            .iter()
+            .filter(|quota| quota.gpu == gpu)
+            .map(Quota::usage)
+            .sum())
+    }
+
     /// Reserves `items` of the rank on the GPU of `device` of `total` bytes, stating the
     /// epoch's limit `quota` there, and returns the deployment's quota of the GPU after it.
     ///
