@@ -5,7 +5,7 @@ use vstd::prelude::*;
 use crate::collections::{DenseMap, FifoQueue, TableKey};
 use crate::key::Key;
 
-use super::keys::Chained;
+use super::keys::{Chained, Digests};
 
 verus! {
 
@@ -246,6 +246,10 @@ pub struct Request {
     /// `chain[k]`: the token chain digest of the record's first `k` blocks (`keys::chain_next`),
     /// for `k` in `0 ..= rec.len() / block_size`.
     pub chain: Vec<Key>,
+    /// The digests of the record's blocks hashed with its chain off the layer's thread
+    /// ([`Digests`]), kept while the request waits: its admission scans and maps its cached
+    /// prefix with them when they are still of its record and the declaration.
+    pub(crate) digests: Option<Digests>,
     /// `[ctx][block_idx]`: appended blocks and overwritten boundary snapshots.
     pub tab: Vec<Vec<Cell>>,
     /// `[ctx]`: whether the request holds the private value of each `Kind::Overwrite` context.
@@ -772,6 +776,7 @@ impl Clone for Request {
             n: self.n,
             group: self.group,
             chain: self.chain.clone(),
+            digests: self.digests.clone(),
             tab: self.tab.clone(),
             live: self.live.clone(),
             steps: self.steps.clone(),
