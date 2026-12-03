@@ -184,6 +184,11 @@ pub(crate) async fn adopt_handover_replicas(
     recorder: &Recorder,
     timeout: std::time::Duration,
 ) -> anyhow::Result<Vec<Adopted>> {
+    // The old leader's launch numbers continue here for every replica, with an engine to adopt or
+    // none, before any of them can launch.
+    for replica in &replicas {
+        control.continue_numbers(replica.next_engine);
+    }
     let adopting = Arc::clone(control);
     let daemon_options = config.clone();
     let reporting = recorder.clone();
@@ -218,7 +223,6 @@ pub(crate) async fn adopt_handover_replicas(
                             };
                             match adopting.adopt_world(
                                 &processes,
-                                replica.next_engine,
                                 served.epoch,
                                 None,
                                 sink,
@@ -471,6 +475,12 @@ pub(super) async fn adopt_replicas(
     config: &Config,
     recorder: &Recorder,
 ) -> anyhow::Result<Vec<Adopted>> {
+    // The previous image's launch numbers continue here for every replica, with an engine to
+    // adopt or none (an epoch that failed before the exec leaves none, yet its numbers still name
+    // the Storage Server's regions and the updater's launches), before any of them can launch.
+    for (replica, _) in &replicas {
+        control.continue_numbers(replica.next_engine);
+    }
     let adopting = Arc::clone(control);
     let daemon_options = config.clone();
     let leader_host = crate::config::leader_host(config);
@@ -502,7 +512,6 @@ pub(super) async fn adopt_replicas(
                             );
                             Some(adopting.adopt_world(
                                 &processes,
-                                replica.next_engine,
                                 served.epoch,
                                 connection,
                                 sink,
