@@ -2453,6 +2453,26 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
             r_hv2 = cst_init[2 * kChannels + v_ch];
           }
         }
+        // Every token's convolution inputs and token page, loaded together before the per-token
+        // loop: the loop's named barriers would otherwise order each token's global loads behind
+        // the previous token's reduction, one load latency per token.
+        elem_t x_a[kHoistMax], x_v[kHoistMax];
+        int64_t c_tbs[kHoistMax];
+#pragma unroll
+        for (int i = 0; i < kHoistMax; ++i) {
+          x_a[i] = zero_e;
+          x_v[i] = zero_e;
+          c_tbs[i] = -1;
+          if (i < count) {
+            const elem_t* qkv_row = qkv_ptr + static_cast<int64_t>(first + i) *
+                                                  static_cast<int64_t>(qkv_stride_i32);
+            x_a[i] = qkv_row[qk_ch];
+            if (do_v) {
+              x_v[i] = qkv_row[v_ch];
+            }
+            c_tbs[i] = (conv_per_token != 0) ? conv_token_pages_ptr[first + i] : -1;
+          }
+        }
         // Split-phase cluster sync: arrive with `.release` immediately after reading initial
         // `conv_state[conv_page]`, then overlap `prefetch_l2`, `s_meta`/`s_pages`, and
         // `decay_and_step` (`expf`/`log1pf`) with the cluster barrier before `wait.acquire`.
@@ -2499,11 +2519,11 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
           if (do_v) {
             unpack_conv_taps4(u_qr.conv_w[1][idx], w_v);
           }
-          for (int32_t i = 0; i < count; ++i) {
+#pragma unroll
+          for (int32_t i = 0; i < kHoistMax; ++i) {
+            if (i >= count) break;
             const int32_t tok_i32 = first + i;
-            const elem_t* qkv_row =
-                qkv_ptr + static_cast<int64_t>(tok_i32) * static_cast<int64_t>(qkv_stride_i32);
-            const elem_t xq = qkv_row[qk_ch];
+            const elem_t xq = x_a[i];
             const float aq = fmaf(
                 w_q[3], to_f32(xq),
                 fmaf(w_q[2], to_f32(r_ha2), fmaf(w_q[1], to_f32(r_ha1), w_q[0] * to_f32(r_ha0))));
@@ -2526,7 +2546,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
               sq[i][idx] = qe;
             }
             if (do_v) {
-              const elem_t xv = qkv_row[v_ch];
+              const elem_t xv = x_v[i];
               const float av = fmaf(
                   w_v[3], to_f32(xv),
                   fmaf(w_v[2], to_f32(r_hv2), fmaf(w_v[1], to_f32(r_hv1), w_v[0] * to_f32(r_hv0))));
@@ -2539,7 +2559,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
               }
             }
             if (conv_page >= 0 && owns_v_conv) {
-              const int64_t c_tb = (conv_per_token != 0) ? conv_token_pages_ptr[tok_i32] : -1;
+              const int64_t c_tb = c_tbs[i];
               if (c_tb >= 0) {
                 elem_t* cdst = conv_state_ptr + conv_page_elements(c_tb);
                 cdst[0 * kChannels + v_ch] = r_hv0;
@@ -2581,11 +2601,11 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
         } else {
           float w_k[4];
           unpack_conv_taps4(u_qr.conv_w[2][idx], w_k);
-          for (int32_t i = 0; i < count; ++i) {
+#pragma unroll
+          for (int32_t i = 0; i < kHoistMax; ++i) {
+            if (i >= count) break;
             const int32_t tok_i32 = first + i;
-            const elem_t* qkv_row =
-                qkv_ptr + static_cast<int64_t>(tok_i32) * static_cast<int64_t>(qkv_stride_i32);
-            const elem_t xk = qkv_row[qk_ch];
+            const elem_t xk = x_a[i];
             const float ak = fmaf(
                 w_k[3], to_f32(xk),
                 fmaf(w_k[2], to_f32(r_ha2), fmaf(w_k[1], to_f32(r_ha1), w_k[0] * to_f32(r_ha0))));
@@ -2608,7 +2628,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
               sk[i][idx] = ke;
             }
             if (conv_page >= 0 && owns_qk_conv) {
-              const int64_t c_tb = (conv_per_token != 0) ? conv_token_pages_ptr[tok_i32] : -1;
+              const int64_t c_tb = c_tbs[i];
               if (c_tb >= 0) {
                 elem_t* cdst = conv_state_ptr + conv_page_elements(c_tb);
                 cdst[0 * kChannels + qk_ch] = r_ha0;
@@ -3536,14 +3556,31 @@ gdn_conv_recurrent_norm_khead_kernel(
           h0 = cst[0 * kChannels + qk_ch]; h1 = cst[1 * kChannels + qk_ch]; h2 = cst[2 * kChannels + qk_ch];
           hv0 = cst[0 * kChannels + v_ch]; hv1 = cst[1 * kChannels + v_ch]; hv2 = cst[2 * kChannels + v_ch];
         }
+        // Every token's convolution inputs and token page, loaded together before the per-token
+        // loop: the loop's named barriers would otherwise order each token's global loads behind
+        // the previous token's reduction, one load latency per token.
+        elem_t x_qk[kHoistMax], x_v[kHoistMax];
+        int64_t c_tbs[kHoistMax];
+#pragma unroll
+        for (int i = 0; i < kHoistMax; ++i) {
+          x_qk[i] = zero_e;
+          x_v[i] = zero_e;
+          c_tbs[i] = -1;
+          if (i < count) {
+            const elem_t* qkv_row = qkv_ptr + static_cast<int64_t>(first + i) *
+                                                  static_cast<int64_t>(qkv_stride_i32);
+            x_qk[i] = qkv_row[qk_ch];
+            x_v[i] = qkv_row[v_ch];
+            c_tbs[i] = (conv_per_token != 0) ? conv_token_pages_ptr[first + i] : -1;
+          }
+        }
         float w_qk[4], w_v[4];
         unpack_conv_taps4(u_qr.conv_w[half][idx], w_qk);
         unpack_conv_taps4(u_qr.conv_w[2 + half][idx], w_v);
-      for (int32_t i = 0; i < count; ++i) {
-          const int32_t tok_i32 = first + i;
-          const elem_t* qkv_row =
-              qkv_ptr + static_cast<int64_t>(tok_i32) * static_cast<int64_t>(qkv_stride_i32);
-          const elem_t xqk = qkv_row[qk_ch];
+#pragma unroll
+        for (int32_t i = 0; i < kHoistMax; ++i) {
+          if (i >= count) break;
+          const elem_t xqk = x_qk[i];
           const float aqk = fmaf(
               w_qk[3], to_f32(xqk),
               fmaf(w_qk[2], to_f32(h2), fmaf(w_qk[1], to_f32(h1), w_qk[0] * to_f32(h0))));
@@ -3560,7 +3597,7 @@ gdn_conv_recurrent_norm_khead_kernel(
           if (half == 0) sq[i][idx] = qke * (inv * scale);
           else sk[i][idx] = qke * inv;
 
-          const elem_t xv = qkv_row[v_ch];
+          const elem_t xv = x_v[i];
           const float av = fmaf(
               w_v[3], to_f32(xv),
               fmaf(w_v[2], to_f32(hv2), fmaf(w_v[1], to_f32(hv1), w_v[0] * to_f32(hv0))));
@@ -3570,7 +3607,7 @@ gdn_conv_recurrent_norm_khead_kernel(
 
           if (conv_page >= 0) {
             const bool is_ckpt = (checkpoint == start_init + i + 1);
-            const int64_t c_tb = (conv_per_token != 0) ? conv_token_pages_ptr[tok_i32] : -1;
+            const int64_t c_tb = c_tbs[i];
             const int64_t c_ck = is_ckpt ? conv_checkpoint_pages_ptr[row] : -1;
             const int64_t c_live =
                 (i + 1 == count && c_tb != conv_page && c_ck != conv_page) ? conv_page : -1;
