@@ -1356,6 +1356,35 @@ impl TensorHost {
         grid: [u64; 3],
         arguments: &[Argument],
     ) -> Result<(), String> {
+        self.issue_along(handles, (module, axis), grid, arguments, Issue::Launch)
+            .map(|_| ())
+    }
+
+    /// Starts `module` beside the forward as a collective of the ranks of axis `axis`
+    /// (`collective::start`): issued as the axis's collectives are ([`ops::collective::issue`]),
+    /// so a rehearsal skips it and the value it returns then names no launch, which
+    /// [`TensorHost::finish`] passes at once.
+    pub(super) fn start_along(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        (module, axis): (u32, u32),
+        grid: [u64; 3],
+        arguments: &[Argument],
+    ) -> Result<u32, String> {
+        let started = self.issue_along(handles, (module, axis), grid, arguments, Issue::Start)?;
+        u32::try_from(started).map_err(|_| format!("started launch {started} has no handle"))
+    }
+
+    /// Issues `module` as `issue` states along axis `axis`, as the axis's collectives are issued:
+    /// the launch's value, or 0 (no started launch) where the context issues no collective.
+    fn issue_along(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        (module, axis): (u32, u32),
+        grid: [u64; 3],
+        arguments: &[Argument],
+        issue: Issue,
+    ) -> Result<usize, String> {
         let axis = axis_of(axis)?;
         let position = self.position(axis)?;
         // Materialize declared outputs before `ops::collective::issue` so a rehearsal (which
@@ -1366,23 +1395,28 @@ impl TensorHost {
                 self.storage(handles, *handle)?;
             }
         }
+        let mut issued_value = 0;
         let mut failed = None;
-        let mut issue = || {
+        let mut collective = || {
             ops::collective::issue(|| {
-                if let Err(error) = self.launch_module(handles, module, grid, arguments) {
-                    failed = Some(error);
+                match self.issue_module(handles, module, grid, arguments, issue) {
+                    Ok(value) => issued_value = value,
+                    Err(error) => failed = Some(error),
                 }
                 Ok(())
             })
         };
         let issued = match position {
-            Some(position) => ops::collective::along(position, issue).and_then(|issued| issued),
-            None => issue(),
+            Some(position) => {
+                ops::collective::along(position, collective).and_then(|issued| issued)
+            }
+            None => collective(),
         };
         if let Some(error) = failed {
             return Err(error);
         }
-        issued.map_err(|error| format!("a collective launch along {axis:?}: {error}"))
+        issued.map_err(|error| format!("a collective launch along {axis:?}: {error}"))?;
+        Ok(issued_value)
     }
 
     /// The ranks the symmetric buffers of axis `axis` span (`collective::symmetric_ranks`),

@@ -2,7 +2,7 @@
 //! ([`crate::mesh::Axis`]), among the ranks that share this rank's place on every other axis.
 
 pub use crate::boundary::Fill;
-use crate::compute::{Arg, Grid, Module};
+use crate::compute::{Arg, Grid, Module, Started};
 use crate::mesh::Axis;
 use crate::tensor::Tensor;
 use crate::{Result, base};
@@ -256,4 +256,33 @@ pub fn launch(axis: Axis, module: &Module, grid: Grid, arguments: &mut [Arg<'_>]
         grid.extents(),
         &crate::compute::listed(arguments),
     )
+}
+
+/// Starts `module` over `grid` beside the forward as a collective of the ranks of `axis`, as
+/// [`crate::compute::start`] starts a kernel and [`launch`] issues one: a kernel that writes
+/// into the other ranks' [`Symmetric`] buffers (a mailbox publish whose readers wait for it on
+/// their devices) without waiting itself, overlapped with the forward. The base issues it where
+/// it issues the axis's collectives and not at all where it issues none: a profile run records
+/// it, a rehearsal skips it, so a forward that meets no other rank writes nothing into another
+/// rank's memory. Every rank starts it in the same order as the axis's other collectives.
+///
+/// The returned launch holds `arguments` until it is waited for, as [`crate::compute::start`]'s
+/// does; waiting for a skipped launch returns at once.
+///
+/// # Errors
+///
+/// As [`crate::compute::start`].
+pub fn start<'a>(
+    axis: Axis,
+    module: &Module,
+    grid: Grid,
+    arguments: Vec<Arg<'a>>,
+) -> Result<Started<'a>> {
+    let id = base::start_along(
+        axis,
+        module.id,
+        grid.extents(),
+        &crate::compute::listed(&arguments),
+    )?;
+    Ok(Started::holding(id, arguments))
 }
