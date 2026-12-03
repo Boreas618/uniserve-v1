@@ -19,13 +19,15 @@
 //
 // Device memory is the caller's: the swizzled scales and the cuBLASLt workspace are scratch of
 // the forward that launches the product (`core.rs` sizes them), so they lie in the memory that
-// forward's profile sizes and no two forwards share them. The module keeps only its cuBLASLt
-// handle per device and the matmul plans per `(device, m, n, k, groups, strides, workspace)`,
-// whose first build, outside a capture, times up to 8 cuBLASLt heuristics to pick the fastest
-// Blackwell kernel.
+// forward's profile sizes and no two forwards share them. The module keeps only, for each device
+// of the process, its cuBLASLt handle and its matmul plans per `(m, n, k, groups, strides,
+// workspace)`, whose first build, outside a capture, times up to 8 cuBLASLt heuristics to pick the
+// fastest Blackwell kernel (`DeviceState`). No lock is held across device work: a plan is built
+// with none and published under its device's lock.
 //
-// A plan is immutable once built and shared by every thread that launches its shape; the
-// operation descriptor, which carries the call's scale pointers, is each call's own (`describe`).
+// A plan is immutable once built and shared by every thread that launches its shape on its
+// device; the operation descriptor, which carries the call's scale pointers, is each call's own
+// (`describe`).
 
 #include <cublasLt.h>
 #include <cuda_runtime.h>
@@ -220,49 +222,14 @@ __global__ void swizzle_a_scale_u32_kernel(
   }
 }
 
-/// One cuBLASLt handle per device, created when the device is first used, outside a capture:
-/// creating it is host work a capture cannot record (the base's rehearsal makes the first use).
-class Handles {
- public:
-  cublasLtHandle_t of(int device, bool capturing, std::string* error) {
-    std::lock_guard<std::mutex> guard(mutex_);
-    auto found = handles_.find(device);
-    if (found != handles_.end()) {
-      return found->second;
-    }
-    if (capturing) {
-      *error = "the cuBLASLt handle has not been created on this device yet; "
-               "run this module once outside a capture first";
-      return nullptr;
-    }
-    cublasLtHandle_t handle = nullptr;
-    cublasStatus_t status = cublasLtCreate(&handle);
-    if (status != CUBLAS_STATUS_SUCCESS || handle == nullptr) {
-      *error = std::string("creating the cuBLASLt handle: ") + cublas_status(status);
-      return nullptr;
-    }
-    handles_.emplace(device, handle);
-    return handle;
-  }
-
- private:
-  std::mutex mutex_;
-  std::unordered_map<int, cublasLtHandle_t> handles_;
-};
-
-Handles& handles() {
-  static Handles instance;
-  return instance;
-}
-
 /// The call's scratch: the cuBLASLt workspace and its bytes.
 struct Workspace {
   void* ptr;
   size_t bytes;
 };
 
+/// One shape's identity among a device's plans.
 struct PlanKey {
-  int device;
   int64_t groups;
   int64_t m;
   int64_t n;
@@ -272,7 +239,7 @@ struct PlanKey {
   int64_t workspace_bytes;
 
   bool operator==(const PlanKey& o) const {
-    return device == o.device && groups == o.groups && m == o.m && n == o.n && k == o.k &&
+    return groups == o.groups && m == o.m && n == o.n && k == o.k &&
            a_row_stride == o.a_row_stride && out_row_stride == o.out_row_stride &&
            workspace_bytes == o.workspace_bytes;
   }
@@ -280,7 +247,7 @@ struct PlanKey {
 
 struct PlanKeyHash {
   size_t operator()(const PlanKey& k) const {
-    size_t h = static_cast<size_t>(k.device);
+    size_t h = 0;
     const int64_t vals[] = {k.groups,         k.m, k.n, k.k, k.a_row_stride,
                             k.out_row_stride, k.workspace_bytes};
     for (int64_t v : vals) {
@@ -354,191 +321,272 @@ struct Plan {
   }
 };
 
-class PlanCache {
- public:
-  Plan* get_or_build(
-      const PlanKey& key,
-      cublasLtHandle_t handle,
-      Workspace workspace,
-      const void* sample_w,
-      const void* sample_a,
-      void* sample_out,
-      const void* sample_wsf,
-      const void* sample_asf,
-      cudaStream_t stream,
-      bool capturing,
-      std::string* error) {
-    std::lock_guard<std::mutex> guard(mutex_);
-    auto it = plans_.find(key);
-    if (it != plans_.end()) {
-      return it->second.get();
-    }
+/// Builds the plan of the shape `key` on the calling thread's device: its operand layouts, and the
+/// algorithm cuBLASLt's heuristic offers first or, outside a capture, the fastest of its offers
+/// as timed on `stream` over the call's own operands (`sample_*`), whose output it overwrites.
+///
+/// It takes no lock, so no other thread, of this device or another, waits for its device work.
+/// The timing waits only for the work on `stream` before it. Outside a capture the engine's
+/// first launch of a module is a rehearsal's, on a stream of its own that issues no collective
+/// (`Graphs::rehearse`), so the wait meets no other rank. Returns null with `error` set when
+/// cuBLASLt offers no algorithm for the shape or the timing fails.
+std::unique_ptr<Plan> build_plan(
+    const PlanKey& key,
+    cublasLtHandle_t handle,
+    Workspace workspace,
+    const void* sample_w,
+    const void* sample_a,
+    void* sample_out,
+    const void* sample_wsf,
+    const void* sample_asf,
+    cudaStream_t stream,
+    bool capturing,
+    std::string* error) {
+  auto plan = std::make_unique<Plan>();
+  // The building call's own operation, over its sample scales, for the heuristic and the timing.
+  cublasLtMatmulDescOpaque_t operation;
+  cublasStatus_t status = describe(&operation, sample_wsf, sample_asf);
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatrixLayoutCreate(
+        &plan->la, CUDA_R_8F_E4M3, static_cast<uint64_t>(key.k), static_cast<uint64_t>(key.n), key.k);
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatrixLayoutCreate(
+        &plan->lb, CUDA_R_8F_E4M3, static_cast<uint64_t>(key.k), static_cast<uint64_t>(key.m), key.a_row_stride);
+  }
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatrixLayoutCreate(
+        &plan->ld, EVOSERVE_OUTPUT_TYPE, static_cast<uint64_t>(key.n), static_cast<uint64_t>(key.m),
+        key.out_row_stride);
+  }
+  if (status != CUBLAS_STATUS_SUCCESS) {
+    *error = std::string("building mxfp8_gemm descriptors: ") + cublas_status(status);
+    return nullptr;
+  }
 
-    auto plan = std::make_unique<Plan>();
-    // The building call's own operation, over its sample scales, for the heuristic and the timing.
-    cublasLtMatmulDescOpaque_t operation;
-    cublasStatus_t status = describe(&operation, sample_wsf, sample_asf);
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(
-          &plan->la, CUDA_R_8F_E4M3, static_cast<uint64_t>(key.k), static_cast<uint64_t>(key.n), key.k);
+  // Use strided-batched cuBLASLt MXFP8 when `groups > 1` so grouped projections (`wo_a`) run in
+  // one matmul launch instead of `groups` sequential launches.
+  if (key.groups > 1) {
+    int bc = static_cast<int>(key.groups);
+    int64_t stride_w = key.n * key.k;
+    int64_t stride_a = key.k;
+    int64_t stride_d = key.n;
+    cublasStatus_t bst = cublasLtMatrixLayoutSetAttribute(
+        plan->la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
+    if (bst == CUBLAS_STATUS_SUCCESS) {
+      bst = cublasLtMatrixLayoutSetAttribute(
+          plan->lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
     }
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(
-          &plan->lb, CUDA_R_8F_E4M3, static_cast<uint64_t>(key.k), static_cast<uint64_t>(key.m), key.a_row_stride);
+    if (bst == CUBLAS_STATUS_SUCCESS) {
+      bst = cublasLtMatrixLayoutSetAttribute(
+          plan->ld, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
     }
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(
-          &plan->ld, EVOSERVE_OUTPUT_TYPE, static_cast<uint64_t>(key.n), static_cast<uint64_t>(key.m),
-          key.out_row_stride);
+    if (bst == CUBLAS_STATUS_SUCCESS) {
+      bst = cublasLtMatrixLayoutSetAttribute(
+          plan->la, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_w, sizeof(stride_w));
     }
-    if (status != CUBLAS_STATUS_SUCCESS) {
-      *error = std::string("building mxfp8_gemm descriptors: ") + cublas_status(status);
-      return nullptr;
+    if (bst == CUBLAS_STATUS_SUCCESS) {
+      bst = cublasLtMatrixLayoutSetAttribute(
+          plan->lb, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_a, sizeof(stride_a));
     }
+    if (bst == CUBLAS_STATUS_SUCCESS) {
+      bst = cublasLtMatrixLayoutSetAttribute(
+          plan->ld, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_d, sizeof(stride_d));
+    }
+    if (bst == CUBLAS_STATUS_SUCCESS) {
+      plan->batched = true;
+    }
+  }
 
-    // Use strided-batched cuBLASLt MXFP8 when `groups > 1` so grouped projections (`wo_a`) run in
-    // one matmul launch instead of `groups` sequential launches.
-    if (key.groups > 1) {
-      int bc = static_cast<int>(key.groups);
-      int64_t stride_w = key.n * key.k;
-      int64_t stride_a = key.k;
-      int64_t stride_d = key.n;
-      cublasStatus_t bst = cublasLtMatrixLayoutSetAttribute(
-          plan->la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-      if (bst == CUBLAS_STATUS_SUCCESS) {
-        bst = cublasLtMatrixLayoutSetAttribute(
-            plan->lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-      }
-      if (bst == CUBLAS_STATUS_SUCCESS) {
-        bst = cublasLtMatrixLayoutSetAttribute(
-            plan->ld, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-      }
-      if (bst == CUBLAS_STATUS_SUCCESS) {
-        bst = cublasLtMatrixLayoutSetAttribute(
-            plan->la, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_w, sizeof(stride_w));
-      }
-      if (bst == CUBLAS_STATUS_SUCCESS) {
-        bst = cublasLtMatrixLayoutSetAttribute(
-            plan->lb, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_a, sizeof(stride_a));
-      }
-      if (bst == CUBLAS_STATUS_SUCCESS) {
-        bst = cublasLtMatrixLayoutSetAttribute(
-            plan->ld, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride_d, sizeof(stride_d));
-      }
-      if (bst == CUBLAS_STATUS_SUCCESS) {
-        plan->batched = true;
-      }
-    }
+  cublasLtMatmulPreference_t pref = nullptr;
+  status = cublasLtMatmulPreferenceCreate(&pref);
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulPreferenceSetAttribute(
+        pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace.bytes, sizeof(workspace.bytes));
+  }
+  constexpr int kMaxHeur = 8;
+  cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
+  int returned = 0;
+  if (status == CUBLAS_STATUS_SUCCESS) {
+    status = cublasLtMatmulAlgoGetHeuristic(
+        handle, &operation, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
+  }
+  // If cuBLASLt has no strided-batched algorithm for this shape, fall back cleanly to per-group.
+  if (plan->batched && (status != CUBLAS_STATUS_SUCCESS || returned < 1)) {
+    plan->batched = false;
+    int bc = 1;
+    int64_t zero = 0;
+    cublasLtMatrixLayoutSetAttribute(plan->la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
+    cublasLtMatrixLayoutSetAttribute(plan->lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
+    cublasLtMatrixLayoutSetAttribute(plan->ld, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
+    cublasLtMatrixLayoutSetAttribute(plan->la, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &zero, sizeof(zero));
+    cublasLtMatrixLayoutSetAttribute(plan->lb, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &zero, sizeof(zero));
+    cublasLtMatrixLayoutSetAttribute(plan->ld, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &zero, sizeof(zero));
+    returned = 0;
+    status = cublasLtMatmulAlgoGetHeuristic(
+        handle, &operation, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
+  }
+  if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
+  if (status != CUBLAS_STATUS_SUCCESS || returned < 1) {
+    *error = std::string("asking cuBLASLt for MXFP8 algorithm: ") +
+             (status == CUBLAS_STATUS_SUCCESS ? "no algorithm fits this shape" : cublas_status(status));
+    return nullptr;
+  }
 
-    cublasLtMatmulPreference_t pref = nullptr;
-    status = cublasLtMatmulPreferenceCreate(&pref);
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatmulPreferenceSetAttribute(
-          pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace.bytes, sizeof(workspace.bytes));
+  // Time returned heuristics briefly once during warmup to select the fastest Blackwell kernel.
+  int best_idx = -1;
+  for (int h = 0; h < returned; ++h) {
+    if (heur[h].state == CUBLAS_STATUS_SUCCESS && heur[h].workspaceSize <= workspace.bytes) {
+      best_idx = h;
+      break;
     }
-    constexpr int kMaxHeur = 8;
-    cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
-    int returned = 0;
-    if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatmulAlgoGetHeuristic(
-          handle, &operation, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
-    }
-    // If cuBLASLt has no strided-batched algorithm for this shape, fall back cleanly to per-group.
-    if (plan->batched && (status != CUBLAS_STATUS_SUCCESS || returned < 1)) {
-      plan->batched = false;
-      int bc = 1;
-      int64_t zero = 0;
-      cublasLtMatrixLayoutSetAttribute(plan->la, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-      cublasLtMatrixLayoutSetAttribute(plan->lb, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-      cublasLtMatrixLayoutSetAttribute(plan->ld, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &bc, sizeof(bc));
-      cublasLtMatrixLayoutSetAttribute(plan->la, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &zero, sizeof(zero));
-      cublasLtMatrixLayoutSetAttribute(plan->lb, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &zero, sizeof(zero));
-      cublasLtMatrixLayoutSetAttribute(plan->ld, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &zero, sizeof(zero));
-      returned = 0;
-      status = cublasLtMatmulAlgoGetHeuristic(
-          handle, &operation, plan->la, plan->lb, plan->ld, plan->ld, pref, kMaxHeur, heur, &returned);
-    }
-    if (pref != nullptr) cublasLtMatmulPreferenceDestroy(pref);
-    if (status != CUBLAS_STATUS_SUCCESS || returned < 1) {
-      *error = std::string("asking cuBLASLt for MXFP8 algorithm: ") +
-               (status == CUBLAS_STATUS_SUCCESS ? "no algorithm fits this shape" : cublas_status(status));
-      return nullptr;
-    }
-
-    // Time returned heuristics briefly once during warmup to select the fastest Blackwell kernel.
-    int best_idx = -1;
-    for (int h = 0; h < returned; ++h) {
-      if (heur[h].state == CUBLAS_STATUS_SUCCESS && heur[h].workspaceSize <= workspace.bytes) {
-        best_idx = h;
-        break;
-      }
-    }
-    if (best_idx < 0) {
-      *error = "no valid cuBLASLt MXFP8 algorithm fits workspace";
-      return nullptr;
-    }
-    if (!capturing && returned > 1 && sample_w != nullptr && sample_a != nullptr &&
-        sample_out != nullptr) {
-      float best_ms = 1e30f;
-      const float alpha = 1.0f;
-      const float beta = 0.0f;
-      cudaEvent_t e0 = nullptr, e1 = nullptr;
-      if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
-        for (int h = 0; h < returned; ++h) {
-          if (heur[h].state != CUBLAS_STATUS_SUCCESS ||
-              heur[h].workspaceSize > workspace.bytes) {
-            continue;
-          }
-          cublasStatus_t ws_ok = cublasLtMatmul(
+  }
+  if (best_idx < 0) {
+    *error = "no valid cuBLASLt MXFP8 algorithm fits workspace";
+    return nullptr;
+  }
+  if (!capturing && returned > 1 && sample_w != nullptr && sample_a != nullptr &&
+      sample_out != nullptr) {
+    float best_ms = 1e30f;
+    const float alpha = 1.0f;
+    const float beta = 0.0f;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
+    if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
+      for (int h = 0; h < returned; ++h) {
+        if (heur[h].state != CUBLAS_STATUS_SUCCESS ||
+            heur[h].workspaceSize > workspace.bytes) {
+          continue;
+        }
+        cublasStatus_t ws_ok = cublasLtMatmul(
+            handle, &operation, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
+            sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
+            heur[h].workspaceSize, stream);
+        if (ws_ok != CUBLAS_STATUS_SUCCESS) continue;
+        cudaEventRecord(e0, stream);
+        cublasStatus_t run_ok = CUBLAS_STATUS_SUCCESS;
+        for (int it = 0; it < 3; ++it) {
+          run_ok = cublasLtMatmul(
               handle, &operation, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
               sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
               heur[h].workspaceSize, stream);
-          if (ws_ok != CUBLAS_STATUS_SUCCESS) continue;
-          cudaEventRecord(e0, stream);
-          cublasStatus_t run_ok = CUBLAS_STATUS_SUCCESS;
-          for (int it = 0; it < 3; ++it) {
-            run_ok = cublasLtMatmul(
-                handle, &operation, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
-                sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
-                heur[h].workspaceSize, stream);
-            if (run_ok != CUBLAS_STATUS_SUCCESS) break;
-          }
-          if (run_ok != CUBLAS_STATUS_SUCCESS) continue;
-          cudaEventRecord(e1, stream);
-          cudaError_t sync_err = cudaEventSynchronize(e1);
-          if (sync_err != cudaSuccess) {
-            if (e0 != nullptr) cudaEventDestroy(e0);
-            if (e1 != nullptr) cudaEventDestroy(e1);
-            *error = std::string("mxfp8_gemm heuristic timing failed: ") +
-                     cudaGetErrorString(sync_err);
-            return nullptr;
-          }
-          float ms = 1e30f;
-          if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
-            best_ms = ms;
-            best_idx = h;
-          }
+          if (run_ok != CUBLAS_STATUS_SUCCESS) break;
+        }
+        if (run_ok != CUBLAS_STATUS_SUCCESS) continue;
+        cudaEventRecord(e1, stream);
+        cudaError_t sync_err = cudaEventSynchronize(e1);
+        if (sync_err != cudaSuccess) {
+          if (e0 != nullptr) cudaEventDestroy(e0);
+          if (e1 != nullptr) cudaEventDestroy(e1);
+          *error = std::string("mxfp8_gemm heuristic timing failed: ") +
+                   cudaGetErrorString(sync_err);
+          return nullptr;
+        }
+        float ms = 1e30f;
+        if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
+          best_ms = ms;
+          best_idx = h;
         }
       }
-      if (e0 != nullptr) cudaEventDestroy(e0);
-      if (e1 != nullptr) cudaEventDestroy(e1);
+    }
+    if (e0 != nullptr) cudaEventDestroy(e0);
+    if (e1 != nullptr) cudaEventDestroy(e1);
+  }
+
+  plan->algo = heur[best_idx].algo;
+  plan->workspace_bytes = heur[best_idx].workspaceSize;
+  return plan;
+}
+
+/// One device's cuBLASLt state: its handle and its plans by shape, which only threads launching
+/// on that device read.
+///
+/// Its lock guards the two maps' contents and is never held across a CUDA or cuBLASLt call. The
+/// ranks of a tensor group in one process are its devices' threads, which meet in collectives;
+/// a thread that held a lock across its device's work while another rank's thread waited for
+/// that lock to issue its own launches would let the first rank's device work wait on a rank
+/// that cannot proceed. So the handle and each plan are made outside the lock and published
+/// under it: when two threads of the device make the same one at once (the warm-up's concurrent
+/// captures), the first published is kept and the other discarded, so every launch of a shape
+/// on the device uses one algorithm.
+class DeviceState {
+ public:
+  /// The device's handle, created by its first use, outside a capture: creating it is host
+  /// work a capture cannot record (the base's rehearsal makes the first use).
+  cublasLtHandle_t handle(bool capturing, std::string* error) {
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      if (handle_ != nullptr) {
+        return handle_;
+      }
+    }
+    if (capturing) {
+      *error = "the cuBLASLt handle has not been created on this device yet; "
+               "run this module once outside a capture first";
+      return nullptr;
     }
 
-    plan->algo = heur[best_idx].algo;
-    plan->workspace_bytes = heur[best_idx].workspaceSize;
-    Plan* ptr = plan.get();
-    plans_[key] = std::move(plan);
-    return ptr;
+    cublasLtHandle_t created = nullptr;
+    cublasStatus_t status = cublasLtCreate(&created);
+    if (status != CUBLAS_STATUS_SUCCESS || created == nullptr) {
+      *error = std::string("creating the cuBLASLt handle: ") + cublas_status(status);
+      return nullptr;
+    }
+
+    cublasLtHandle_t kept = nullptr;
+    {
+      std::lock_guard<std::mutex> guard(mutex_);
+      if (handle_ == nullptr) {
+        handle_ = created;
+      }
+      kept = handle_;
+    }
+    if (kept != created) {
+      cublasLtDestroy(created);
+    }
+    return kept;
+  }
+
+  /// The plan of `key` when one was published, else null.
+  Plan* find(const PlanKey& key) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto found = plans_.find(key);
+    return found == plans_.end() ? nullptr : found->second.get();
+  }
+
+  /// Publishes `plan` as the plan of `key` unless another thread published one first, and
+  /// returns the published plan; a plan not kept is destroyed. Published plans live as long
+  /// as the process, so the pointer stays valid.
+  Plan* publish(const PlanKey& key, std::unique_ptr<Plan> plan) {
+    std::lock_guard<std::mutex> guard(mutex_);
+    auto placed = plans_.emplace(key, std::move(plan));
+    return placed.first->second.get();
   }
 
  private:
   std::mutex mutex_;
+  cublasLtHandle_t handle_ = nullptr;
   std::unordered_map<PlanKey, std::unique_ptr<Plan>, PlanKeyHash> plans_;
 };
 
-PlanCache& plan_cache() {
-  static PlanCache instance;
-  return instance;
+/// The state of CUDA device `device` of this process; null for an index outside the devices the
+/// process sees. The table is made once, on first use, with one entry per device, and never
+/// changes after, so finding a device's entry takes no lock.
+DeviceState* device_state(int device) {
+  static std::vector<std::unique_ptr<DeviceState>> states = [] {
+    int count = 0;
+    if (cudaGetDeviceCount(&count) != cudaSuccess) {
+      count = 0;
+    }
+    std::vector<std::unique_ptr<DeviceState>> made;
+    for (int index = 0; index < count; ++index) {
+      made.push_back(std::make_unique<DeviceState>());
+    }
+    return made;
+  }();
+  if (device < 0 || static_cast<size_t>(device) >= states.size()) {
+    return nullptr;
+  }
+  return states[device].get();
 }
 
 }  // namespace
@@ -585,8 +633,12 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   const size_t w_sf_per_g = static_cast<size_t>(n_pad) * static_cast<size_t>(k_sf_pad);
   const size_t w_sf_total = static_cast<size_t>(call->groups) * w_sf_per_g;
 
+  DeviceState* state = device_state(device);
+  if (state == nullptr) {
+    return fail(call, "device %d is not one of the process's devices", device);
+  }
   std::string error;
-  cublasLtHandle_t handle = handles().of(device, capturing, &error);
+  cublasLtHandle_t handle = state->handle(capturing, &error);
   if (handle == nullptr) {
     return fail(call, "%s", error.c_str());
   }
@@ -671,12 +723,18 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
   }
 
   const Workspace workspace{call->workspace, static_cast<size_t>(call->workspace_bytes)};
-  PlanKey pkey{device,        call->groups,         call->m,
-               call->n,       call->k,              call->a_row_stride,
-               call->out_row_stride, call->workspace_bytes};
-  Plan* plan = plan_cache().get_or_build(pkey, handle, workspace, call->weight, call->codes,
-                                         call->out, w_scale_swz,
-                                         a_scale_swz, stream, capturing, &error);
+  const PlanKey pkey{call->groups,         call->m,          call->n,
+                     call->k,              call->a_row_stride, call->out_row_stride,
+                     call->workspace_bytes};
+  Plan* plan = state->find(pkey);
+  if (plan == nullptr) {
+    std::unique_ptr<Plan> built = build_plan(pkey, handle, workspace, call->weight, call->codes,
+                                             call->out, w_scale_swz, a_scale_swz, stream,
+                                             capturing, &error);
+    if (built != nullptr) {
+      plan = state->publish(pkey, std::move(built));
+    }
+  }
   if (plan == nullptr) {
     return fail(call, "%s", error.c_str());
   }
