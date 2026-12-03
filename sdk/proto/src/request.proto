@@ -437,7 +437,6 @@ message EngineCommand {
     // (`HandledBytes.subscription`) through the engine-hosted wasm `Handler`
     // that accepted it; responded with `FormattedEvents`.
     Notify notify = 37;
-    // NAME-PENDING: `fetch_response`.
     // Answer the `Fetch` a `HandleBytes`' handler reported with the next rows
     // of its cursor; responded as that `HandleBytes` is (`HandledBytes`), or
     // with the handler's next `Fetch`. Sent on a connection whose agreed
@@ -717,7 +716,6 @@ message ComputeChoice {
   optional uint32 decode_slot = 3;
 }
 
-// NAME-PENDING: `Fetch`, `Fetch.table`.
 // The handler of a `HandleBytes` reads rows of the observation store's
 // tables, which the daemon holds, through cursors: each `Fetch` asks for the
 // next rows of one, and the handler waits for the `FetchResponse` that
@@ -737,7 +735,6 @@ message Fetch {
   string table = 3;
 }
 
-// NAME-PENDING: `FetchResponse`, `FetchResponse.correlation_id`.
 // The next rows of a cursor a handler fetched (`Fetch`): rows as a JSON array
 // of at most `proto::FETCH_MAX_BYTES` (one row at least, while any is left),
 // each `stats` series' rows read at one instant; an empty array once the
@@ -779,7 +776,6 @@ message MediaFetched {
   uint32 refused = 4;
 }
 
-// NAME-PENDING: `ResponsePart`.
 // A part of the response bytes of the `HandledBytes` that answers command
 // `id`: a response longer than `proto::FETCH_MAX_BYTES` crosses as parts of
 // that size, in order, then the `Operated` whose `HandledBytes.response` is
@@ -852,8 +848,6 @@ message HandledBytes {
   uint64 need_bytes = 8;
 }
 
-// NAME-PENDING: `JobRequest`, `JobCreate`, `JobRecord`, `JobStatus`, `JobFailure`, `JobMedia`,
-// `FormatJob`.
 // An operation on the job records the leader daemon holds: the records of
 // background requests, which outlive the connection that created them and the
 // epoch that computed them.
@@ -1022,7 +1016,6 @@ message Operated {
     ControllerDecision controller_decision = 16;
     Routed routed = 17;
     // `HandleBytes`' handler waits for the next rows of a cursor.
-    // NAME-PENDING: `fetch`.
     Fetch fetch = 18;
     TargetLostStated target_lost_stated = 19;
     // `HandleBytes`' handler waits for the media its request names by URL.

@@ -19,7 +19,6 @@ pub struct Snapshot {
     pub events: Vec<EventRow>,
 }
 
-// NAME-PENDING: `TableProvider`, `TableProvider::scan`.
 /// The rows of the observation tables a statement reads, handed to its execution through scans,
 /// as a DataFusion `TableProvider` hands an executor a table's rows: a scan visits each row once,
 /// and the statement keeps of them only what its result needs (the rows it projects, or each
@@ -80,7 +79,6 @@ fn histogram_column(histogram: Option<&Histogram>) -> Value {
     })
 }
 
-// NAME-PENDING: `stat_columns`.
 /// The columns of the `stats` row `row` as a statement reads them.
 pub fn stat_columns(row: &StatRow) -> Map<String, Value> {
     let mut m = Map::new();
@@ -96,7 +94,6 @@ pub fn stat_columns(row: &StatRow) -> Map<String, Value> {
     m
 }
 
-// NAME-PENDING: `event_columns`.
 /// The columns of the `events` row `row` as a statement reads them.
 pub fn event_columns(row: &EventRow) -> Map<String, Value> {
     let mut m = Map::new();
@@ -109,7 +106,6 @@ pub fn event_columns(row: &EventRow) -> Map<String, Value> {
     m
 }
 
-// NAME-PENDING: `decode_rows`.
 /// Decodes the JSON array `bytes` of rows of `table` (`stats` or `events`, in the schema of
 /// [`StatRow`] or [`EventRow`]) and visits each row's columns, as [`stat_columns`] or
 /// [`event_columns`] give them, as soon as the row is decoded. A row is decoded straight

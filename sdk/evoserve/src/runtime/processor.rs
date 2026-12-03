@@ -97,7 +97,6 @@ pub trait Processor: Sized + 'static {
         Vec::new()
     }
 
-    // NAME-PENDING: `mux`, `Decoded`, `Muxing`.
     /// How the base writes what a media model's decoders generated for one request into its
     /// container ([`Muxing`]): the container's media type and the rates its frames and soundtrack
     /// ([`Decoded`]) are encoded at. The base encodes and multiplexes them itself, so a
@@ -139,18 +138,17 @@ pub trait Processor: Sized + 'static {
         Err(Error::new("the model generates no media"))
     }
 
-    // NAME-PENDING: `dummy_requests` (vLLM's profiling inputs, `get_dummy_processor_inputs`).
-    /// The records of the requests the deployment `served` admits that the base's profile run
-    /// computes the model's functions over, on the meta device, to measure the memory a
-    /// request's calls and buffers take and the kernels they launch: the largest, one of each
-    /// kind of conditioning it serves at each of its sizes, and the same requests at every
-    /// shorter length the model admits, since a length sets extents a kernel may be compiled
-    /// for. A kernel no record launched is not compiled, and a request that needs it fails, so
-    /// the records span every extent a request can take. Each record is as
-    /// [`Processor::process`] lowers a request, its media's facts the largest the deployment
-    /// admits at its length; no medium is read. The profile computes every call of a record's
-    /// plan once per size and kind, and each function once in another prompt capacity or at
-    /// another length.
+    /// The dummy requests (vLLM's profiling inputs, `get_dummy_processor_inputs`): the records of
+    /// the requests the deployment `served` admits that the base's profile run computes the model's
+    /// functions over, on the meta device, to measure the memory a request's calls and buffers take
+    /// and the kernels they launch: the largest, one of each kind of conditioning it serves at each
+    /// of its sizes, and the same requests at every shorter length the model admits, since a length
+    /// sets extents a kernel may be compiled for. A kernel no record launched is not compiled, and
+    /// a request that needs it fails, so the records span every extent a request can take. Each
+    /// record is as [`Processor::process`] lowers a request, its media's facts the largest the
+    /// deployment admits at its length; no medium is read. The profile computes every call of a
+    /// record's plan once per size and kind, and each function once in another prompt capacity or
+    /// at another length.
     ///
     /// # Errors
     ///
@@ -162,7 +160,6 @@ pub trait Processor: Sized + 'static {
     }
 }
 
-// NAME-PENDING: `Video`, `Reference`, `ReferenceKind`, `Served`, `process`.
 /// A media generation request as the base parsed it from the client's body (OpenAI's video
 /// request: JSON, or a `multipart/form-data` form), its references' containers fetched.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

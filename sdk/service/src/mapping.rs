@@ -15,7 +15,6 @@ use std::os::fd::{AsFd, AsRawFd as _};
 use memmap2::{Mmap, MmapOptions};
 use rustix::fs::SealFlags;
 
-// NAME-PENDING: `Mapping`, `Mapping::file`, `Mapping::sealed`.
 /// A read-only shared mapping of a file's bytes, unmapped when this value drops. The file it was
 /// made from may be closed meanwhile; the mapping keeps the file's pages.
 #[derive(Debug)]

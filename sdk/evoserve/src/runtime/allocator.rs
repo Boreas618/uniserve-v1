@@ -153,24 +153,23 @@ pub fn arenas() -> Vec<Arena> {
     base::allocator_arenas()
 }
 
-// NAME-PENDING: `FETCH_MAX_PAGES`; `FETCH FORWARD n` (SQL cursors), the fetch size of a JDBC
-// `Statement` (`proto::FETCH_MAX_ROWS`).
-/// The pages one batch of [`held`] delivers at most. The calling instance's budget is replenished
-/// as each batch arrives, so a batch bounds the work per page an allocator may do as it learns an
-/// arena: at the 10,000,000 instructions of a schedule's call (`scheduler_config.schedule_fuel`), a
-/// batch of this many pages leaves each about 9,700, seven times what the built-in `slab` takes to
-/// receive and record one (about 1,400: 33,772,179 for the 24,576 pages of a full 3 GiB arena of
-/// 128 KiB pages, measured through the built-in packages' module).
+/// The pages one batch of [`held`] delivers at most, its fetch size (the `n` of SQL's `FETCH
+/// FORWARD n`, as `proto::FETCH_MAX_ROWS` bounds a cursor's rows). The calling instance's budget is
+/// replenished as each batch arrives, so a batch bounds the work per page an allocator may do as it
+/// learns an arena: at the 10,000,000 instructions of a schedule's call
+/// (`scheduler_config.schedule_fuel`), a batch of this many pages leaves each about 9,700, seven
+/// times what the built-in `slab` takes to receive and record one (about 1,400: 33,772,179 for the
+/// 24,576 pages of a full 3 GiB arena of 128 KiB pages, measured through the built-in packages'
+/// module).
 pub const FETCH_MAX_PAGES: usize = 1024;
 
-// NAME-PENDING: `GRANULARITY`; CUDA's allocation granularity (`cuMemGetAllocationGranularity`).
-/// The driver's allocation granularity on Hopper and Blackwell: the quantum an arena's bytes
-/// change by when its device's quota changes, and the measure of the arena an allocator's call is
-/// given fuel to index. A call that names an arena its instance has not named at its current
-/// bytes, and every `migrate`, counts one item of work for every this many bytes of the arena
-/// beside the demands or pages it names, so an allocator whose index costs a bounded number of
-/// instructions per granule (re)builds it within its call's fuel at any arena size, as long as it
-/// does so in the call that names the arena.
+/// The driver's allocation granularity on Hopper and Blackwell (`cuMemGetAllocationGranularity`):
+/// the quantum an arena's bytes change by when its device's quota changes, and the measure of the
+/// arena an allocator's call is given fuel to index. A call that names an arena its instance has
+/// not named at its current bytes, and every `migrate`, counts one item of work for every this many
+/// bytes of the arena beside the demands or pages it names, so an allocator whose index costs a
+/// bounded number of instructions per granule (re)builds it within its call's fuel at any arena
+/// size, as long as it does so in the call that names the arena.
 pub const GRANULARITY: u64 = 2 << 20;
 
 /// The pages the base holds in arena `arena`, by offset: every page placed there and not yet
