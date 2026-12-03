@@ -189,8 +189,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="            let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;",
-                new="            let passed = w > 0 && w <= kept + 1 && (k + 1) * b <= kept + 1 - w;",
+                old="        let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;",
+                new="        let passed = w > 0 && w <= kept + 1 && (k + 1) * b <= kept + 1 - w;",
             ),
         ),
         workload="window",
@@ -474,8 +474,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="                    } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
-                new="                    } else if false && !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
+                old="                } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
+                new="                } else if false && !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
             ),
         ),
         workload="commit",
@@ -487,8 +487,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="                    } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
-                new="                    } else if (k + 1) * b > n && (k + 1) * b <= kept {",
+                old="                } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {",
+                new="                } else if (k + 1) * b > n && (k + 1) * b <= kept {",
             ),
         ),
         workload="no_write",
@@ -595,8 +595,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_commit.rs",
-                old="            let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;",
-                new="            let passed = false;",
+                old="        let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;",
+                new="        let passed = false;",
             ),
         ),
         workload="window",
