@@ -36,7 +36,7 @@ use storage::runtime::{Completion, GroupId, Open, Opened, Request, RequestId, Se
 
 use crate::batch::{Batch, BatchOutput, Capacity, ErrorCode};
 use crate::memory::pool::info::CacheTable;
-use crate::memory::room::{DeviceRoom, Room, UpdateRoom, WeightsUpdated};
+use crate::memory::room::{DeviceRoom, ProcessUse, Room, UpdateRoom, WeightsUpdated};
 use crate::worker::capture::Key;
 
 /// Engine-to-worker request envelope.
@@ -252,6 +252,12 @@ pub enum DataOperation {
     RestoreGraphs,
     /// Reserves what the ranks' processes hold beside their pools in their GPUs' quotas.
     ReserveServing,
+    /// Responds what the peer's process holds on each GPU of its ranks beside what its
+    /// `Item::Process` reservation charges there (`WeightBinding::process_use`).
+    ProcessUse,
+    /// Reserves, on each GPU of the peer's ranks that `processes` names by its identity, the bytes
+    /// it states as the process's `Item::Process` (`WeightBinding::charge_process`).
+    ChargeProcess { processes: BTreeMap<[u8; 16], u64> },
     /// Instantiates every graph of the ranks' warm-up the probe left (`WeightBinding::instantiate_graphs`).
     InstantiateGraphs,
     /// Puts the redistribution of the routed experts made for `order` in place. Responds to each
@@ -384,7 +390,7 @@ pub(crate) struct AdapterReport {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum OperatedReply {
     /// Acknowledgement for operations that return no payload (`SetFractions`, `SuspendGraphs`,
-    /// `RestoreGraphs`, `ReserveServing`, `LoadModules`, `Reclaim`).
+    /// `RestoreGraphs`, `ReserveServing`, `ChargeProcess`, `LoadModules`, `Reclaim`).
     Unit,
     /// Boolean reply (`AwaitModules`).
     Bool(bool),
@@ -403,6 +409,8 @@ pub(crate) enum OperatedReply {
     WarmRooms(Vec<DeviceRoom>),
     /// Per-rank generation update room measurements (`UpdateRoom`).
     UpdateRooms(Vec<UpdateRoom>),
+    /// Per-GPU process measurement beside its reservation (`ProcessUse`).
+    ProcessUse(Vec<ProcessUse>),
     /// Per-GPU quota limit reduction in bytes (`LoweredLimits`).
     LoweredLimits(BTreeMap<[u8; 16], u64>),
     /// Per-rank expert commit reports (`CommitExperts`).
@@ -426,6 +434,7 @@ impl OperatedReply {
             Self::DeviceRooms(_) => "device_rooms",
             Self::WarmRooms(_) => "warm_rooms",
             Self::UpdateRooms(_) => "update_rooms",
+            Self::ProcessUse(_) => "process_use",
             Self::LoweredLimits(_) => "lowered_limits",
             Self::WeightsUpdated(_) => "weights_updated",
             Self::ServingOrder(_) => "serving_order",

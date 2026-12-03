@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use crate::executor::messages::{DataOperation, RankOperation, RankReports};
 use crate::executor::upstream::Operate;
-use crate::process::binding::WeightsUpdated;
+use crate::process::binding::{ProcessUse, WeightsUpdated};
 use anyhow::{Context as _, Result, anyhow, bail};
 use arc_swap::ArcSwap;
 use crossbeam_channel::Sender;
@@ -273,6 +273,49 @@ pub(crate) fn make_room(
         withdrawn.context("withdrawing the KV cache's tail segments")?;
     }
     Ok(())
+}
+
+/// Charges what a generation's preparation grew the epoch's processes by in their GPUs' quotas,
+/// once the preparation allocated its storages (its kernel modules loaded, what a native module
+/// allocated for itself) and before it reports the generation prepared. `grown` is each process
+/// on a GPU that measured past its reservation there ([`WeightBinding::process_use`]): the KV
+/// cache gives back the room the GPU's quota lacks for the bytes past it ([`make_room`], the
+/// blocks the shrink evicts demoted to the host tier first, their requests waited for within
+/// `wait`), and the process's `Item::Process` is raised to what it measured. Runs on the
+/// operations thread, as the room of the generation's graphs does, so no grow takes the room
+/// between the release and the raise. The reservations fall back to what the processes measure
+/// once the update's commit, rollback or discard released the superseded storages
+/// (`WeightBinding::settle_process`), and the KV cache grows into the room then.
+///
+/// # Errors
+///
+/// As [`make_room`] when the KV cache cannot give back the room, with no reservation raised; the
+/// quota's refusal of a raise. The preparation fails with it, and its discard releases what it
+/// allocated.
+pub(crate) fn charge_process(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    grown: &[ProcessUse],
+    wait: Duration,
+) -> Result<()> {
+    tracing::info!(
+        ?grown,
+        "the KV cache gives room to what a generation's preparation grew the process by"
+    );
+    let lacking: BTreeMap<[u8; 16], u64> = grown
+        .iter()
+        .map(|process| (process.gpu, process.growth()))
+        .collect();
+    make_room(schedulers, head, binding, (0, &lacking), true, wait)?;
+
+    let measured: BTreeMap<[u8; 16], u64> = grown
+        .iter()
+        .map(|process| (process.gpu, process.measured))
+        .collect();
+    binding
+        .charge_process(&measured)
+        .context("raising the process's reservation to what it measured")
 }
 
 /// Lowers every rank's share of its GPU to `fractions`'s, by the rank's number

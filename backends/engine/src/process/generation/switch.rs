@@ -697,10 +697,19 @@ fn renumber(schedulers: &[Sender<Message>], numerics: Numerics) -> Result<()> {
 /// (`cuDeviceGraphMemTrim`).
 ///
 /// Unreferenced images are kept for a re-attach within a count, and only while the process holds
-/// no more device memory beside its pools and storages than its ranks reserved in each GPU's
-/// quota (`WeightBinding::exceeding_reservation`, measured once the deferred releases are
-/// flushed): a process that holds more unloads every unreferenced image, which frees what their
-/// code and what a native module allocated for itself took.
+/// no more device memory beside its pools and storages than its ranks reserved as their warm
+/// process in each GPU's quota (`WeightBinding::exceeding_reservation`, measured once the
+/// deferred releases are flushed): a process that holds more unloads every unreferenced image,
+/// which frees what their code and what a native module allocated for itself took. The warm
+/// figure stays their budget, because the process's reservation follows what it measures: kept
+/// images are charged in the quota with the rest of the process, and a budget of the charged
+/// figure would keep every image a generation left and shrink the KV cache by each.
+///
+/// Last, the process's `Item::Process` in each GPU's quota is set to what it measures once all of
+/// that is released and trimmed (`WeightBinding::settle_process`): it falls by what the superseded
+/// generation's storages took, which a generation's preparation charged
+/// (`crate::process::operations::charge_process`), and the KV cache grows into it at the update's
+/// end.
 ///
 /// Caller invariant: invoked only while every scheduler is paused at a quiescent batch boundary so
 /// zero NCCL collectives are in flight on any rank (local or peer).
@@ -730,9 +739,9 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
     platform::reclaim::flush()
         .context("flushing deferred CUDA releases at quiescent generation boundary")?;
 
-    // What the process holds past its reservation once the superseded generations' releases ran:
-    // an unreferenced image is kept for a re-attach only within the reservation. The process is
-    // measured only when there is such an image to unload.
+    // What the process holds past its warm reservation once the superseded generations'
+    // releases ran: an unreferenced image is kept for a re-attach only within the warm figure.
+    // The process is measured here only when there is such an image to unload.
     if let Some(compiler) = compiler.filter(|compiler| compiler.holds_unused_images()) {
         let exceeded = match binding.exceeding_reservation() {
             Ok(exceeding) => {
@@ -741,8 +750,8 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
                         device = device.0,
                         process,
                         reserved,
-                        "the process holds more device memory than it reserved in the GPU's \
-                         quota: its unreferenced module images are unloaded"
+                        "the process holds more device memory than its warm process reserved \
+                         in the GPU's quota: its unreferenced module images are unloaded"
                     );
                 }
                 !exceeding.is_empty()
@@ -794,7 +803,12 @@ pub(crate) fn reclaim_local(workers: &[Arc<Worker>], binding: &WeightBinding) ->
             "reclaimed deferred CUDA resources and trimmed graph memory at batch boundary"
         );
     }
-    Ok(())
+
+    // What the process holds is final for this boundary once the graph memory is trimmed: its
+    // reservation follows it.
+    binding
+        .settle_process()
+        .context("setting the process's reservation to what it holds once released")
 }
 
 /// Runs [`reclaim_local`] and peer reclamation (`DataOperation::Reclaim`) inside an already-held
