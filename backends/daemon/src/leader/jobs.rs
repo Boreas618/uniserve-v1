@@ -19,7 +19,7 @@
 //! A hot restart of the daemon (its `exec`) hands the records to the next image: each record,
 //! the media it holds (by the descriptor of its shared memory, which the exec keeps open), and
 //! for a job still running the position its driver stopped its request's event stream at
-//! ([`Jobs::pause`]). The next image restores them ([`Jobs::restore`]) and takes each running
+//! ([`Jobs::save`]). The next image restores them ([`Jobs::restore`]) and takes each running
 //! request's stream over where it stopped ([`resume`]), as it takes over a response in flight;
 //! an exec that does not happen resumes them in this image the same way.
 
@@ -38,21 +38,23 @@ use tracing::{info, warn};
 use super::Leader;
 use super::migration::RequestEvents;
 
-// NAME-PENDING: `JobStream`, `Kept`, `Jobs::pause`, `Jobs::restore`, `resume`.
-/// Where a running job's driver stopped its request's event stream for an exec: the engine
+/// Where a running job's driver stopped its request's event stream for an exec, as a change
+/// stream's resume token (MongoDB's `resumeToken`) names where a consumer goes on: the engine
 /// request on its replica, the events the driver consumed, and the request's record (the
 /// request interface's message), from which the next image takes the stream over.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct JobStream {
+pub(crate) struct ResumeToken {
     pub(crate) replica: usize,
     pub(crate) engine_request: u64,
     pub(crate) consumed: u64,
     pub(crate) record: Option<Vec<u8>>,
 }
 
-/// A job as an exec hands it to the next image ([`Jobs::pause`], [`Jobs::restore`]).
+/// A job as an exec hands it to the next image, as a save hands a suspended domain's state to
+/// its restore (Xen's `xl save` and `xl restore`; CRIU's dump and restore) ([`Jobs::save`],
+/// [`Jobs::restore`]).
 #[derive(Clone, Debug)]
-pub(crate) struct Kept {
+pub(crate) struct SavedJob {
     pub(crate) record: JobRecord,
     /// A completed job's media, or the media a running job's request generated before it
     /// finished.
@@ -60,11 +62,11 @@ pub(crate) struct Kept {
     /// When its request first reported, in nanoseconds since the Unix epoch.
     pub(crate) started_ns: Option<u64>,
     /// Where a running job's stream stopped; `None` for a finished job.
-    pub(crate) stream: Option<JobStream>,
+    pub(crate) stream: Option<ResumeToken>,
 }
 
 /// What a driver answers an exec's pause with: where it stopped its stream.
-type Pause = oneshot::Sender<oneshot::Sender<JobStream>>;
+type Pause = oneshot::Sender<oneshot::Sender<ResumeToken>>;
 
 /// How long an exec's pause waits for a driver to stop at an event boundary: a driver waits on
 /// nothing but its request's next event, so it answers at once.
@@ -124,7 +126,7 @@ struct State {
     /// Bytes of media the completed records hold together.
     retained: usize,
     /// The streams of running jobs an exec's pause stopped, which [`resume`] takes over.
-    handed: Vec<(String, JobStream)>,
+    handed: Vec<(String, ResumeToken)>,
 }
 
 impl State {
@@ -234,7 +236,7 @@ impl Jobs {
 
     /// Registers the driver of job `id`: the receiver an exec's pause reaches it on, `None` when
     /// no record `id` is kept.
-    fn attach(&self, id: &str) -> Option<oneshot::Receiver<oneshot::Sender<JobStream>>> {
+    fn attach(&self, id: &str) -> Option<oneshot::Receiver<oneshot::Sender<ResumeToken>>> {
         let mut state = service::lock(&self.state);
         let entry = state.entry(id)?;
         let (pause, paused) = oneshot::channel();
@@ -246,7 +248,7 @@ impl Jobs {
     /// record, in creation order, with its media and, for a running job, where its stream
     /// stopped. The stopped streams are also kept for [`resume`], which an exec that does not
     /// happen runs in this image.
-    pub(crate) async fn pause(&self) -> Vec<Kept> {
+    pub(crate) async fn save(&self) -> Vec<SavedJob> {
         let pauses: Vec<(String, Pause)> = {
             let mut state = service::lock(&self.state);
             state
@@ -264,7 +266,7 @@ impl Jobs {
                 .ok()?;
             Some((id, stream))
         });
-        let handed: BTreeMap<String, JobStream> = futures::future::join_all(stopped)
+        let handed: BTreeMap<String, ResumeToken> = futures::future::join_all(stopped)
             .await
             .into_iter()
             .flatten()
@@ -275,7 +277,7 @@ impl Jobs {
         state
             .entries
             .values()
-            .map(|entry| Kept {
+            .map(|entry| SavedJob {
                 record: entry.record.clone(),
                 media: entry.media.clone().or_else(|| entry.generated.clone()),
                 started_ns: entry.started.and_then(|started| {
@@ -290,7 +292,7 @@ impl Jobs {
     /// Replaces the records with `kept`, as an exec handed them over, at `now` (Unix seconds).
     /// A running job comes back with its stream for [`resume`]; one whose driver did not stop
     /// at a boundary has no stream to go on with and fails.
-    pub(crate) fn restore(&self, kept: Vec<Kept>, limits: &VideoJobs, now: u64) {
+    pub(crate) fn restore(&self, kept: Vec<SavedJob>, limits: &VideoJobs, now: u64) {
         let mut state = State::default();
         for job in kept {
             let finished = matches!(
@@ -331,7 +333,7 @@ impl Jobs {
 
     /// The streams [`resume`] takes over, with each job's cancellation; the streams of records
     /// cancelled meanwhile are left out.
-    fn take_handed(&self) -> Vec<(String, JobStream, CancellationToken)> {
+    fn take_handed(&self) -> Vec<(String, ResumeToken, CancellationToken)> {
         let mut state = service::lock(&self.state);
         let handed = std::mem::take(&mut state.handed);
         handed
@@ -521,7 +523,7 @@ pub(crate) fn unix_now() -> u64 {
 ///
 /// A request that finishes without media, ends otherwise than completed, is refused or loses
 /// its stream fails its job. A cancelled record ends the request (its stream is cancelled). An
-/// exec's pause ([`Jobs::pause`]) stops the driver at an event boundary, handing its stream over
+/// exec's save ([`Jobs::save`]) stops the driver at an event boundary, handing its stream over
 /// as it stands on `replica`.
 pub(crate) async fn drive(
     jobs: Arc<Jobs>,
@@ -552,7 +554,7 @@ pub(crate) async fn drive(
                     pause = None;
                     continue;
                 };
-                let stream = events.engine_request_id().map(|engine_request| JobStream {
+                let stream = events.engine_request_id().map(|engine_request| ResumeToken {
                     replica,
                     engine_request: engine_request.0,
                     consumed: events.progress().0,
@@ -654,7 +656,7 @@ pub(crate) async fn drive(
     }
 }
 
-/// Takes over the streams of the running jobs an exec's pause stopped ([`Jobs::pause`],
+/// Takes over the streams of the running jobs an exec's save stopped ([`Jobs::save`],
 /// [`Jobs::restore`]) on `leader`'s replicas and drives each again; a stream that cannot be
 /// taken over fails its job.
 pub(crate) fn resume(leader: &Arc<Leader>) {

@@ -37,7 +37,7 @@ pub enum Origin {
 /// What every call the base makes into an instance runs within.
 ///
 /// A call is armed with the whole budget when it starts, and armed again with it each time a
-/// host object it calls delivers it a batch of the input it processes ([`rearm_budget`]): the
+/// host object it calls delivers it a batch of the input it processes ([`replenish_budget`]): the
 /// budget bounds the instance's work between two batches the host delivers, not over the call,
 /// so a call that consumes an input of any length a batch at a time (a statement reading a table
 /// through cursors) runs to its end while each batch is processed within the budget. A call that
@@ -194,8 +194,8 @@ pub(crate) struct StoreState {
     pub(crate) wasm_remaining_ticks: Option<u64>,
     /// Engine epoch observed when control last entered wasm execution for the active call.
     pub(crate) wasm_entered_epoch: Option<u64>,
-    /// The budget the active call was armed with, which a host object's delivery re-arms
-    /// ([`rearm_budget`]); `None` before the first call.
+    /// The budget the active call was armed with, which a host object's delivery replenishes
+    /// ([`replenish_budget`]); `None` before the first call.
     pub(crate) budget: Option<Budget>,
     pub(crate) limits: StoreLimits,
     pub(crate) observer: Option<Observer>,
@@ -268,29 +268,29 @@ thread_local! {
     /// Boundary crossings on this thread since [`take_crossings`] last read them.
     static CROSSINGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// Whether the host object being called on this thread delivered a batch of the input its
-    /// caller processes ([`rearm_budget`]).
-    static REARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// caller processes ([`replenish_budget`]).
+    static REPLENISHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-// NAME-PENDING: `rearm_budget`.
+/// Clears the per-thread budget-replenishment flag before entering a host object call.
+pub(super) fn clear_replenished() {
+    REPLENISHED.set(false);
+}
+
+/// Consumes whether a host object call on this thread replenished the instance's budget.
+pub(super) fn take_replenished() -> bool {
+    REPLENISHED.replace(false)
+}
+
 /// Called by a host object's implementation while it serves a call from an instance: the call
 /// delivers the instance a batch of the input the instance's call processes (the next rows of a
-/// table it reads through a cursor), and the instance's call is armed again with its whole
-/// budget once the object returns. A budget then bounds the work an instance does between two
-/// deliveries, so a call that consumes an input of any length, a batch at a time, runs while each
-/// batch is processed within the budget; a call that receives nothing is bounded as before.
-/// Clears the per-thread budget-rearm flag before entering a host object call.
-pub(super) fn clear_rearmed() {
-    REARMED.set(false);
-}
-
-/// Consumes whether a host object call on this thread rearmed the instance's budget.
-pub(super) fn take_rearmed() -> bool {
-    REARMED.replace(false)
-}
-
-pub fn rearm_budget() {
-    REARMED.set(true);
+/// table it reads through a cursor), and the instance's call has its whole budget replenished
+/// once the object returns, as a constant-bandwidth server replenishes a task's budget. A budget
+/// then bounds the work an instance does between two deliveries, so a call that consumes an
+/// input of any length, a batch at a time, runs while each batch is processed within the budget;
+/// a call that receives nothing is bounded as before.
+pub fn replenish_budget() {
+    REPLENISHED.set(true);
 }
 
 /// The crossings of the module boundary the calling thread made since it last asked.

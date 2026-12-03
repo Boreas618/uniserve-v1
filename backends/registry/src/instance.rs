@@ -21,7 +21,7 @@ use wasmtime::{Linker, Store};
 pub use self::imports::PROBE;
 pub(crate) use self::imports::shared_linker;
 use self::store::exchange_respond;
-pub use self::store::{Budget, Entry, Origin, Span, rearm_budget, take_crossings};
+pub use self::store::{Budget, Entry, Origin, Span, replenish_budget, take_crossings};
 pub(crate) use self::store::{
     KERNEL, ModuleExports, StoreState, arm_budget, classify_trap, exchange, new_store, observe,
     respond,
