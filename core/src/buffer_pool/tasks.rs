@@ -2487,6 +2487,30 @@ impl BufferPool {
                     }
                 };
             };
+
+            // A load fill is a worker copy, whose whole list has no deadline; this list's first
+            // copy had one, so it holds no load fill and every load fill stays visible (P5).
+            let tkey = old(self).copies.keys_spec()[cidx as int];
+            old(self).copies.lemma_map_view_at(cidx as int);
+            assert(pre_copies_map[tkey] == pre_copies_vals[cidx as int]);
+            assert(orig_list == pre_copies_map[tkey]@);
+            assert forall|j: int| 0 <= j < new_list@.len() implies !super::is_load_fill(#[trigger] new_list@[j]) by {
+                if super::is_load_fill(new_list@[j]) {
+                    assert(new_list@[j].fill == orig_list[j].fill && new_list@[j].to == orig_list[j].to);
+                    reveal(super::fills_visible_wf);
+                    assert(orig_list[j].deadline.is_none());
+                    assert(super::is_worker_copy(pre_copies_map[tkey]@[j]));
+                    assert(pre_copies_map[tkey]@[0].deadline.is_none());
+                }
+            };
+            super::lemma_fills_visible_no_fills(
+                pre_copies_map,
+                self.cache.map_view(),
+                self.sessions.map_view(),
+                tkey,
+                new_list,
+            );
+            assert(self.copies.map_view() =~= pre_copies_map.insert(tkey, new_list));
         }
         let completion = match target {
             Some(Target::Entry { remote: true, .. }) => match self.responses_remove(task) {

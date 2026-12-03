@@ -3122,6 +3122,308 @@ impl BufferPool {
         Ok((wrd, put, cfl))
     }
 
+    /// Whether `client`'s session sees every device copy of block `bid` (`true` only if so).
+    fn block_seen(&self, bid: BlockId, client: ClientId) -> (res: bool)
+        requires
+            self.struct_inv(),
+        ensures
+            res ==> super::block_seen_spec(self.cache.vals_spec(), self.sessions.map_view(), bid, client),
+    {
+        let mut ci: usize = 0;
+        while ci < self.cache.len()
+            invariant
+                self.struct_inv(),
+                0 <= ci <= self.cache.vals_spec().len(),
+                forall|a: int, d: int|
+                    0 <= a < ci && 0 <= d < self.cache.vals_spec()[a].device@.len()
+                        && (#[trigger] self.cache.vals_spec()[a].device@[d]).0 == bid
+                        ==> super::spec_visible_client(
+                            self.sessions.map_view(),
+                            self.cache.vals_spec()[a].device@[d].1,
+                            client,
+                        ),
+            decreases self.cache.vals_spec().len() - ci,
+        {
+            proof {
+                self.cache.lemma_wf_lens();
+            }
+            let entry = self.cache.val_at(ci);
+            let mut d: usize = 0;
+            while d < entry.device.len()
+                invariant
+                    self.struct_inv(),
+                    0 <= ci < self.cache.vals_spec().len(),
+                    *entry == self.cache.vals_spec()[ci as int],
+                    0 <= d <= entry.device@.len(),
+                    forall|a: int, e: int|
+                        0 <= a < ci && 0 <= e < self.cache.vals_spec()[a].device@.len()
+                            && (#[trigger] self.cache.vals_spec()[a].device@[e]).0 == bid
+                            ==> super::spec_visible_client(
+                                self.sessions.map_view(),
+                                self.cache.vals_spec()[a].device@[e].1,
+                                client,
+                            ),
+                    forall|e: int|
+                        0 <= e < d && (#[trigger] entry.device@[e]).0 == bid
+                            ==> super::spec_visible_client(self.sessions.map_view(), entry.device@[e].1, client),
+                decreases entry.device@.len() - d,
+            {
+                let (b, maker) = entry.device[d];
+                if b == bid && !self.visible(maker, client) {
+                    return false;
+                }
+                d = d + 1;
+            }
+            ci = ci + 1;
+        }
+        proof {
+            self.cache.lemma_wf_lens();
+        }
+        true
+    }
+
+    /// Validates `pins_visible_wf` on a restored pool image: every block an owner holds shared
+    /// has no device copy that an epoch on trial other than its session's epoch made.
+    fn validate_pins_visible(&self) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+        ensures
+            res.is_ok() ==> super::pins_visible_wf(
+                self.owners.map_view(),
+                self.cache.map_view(),
+                self.sessions.map_view(),
+            ),
+    {
+        let mut oi: usize = 0;
+        while oi < self.owners.len()
+            invariant
+                self.struct_inv(),
+                0 <= oi <= self.owners.vals_spec().len(),
+                forall|a: int, cls: int, j: int|
+                    0 <= a < oi && 0 <= cls < self.owners.vals_spec()[a].tables@.len()
+                        && 0 <= j < self.owners.vals_spec()[a].tables@[cls]@.len()
+                        ==> match (#[trigger] self.owners.vals_spec()[a].tables@[cls]@[j]).1 {
+                            Held::Shared(b) => super::block_seen_spec(
+                                self.cache.vals_spec(),
+                                self.sessions.map_view(),
+                                b,
+                                self.owners.keys_spec()[a].0,
+                            ),
+                            Held::Private(_) => true,
+                        },
+            decreases self.owners.vals_spec().len() - oi,
+        {
+            proof {
+                self.owners.lemma_wf_lens();
+            }
+            let client = self.owners.key_at(oi).0;
+            let owner = self.owners.val_at(oi);
+            let mut cls: usize = 0;
+            while cls < owner.tables.len()
+                invariant
+                    self.struct_inv(),
+                    0 <= oi < self.owners.vals_spec().len(),
+                    *owner == self.owners.vals_spec()[oi as int],
+                    client == self.owners.keys_spec()[oi as int].0,
+                    0 <= cls <= owner.tables@.len(),
+                    forall|a: int, c: int, j: int|
+                        0 <= a < oi && 0 <= c < self.owners.vals_spec()[a].tables@.len()
+                            && 0 <= j < self.owners.vals_spec()[a].tables@[c]@.len()
+                            ==> match (#[trigger] self.owners.vals_spec()[a].tables@[c]@[j]).1 {
+                                Held::Shared(b) => super::block_seen_spec(
+                                    self.cache.vals_spec(),
+                                    self.sessions.map_view(),
+                                    b,
+                                    self.owners.keys_spec()[a].0,
+                                ),
+                                Held::Private(_) => true,
+                            },
+                    forall|c: int, j: int|
+                        0 <= c < cls && 0 <= j < owner.tables@[c]@.len()
+                            ==> match (#[trigger] owner.tables@[c]@[j]).1 {
+                                Held::Shared(b) => super::block_seen_spec(
+                                    self.cache.vals_spec(),
+                                    self.sessions.map_view(),
+                                    b,
+                                    client,
+                                ),
+                                Held::Private(_) => true,
+                            },
+                decreases owner.tables@.len() - cls,
+            {
+                let table = &owner.tables[cls];
+                let mut j: usize = 0;
+                while j < table.len()
+                    invariant
+                        self.struct_inv(),
+                        0 <= cls < owner.tables@.len(),
+                        *table == owner.tables@[cls as int],
+                        0 <= j <= table@.len(),
+                        forall|e: int|
+                            0 <= e < j ==> match (#[trigger] table@[e]).1 {
+                                Held::Shared(b) => super::block_seen_spec(
+                                    self.cache.vals_spec(),
+                                    self.sessions.map_view(),
+                                    b,
+                                    client,
+                                ),
+                                Held::Private(_) => true,
+                            },
+                    decreases table@.len() - j,
+                {
+                    if let Held::Shared(b) = table[j].1 {
+                        if !self.block_seen(b, client) {
+                            return Err("a pinned device copy is of another epoch on trial".to_owned());
+                        }
+                    }
+                    j = j + 1;
+                }
+                cls = cls + 1;
+            }
+            oi = oi + 1;
+        }
+        proof {
+            reveal(super::pins_visible_wf);
+            self.owners.lemma_wf_lens();
+            self.cache.lemma_wf_lens();
+            let owners = self.owners.map_view();
+            let sessions = self.sessions.map_view();
+            assert forall|k: Key, d: int|
+                self.cache.map_view().dom().contains(k) && 0 <= d < self.cache.map_view()[k].device@.len()
+                implies super::device_pins_visible(owners, sessions, #[trigger] self.cache.map_view()[k].device@[d])
+            by {
+                let copy = self.cache.map_view()[k].device@[d];
+                let ci = choose|i: int| 0 <= i < self.cache.keys_spec().len() && self.cache.keys_spec()[i] == k;
+                self.cache.lemma_map_view_at(ci);
+                assert(self.cache.vals_spec()[ci].device@[d] == copy);
+                assert forall|o: (ClientId, crate::storage::OwnerId)| #[trigger] super::owner_pins(owners, o, copy.0)
+                    implies super::spec_visible_client(sessions, copy.1, o.0)
+                by {
+                    let a = choose|i: int| 0 <= i < self.owners.keys_spec().len() && self.owners.keys_spec()[i] == o;
+                    self.owners.lemma_map_view_at(a);
+                    let ow = self.owners.vals_spec()[a];
+                    crate::collections::lemma_seq_sum_pos(ow.tables@, super::f_owner_table_shared_refs(copy.0));
+                    let c = choose|c: int| 0 <= c < ow.tables@.len()
+                        && super::f_owner_table_shared_refs(copy.0)(#[trigger] ow.tables@[c]) > 0;
+                    crate::collections::lemma_seq_sum_pos(ow.tables@[c]@, super::f_held_shared_refs(copy.0));
+                    let j = choose|j: int| 0 <= j < ow.tables@[c]@.len()
+                        && super::f_held_shared_refs(copy.0)(#[trigger] ow.tables@[c]@[j]) > 0;
+                    assert(ow.tables@[c]@[j].1 == Held::Shared(copy.0));
+                    assert(super::block_seen_spec(self.cache.vals_spec(), sessions, copy.0, o.0));
+                };
+            };
+        }
+        Ok(())
+    }
+
+    /// Validates `fills_visible_wf` on a restored pool image: every load fill has no deadline
+    /// and its task's session sees the device block it fills.
+    fn validate_fills_visible(&self) -> (res: Result<(), String>)
+        requires
+            self.struct_inv(),
+        ensures
+            res.is_ok() ==> super::fills_visible_wf(
+                self.copies.map_view(),
+                self.cache.map_view(),
+                self.sessions.map_view(),
+            ),
+    {
+        let mut ti: usize = 0;
+        while ti < self.copies.len()
+            invariant
+                self.struct_inv(),
+                0 <= ti <= self.copies.vals_spec().len(),
+                forall|a: int, j: int|
+                    0 <= a < ti && 0 <= j < self.copies.vals_spec()[a]@.len()
+                        && super::is_load_fill(#[trigger] self.copies.vals_spec()[a]@[j])
+                        ==> self.copies.vals_spec()[a]@[j].deadline.is_none() && super::block_seen_spec(
+                            self.cache.vals_spec(),
+                            self.sessions.map_view(),
+                            self.copies.vals_spec()[a]@[j].write,
+                            self.copies.keys_spec()[a].0.0,
+                        ),
+            decreases self.copies.vals_spec().len() - ti,
+        {
+            proof {
+                self.copies.lemma_wf_lens();
+            }
+            let client = self.copies.key_at(ti).0.0;
+            let list = self.copies.val_at(ti);
+            let mut j: usize = 0;
+            while j < list.len()
+                invariant
+                    self.struct_inv(),
+                    0 <= ti < self.copies.vals_spec().len(),
+                    *list == self.copies.vals_spec()[ti as int],
+                    client == self.copies.keys_spec()[ti as int].0.0,
+                    0 <= j <= list@.len(),
+                    forall|a: int, e: int|
+                        0 <= a < ti && 0 <= e < self.copies.vals_spec()[a]@.len()
+                            && super::is_load_fill(#[trigger] self.copies.vals_spec()[a]@[e])
+                            ==> self.copies.vals_spec()[a]@[e].deadline.is_none() && super::block_seen_spec(
+                                self.cache.vals_spec(),
+                                self.sessions.map_view(),
+                                self.copies.vals_spec()[a]@[e].write,
+                                self.copies.keys_spec()[a].0.0,
+                            ),
+                    forall|e: int|
+                        0 <= e < j && super::is_load_fill(#[trigger] list@[e])
+                            ==> list@[e].deadline.is_none() && super::block_seen_spec(
+                                self.cache.vals_spec(),
+                                self.sessions.map_view(),
+                                list@[e].write,
+                                client,
+                            ),
+                decreases list@.len() - j,
+            {
+                let cp = &list[j];
+                let load_fill = cp.fill && match cp.to {
+                    Target::Owner { key: Some(_), .. } => true,
+                    _ => false,
+                };
+                if load_fill {
+                    if cp.deadline.is_some() {
+                        return Err("a load fill has a deadline".to_owned());
+                    }
+                    if !self.block_seen(cp.write, client) {
+                        return Err("a load fill writes a device copy of another epoch on trial".to_owned());
+                    }
+                }
+                j = j + 1;
+            }
+            ti = ti + 1;
+        }
+        proof {
+            reveal(super::fills_visible_wf);
+            self.copies.lemma_wf_lens();
+            self.cache.lemma_wf_lens();
+            let copies = self.copies.map_view();
+            let cache = self.cache.map_view();
+            let sessions = self.sessions.map_view();
+            assert forall|t: (super::QueueId, crate::storage::RequestId), j: int|
+                copies.dom().contains(t) && 0 <= j < copies[t]@.len()
+                    && super::is_load_fill(#[trigger] copies[t]@[j])
+                implies copies[t]@[j].deadline.is_none()
+                    && super::block_seen_map(cache, sessions, copies[t]@[j].write, t.0.0)
+            by {
+                let a = choose|i: int| 0 <= i < self.copies.keys_spec().len() && self.copies.keys_spec()[i] == t;
+                self.copies.lemma_map_view_at(a);
+                assert(self.copies.vals_spec()[a]@[j] == copies[t]@[j]);
+                let bid = copies[t]@[j].write;
+                assert forall|k: Key, d: int|
+                    cache.dom().contains(k) && 0 <= d < cache[k].device@.len()
+                        && (#[trigger] cache[k].device@[d]).0 == bid
+                    implies super::spec_visible_client(sessions, cache[k].device@[d].1, t.0.0)
+                by {
+                    let ci = choose|i: int| 0 <= i < self.cache.keys_spec().len() && self.cache.keys_spec()[i] == k;
+                    self.cache.lemma_map_view_at(ci);
+                    assert(self.cache.vals_spec()[ci].device@[d] == cache[k].device@[d]);
+                };
+            };
+        }
+        Ok(())
+    }
+
     /// Validates `sessions_meta_wf` (with `ghost_closing == None`) on a restored pool image.
     fn validate_sessions_meta(&self) -> (res: Result<(), String>)
         requires
@@ -4005,6 +4307,8 @@ impl BufferPool {
         self.validate_roles_wf_cache_deferred(&pr)?;
         self.validate_roles_wf_copies(&cd, &ch)?;
         self.validate_sessions_meta()?;
+        self.validate_pins_visible()?;
+        self.validate_fills_visible()?;
         Ok(())
     }
 
