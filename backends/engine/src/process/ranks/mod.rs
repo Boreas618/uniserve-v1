@@ -14,8 +14,8 @@ pub(crate) use self::blocks::Partitioning;
 pub use self::layout::text_layout;
 pub(crate) use self::layout::{group_numbers, layout};
 pub(crate) use self::load::{
-    Backing, FIRST_GENERATION, Loaded, LoadedRank, Meeting, Resolve, Resolved, is_symmetric_tp,
-    load_model_weights, load_ranks,
+    Backing, FIRST_GENERATION, Loaded, LoadedRank, Meeting, Resolve, Resolved, load_model_weights,
+    load_ranks,
 };
 pub(crate) use self::media::Placement;
 pub(crate) use self::model::{ModelRunner, graph_buckets, members, read_checkpoint, standby};
