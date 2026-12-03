@@ -61,7 +61,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use evoserve::allocator::{
-    Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page,
+    Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page, Room,
 };
 use evoserve::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
 use evoserve::request::{Request as View, RequestId as ViewId};
@@ -221,6 +221,9 @@ pub(super) struct Allocator {
     /// queue pair. A destination still here when the next question comes is one the pool never
     /// held, which the instance is told is free ([`Self::forget_unstarted`]).
     unstarted: BTreeMap<(u32, u64), u64>,
+    /// The bytes of each page the last `allocate` placed nowhere: what a shortage that follows
+    /// it lacked, by page size (a context class's pages).
+    unplaced: Vec<u64>,
 }
 
 impl Allocator {
@@ -261,6 +264,7 @@ impl Allocator {
             called: false,
             indexed: BTreeMap::new(),
             unstarted: BTreeMap::new(),
+            unplaced: Vec::new(),
         })
     }
 
@@ -431,6 +435,16 @@ impl Allocator {
 
         let (offsets, moves) = match answer {
             Asked::Offsets(offsets) => {
+                // Refilled in place: an answer that places everything leaves it empty without
+                // allocating.
+                self.unplaced.clear();
+                self.unplaced.extend(
+                    demands
+                        .iter()
+                        .zip(&offsets)
+                        .filter(|(_, offset)| offset.is_none())
+                        .map(|(demand, _)| demand.bytes),
+                );
                 let mut places = lock(&self.host.0);
                 for (demand, offset) in demands.iter().zip(&offsets) {
                     if let Some(offset) = offset {
@@ -460,6 +474,11 @@ impl Allocator {
             },
         );
         Ok(answers)
+    }
+
+    /// The bytes of each page the last `allocate` answer placed nowhere.
+    pub(super) fn unplaced(&self) -> &[u64] {
+        &self.unplaced
     }
 
     /// Pages the pool learned are free: the host holds them no more, and the allocator is told.
@@ -533,6 +552,44 @@ impl Allocator {
                 Err(fault)
             }
         }
+    }
+
+    /// The serving instance's room for each of `sizes` ([`evoserve::allocator::Allocator::room`]):
+    /// how many pages of it `allocate` would place now without a move, at most its `enough`.
+    /// `None` when the instance does not count room (a reply of another length), which leaves
+    /// the caller to count free bytes; a fault of the deployment's allocator makes the built-in
+    /// one answer from now on, and returns `Instance` for the pool.
+    ///
+    /// # Errors
+    ///
+    /// The built-in allocator's fault.
+    pub(super) fn room(
+        &mut self,
+        sizes: &[Room],
+    ) -> Result<(Option<Vec<u64>>, Vec<runtime::Request>), Fault> {
+        let items = sizes.len();
+        let named: BTreeSet<u32> = sizes.iter().map(|size| size.arena).collect();
+        let counted = self.call::<_, Vec<u64>>(
+            evoserve::abi::allocator::ROOM,
+            &(sizes.to_vec(),),
+            items,
+            (&named, false),
+        );
+        let (counted, answers) = match counted {
+            Ok(counted) => (counted, Vec::new()),
+            Err(fault) if !self.fell_back => {
+                tracing::warn!(%fault, method = "room", items, "the deployment's allocator faulted: the built-in one answers");
+                self.fall_back()?;
+                (Vec::new(), vec![runtime::Request::Instance])
+            }
+            Err(fault) => {
+                tracing::warn!(%fault, method = "room", items, "the built-in allocator faulted");
+                return Err(fault);
+            }
+        };
+        let counted = (counted.len() == sizes.len()).then_some(counted);
+
+        Ok((counted, answers))
     }
 
     /// A move's destination is held from the pool's `Move` on; its source until it is freed.
