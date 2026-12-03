@@ -217,9 +217,11 @@ async fn take_program(
 
 /// Has the engines the program update `number` asks programs of take them, the target's being
 /// `target`, until the update ends or goes on as a generation's: the replicas' engines while it
-/// is in flight, and the parked standbys its commit asks to install the target's program. Each
-/// program's end is given to the updater, which decides the update from them; the change's
-/// converger follows the update's phases as it follows every update's.
+/// is in flight, the restores it asks once it turned back (an update abandoned or rolled back
+/// while a replica's build was in flight restores that replica when the build lands, after its
+/// phase already ended), and the parked standbys its commit asks to install the target's
+/// program. Each program's end is given to the updater, which decides the update from them; the
+/// change's converger follows the update's phases as it follows every update's.
 async fn swap_programs(
     updates: Arc<crate::updates::Updater>,
     replicas: Arc<Replicas>,
@@ -239,13 +241,13 @@ async fn swap_programs(
                 updater.done(ended.input());
             });
         }
-        // The form is read before the phase: an update that ends between the two reads is then
-        // still taken as the program update it was. One that ended asks nothing more of it, and
-        // the programs its commit asked of the standbys were taken above.
-        let swaps = updates.swaps_program(number);
-        match updates.phase_of(number) {
-            Some(Phase::Preparing | Phase::Switching | Phase::Trial) if swaps => {}
-            _ => return,
+        // The update stays the updater's active one, whatever its phase, until no program it
+        // asked is in flight: an abandoned or rolled-back update still awaits the restore of a
+        // replica whose build ended after it turned back, which only this taker issues. Once it
+        // is no longer active (or went on as a generation's) it asks nothing more, and the
+        // programs its end asked of the standbys were taken above.
+        if !updates.swaps_program(number) {
+            return;
         }
         tokio::select! {
             () = wanted => {}
