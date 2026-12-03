@@ -7,8 +7,8 @@ of its own. Capture and replay are the base's mechanism, which the runner
 calls (``capture``, ``replay``, ``execute``).
 
 Qwen3-32B (``Qwen3ForCausalLM``, BF16) serves on one GPU as the model package
-``packages/qwen3`` with the buckets of stage 1's reference: prefills of up to
-512 and 2048 tokens, decodes of 1, 8 and 32 rows.
+``packages/models/qwen3`` with buckets of prefills of up to 512 and 2048
+tokens and decodes of 1, 8 and 32 rows.
 
 - **A runner that executes every step computes the graphs' logits.** One
   deployment is served by the built-in runner and one whose ``main`` also

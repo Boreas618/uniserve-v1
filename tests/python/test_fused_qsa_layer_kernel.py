@@ -37,6 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 F = pytest.importorskip("torch.nn.functional")
@@ -278,14 +279,6 @@ def module(tmp_path_factory) -> Module:
 
 # --- The symmetric buffer
 # -------------------------------------------------------------------
-
-
-def _checked(result):
-    from cuda.bindings import driver as cu
-
-    error, *values = result
-    assert error == cu.CUresult.CUDA_SUCCESS, error
-    return values[0] if len(values) == 1 else values
 
 
 @dataclass
@@ -907,6 +900,94 @@ def reference(step: Step) -> dict:
     }
 
 
+# --- The routed experts as the serving model holds them
+# --------------------------------------------------------
+
+# Rows of one expert matrix as `Nvfp4FusedMoe` holds them: padded to a
+# multiple of 128 and, within each 32-row block, row r at (r % 4) * 8 + r / 4
+# (`Rows::Shuffled`); block scales in 128 x 4 tiles (`Tiles::Swizzled`). The
+# module's expert pack gathers the routed experts from that layout.
+HELD_UP_GATE_ROWS = 384
+HELD_DOWN_BYTES = (
+    96  # bytes of E2M1 pairs a down row: 160 channels padded to 192
+)
+HELD_DOWN_SCALES = 12
+
+
+def _shuffled(rows: torch.Tensor) -> torch.Tensor:
+    return (rows // 32) * 32 + (rows & 3) * 8 + ((rows & 31) >> 2)
+
+
+def _swizzled(
+    rows: torch.Tensor, cols: torch.Tensor, padded_cols: int
+) -> torch.Tensor:
+    """Offsets of scale (row, col) in an expert's swizzled scale matrix."""
+    return (
+        (rows // 128) * (128 * padded_cols)
+        + (rows & 31) * 16
+        + ((rows & 127) >> 5) * 4
+        + (cols >> 2) * 512
+        + (cols & 3)
+    )
+
+
+def held_experts(w: dict) -> tuple[torch.Tensor, ...]:
+    """A rank's routed experts in `Nvfp4FusedMoe`'s held layout.
+
+    `UP_GATE` [E][384][H/2]: up row i at held row shuffled(2 i), gate row i
+    at shuffled(2 i + 1); `UP_GATE_SCALES` [E][384][H/16] swizzled;
+    `DOWN` [E][H][96]: row r at shuffled(r);
+    `DOWN_SCALES` [E][H][12] swizzled. Padding rows and columns are zero.
+    """
+    device = w["w13"].device
+    idx = torch.arange(EXPERT_COLUMNS, device=device)
+    # The generated w13 holds the gate rows 0..159, then the up rows 160..319.
+    source = torch.cat((idx + EXPERT_COLUMNS, idx))
+    held = _shuffled(torch.cat((2 * idx, 2 * idx + 1)))
+
+    up_gate = torch.zeros(
+        EXPERTS,
+        HELD_UP_GATE_ROWS,
+        HIDDEN // 2,
+        dtype=torch.uint8,
+        device=device,
+    )
+    up_gate[:, held] = w["w13"][:, source]
+    cols13 = torch.arange(HIDDEN // 16, device=device)
+    up_gate_scales = torch.zeros(
+        EXPERTS,
+        HELD_UP_GATE_ROWS * (HIDDEN // 16),
+        dtype=torch.uint8,
+        device=device,
+    )
+    at13 = _swizzled(held[:, None], cols13[None, :], HIDDEN // 16).flatten()
+    up_gate_scales[:, at13] = (
+        w["w13_sf"].view(torch.uint8)[:, source].flatten(1)
+    )
+
+    rows = _shuffled(torch.arange(HIDDEN, device=device))
+    down = torch.zeros(
+        EXPERTS, HIDDEN, HELD_DOWN_BYTES, dtype=torch.uint8, device=device
+    )
+    down[:, rows, : EXPERT_COLUMNS // 2] = w["w2"]
+    cols2 = torch.arange(EXPERT_COLUMNS // 16, device=device)
+    down_scales = torch.zeros(
+        EXPERTS, HIDDEN * HELD_DOWN_SCALES, dtype=torch.uint8, device=device
+    )
+    at2 = _swizzled(rows[:, None], cols2[None, :], HELD_DOWN_SCALES).flatten()
+    down_scales[:, at2] = w["w2_sf"].view(torch.uint8).flatten(1)
+    return (
+        up_gate,
+        up_gate_scales.view(EXPERTS, HELD_UP_GATE_ROWS, HIDDEN // 16).view(
+            torch.float8_e4m3fn
+        ),
+        down,
+        down_scales.view(EXPERTS, HIDDEN, HELD_DOWN_SCALES).view(
+            torch.float8_e4m3fn
+        ),
+    )
+
+
 # --- The module's step on four ranks
 # --------------------------------------------------------
 
@@ -986,19 +1067,20 @@ class Rank:
             self.second_tiles = torch.empty(
                 EXPERTS * 20 * 13824, dtype=torch.uint8, device=self.device
             )
+            up_gate, up_gate_scales, down, down_scales = held_experts(w)
             module.launch(
                 "pack_second",
                 self.stream,
-                pack_source=w["w2"],
-                pack_scales=w["w2_sf"],
+                pack_source=down,
+                pack_scales=down_scales,
                 pack_tiles=self.second_tiles,
                 pack_stream=self.first_stream,
             )
             module.launch(
                 "pack_first",
                 self.stream,
-                pack_source=w["w13"],
-                pack_scales=w["w13_sf"],
+                pack_source=up_gate,
+                pack_scales=up_gate_scales,
                 pack_tiles=self.first_tiles,
                 pack_stream=self.first_stream,
             )
@@ -1014,7 +1096,10 @@ class Rank:
             module.launch(
                 "pack_scales",
                 self.stream,
-                pack_source=w["w13_gs"],
+                # The [up, gate] tensor scales, one value serving both.
+                pack_source=torch.stack(
+                    (w["w13_gs"], w["w13_gs"])
+                ).contiguous(),
                 pack_scales=w["w2_gs"],
                 pack_input_scale=scales[0:1],
                 pack_intermediate_scale=scales[1:2],
@@ -1255,25 +1340,32 @@ def run(
             hc_mixed=out["mixed"],
         )
         if rows != 4:
-            product = gemm_f32(out["normed"], hc["down"])
+            # The module's split-K down projection writes each split's FP32
+            # partial products ([rows, splits * DOWN_ROWS]) and reduces them.
+            splits = 10 if rows <= 16 else 20 if 64 < rows <= 128 else 16
+            partial = torch.empty(
+                rows, splits * DOWN_ROWS, dtype=torch.float32, device=dev
+            )
             module.launch(
                 "hyper_low",
                 rank.stream,
                 **common(rank),
-                hc_product=product,
+                hc_normed=out["normed"],
+                hc_down=hc["down"],
+                hc_product=partial,
                 hc_low=out["low"],
                 hc_injection=out["injection"],
             )
-            gates = F.linear(out["low"], hc["up"]).contiguous()
             module.launch(
                 "hyper_mix",
                 rank.stream,
                 **common(rank),
+                hc_low=out["low"],
+                hc_up_tiles=rank.tiles[name],
                 hc_normed=out["normed"],
-                hc_gates=gates,
                 hc_mixed=out["mixed"],
             )
-            s.setdefault("keep", []).extend((product, gates))
+            s.setdefault("keep", []).append(partial)
         s[name] = out
 
     def attention_hyper(r, rank, s):
@@ -1378,6 +1470,14 @@ def run(
             rows * 16 * (4096 + 2) + ties, dtype=torch.int32, device=dev
         )
         chosen = torch.empty(rows, SELECTION, dtype=torch.int32, device=dev)
+        # Steps of 32 or more rows in multiples of 16, and of 8 or more in
+        # multiples of 4 over more groups than the histogram selector serves,
+        # split their selection and attention across the four ranks, exchanged
+        # through the symmetric buffer (the package's rule, `src/qsa.rs`).
+        shard = (
+            (rows >= 32 and rows % 16 == 0)
+            or (rows >= 8 and rows % 4 == 0 and columns > 20480)
+        ) and columns <= 65536
         splits = splits_of(rows, step.kv != "bf16")
         partial = torch.empty(
             rows, HEADS, splits, HEAD, dtype=torch.float32, device=dev
@@ -1423,6 +1523,7 @@ def run(
             partial=partial,
             lse=lse,
             attended=attended,
+            **(collective(rank, r) if shard else {}),
         )
         s["attended"], s["projected"], s["chosen"] = attended, projected, chosen
         s.setdefault("keep", []).extend(
@@ -1466,14 +1567,15 @@ def run(
                 reduce_output=out,
             )
         else:
-            product = F.linear(s["attended"], rank.w["o_proj"]).contiguous()
-            s["keep"].append(product)
+            # The module's output projection reads o_proj's weight itself and
+            # all-reduces its product in the same stage.
             module.launch(
-                "reduce",
+                "output",
                 rank.stream,
                 **common(rank),
                 **collective(rank, r),
-                reduce_input=product,
+                attended=s["attended"],
+                reduce_input=rank.w["o_proj"],
                 reduce_output=out,
             )
         s["output"] = out
@@ -1506,8 +1608,6 @@ def run(
             ("quantized", (rows, HIDDEN // 2), torch.uint8),
             ("quantized_scales", (rows, HIDDEN // 16), torch.uint8),
             ("expert_partials", (groups * 2 * rows * 384,), torch.float32),
-            ("activation", (routes, 96), torch.uint8),
-            ("activation_scales", (routes, 12), torch.uint8),
             ("routed", (routes, HIDDEN), torch.float32),
         ):
             t[name] = torch.empty(shape, dtype=dtype, device=dev)
@@ -1531,10 +1631,8 @@ def run(
         out = torch.empty(
             rows, HIDDEN, dtype=torch.bfloat16, device=rank.device
         )
-        shared = None
-        if rows != 4:
-            shared = gemm_f32(t["shared_mid"], rank.w["shared_down"])
-            s["keep"].append(shared)
+        # The combine computes the shared expert's down projection itself at
+        # every step size (no precomputed shared product).
         module.launch(
             "combine",
             rank.stream,
@@ -1542,7 +1640,6 @@ def run(
             **collective(rank, r),
             shared_mid=t["shared_mid"],
             shared_down=rank.w["shared_down"],
-            shared_product=shared,
             routed=t["routed"],
             route_weights=t["route_weights"],
             route_scales=t["route_scales"],

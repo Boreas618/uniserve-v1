@@ -170,7 +170,7 @@ $EVAL plan --config artifacts/minimax_h3/fasth3-gb200-4-bf16.toml gb200-4-bf16
 $EVAL run --config artifacts/minimax_h3/fasth3-gb200-4-bf16.toml gb200-4-bf16 --output-root artifacts/minimax_h3/fasth3
 ```
 
-The W1 and W2 workloads of [MiniMax-H3 workloads](#minimax-h3-workloads) run on FastH3 8-Step V2 on the `gb200-4` BF16 deployment as `video gb200-4-bf16-w1 gb200-4-bf16 FastH3 w1 8` and `video gb200-4-bf16-w2 gb200-4-bf16 FastH3 w2 4`.
+The `t2va-5s` and `t2va-15s` workloads of [MiniMax-H3 workloads](#minimax-h3-workloads) run on FastH3 8-Step V2 on the `gb200-4` BF16 deployment as `video gb200-4-bf16-t2va-5s gb200-4-bf16 FastH3 t2va-5s 8` and `video gb200-4-bf16-t2va-15s gb200-4-bf16 FastH3 t2va-15s 4`.
 
 ## H200
 
@@ -261,26 +261,26 @@ These workloads run on EvoServe, SGLang, vLLM-Omni and FastVideo:
 
 | Workload | Request | Output | Measured seeds |
 | --- | --- | --- | --- |
-| W1 | t2va, official prompt | 1344×768, 124 frames | 0–7 |
-| W2 | t2va, official prompt | 1344×768, 362 frames | 0–3 |
-| W3 | fl2va, official first keyframe (1920×1080) | 1344×768, 192 frames | 0–7 |
-| W4 | ref2va, reference image and voice | 1344×768, 124 frames | 0–7 |
-| W5 | ref2va, reference video with its soundtrack and a reference voice | 1344×768, 124 frames | 0–7 |
+| `t2va-5s` | t2va, official prompt | 1344×768, 124 frames | 0–7 |
+| `t2va-15s` | t2va, official prompt | 1344×768, 362 frames | 0–3 |
+| `fl2va-8s` | fl2va, official first keyframe (1920×1080) | 1344×768, 192 frames | 0–7 |
+| `ref2va-image-voice-5s` | ref2va, reference image and voice | 1344×768, 124 frames | 0–7 |
+| `ref2va-video-voice-5s` | ref2va, reference video with its soundtrack and a reference voice | 1344×768, 124 frames | 0–7 |
 
 Every output is 24 fps with a stereo 32-kHz soundtrack. A point states the output's `size`, `fps`, `audio_sample_rate` and `audio_channels` in its `video` table, and each manifest row states its `num_frames`, which must be a count the model generates; EvoServe receives exactly that shape in its `/v1/videos` body and derives the task from the row's `input_references`. A baseline point also states the requested target its native MiniMax-H3 form names: SGLang and vLLM-Omni an `aspect_ratio` (`16:9`, or `auto` where the resolution follows the keyframe or the default) and a `duration_seconds` (5, 8 or 15) that resolve to the stated shape, FastVideo the `duration_seconds`.
 
-Each point sends one unmeasured warmup at seed 42, then its measured requests one at a time: 8 for W1, W3, W4 and W5 and 4 for W2. A referenced workload's point states the inputs directory as `video.reference_root`, and its EvoServe server reads media from it (`media_config.directory`). Reference media decode in the media component (`evoserve-media`, [Media component](../configuration.md#media-component)), which the server's host has installed. The EvoServe deployments of MiniMax-H3 (a local copy of `MiniMaxAI/MiniMax-H3`, `$MODELS/MiniMax-H3`) and of FastH3 OmniRef (`FastVideo/FastVideo-FastH3-Omni-8-Step-V1`, with the base revision it pins in the Hugging Face cache) are:
+Each point sends one unmeasured warmup at seed 42, then its measured requests one at a time: 8 for `t2va-5s`, `fl2va-8s`, `ref2va-image-voice-5s` and `ref2va-video-voice-5s`, and 4 for `t2va-15s`. A referenced workload's point states the inputs directory as `video.reference_root`, and its EvoServe server reads media from it (`media_config.directory`). Reference media decode in the media component (`evoserve-media`, [Media component](../configuration.md#media-component)), which the server's host has installed. The EvoServe deployments of MiniMax-H3 (a local copy of `MiniMaxAI/MiniMax-H3`, `$MODELS/MiniMax-H3`) and of FastH3 OmniRef (`FastVideo/FastVideo-FastH3-Omni-8-Step-V1`, with the base revision it pins in the Hugging Face cache) are:
 
 | Server | Checkpoint | Layout | Options beyond `max_running_requests = 2`, `mem_fraction_static = 0.70` and `dtype = "bfloat16"` | Workloads |
 | --- | --- | --- | --- | --- |
-| `gb200-4` | MiniMax-H3 | `ulysses4` | `max_model_len = 1024`, `video_config.text_capacities = [1024]`, `video_config.max_seconds = 15` | W1, W2 |
-| `gb200-4-keyframe` | MiniMax-H3 | `ulysses4` | `max_model_len = 2048`, `video_config.text_capacities = [2048]`, `video_config.max_seconds = 8`, the media directory | W3 |
-| `gb200-4-reference` | MiniMax-H3 | `ulysses4-reference` | `max_model_len = 8192`, `video_config.text_capacities = [8192]`, `video_config.max_seconds = 5`, `video_config.max_condition_rows = 40960`, `mm_processor_kwargs.enlarge_references = true`, the media directory | W4, W5 |
-| `gb200-4-omniref` | FastH3 OmniRef | `ulysses4-reference` | as `gb200-4-reference`, with `video_config.max_condition_rows = 49152` | W4, W5 |
-| `gb200-8` | MiniMax-H3 | `ulysses8-two-host` | as `gb200-4`, on two hosts | W1, W2 |
-| `gb200-8-keyframe` | MiniMax-H3 | `ulysses8-two-host` | as `gb200-4-keyframe`, on two hosts | W3 |
+| `gb200-4` | MiniMax-H3 | `ulysses4` | `max_model_len = 1024`, `video_config.text_capacities = [1024]`, `video_config.max_seconds = 15` | `t2va-5s`, `t2va-15s` |
+| `gb200-4-keyframe` | MiniMax-H3 | `ulysses4` | `max_model_len = 2048`, `video_config.text_capacities = [2048]`, `video_config.max_seconds = 8`, the media directory | `fl2va-8s` |
+| `gb200-4-reference` | MiniMax-H3 | `ulysses4-reference` | `max_model_len = 8192`, `video_config.text_capacities = [8192]`, `video_config.max_seconds = 5`, `video_config.max_condition_rows = 40960`, `mm_processor_kwargs.enlarge_references = true`, the media directory | `ref2va-image-voice-5s`, `ref2va-video-voice-5s` |
+| `gb200-4-omniref` | FastH3 OmniRef | `ulysses4-reference` | as `gb200-4-reference`, with `video_config.max_condition_rows = 49152` | `ref2va-image-voice-5s`, `ref2va-video-voice-5s` |
+| `gb200-8` | MiniMax-H3 | `ulysses8-two-host` | as `gb200-4`, on two hosts | `t2va-5s`, `t2va-15s` |
+| `gb200-8-keyframe` | MiniMax-H3 | `ulysses8-two-host` | as `gb200-4-keyframe`, on two hosts | `fl2va-8s` |
 
-The reference servers enlarge references to their encoding size (`enlarge_references`), the sizing of the released pipeline and of the SGLang and FastVideo baselines W4 and W5 are compared with. For example, W3 on four GB200s:
+The reference servers enlarge references to their encoding size (`enlarge_references`), the sizing of the released pipeline and of the SGLang and FastVideo baselines `ref2va-image-voice-5s` and `ref2va-video-voice-5s` are compared with. For example, `fl2va-8s` on four GB200s:
 
 ```bash
 H3=$MODELS/MiniMax-H3
@@ -288,23 +288,23 @@ H3=$MODELS/MiniMax-H3
   evoserve gb200-4-keyframe $H3 MiniMax-H3 ulysses4 'max_running_requests = 2' 'max_model_len = 2048' \
     'video_config.text_capacities = [2048]' 'video_config.max_seconds = 8' \
     "media_config.directory = \"$INPUTS\"" 'mem_fraction_static = 0.70' 'dtype = "bfloat16"'
-  video gb200-4-w3 gb200-4-keyframe MiniMax-H3 w3 8 "video.reference_root=\"$INPUTS\""
-} > artifacts/minimax_h3/w3-gb200-4.toml
-$EVAL plan --config artifacts/minimax_h3/w3-gb200-4.toml gb200-4-w3
-$EVAL run --config artifacts/minimax_h3/w3-gb200-4.toml gb200-4-w3 --output-root artifacts/minimax_h3/workloads
+  video gb200-4-fl2va-8s gb200-4-keyframe MiniMax-H3 fl2va-8s 8 "video.reference_root=\"$INPUTS\""
+} > artifacts/minimax_h3/fl2va-8s-gb200-4.toml
+$EVAL plan --config artifacts/minimax_h3/fl2va-8s-gb200-4.toml gb200-4-fl2va-8s
+$EVAL run --config artifacts/minimax_h3/fl2va-8s-gb200-4.toml gb200-4-fl2va-8s --output-root artifacts/minimax_h3/workloads
 ```
 
 A baseline point names its engine's request form in `video.backend` and states the target its native MiniMax-H3 form names, with the base schedule:
 
 | Engine | Server | Point fields |
 | --- | --- | --- |
-| SGLang | `$SGLANG/bin/sglang serve --model-path $H3 --model-variant fl2va` (W1–W3) or `ref2va` (W4, W5) `--num-gpus 4 --ulysses-degree 4 --performance-mode speed --disable-conditioning-cache --output-path $SCRATCH/sglang-minimax-h3/outputs --input-save-path $SCRATCH/sglang-minimax-h3/inputs --host 127.0.0.1 --port 18083`, with `PATH=$SGLANG/bin:$CUDA_HOME/bin:$PATH`, `SGLANG_RUST_BUILD_MODE=never` and `EP_SUPPRESS_NCCL_CHECK=1` | `endpoint="/v1/videos"`, `video.backend="sglang"`, `video.num_inference_steps=50`, `video.flow_shift=12.0`, `video.audio_flow_shift=3.0`, `video.extra_params={ quality = "lossless" }` |
-| vLLM-Omni | `$VLLM_OMNI/bin/vllm serve --model-dir $H3/FL2VA` (W1–W3) or `$H3/Ref2VA` with `--text-encoder-tp-size 4` (W4, W5) `--omni --served-model-name MiniMax-H3 --host 127.0.0.1 --port 18083 --trust-remote-code --task-type fl2va` or `ref2va` `--num-gpus 4 --usp 4 --ring 1 --vae-patch-parallel-size 4 --vae-parallel-mode tile --vae-use-tiling --cache-backend none`, with `PATH=$VLLM_OMNI/bin:$PATH`, `LD_LIBRARY_PATH=$VLLM_OMNI/opt/x11-lib`, `VLLM_WORKER_MULTIPROC_METHOD=spawn` and `VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600` | `video.backend="vllm-omni"`, `video.num_inference_steps=50`, `video.flow_shift=12.0`, `video.audio_flow_shift=3.0` |
-| FastVideo | `$FASTVIDEO/bin/fastvideo serve --config $E/fastvideo-omniref.yaml --generator.model_path $FASTVIDEO_OMNIREF --server.output_dir $SCRATCH/fastvideo-minimax-h3/outputs`, with `PATH=$FASTVIDEO/bin:$PATH` and `HF_HUB_OFFLINE=1` (W4, W5) | `video.backend="fastvideo"`, `video.num_inference_steps=9`, `video.parallel_decoding=true` |
+| SGLang | `$SGLANG/bin/sglang serve --model-path $H3 --model-variant fl2va` (`t2va-5s`, `t2va-15s` and `fl2va-8s`) or `ref2va` (`ref2va-image-voice-5s`, `ref2va-video-voice-5s`) `--num-gpus 4 --ulysses-degree 4 --performance-mode speed --disable-conditioning-cache --output-path $SCRATCH/sglang-minimax-h3/outputs --input-save-path $SCRATCH/sglang-minimax-h3/inputs --host 127.0.0.1 --port 18083`, with `PATH=$SGLANG/bin:$CUDA_HOME/bin:$PATH`, `SGLANG_RUST_BUILD_MODE=never` and `EP_SUPPRESS_NCCL_CHECK=1` | `endpoint="/v1/videos"`, `video.backend="sglang"`, `video.num_inference_steps=50`, `video.flow_shift=12.0`, `video.audio_flow_shift=3.0`, `video.extra_params={ quality = "lossless" }` |
+| vLLM-Omni | `$VLLM_OMNI/bin/vllm serve --model-dir $H3/FL2VA` (`t2va-5s`, `t2va-15s` and `fl2va-8s`) or `$H3/Ref2VA` with `--text-encoder-tp-size 4` (`ref2va-image-voice-5s`, `ref2va-video-voice-5s`) `--omni --served-model-name MiniMax-H3 --host 127.0.0.1 --port 18083 --trust-remote-code --task-type fl2va` or `ref2va` `--num-gpus 4 --usp 4 --ring 1 --vae-patch-parallel-size 4 --vae-parallel-mode tile --vae-use-tiling --cache-backend none`, with `PATH=$VLLM_OMNI/bin:$PATH`, `LD_LIBRARY_PATH=$VLLM_OMNI/opt/x11-lib`, `VLLM_WORKER_MULTIPROC_METHOD=spawn` and `VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600` | `video.backend="vllm-omni"`, `video.num_inference_steps=50`, `video.flow_shift=12.0`, `video.audio_flow_shift=3.0` |
+| FastVideo | `$FASTVIDEO/bin/fastvideo serve --config $E/fastvideo-omniref.yaml --generator.model_path $FASTVIDEO_OMNIREF --server.output_dir $SCRATCH/fastvideo-minimax-h3/outputs`, with `PATH=$FASTVIDEO/bin:$PATH` and `HF_HUB_OFFLINE=1` (`ref2va-image-voice-5s`, `ref2va-video-voice-5s`) | `video.backend="fastvideo"`, `video.num_inference_steps=9`, `video.parallel_decoding=true` |
 
-Each baseline point also states `video.duration_seconds`: 5 for W1, W4 and W5, 15 for W2 and 8 for W3; SGLang and vLLM-Omni also `video.aspect_ratio`, `"16:9"` for W1 and W2 and `"auto"` for W3, W4 and W5. The two-host SGLang server serves W1–W3 with `--num-gpus 8 --sp-degree 8 --ulysses-degree 4 --ring-degree 2 --nnodes 2 --node-rank 0 --dist-init-addr $HEAD:20000 --encoder-parallel replicate`, where `HEAD` is the first host's address; start SGLang's node rank 1 on the second host. `SCRATCH` is the directory the SGLang and FastVideo servers write their inputs and outputs under, one both hosts mount for a two-host server.
+Each baseline point also states `video.duration_seconds`: 5 for `t2va-5s`, `ref2va-image-voice-5s` and `ref2va-video-voice-5s`, 15 for `t2va-15s` and 8 for `fl2va-8s`; SGLang and vLLM-Omni also `video.aspect_ratio`, `"16:9"` for `t2va-5s` and `t2va-15s`, and `"auto"` for `fl2va-8s`, `ref2va-image-voice-5s` and `ref2va-video-voice-5s`. The two-host SGLang server serves `t2va-5s`, `t2va-15s` and `fl2va-8s` with `--num-gpus 8 --sp-degree 8 --ulysses-degree 4 --ring-degree 2 --nnodes 2 --node-rank 0 --dist-init-addr $HEAD:20000 --encoder-parallel replicate`, where `HEAD` is the first host's address; start SGLang's node rank 1 on the second host. `SCRATCH` is the directory the SGLang and FastVideo servers write their inputs and outputs under, one both hosts mount for a two-host server.
 
-Cross-engine results are not equal-work ratios: the engines differ in reference-image resizing, noise generators, media codecs and distributed attention. vLLM-Omni's W4 image processing keeps a smaller condition layout than the others, and its diffusion worker does not implement the two-host rank layout.
+Cross-engine results are not equal-work ratios: the engines differ in reference-image resizing, noise generators, media codecs and distributed attention. vLLM-Omni's `ref2va-image-voice-5s` image processing keeps a smaller condition layout than the others, and its diffusion worker does not implement the two-host rank layout.
 
 ## OmniRef reference compositions
 
@@ -358,9 +358,9 @@ FastH3 OmniRef runs on H200 with the SM90 kernel of its 128-row sparse-attention
 
 MiniMax-H3's quality is confirmed by a person watching and listening to the videos a fixed set of requests generates, not by an automatic quality gate. The set covers every combination the service offers — the `t2va`, `fl2va` and `ref2va` tasks against FastH3 DMD, FastH3 OmniRef and base MiniMax-H3 — as six cells. FastH3 DMD serves `t2va` and `fl2va`, FastH3 OmniRef serves `ref2va`, and the base release serves `t2va` and `fl2va` through its `transformer` partition and `ref2va` through its `transformer_ref` partition.
 
-Each cell sends one unmeasured warmup at seed 42 and one measured request at seed 0, the seed-0 rows of W1, W3 and W4 of [MiniMax-H3 workloads](#minimax-h3-workloads): `t2va` with the official prompt for 124 frames, `fl2va` with the official first keyframe for 192 frames, and `ref2va` with the reference image and voice for 124 frames, each at 1344×768. The rows are frozen in `evaluation/workloads/check-*.jsonl` and their `-warmup.jsonl` companions as copies of the W1, W3 and W4 rows, so the set does not follow later changes to the performance workloads.
+Each cell sends one unmeasured warmup at seed 42 and one measured request at seed 0, the seed-0 rows of `t2va-5s`, `fl2va-8s` and `ref2va-image-voice-5s` of [MiniMax-H3 workloads](#minimax-h3-workloads): `t2va` with the official prompt for 124 frames, `fl2va` with the official first keyframe for 192 frames, and `ref2va` with the reference image and voice for 124 frames, each at 1344×768. The rows are frozen in `evaluation/workloads/check-*.jsonl` and their `-warmup.jsonl` companions as copies of the `t2va-5s`, `fl2va-8s` and `ref2va-image-voice-5s` rows, so the set does not follow later changes to the performance workloads.
 
-Every measured video is written to a fixed path under `artifacts/`, `artifacts/minimax_h3/check/<checkpoint>-<task>/<request id>.mp4`, so a confirmed cell keeps the path a person watches and no cell writes into another's directory: `<checkpoint>` is `fasth3-dmd`, `fasth3-omniref` or `base`, `<task>` is `t2va`, `fl2va` or `ref2va`, and `<request id>` is the row's ID, such as `w1-measured-seed0`. Each point's bundle, with its requests, media index and summary, is under `artifacts/minimax_h3/check/results/<point>`.
+Every measured video is written to a fixed path under `artifacts/`, `artifacts/minimax_h3/check/<checkpoint>-<task>/<request id>.mp4`, so a confirmed cell keeps the path a person watches and no cell writes into another's directory: `<checkpoint>` is `fasth3-dmd`, `fasth3-omniref` or `base`, `<task>` is `t2va`, `fl2va` or `ref2va`, and `<request id>` is the row's ID, such as `t2va-5s-measured-seed0`. Each point's bundle, with its requests, media index and summary, is under `artifacts/minimax_h3/check/results/<point>`.
 
 Every server serves its checkpoint in the precision it is stored in at the launch's default `dtype`, `bfloat16`, so every cell measures the representation the performance deployments serve.
 
@@ -411,6 +411,6 @@ $EVAL run --config artifacts/minimax_h3/check.toml check-h3 --reuse-deployment -
 $EVAL run --config artifacts/minimax_h3/check.toml check-h3-reversed --reuse-deployment --output-root artifacts/minimax_h3/check-reversed/results
 ```
 
-Every measured video is written to a fixed path, `artifacts/minimax_h3/<order>/<checkpoint>-<task>/<request id>.mp4`, so a confirmed cell keeps the path a person watches and no cell writes into another's directory: `<checkpoint>` is `fasth3-dmd`, `fasth3-omniref` or `base`, `<task>` is `t2va`, `fl2va` or `ref2va`, and `<request id>` is the row's ID, such as `w1-measured-seed0`. A run on a changed service moves `artifacts/minimax_h3/check/` aside first: the evaluator refuses a non-empty result directory and never replaces a different MP4 at an existing fixed path.
+Every measured video is written to a fixed path, `artifacts/minimax_h3/<order>/<checkpoint>-<task>/<request id>.mp4`, so a confirmed cell keeps the path a person watches and no cell writes into another's directory: `<checkpoint>` is `fasth3-dmd`, `fasth3-omniref` or `base`, `<task>` is `t2va`, `fl2va` or `ref2va`, and `<request id>` is the row's ID, such as `t2va-5s-measured-seed0`. A run on a changed service moves `artifacts/minimax_h3/check/` aside first: the evaluator refuses a non-empty result directory and never replaces a different MP4 at an existing fixed path.
 
 A person reviews each cell from its bundle: `media_index.jsonl` names the MP4 each request wrote, and the row of its manifest states the task, the prompt, the seed and the input files the request references, with the frame each keyframe anchors. A candidate's cell is reviewed beside the baseline's of the same row ID.

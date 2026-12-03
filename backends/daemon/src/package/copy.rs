@@ -1,18 +1,18 @@
 //! Each node's copy of the source a deployment's module is built from (`docs/architecture.md`,
 //! "The deployment's module").
 //!
-//! A deployment of several nodes serves one package, which the command names on the leader's
-//! host. The leader keeps a copy of what the package's module is built from (the root package,
-//! the path packages it depends on, their workspaces' manifests, the lockfile, and the toolchain
-//! and cargo configuration of its directory: `compile::package::source`) under its digest
-//! ([`service::source_copy`]), and sends it to every other node before an engine there builds the
-//! module: before each engine's launch on a node, and before each generation's preparation or
-//! program swap (`proto::process::CopySource`, which the updater asks of every host of the
-//! update's engines first). Every process of a node builds the module of a digest from
-//! that node's copy ([`service::module_source`]), so a node builds what the leader read whatever
-//! its own copy of the package holds, an update that changes the module's code reaches every
-//! node, and a rollback or a relaunch builds the source its launch names however the leader's
-//! directory changed since.
+//! A deployment of several nodes serves one package, which the command names on the leader's host.
+//! The leader keeps a copy of what the package's module is built from (the root package, the path
+//! packages it depends on, their workspaces' manifests, the lockfile, and the toolchain and cargo
+//! configuration of its directory: `compile::package::source`) under its digest
+//! ([`compile::seal::source_copy`]), and sends it to every other node before an engine there builds
+//! the module: before each engine's launch on a node, and before each generation's preparation or
+//! program swap (`proto::process::CopySource`, which the updater asks of every host of the update's
+//! engines first). Every process of a node builds the module of a digest from that node's copy
+//! ([`compile::package::copy::read`]), so a node builds what the leader read whatever its own copy
+//! of the package holds, an update that changes the module's code reaches every node, and a
+//! rollback or a relaunch builds the source its launch names however the leader's directory changed
+//! since.
 //!
 //! The copy itself, written whole and sealed, is this host's store of module sources
 //! (`compile::package::copy`), which the built-in packages' copy is kept in too: the daemon

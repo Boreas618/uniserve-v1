@@ -40,7 +40,8 @@
 //!
 //! Every interface between a deployment's processes is spoken in a window of versions
 //! ([`Versions`]), and the two peers of a connection agree at its hello on the newest version
-//! both speak.
+//! both speak. A value that another build wrote, such as the handoff of a hot restart, is read
+//! with the fields this build's types no longer name skipped ([`lenient`]).
 
 mod connection;
 mod directories;
@@ -49,6 +50,7 @@ mod endpoint;
 pub mod exit_reason;
 pub mod frame;
 pub mod host;
+pub mod lenient;
 pub mod logging;
 mod mapping;
 pub mod msgpack;
@@ -211,7 +213,6 @@ pub fn raise_descriptor_limit() -> io::Result<()> {
     .map_err(io::Error::from)
 }
 
-// NAME-PENDING: `default_stop_signals`.
 /// Restores the default action of SIGINT and SIGTERM, which ends the process, whatever action
 /// the process inherited: a shell starts a command in the background with SIGINT ignored. A
 /// command that must end on an interrupt however it was started calls this before it installs
@@ -238,7 +239,6 @@ pub fn lead_session(command: &mut Command) {
     }
 }
 
-// NAME-PENDING: `inherit`.
 /// Has the process `command` starts inherit each of `descriptors` at its own number.
 ///
 /// Close-on-exec is cleared only in the forked child, between fork and exec, so no other process

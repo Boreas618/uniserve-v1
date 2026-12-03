@@ -1,5 +1,5 @@
-//! Shared storage core of the observation store, held behind `Arc` by [`super::Store`], the
-//! DataFusion table providers ([`super::table`]), and the lazy read views ([`super::view`]).
+//! Shared storage core of the observation store, held behind `Arc` by [`super::Store`], its
+//! cursors ([`super::cursor`]), and the lazy read views ([`super::view`]).
 
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};

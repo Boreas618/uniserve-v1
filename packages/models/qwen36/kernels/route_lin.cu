@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Fused `out_proj` + algebraic `route_lin` + `shared_gu` linear projection with direct 3-ring
-// zero-barrier Lamport NVSwitch publish & RMSNorm epilogue for Qwen3.6-35B-A3B TP4 (`tokens <= 64`).
+// zero-barrier Lamport NVSwitch publish & RMSNorm epilogue for Qwen3.6-35B-A3B TP4 (`tokens <= 128`).
 //
 // Algebraic identity (post-attention / post-GDN TP4 residual + centred RMSNorm + MoE input):
-//   Unfused Wave 2H (3 launches/layer):
+//   Unfused (3 launches/layer):
 //     1. out_r      = z_r @ W_out_r^T                            [T, 2048] BF16 (direct publish)
 //     2. h1, x_norm = all_reduce_add_rms_norm(out_r, h0, w_norm) [T, 2048] BF16
 //     3. combined   = x_norm @ W_fused_in^T                      [T,  520] BF16
@@ -29,10 +29,10 @@
 //          `residual`, writes normalized `out_norm [T, 2048]` and `combined [T, 520]`, clears
 //          `(seq + 2) % 3` in unicast L2, and releases `griddepcontrol.launch_dependents`.
 //
-// Symmetric buffer layout (`qwen36/route_lin_ar_norm_t64`, `Fill::Bits32(0x8000_8000)` = `-0.0bf16`):
-//   - 3 ring slots x 4 rank lanes x 24576 uint4 (384 KiB/lane) = 4.5 MiB (6 MiB multicast alloc).
+// Symmetric buffer layout (`qwen36/route_lin_ar_norm_t128`, `Fill::Bits32(0x8000_8000)` = `-0.0bf16`):
+//   - 3 ring slots x 4 rank lanes x 41216 uint4 (644 KiB/lane) = 7.5 MiB (8 MiB multicast alloc).
 //   - Per token inside a rank lane: 322 uint4 = 256 (`out_proj` BF16) + 33 (`router+sg` BF16)
-//     + 32 (`own_shared_gu` BF16) + 1 even-clear pad. Max 64 tokens -> 20608 <= 24576 uint4/lane.
+//     + 32 (`own_shared_gu` BF16) + 1 even-clear pad. Max 128 tokens -> 128 * 322 = 41216 uint4/lane.
 //   - Local state (`256 B`, zeroed):
 //     `lstate[0]` = `seq`, `lstate[1]` = `arrive`, `lstate[2..4]` = `slot_clear_tokens[3]`.
 
@@ -55,9 +55,10 @@ constexpr int32_t kRouterU4 = 33;     // 264 BF16 / 8 (256 router + 1 sg + 7 zer
 constexpr int32_t kSharedGuU4 = 32;   // 256 BF16 / 8 (128 shared_gate + 128 shared_up)
 constexpr int32_t kActiveRlinU4 = kRouterU4 + kSharedGuU4;  // 65
 constexpr int32_t kTokU4 = 322;       // 256 + 65 + 1 pad (even for 256-bit v4.u64 clear)
-constexpr int64_t kLaneU4 = 24576;    // 384 KiB/rank lane (>= 64 * 322 = 20608)
-constexpr int64_t kSlotU4 = kNRanks * kLaneU4;  // 98304 uint4 = 1.5 MiB/slot
-constexpr uint64_t kArrivalStride = 64ULL;
+constexpr int64_t kLaneU4 = 41216;    // 644 KiB/rank lane (= 128 tokens * 322)
+constexpr int64_t kSlotU4 = kNRanks * kLaneU4;  // 164864 uint4 = 2.5 MiB/slot
+// At least the most consumer CTAs (one per token) that arrive on one ring slot.
+constexpr uint64_t kArrivalStride = 128ULL;
 constexpr int32_t kRouterN16Ctas = 17;  // ceil(33 / 2): CTAs 0..15 have 2 u4, CTA 16 has u4=32
 constexpr int32_t kSharedN16Ctas = 64;  // 4 ranks x 16 CTAs/rank (2 u4 each, same dst_rank)
 constexpr int32_t kRlinN16Ctas = kRouterN16Ctas + kSharedN16Ctas;  // 81
@@ -702,7 +703,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
 }
 
 // N=16 (`209` CTAs, 2 warp-groups x 32 tokens = 64 tokens, 4-way split-K) fused `out_proj` +
-// `route_lin + shared_gu` direct Lamport publish for `33 <= tokens <= 64`.
+// `route_lin + shared_gu` direct Lamport publish of up to 64 tokens, at ring positions
+// `first_token ..` (a step of 65..=128 tokens launches it twice, rows 64.. second, re-reading the
+// weights from L2): a token's published value is the same whichever launch carries it.
 // Grid: `(209, 1, 1)`, Block: `(256, 1, 1)` (8 warps, 0 B spills).
 extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish_64_bf16(
     const __nv_bfloat16* z_r,
@@ -714,7 +717,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
     uint64_t* lstate,
     int64_t region_bytes,
     int32_t tokens,
-    int32_t my_rank) {
+    int32_t my_rank,
+    int32_t first_token) {
   constexpr int32_t kWarpsK = 4;
   __shared__ float red[kWarpsK][64][8];
 
@@ -888,7 +892,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
         const uint4 packed = scrub_neg_zero_u4(make_uint4(
             v0 | (v1 << 16), v2 | (v3 << 16), v4 | (v5 << 16), v6 | (v7 << 16)));
         publish_n16_u4(
-            mc_buf, peers_buf, region_bytes, slot_rank_u4 + static_cast<int64_t>(tok) * kTokU4,
+            mc_buf, peers_buf, region_bytes,
+            slot_rank_u4 + static_cast<int64_t>(first_token + tok) * kTokU4,
             bx, ns, my_rank, packed);
       }
     }
@@ -900,7 +905,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
 }
 
 // Single-phase zero-barrier 3-ring Lamport AllReduce + AddRmsNorm + `route_lin` + `shared_gu`.
-// Grid: `(T, 1, 1)` (`1 <= T <= 64`), Block: `(384, 1, 1)` (12 warps: 8 warps `out_proj` + 4 warps `rlin`).
+// Grid: `(T, 1, 1)` (`1 <= T <= 128`), Block: `(384, 1, 1)` (12 warps: 8 warps `out_proj` + 4 warps `rlin`).
 // Produces updated `residual [T, 2048]`, normalized `out_norm [T, 2048]`, and `combined [T, 520]`
 // (`[router (256) | sg_pad (8) | own_shared_gate (128) | own_shared_up (128)]`) with ONE barrier!
 extern "C" __global__ void __launch_bounds__(384) evoserve_lamport_ar_norm_rlin_bf16(

@@ -81,9 +81,9 @@ use crate::mesh::Split;
 use crate::tensor::{DType, Tensor};
 use crate::{Result, base};
 
-/// One context of a request, as a model declares it in [`Model::state`](crate::model::Model::state)
-/// and as the base lends it in a batch. The declaration crosses to the base; the two halves are
-/// the base's, lent for one call.
+/// One context of a request, as a model declares it in
+/// [`Model::contexts`](crate::model::Model::contexts) and as the base lends it in a batch. The
+/// declaration crosses to the base; the two halves are the base's, lent for one call.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Context {
     bytes: usize,

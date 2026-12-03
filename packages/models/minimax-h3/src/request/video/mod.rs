@@ -32,13 +32,6 @@ pub enum ConditionRole {
     Reference,
 }
 
-impl ConditionRole {
-    /// Whether the condition anchors a generated frame.
-    pub const fn is_keyframe(self) -> bool {
-        matches!(self, Self::FirstFrame | Self::LastFrame)
-    }
-}
-
 /// A decoded still image put on a raster: resized with LANCZOS to `resized`,
 /// then the `size` window whose top-left corner is (`left`, `top`) kept.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -162,12 +155,6 @@ impl ReferenceKind {
             Self::Video => "video",
             Self::Audio => "audio",
         }
-    }
-
-    pub fn named(name: &str) -> Option<Self> {
-        [Self::Image, Self::Video, Self::Audio]
-            .into_iter()
-            .find(|kind| kind.name() == name)
     }
 }
 

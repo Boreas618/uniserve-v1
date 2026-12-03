@@ -278,17 +278,6 @@ pub fn fill_u8(to: &Lease, value: u8, stream: &Stream) -> Result<Issued> {
     fill(to, value, stream)
 }
 
-/// Sets every 16-bit word `to` lends to `value`, behind the work `stream` holds
-/// (`cuMemsetD16Async`).
-///
-/// # Errors
-///
-/// [`Error::InvalidArgument`] when the lease's bytes are not whole, aligned words;
-/// [`Error::Capturing`] on a capturing stream; the driver's refusal.
-pub fn fill_u16(to: &Lease, value: u16, stream: &Stream) -> Result<Issued> {
-    fill(to, value, stream)
-}
-
 /// Sets every 32-bit word `to` lends to `value`, behind the work `stream` holds
 /// (`cuMemsetD32Async`).
 ///
@@ -360,17 +349,6 @@ impl<'a, K: Keeper> Recording<'a, K> {
     ///
     /// The keeper's refusal of the lease; the driver's refusal.
     pub fn fill_u8(&mut self, to: &Lease, value: u8) -> Result<()> {
-        self.keeper.keep(to.clone())?;
-        issue_fill(to, value, self.stream)
-    }
-
-    /// Records a fill of every 32-bit word `to` lends with `value`.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::InvalidArgument`] when the lease's bytes are not whole, aligned words; the
-    /// keeper's refusal of the lease; the driver's refusal.
-    pub fn fill_u32(&mut self, to: &Lease, value: u32) -> Result<()> {
         self.keeper.keep(to.clone())?;
         issue_fill(to, value, self.stream)
     }

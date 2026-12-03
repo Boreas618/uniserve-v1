@@ -1,5 +1,5 @@
-//! Where an engine is: its lifecycle and, while it serves, its generation update (the architecture documentation
-//! §3.3), as rules with no I/O.
+//! Where an engine is: its lifecycle and, while it serves, its generation update, as rules with no
+//! I/O.
 //!
 //! [`Lifecycle`] is where the engine is in its life and [`Update`] where a serving engine's
 //! generation update is. Both are moved only by messages: a command of the daemon's process

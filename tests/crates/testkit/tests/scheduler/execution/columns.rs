@@ -1,6 +1,5 @@
-//! The batch's columns (SD §8.1): what each token phase's row writes into the host columns the
-//! runner copies into its input tensors (SD §2.3, §3.4 "What the three row functions write", §7.2
-//! "Sampling address"), restated on the batches `schedule` hands to the executor.
+//! The batch's columns: what each token phase's row writes into the host columns the runner copies
+//! into its input tensors, restated on the batches `schedule` hands to the executor.
 //!
 //! A batch states one row per request, on the request's slot (the row contract between the
 //! scheduler and the runner, `engine::batch::Columns`). A prompt chunk's row is staged: it states
@@ -50,18 +49,16 @@ fn tuned(id: u64, prompt_tokens: u32, max_tokens: usize) -> GenerationRequest {
     request
 }
 
-/// The sampler parameters of a row of [`tuned`], in the sampler's order: temperature, top-k,
-/// top-p, min-p, the repetition, frequency and presence penalties, and a column no operator
-/// reads (SD §3.4 `push_token_rows`).
+/// The sampler parameters of a row of [`tuned`], in the sampler's order: temperature, top-k, top-p,
+/// min-p, the repetition, frequency and presence penalties, and a column no operator reads.
 const TUNED: [f32; 8] = [0.5, 7.0, 0.9, 0.05, 1.25, 0.5, 0.75, 0.0];
 
 /// The sampler parameters of a greedy row with no penalty.
 const GREEDY: [f32; 8] = [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
 
-/// A prefill that ends two prompts in one batch: one row per request, each of its prompt's
-/// tokens at their positions, each sampling its last token at the position after its prompt
-/// in its own stream, and each starting its request's sampling state on its slot (SD §2.3,
-/// §3.4 `push_token_rows`, `seal`; §7.2 "Sampling address").
+/// A prefill that ends two prompts in one batch: one row per request, each of its prompt's tokens
+/// at their positions, each sampling its last token at the position after its prompt in its own
+/// stream, and each starting its request's sampling state on its slot.
 #[test]
 fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_penalties() {
     let mut harness = Deployment::tokens().build();
@@ -146,8 +143,7 @@ fn a_prefill_row_states_its_prompt_positions_lengths_sampling_and_penalties() {
 
 /// A decode is one row of one token per request: the token its request sampled last, at the
 /// position after its context, sampling the next position in its stream, advancing its slot's
-/// lengths by one; its request's slot has seen it, so it starts nothing (SD §3.4
-/// `push_token_rows`).
+/// lengths by one; its request's slot has seen it, so it starts nothing.
 #[test]
 fn a_decode_row_continues_its_slot_one_token_on() {
     let mut harness = Deployment::tokens().build();
@@ -194,10 +190,9 @@ fn a_decode_row_continues_its_slot_one_token_on() {
     assert_eq!(batch.shape.mode, StepMode::DECODE_SAMPLED);
 }
 
-/// A decode is formed while a call of its request is still on the device: it continues its
-/// slot's progress, which the device computes, so the decodes write the positions after the
-/// context in order, whether or not a call of the request was in flight when each was formed (SD
-/// §3.4 "Queue depth and pipelining", `push_token_rows`).
+/// A decode is formed while a call of its request is still on the device: it continues its slot's
+/// progress, which the device computes, so the decodes write the positions after the context in
+/// order, whether or not a call of the request was in flight when each was formed.
 #[test]
 fn a_decode_behind_a_call_in_flight_continues_the_positions_after_it() {
     let mut harness = Deployment::tokens().build();
@@ -232,9 +227,9 @@ fn a_decode_behind_a_call_in_flight_continues_the_positions_after_it() {
     assert_eq!(harness.tokens(id).len(), 12);
 }
 
-/// A model with a recurrent state computes a request's rows with no state copy, and the first
-/// row on a slot that continues a cached prefix restores the checkpoint its prefix ends at, the
-/// one of the block that ends there, before the forward (SD §3.4 "Recurrent-state checkpoints").
+/// A model with a recurrent state computes a request's rows with no state copy, and the first row
+/// on a slot that continues a cached prefix restores the checkpoint its prefix ends at, the one of
+/// the block that ends there, before the forward.
 #[test]
 fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
     let mut harness = Deployment::tokens()
@@ -273,9 +268,9 @@ fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
 }
 
 /// A request's first row on a group starts its sampling state there: the tokens it generated
-/// before, which its penalties count; its logit bias, each token once with its last bias, in
-/// token order; the tokens it allows, sorted once each; the two tokens before the row. Its rows
-/// add the bias row; later rows on the group start nothing (SD §2.3 `NewSlot`).
+/// before, which its penalties count; its logit bias, each token once with its last bias, in token
+/// order; the tokens it allows, sorted once each; the two tokens before the row. Its rows add the
+/// bias row; later rows on the group start nothing.
 #[test]
 fn a_new_slot_starts_its_requests_history_bias_and_context() {
     let mut harness = Deployment::tokens().build();
@@ -306,9 +301,9 @@ fn a_new_slot_starts_its_requests_history_bias_and_context() {
 }
 
 /// One batch is served by one mode: greedily only while every row that samples is greedy (a
-/// temperature of zero, no penalty, no bias, no ban), with a draw as soon as one row draws. A
-/// batch flags the rows of a request with a bias and only those; a batch whose rows have none
-/// states no bias column (SD §3.4 `seal`; §2.3 `Columns::biased`).
+/// temperature of zero, no penalty, no bias, no ban), with a draw as soon as one row draws. A batch
+/// flags the rows of a request with a bias and only those; a batch whose rows have none states no
+/// bias column.
 #[test]
 fn a_batch_is_greedy_only_while_no_row_draws_and_flags_its_biased_rows_alone() {
     // Two greedy requests: every batch of theirs is greedy and states no bias.
@@ -347,7 +342,7 @@ fn a_batch_is_greedy_only_while_no_row_draws_and_flags_its_biased_rows_alone() {
 
 /// A chunk that does not end its prompt states the prompt token after it, which a model whose
 /// context reads ahead of its positions embeds at the chunk's last one; the chunk that ends the
-/// prompt states none, its own sample coming next (SD §3.4 `push_token_rows`: `following`).
+/// prompt states none, its own sample coming next.
 #[test]
 fn a_chunk_that_does_not_end_its_prompt_states_the_prompt_token_after_it() {
     let mut harness = Deployment::tokens().chunk(8).build();

@@ -12,10 +12,10 @@
 //   few-SM (`<= 20` CTAs) `128`-col `tcgen05` MXFP8 kernels (`shared_up_swiglu_quant_tcgen05`
 //   `72r` + `shared_down_f32_tcgen05` `48r`; `0 B` static SMEM, `58,368 B` dyn SMEM = `59,392 B`
 //   incl. `1,024 B` reserved). Because `4 * 59,392 = 237,568 B > 233,472 B` (228 KiB `MaxShared`),
-//   hardware strictly limits every SM to `<= 3` CTAs across ANY mix of `S2C3` `ExpertUp`
-//   (`75,904 B`, `128` TMEM cols) and `SharedOverlap` (`59,392 B`, `128` TMEM cols) -> max TMEM
-//   ever requested on any SM is `3 * 128 = 384 <= 512` cols, mathematically guaranteeing ZERO
-//   concurrent-TMEM deadlock.
+//   hardware strictly limits every SM to `<= 3` CTAs across ANY mix of the packed `ExpertUp`
+//   (2 stages at 3 CTAs/SM; `75,904 B`, `128` TMEM cols) and `SharedOverlap` (`59,392 B`, `128`
+//   TMEM cols) -> max TMEM ever requested on any SM is `3 * 128 = 384 <= 512` cols,
+//   mathematically guaranteeing ZERO concurrent-TMEM deadlock.
 // - Phases 0 and 3 launch on the stream they are given. The model starts them beside the
 //   forward (`evoserve::compute::start`): the base issues them on the forward's branch stream,
 //   after everything the forward issued so far, and the forward waits for them
@@ -965,10 +965,10 @@ extern "C" __global__ void __launch_bounds__(64, 8) shared_combine_t3_bf16_sm100
 // - Uses `0 B` static SMEM and `kTcgen05SmemBytes = 58,368 B` dyn SMEM (`58,368 + 1,024 B`
 //   reserved = `59,392 B`), `TMEM_COLS = 128`, `224` threads (`48r` = `10,752` regs), under
 //   `cudaSharedmemCarveoutMaxShared` (`228 KiB`).
-// - `S2C3` `ExpertUp` (`live` & `wave2w`) uses `75,904 B` total SMEM, `128` TMEM cols,
+// - The packed `ExpertUp` (2 stages at 3 CTAs/SM) uses `75,904 B` total SMEM, `128` TMEM cols,
 //   `16,128..17,920r`.
 // - Smallest possible SMEM of ANY 4 CTAs `(s, d)` with `s + d = 4` is `4 * 59,392 = 237,568 B
-//   > 233,472 B`: hardware strictly forbids `>= 4` CTAs/SM across ANY mix of `S2C3` +
+//   > 233,472 B`: hardware strictly forbids `>= 4` CTAs/SM across ANY mix of packed `ExpertUp` +
 //   `SharedDown`.
 // - Every 3-CTA tuple `(3, 0), (2, 1), (1, 2), (0, 3)` fits `<= 227,712 B <= 233,472 B` SMEM,
 //   `<= 53,760 <= 65,536` regs, and requests AT MOST `3 * 128 = 384 <= 512` TMEM cols (`128` cols
@@ -983,7 +983,7 @@ static constexpr int32_t kTcgen05CtaBudget = 20;
 // Padded from `53,300 B` (Up) / `51,252 B` (Down) up to `58,368 B` (`57 KiB`, `59,392 B` incl.
 // `1,024 B` reserved) so `4 * 59,392 = 237,568 B > 233,472 B` enforces strict `<= 3 CTAs/SM`
 // (`<= 384 / 512` TMEM cols) while preserving `>= 21.7 KiB` headroom in every `(s, u, d)` 3-CTA
-// tuple with `S2C3`.
+// tuple with the packed `ExpertUp`.
 static constexpr size_t kTcgen05SmemBytes = 58368u;
 static_assert(kTcgen05TmemCols == 128 && 3 * kTcgen05TmemCols <= 512,
               "3 CTAs/SM x 128 TMEM cols = 384 <= 512 guarantees zero TMEM deadlock");
@@ -1940,7 +1940,8 @@ cudaError_t launch_shared_mlp(
 
   // BS=32 (`65 <= rows <= 128`): few-SM (`<= 20` CTAs) `128`-col `tcgen05` `SharedUp` (`18` CTAs
   // = `9x2`, `1` M-tile/CTA) + `SharedDown` (`20` CTAs = `20x1`, `2` n_tiles x `2` M-tiles/CTA),
-  // paired with `3 * sms - 20 = 424` `S2C3` `ExpertUp` CTAs on 148-SM GB200.
+  // paired with `3 * sms - 20 = 424` packed `ExpertUp` CTAs (2 stages at 3 CTAs/SM) on 148-SM
+  // GB200.
   CUtensorMap up_w_tmap{};
   CUtensorMap x_a_tmap{};
   if (!encode_tmap_u8_2d(&up_w_tmap, up_w, static_cast<uint64_t>(hidden),

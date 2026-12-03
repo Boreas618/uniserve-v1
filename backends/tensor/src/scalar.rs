@@ -246,12 +246,4 @@ impl IntDType for i32 {
     }
 }
 
-pub trait FloatDType: WithDType {}
-
-impl FloatDType for f16 {}
-impl FloatDType for bf16 {}
-impl FloatDType for f32 {}
-impl FloatDType for f64 {}
-impl FloatDType for f8e4m3 {}
-
 pub use crate::tensor::{TensorOrScalar, TensorScalar};

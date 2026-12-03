@@ -20,10 +20,10 @@ from collections.abc import Iterator
 from typing import Any
 
 import pytest
-from transformers import AutoTokenizer, PreTrainedTokenizerBase
 from evoserve_testing import chat
 from evoserve_testing.assets import CHECKPOINTS
 from evoserve_testing.deployments import Deployments
+from transformers import AutoTokenizer, PreTrainedTokenizerBase
 
 pytestmark = [
     pytest.mark.e2e,

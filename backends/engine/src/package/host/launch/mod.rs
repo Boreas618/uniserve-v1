@@ -21,7 +21,7 @@ use registry::{Access, Argument, Handles, ObjectEntry, Objects, koid};
 use tensor::{DType, Device, Shape, Tensor};
 
 pub(crate) use self::compare::DeferredCompare;
-use super::super::compute::Issue;
+use super::super::compute::{Issue, Reach};
 use super::derived::{RecordedArg, RecordedSource, ViewOp, bytes_origin};
 use super::files::{holds, host_tensor, read_bytes_of};
 use super::{
@@ -1177,8 +1177,14 @@ impl TensorHost {
         grid: [u64; 3],
         arguments: &[Argument],
     ) -> Result<(), String> {
-        self.issue_module(handles, module, grid, arguments, Issue::Launch)
-            .map(|_| ())
+        self.issue_module(
+            handles,
+            module,
+            grid,
+            arguments,
+            (Issue::Launch, Reach::Rank),
+        )
+        .map(|_| ())
     }
 
     /// Starts `module` beside the forward (`compute::start`): the value names it to
@@ -1190,7 +1196,13 @@ impl TensorHost {
         grid: [u64; 3],
         arguments: &[Argument],
     ) -> Result<u32, String> {
-        let started = self.issue_module(handles, module, grid, arguments, Issue::Start)?;
+        let started = self.issue_module(
+            handles,
+            module,
+            grid,
+            arguments,
+            (Issue::Start, Reach::Rank),
+        )?;
         u32::try_from(started).map_err(|_| format!("started launch {started} has no handle"))
     }
 
@@ -1271,7 +1283,7 @@ impl TensorHost {
                 module,
                 grid,
                 arguments,
-                Issue::Launch,
+                (Issue::Launch, Reach::Rank),
                 |handle, _written| match slot_ref(handles, handle) {
                     Some(Slot::Pending(pending)) => Ok(pending.meta.clone()),
                     Some(Slot::Opened(tensor, _)) => {
@@ -1292,15 +1304,16 @@ impl TensorHost {
         Ok(true)
     }
 
-    /// Issues `module` over `grid` with `arguments` as `issue` states, each tensor handle
-    /// resolved to the tensor it names; a started launch's value, zero for a launch.
+    /// Issues `module` over `grid` with `arguments` as `issue` states, meeting the ranks `reach`
+    /// states (a rank's own kernel takes no symmetric buffer), each tensor handle resolved to the
+    /// tensor it names; a started launch's value, zero for a launch.
     pub(super) fn issue_module(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         module: u32,
         grid: [u64; 3],
         arguments: &[Argument],
-        issue: Issue,
+        (issue, reach): (Issue, Reach),
     ) -> Result<usize, String> {
         self.launched += 1;
         let held = handles
@@ -1323,7 +1336,7 @@ impl TensorHost {
             Ok(None) => Some(ops::meta()),
             Err(_) => None,
         };
-        super::super::compute::launch(&held, grid, arguments, issue, |handle, written| {
+        super::super::compute::launch(&held, grid, arguments, (issue, reach), |handle, written| {
             let tensor = if written {
                 self.storage(handles, handle)?
             } else {
@@ -1356,6 +1369,35 @@ impl TensorHost {
         grid: [u64; 3],
         arguments: &[Argument],
     ) -> Result<(), String> {
+        self.issue_along(handles, (module, axis), grid, arguments, Issue::Launch)
+            .map(|_| ())
+    }
+
+    /// Starts `module` beside the forward as a collective of the ranks of axis `axis`
+    /// (`collective::start`): issued as the axis's collectives are ([`ops::collective::issue`]),
+    /// so a rehearsal skips it and the value it returns then names no launch, which
+    /// [`TensorHost::finish`] passes at once.
+    pub(super) fn start_along(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        (module, axis): (u32, u32),
+        grid: [u64; 3],
+        arguments: &[Argument],
+    ) -> Result<u32, String> {
+        let started = self.issue_along(handles, (module, axis), grid, arguments, Issue::Start)?;
+        u32::try_from(started).map_err(|_| format!("started launch {started} has no handle"))
+    }
+
+    /// Issues `module` as `issue` states along axis `axis`, as the axis's collectives are issued:
+    /// the launch's value, or 0 (no started launch) where the context issues no collective.
+    fn issue_along(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        (module, axis): (u32, u32),
+        grid: [u64; 3],
+        arguments: &[Argument],
+        issue: Issue,
+    ) -> Result<usize, String> {
         let axis = axis_of(axis)?;
         let position = self.position(axis)?;
         // Materialize declared outputs before `ops::collective::issue` so a rehearsal (which
@@ -1366,23 +1408,28 @@ impl TensorHost {
                 self.storage(handles, *handle)?;
             }
         }
+        let mut issued_value = 0;
         let mut failed = None;
-        let mut issue = || {
+        let mut collective = || {
             ops::collective::issue(|| {
-                if let Err(error) = self.launch_module(handles, module, grid, arguments) {
-                    failed = Some(error);
+                match self.issue_module(handles, module, grid, arguments, (issue, Reach::Axis)) {
+                    Ok(value) => issued_value = value,
+                    Err(error) => failed = Some(error),
                 }
                 Ok(())
             })
         };
         let issued = match position {
-            Some(position) => ops::collective::along(position, issue).and_then(|issued| issued),
-            None => issue(),
+            Some(position) => {
+                ops::collective::along(position, collective).and_then(|issued| issued)
+            }
+            None => collective(),
         };
         if let Some(error) = failed {
             return Err(error);
         }
-        issued.map_err(|error| format!("a collective launch along {axis:?}: {error}"))
+        issued.map_err(|error| format!("a collective launch along {axis:?}: {error}"))?;
+        Ok(issued_value)
     }
 
     /// The ranks the symmetric buffers of axis `axis` span (`collective::symmetric_ranks`),

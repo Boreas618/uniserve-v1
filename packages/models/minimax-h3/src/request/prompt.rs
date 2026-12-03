@@ -15,10 +15,10 @@
 
 use std::borrow::Cow;
 
+use super::Vocabulary;
 use super::rules::{Generation, PROMPT, Preparation, Vision};
 use super::video::InputError;
-use super::Vocabulary;
-use qwen3_vl::{PROCESSOR_IMAGE_PAD as IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
+use qwen3_vl::{IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
 
 /// One piece of the prompt, before tokenization.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +160,7 @@ pub(super) mod tests {
     use super::super::vectors;
     use super::super::{Vocabulary, VocabularyError};
     use super::{Segment, present, segments};
-    use qwen3_vl::{PROCESSOR_IMAGE_PAD as IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
+    use qwen3_vl::{IMAGE_PAD, VIDEO_PAD, VISION_END, VISION_START};
 
     /// The ids of the vision markers and placeholders in [`CharacterTokenizer`]'s vocabulary.
     const VISION_TOKENS: [(&str, u32); 4] = [

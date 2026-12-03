@@ -193,7 +193,7 @@ words = { ledger = "permission map", ledgers = "permission maps" }
 id = "v-lend"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { lend = "lease", lends = "leases", lent = "leased", lending = "leasing", lender = "lessor", lenders = "lessors", loan = "lease", loans = "leases", lendable = "leasable", unlent = "unleased" }
 
@@ -203,7 +203,7 @@ words = { lend = "lease", lends = "leases", lent = "leased", lending = "leasing"
 id = "v-fragment"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { fragment = "permission", fragments = "permissions" }
 
@@ -214,7 +214,7 @@ words = { fragment = "permission", fragments = "permissions" }
 id = "v-term"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 protect = ["\\bin terms of\\b", "\\b(long|short|near)-term\\b", "\\bterms? of art\\b", "\\bin [\\w']+ terms\\b", "\\bevery other term\\b"]
 words = { term = "lifetime", terms = "lifetimes" }
@@ -225,7 +225,7 @@ words = { term = "lifetime", terms = "lifetimes" }
 id = "v-holder"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { holder = "principal", holders = "principals" }
 
@@ -236,7 +236,7 @@ words = { holder = "principal", holders = "principals" }
 id = "v-evidence"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/defects.toml", "tools/layering/e1*", "tools/ownership/e1*", "tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { evidence = "completion" }
 
@@ -246,7 +246,7 @@ words = { evidence = "completion" }
 id = "v-watch"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { watch = "reaper", watches = "reapers" }
 
@@ -256,7 +256,7 @@ words = { watch = "reaper", watches = "reapers" }
 id = "v-fence"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { fence = "revocation", fences = "revocations", fenced = "revoked", fencing = "revoking" }
 
@@ -274,7 +274,7 @@ words = { element = "carrier", elements = "carriers" }
 id = "v-rearrange"
 area = "vocabulary"
 prose = true
-paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
+paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
 exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { rearrange = "remap", rearranges = "remaps", rearranged = "remapped", rearranging = "remapping", rearrangement = "remapping", rearrangements = "remappings" }
 
@@ -1565,7 +1565,7 @@ when = "call"
 impl = ["Brand"]
 receivers = ["brand", "host", "guest"]
 owners = ["Brand"]
-paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
+paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
 
 # source: 把品牌索引转回整数正是 indexing 的 Index::integer()，unbrand 只是复合造词。
 [[rename]]
@@ -1577,7 +1577,7 @@ when = "call"
 impl = ["Brand"]
 receivers = ["brand", "host", "guest"]
 owners = ["Brand"]
-paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
+paths = ["core/src/policy.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/permission_map/machine.rs", "sdk/evoserve/src/schedule.rs", "sdk/evoserve/src/wire/interface.rs", "sdk/evoserve/macros/src/lib.rs", "packages/schedules/hierarchical/**", "tests/crates/evoserve-testing/**", "backends/engine/src/scheduler/package.rs", "backends/engine/src/process/router.rs", "backends/registry/tests/**"]
 
 # source: 就绪请求即 Linux 可运行任务，runnable 比 ready 更准确地表示可被调度执行。
 [[rename]]
@@ -1589,7 +1589,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # source: 把决定交给 BPF 策略、由核心校验并执行，正是 sched_ext ops.dispatch 的分工，schedule 与 pick_next 不含“外部策略”含义。
 [[rename]]
@@ -1601,7 +1601,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # source: 只校验、不改变状态并返回首个错误，正是 Kubernetes server-side dry run，ENABLED 是谓词而非检查调用。
 [[rename]]
@@ -1613,7 +1613,7 @@ when = "call"
 impl = ["Scheduler"]
 receivers = ["scheduler", "sched", "start"]
 owners = ["Scheduler"]
-paths = ["core/src/scheduler.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
+paths = ["core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/src/serving/**", "core/tests/**", "backends/engine/src/scheduler/**", "backends/engine/tests/**"]
 
 # One entry for `ClaimClient::admit_peers` and `Client::admit_peers`, both decided `set_cookie`.
 # source: Erlang 分布式中 set_cookie 设置其他节点必须证明持有的共享秘密，与本调用一致；TLS PSK 与 CHAP secret 多指点对点预置而非部署级。
@@ -1790,7 +1790,7 @@ id = "a-b-connections-untaken"
 area = "connections"
 from = "Untaken"
 to = "WouldBlock"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 在机器接受之前由后端报告的已取连接，正对应 io_uring IORING_OP_ACCEPT 的完成项。
 [[rename]]
@@ -1798,7 +1798,7 @@ id = "a-b-connections-accepting"
 area = "connections"
 from = "Accepting"
 to = "AcceptCompletion"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 套接字写失败即 write(2) 返回 -1，SendError 只对应 send(2)。
 [[rename]]
@@ -1806,7 +1806,7 @@ id = "a-b-connections-writefailed"
 area = "connections"
 from = "WriteFailed"
 to = "WriteError"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 新映像接管序列化状态与描述符，正是 systemd daemon-reexec 后的 deserialize 阶段，Adopted 只涵盖描述符。
 [[rename]]
@@ -1814,7 +1814,7 @@ id = "a-b-connections-finishing"
 area = "connections"
 from = "Finishing"
 to = "Deserialized"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 与输入 DaemonExecCancel 的选择保持一致。
 [[rename]]
@@ -1822,7 +1822,7 @@ id = "a-b-connections-output-execcancelled"
 area = "connections"
 from = "ExecCancelled"
 to = "ExecFailed"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 向外建立连接即 connect(2)，在 POSIX 系统中最通行，Plan 9 dial 知名度较低。
 [[rename]]
@@ -1830,7 +1830,7 @@ id = "a-b-connections-dial"
 area = "connections"
 from = "Dial"
 to = "Connect"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: Rust std 的 TcpListener 正是处于 listen 状态的套接字，名称与语义完全一致，listen_fd 只是其描述符形式。
 [[kept]]
@@ -1844,7 +1844,7 @@ area = "connections"
 from = "untaken"
 to = "would_block"
 when = "call"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: Rust std 的 TcpListener 正是处于 listen 状态的套接字，名称与语义完全一致，listen_fd 只是其描述符形式。
 [[kept]]
@@ -1861,7 +1861,7 @@ from = "connection"
 to = "fd"
 when = "call"
 impl = ["Accepted", "Dial", "Call", "Delivered", "Write", "Close", "Accepting", "NeedMore", "Commit", "Written", "WriteFailed", "Connect", "AcceptCompletion", "WriteError"]
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # Dial::connection → fd: the entry of a-b-connections-accepted-connection renames it.
 [[alias]]
@@ -1880,7 +1880,7 @@ area = "connections"
 from = "need_more"
 to = "need_bytes"
 when = "call"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # Delivered::connection → fd: the entry of a-b-connections-accepted-connection renames it.
 [[alias]]
@@ -1899,7 +1899,7 @@ area = "connections"
 from = "wrote"
 to = "written"
 when = "call"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # Close::connection → fd: the entry of a-b-connections-accepted-connection renames it.
 [[alias]]
@@ -1947,7 +1947,7 @@ id = "a-b-connections-untake"
 area = "connections"
 from = "untake"
 to = "would_block"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # need_more → need_bytes: the entry of a-b-connections-call-need-more renames it.
 [[alias]]
@@ -1965,7 +1965,7 @@ id = "a-b-connections-exec-finish"
 area = "connections"
 from = "exec_finish"
 to = "deserialized"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 与 ExecFailed 的选择一致。
 [[rename]]
@@ -1973,7 +1973,7 @@ id = "a-b-connections-exec-cancel"
 area = "connections"
 from = "exec_cancel"
 to = "exec_failed"
-paths = ["core/src/connections.rs", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**", "backends/daemon/src/connections/**", "packages/protocols/http-api/**", "tests/ownership/src/audit.rs", "backends/engine/tests/it/http_handler_wasm.rs", "backends/daemon/src/node/**", "tools/verification/connections/**"]
 
 # source: 与 Dial→Connect 的选择一致。
 [[rename]]
@@ -1982,7 +1982,7 @@ area = "connections"
 from = "dial"
 to = "connect"
 when = "call"
-paths = ["core/src/connections.rs", "core/tests/**"]
+paths = ["core/src/connections.rs", "core/src/connections/**", "core/tests/**"]
 
 # source: RFC 9293 用 deliver 指 TCP 把数据交付给接收用户，与“字节已提交给处理器”一致，recv 是调用而非交付记录。
 [[kept]]
@@ -2400,7 +2400,7 @@ when = "call"
 impl = ["Revoke"]
 receivers = ["revoke", "revoking", "revoking\\.remove\\([^()]*\\)"]
 owners = ["Revoke"]
-paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
+paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "core/src/storage/**", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
 
 # source: 后端确认远端再也无法读取，正对应 ibv_dereg_mr 使 MR 失效，LOCAL_INV 只是使一个 key 失效。
 [[rename]]
@@ -2412,7 +2412,7 @@ when = "call"
 impl = ["Revoke"]
 receivers = ["revoke", "revoking", "revoking\\.remove\\([^()]*\\)"]
 owners = ["Revoke"]
-paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
+paths = ["core/src/buffer_pool/**", "core/src/storage.rs", "core/src/storage/**", "backends/storage-server/**", "backends/engine/**", "tests/ownership/**", "tests/crates/**", "tools/verification/buffer-pool/**"]
 
 # source: 与根词 Revocation（seL4）一致，seL4_CNode_Revoke 返回即表示所有派生权限已消失，与此回答语义相同。
 [[kept]]
@@ -3730,7 +3730,7 @@ area = "core"
 from = "outputs_spec"
 to = "spec_outputs"
 when = "call"
-paths = ["core/src/requests.rs", "core/tests/**"]
+paths = ["core/src/requests.rs", "core/src/requests/**", "core/tests/**"]
 
 # source: Verus: inv / *_inv invariant naming (state_machine! #[invariant])
 [[rename]]
@@ -3739,7 +3739,7 @@ area = "core"
 from = "q5_ends_once"
 to = "inv_ends_once"
 when = "call"
-paths = ["core/src/requests.rs", "core/tests/**"]
+paths = ["core/src/requests.rs", "core/src/requests/**", "core/tests/**"]
 
 # source: Verus: invariant naming
 [[rename]]
@@ -3748,12 +3748,12 @@ area = "core"
 from = "q5_running_meets_no_stop"
 to = "inv_running_meets_no_stop"
 when = "call"
-paths = ["core/src/requests.rs", "core/tests/**"]
+paths = ["core/src/requests.rs", "core/src/requests/**", "core/tests/**"]
 
 # source: Linux mm / CUDA: an allocation reserved but not yet populated (MAP_POPULATE /
 # cuMemCreate before cuMemMap)
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "pending"
 to = "unpopulated"
@@ -3763,7 +3763,7 @@ paths = ["core/src/device_storage/**"]
 # source: Linux mm: page reference (page_ref / get_page): the tensor holds a reference to the
 # process
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "refers"
 to = "references"
@@ -3772,7 +3772,7 @@ paths = ["core/src/device_storage/**"]
 
 # source: Linux mm: page reference
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "tensor_refers"
 to = "tensor_references"
@@ -3781,7 +3781,7 @@ paths = ["core/src/device_storage/**"]
 
 # source: Linux kernel: refcount drop (put/drop of a retained reference)
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "gone_retain"
 to = "dropped_retain"
@@ -3790,7 +3790,7 @@ paths = ["core/src/device_storage/**"]
 
 # source: root choice: fence → Revocation (seL4_CNode_Revoke)
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "spec_shoot_failed"
 to = "spec_revocation_failed"
@@ -3799,7 +3799,7 @@ paths = ["core/src/device_storage/**"]
 
 # source: root choice: fence → Revocation (seL4_CNode_Revoke)
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "spec_fenced"
 to = "spec_revoked"
@@ -4249,28 +4249,28 @@ name = "core/src/decision.rs 的 2 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-a208eee2bb4d81966:core-src-updater-spec.rs"
-name = "worktree-agent-a208eee2bb4d81966:core/src/updater/spec.rs 的 3 个证明辅助名"
+id = "h-core-src-updater-spec.rs"
+name = "core/src/updater/spec.rs 的 3 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-a208eee2bb4d81966:core-src-updater-transitions.rs"
-name = "worktree-agent-a208eee2bb4d81966:core/src/updater/transitions.rs 的 10 个证明辅助名"
+id = "h-core-src-updater-transitions.rs"
+name = "core/src/updater/transitions.rs 的 10 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-a964a4020f057f71f:core-src-scheduler.rs"
-name = "worktree-agent-a964a4020f057f71f:core/src/scheduler.rs 的 1 个证明辅助名"
+id = "h-core-src-scheduler.rs"
+name = "core/src/scheduler.rs 的 1 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-aa39032294ef6f39f:core-src-contexts-keys.rs"
-name = "worktree-agent-aa39032294ef6f39f:core/src/contexts/keys.rs 的 7 个证明辅助名"
+id = "h-core-src-contexts-keys.rs"
+name = "core/src/contexts/keys.rs 的 7 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-aa39032294ef6f39f:core-src-contexts-types.rs"
-name = "worktree-agent-aa39032294ef6f39f:core/src/contexts/types.rs 的 1 个证明辅助名"
+id = "h-core-src-contexts-types.rs"
+name = "core/src/contexts/types.rs 的 1 个证明辅助名"
 
 # `child::Result` (the decided name of `Outcome`) shadows the prelude's `Result` in its own
 # module.

@@ -93,9 +93,8 @@ impl PrimaryContext {
         self.retained.raw as usize
     }
 
-    /// The error that left this context unusable, if any (design 2.4's
-    /// watchdog): the context's sticky state, read without waiting for any
-    /// queued work.
+    /// The error that left this context unusable, if any: the context's sticky
+    /// state, read without waiting for any queued work.
     ///
     /// CUDA has no sticky-error query. Once a context has one, every call that
     /// touches it returns that error, so the probe is a non-blocking
@@ -243,9 +242,8 @@ impl PrimaryContext {
         // as idle streams) so no stale handle outlives context destruction.
         crate::cupti::subscriber::shutdown();
         let mut result = crate::reclaim::discard();
-        let hooks = std::mem::take(
-            &mut *RESET_HOOKS.lock().unwrap_or_else(PoisonError::into_inner),
-        );
+        let hooks =
+            std::mem::take(&mut *RESET_HOOKS.lock().unwrap_or_else(PoisonError::into_inner));
         for hook in hooks {
             hook();
         }
@@ -368,23 +366,6 @@ impl Drop for DeviceGuard {
             let _ = unsafe { (driver.ctx_pop)(&mut popped) };
         }
     }
-}
-
-/// Start the CUDA profiler's capture range for `device`'s primary context
-/// (`cuProfilerStart`), for external profilers launched with capture ranges.
-pub fn profiler_start(device: DeviceId) -> Result<()> {
-    let _guard = DeviceGuard::new(device)?;
-    let driver = driver()?;
-    // SAFETY: takes no arguments; applies to the current context.
-    driver.check(unsafe { (driver.profiler_start)() }, "cuProfilerStart")
-}
-
-/// End the CUDA profiler's capture range (`cuProfilerStop`).
-pub fn profiler_stop(device: DeviceId) -> Result<()> {
-    let _guard = DeviceGuard::new(device)?;
-    let driver = driver()?;
-    // SAFETY: takes no arguments; applies to the current context.
-    driver.check(unsafe { (driver.profiler_stop)() }, "cuProfilerStop")
 }
 
 #[cfg(test)]

@@ -196,6 +196,19 @@ fn parse_build_py_metadata_layout(build_py: &str) -> Result<(usize, usize, Optio
     ))
 }
 
+/// The size a C ABI header's `static_assert(sizeof(<call structure>) == N, ...)` states: the
+/// header declares one call structure, whose packing the package and the kernel share.
+fn asserted_size(header: &str) -> Option<usize> {
+    let after = &header[header.find("static_assert(sizeof(")?..];
+    let value = after[after.find("==")? + 2..].trim_start();
+    value
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
 /// Scans every `.rs` file in `packages/kernels/builtin-kernels/src/` to verify:
 /// 1. Every `Source::Triton` references an existing `.py` file containing `def <kernel>(`.
 /// 2. Every `Source::Cuda` and `Source::CuteDsl` references existing files and its `build.py`
@@ -427,102 +440,89 @@ fn cuda_build_py_metadata_sizes_match_c_abi_headers() {
         .join("../..")
         .canonicalize()
         .expect("repo root");
-    // Each case is a build module, the header declaring its call structure, both by their
-    // paths in the repository, and the structure's size.
+    // Each case is a build module and the header declaring its call structure, both by their
+    // paths in the repository: the header's size assertion states the structure's size.
     let cases = [
         (
             "packages/kernels/builtin-kernels/kernels/attention/trtllm/build.py",
             "packages/kernels/builtin-kernels/kernels/attention/trtllm/paged_attention.h",
-            784,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/linear/gemm/build.py",
             "packages/kernels/builtin-kernels/kernels/linear/gemm/gemm.h",
-            632,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/linear/mxfp8/build.py",
             "packages/kernels/builtin-kernels/kernels/linear/mxfp8/mxfp8_gemm.h",
-            648,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/linear/nvfp4/build.py",
             "packages/kernels/builtin-kernels/kernels/linear/nvfp4/nvfp4_gemm.h",
-            600,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/attention/f32/build.py",
             "packages/kernels/builtin-kernels/kernels/attention/dense_attention.h",
-            712,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/attention/fa4/build.py",
             "packages/kernels/builtin-kernels/kernels/attention/dense_attention.h",
-            712,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/attention/tcgen05/build.py",
             "packages/kernels/builtin-kernels/kernels/attention/tcgen05/sparse_attention.h",
-            704,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/conv/build.py",
             "packages/kernels/builtin-kernels/kernels/conv/conv.h",
-            728,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/frame/moments/build.py",
             "packages/kernels/builtin-kernels/kernels/frame/moments/moments.h",
-            608,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/frame/norm_pad/build.py",
             "packages/kernels/builtin-kernels/kernels/frame/norm_pad/norm_pad.h",
-            728,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/moe/sort_build.py",
             "packages/kernels/builtin-kernels/kernels/moe/sort.h",
-            648,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/moe/combine_build.py",
             "packages/kernels/builtin-kernels/kernels/moe/combine.h",
-            608,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/moe/gate_up_build.py",
             "packages/kernels/builtin-kernels/kernels/moe/gate_up.h",
-            680,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/moe/down_build.py",
             "packages/kernels/builtin-kernels/kernels/moe/down.h",
-            680,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/moe/nvfp4_gate_up_build.py",
             "packages/kernels/builtin-kernels/kernels/moe/nvfp4_gate_up.h",
-            720,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/moe/nvfp4_down_build.py",
             "packages/kernels/builtin-kernels/kernels/moe/nvfp4_down.h",
-            696,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm_build.py",
             "packages/kernels/builtin-kernels/kernels/norm/all_reduce_add_rms_norm.h",
-            632,
         ),
         (
             "packages/kernels/builtin-kernels/kernels/collective/all_reduce_argmax_build.py",
             "packages/kernels/builtin-kernels/kernels/collective/all_reduce_argmax.h",
-            632,
         ),
     ];
 
-    for (build_rel, header_rel, expected_size) in cases {
+    for (build_rel, header_rel) in cases {
+        let header_text =
+            fs::read_to_string(repo_root.join(header_rel)).expect("read C ABI header");
+        let expected_size = asserted_size(&header_text)
+            .unwrap_or_else(|| panic!("{header_rel} asserts no sizeof of its call structure"));
+
         let build_text = fs::read_to_string(repo_root.join(build_rel)).expect("read build.py");
         let (_, computed_size, error_len) = parse_build_py_metadata_layout(&build_text)
             .unwrap_or_else(|e| {
@@ -530,20 +530,12 @@ fn cuda_build_py_metadata_sizes_match_c_abi_headers() {
             });
         assert_eq!(
             computed_size, expected_size,
-            "{build_rel} metadata struct size mismatch"
+            "{build_rel} metadata struct size mismatch with {header_rel}"
         );
         assert_eq!(
             error_len,
             Some(512),
             "{build_rel} error buffer must be 512 bytes"
-        );
-
-        let header_text =
-            fs::read_to_string(repo_root.join(header_rel)).expect("read C ABI header");
-        let size_assert = format!("== {expected_size},");
-        assert!(
-            header_text.contains(&size_assert),
-            "{header_rel} does not assert sizeof == {expected_size}"
         );
     }
 }

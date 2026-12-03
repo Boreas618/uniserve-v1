@@ -39,7 +39,7 @@ pub mod backend;
 pub mod conv;
 pub mod cpu;
 pub mod cpu_backend;
-pub mod display;
+mod display;
 mod dtype;
 pub mod layout;
 pub mod nditer;
@@ -60,13 +60,11 @@ pub mod shape {
     };
 }
 
-pub use cpu_backend::{CpuStorage, CpuStorageRef, NdArray};
+pub use cpu_backend::{CpuStorage, NdArray};
 pub use dtype::{DType, DTypeParseError, DeviceLocation};
-pub use layout::{
-    Context, D, Error, Layout, LayoutRelation, Result, Shape, StridedBlocks, StridedIndex,
-};
+pub use layout::{Context, D, Error, Layout, Result, Shape, StridedBlocks, StridedIndex};
 pub use nditer::NdIter;
-pub use scalar::{FloatDType, IntDType, WithDType};
+pub use scalar::{IntDType, WithDType};
 pub use storage::{Device, Storage, StorageMutRef, StorageRef};
 pub use tensor::{IndexOp, Tensor, TensorId, TensorIndexer};
 

@@ -32,11 +32,11 @@ pub struct ContextDecl {
     pub by_content: bool,
     /// Bytes per position (for `Append`) or bytes per value (for `Overwrite`).
     pub bytes_per_position: u64,
-    /// R3: positions past a step's bound the step writes in this appended context (a drafter's
+    /// Positions past a step's bound the step writes in this appended context (a drafter's
     /// chain). They are reserved with the step, never published, and unwritten until a later
     /// step computes them. `0` for an overwritten context.
     pub ahead: usize,
-    /// R4: the tokens past a position its content depends on (an entry that embeds the token
+    /// The tokens past a position its content depends on (an entry that embeds the token
     /// after it). A step chooses one token after its last position, so this is `0` or `1`;
     /// `0` for an overwritten or `content` context. Block keys cover these tokens too.
     pub after: usize,
@@ -65,7 +65,7 @@ pub enum KeyForm {
     Tail,
 }
 
-/// R5: the key of a shared block. The executable identity is the SHA-256 chain digest of
+/// The key of a shared block. The executable identity is the SHA-256 chain digest of
 /// [`crate::key`] (`keys::block_digest`); the token preimage is ghost.
 ///
 /// Named backend assumption H1: SHA-256 chain digests do not collide. The layer compares keys by
@@ -392,12 +392,13 @@ pub enum Output {
         /// Every block the kept positions newly filled and every snapshot taken, under its key
         /// (`(context, index, key)`): the buffer pool commits the request's own pages there
         /// under the key. A block or snapshot whose key the group did not know is the layer's
-        /// shared block from now on; the pool makes its pages read-only shared ones (`V1`). One
-        /// whose key the group knows already is a duplicate: the pool keeps whichever copy it
-        /// still holds under the key, publishing the request's own when it holds none (another
-        /// session evicted it), else leaving the request's pages private. A duplicate block
-        /// stays the request's own cell until the request ends or its window passes it; a
-        /// duplicate snapshot's cell names the group's block, whose content it holds.
+        /// shared block from now on; the pool makes its pages read-only shared ones (the
+        /// read-only mapping assumption). One whose key the group knows already is a duplicate:
+        /// the pool keeps whichever copy it still holds under the key, publishing the request's
+        /// own when it holds none (another session evicted it), else leaving the request's pages
+        /// private. A duplicate block stays the request's own cell until the request ends or its
+        /// window passes it; a duplicate snapshot's cell names the group's block, whose content
+        /// it holds.
         published: Vec<(usize, usize, BlockKey)>,
         /// Cells the request no longer holds (`(context, index)`).
         released: Vec<(usize, usize)>,
@@ -518,51 +519,6 @@ pub fn key_form_eq(a: KeyForm, b: KeyForm) -> (res: bool)
     }
 }
 
-pub fn clone_tokens(src: &Vec<Token>) -> (res: Vec<Token>)
-    ensures
-        res@ =~= src@,
-{
-    let mut out: Vec<Token> = Vec::new();
-    let n = src.len();
-    let mut i: usize = 0;
-    while i < n
-        invariant
-            0 <= i <= n,
-            n == src@.len(),
-            out@.len() == i as int,
-            forall|j: int| 0 <= j < i as int ==> out@[j] == src@[j],
-        decreases n - i,
-    {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    out
-}
-
-pub fn slice_tokens(src: &[Token], start: usize, end: usize) -> (res: Vec<Token>)
-    requires
-        start <= end <= src@.len(),
-    ensures
-        res@ =~= src@.subrange(start as int, end as int),
-{
-    let mut out: Vec<Token> = Vec::new();
-    let mut i: usize = start;
-    while i < end
-        invariant
-            start <= i <= end <= src@.len(),
-            out@.len() == (i - start) as int,
-            forall|j: int| 0 <= j < out@.len() ==> out@[j] == src@[start as int + j],
-        decreases end - i,
-    {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    proof {
-        assert(out@ =~= src@.subrange(start as int, end as int));
-    }
-    out
-}
-
 pub fn cell_eq(a: &Cell, b: &Cell) -> (res: bool)
     ensures
         res <==> (*a == *b),
@@ -611,14 +567,14 @@ impl ContextDecl {
         }
     }
 
-    /// R3: a step writes this appended context at up to `positions` positions past its bound.
+    /// A step writes this appended context at up to `positions` positions past its bound.
     #[must_use]
     pub fn ahead(mut self, positions: usize) -> Self {
         self.ahead = positions;
         self
     }
 
-    /// R4: each position of this appended context depends on the `positions` tokens after it.
+    /// Each position of this appended context depends on the `positions` tokens after it.
     #[must_use]
     pub fn after(mut self, positions: usize) -> Self {
         self.after = positions;

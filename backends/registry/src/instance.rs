@@ -21,7 +21,7 @@ use wasmtime::{Linker, Store};
 pub use self::imports::PROBE;
 pub(crate) use self::imports::shared_linker;
 use self::store::exchange_respond;
-pub use self::store::{Budget, Entry, Origin, Span, rearm_budget, take_crossings};
+pub use self::store::{Budget, Entry, Origin, Span, replenish_budget, take_crossings};
 pub(crate) use self::store::{
     KERNEL, ModuleExports, StoreState, arm_budget, classify_trap, exchange, new_store, observe,
     respond,
@@ -218,55 +218,6 @@ impl Module {
         &self.kernels
     }
 
-    /// The kernel sources of the path packages the module was built from
-    /// ([`Module::kernel_directories`]): each file of their `kernels` directories as
-    /// `(package, path in its kernels directory, bytes)`, in the directories' order.
-    ///
-    /// # Errors
-    ///
-    /// [`Error::Load`] when a directory or a file cannot be read.
-    pub fn kernel_files(&self) -> Result<Vec<(String, String, Vec<u8>)>> {
-        fn walk(
-            root: &Path,
-            directory: &Path,
-            files: &mut Vec<(String, Vec<u8>)>,
-        ) -> std::io::Result<()> {
-            for entry in std::fs::read_dir(directory)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    let unsourced = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| evoserve::compute::UNSOURCED.contains(&name));
-                    if !unsourced {
-                        walk(root, &path, files)?;
-                    }
-                } else if let Ok(relative) = path.strip_prefix(root) {
-                    files.push((
-                        relative.to_string_lossy().into_owned(),
-                        std::fs::read(&path)?,
-                    ));
-                }
-            }
-            Ok(())
-        }
-
-        let mut read = Vec::new();
-        for (package, directory) in self.kernels.iter() {
-            let mut files = Vec::new();
-            walk(directory, directory, &mut files).map_err(|error| {
-                Error::Load(format!("reading {}: {error}", directory.display()))
-            })?;
-            files.sort();
-            read.extend(
-                files
-                    .into_iter()
-                    .map(|(file, bytes)| (package.clone(), file, bytes)),
-            );
-        }
-        Ok(read)
-    }
-
     /// The bytes the module was compiled from: two modules of the same bytes compute the same.
     pub fn same_bytes(&self, other: &Self) -> bool {
         self.bytes == other.bytes
@@ -390,11 +341,6 @@ impl Instance {
     /// The sealed registration table populated by `main`.
     pub fn table(&self) -> &CoreRegistry<Entry> {
         &self.store.data().table
-    }
-
-    /// Mutable access to the registration table (for `unregister`).
-    pub fn table_mut(&mut self) -> &mut CoreRegistry<Entry> {
-        &mut self.store.data_mut().table
     }
 
     /// The instance's base objects and handle table.

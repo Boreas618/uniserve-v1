@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::machine::{Machine, drain};
 
-const PAGE: Kind = Kind::Page;
+const PAGE: ObjectType = ObjectType::Page;
 const DEVICE: Holder = Holder::Backend(7);
 const PLUGIN: Holder = Holder::Plugin(3);
 
@@ -16,7 +16,7 @@ fn take(ledger: &mut Ledger, input: Input) -> Vec<Output> {
     drain(ledger)
 }
 
-fn refusal(outputs: &[Output]) -> Option<Refusal> {
+fn refusal(outputs: &[Output]) -> Option<Error> {
     match outputs {
         [Output::Refused(why)] => Some(*why),
         _ => None,
@@ -29,8 +29,8 @@ fn lend(
     holder: Holder,
     term: Term,
     share: u64,
-    items: Vec<(ResourceId, Access)>,
-) -> (Loan, Option<Watch>) {
+    items: Vec<(ObjectId, Access)>,
+) -> (Loan, Option<Reaper>) {
     let outputs = take(
         ledger,
         Input::Lend {
@@ -45,7 +45,7 @@ fn lend(
     for output in outputs {
         match output {
             Output::Lent(l) => loan = Some(l),
-            Output::Watch(w) => watch = Some(w),
+            Output::Reaper(w) => watch = Some(w),
             other => panic!("unexpected output {other:?}"),
         }
     }
@@ -53,7 +53,7 @@ fn lend(
 }
 
 /// A drawn page, written by a device and committed as `name`.
-fn committed_page(ledger: &mut Ledger, page: ResourceId, name: u64) {
+fn committed_page(ledger: &mut Ledger, page: ObjectId, name: u64) {
     assert!(
         take(
             ledger,
@@ -87,7 +87,7 @@ fn committed_page(ledger: &mut Ledger, page: ResourceId, name: u64) {
 }
 
 /// A committed page published as shares of its content.
-fn published_page(ledger: &mut Ledger, page: ResourceId, name: u64) {
+fn published_page(ledger: &mut Ledger, page: ObjectId, name: u64) {
     committed_page(ledger, page, name);
     assert!(take(ledger, Input::Publish { resource: page }).is_empty());
 }
@@ -140,7 +140,7 @@ fn a_lend_without_the_whole_is_refused() {
             items: vec![(1, Access::Whole)],
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::NotLendable(1)));
+    assert_eq!(refusal(&outputs), Some(Error::NotLendable(1)));
     let outputs = take(
         &mut ledger,
         Input::Lend {
@@ -150,7 +150,7 @@ fn a_lend_without_the_whole_is_refused() {
             items: vec![(1, Access::Share)],
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::NotLendable(1)));
+    assert_eq!(refusal(&outputs), Some(Error::NotLendable(1)));
     assert_eq!(snapshot(&ledger), before);
 
     // Published content is shared: its whole cannot be lent for writing.
@@ -164,7 +164,7 @@ fn a_lend_without_the_whole_is_refused() {
             items: vec![(2, Access::Whole)],
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::NotLendable(2)));
+    assert_eq!(refusal(&outputs), Some(Error::NotLendable(2)));
 
     // One loan names each resource once, and is refused whole if any item is refused.
     take(
@@ -186,7 +186,7 @@ fn a_lend_without_the_whole_is_refused() {
             items: vec![(3, Access::Whole), (3, Access::Whole)],
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::Duplicate(3)));
+    assert_eq!(refusal(&outputs), Some(Error::Duplicate(3)));
     let outputs = take(
         &mut ledger,
         Input::Lend {
@@ -196,7 +196,7 @@ fn a_lend_without_the_whole_is_refused() {
             items: vec![(3, Access::Whole), (1, Access::Whole)],
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::NotLendable(1)));
+    assert_eq!(refusal(&outputs), Some(Error::NotLendable(1)));
     assert_eq!(snapshot(&ledger), before);
 }
 
@@ -213,21 +213,21 @@ fn a_write_with_a_share_is_refused() {
     );
 
     let before = snapshot(&ledger);
-    let outputs = take(&mut ledger, reader.act(1, Access::Whole));
+    let outputs = take(&mut ledger, reader.authorize(1, Access::Whole));
     assert_eq!(
         refusal(&outputs),
-        Some(Refusal::NotPermitted(reader.generation(), 1))
+        Some(Error::NotPermitted(reader.generation(), 1))
     );
     assert_eq!(snapshot(&ledger), before);
 
-    let outputs = take(&mut ledger, reader.act(1, Access::Share));
+    let outputs = take(&mut ledger, reader.authorize(1, Access::Share));
     assert!(matches!(outputs.as_slice(), [Output::Allowed(a)] if a.resource() == 1));
 
     // A loan holds nothing of a resource it was not lent.
-    let outputs = take(&mut ledger, reader.act(2, Access::Share));
+    let outputs = take(&mut ledger, reader.authorize(2, Access::Share));
     assert_eq!(
         refusal(&outputs),
-        Some(Refusal::NotHeld(reader.generation(), 2))
+        Some(Error::NotHeld(reader.generation(), 2))
     );
 }
 
@@ -245,20 +245,20 @@ fn a_reclaim_missing_a_share_is_refused() {
     let (second, _) = lend(&mut ledger, PLUGIN, Term::Call, 5, vec![(1, Access::Share)]);
     assert_eq!(
         ledger.record(1).map(|r| r.lent),
-        Some(Element::Frac(8, Content::Named(10)))
+        Some(Carrier::Frac(8, Value::Named(10)))
     );
 
     take(&mut ledger, first.returned());
     let before = snapshot(&ledger);
     let outputs = take(&mut ledger, Input::Reclaim { resource: 1 });
-    assert_eq!(refusal(&outputs), Some(Refusal::NotWhole(1)));
+    assert_eq!(refusal(&outputs), Some(Error::NotWhole(1)));
     assert_eq!(snapshot(&ledger), before);
 
     take(&mut ledger, second.returned());
     assert!(take(&mut ledger, Input::Reclaim { resource: 1 }).is_empty());
     let record = ledger.record(1).expect("page 1");
-    assert_eq!(record.content, Element::Excl(Content::Named(10)));
-    assert_eq!(record.lent, Element::Unit);
+    assert_eq!(record.content, Carrier::Excl(Value::Named(10)));
+    assert_eq!(record.lent, Carrier::Unit);
 }
 
 #[test]
@@ -285,16 +285,16 @@ fn a_timeout_is_not_evidence() {
 
     // The remote host does not answer in time: the ledger asks for it to be fenced and keeps the
     // destination lent, so it is neither freed nor lent again.
-    let mut outputs = take(&mut ledger, watch.timed_out());
+    let mut outputs = take(&mut ledger, watch.suspected());
     let fence = match outputs.pop() {
-        Some(Output::Fence(fence)) if outputs.is_empty() => fence,
+        Some(Output::Revocation(fence)) if outputs.is_empty() => fence,
         other => panic!("expected only a fence, got {other:?} after {outputs:?}"),
     };
     assert!(ledger.is_live(copy.generation()));
     assert!(ledger.fragment(copy.generation(), 1).is_some());
     assert_eq!(
         refusal(&take(&mut ledger, Input::Free { resource: 1 })),
-        Some(Refusal::NotWhole(1))
+        Some(Error::NotWhole(1))
     );
     let outputs = take(
         &mut ledger,
@@ -305,14 +305,11 @@ fn a_timeout_is_not_evidence() {
             items: vec![(1, Access::Whole)],
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::NotLendable(1)));
+    assert_eq!(refusal(&outputs), Some(Error::NotLendable(1)));
 
     // An exit status is no evidence for a remote host.
     let outputs = take(&mut ledger, watch.exited(0));
-    assert_eq!(
-        refusal(&outputs),
-        Some(Refusal::WrongTerm(copy.generation()))
-    );
+    assert_eq!(refusal(&outputs), Some(Error::WrongTerm(copy.generation())));
     assert!(ledger.is_live(copy.generation()));
 
     // Completed fencing is: the loan ends and the destination comes back with its content
@@ -321,7 +318,7 @@ fn a_timeout_is_not_evidence() {
     assert!(!ledger.is_live(copy.generation()));
     assert_eq!(
         ledger.record(1).map(|r| r.content),
-        Some(Element::Excl(Content::Undefined))
+        Some(Carrier::Excl(Value::Undefined))
     );
     assert_eq!(
         refusal(&take(
@@ -331,23 +328,23 @@ fn a_timeout_is_not_evidence() {
                 name: 5
             }
         )),
-        Some(Refusal::WrongContent(1))
+        Some(Error::WrongContent(1))
     );
     assert_eq!(
         refusal(&take(&mut ledger, Input::Publish { resource: 1 })),
-        Some(Refusal::WrongContent(1))
+        Some(Error::WrongContent(1))
     );
 
     // The late report of the remote's copy, and anything it sends under the ended loan, is
     // refused and changes nothing.
     let before = snapshot(&ledger);
-    let outputs = take(&mut ledger, copy.act(1, Access::Whole));
+    let outputs = take(&mut ledger, copy.authorize(1, Access::Whole));
     assert_eq!(
         refusal(&outputs),
-        Some(Refusal::NotHeld(copy.generation(), 1))
+        Some(Error::NotHeld(copy.generation(), 1))
     );
     let outputs = take(&mut ledger, copy.returned());
-    assert_eq!(refusal(&outputs), Some(Refusal::UnknownLoan(0)));
+    assert_eq!(refusal(&outputs), Some(Error::UnknownLoan(0)));
     assert_eq!(snapshot(&ledger), before);
 
     // A rewrite is a new loan of the whole.
@@ -393,14 +390,14 @@ fn a_borrower_that_exits_leaves_its_writes_undefined_and_its_reads_returned() {
     );
     assert!(take(&mut ledger, watch.expect("watched").exited(139)).is_empty());
     assert!(!ledger.is_live(batch.generation()));
-    assert_eq!(ledger.record(1).map(|r| r.lent), Some(Element::Unit));
+    assert_eq!(ledger.record(1).map(|r| r.lent), Some(Carrier::Unit));
     assert_eq!(
         ledger.record(1).map(|r| r.content),
-        Some(Element::Frac(WHOLE, Content::Named(10)))
+        Some(Carrier::Frac(WHOLE, Value::Named(10)))
     );
     assert_eq!(
         ledger.record(2).map(|r| r.content),
-        Some(Element::Excl(Content::Undefined))
+        Some(Carrier::Excl(Value::Undefined))
     );
     assert!(take(&mut ledger, Input::Free { resource: 2 }).is_empty());
     assert_eq!(ledger.quota(0).map(|q| q.drawn), Some(1));
@@ -408,7 +405,7 @@ fn a_borrower_that_exits_leaves_its_writes_undefined_and_its_reads_returned() {
     // The batch's own end report after its process exited answers nothing.
     let g = batch.generation();
     let outputs = take(&mut ledger, batch.returned());
-    assert_eq!(refusal(&outputs), Some(Refusal::UnknownLoan(g)));
+    assert_eq!(refusal(&outputs), Some(Error::UnknownLoan(g)));
 }
 
 #[test]
@@ -444,9 +441,9 @@ fn an_end_report_for_a_loan_never_made_is_refused() {
     );
     let before = snapshot(&ledger);
     let outputs = take(&mut ledger, watch.expect("watched").exited(0));
-    assert_eq!(refusal(&outputs), Some(Refusal::UnknownLoan(0)));
+    assert_eq!(refusal(&outputs), Some(Error::UnknownLoan(0)));
     let outputs = take(&mut ledger, foreign.returned());
-    assert_eq!(refusal(&outputs), Some(Refusal::UnknownLoan(0)));
+    assert_eq!(refusal(&outputs), Some(Error::UnknownLoan(0)));
     assert_eq!(snapshot(&ledger), before);
     assert_eq!(ledger.refusals(), 2);
 }
@@ -475,7 +472,7 @@ fn quotas_bound_what_is_drawn() {
             amount: 2,
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::QuotaExceeded(0)));
+    assert_eq!(refusal(&outputs), Some(Error::QuotaExceeded(0)));
     let outputs = take(
         &mut ledger,
         Input::Draw {
@@ -485,7 +482,7 @@ fn quotas_bound_what_is_drawn() {
             amount: 1,
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::UnknownQuota(9)));
+    assert_eq!(refusal(&outputs), Some(Error::UnknownQuota(9)));
     let outputs = take(
         &mut ledger,
         Input::Draw {
@@ -495,7 +492,7 @@ fn quotas_bound_what_is_drawn() {
             amount: 1,
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::ResourceExists(1)));
+    assert_eq!(refusal(&outputs), Some(Error::ResourceExists(1)));
     assert!(take(&mut ledger, Input::Free { resource: 1 }).is_empty());
     assert_eq!(ledger.quota(0).map(|q| q.drawn), Some(0));
     assert!(
@@ -521,7 +518,7 @@ fn a_decision_rearranges_only_the_candidates_it_was_lent() {
             Input::Draw {
                 quota: 0,
                 resource: request,
-                kind: Kind::Positions,
+                kind: ObjectType::Positions,
                 amount: 1,
             },
         );
@@ -550,7 +547,7 @@ fn a_decision_rearranges_only_the_candidates_it_was_lent() {
             items: vec![(1, Access::Rearrange)],
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::NotLendable(1)));
+    assert_eq!(refusal(&outputs), Some(Error::NotLendable(1)));
     assert_eq!(snapshot(&ledger), before);
 
     // The answer of a chooser that sees only the decision's candidates: every candidate it may
@@ -585,7 +582,7 @@ fn picks_not_built_from_the_candidates_are_refused() {
             Input::Draw {
                 quota: 0,
                 resource: request,
-                kind: Kind::Positions,
+                kind: ObjectType::Positions,
                 amount: 1,
             },
         );
@@ -597,15 +594,15 @@ fn picks_not_built_from_the_candidates_are_refused() {
         (9, Access::Share),
     ];
 
-    let cases: [(Vec<(ResourceId, ResourceId)>, fn(Generation) -> Refusal); 4] = [
+    let cases: [(Vec<(ObjectId, ObjectId)>, fn(Generation) -> Error); 4] = [
         // A candidate the decision was not lent.
-        (vec![(3, 9)], |g| Refusal::NotHeld(g, 3)),
+        (vec![(3, 9)], |g| Error::NotHeld(g, 3)),
         // A resource the decision may only read, assigned.
-        (vec![(9, 1)], |g| Refusal::NotHeld(g, 9)),
+        (vec![(9, 1)], |g| Error::NotHeld(g, 9)),
         // A target the decision was not lent.
-        (vec![(1, 3)], |g| Refusal::NotHeld(g, 3)),
+        (vec![(1, 3)], |g| Error::NotHeld(g, 3)),
         // One candidate picked twice.
-        (vec![(1, 9), (1, 2)], |_| Refusal::Duplicate(1)),
+        (vec![(1, 9), (1, 2)], |_| Error::Duplicate(1)),
     ];
     for (picks, why) in cases {
         let (decision, watch) = lend(&mut ledger, PLUGIN, Term::Call, 1, items.clone());
@@ -633,7 +630,7 @@ fn an_expired_decision_makes_its_mount_point_fall_back() {
         Input::Draw {
             quota: 0,
             resource: point,
-            kind: Kind::MountPoint,
+            kind: ObjectType::MountPoint,
             amount: 1,
         },
     );
@@ -642,7 +639,7 @@ fn an_expired_decision_makes_its_mount_point_fall_back() {
         Input::Draw {
             quota: 0,
             resource: 1,
-            kind: Kind::Positions,
+            kind: ObjectType::Positions,
             amount: 1,
         },
     );
@@ -702,11 +699,11 @@ fn an_expired_decision_makes_its_mount_point_fall_back() {
                 implementation: 3
             }
         )),
-        Some(Refusal::NotWhole(point))
+        Some(Error::NotWhole(point))
     );
     assert_eq!(
         refusal(&take(&mut ledger, Input::Unmount { point })),
-        Some(Refusal::NotWhole(point))
+        Some(Error::NotWhole(point))
     );
     assert_eq!(snapshot(&ledger), before);
 
@@ -729,10 +726,10 @@ fn an_expired_decision_makes_its_mount_point_fall_back() {
             items: vec![(point, Access::Share)],
         },
     );
-    assert_eq!(refusal(&outputs), Some(Refusal::NotLendable(point)));
+    assert_eq!(refusal(&outputs), Some(Error::NotLendable(point)));
     assert_eq!(
         ledger.record(point).map(|r| r.content),
-        Some(Element::Frac(WHOLE, Content::Named(2)))
+        Some(Carrier::Frac(WHOLE, Value::Named(2)))
     );
 
     // The other decision returns: the last share of the mount point comes back, and it falls
@@ -746,7 +743,7 @@ fn an_expired_decision_makes_its_mount_point_fall_back() {
         }]
     );
     let record = ledger.record(point).expect("the mount point");
-    assert_eq!(record.content, Element::Frac(WHOLE, Content::Named(1)));
+    assert_eq!(record.content, Carrier::Frac(WHOLE, Value::Named(1)));
     assert!(!record.faulty);
     assert!(ledger.covered(point).is_empty());
 
@@ -770,7 +767,7 @@ fn an_expired_decision_makes_its_mount_point_fall_back() {
     assert!(!ledger.is_live(third.generation()));
     assert_eq!(
         ledger.record(point).map(|r| r.content),
-        Some(Element::Excl(Content::Undefined))
+        Some(Carrier::Excl(Value::Undefined))
     );
 }
 
@@ -790,8 +787,8 @@ fn evidence_and_expiry_fit_their_terms() {
     let call_watch = call_watch.expect("watched");
     // A call is not fenced: its runtime bounds it and reports its expiry.
     assert_eq!(
-        refusal(&take(&mut ledger, call_watch.timed_out())),
-        Some(Refusal::WrongTerm(call.generation()))
+        refusal(&take(&mut ledger, call_watch.suspected())),
+        Some(Error::WrongTerm(call.generation()))
     );
     take(&mut ledger, call.returned());
 
@@ -814,7 +811,7 @@ fn evidence_and_expiry_fit_their_terms() {
     // A backend's batch does not expire: it ends by its completion or its process's exit.
     assert_eq!(
         refusal(&take(&mut ledger, batch_watch.expect("watched").expired())),
-        Some(Refusal::WrongTerm(batch.generation()))
+        Some(Error::WrongTerm(batch.generation()))
     );
     assert!(ledger.is_live(batch.generation()));
 
@@ -824,7 +821,7 @@ fn evidence_and_expiry_fit_their_terms() {
         Input::Draw {
             quota: 0,
             resource: 3,
-            kind: Kind::MountPoint,
+            kind: ObjectType::MountPoint,
             amount: 1,
         },
     );
@@ -845,7 +842,7 @@ fn evidence_and_expiry_fit_their_terms() {
     assert!(watch.is_none());
     assert_eq!(
         refusal(&take(&mut ledger, Input::Unmount { point: 3 })),
-        Some(Refusal::NotWhole(3))
+        Some(Error::NotWhole(3))
     );
     take(&mut ledger, mount.returned());
     assert_eq!(
@@ -882,13 +879,13 @@ impl Random {
 /// the right to rearrange each resource; every fragment is of a live loan and a live resource;
 /// every quota's resources draw exactly its drawn units, within its limit.
 fn check(ledger: &Ledger) {
-    let live: BTreeMap<Generation, (Holder, Term, Vec<ResourceId>)> = ledger
+    let live: BTreeMap<Generation, (Holder, Term, Vec<ObjectId>)> = ledger
         .loans()
         .map(|(g, h, t, r)| (g, (h, t, r.to_vec())))
         .collect();
-    let resources: BTreeMap<ResourceId, Record> = ledger.resources().collect();
-    let mut lent: BTreeMap<ResourceId, Element<Content>> = BTreeMap::new();
-    let mut deciding: BTreeMap<ResourceId, Generation> = BTreeMap::new();
+    let resources: BTreeMap<ObjectId, Auth> = ledger.resources().collect();
+    let mut lent: BTreeMap<ObjectId, Carrier<Value>> = BTreeMap::new();
+    let mut deciding: BTreeMap<ObjectId, Generation> = BTreeMap::new();
     for f in ledger.fragments() {
         let record = resources
             .get(&f.resource)
@@ -898,35 +895,35 @@ fn check(ledger: &Ledger) {
         assert!(items.contains(&f.resource));
         match f.access {
             Access::Rearrange => {
-                assert_eq!(f.element, Element::Unit);
+                assert_eq!(f.element, Carrier::Unit);
                 assert!(
                     deciding.insert(f.resource, f.generation).is_none(),
                     "two deciders"
                 );
             }
             Access::Whole => {
-                assert!(matches!(f.element, Element::Excl(_)));
+                assert!(matches!(f.element, Carrier::Excl(_)));
                 assert!(
                     lent.insert(f.resource, f.element).is_none(),
                     "a whole and another fragment"
                 );
             }
             Access::Share => {
-                let Element::Frac(q, v) = f.element else {
+                let Carrier::Frac(q, v) = f.element else {
                     panic!("a share that is not a fraction");
                 };
                 assert!(q > 0);
                 assert_eq!(
                     record.content,
-                    Element::Frac(WHOLE, v),
+                    Carrier::Frac(WHOLE, v),
                     "a share of unpublished content"
                 );
                 let total = match lent.get(&f.resource) {
                     None => q,
-                    Some(Element::Frac(s, _)) => s.checked_add(q).expect("shares past the whole"),
+                    Some(Carrier::Frac(s, _)) => s.checked_add(q).expect("shares past the whole"),
                     Some(other) => panic!("a share beside {other:?}"),
                 };
-                lent.insert(f.resource, Element::Frac(total, v));
+                lent.insert(f.resource, Carrier::Frac(total, v));
             }
         }
     }
@@ -942,15 +939,15 @@ fn check(ledger: &Ledger) {
     for (r, record) in &resources {
         assert_eq!(
             record.lent,
-            lent.get(r).copied().unwrap_or(Element::Unit),
+            lent.get(r).copied().unwrap_or(Carrier::Unit),
             "resource {r}"
         );
         assert_eq!(record.deciding, deciding.get(r).copied(), "resource {r}");
         match (record.lent, record.content) {
-            (Element::Unit, Element::Excl(_)) => {}
-            (Element::Unit, Element::Frac(WHOLE, Content::Named(_))) => {}
-            (Element::Excl(v), Element::Excl(w)) => assert_eq!(v, w),
-            (Element::Frac(_, v), Element::Frac(WHOLE, w)) => assert_eq!(v, w),
+            (Carrier::Unit, Carrier::Excl(_)) => {}
+            (Carrier::Unit, Carrier::Frac(WHOLE, Value::Named(_))) => {}
+            (Carrier::Excl(v), Carrier::Excl(w)) => assert_eq!(v, w),
+            (Carrier::Frac(_, v), Carrier::Frac(WHOLE, w)) => assert_eq!(v, w),
             other => panic!("resource {r}: lent and authoritative elements {other:?}"),
         }
         *drawn.entry(record.quota).or_default() += record.amount;
@@ -969,15 +966,15 @@ fn check(ledger: &Ledger) {
 #[derive(Default)]
 struct Tokens {
     loans: Vec<Loan>,
-    watches: Vec<Watch>,
-    fences: Vec<Fence>,
+    watches: Vec<Reaper>,
+    fences: Vec<Revocation>,
 }
 
 /// The access a resource's record would lend: a share of published content, else the whole or the
 /// right to rearrange.
-fn fitting_access(ledger: &Ledger, resource: ResourceId, random: &mut Random) -> Access {
+fn fitting_access(ledger: &Ledger, resource: ObjectId, random: &mut Random) -> Access {
     match ledger.record(resource).map(|r| r.content) {
-        Some(Element::Frac(..)) => Access::Share,
+        Some(Carrier::Frac(..)) => Access::Share,
         _ if random.below(3) == 0 => Access::Rearrange,
         _ => Access::Whole,
     }
@@ -988,9 +985,9 @@ fn fitting_access(ledger: &Ledger, resource: ResourceId, random: &mut Random) ->
 fn resource_with(
     ledger: &Ledger,
     random: &mut Random,
-    wanted: fn(Element<Content>) -> bool,
-) -> Option<ResourceId> {
-    let fitting: Vec<ResourceId> = ledger
+    wanted: fn(Carrier<Value>) -> bool,
+) -> Option<ObjectId> {
+    let fitting: Vec<ObjectId> = ledger
         .resources()
         .filter(|(_, r)| wanted(r.content))
         .map(|(id, _)| id)
@@ -1008,7 +1005,7 @@ fn random_input(random: &mut Random, tokens: &mut Tokens, ledger: &Ledger) -> In
         match random.below(5) {
             0 => {
                 if let Some(r) =
-                    resource_with(ledger, random, |c| c == Element::Excl(Content::Written))
+                    resource_with(ledger, random, |c| c == Carrier::Excl(Value::Written))
                 {
                     return Input::Commit {
                         resource: r,
@@ -1018,13 +1015,13 @@ fn random_input(random: &mut Random, tokens: &mut Tokens, ledger: &Ledger) -> In
             }
             1 => {
                 if let Some(r) = resource_with(ledger, random, |c| {
-                    matches!(c, Element::Excl(Content::Named(_)))
+                    matches!(c, Carrier::Excl(Value::Named(_)))
                 }) {
                     return Input::Publish { resource: r };
                 }
             }
             2 => {
-                if let Some(r) = resource_with(ledger, random, |c| matches!(c, Element::Frac(..))) {
+                if let Some(r) = resource_with(ledger, random, |c| matches!(c, Carrier::Frac(..))) {
                     return Input::Reclaim { resource: r };
                 }
             }
@@ -1055,7 +1052,7 @@ fn random_input(random: &mut Random, tokens: &mut Tokens, ledger: &Ledger) -> In
             quota: random.below(2),
             resource,
             kind: if resource == 0 {
-                Kind::MountPoint
+                ObjectType::MountPoint
             } else {
                 PAGE
             },
@@ -1106,7 +1103,7 @@ fn random_input(random: &mut Random, tokens: &mut Tokens, ledger: &Ledger) -> In
             } else {
                 Access::Whole
             };
-            tokens.loans[i].act(random.below(RESOURCES), access)
+            tokens.loans[i].authorize(random.below(RESOURCES), access)
         }
         12 if !tokens.loans.is_empty() => {
             let i = pick(random, tokens.loans.len());
@@ -1123,7 +1120,7 @@ fn random_input(random: &mut Random, tokens: &mut Tokens, ledger: &Ledger) -> In
         13 if !tokens.watches.is_empty() => {
             let i = pick(random, tokens.watches.len());
             match random.below(3) {
-                0 => tokens.watches[i].timed_out(),
+                0 => tokens.watches[i].suspected(),
                 1 => tokens.watches.swap_remove(i).exited(1),
                 _ => tokens.watches.swap_remove(i).expired(),
             }
@@ -1171,15 +1168,15 @@ fn the_invariant_holds_over_random_operation_sequences() {
             for output in outputs {
                 match output {
                     Output::Lent(loan) => tokens.loans.push(loan),
-                    Output::Watch(watch) => tokens.watches.push(watch),
-                    Output::Fence(fence) => tokens.fences.push(fence),
+                    Output::Reaper(watch) => tokens.watches.push(watch),
+                    Output::Revocation(fence) => tokens.fences.push(fence),
                     _ => {}
                 }
             }
             check(&ledger);
             published += ledger
                 .resources()
-                .filter(|(_, r)| matches!(r.lent, Element::Frac(..)))
+                .filter(|(_, r)| matches!(r.lent, Carrier::Frac(..)))
                 .count() as u64;
         }
     }

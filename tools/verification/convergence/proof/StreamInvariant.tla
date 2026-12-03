@@ -24,7 +24,7 @@ EXTENDS ConvergenceTypeInvariant
 (* and the target launches' `head`).                                        *)
 ASSUME HeadsAssumption == \A l \in Launches : Info[l].head \in Worlds
 
-EFields == {"life", "gst", "gen", "next", "numbered", "whole", "shrink", "helloed", "update"}
+EFields == {"life", "gst", "gen", "next", "numbered", "whole", "shrink", "lend", "helloed", "update"}
 GStates == {"steady", "preparing", "prepared", "switching", "trial"}
 
 (* The graph table and the released generations after the first `k` items  *)
@@ -402,7 +402,7 @@ LEMMA StreamFrame ==
     BY <1>1, <1>2, <1>3, <1>4 DEF StreamInv, RanInv
 
 LEMMA SameGensLife ==
-  ASSUME NEW e, DOMAIN e = EFields, NEW f \in {"life", "shrink", "helloed", "update"}, NEW v
+  ASSUME NEW e, DOMAIN e = EFields, NEW f \in {"life", "shrink", "lend", "helloed", "update"}, NEW v
   PROVE  SameGens(e, [e EXCEPT ![f] = v])
   BY DEF SameGens, EFields
 
@@ -436,12 +436,12 @@ LEMMA HelloFrame ==
   <1> QED
     BY <1>1, StreamFrame DEF SameGens, EFields
 
-(* Two changes of engines' lives, one after the other.                      *)
-LEMMA LifeFrame2 ==
+(* A drain: an engine's life and what it gives back and lends.             *)
+LEMMA DrainFrame ==
   ASSUME StreamInv,
          UNCHANGED <<stream, pos, graph, installed, released, switching, ran, misrun>>,
-         NEW x, NEW y, NEW v1, NEW f2 \in {"life", "shrink"}, NEW v2,
-         eng' = [eng EXCEPT ![x].life = v1, ![y][f2] = v2]
+         NEW x, NEW v1, NEW v2, NEW v3,
+         eng' = [eng EXCEPT ![x].life = v1, ![x].shrink = v2, ![x].lend = v3]
   PROVE  StreamInv'
   <1>1. DOMAIN eng' = Launches /\ \A l \in Launches : SameGens(eng[l], eng'[l])
     <2>1. DOMAIN eng = Launches /\ \A l \in Launches : DOMAIN eng[l] = EFields
@@ -1364,11 +1364,11 @@ LEMMA StepReceive ==
       <3> QED
         BY <1>2, <3>1, LifeFrame
     <2>7. CASE m.k = "drain" /\ e.life = "serving"
-      <3>1. eng' = [eng EXCEPT ![l].life = "draining", ![l].shrink = m.shrink]
+      <3>1. eng' = [eng EXCEPT ![l].life = "draining", ![l].shrink = m.shrink, ![l].lend = m.lend]
             /\ UNCHANGED <<stream, graph, released, switching>>
         BY <1>4, <2>7 DEF Receive
       <3> QED
-        BY <1>2, <3>1, LifeFrame2
+        BY <1>2, <3>1, DrainFrame
     <2>8. CASE m.k = "grow"
       <3>1. UNCHANGED <<eng, stream, graph, released, switching>>
         BY <1>4, <2>8 DEF Receive
@@ -1477,8 +1477,9 @@ LEMMA StreamNext ==
   <1>5. CASE \E w \in Worlds : \/ SwitchWhole(w) \/ SwitchEnds(w) \/ GoesBack(w)
                                \/ \E b \in Buckets : SwitchBucket(w, b) \/ Batch(w, b)
     BY <1>5, StepSwitchWhole, StepSwitchEnds, StepGoesBack, StepSwitchBucket, StepBatch
-  <1>6. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ \E r \in Replicas : Arrive(q, r)
-    BY <1>6, <1>0 DEF Decode, Finish, Migrate, Arrive, ArriveAt, engineVars, batchVars
+  <1>6. CASE \E q \in Requests : \/ Decode(q) \/ Finish(q) \/ Migrate(q) \/ LendEnds(q)
+                                 \/ \E r \in Replicas : Arrive(q, r)
+    BY <1>6, <1>0 DEF Decode, Finish, Migrate, LendEnds, Arrive, ArriveAt, engineVars, batchVars
   <1>7. CASE \E r \in Replicas : Follow(r) \/ \E x \in Roles : RoleSwitch(r, x)
     BY <1>7, <1>0 DEF Follow, RoleSwitch, engineVars, batchVars
   <1> QED

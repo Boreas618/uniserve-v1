@@ -443,23 +443,9 @@ impl MulticastBuffer {
 
                         // The fill is the buffer's first state: complete on the device before
                         // the buffer is handed to any kernel, which the synchronization orders.
-                        let stream = Stream::new(device)?;
-                        // SAFETY: `uc_addr` is mapped read-write for `bytes` bytes on `device`,
-                        // and `bytes`, a whole number of granules, holds whole words of either
-                        // width.
-                        unsafe {
-                            match fill {
-                                Fill::Zero => memset_d8(uc_addr, 0, bytes, &stream)?,
-                                Fill::Bits16(bits) => {
-                                    memset_d16(uc_addr, bits, bytes / 2, &stream)?
-                                }
-                                Fill::Bits32(bits) => {
-                                    memset_d32(uc_addr, bits, bytes / 4, &stream)?
-                                }
-                            }
-                        }
-                        stream.synchronize()?;
-                        Ok(())
+                        // `uc_addr` is mapped read-write for `bytes` bytes, a whole number of
+                        // granules, on `device`.
+                        fill_device_memory(uc_addr, bytes, fill, device)
                     })
                 })
                 .collect();
@@ -838,7 +824,7 @@ impl SymmetricHeap {
             // (`Communicator::destroy`).
             unsafe {
                 self.lender
-                    .lease(DeviceRange::new(DevicePtr::from_address(address), bytes))
+                    .lease_symmetric(DeviceRange::new(DevicePtr::from_address(address), bytes))
             }
         };
         let local_lease = if local_bytes == 0 {

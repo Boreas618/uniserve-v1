@@ -45,9 +45,10 @@ from evoserve_testing.servers import Server, environment
 
 #: The options of the deployment the live-update cases serve: few captured
 #: graphs, so that an epoch's engines start in about a minute, and a small
-#: device KV cache (3 GiB, 32768 tokens of Qwen3-30B-A3B at 96 KiB each). Its attention package and its step budget are the
-#: deployment's defaults: the installed package of the highest priority for
-#: each key, and the widest prefill graph it captures.
+#: device KV cache (3 GiB, 32768 tokens of Qwen3-30B-A3B at 96 KiB each).
+#: Its attention package and its step budget are the deployment's defaults:
+#: the installed package of the highest priority for each key, and the widest
+#: prefill graph it captures.
 PROFILE: dict[str, Any] = {
     "dtype": "bfloat16",
     "kv_cache_config": {"arena_bytes": 3 << 30},

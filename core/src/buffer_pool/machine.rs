@@ -10,7 +10,7 @@
 //! in order via [`Machine::next`]. A revocation is a value only the pool makes ([`Revoke`]), and
 //! its answer only consuming it makes ([`Revoked`]); so are the allocator's questions
 //! ([`Allocate`], [`Migrate`]) and a move ([`Move`]), whose answer or end only consuming them
-//! makes ([`Answer`]).
+//! makes ([`Reply`]).
 //!
 //! The machine's steps are stated over [`PoolView`], the pool's abstraction: the design model's
 //! state ([`BufferPool::spec_view`]) and every output queued and not yet taken.
@@ -24,9 +24,11 @@ use crate::machine::Machine;
 use crate::storage::{Completion, GroupId, Open, OwnerId, Page, Request, RequestId, Segment};
 
 #[cfg(verus_keep_ghost)]
-use super::bridge::spec_kv_conserved;
-use super::pages::{Allocate, Answer, Migrate, Move};
+use super::bridge::{spec_kv_conserved, spec_p2_integrity_except_pins};
+use super::pages::{Allocate, Migrate, Move, Reply};
 use super::spec::SpecPoolState;
+#[cfg(verus_keep_ghost)]
+use super::spec::spec_p1_isolation;
 use super::{BufferPool, ClientId, LentBlocks, QueueId, Revoke, Revoked};
 #[cfg(verus_keep_ghost)]
 use super::{completions_of_others, seq_extends};
@@ -113,7 +115,7 @@ pub enum Input {
     Revoked(Revoked),
     /// An allocator's answer to a question the pool asked, or the end of a move, made by consuming
     /// the token ([`Allocate::answer`], [`Migrate::answer`], [`Move::finished`]).
-    Answer(Answer),
+    Reply(Reply),
     /// Retire host region `region`, which no open session names ([`BufferPool::retire_region`]).
     RetireRegion(u8),
 }
@@ -149,9 +151,9 @@ pub enum Output {
     /// retired).
     Changed(bool),
     /// The question `allocate` to the allocator of [`Allocate::owner`], which the backend holds
-    /// until its answer ([`Completion::Ask`] on the queue pair).
+    /// until its answer ([`Completion::Upcall`] on the queue pair).
     Allocate(Allocate),
-    /// The question `migrate` to the allocator of [`Migrate::owner`] ([`Completion::Ask`]).
+    /// The question `migrate` to the allocator of [`Migrate::owner`] ([`Completion::Upcall`]).
     Migrate(Migrate),
     /// A move to carry out, which the backend holds until its end ([`Completion::Move`]).
     Move(Move),
@@ -234,11 +236,17 @@ pub open spec fn spec_revokes(pre: Seq<Output>, post: Seq<Output>) -> bool {
 /// - **Capacity.** After every step the design model's conservation holds of the pool: free and
 ///   held units lie in their regions and are disjoint, each region's free word counts its free
 ///   units, its capacity counts its member units, and its free and held units fit in it.
+/// - **Isolation and integrity.** After every step the design model's P1 holds of the pool: a
+///   free unit has no holder, a private unit has one private holder and is neither cached nor
+///   pinned, and no two owners share a slot. So does its P2 apart from the pin clause: a cached
+///   unit belongs to one key, is held, never private, and valid (a device unit in some memory).
 /// - **Clock and regions.** `Tick(now)` sets the clock to `now`; every other input leaves it.
 ///   Only `Admit` numbers new regions.
 #[verifier::opaque]
 pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool {
     &&& spec_kv_conserved(post.kv)
+    &&& spec_p1_isolation(post.kv)
+    &&& spec_p2_integrity_except_pins(post.kv)
     &&& spec_tasks_kept(pre, post)
     &&& match input {
         Input::Close(client) => seq_extends(
@@ -271,7 +279,7 @@ pub open spec fn spec_take(pre: PoolView, post: PoolView, input: Input) -> bool 
         | Input::Lost { .. }
         | Input::CommitUpdate(_)
         | Input::RollBack(_)
-        | Input::Answer(_) => post.responses == pre.responses,
+        | Input::Reply(_) => post.responses == pre.responses,
     }
     &&& match input {
         Input::Tick(now) => post.kv.now == now && post.regions == pre.regions,
@@ -286,7 +294,11 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).ghost_closing@ == old(self).ghost_closing@,
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).completions.view() == old(self).completions.view(),
@@ -311,7 +323,11 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).ghost_closing@ == old(self).ghost_closing@,
             final(self).inv(),
+            final(self).ghost_held@ == old(self).ghost_held@,
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
             final(self).spec_view() == old(self).spec_view(),
             final(self).num_regions_spec() == old(self).num_regions_spec(),
             final(self).completions.view() == old(self).completions.view(),
@@ -332,7 +348,11 @@ impl BufferPool {
         }
         while reversed.len() > 0
             invariant
+                self.ghost_closing@ == old(self).ghost_closing@,
                 self.inv(),
+                self.ghost_held@ == old(self).ghost_held@,
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
                 self.spec_view() == old(self).spec_view(),
                 self.num_regions_spec() == old(self).num_regions_spec(),
                 self.completions.view() == old(self).completions.view(),
@@ -374,7 +394,7 @@ impl Machine for BufferPool {
     type Output = Output;
 
     open spec fn inv(&self) -> bool {
-        BufferPool::inv(self)
+        BufferPool::safe_inv(self)
     }
 
     /// The step of the abstract machine ([`spec_take`]) over the pool's abstraction
@@ -456,19 +476,22 @@ impl Machine for BufferPool {
                 let released = self.revoked(answer);
                 self.respond(Output::Changed(released));
             }
-            Input::Answer(answer) => self.answered(answer),
+            Input::Reply(answer) => self.answered(answer),
             Input::RetireRegion(region) => {
                 let retired = self.retire_region(region);
                 self.respond(Output::Changed(retired));
             }
         }
         proof {
-            // The design model's capacity conservation, from the representation invariant.
+            // The design model's capacity conservation, isolation (P1) and integrity apart from
+            // pins (P2), from the representation invariant.
             self.lemma_inv_refines_spec_conservation();
+            self.lemma_inv_refines_spec_isolation();
             reveal(spec_take);
         }
     }
 
+    #[verifier::spinoff_prover]
     fn next(&mut self) -> Option<Output> {
         if let Some((queue, id, completion)) = self.next_completion() {
             return Some(Output::Completion {

@@ -8,18 +8,14 @@ use half::{bf16, f16};
 use super::conv2d::Conv2D;
 use super::executor::CpuExecutor;
 use super::kernels::{
-    Add, Affine, ArgSort, AvgPool2D, Cmp, Col2Im1D, Conv1D, ConvTranspose1D, ConvTranspose2D,
-    Gather, Im2Col1D, IndexAdd, IndexSelect, MatMul, MaxPool2D, ReduceIndex, ReduceSum, Scatter,
-    Set, UpsampleBilinear2D, UpsampleNearest1D, UpsampleNearest2D, WCond, copy_strided_src_,
-    copy2d_,
+    Add, Affine, ArgSort, AvgPool2D, Cmp, Col2Im1D, ConvTranspose1D, ConvTranspose2D, Gather,
+    Im2Col1D, IndexAdd, IndexSelect, MatMul, MaxPool2D, ReduceIndex, ReduceSum, Scatter, Set,
+    UpsampleBilinear2D, UpsampleNearest1D, UpsampleNearest2D, WCond, copy_strided_src_, copy2d_,
 };
 use super::utils::{
     Map1, Map2, Map2InPlace, Map2U8, binary_map, binary_map_vec, binary_map_vec_par, unary_map,
     unary_map_vec_par,
 };
-
-const USE_IM2COL_CONV1D: bool = true;
-const USE_COL2IM_CONV1D_TR: bool = true;
 
 // TODO: Maybe we should not implement [Clone] here and instead have an explicit allocator +
 // intercept the oom errors to avoid panicking and provide a proper error.
@@ -37,22 +33,6 @@ pub enum CpuStorage {
     F8E4M3(Vec<F8E4M3>),
     /// FP4 (E2M1) elements as their packed bytes, two to a byte ([`DType::F4`]).
     F4(Vec<u8>),
-}
-
-#[derive(Debug, Clone)]
-pub enum CpuStorageRef<'a> {
-    U8(&'a [u8]),
-    U32(&'a [u32]),
-    I16(&'a [i16]),
-    I32(&'a [i32]),
-    I64(&'a [i64]),
-    BF16(&'a [bf16]),
-    F16(&'a [f16]),
-    F32(&'a [f32]),
-    F64(&'a [f64]),
-    F8E4M3(&'a [F8E4M3]),
-    /// FP4 (E2M1) elements as their packed bytes, two to a byte ([`DType::F4`]).
-    F4(&'a [u8]),
 }
 
 impl CpuStorage {
@@ -1614,9 +1594,6 @@ impl CpuStorage {
         kernel_l: &Layout,
         params: &crate::conv::ParamsConv1D,
     ) -> Result<Self> {
-        if !USE_IM2COL_CONV1D {
-            return self.map2(&Conv1D(params), l, kernel, kernel_l);
-        }
         let op = Im2Col1D {
             l_k: params.k_size,
             padding: params.padding,
@@ -1675,14 +1652,9 @@ impl CpuStorage {
             && params.dilation == 1
             && params.padding == 0
             && params.output_padding == 0;
-        if USE_COL2IM_CONV1D_TR && can_use_col2im {
+        if can_use_col2im {
             let (b_size, c_in, l_in) = l.shape().dims3()?;
             let (c_in2, c_out, k_size) = kernel_l.shape().dims3()?;
-            if !kernel_l.is_contiguous() {
-                crate::bail!(
-                    "convtr1d: the second argument (kernel) has to be contiguous {kernel_l:?}"
-                )
-            }
             if c_in != c_in2 {
                 crate::bail!(
                     "convtr1d: shape mismatch on c_in {:?} {:?}",

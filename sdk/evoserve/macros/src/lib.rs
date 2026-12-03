@@ -214,7 +214,7 @@ pub fn interface(arguments: TokenStream, item: TokenStream) -> TokenStream {
                 // The views lent across the boundary are this instance's decision: the
                 // implementation chooses among them, and its picks cross back as positions.
                 let result = ::evoserve::decision::Brand::new(|brand| {
-                    #(let #lent_locals = brand.lend(#lent_locals);)*
+                    #(let #lent_locals = brand.lease(#lent_locals);)*
                     let answer = implementation.#ident(#(#passed),*);
                     ::evoserve::interface::Answer::encode(answer, &brand)
                 });

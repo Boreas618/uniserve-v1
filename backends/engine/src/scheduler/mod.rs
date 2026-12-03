@@ -7,8 +7,8 @@
 //! outputs and returns every completion as an input ([`serving`]); it keeps no table that decides
 //! anything. What reaches its thread arrives as a [`Message`] on one channel, what it reports
 //! leaves as an [`Output`], the batches it forms go to the [`Executor`] of its worker groups, and
-//! the buffer pool is programmed through its queue pair ([`queue`]), whose completions it reads
-//! and never waits for (SD §3.1, §4.1; BP §9, §11).
+//! the buffer pool is programmed through its queue pair ([`queue`]), whose completions it reads and
+//! never waits for.
 //!
 //! - [`serving`]: arrival and admission, the step's decision lent to the schedule package, and
 //!   every output of the machine as its effect, every completion as an input.
@@ -96,9 +96,9 @@ pub enum Message {
         std::num::NonZeroU32,
         Vec<std::sync::Arc<proto::MappedMedia>>,
     ),
-    /// A warm-up request of the engine (SD §3.2), with the event window it is scheduled under:
-    /// served like a request from the daemon, under an id the scheduler gives it, with its events
-    /// dropped ([`Scheduler::warm_up`]).
+    /// A warm-up request of the engine, with the event window it is scheduled under: served like a
+    /// request from the daemon, under an id the scheduler gives it, with its events dropped
+    /// ([`Scheduler::warm_up`]).
     WarmUp(Box<proto::request::GenerationRequest>, std::num::NonZeroU32),
     /// End a request: `Cancelled`, `Aborted`, or `Stop` when a handler ended the response early.
     Cancel(RequestId, FinishReason),
@@ -239,10 +239,10 @@ pub struct Scheduler {
     budget: Budget,
     /// What the groups' workers captured bounds a step to.
     ceilings: Ceilings,
-    /// The generation limits requests are checked against at their arrival (SD §7.1).
+    /// The generation limits requests are checked against at their arrival.
     limits: GenerationLimits,
     /// The engine epoch of the session, which names the private continuation of a token request
-    /// that arrives without one (`cache.resume`, SD §3.2).
+    /// that arrives without one (`cache.resume`).
     epoch: u64,
     /// The longest sequence a request may reach.
     max_len: usize,
@@ -345,6 +345,8 @@ pub struct Scheduler {
     publishing: Vec<Publishing>,
     /// The identities of the published blocks.
     blocks: Blocks,
+    /// The page reserve's evictions on their way back (`serving::reserve`).
+    reserve: serving::Reserve,
     /// The reclaims the machine granted so far.
     granted: u64,
     /// The keys of granted reclaims waiting to be submitted together as ring-sized `Evict`
@@ -753,6 +755,7 @@ impl Scheduler {
             batches: HashMap::new(),
             publishing: Vec::new(),
             blocks: Blocks::default(),
+            reserve: serving::Reserve::default(),
             granted: 0,
             pending_evicts: Vec::new(),
             kept: Vec::new(),
@@ -849,7 +852,7 @@ impl Scheduler {
     }
 }
 
-/// The step loop and the messages it applies (SD §3.1, §2.4).
+/// The step loop and the messages it applies.
 impl Scheduler {
     /// Runs the scheduler on the calling thread until it stops: at `Shutdown`, at a fault, which
     /// it reports as `Output::Failed`, or once no sender of `inbox` is left.
@@ -1183,7 +1186,7 @@ impl Scheduler {
             // A `Schedule::pick` span is a call of the schedule's pick: a step that asked the
             // schedule nothing closes none.
             let picked = Self::picks_observed().then(registry::clock::now);
-            let asked = self.decide();
+            let asked = self.dispatch();
             if let Some(start) = picked
                 && asked
             {
@@ -1212,6 +1215,9 @@ impl Scheduler {
         for group in carry_groups {
             self.carry(group);
         }
+        // The room the next steps place their pages in is made now, while the steps in flight
+        // run, and its evictions leave with this step's requests.
+        self.refill();
         self.flush_stores();
         self.flush_evicts();
         self.pair.flush(self.executor.as_ref());
@@ -1281,7 +1287,7 @@ impl Scheduler {
     }
 
     /// What the loop waits for on the queue pair while it sleeps: always completion records (the
-    /// buffer pool emits unsolicited `Completion::Ask` (`migrate(&[])`), `Completion::Freed`,
+    /// buffer pool emits unsolicited `Completion::Upcall` (`migrate(&[])`), `Completion::Freed`,
     /// `Completion::Move`, and `Completion::Returned` records even when no request is outstanding,
     /// and leaving an unsolicited `migrate(&[])` unread until the next step blocks subsequent
     /// `Grow`s behind it), plus room in the submission queue while requests are held for it.
@@ -1757,10 +1763,10 @@ impl Scheduler {
         self.bound_resized(arena, bytes);
     }
 
-    /// Stops the scheduler on a fault it cannot recover from (SD §3.7): `Output::Failed` tells
-    /// the engine, then every request whose terminal was not sent leaves as
-    /// `Migratable { Loss }`, which the daemon resubmits to the engine that serves next. The
-    /// buffer pool detaches the epoch's owners when its session closes (BP §12.4). Called once.
+    /// Stops the scheduler on a fault it cannot recover from: `Output::Failed` tells the engine,
+    /// then every request whose terminal was not sent leaves as `Migratable { Loss }`, which the
+    /// daemon resubmits to the engine that serves next. The buffer pool detaches the epoch's owners
+    /// when its session closes. Called once.
     pub(super) fn fail(&mut self, error: Error) {
         if self.stopped {
             return;

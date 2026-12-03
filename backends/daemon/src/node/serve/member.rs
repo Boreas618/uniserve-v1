@@ -427,7 +427,7 @@ struct PreparedTake {
     process_address: Option<std::net::IpAddr>,
     process_listener: ::service::Listener,
     control: Arc<crate::engine::control::EngineControl>,
-    jobs: Vec<crate::leader::jobs::Kept>,
+    jobs: Vec<crate::leader::jobs::SavedJob>,
     multi_node: bool,
 }
 

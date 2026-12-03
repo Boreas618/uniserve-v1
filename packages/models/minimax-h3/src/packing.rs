@@ -16,9 +16,10 @@
 //! host arithmetic of integers and of FP64 coordinates rounded once to FP32, so it computes the
 //! same values on every host.
 
-use crate::config::{
+use crate::config::{TransformerConfig, VsaConfig};
+use crate::request::{
     AUDIO_CHANNELS, AUDIO_HOP, AUDIO_LATENTS_PER_SECOND, FPS, FRAMES, LATENT_COMPRESSION,
-    PATCH_PIXELS, PATCH_SIDE, TransformerConfig, VsaConfig,
+    PATCH_PIXELS, PATCH_SIDE,
 };
 
 /// The modality tag of a row, which picks its third of a block's modulation row.
@@ -70,7 +71,6 @@ pub(crate) struct VideoRequest {
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) frames: u32,
-    pub(crate) fps: u32,
     /// Prompt tokens, vision tokens included.
     pub(crate) text_tokens: u32,
     pub(crate) conditions: Vec<Condition>,
@@ -106,8 +106,6 @@ pub(crate) struct Layout {
     pub(crate) text_rows: u32,
     /// The condition rows the request's rung holds.
     pub(crate) condition_rows: u32,
-    /// Elements of every condition's draw, which lead the request's noise stream.
-    pub(crate) condition_elements: u32,
 }
 
 impl Layout {
@@ -175,12 +173,6 @@ pub(crate) fn layout(
 ) -> Layout {
     let frames = FRAMES.align_up(request.frames);
     let steps = clip_audio_steps(frames);
-    let condition_elements: usize = request
-        .conditions
-        .iter()
-        .map(|condition| self::condition_rows(condition).1 * transformer.patch_width() as usize)
-        .sum();
-
     Layout {
         video: Latent {
             channels: transformer.video_channels,
@@ -196,7 +188,6 @@ pub(crate) fn layout(
         },
         text_rows,
         condition_rows,
-        condition_elements: condition_elements as u32,
     }
 }
 
@@ -480,7 +471,7 @@ pub(crate) fn tiled_len(layout: &Layout, vsa: &VsaConfig) -> usize {
     layout.text_rows as usize
         + layout.condition_rows as usize
         + audio.next_multiple_of(tile)
-        + grid_tiles(target_grid(layout), vsa.tile_shape()) * tile
+        + grid_tiles(target_grid(layout), vsa.tile_shape) * tile
 }
 
 /// Calls `run` with each segment of the document in tile order: the tile it starts at, its
@@ -492,7 +483,7 @@ fn tile_runs(
     mut run: impl FnMut(usize, std::ops::Range<usize>, Option<[usize; 3]>),
 ) {
     let tile = vsa.tile_rows as usize;
-    let shape = vsa.tile_shape();
+    let shape = vsa.tile_shape;
     let dense_tiles = |rows: usize| rows.div_ceil(tile);
 
     let text = request.text_tokens as usize;
@@ -575,7 +566,7 @@ fn video_tile_rows(
 /// The document row each row of a tiled layout holds.
 pub(crate) fn tiled_rows(request: &VideoRequest, layout: &Layout, vsa: &VsaConfig) -> Vec<u32> {
     let tile = vsa.tile_rows as usize;
-    let shape = vsa.tile_shape();
+    let shape = vsa.tile_shape;
     let document = document_rows(request, layout);
 
     let mut out: Vec<u32> = Vec::new();
@@ -624,7 +615,7 @@ pub(crate) fn tile_table(
     let mut spans: Vec<std::ops::Range<usize>> = Vec::new();
     tile_runs(request, layout, vsa, |first_tile, _, grid| {
         if let Some(grid) = grid {
-            spans.push(first_tile..first_tile + grid_tiles(grid, vsa.tile_shape()));
+            spans.push(first_tile..first_tile + grid_tiles(grid, vsa.tile_shape));
         }
     });
 

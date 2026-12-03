@@ -6,7 +6,10 @@ Protocol (aligned with deepinfer/examples/sweep/run_sweep.sh decode ce-128k 1310
   - Batch sizes: BS = {1, 8, 16, 32, 64, 128}
   - Speculative decoding: nextn = 3, synthetic acceptance length tau = 3.25 (a = 0.75)
   - Ground-truth steady-state concurrency measurement (identical on vLLM 0.34.0 & UniServe):
-      1. Pre-populate shared prefix + all BS unique 4,096-token suffixes (max_tokens=1).
+      1. Pre-populate shared prefix + all BS unique 4,096-token suffixes
+         (max_tokens=1). The suffixes come from a per-run seed (--suffix-seed,
+         random by default), so they are new to the server in every run; the
+         prefix is the same in every run.
       2. Fire all BS requests simultaneously with enough output_tokens to sustain a >=2s
          steady-state decode plateau where `running_requests == BS` on the server.
       3. Sample server `/metrics` at 10 Hz throughout the wave and measure the strict interior
@@ -47,7 +50,9 @@ import argparse
 import asyncio
 import json
 import os
+import random
 import re
+import secrets
 import statistics
 import time
 from datetime import datetime, timezone
@@ -243,8 +248,15 @@ def build_exact_prompts_text(
     non_cached_tokens: int,
     max_bs: int,
     template_overhead: int,
+    suffix_seed: int,
 ) -> tuple[str, list[str], int, int]:
-    """Build deterministic shared prefix + max_bs unique suffixes in text for /v1/chat/completions."""
+    """Build a shared prefix + max_bs unique suffixes in text for chat.
+
+    The prefix is the same in every run, so a server caches it by design.
+    The suffixes are drawn from `suffix_seed`, which differs per run, so no
+    run finds an earlier run's suffix KV in the server's prefix cache and
+    every point's suffix prefill stays non-cached.
+    """
     from transformers import PreTrainedTokenizerFast
 
     tok = PreTrainedTokenizerFast(tokenizer_file=str(tokenizer_path))
@@ -260,9 +272,20 @@ def build_exact_prompts_text(
     target_prefix_toks = prompt_target - non_cached_tokens - template_overhead
     target_suffix_toks = non_cached_tokens
 
-    def make_exact_text(seed: int, target_tokens: int) -> tuple[str, int]:
+    def make_exact_text(
+        seed: int, target_tokens: int, rng: random.Random | None = None
+    ) -> tuple[str, int]:
+        # Word `i` of the text: a fixed formula for the prefix, the run's
+        # random stream for a suffix (drawn in index order, so the extension
+        # below continues the same stream).
+        def word(i: int) -> str:
+            if rng is not None:
+                return unit_words[rng.randrange(len(unit_words))]
+            k = seed * 131 + i * 17 + (i // 31) * 7
+            return unit_words[k % len(unit_words)]
+
         n = target_tokens
-        words = [unit_words[(seed * 131 + i * 17 + (i // 31) * 7) % len(unit_words)] for i in range(n)]
+        words = [word(i) for i in range(n)]
         text = " ".join(words)
         ids = tok.encode(text, add_special_tokens=False)
         while len(ids) > target_tokens:
@@ -274,7 +297,7 @@ def build_exact_prompts_text(
         while len(ids) < target_tokens:
             need = target_tokens - len(ids)
             for _ in range(need):
-                words.append(unit_words[(seed * 131 + idx * 17 + (idx // 31) * 7) % len(unit_words)])
+                words.append(word(idx))
                 idx += 1
             text = " ".join(words)
             ids = tok.encode(text, add_special_tokens=False)
@@ -283,7 +306,11 @@ def build_exact_prompts_text(
     prefix_text, prefix_toks = make_exact_text(seed=0, target_tokens=target_prefix_toks)
     suffixes: list[str] = []
     for r in range(max_bs):
-        s_text, _ = make_exact_text(seed=1000 + r * 37, target_tokens=target_suffix_toks)
+        s_text, _ = make_exact_text(
+            seed=1000 + r * 37,
+            target_tokens=target_suffix_toks,
+            rng=random.Random(f"{suffix_seed}:{r}"),
+        )
         suffixes.append(s_text)
 
     combined_len = len(tok.encode(prefix_text + "\n" + suffixes[0], add_special_tokens=False))
@@ -294,17 +321,24 @@ def build_exact_prompts_ids(
     prompt_target: int,
     non_cached_tokens: int,
     max_bs: int,
+    suffix_seed: int,
 ) -> tuple[list[int], list[list[int]]]:
-    """Build exact deterministic integer token IDs for /v1/completions (zero tokenizer overhead)."""
+    """Build exact integer token IDs for /v1/completions (no tokenizer).
+
+    The shared prefix is deterministic, cached by the server by design. Each
+    suffix is drawn from `suffix_seed` and the request index, so suffixes are
+    unique within the run and new to the server in every run (a fixed suffix
+    would hit the previous run's suffix KV and turn the non-cached prefill
+    into a cache hit). IDs stay in 1,000-30,999, clear of special tokens.
+    """
     prefix_len = prompt_target - non_cached_tokens
     prefix_ids = [1000 + ((i * 131 + (i // 37) * 19) % 30000) for i in range(prefix_len)]
     suffix_list: list[list[int]] = []
     for r in range(max_bs):
-        seed = 50000 + r * 173
-        s_ids = [1000 + ((seed + i * 97 + r * 31) % 30000) for i in range(non_cached_tokens)]
-        s_ids[0] = 35000 + r
-        s_ids[1] = 36000 + r
-        suffix_list.append(s_ids)
+        rng = random.Random(f"{suffix_seed}:{r}")
+        suffix_list.append(
+            [rng.randrange(1000, 31000) for _ in range(non_cached_tokens)]
+        )
     return prefix_ids, suffix_list
 
 
@@ -630,10 +664,12 @@ async def run_sweep(args: argparse.Namespace) -> None:
     limits = httpx.Limits(max_connections=max_bs + 32, max_keepalive_connections=max_bs + 32)
     timeout = httpx.Timeout(connect=30.0, read=1800.0, write=180.0, pool=180.0)
 
+    print(f"[{args.label}] suffix seed {args.suffix_seed}", flush=True)
+
     async with httpx.AsyncClient(limits=limits, timeout=timeout) as client:
         if endpoint == "completions-ids":
             prefix_ids, suffix_ids = build_exact_prompts_ids(
-                prompt_target, args.non_cached_tokens, max_bs
+                prompt_target, args.non_cached_tokens, max_bs, args.suffix_seed
             )
             prompts: list[Any] = [prefix_ids + suffix_ids[i] for i in range(max_bs)]
             print(
@@ -656,7 +692,12 @@ async def run_sweep(args: argparse.Namespace) -> None:
             probe_body = len(_tok.encode(probe_text, add_special_tokens=False))
             tpl_overhead = max(0, probe["prompt_tokens"] - probe_body)
             prefix_text, suffixes, prefix_toks, combined_toks = build_exact_prompts_text(
-                Path(args.tokenizer), prompt_target, args.non_cached_tokens, max_bs, tpl_overhead
+                Path(args.tokenizer),
+                prompt_target,
+                args.non_cached_tokens,
+                max_bs,
+                tpl_overhead,
+                args.suffix_seed,
             )
             prompts = [prefix_text + "\n" + suffixes[i] for i in range(max_bs)]
             print(
@@ -830,6 +871,7 @@ async def run_sweep(args: argparse.Namespace) -> None:
         "nextn": args.nextn,
         "acceptance_rate": args.acceptance_rate,
         "tau": args.tau,
+        "suffix_seed": args.suffix_seed,
         "cold_128k_prefill_s": round(t_cold, 2),
         "points": points,
     }
@@ -865,7 +907,16 @@ def main() -> None:
     p.add_argument("--iter", default=None)
     p.add_argument("--revision", type=int, default=None)
     p.add_argument("--live-pareto-jsonl", default=None)
+    p.add_argument(
+        "--suffix-seed",
+        type=int,
+        default=None,
+        help="seed of the per-request non-cached suffixes (default: a fresh "
+        "random 63-bit value, so no run reuses an earlier run's suffix KV)",
+    )
     args = p.parse_args()
+    if args.suffix_seed is None:
+        args.suffix_seed = secrets.randbits(63)
     if args.endpoint == "chat" and not args.tokenizer:
         p.error(
             "--tokenizer (or EVOSERVE_BENCH_TOKENIZER) is required "

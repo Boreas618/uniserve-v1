@@ -50,8 +50,8 @@
 //! only its own placement can start, and a drain's shrink of the arena keeps them.
 //!
 //! The pool's questions to a queue pair's allocator and the moves it asks for leave as tokens:
-//! each is written to its queue pair as a completion under request number 0 (`Completion::Ask`,
-//! `Completion::Move`) and held until the scheduler's reply (`Request::Answer`, `Request::Moved`)
+//! each is written to its queue pair as a completion under request number 0 (`Completion::Upcall`,
+//! `Completion::Move`) and held until the scheduler's reply (`Request::Reply`, `Request::Moved`)
 //! consumes it into the pool's input. A reply that names nothing held for its queue pair is
 //! dropped and counted with the values the pools' ledgers refused. Places an allocator learns are
 //! free are written the same way (`Completion::Freed`). A session that closes leaves its

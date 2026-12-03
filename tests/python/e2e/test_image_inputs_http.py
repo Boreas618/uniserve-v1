@@ -1,13 +1,13 @@
 """A chat deployment reads image inputs without the media component.
 
 Qwen3.6-35B-A3B, whose vision tower is the Qwen3-VL tower
-(``packages/qwen3-vl``), serves chat requests with images on a host where the
-media component (``evoserve-media``, GPL-3.0-or-later) cannot be found: the
+(``packages/models/qwen3-vl``), serves chat requests with images on a host where
+the media component (``evoserve-media``, GPL-3.0-or-later) cannot be found: the
 deployment names it by ``EVOSERVE_MEDIA_BIN`` at a path that holds nothing,
 which no other installation stands in for (docs/configuration.md, Media
-component), so any call that needed the component would fail the request.
-The engine probes and decodes each image in its own process
-(docs/configuration.md, Image inputs).
+component), so any call that needed the component would fail the request. The
+engine probes and decodes each image in its own process (docs/configuration.md,
+Image inputs).
 
 One picture is sent as each format an image input may have: PNG, WebP
 (lossless) and GIF hold the same pixels, so each greedy response is held to

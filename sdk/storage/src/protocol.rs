@@ -28,14 +28,12 @@
 //! its refusal: a hello that states no newest version speaks its oldest
 //! alone, as a peer of one version does.
 //!
-//! The versions of a window are one schema: a version changes the messages
-//! only by additions (a field with a default, a variant, a value), so one set
-//! of types reads every version of the window, and a sender uses what a
-//! version added only on a connection whose agreed version has it. A change
-//! that is not an addition keeps the previous version's handling beside its
-//! own, selected by the connection's agreed version ([`Client::version`],
-//! the server's record of each client), until the window's oldest version
-//! passes it.
+//! The versions of a window are one schema: a version changes the messages only by additions (a
+//! field with a default, a variant, a value), so one set of types reads every version of the
+//! window, and a sender uses what a version added only on a connection whose agreed version has it.
+//! A change that is not an addition keeps the previous version's handling beside its own, selected
+//! by the connection's agreed version ([`Client::version`](crate::client::Client::version), the
+//! server's record of each client), until the window's oldest version passes it.
 //!
 //! The encoding is MessagePack with named fields; a field a version adds
 //! has a default, so a peer reads a message of a version before it.
@@ -184,46 +182,48 @@ use crate::runtime::{Open, Opened};
 /// speak. Each process that talks to the server agrees on its version at its
 /// own `Hello`, independently of the other interfaces it speaks; the image a
 /// state-holding process executes next goes on with every connection only when
-/// it speaks each connection's agreed version. Version 34 has no operator's
-/// `Restart` and `Stop`: the server is a thread of the state-holding process,
-/// which passes it across its `exec` and ends it with itself; a client of
-/// version 33 never sends either but an operator's command. In version 35 an
-/// engine's head states the claim it runs under (`Role::Head::claim`): the
-/// server opens a session only under its deployment's current claim, so a head
-/// of an earlier version, which states none, opens no session.
+/// it speaks each connection's agreed version.
 ///
-/// In version 36 an exposure states the byte ranges it reaches and whether it
-/// writes them ([`Request::Expose`]), and the Transfer Server reports the end
-/// of an exposure's registrations ([`Request::Deregistered`]). In version 37 a
-/// connection from another host proves that it holds its deployment's peer
-/// secret at its hello ([`ServerMessage::Challenge`], [`ClientMessage::Proof`])
-/// and a peer states its deployment ([`Role::Peer`]): the server serves no
-/// connection from another host of an earlier version. In version 38 a peer's
-/// operations reach its staging rather than the exposed ranges
+/// In every version of the window the server is a thread of the state-holding
+/// process, which passes it across its `exec` and ends it with itself, so the
+/// protocol has no operator's `Restart` or `Stop`; an engine's head states the
+/// claim it runs under (`Role::Head::claim`), and the server opens a session
+/// only under its deployment's current claim; an exposure states the byte ranges
+/// it reaches and whether it writes them ([`Request::Expose`]), and the Transfer
+/// Server reports the end of an exposure's registrations
+/// ([`Request::Deregistered`]); a connection from another host proves that it
+/// holds its deployment's peer secret at its hello ([`ServerMessage::Challenge`],
+/// [`ClientMessage::Proof`]) and a peer states its deployment ([`Role::Peer`]);
+/// a peer's operations reach its staging rather than the exposed ranges
 /// ([`Request::Expose`]), and a peer that ends a written exposure says whether
-/// its places are copied into the ranges ([`Request::Unexpose`]). In version 39
-/// the server creates every storage it retains ([`Request::Allocate`]) and a
-/// quota counts each at the size its creator observed: a put names the storages
-/// the server created and states no size, and a tensor states its length
+/// its places are copied into the ranges ([`Request::Unexpose`]); and the server
+/// creates every storage it retains ([`Request::Allocate`]) and a quota counts
+/// each at the size its creator observed: a put names the storages the server
+/// created and states no size, and a tensor states its length
 /// ([`TensorRecord::bytes`]); the Transfer Server reports the fabric handle of
 /// fabric-exportable device storage it creates ([`Request::Allocated`]) and
 /// holds the storage's creating handle until the server frees it
-/// ([`Event::StorageReleased`]). In version 40 a quota states the room the stagings the
-/// Transfer Server keeps for the deployment's other hosts may still take on its GPU
-/// ([`Quota::transfer_staging`]). In version 41 a borrow states the lent blocks' pages by their
-/// bytes ([`Lent::pages`]), which a page of an arena region needs, lying inside a unit. In
-/// version 42 a rank's place of an arena region states the ranges of the model's axes its pages
-/// hold ([`UnitLayout::arena`]), by which a handoff reshards an arena page between replicas of
-/// other tensor-parallel layouts. In version 43 the server names the storages one request freed
-/// in one event ([`Event::StoragesReleased`]), the Transfer Server reports the creating handles
-/// it released ([`Request::Released`]), and a request whose handling freed such storage is
-/// responded once they are released, so its storage has left the GPU. In version 44 a worker
-/// derives a read-only tensor on a GPU from the read-only tensors its epoch retains
-/// ([`Request::Derive`]), which the server publishes only once every copy landed. In version 45 a
-/// worker asks its server for the shared tensors and weights manifests another host's server
-/// retains for its deployment ([`Request::PeerWeights`]), which this server relays as a
-/// [`Role::Peer`] of the deployment ([`Request::Weights`]). No earlier version is spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 45);
+/// ([`Event::StorageReleased`]).
+///
+/// In version 40 a quota states the room the stagings the Transfer Server keeps for the
+/// deployment's other hosts may still take on its GPU ([`Quota::transfer_staging`]). In version 41
+/// a borrow states the lent blocks' pages by their bytes ([`Lent::pages`]), which a page of an
+/// arena region needs, lying inside a unit. In version 42 a rank's place of an arena region states
+/// the ranges of the model's axes its pages hold ([`UnitLayout::arena`]), by which a handoff
+/// reshards an arena page between replicas of other tensor-parallel layouts. In version 43 the
+/// server names the storages one request freed in one event ([`Event::StoragesReleased`]), the
+/// Transfer Server reports the creating handles it released ([`Request::Released`]), and a request
+/// whose handling freed such storage is responded once they are released, so its storage has left
+/// the GPU. In version 44 a worker derives a read-only tensor on a GPU from the read-only tensors
+/// its epoch retains ([`Request::Derive`]), which the server publishes only once every copy landed.
+/// In version 45 a worker asks its server for the shared tensors and weights manifests another
+/// host's server retains for its deployment ([`Request::PeerWeights`]), which this server relays as
+/// a [`Role::Peer`] of the deployment ([`Request::Weights`]). In version 46 the Transfer Server
+/// reports, and a listing states, what each end of the host sustains over all of its links at once
+/// ([`EndBandwidth`], [`TransferListing::ends`]), which bounds a copy manifest's copies besides
+/// each link's bandwidth, and the fixed cost of one task the server timed
+/// ([`TransferListing::task_ns`]). Version 39 is the oldest spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 46);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the
@@ -490,9 +490,13 @@ pub enum Request {
     /// storage its CUDA context takes on each GPU, as its host's calibration
     /// states them: once after it connected, for every link within its host,
     /// and again for a link from another host once a task first copies over
-    /// it. The server keeps the latest report of each link and each GPU.
+    /// it. With the links within its host it reports what each end of its host sustains over
+    /// all of its links at once (`ends`, from version 46). The server keeps the latest report
+    /// of each link, each end and each GPU.
     Measured {
         links: Vec<LinkBandwidth>,
+        #[serde(default)]
+        ends: Vec<EndBandwidth>,
         contexts: Vec<ContextBytes>,
     },
     /// From the Transfer Server: task `task` copied `bytes` so far, and

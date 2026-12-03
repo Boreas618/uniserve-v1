@@ -61,6 +61,10 @@ pub struct Lease {
     owner: Owner,
     range: DeviceRange,
     memory: Memory,
+    /// Whether other ranks read and write the range: a communicator's symmetric buffer
+    /// ([`Lender::lease_symmetric`]), which only a kernel issued as a collective of the
+    /// communicator's ranks may take as an operand.
+    symmetric: bool,
 }
 
 impl fmt::Debug for Lease {
@@ -71,6 +75,7 @@ impl fmt::Debug for Lease {
             .field("address", &self.address())
             .field("bytes", &self.bytes())
             .field("memory", &self.memory)
+            .field("symmetric", &self.symmetric)
             .finish()
     }
 }
@@ -89,6 +94,7 @@ impl Lease {
             owner,
             range,
             memory: Memory::Device,
+            symmetric: false,
         }
     }
 
@@ -107,6 +113,7 @@ impl Lease {
             owner,
             range,
             memory: Memory::PageLocked,
+            symmetric: false,
         }
     }
 
@@ -118,6 +125,7 @@ impl Lease {
             owner: Arc::new(()),
             range: DeviceRange::new(DevicePtr::from_address(0), 0),
             memory: Memory::Device,
+            symmetric: false,
         }
     }
 
@@ -129,6 +137,12 @@ impl Lease {
     /// The kind of memory the lease lends.
     pub fn memory(&self) -> Memory {
         self.memory
+    }
+
+    /// Whether other ranks read and write the range, as its owner stated when it minted the
+    /// lease ([`Lender::lease_symmetric`]): every lease narrowed from it states the same.
+    pub fn symmetric(&self) -> bool {
+        self.symmetric
     }
 
     /// The range the lease lends.
@@ -181,6 +195,7 @@ impl Lease {
             owner: Arc::clone(&self.owner),
             range,
             memory: self.memory,
+            symmetric: self.symmetric,
         })
     }
 
@@ -538,6 +553,21 @@ impl Lender {
         unsafe { Lease::new(Arc::clone(&self.0), range) }
     }
 
+    /// A lease of `range`, device memory that other ranks read and write too (a communicator's
+    /// symmetric buffer), which this lender's owner lends: the lease and every lease narrowed
+    /// from it state it ([`Lease::symmetric`]), so a launch that does not meet those ranks can
+    /// refuse an operand in it.
+    ///
+    /// # Safety
+    ///
+    /// As [`Lender::lease`].
+    pub unsafe fn lease_symmetric(&self, range: DeviceRange) -> Lease {
+        // SAFETY: forwarded from the caller, whose release asks `idle` first.
+        let mut lease = unsafe { Lease::new(Arc::clone(&self.0), range) };
+        lease.symmetric = true;
+        lease
+    }
+
     /// A lease of `range`, page-locked host memory, which this lender's owner lends.
     ///
     /// # Safety
@@ -652,6 +682,22 @@ mod tests {
         assert_eq!(lender.leases(), 1);
         drop(narrowed);
         assert!(lender.idle().unwrap());
+    }
+
+    /// A lease of a symmetric buffer states it, and so does every lease narrowed or sliced from
+    /// it, while the same lender's ordinary leases do not.
+    #[test]
+    fn a_symmetric_lease_and_its_narrowings_state_it() {
+        let lender = Lender::new();
+        let range = DeviceRange::new(DevicePtr::from_address(0x5000), 0x100);
+        // SAFETY: nothing reads the range; the test only checks what the leases state.
+        let (symmetric, ordinary) = unsafe { (lender.lease_symmetric(range), lender.lease(range)) };
+
+        assert!(symmetric.symmetric());
+        assert!(symmetric.narrow(0x5040, 0x40).unwrap().symmetric());
+        assert!(symmetric.slice(0x80, 0x10).unwrap().clone().symmetric());
+        assert!(!ordinary.symmetric());
+        assert!(!ordinary.narrow(0x5040, 0x40).unwrap().symmetric());
     }
 
     /// A backing-coupled lender keeps its backing alive even if the lender itself drops while a

@@ -11,11 +11,6 @@ use nn::{Tensor, TokenBatch};
 /// whole chunks of the gated delta rule and whole groups of an indexer.
 pub const PAGE_TOKENS: u32 = 64;
 
-/// Bytes of the kernel workspace a test lends a forward's appended context
-/// (`evoserve::context::Pages::workspace`): what a profile run's attention kernels carve their
-/// scratch from, as the rank's cache reserves it for a deployment.
-pub const WORKSPACE_BYTES: usize = 1 << 20;
-
 /// The batch of one forward (`decode` = true for decode, false for prefill) over pages of
 /// `page_size` tokens whose rows read at most `max_kv_len` keys: `columns` holds its `positions`,
 /// `seq_lens`, `query_offsets` and `logits_rows`, in that order, and `ngram` the

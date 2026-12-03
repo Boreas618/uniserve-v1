@@ -18,7 +18,7 @@ UnitsIn(r) ==
       [] r[1] = "slots" -> {s \in member \cap Slots : SlotGroup[s] = r[2]}
       [] OTHER -> member \cap HostUnits
 
-(* What a unit that something holds is observed as (§8): the first that    *)
+(* What a unit that something holds is observed as: the first that         *)
 (* applies of shared, private and retired.                                 *)
 ObservedShared(u) == CacheKeys(u) # {}
 ObservedPrivate(u) ==

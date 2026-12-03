@@ -1,7 +1,7 @@
 """The deployment as a worker of NVIDIA Dynamo, against Dynamo's own services.
 
 Qwen3-30B-A3B serves as a deployment crate whose ``main`` registers the model
-package ``packages/qwen3`` and calls ``dynamo::register_with``: its
+package ``packages/models/qwen3`` and calls ``dynamo::register_with``: its
 controller registers the deployment in Dynamo's discovery through a real etcd
 (``--etcd``) and applies the decisions of Dynamo's planner, which the case
 publishes through Dynamo's own virtual connector, and Dynamo's frontend

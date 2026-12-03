@@ -11,12 +11,12 @@ use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
 
 use super::columns::Columns;
+use super::experts::Nvfp4Stacks;
 use super::gated_delta_moe::{ExpertShape, StreamShape, fused_blocks, fused_device};
-use super::packed::{Stack, largest};
 use crate::ops::{
     NVFP4_BLOCK, PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
     PackStreamGatesArgs, SPARSE_DOWN_ROWS, SPARSE_GATE_ROWS, SparseLayer, SparseLayerArgs,
-    TensorExt,
+    SparseLayerAttention, SparseLayerAttentionArgs,
 };
 
 /// The attention block's shape: its query heads, key/value heads and the width of each, the
@@ -44,9 +44,10 @@ struct Hyper {
     up_tiles: Tensor,
 }
 
-/// One indexed attention + routed experts layer on one rank: the rank's weights as the operator
-/// reads them, packed at open.
-pub struct IndexedMoeLayer {
+/// The fused indexed-attention and hyper-connection stages of a decoder layer on one rank
+/// ([`crate::ops::SparseLayerAttention`]), shared between full NVFP4 layers ([`IndexedMoeLayer`]) and
+/// layers whose routed experts run separately (such as a BF16 MTP drafter).
+pub struct IndexedAttentionBlock {
     attention: Hyper,
     projection: Tensor,
     projection_tiles: Tensor,
@@ -57,39 +58,29 @@ pub struct IndexedMoeLayer {
     o_proj: Tensor,
     o_proj_tiles: Tensor,
     moe: Hyper,
-    gate: Tensor,
-    gate_tiles: Tensor,
-    shared_down: Tensor,
-    first_tiles: Tensor,
-    first_stream: Tensor,
-    second_tiles: Tensor,
-    first_scales: Tensor,
-    second_scales: Tensor,
-    streams: StreamShape,
     /// The rows of a request's ring.
     capacity: usize,
 }
 
-impl IndexedMoeLayer {
-    /// Whether the operator's kernels serve this layer on this device and rank
-    /// ([`super::GatedDeltaMoeLayer`]'s device and block shapes): 24 query heads of 256 over 2
-    /// key/value heads, an indexer of 4 heads of 128 keeping one key a 4 positions and selecting
-    /// 2048 positions, a ring of at most 8 rows, norms of ε 10⁻⁶.
-    ///
-    /// # Errors
-    ///
-    /// The device's properties unread.
+impl IndexedAttentionBlock {
+    /// Whether the fused attention and hyper-connection kernels serve this block on this device
+    /// and rank: SM 10.0, four tensor-parallel ranks, four streams of 2560 with gate rank 320,
+    /// 24 query heads of 256 over 2 key/value heads, an indexer of 4 heads of 128 keeping one
+    /// key per 4 positions and selecting 2048 positions, a ring of at most 8 rows, norms of
+    /// ε 10⁻⁶.
     pub fn serves(
         streams: StreamShape,
         attention: IndexedShape,
-        experts: ExpertShape,
         eps: f32,
         mesh: &DeviceMesh,
     ) -> Result<bool> {
+        let sm100 = evoserve::compute::properties()
+            .is_ok_and(|properties| properties.capability == (10, 0));
         let heads = (attention.heads, attention.kv_heads, attention.head_dim);
         let index = (attention.index_heads, attention.index_dim, attention.ratio);
-        Ok(fused_device(mesh)?
-            && fused_blocks(streams, experts)
+        Ok(sm100
+            && mesh.tensor.parts == 4
+            && (streams.streams, streams.hidden, streams.rank) == (4, 2560, 320)
             && heads == (24, 2, 256)
             && index == (4, 128, 4)
             && attention.budget == 2048
@@ -97,41 +88,15 @@ impl IndexedMoeLayer {
             && eps.to_bits() == 1e-6_f32.to_bits())
     }
 
-    /// The layer at `weights` (`<stack>.layers.<index>`: its `attn_hyper_connection`,
-    /// `self_attn`, `mlp_hyper_connection` and `mlp`) on the rank `mesh` places, its weights
-    /// gathered and packed from the rank's shards: its query heads' `[query | gate]` rows, the
-    /// rows of the key/value head its heads read (its share, or the one head consecutive ranks
-    /// share), the replicated indexer, the output projection's columns of its heads; its block of
-    /// every expert's and of the shared expert's intermediate columns, the replicated
-    /// hyper-connections and router whole. Every norm gain is read in BF16, as the operator
-    /// computes `1 + gain`. The routed experts are NVFP4: the first product's weight scale is the
-    /// gate projection's (a ModelOpt export stores the fused gate and up pair under one scale),
-    /// and the activation scale of each product the largest calibrated one of the block, so a
-    /// token is encoded once whichever experts it routes to.
-    ///
-    /// # Errors
-    ///
-    /// A mesh whose ranks do not each hold every expert's block of columns, a split that does not
-    /// divide the heads, a load's refusal, or a packing kernel's refusal of a shape it does not
-    /// serve.
+    /// Loads and packs the attention, indexer, and both hyper-connection weights at `weights`
+    /// (`<stack>.layers.<index>`) for the rank `mesh` places.
     pub fn new(
         weights: Weights<'_>,
         streams: StreamShape,
         attention: IndexedShape,
-        experts: ExpertShape,
         mesh: &DeviceMesh,
     ) -> Result<Self> {
         let tensor = mesh.tensor;
-        let expert_tensor = mesh.expert_tensor();
-        if mesh.experts.parts != 1
-            || (expert_tensor.parts, expert_tensor.index) != (tensor.parts, tensor.index)
-        {
-            return Err(Error::new(format!(
-                "an indexed attention + routed experts layer holds a block of every expert's \
-                 columns on each rank of its tensor axis, not {} expert ranks of {} column blocks",
-                mesh.experts.parts, expert_tensor.parts
-            )));
-        }
         let parts = tensor.parts as usize;
         if !attention.heads.is_multiple_of(parts) {
             return Err(Error::new(format!(
@@ -207,6 +172,176 @@ impl IndexedMoeLayer {
             &[(1, std::slice::from_ref(&value_columns))],
         )?;
 
+        Ok(Self {
+            attention: hyper(weights.at("attn_hyper_connection"))?,
+            projection_tiles: pack_dense_tiles(&projection)?,
+            projection,
+            q_norm: bf16_gain(attn.at("q_norm"), head_dim)?,
+            k_norm: bf16_gain(attn.at("k_norm"), head_dim)?,
+            index_q_norm: bf16_gain(index.at("q_layernorm"), attention.index_dim)?,
+            index_k_norm: bf16_gain(index.at("k_layernorm"), attention.index_dim)?,
+            o_proj_tiles: pack_dense_tiles(&o_proj)?,
+            o_proj,
+            moe: hyper(weights.at("mlp_hyper_connection"))?,
+            capacity: attention.capacity,
+        })
+    }
+
+    /// Runs the attention hyper-connection, indexed sparse attention (with optional per-pass
+    /// placement overrides `lengths`, `offsets`, `queries`, `slots`, `ring_override`), output
+    /// projection + all-reduce, and the MoE hyper-connection, returning `(streams, moe_input,
+    /// logits)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the tensors an attention block reads, its placement overrides, and the contexts"
+    )]
+    pub fn forward(
+        &self,
+        streams: &Tensor,
+        pending: Option<(Tensor, Tensor)>,
+        columns: &Columns,
+        (inv_freq, axes): (&Tensor, usize),
+        kv: &mut Context,
+        ring: &mut Context,
+        layer: usize,
+        (lengths, offsets, queries, slots, ring_override): (
+            &Tensor,
+            &Tensor,
+            &Tensor,
+            &Tensor,
+            &Tensor,
+        ),
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let unbound = Tensor::unbound();
+        let (block_output, logits) = match &pending {
+            Some((output, logits)) => (output, logits),
+            None => (&unbound, &unbound),
+        };
+        let (mut streams_out, mut moe_input, mut logits_out) =
+            (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
+        let (_, ring) = ring.split();
+        let (kv_past, kv_present) = kv.split();
+        call::<SparseLayerAttention>(SparseLayerAttentionArgs {
+            hidden: streams,
+            block_output,
+            logits,
+            attention_norm: &self.attention.norm,
+            attention_down: &self.attention.down,
+            attention_up: &self.attention.up,
+            attention_up_tiles: &self.attention.up_tiles,
+            projection: &self.projection,
+            projection_tiles: &self.projection_tiles,
+            q_norm: &self.q_norm,
+            k_norm: &self.k_norm,
+            index_q_norm: &self.index_q_norm,
+            index_k_norm: &self.index_k_norm,
+            o_proj: &self.o_proj,
+            o_proj_tiles: &self.o_proj_tiles,
+            moe_norm: &self.moe.norm,
+            moe_down: &self.moe.down,
+            moe_up: &self.moe.up,
+            moe_up_tiles: &self.moe.up_tiles,
+            entry: &columns.entry,
+            position: &columns.position,
+            state_entry: &columns.state_entry,
+            live: &columns.live,
+            leading: &columns.leading,
+            trailing: &columns.trailing,
+            lengths,
+            offsets,
+            queries,
+            slots,
+            ring_override,
+            inv_freq,
+            axes,
+            kv_past,
+            kv_present,
+            ring,
+            capacity: self.capacity,
+            layer,
+            axis: Axis::Tensor.code() as usize,
+            hidden_out: &mut streams_out,
+            moe_input: &mut moe_input,
+            logits_out: &mut logits_out,
+        })?;
+        Ok((streams_out, moe_input, logits_out))
+    }
+}
+
+/// One indexed attention + routed experts layer on one rank: the rank's weights as the operator
+/// reads them, packed at open.
+pub struct IndexedMoeLayer {
+    block: IndexedAttentionBlock,
+    gate: Tensor,
+    gate_tiles: Tensor,
+    shared_down: Tensor,
+    first_tiles: Tensor,
+    first_stream: Tensor,
+    second_tiles: Tensor,
+    first_scales: Tensor,
+    second_scales: Tensor,
+}
+
+impl IndexedMoeLayer {
+    /// Whether the operator's kernels serve this layer on this device and rank
+    /// ([`super::GatedDeltaMoeLayer`]'s device and block shapes): 24 query heads of 256 over 2
+    /// key/value heads, an indexer of 4 heads of 128 keeping one key a 4 positions and selecting
+    /// 2048 positions, a ring of at most 8 rows, norms of ε 10⁻⁶.
+    ///
+    /// # Errors
+    ///
+    /// The device's properties unread.
+    pub fn serves(
+        streams: StreamShape,
+        attention: IndexedShape,
+        experts: ExpertShape,
+        eps: f32,
+        mesh: &DeviceMesh,
+    ) -> Result<bool> {
+        Ok(fused_device(mesh)?
+            && fused_blocks(streams, experts)
+            && IndexedAttentionBlock::serves(streams, attention, eps, mesh)?)
+    }
+
+    /// The layer at `weights` (`<stack>.layers.<index>`: its `attn_hyper_connection`,
+    /// `self_attn`, `mlp_hyper_connection` and `mlp`) on the rank `mesh` places, its weights
+    /// gathered and packed from the rank's shards: its query heads' `[query | gate]` rows, the
+    /// rows of the key/value head its heads read (its share, or the one head consecutive ranks
+    /// share), the replicated indexer, the output projection's columns of its heads; its block of
+    /// every expert's and of the shared expert's intermediate columns, the replicated
+    /// hyper-connections and router whole. Every norm gain is read in BF16, as the operator
+    /// computes `1 + gain`. The routed experts are NVFP4: the first product's weight scale is the
+    /// gate projection's (a ModelOpt export stores the fused gate and up pair under one scale),
+    /// and the activation scale of each product the largest calibrated one of the block, so a
+    /// token is encoded once whichever experts it routes to.
+    ///
+    /// # Errors
+    ///
+    /// A mesh whose ranks do not each hold every expert's block of columns, a split that does not
+    /// divide the heads, a load's refusal, or a packing kernel's refusal of a shape it does not
+    /// serve.
+    pub fn new(
+        weights: Weights<'_>,
+        streams: StreamShape,
+        attention: IndexedShape,
+        experts: ExpertShape,
+        routed: Nvfp4Stacks<'_>,
+        mesh: &DeviceMesh,
+    ) -> Result<Self> {
+        let tensor = mesh.tensor;
+        let expert_tensor = mesh.expert_tensor();
+        if mesh.experts.parts != 1
+            || (expert_tensor.parts, expert_tensor.index) != (tensor.parts, tensor.index)
+        {
+            return Err(Error::new(format!(
+                "an indexed attention + routed experts layer holds a block of every expert's \
+                 columns on each rank of its tensor axis, not {} expert ranks of {} column blocks",
+                mesh.experts.parts, expert_tensor.parts
+            )));
+        }
+        let block = IndexedAttentionBlock::new(weights.clone(), streams, attention, mesh)?;
+        let hidden = streams.hidden;
+
         // The router, the shared expert's gate and up rows of the rank and its gate row, with
         // zero rows under them; the shared expert's down projection columns of the rank.
         let mlp = weights.at("mlp");
@@ -228,7 +363,8 @@ impl IndexedMoeLayer {
             &[(1, std::slice::from_ref(&shared_columns))],
         )?;
 
-        // The routed experts' NVFP4 shares of the rank's columns.
+        // The routed experts' NVFP4 shares of the rank's columns, borrowed from the block's
+        // already-loaded `Nvfp4FusedMoe` stacks so the checkpoint is read once.
         let columns = tensor.range(experts.width);
         if !columns.start.is_multiple_of(NVFP4_BLOCK) || !columns.len().is_multiple_of(NVFP4_BLOCK)
         {
@@ -236,60 +372,28 @@ impl IndexedMoeLayer {
                 "the experts' columns {columns:?} of the rank are no whole NVFP4 blocks"
             )));
         }
-        let stack = Stack {
-            experts: mlp.at("experts"),
-            count: experts.experts,
-            columns: &columns,
-            hidden,
-        };
-        let first = stack.up_gate("weight", 2, DType::U8)?;
-        let first_block_scales = stack.up_gate("weight_scale", NVFP4_BLOCK, DType::Fp8)?;
-        let second = stack.down("weight", 2, DType::U8)?;
-        let second_block_scales = stack.down("weight_scale", NVFP4_BLOCK, DType::Fp8)?;
-        let first_global = stack.scales(&["gate_proj"], "weight_scale_2")?;
-        let second_global = stack.scales(&["down_proj"], "weight_scale_2")?;
-        let input_scale = largest(&stack.scales(&["gate_proj", "up_proj"], "input_scale")?)?;
-        let intermediate_scale = largest(&stack.scales(&["down_proj"], "input_scale")?)?;
         let (mut first_tiles, mut first_stream, mut second_tiles) =
             (Tensor::unbound(), Tensor::unbound(), Tensor::unbound());
         let (mut first_scales, mut second_scales) = (Tensor::unbound(), Tensor::unbound());
         call::<PackExperts>(PackExpertsArgs {
-            first: &first,
-            first_scales: &first_block_scales,
-            first_global: &first_global,
-            second: &second,
-            second_scales: &second_block_scales,
-            second_global: &second_global,
-            input_scale: &input_scale,
-            intermediate_scale: &intermediate_scale,
+            first: &routed.up_gate.values,
+            first_scales: &routed.up_gate.scales,
+            first_global: &routed.up_gate.scale,
+            second: &routed.down.values,
+            second_scales: &routed.down.scales,
+            second_global: &routed.down.scale,
+            input_scale: routed.hidden_scale,
+            intermediate_scale: routed.gated_scale,
             first_tiles: &mut first_tiles,
             first_stream: &mut first_stream,
             second_tiles: &mut second_tiles,
             first_out_scales: &mut first_scales,
             second_out_scales: &mut second_scales,
         })?;
-        drop((first, first_block_scales, second, second_block_scales));
 
-        let tiles = |weight: &Tensor| -> Result<Tensor> {
-            let mut out = Tensor::unbound();
-            call::<PackDenseTiles>(PackDenseTilesArgs {
-                weight,
-                out: &mut out,
-            })?;
-            Ok(out)
-        };
         Ok(Self {
-            attention: hyper(weights.at("attn_hyper_connection"))?,
-            projection_tiles: tiles(&projection)?,
-            projection,
-            q_norm: bf16_gain(attn.at("q_norm"), head_dim)?,
-            k_norm: bf16_gain(attn.at("k_norm"), head_dim)?,
-            index_q_norm: bf16_gain(index.at("q_layernorm"), attention.index_dim)?,
-            index_k_norm: bf16_gain(index.at("k_layernorm"), attention.index_dim)?,
-            o_proj_tiles: tiles(&o_proj)?,
-            o_proj,
-            moe: hyper(weights.at("mlp_hyper_connection"))?,
-            gate_tiles: tiles(&gate)?,
+            block,
+            gate_tiles: pack_dense_tiles(&gate)?,
             gate,
             shared_down,
             first_tiles,
@@ -297,8 +401,6 @@ impl IndexedMoeLayer {
             second_tiles,
             first_scales,
             second_scales,
-            streams,
-            capacity: attention.capacity,
         })
     }
 
@@ -330,16 +432,10 @@ impl IndexedMoeLayer {
         ring: &mut Context,
         layer: usize,
     ) -> Result<(Tensor, Tensor, Tensor)> {
-        let tokens = streams.len();
-        let dtype = streams.dtype();
-        let (hidden, count) = (self.streams.hidden, self.streams.streams);
-        // Nothing pending is an output of zeros: the combine adds zero to every stream.
-        let (output, logits) = match pending {
-            Some(pending) => pending,
-            None => (
-                streams.zeros_on(&[tokens, hidden], dtype)?,
-                streams.zeros_on(&[tokens, count], dtype)?,
-            ),
+        let unbound = Tensor::unbound();
+        let (block_output, logits) = match &pending {
+            Some((output, logits)) => (output, logits),
+            None => (&unbound, &unbound),
         };
 
         let (mut streams_out, mut output_out, mut logits_out) =
@@ -348,24 +444,24 @@ impl IndexedMoeLayer {
         let (kv_past, kv_present) = kv.split();
         call::<SparseLayer>(SparseLayerArgs {
             hidden: streams,
-            block_output: &output,
-            logits: &logits,
-            attention_norm: &self.attention.norm,
-            attention_down: &self.attention.down,
-            attention_up: &self.attention.up,
-            attention_up_tiles: &self.attention.up_tiles,
-            projection: &self.projection,
-            projection_tiles: &self.projection_tiles,
-            q_norm: &self.q_norm,
-            k_norm: &self.k_norm,
-            index_q_norm: &self.index_q_norm,
-            index_k_norm: &self.index_k_norm,
-            o_proj: &self.o_proj,
-            o_proj_tiles: &self.o_proj_tiles,
-            moe_norm: &self.moe.norm,
-            moe_down: &self.moe.down,
-            moe_up: &self.moe.up,
-            moe_up_tiles: &self.moe.up_tiles,
+            block_output,
+            logits,
+            attention_norm: &self.block.attention.norm,
+            attention_down: &self.block.attention.down,
+            attention_up: &self.block.attention.up,
+            attention_up_tiles: &self.block.attention.up_tiles,
+            projection: &self.block.projection,
+            projection_tiles: &self.block.projection_tiles,
+            q_norm: &self.block.q_norm,
+            k_norm: &self.block.k_norm,
+            index_q_norm: &self.block.index_q_norm,
+            index_k_norm: &self.block.index_k_norm,
+            o_proj: &self.block.o_proj,
+            o_proj_tiles: &self.block.o_proj_tiles,
+            moe_norm: &self.block.moe.norm,
+            moe_down: &self.block.moe.down,
+            moe_up: &self.block.moe.up,
+            moe_up_tiles: &self.block.moe.up_tiles,
             gate: &self.gate,
             gate_tiles: &self.gate_tiles,
             shared_down: &self.shared_down,
@@ -385,7 +481,7 @@ impl IndexedMoeLayer {
             kv_past,
             kv_present,
             ring,
-            capacity: self.capacity,
+            capacity: self.block.capacity,
             layer,
             axis: Axis::Tensor.code() as usize,
             hidden_out: &mut streams_out,
@@ -394,6 +490,15 @@ impl IndexedMoeLayer {
         })?;
         Ok((streams_out, output_out, logits_out))
     }
+}
+
+fn pack_dense_tiles(weight: &Tensor) -> Result<Tensor> {
+    let mut out = Tensor::unbound();
+    call::<PackDenseTiles>(PackDenseTilesArgs {
+        weight,
+        out: &mut out,
+    })?;
+    Ok(out)
 }
 
 /// `rows` of a model-lifetime tensor: `weight`'s rows, then zero rows to `rows`, which the

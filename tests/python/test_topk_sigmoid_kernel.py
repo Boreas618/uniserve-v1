@@ -31,6 +31,7 @@ import types
 from pathlib import Path
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 
@@ -72,14 +73,6 @@ EXPERTS, TOP, SCALE = 256, 8, 2.0 * math.sqrt(2.0)
 #: ulps, the sigmoid's sum and quotient, the eight-term sum, the
 #: renormalizing quotient and the scale's product stay within sixteen ulps.
 WEIGHT_ERROR = 16 * 2.0**-23
-
-
-def _checked(result: tuple) -> object:
-    from cuda.bindings import driver
-
-    error, *values = result
-    assert error == driver.CUresult.CUDA_SUCCESS, error
-    return values[0] if len(values) == 1 else values
 
 
 class Program:

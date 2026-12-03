@@ -60,7 +60,8 @@ impl Storage {
                 socket.display()
             ),
         };
-        let children = Children::of(program, node, &settings)?;
+        let host_record = crate::transfer::Calibration::host_record();
+        let children = Children::of(program, node, &settings, host_record.as_deref())?;
         let mut server = Server::new(listener, node.to_owned(), settings.clone(), Some(children))?;
         if let Some(endpoint) = &settings.server.tcp {
             let bound = bind_tcp(endpoint)
@@ -370,6 +371,19 @@ pub fn list(socket: &Path, rendering: Rendering, out: &mut impl Write) -> anyhow
                 storage_name(&measured.link.source),
                 storage_name(&measured.link.destination),
                 measured.bytes_per_second as f64 / 1e9
+            )?;
+        }
+        if let Some(cost) = transfer.task_ns {
+            writeln!(out, "task fixed cost: {:.3} ms", cost as f64 / 1e6)?;
+        }
+        for measured in &transfer.ends {
+            writeln!(
+                out,
+                "end {}: egress {:.1} GB/s, ingress {:.1} GB/s, duplex {:.1} GB/s",
+                storage_name(&measured.end),
+                measured.egress as f64 / 1e9,
+                measured.ingress as f64 / 1e9,
+                measured.duplex as f64 / 1e9
             )?;
         }
         for task in &transfer.tasks {

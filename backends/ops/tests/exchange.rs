@@ -156,10 +156,19 @@ fn generations((jobs, build): &(Jobs, Arc<Build>), shape: &TransportShape) -> Ve
         .join("../../packages/kernels/builtin-kernels/kernels");
     let read = |rel: &str| std::fs::read_to_string(kernels.join(rel)).unwrap();
     let files = [
-        ("exchange/alltoall/build.py", read("exchange/alltoall/build.py")),
-        ("exchange/alltoall/exchange.cu", read("exchange/alltoall/exchange.cu")),
+        (
+            "exchange/alltoall/build.py",
+            read("exchange/alltoall/build.py"),
+        ),
+        (
+            "exchange/alltoall/exchange.cu",
+            read("exchange/alltoall/exchange.cu"),
+        ),
         ("exchange/deepep/build.py", read("exchange/deepep/build.py")),
-        ("exchange/deepep/exchange.cu", read("exchange/deepep/exchange.cu")),
+        (
+            "exchange/deepep/exchange.cu",
+            read("exchange/deepep/exchange.cu"),
+        ),
     ];
     let sources = Arc::new(ops::compute::Sources::of(
         files

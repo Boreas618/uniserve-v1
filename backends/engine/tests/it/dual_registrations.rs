@@ -1,6 +1,6 @@
 //! Lightweight verification of both registrations of every backend interface.
 //!
-//! Each interface listed in §5.4 must have at least two working registrations exercised without
+//! Each backend interface below must have at least two working registrations exercised without
 //! requiring GPU hardware:
 //!
 //! 1. Device backend: `cuda` (`ops::cuda`, `TensorHost`) and `meta` (`ops::meta`, `ShapeHost`).
@@ -65,7 +65,7 @@ fn first<'s>(
     )]
 }
 
-/// Row 1 of §5.4: Device backend has both `cuda` and `meta` registrations.
+/// The device backend has both `cuda` and `meta` registrations.
 #[test]
 fn device_interface_exposes_both_cuda_and_meta_backends() {
     let meta = ops::meta();
@@ -86,8 +86,8 @@ fn device_interface_exposes_both_cuda_and_meta_backends() {
     assert_eq!(format!("{:?}", weight.device()), format!("{meta:?}"));
 }
 
-/// Row 2 & Row 4 of §5.4 (wasm side): `evoserve-builtins` registers real `load/safetensors`,
-/// `Tier: host`, `sample`, and `accept` on the unified wasm32 path.
+/// The `load` and `Tier` interfaces, wasm side: `evoserve-builtins` registers real
+/// `load/safetensors`, `Tier: host`, `sample`, and `accept` on the unified wasm32 path.
 #[test]
 fn builtins_wasm_module_resolves_load_tier_sample_and_accept() {
     let builtins = registry::tree_builtins().expect("the built-in packages build");
@@ -124,7 +124,7 @@ fn builtins_wasm_module_resolves_load_tier_sample_and_accept() {
     );
 }
 
-/// Row 2 of §5.4 (`load` precedence & unregister): `load/dummy` overlays `load/safetensors`
+/// The `load` interface, precedence and unregistration: `load/dummy` overlays `load/safetensors`
 /// cleanly on the same `Kernel` interface without touching core.
 #[test]
 fn load_interface_supports_safetensors_and_dummy_with_unregister() {
@@ -218,7 +218,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     });
 
     // Step 1: prefill all 5 prompt tokens -> emit token 1000.
-    sched.decide(|requests, groups| first(requests, groups, 5));
+    sched.dispatch(|requests, groups| first(requests, groups, 5));
     let Some(SchedOutput::Launch(launch)) = sched.next() else {
         panic!("expected the launch of step 1");
     };
@@ -269,7 +269,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
         request: 1,
         pending: 4,
     });
-    sched.decide(|requests, groups| first(requests, groups, 4));
+    sched.dispatch(|requests, groups| first(requests, groups, 4));
     let Some(SchedOutput::Launch(launch)) = sched.next() else {
         panic!("expected the launch of step 2");
     };
@@ -323,8 +323,8 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     assert!(sched.check_invariants().is_ok());
 }
 
-/// Row 5 of §5.4: Platform-free `evoserve-core` machines operate with zero OS dependencies
-/// (matching the `aarch64-apple-darwin` and `wasm32-unknown-unknown` cross-compile checks).
+/// Platform-free `evoserve-core` machines operate with zero OS dependencies (matching the
+/// `aarch64-apple-darwin` and `wasm32-unknown-unknown` cross-compile checks).
 #[test]
 fn os_independent_core_machines_compose_without_platform_handles() {
     let mut conns = Connections::new([0]);

@@ -33,7 +33,7 @@ pub struct EngineCapabilities {
 }
 
 /// A command-response operation sent to an engine over its request connection
-/// ([`EngineClient::operate`]).
+/// ([`super::client::EngineClient::operate`]).
 #[derive(Debug, Clone)]
 pub enum EngineOp {
     /// Prepares routed-expert redistribution copies on every rank.
@@ -71,9 +71,9 @@ pub enum EngineOp {
         groups: std::collections::BTreeMap<String, f64>,
     },
     /// Forwards raw connection bytes to the engine's wasm protocol `Handler`. `store` is the
-    /// observation store whose tables the handler fetches through cursors (`wire::Fetch`): the
-    /// ones the request's listener admits ([`readable`]); `None` for a daemon that holds no
-    /// store, whose handler's fetches fail. `stats_json` carries the exported series with a
+    /// observation store whose tables the handler fetches through cursors (`wire::Fetch`): the ones
+    /// the request's listener admits (`engine::client::readable`); `None` for a daemon that holds
+    /// no store, whose handler's fetches fail. `stats_json` carries the exported series with a
     /// `/metrics` request on a connection whose agreed version is before `proto::METRICS`.
     HandleBytes {
         connection: u64,
@@ -86,6 +86,12 @@ pub enum EngineOp {
         api_key: Option<String>,
         max_request_body: u64,
         max_request_head: u64,
+        /// The longest client `X-Request-Id` the request's handler reads
+        /// (`server_config.max_request_id`, `wire::HandleBytes::max_request_id`).
+        max_request_id: u64,
+        /// Whether every response head states the ID the request runs under
+        /// (`server_config.request_id_headers`, `wire::HandleBytes::request_id_headers`).
+        request_id_headers: bool,
         /// The trace id the daemon gave the request the bytes may complete
         /// (`wire::HandleBytes::trace`).
         trace: u64,
@@ -143,8 +149,9 @@ pub enum EngineOp {
     },
 }
 
-/// A generation's packages as a program replaces them ([`EngineClient::take_program`]): the
-/// built-in packages and the deployment's package.
+/// A generation's packages as a program replaces them
+/// ([`super::client::EngineClient::take_program`]): the built-in packages and the deployment's
+/// package.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Program {
     pub builtins: proto::config::Package,
@@ -183,7 +190,7 @@ impl Program {
     }
 }
 
-/// The payload returned by [`EngineClient::operate`].
+/// The payload returned by [`super::client::EngineClient::operate`].
 #[derive(Debug)]
 pub enum EngineReply {
     Empty,
@@ -317,7 +324,7 @@ pub enum EngineState {
     /// boundaries.
     Draining,
     /// It reported that it shut down, every request it held having ended before the report, or
-    /// its client let go of its link ([`EngineClient::detach`]).
+    /// its client let go of its link ([`super::client::EngineClient::detach`]).
     Stopped,
     /// It serves nothing more: its start failed, its ranks are lost, or its request link ended
     /// without its report that it stopped, a fault of the engine whose process the client then

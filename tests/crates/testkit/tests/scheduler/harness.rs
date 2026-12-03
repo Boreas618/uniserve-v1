@@ -334,7 +334,7 @@ impl Deployment {
     }
 
     /// Step values that state no step token budget: the scheduler budgets each step by its
-    /// configuration's, the widest prefill bucket's tokens (SD §7.1).
+    /// configuration's, the widest prefill bucket's tokens.
     pub(crate) fn unstated_budget(mut self) -> Self {
         self.states_budget = false;
         self
@@ -1149,27 +1149,11 @@ impl Harness {
 
     /// One pass of the engine's loop over the scheduler: the buffer pool's turn, every message of
     /// the scheduler's inbox applied, then the scheduler's step; returns whether the step formed
-    /// a batch. Ends with the scheduler's side of A1 to A4 checked (SD §10, L5).
+    /// a batch. Ends with the scheduler's side of A1 to A4 checked
+    /// (`tools/verification/README.md`, Composition).
     ///
     /// # Panics
     ///
-    /// Runs the buffer pool turn and applies inbox messages without calling `scheduler.step()`.
-    pub(crate) fn pump_inputs(&mut self) {
-        self.pool.turn().unwrap();
-        while let Ok(message) = self.inbox.try_recv() {
-            self.scheduler.apply(message);
-        }
-    }
-
-    /// Runs only `self.scheduler.step()` and drains output channel (for per-step timing).
-    pub(crate) fn scheduler_step_only(&mut self) -> bool {
-        self.clock.advance(STEP_TIME);
-        let formed = self.scheduler.step();
-        self.steps += 1;
-        self.record.extend(self.outputs.try_iter());
-        formed
-    }
-
     /// When the fake recorded a breach of A1 to A4, naming each.
     pub(crate) fn step(&mut self) -> bool {
         if let Some(window) = self.window
@@ -1607,7 +1591,7 @@ impl Harness {
 fn responded_to(request: &runtime::Request) -> bool {
     !matches!(
         request,
-        runtime::Request::Answer { .. } | runtime::Request::Moved { .. }
+        runtime::Request::Reply { .. } | runtime::Request::Moved { .. }
     )
 }
 

@@ -15,8 +15,8 @@
 //! representation registers the product that reads it beside the kernel that loads it.
 
 use crate::Op;
-use crate::abi;
 use crate::Operand;
+use crate::abi;
 
 /// How the weight matrix is stored.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]

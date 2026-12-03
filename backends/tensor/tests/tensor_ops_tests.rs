@@ -46,8 +46,8 @@ fn index_select(device: &Device) -> Result<()> {
             hs.to_vec2::<f32>()?,
             &[[0.0, 1.0, 2.0], [6.0, 7.0, 8.0], [3.0, 4.0, 5.0]]
         );
-        // Prior to https://github.com/huggingface/candle/pull/1022
-        // There would be a bug where the last values in the result tensor would be set to 0.
+        // Every row of the result is the selected one, through the last
+        // (https://github.com/huggingface/candle/pull/1022).
         let ids = Tensor::new(&[0u32, 2u32, 1u32, 0u32, 2u32, 1u32], device)?;
         let hs = t.index_select(&ids, 0)?;
         assert_eq!(
@@ -1003,13 +1003,18 @@ test_device!(zero_dim);
 fn tensor_send_sync(device: &Device) -> Result<()> {
     let tensor = Tensor::new(vec![1.0f32, 2.0, 3.0], device)?;
 
-    for _ in 0..10 {
-        let tensor = tensor.clone();
-        std::thread::spawn(move || {
-            let new = tensor.add(&tensor).unwrap();
-            let result: Vec<f32> = new.to_vec1().unwrap();
-            assert_eq!(result, vec![2.0f32, 4.0, 6.0]);
-        });
+    let threads: Vec<_> = (0..10)
+        .map(|_| {
+            let tensor = tensor.clone();
+            std::thread::spawn(move || {
+                let new = tensor.add(&tensor).unwrap();
+                let result: Vec<f32> = new.to_vec1().unwrap();
+                assert_eq!(result, vec![2.0f32, 4.0, 6.0]);
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
     }
     let result: Vec<f32> = tensor.to_vec1().unwrap();
     assert_eq!(result, vec![1.0f32, 2.0, 3.0]);

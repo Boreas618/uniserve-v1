@@ -73,7 +73,6 @@ pub trait Egress: Send + Sync + 'static {
     fn unlisten(&self, listener: u64, timeout: Duration) -> Result<(), String>;
 }
 
-// NAME-PENDING: `Unreachable`.
 /// The egress of a host no daemon link serves (a worker process, a host run only to read what a
 /// module registers, a test): every dial fails, stating so.
 pub struct Unreachable;

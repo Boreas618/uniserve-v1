@@ -357,12 +357,11 @@ impl Drop for PinnedBuffer {
 ///
 /// Unregistration is synchronous, on the dropping thread, because the owner
 /// unmaps the storage right after: a deferred unregister could run after the
-/// mapping disappeared. Use [`HostRegistration::unregister`] to observe
-/// failures. The owner drains all device copies that use the range first.
+/// mapping disappeared; a failed unregistration is not reported. The owner
+/// drains all device copies that use the range first.
 pub struct HostRegistration {
     context: PrimaryContext,
     pointer: NonNull<u8>,
-    registered: bool,
 }
 
 // SAFETY: the registration only stores the address to unregister; it grants
@@ -377,7 +376,7 @@ impl HostRegistration {
     ///
     /// # Safety
     /// The range must be mapped and stay mapped until the registration is
-    /// unregistered or dropped.
+    /// dropped.
     pub unsafe fn new(device: DeviceId, pointer: *mut u8, bytes: usize) -> Result<Self> {
         // SAFETY: forwarded from the caller.
         unsafe { Self::register(device, pointer, bytes, sys::CU_MEMHOSTREGISTER_PORTABLE) }
@@ -430,42 +429,24 @@ impl HostRegistration {
             "cuMemHostRegister_v2",
         )?;
 
-        Ok(Self {
-            context,
-            pointer,
-            registered: true,
-        })
+        Ok(Self { context, pointer })
     }
 
     pub fn address(&self) -> u64 {
         self.pointer.as_ptr() as u64
     }
+}
 
-    /// Unregisters the range, reporting failure.
-    pub fn unregister(mut self) -> Result<()> {
-        self.release()
-    }
-
-    fn release(&mut self) -> Result<()> {
-        if !self.registered {
-            return Ok(());
-        }
-        self.registered = false;
-
+impl Drop for HostRegistration {
+    fn drop(&mut self) {
         let pointer = self.pointer.as_ptr();
-        in_context(self.context.raw(), |driver| {
+        let _ = in_context(self.context.raw(), |driver| {
             // SAFETY: the range was registered by this owner and is still mapped.
             driver.check(
                 unsafe { (driver.mem_host_unregister)(pointer.cast()) },
                 "cuMemHostUnregister",
             )
-        })
-    }
-}
-
-impl Drop for HostRegistration {
-    fn drop(&mut self) {
-        let _ = self.release();
+        });
     }
 }
 

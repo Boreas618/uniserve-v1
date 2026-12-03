@@ -593,8 +593,8 @@ When C_in == H == W, NCHW and NHWC strides are numerically identical:
   NHWC [B, H, W, C] strides: [H*W*C, W*C, C, 1]
   When C == H == W: both = [C^3, C^2, C, 1]
 
-conv2d_tiled used stride comparison to skip NCHW→NHWC conversion, causing it
-to read NCHW data as NHWC when C == H == W, producing completely wrong results.
+so the layout cannot be told from the strides alone: conv2d must read an NCHW input as
+NCHW in this case too.
 
 Reference values from PyTorch:
   import torch

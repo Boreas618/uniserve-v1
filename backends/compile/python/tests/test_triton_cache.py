@@ -5,7 +5,7 @@ A Triton compile job runs :func:`evoserve_compile.triton.build`, which calls
 on a later compilation of the same source and options, returns the files it
 finds there without checking them. A job's caches lie in its workspace, which
 the compile cache removes with the job, so no job reads what another left and
-none writes outside its workspace (backend assumption J1).
+none writes outside its workspace (the toolchain confinement assumption).
 
 The test needs Triton (the locked 3.7.1) and no GPU.
 """

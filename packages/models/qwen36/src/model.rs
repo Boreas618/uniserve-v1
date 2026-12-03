@@ -1,19 +1,16 @@
 //! The model: open, declare, next, forward.
 
 use layers::nn::{
-    Embedding, GatedDeltaConfig, GatedDeltaNet, Head, Heads, Partial, Pipeline, RmsNorm, Rotary,
-    SparseMoe, attention_context, sample,
+    Embedding, GatedDeltaConfig, Head, Partial, Pipeline, RmsNorm, attention_context, sample,
 };
-use layers::ops::DEFAULT_SPAN;
 use layers::prelude::*;
-use layers::quantization::Quantization;
 use qwen3_vl::{ImageRules, VisionConfig, VisionTower};
 
-use crate::attention::{AttentionCoords, GatedAttention};
-use crate::config::{Config, LayerType, TextConfig};
-use crate::moe::sparse_moe;
+use crate::attention::AttentionCoords;
+use crate::config::Config;
+use crate::layer::DecoderLayer;
 use crate::mtp::{Drafting, Mtp};
-use crate::route_lin::{self, RouteLin};
+use crate::rope::Rope;
 
 /// What one request keeps on the device.
 pub struct Qwen36State {
@@ -45,206 +42,6 @@ impl Contexts for Qwen36State {
     }
 }
 
-/// What a decoder layer mixes its tokens with.
-enum Mixer {
-    Attention(GatedAttention),
-    Linear(GatedDeltaNet),
-}
-
-/// One decoder layer: a token mixer and the routed feed-forward block, each after a
-/// zero-centred RMS norm that adds the previous output into the residual stream.
-pub struct DecoderLayer {
-    input_layernorm: RmsNorm,
-    mixer: Mixer,
-    post_attention_layernorm: RmsNorm,
-    mlp: SparseMoe,
-    /// Optional pre-folded `out_proj + route_lin + shared_gu` fusion weights for low-M TP4 decode.
-    route_lin: Option<RouteLin>,
-    /// The layer's place among the layers of its mixer: its layer of the context it reads.
-    ordinal: usize,
-}
-
-impl DecoderLayer {
-    /// The layer at `weights` (`<stack>.layers.<index>`), mixing with `kind`, the `ordinal`-th
-    /// layer of that kind, at the rank `mesh` places. `block` names its routed block among the
-    /// model's routed layers, or is empty for a layer outside the decoder stack.
-    pub fn new(
-        config: &TextConfig,
-        weights: Weights<'_>,
-        quantization: &Quantization,
-        mesh: &DeviceMesh,
-        kind: LayerType,
-        ordinal: usize,
-        block: String,
-    ) -> Result<Self> {
-        let eps = config.rms_norm_eps;
-
-        let mixer = match kind {
-            LayerType::FullAttention => Mixer::Attention(GatedAttention::new(
-                weights.at("self_attn"),
-                quantization,
-                config.hidden_size,
-                mesh,
-                Heads {
-                    heads: config.num_attention_heads,
-                    kv_heads: config.num_key_value_heads,
-                    head_dim: config.head_dim,
-                    max_kv_len: config.max_position_embeddings,
-                },
-                eps,
-            )?),
-            LayerType::LinearAttention => Mixer::Linear(GatedDeltaNet::new(
-                config.gated_delta(weights.dtype()),
-                weights.at("linear_attn"),
-                quantization,
-                config.hidden_size,
-                mesh,
-            )?),
-        };
-
-        let post_attention_layernorm = RmsNorm::centred(
-            weights.at("post_attention_layernorm"),
-            config.hidden_size,
-            eps,
-        )?;
-        let out_proj_weight = match &mixer {
-            Mixer::Attention(attention) => attention.output_weight(),
-            Mixer::Linear(network) => network.out_proj_weight(),
-        };
-        let route_lin = RouteLin::try_open(
-            config,
-            weights.at("mlp"),
-            quantization,
-            mesh,
-            &post_attention_layernorm,
-            out_proj_weight,
-        )?;
-
-        Ok(Self {
-            input_layernorm: RmsNorm::centred(
-                weights.at("input_layernorm"),
-                config.hidden_size,
-                eps,
-            )?,
-            mixer,
-            post_attention_layernorm,
-            mlp: sparse_moe(config, weights.at("mlp"), quantization, mesh, block)?,
-            route_lin,
-            ordinal,
-        })
-    }
-
-    /// Whether the layer mixes with a gated delta network, over the overwritten context.
-    pub fn is_linear(&self) -> bool {
-        matches!(self.mixer, Mixer::Linear(_))
-    }
-
-    /// The layer over `hidden`, the previous layer's output sum `[tokens, hidden]`: its
-    /// feed-forward output sum, not yet added into `residual`, the stream. A stack's first
-    /// layer opens the stream with its `hidden` (`residual` `None`); every later layer's input
-    /// norm adds `hidden` into it first, its reduction inside the norm's kernel. `context` is
-    /// the one the layer's mixer reads: the appended keys and values of an attention layer, the
-    /// overwritten state of a gated delta layer.
-    pub fn forward(
-        &self,
-        hidden: Partial,
-        residual: &mut Option<Tensor>,
-        rope: (&Tensor, &Tensor),
-        context: &mut Context,
-    ) -> Result<Partial> {
-        let unbound = Tensor::unbound();
-        self.forward_over(
-            hidden,
-            residual,
-            rope,
-            context,
-            AttentionCoords {
-                lengths: &unbound,
-                offsets: &unbound,
-                queries: &unbound,
-                slots: &unbound,
-                span: DEFAULT_SPAN,
-            },
-        )
-    }
-
-    /// Runs this decoder layer with explicit per-call [`AttentionCoords`] overrides for attention
-    /// layers (used by the embedded MTP drafter).
-    pub fn forward_over(
-        &self,
-        hidden: Partial,
-        residual: &mut Option<Tensor>,
-        rope: (&Tensor, &Tensor),
-        context: &mut Context,
-        coords: AttentionCoords<'_>,
-    ) -> Result<Partial> {
-        let normalized = match residual.as_mut() {
-            None => {
-                let hidden = hidden.reduce()?;
-                let normalized = self.input_layernorm.forward(&hidden)?;
-                *residual = Some(hidden);
-                normalized
-            }
-            Some(stream) => self.input_layernorm.add(hidden, stream)?,
-        };
-        let stream = residual
-            .as_mut()
-            .ok_or_else(|| Error::new("the residual stream opens at the first layer"))?;
-
-        // Unconditionally reserve the dedicated symmetric Lamport buffer before checking
-        // `tokens <= route_lin::MAX_TOKENS` so every profile run reserves it before capture.
-        let route_lin_sym = match &self.route_lin {
-            Some(rl) => rl.reserve_symmetric()?,
-            None => None,
-        };
-        let tokens = normalized.len();
-        let out_proj_weight = match &self.mixer {
-            Mixer::Attention(attention) => attention.output_weight(),
-            Mixer::Linear(network) => network.out_proj_weight(),
-        };
-        if let (Some(rl), Some(sym), Some(w_out)) =
-            (&self.route_lin, route_lin_sym, out_proj_weight)
-            && tokens > 0
-            && tokens <= route_lin::MAX_TOKENS
-            && sym.ranks == 4
-            && normalized.dtype() == DType::Bf16
-            && stream.dtype() == DType::Bf16
-        {
-            let z_r = match &self.mixer {
-                Mixer::Attention(attention) => {
-                    attention.core_forward_over(&normalized, rope, context, self.ordinal, coords)?
-                }
-                Mixer::Linear(network) => {
-                    network.core_forward(&normalized, context, self.ordinal)?
-                }
-            };
-            drop(normalized);
-
-            let (normalized, combined) = rl.forward(
-                &z_r,
-                stream,
-                w_out,
-                self.post_attention_layernorm.weight(),
-                self.post_attention_layernorm.eps(),
-                sym,
-            )?;
-            drop(z_r);
-            return self.mlp.forward_projected(&normalized, &combined);
-        }
-
-        let mixed = match &self.mixer {
-            Mixer::Attention(attention) => {
-                attention.forward_over(&normalized, rope, context, self.ordinal, coords)?
-            }
-            Mixer::Linear(network) => network.forward(&normalized, context, self.ordinal)?,
-        };
-        drop(normalized);
-
-        let normalized = self.post_attention_layernorm.add(mixed, stream)?;
-        self.mlp.forward(&normalized)
-    }
-}
-
 /// Qwen3.6 on one rank: its language model, vision tower, and optional embedded MTP drafter.
 pub struct Qwen36 {
     embed_tokens: Embedding,
@@ -253,11 +50,8 @@ pub struct Qwen36 {
     pipeline: Pipeline,
     norm: RmsNorm,
     lm_head: Head,
-    /// The rotation of a step whose every token sits at one position on every axis: the
-    /// default spectrum over the rotated channels, which interleaved M-RoPE is for such a step.
-    rotary: Rotary,
-    /// The rotation of a step that places image rows, each token at its own coordinates.
-    mrope: Rotary,
+    /// Every attention layer's rotation, the drafter's too.
+    rope: Rope,
     visual: VisionTower,
     /// Optional 1-layer multi-token-prediction drafter, loaded when `checkpoint.drafts() > 0`.
     mtp: Option<Mtp>,
@@ -276,42 +70,6 @@ pub struct Qwen36 {
 }
 
 impl Qwen36 {
-    /// Embeds token ids with the model's embedding table, which a drafter shares.
-    pub fn embed_input_ids(&self, ids: &Tensor) -> Result<Tensor> {
-        self.embed_tokens.forward(ids)
-    }
-
-    /// The whole replicated `[vocab_size, hidden_size]` embedding table when held unsharded on
-    /// every rank, enabling fused embedding gather inside the MTP drafter.
-    pub fn embed_table(&self) -> Option<&Tensor> {
-        self.embed_tokens.table()
-    }
-
-    /// Projects the selected normalized hidden states into vocabulary logits, which a drafter shares.
-    pub fn project_logits(&self, hidden: &Tensor, selected: &Tensor) -> Result<Tensor> {
-        self.lm_head.forward(hidden, selected)
-    }
-
-    /// Pure-greedy distributed argmax over the selected normalized hidden states, shared with the drafter.
-    pub fn greedy_tokens(&self, hidden: &Tensor, selected: &Tensor) -> Result<Tensor> {
-        self.lm_head.greedy_argmax(hidden, selected)
-    }
-
-    /// Pure-greedy distributed argmax over every row of `hidden`, shared with the drafter.
-    pub fn greedy_tokens_rows(&self, hidden: &Tensor) -> Result<Tensor> {
-        self.lm_head.greedy_argmax_rows(hidden)
-    }
-
-    /// The batch's rotation factors, every layer's: of each token's position, `[tokens]`, or of
-    /// its coordinates on the three M-RoPE axes, `[3, tokens]`, for a step that places image
-    /// rows.
-    pub fn rope(&self, positions: &Tensor) -> Result<(Tensor, Tensor)> {
-        match positions.shape().len() {
-            1 => self.rotary.forward(positions),
-            _ => self.mrope.forward(positions),
-        }
-    }
-
     /// The decoder stack and the final norm over the batch's embeddings `hidden`: the last
     /// hidden state of every token, normalized.
     pub fn decode(
@@ -324,12 +82,15 @@ impl Qwen36 {
         let (hidden, mut residual) = self.pipeline.input(hidden)?;
         let mut hidden = Partial::from(hidden);
 
+        // The stack's attention layers place the step's own tokens.
+        let unbound = Tensor::unbound();
+        let coords = AttentionCoords::step(&unbound);
         for layer in &self.layers {
             let context = match layer.is_linear() {
                 true => &mut state.gdn,
                 false => &mut state.kv,
             };
-            hidden = layer.forward(hidden, &mut residual, rope, context)?;
+            hidden = layer.forward(hidden, &mut residual, rope, context, coords)?;
         }
 
         let stream = residual.ok_or_else(|| Error::new("a decoder stack of no layers"))?;
@@ -348,7 +109,7 @@ impl Model for Qwen36 {
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
         let config: Config = checkpoint.config()?;
         let text = &config.text_config;
-        let dtype = text.dtype();
+        let dtype = text.dtype;
         let weights = checkpoint.weights(dtype).at("model").at("language_model");
         text.validate()?;
 
@@ -408,10 +169,10 @@ impl Model for Qwen36 {
             &config.quantization,
         )?
         .with_images(ImageRules::open(checkpoint)?)?;
-        let (rotary, mrope) = text.rotaries()?;
+        let rope = Rope::new(text)?;
         let drafts = checkpoint.drafts();
         let draft_kv = (text.mtp_num_hidden_layers > 0)
-            .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype()));
+            .then(|| (text.kv_heads(mesh), text.head_dim, text.dtype));
         let mtp = if drafts > 0 {
             Some(Mtp::open(&config, checkpoint, mesh, drafts)?)
         } else {
@@ -427,8 +188,7 @@ impl Model for Qwen36 {
                 mesh.tensor,
             )?,
             norm: RmsNorm::centred(weights.at("norm"), text.hidden_size, text.rms_norm_eps)?,
-            rotary,
-            mrope,
+            rope,
             visual,
             mtp,
             draft_kv,
@@ -462,23 +222,19 @@ impl Model for Qwen36 {
                 ],
             )
             .content(),
-            mtp: match &self.mtp {
-                Some(mtp) => Some(mtp.context()),
-                None => self.draft_kv.map(|kv| layers::nn::draft_context(kv, 0)),
-            },
+            // The draft cache chains the loaded drafter's proposals, none without it.
+            mtp: self.draft_kv.map(|kv| {
+                let drafts = self.mtp.as_ref().map_or(0, |mtp| mtp.chain().drafts());
+                layers::nn::draft_context(kv, drafts)
+            }),
         }
     }
 
-    /// The prompt positions no step was issued for, as one prompt step; once every prompt
-    /// position is issued, a verification of the token the request continues from and the
-    /// drafter's proposals after it, or a decode of that token alone without a drafter. The
-    /// choice reads the host's facts only (`unissued`), so it waits for no step in flight.
+    /// The prompt positions no step was issued for, then a verification of the MTP drafter's
+    /// proposals, or a decode without a drafter ([`layers::step::next_step`]).
     fn next(&self, request: &Request) -> Option<Forward> {
-        match (request.unissued(), &self.mtp) {
-            (0, Some(mtp)) => Some(Forward::new("verify", mtp.chain().drafts() as u32 + 1)),
-            (0, None) => Some(Forward::new("forward", 1)),
-            (left, _) => Some(Forward::new("forward", left)),
-        }
+        let drafts = self.mtp.as_ref().map(|mtp| mtp.chain().drafts());
+        Some(layers::step::next_step(request, drafts))
     }
 
     /// A step of the language model (prefill, decode, or speculative verification with embedded
@@ -496,10 +252,10 @@ impl Model for Qwen36 {
 
         // Every attention layer turns its queries and keys by the factors of the batch's
         // positions, over the leading channels of each head.
-        let (cos, sin) = self.rope(&positions)?;
+        let (cos, sin) = self.rope.forward(&positions)?;
         let normalized = self.decode(hidden, (&cos, &sin), batch.contexts)?;
 
-        let chosen = if batch.sampling.shape().len() == 2 && batch.sampling.width() == 0 {
+        let chosen = if layers::step::greedy(batch.sampling) {
             self.lm_head.greedy_argmax(&normalized, batch.logits)?
         } else {
             let logits = self.lm_head.forward(&normalized, batch.logits)?;
@@ -510,7 +266,7 @@ impl Model for Qwen36 {
             drop((cos, sin));
             return Ok(Outputs::tokens(chosen).hidden(normalized));
         };
-        let is_verify = batch.function() == "verify";
+        let is_verify = batch.function() == layers::step::VERIFY;
         let ids = batch.ids;
         let following = batch.following;
         let logits = batch.logits;
@@ -524,7 +280,12 @@ impl Model for Qwen36 {
             .as_mut()
             .ok_or_else(|| Error::new("MTP drafter enabled without lent `mtp` context"))?;
 
-        let drafter = Drafting { mtp, target: self };
+        let drafter = Drafting {
+            mtp,
+            embedding: &self.embed_tokens,
+            head: &self.lm_head,
+            rope: &self.rope,
+        };
         if is_verify {
             let (commit, committed) = mtp.chain().accept(&chosen, ids, parents, offsets, draws)?;
             drop(chosen);

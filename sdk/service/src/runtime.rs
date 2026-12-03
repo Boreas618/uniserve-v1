@@ -8,7 +8,7 @@
 //! one started outside a login session, falls back, as the specification directs, to a directory
 //! of the same capabilities with a warning: the session directory `/run/user/<uid>` when the
 //! system has one for the user, else `evoserve-<uid>` in the system's temporary directory, which
-//! the user alone owns and enters ([`fallback`]). Every process of the user without the variable
+//! the user alone owns and enters (`fallback`). Every process of the user without the variable
 //! finds the same directory, so its services and their clients meet there.
 //!
 //! A deployment's storage on a node, which its daemon serves, keeps its files beside its socket
@@ -43,12 +43,12 @@ pub struct RuntimeDirectory(PathBuf);
 
 impl RuntimeDirectory {
     /// The calling user's: `evoserve` inside the directory `XDG_RUNTIME_DIR` names, or, when it
-    /// names no absolute directory, inside the user's fallback runtime directory ([`fallback`]),
+    /// names no absolute directory, inside the user's fallback runtime directory (`fallback`),
     /// with a warning.
     ///
     /// # Errors
     ///
-    /// What [`fallback`] and [`RuntimeDirectory::within`] fail with.
+    /// What `fallback` and [`RuntimeDirectory::within`] fail with.
     pub fn of_user() -> io::Result<Self> {
         let named = std::env::var_os(XDG_RUNTIME_DIR)
             .map(PathBuf::from)

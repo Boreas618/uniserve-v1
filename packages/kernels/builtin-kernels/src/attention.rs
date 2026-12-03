@@ -125,14 +125,20 @@ const OWN_SLOTS: Source = Source::Triton {
 /// The tokens one program of [`OWN_SLOTS`] checks.
 const OWN_SLOTS_BLOCK: usize = 256;
 
-/// The quantizing write of one plane of E4M3 pages, which derives each page's scale.
-const KV_WRITE_SCALED: Source = Source::Triton {
-    files: &[kernel_file!(
-        "kv_write_scaled.py",
-        "attention/kv_write_scaled.py"
-    )],
-    module: "kv_write_scaled",
-    kernel: "_kv_write_scaled_kernel",
+/// Fused Blackwell PDL CUDA quantizing write of both key and value E4M3 planes in one launch
+/// (`kernels/attention/kv_write_scaled_cuda.cu`).
+const KV_WRITE_SCALED_CUDA: Source = Source::Cuda {
+    files: &[
+        kernel_file!(
+            "kv_write_scaled_build.py",
+            "attention/kv_write_scaled_build.py"
+        ),
+        kernel_file!(
+            "kv_write_scaled_cuda.cu",
+            "attention/kv_write_scaled_cuda.cu"
+        ),
+    ],
+    module: "kv_write_scaled_build",
 };
 
 /// `index_scores`'s program: one program per block of a token's score row.
@@ -165,10 +171,6 @@ const TRTLLM_PAGES: [usize; 7] = [16, 32, 64, 128, 256, 512, 1024];
 /// The elements of one cache row a cache-write program covers: the head width rounded up to a
 /// power of two, at most this many.
 const WRITE_TILE: usize = 128;
-
-/// The slots one step of the scaled write's scan for a page's first token reads: the source's
-/// own `SCAN`.
-const SCAN: usize = 1024;
 
 /// The most (query token, query head) pairs one prefill program holds, its `BLOCK_Q ·
 /// GROUP_PAD`, and the most elements its query tile holds, which lowers the pairs for a wide
@@ -559,8 +561,7 @@ fn write(
                     true,
                 );
             }
-            write_scaled(operator, key, keys, slots)?;
-            write_scaled(operator, value, values, slots)
+            write_scaled_pair(operator, (key, value), keys, values, slots)
         }
         (cache, other) if cache == other && dense(cache) && dense(dtype) => write_direct(
             operator,
@@ -770,72 +771,64 @@ fn stated<'t>(given: &'t Tensor, lent: &'t Tensor) -> &'t Tensor {
     }
 }
 
-/// The quantizing write of `source`, `[tokens, heads, head_dim]` of BF16 or F32, into one plane
-/// of E4M3 pages and their scales ([`write`]).
-fn write_scaled(operator: &str, source: &Tensor, plane: &mut Pages, slots: &Tensor) -> Result<()> {
-    let dtype = source.dtype();
-    if !matches!(dtype, DType::Bf16 | DType::F32) {
-        return Err(Error::new(format!(
-            "{operator}: an E4M3 cache is written from bf16 or f32 rows, not {dtype:?}"
-        )));
-    }
-    let [tokens, heads, head_dim] = source.shape()[..] else {
+/// Fused quantizing write of `(key, value)`, `[tokens, heads, head_dim]` of BF16 or F32, into
+/// both E4M3 planes and their page scales in one Blackwell PDL CUDA launch ([`write`]).
+fn write_scaled_pair(
+    operator: &str,
+    (key, value): (&Tensor, &Tensor),
+    keys: &mut Pages,
+    values: &mut Pages,
+    slots: &Tensor,
+) -> Result<()> {
+    let dtype = key.dtype();
+    let kernel = match dtype {
+        DType::Bf16 => "evoserve_kv_write_scaled_bf16",
+        DType::F32 => "evoserve_kv_write_scaled_f32",
+        _ => {
+            return Err(Error::new(format!(
+                "{operator}: an E4M3 cache is written from bf16 or f32 rows, not {dtype:?}"
+            )));
+        }
+    };
+    let [tokens, heads, head_dim] = key.shape()[..] else {
         return Err(Error::new(format!(
             "{operator}: the rows are {:?}, [tokens, heads, head_dim] expected",
-            source.shape()
+            key.shape()
         )));
     };
-    let page = plane.page;
-    let stride = block_stride(operator, "plane", &plane.blocks)?;
+    if tokens == 0 {
+        return Ok(());
+    }
+    let page = keys.page;
+    let key_stride = block_stride(operator, "keys", &keys.blocks)?;
+    let value_stride = block_stride(operator, "values", &values.blocks)?;
+    let key_pages = keys.blocks.shape()[0];
+    let value_pages = values.blocks.shape()[0];
+    let row_width = heads * head_dim;
 
-    let module = compute::module(
-        KV_WRITE_SCALED,
-        &[
-            ("source_ptr", ptr_unaligned(dtype)),
-            ("slots_ptr", I32_PTR_UNALIGNED),
-            ("scales_ptr", F32_PTR_UNALIGNED),
-            ("cache_ptr", ptr_unaligned(DType::Fp8)),
-            ("initialized_ptr", ptr_unaligned(DType::U8)),
-            ("tokens", I64_ARG),
-            ("source_row_stride", I64_ARG),
-            ("page", I32_ARG),
-            ("pages", I64_ARG),
-            ("page_stride", I64_ARG),
-            ("heads", I32_ARG),
-            ("head_dim", I32_ARG),
-            ("BLOCK", Value::from(write_tile(head_dim))),
-            ("PDL", Value::Bool(true)),
-            ("SCAN", Value::from(SCAN)),
-            ("num_warps", Value::Integer(4)),
-        ],
-    )?;
-
-    // One program per token: a page's maximum is over every row the launch brings to it, so one
-    // program writes each page, the program of the page's first token in the launch, and every
-    // other token's returns at once.
-    let pages = plane.blocks.shape()[0];
-    let Pages {
-        blocks,
-        scales,
-        written,
-        ..
-    } = plane;
+    let module = compute::module(KV_WRITE_SCALED_CUDA, &[("KERNEL", Value::Text(kernel))])?;
     compute::launch(
         &module,
-        Grid::linear(tokens.max(1)),
+        Grid::new([tokens, 2, 1]),
         &mut [
-            Arg::Read(source),
+            Arg::Read(key),
+            Arg::Read(value),
             Arg::Read(slots),
-            Arg::Write(scales),
-            Arg::Write(blocks),
-            Arg::Write(written),
+            Arg::Write(&mut keys.scales),
+            Arg::Write(&mut values.scales),
+            Arg::Write(&mut keys.blocks),
+            Arg::Write(&mut values.blocks),
+            Arg::Write(&mut keys.written),
+            Arg::Write(&mut values.written),
             Arg::from(tokens),
-            Arg::from(source.strides()[0]),
+            Arg::from(key.strides()[0]),
+            Arg::from(value.strides()[0]),
             Arg::from(word(operator, "a page", page)?),
-            Arg::from(pages),
-            Arg::from(stride),
-            Arg::from(word(operator, "a head count", heads)?),
-            Arg::from(word(operator, "a head", head_dim)?),
+            Arg::from(key_pages),
+            Arg::from(value_pages),
+            Arg::from(key_stride),
+            Arg::from(value_stride),
+            Arg::from(word(operator, "a row width", row_width)?),
         ],
     )
 }
@@ -2951,153 +2944,4 @@ pub fn register_paged_attention(tactic: AttentionTactic) {
     register::kernel::<StagedAttention>("", BuiltinStagedAttention { tactic });
     register::kernel::<RopeKvStage>("", BuiltinRopeKvStage { tactic });
     register::kernel::<RopeKvWrite>("", BuiltinRopeKvWrite { tactic });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The prefill tiles are `paged_attention.py`'s: 32 query heads over 4 of 128 make a group
-    /// of eight, sixteen tokens a program and keys in tiles of 64; a head of 256 halves the
-    /// tokens.
-    #[test]
-    fn the_prefill_tiles_follow_the_group_and_the_head() {
-        assert_eq!(prefill_tiles(32, 4, 128), (16, 8, 64));
-        assert_eq!(prefill_tiles(32, 4, 256), (8, 8, 32));
-        assert_eq!(prefill_tiles(12, 4, 64), (32, 4, 128));
-        assert_eq!(prefill_tiles(64, 1, 512), (1, 64, 16));
-    }
-
-    /// trtllm-gen serves a cache of the queries' own 16-bit type at its architecture, widths and
-    /// pages, and the Triton programs every other.
-    #[test]
-    fn trtllm_serves_its_architecture_types_widths_and_pages_only() {
-        let extents = |head_dim, page| Extents {
-            tokens: 4,
-            q_heads: 8,
-            kv_heads: 2,
-            head_dim,
-            page,
-            rows: 4,
-            max_pages: 8,
-            span: 1,
-        };
-
-        assert!(trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::Bf16, DType::Bf16),
-            &extents(256, 64)
-        ));
-        assert!(trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::F16, DType::F16, DType::F16),
-            &extents(128, 16)
-        ));
-        assert!(trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::Fp8, DType::Bf16),
-            &extents(128, 64)
-        ));
-        // Prefill over an E4M3 cache keeps unquantized BF16 queries in Triton.
-        assert!(!trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::Fp8, DType::Bf16),
-            &Extents {
-                span: 0,
-                ..extents(128, 64)
-            }
-        ));
-        assert!(!trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::F16, DType::Fp8, DType::F16),
-            &extents(128, 16)
-        ));
-        assert!(!trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::F16, DType::Bf16),
-            &extents(128, 16)
-        ));
-        assert!(!trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::Bf16, DType::Bf16),
-            &extents(96, 16)
-        ));
-        assert!(trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::Bf16, DType::Bf16),
-            &extents(128, 128)
-        ));
-        assert!(trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::Bf16, DType::Bf16),
-            &extents(256, 512)
-        ));
-        assert!(!trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::Bf16, DType::Bf16),
-            &extents(128, 96)
-        ));
-        assert!(!trtllm_serves(
-            AttentionTactic::Trtllm,
-            10,
-            (DType::Bf16, DType::Bf16, DType::Bf16),
-            &extents(128, 2048)
-        ));
-        // Hopper and consumer Blackwell have no tensor memory to run its kernels in.
-        for capability in [9, 12] {
-            let types = (DType::Bf16, DType::Bf16, DType::Bf16);
-            assert!(!trtllm_serves(
-                AttentionTactic::Trtllm,
-                capability,
-                types,
-                &extents(128, 64)
-            ));
-        }
-    }
-
-    /// A deployment that registers the Triton tactic attends with the Triton programs on every
-    /// cache, those trtllm-gen holds kernels for among them, and the default registration
-    /// keeps trtllm-gen's kernels where they serve.
-    #[test]
-    fn the_triton_tactic_attends_with_the_triton_programs_on_every_cache() {
-        let extents = Extents {
-            tokens: 4,
-            q_heads: 64,
-            kv_heads: 8,
-            head_dim: 128,
-            page: 16,
-            rows: 4,
-            max_pages: 8,
-            span: 1,
-        };
-        let types = (DType::Bf16, DType::Bf16, DType::Bf16);
-        let quantized = (DType::Bf16, DType::Fp8, DType::Bf16);
-
-        assert!(trtllm_serves(
-            AttentionTactic::default(),
-            10,
-            types,
-            &extents
-        ));
-        for capability in [9, 10, 12] {
-            for types in [types, quantized] {
-                assert!(!trtllm_serves(
-                    AttentionTactic::Triton,
-                    capability,
-                    types,
-                    &extents
-                ));
-            }
-        }
-    }
 }

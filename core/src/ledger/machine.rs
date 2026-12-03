@@ -2,7 +2,7 @@
 //! outputs (effect tokens) that leave them.
 //!
 //! The state is Atmosphere's flat layout: one table from resource to its authoritative
-//! [`Record`], one table of [`Fragment`]s named by `(generation, resource)`, the loans, the quotas
+//! [`Auth`], one table of [`Fragment`]s named by `(generation, resource)`, the loans, the quotas
 //! and the mount points' covered implementations. [`Ledger::model`] is their specification view,
 //! and every `take` is proved to keep [`inv`] and to perform exactly the step of [`step`].
 
@@ -12,28 +12,40 @@ use vstd::resource::algebra::ResourceAlgebra;
 
 use super::algebra::*;
 use super::model::*;
+// The abstract state is named as vstd names one (`View`): the struct is named explicitly, and
+// vstd's `View` trait stays in scope for `@`.
+#[cfg(verus_keep_ghost)]
+use super::model::View;
 use crate::collections::{DenseMap, FifoQueue};
 use crate::decision::{Brand, Candidates, Pick};
 use crate::machine::Machine;
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::View as _;
+
+mod inputs;
+mod lemmas;
+
+// The parts hold proofs and specifications, which are erased outside Verus.
+#[cfg(verus_keep_ghost)]
+use lemmas::*;
 
 verus! {
 
-// NAME-PENDING: Refusal
 /// Why the ledger refused an input. A refused input changes nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
+pub enum Error {
     UnknownQuota(QuotaId),
-    UnknownResource(ResourceId),
-    ResourceExists(ResourceId),
+    UnknownResource(ObjectId),
+    ResourceExists(ObjectId),
     /// A draw of nothing, or past the quota's limit.
     QuotaExceeded(QuotaId),
     /// The core does not hold the whole the operation needs: something of the resource is lent
     /// out, it is published, or it covers implementations.
-    NotWhole(ResourceId),
+    NotWhole(ObjectId),
     /// The resource cannot be lent as asked (Rule 2).
-    NotLendable(ResourceId),
+    NotLendable(ObjectId),
     /// A resource named twice in one loan, or a candidate picked twice.
-    Duplicate(ResourceId),
+    Duplicate(ObjectId),
     /// A loan of shares of two mount points.
     TwoMountPoints,
     /// A loan of nothing.
@@ -43,66 +55,66 @@ pub enum Refusal {
     /// No live loan has this generation: it was never made, or it has ended.
     UnknownLoan(Generation),
     /// The loan holds no fragment of the resource, or not the right to rearrange it.
-    NotHeld(Generation, ResourceId),
+    NotHeld(Generation, ObjectId),
     /// The fragment does not permit the action, or another holder holds it.
-    NotPermitted(Generation, ResourceId),
+    NotPermitted(Generation, ObjectId),
     /// The loan's term does not end, or is not reported, this way.
     WrongTerm(Generation),
     /// The content is not what the operation needs: written to commit, named to publish, shared
     /// to reclaim, an implementation to unmount.
-    WrongContent(ResourceId),
+    WrongContent(ObjectId),
     /// The resource is a mount point where one is not accepted, or is not one where one is needed.
-    WrongKind(ResourceId),
+    WrongKind(ObjectId),
 }
 
 /// Everything that reaches the ledger.
 ///
 /// The core's own operations (draw, free, lend, commit, publish, reclaim, mount, unmount) are
 /// plain values. Every response to a loan is made only by consuming or reading the token it
-/// answers: the borrower's [`Loan`] ([`Loan::returned`], [`Loan::rearranged`], [`Loan::act`]),
-/// the lender's [`Watch`] over the borrower ([`Watch::exited`], [`Watch::expired`],
-/// [`Watch::timed_out`]) or a [`Fence`] ([`Fence::revoked`]). Its payload's fields are private
-/// and it has no public constructor, so evidence of a borrower's end is a value only the lender's
-/// side constructs, and only from what proves the end.
+/// answers: the borrower's [`Loan`] ([`Loan::returned`], [`Loan::rearranged`],
+/// [`Loan::authorize`]), the lender's [`Reaper`] over the borrower ([`Reaper::exited`],
+/// [`Reaper::expired`], [`Reaper::suspected`]) or a [`Revocation`] ([`Revocation::revoked`]). Its
+/// payload's fields are private and it has no public constructor, so evidence of a borrower's end
+/// is a value only the lender's side constructs, and only from what proves the end.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Input {
     /// Creates `resource` by drawing `amount` units from `quota` (Rule 1).
-    Draw { quota: QuotaId, resource: ResourceId, kind: Kind, amount: u64 },
+    Draw { quota: QuotaId, resource: ObjectId, kind: ObjectType, amount: u64 },
     /// Destroys `resource`, returning its units to its quota (Rule 1).
-    Free { resource: ResourceId },
+    Free { resource: ObjectId },
     /// Lends `items` to `holder` until `term` ends, each share with `share` units.
-    Lend { holder: Holder, term: Term, share: u64, items: Vec<(ResourceId, Access)> },
+    Lend { holder: Holder, term: Term, share: u64, items: Vec<(ObjectId, Access)> },
     /// Private writes become readable content named `name`.
-    Commit { resource: ResourceId, name: u64 },
+    Commit { resource: ObjectId, name: u64 },
     /// The whole becomes every share of its named content.
-    Publish { resource: ResourceId },
+    Publish { resource: ObjectId },
     /// Every share has returned: the core recovers the whole.
-    Reclaim { resource: ResourceId },
+    Reclaim { resource: ObjectId },
     /// Mounts `implementation` at `point`, covering the one mounted there.
-    Mount { point: ResourceId, implementation: u64 },
+    Mount { point: ObjectId, implementation: u64 },
     /// Unmounts the implementation at `point`, revealing the one it covered.
-    Unmount { point: ResourceId },
-    /// A holder asks to act through a fragment it holds; from [`Loan::act`].
+    Unmount { point: ObjectId },
+    /// A holder asks to act through a fragment it holds; from [`Loan::authorize`].
     Act(Action),
     /// A loan's borrower returns every fragment; from [`Loan::returned`].
     Return(Return),
     /// A decision's answer; from [`Loan::rearranged`].
     Rearrange(Rearrangement),
-    /// Evidence that a loan's borrower ended without returning; from [`Watch::exited`] or
-    /// [`Fence::revoked`]. The loan ends: its shares and rights return, and every whole it held
-    /// returns with its content undefined.
+    /// Evidence that a loan's borrower ended without returning; from [`Reaper::exited`] or
+    /// [`Revocation::revoked`]. The loan ends: its shares and rights return, and every whole it
+    /// held returns with its content undefined.
     End(Evidence),
-    /// A plugin call ended without an answer; from [`Watch::expired`]. The loan ends as on
+    /// A plugin call ended without an answer; from [`Reaper::expired`]. The loan ends as on
     /// evidence, and the mount point of a decision falls back.
     Expire(Expiry),
-    /// A loan's borrower passed its time bound; from [`Watch::timed_out`]. It is a report, not
+    /// A loan's borrower passed its time bound; from [`Reaper::suspected`]. It is a report, not
     /// evidence (Rule 3): the loan stays, and the ledger asks for the borrower to be fenced.
     TimedOut(Timeout),
 }
 
 /// Evidence that a borrower ended: the exit status of the local process that held the loan, or
-/// confirmation that a fenced borrower's access was revoked; only [`Watch::exited`] and
-/// [`Fence::revoked`] make one.
+/// confirmation that a fenced borrower's access was revoked; only [`Reaper::exited`] and
+/// [`Revocation::revoked`] make one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Evidence {
     generation: Generation,
@@ -110,26 +122,25 @@ pub struct Evidence {
     status: Option<i32>,
 }
 
-// NAME-PENDING: Expiry
-/// The end of a plugin call that gave no answer; only [`Watch::expired`] makes one.
+/// The end of a plugin call that gave no answer; only [`Reaper::expired`] makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Expiry {
     generation: Generation,
 }
 
-/// A report that a borrower passed its time bound; only [`Watch::timed_out`] makes one.
+/// A report that a borrower passed its time bound; only [`Reaper::suspected`] makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timeout {
     generation: Generation,
 }
 
-/// An action a holder asks to take through a fragment (Definition 3); only [`Loan::act`] makes
-/// one.
+/// An action a holder asks to take through a fragment (Definition 3); only [`Loan::authorize`]
+/// makes one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Action {
     holder: Holder,
     generation: Generation,
-    resource: ResourceId,
+    resource: ObjectId,
     access: Access,
 }
 
@@ -144,15 +155,15 @@ pub struct Return {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rearrangement {
     generation: Generation,
-    picks: Vec<(ResourceId, ResourceId)>,
+    picks: Vec<(ObjectId, ObjectId)>,
 }
 
 /// Everything the ledger asks a backend to do, and what it records.
 ///
-/// A [`Loan`], a [`Watch`] and a [`Fence`] are values only the ledger constructs (private fields,
-/// no public constructor) and are not `Clone`: a borrower acts only under a loan it was handed and
-/// answers it only by consuming it, and the lender's side reports a borrower's end only by
-/// consuming the watch or fence of that loan. The records (`Allowed`, `Mounted`, `Refused`)
+/// A [`Loan`], a [`Reaper`] and a [`Revocation`] are values only the ledger constructs (private
+/// fields, no public constructor) and are not `Clone`: a borrower acts only under a loan it was
+/// handed and answers it only by consuming it, and the lender's side reports a borrower's end only
+/// by consuming the watch or fence of that loan. The records (`Allowed`, `Mounted`, `Refused`)
 /// permit nothing.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Output {
@@ -161,15 +172,15 @@ pub enum Output {
     /// The lender's watch over the borrower of a loan whose term is not a mount: to whoever
     /// observes the borrower's end (the runtime that runs a call, the supervisor of a backend
     /// process, the transfer backend of a remote host).
-    Watch(Watch),
-    /// Fence the borrower of a loan that timed out, so its late writes have no effect.
-    Fence(Fence),
+    Reaper(Reaper),
+    /// Revocation the borrower of a loan that timed out, so its late writes have no effect.
+    Revocation(Revocation),
     /// The action may be taken: the actor holds a fragment that permits it.
     Allowed(Action),
     /// The implementation now mounted at `point`, if any.
-    Mounted { point: ResourceId, implementation: Option<u64> },
+    Mounted { point: ObjectId, implementation: Option<u64> },
     /// The input was refused and changed nothing.
-    Refused(Refusal),
+    Refused(Error),
 }
 
 /// A loan: the fragments lent to one holder until one term ends.
@@ -178,23 +189,21 @@ pub struct Loan {
     generation: Generation,
     holder: Holder,
     term: Term,
-    items: Vec<(ResourceId, Access)>,
+    items: Vec<(ObjectId, Access)>,
 }
 
-// NAME-PENDING: Watch
 /// The lender's watch over a loan's borrower: the only way to report the borrower's end without
 /// its return.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Watch {
+pub struct Reaper {
     generation: Generation,
     term: Term,
 }
 
-// NAME-PENDING: Fence
 /// A request to fence a loan's borrower: revoke its access (a remote host's memory registration,
 /// a local process), after which its late writes have no effect.
 #[derive(Debug, PartialEq, Eq)]
-pub struct Fence {
+pub struct Revocation {
     generation: Generation,
 }
 
@@ -220,15 +229,15 @@ impl Timeout {
     }
 }
 
-impl Watch {
-    pub closed spec fn spec_new(generation: Generation, term: Term) -> Watch {
-        Watch { generation, term }
+impl Reaper {
+    pub closed spec fn spec_new(generation: Generation, term: Term) -> Reaper {
+        Reaper { generation, term }
     }
 }
 
-impl Fence {
-    pub closed spec fn spec_new(generation: Generation) -> Fence {
-        Fence { generation }
+impl Revocation {
+    pub closed spec fn spec_new(generation: Generation) -> Revocation {
+        Revocation { generation }
     }
 }
 
@@ -241,7 +250,7 @@ impl Action {
         self.generation
     }
 
-    pub closed spec fn spec_resource(&self) -> ResourceId {
+    pub closed spec fn spec_resource(&self) -> ObjectId {
         self.resource
     }
 
@@ -261,7 +270,7 @@ impl Rearrangement {
         self.generation
     }
 
-    pub closed spec fn spec_picks(&self) -> Seq<(ResourceId, ResourceId)> {
+    pub closed spec fn spec_picks(&self) -> Seq<(ObjectId, ObjectId)> {
         self.picks@
     }
 }
@@ -271,7 +280,7 @@ impl Loan {
         generation: Generation,
         holder: Holder,
         term: Term,
-        items: Vec<(ResourceId, Access)>,
+        items: Vec<(ObjectId, Access)>,
     ) -> Loan {
         Loan { generation, holder, term, items }
     }
@@ -282,23 +291,23 @@ impl Loan {
 struct Lending {
     holder: Holder,
     term: Term,
-    resources: Vec<ResourceId>,
-    mount: Option<ResourceId>,
+    resources: Vec<ObjectId>,
+    mount: Option<ObjectId>,
 }
 
 impl Lending {
-    closed spec fn view(&self) -> LoanView {
-        LoanView { holder: self.holder, term: self.term, resources: self.resources@, mount: self.mount }
+    closed spec fn view(&self) -> LeaseView {
+        LeaseView { holder: self.holder, term: self.term, resources: self.resources@, mount: self.mount }
     }
 }
 
 /// The ledger: the authoritative record of every resource and of every fragment lent out of it.
 pub struct Ledger {
-    resources: DenseMap<ResourceId, Record>,
-    fragments: DenseMap<(Generation, ResourceId), Fragment>,
+    resources: DenseMap<ObjectId, Auth>,
+    fragments: DenseMap<(Generation, ObjectId), Fragment>,
     loans: DenseMap<Generation, Lending>,
     quotas: DenseMap<QuotaId, Quota>,
-    covered: DenseMap<(ResourceId, u64), u64>,
+    covered: DenseMap<(ObjectId, u64), u64>,
     next: Generation,
     outputs: FifoQueue<Output>,
     refusals: u64,
@@ -306,8 +315,8 @@ pub struct Ledger {
 
 impl Ledger {
     /// The specification view of the tables.
-    pub closed spec fn model(&self) -> Model {
-        Model {
+    pub closed spec fn model(&self) -> View {
+        View {
             resources: self.resources.map_view(),
             fragments: self.fragments.map_view(),
             loans: self.loans.map_view().map_values(|l: Lending| l.view()),
@@ -346,7 +355,7 @@ pub open spec fn refused(pre: Ledger, post: Ledger) -> bool {
 }
 
 /// The implementation a mount point's record names, if one is mounted.
-pub open spec fn implementation_of(rec: Record) -> Option<u64> {
+pub open spec fn implementation_of(rec: Auth) -> Option<u64> {
     if rec.content is Frac && value_of(rec.content) is Named {
         Some(value_of(rec.content)->Named_0)
     } else {
@@ -356,27 +365,27 @@ pub open spec fn implementation_of(rec: Record) -> Option<u64> {
 
 /// Ending loan `g` makes its mount point fall back.
 pub open spec fn falls_back(
-    m: Model,
+    m: View,
     g: Generation,
     fault: bool,
-    picks: Map<ResourceId, ResourceId>,
+    picks: Map<ObjectId, ObjectId>,
     expire: bool,
 ) -> bool {
     let mid = close(end_all(m, g, fault, picks), g);
     match m.loans[g].mount {
         None => false,
         Some(p) => (mid.resources[p].faulty || expire) && mid.resources[p].lent
-            == Element::<Content>::Unit,
+            == Carrier::<Value>::Unit,
     }
 }
 
 /// The outputs after ending loan `g`: the implementation revealed, if its mount point fell back.
 pub open spec fn ended_outputs(
-    m: Model,
+    m: View,
     out: Seq<Output>,
     g: Generation,
     fault: bool,
-    picks: Map<ResourceId, ResourceId>,
+    picks: Map<ObjectId, ObjectId>,
     expire: bool,
 ) -> Seq<Output> {
     if falls_back(m, g, fault, picks, expire) {
@@ -398,7 +407,7 @@ pub open spec fn ends(
     post: Ledger,
     g: Generation,
     fault: bool,
-    picks: Map<ResourceId, ResourceId>,
+    picks: Map<ObjectId, ObjectId>,
     expire: bool,
 ) -> bool {
     &&& post.model() == ended(pre.model(), g, fault, picks, expire)
@@ -414,10 +423,10 @@ pub open spec fn ends(
 
 /// The holder may act with `access` on `resource` through loan `g`.
 pub open spec fn allowed(
-    m: Model,
+    m: View,
     holder: Holder,
     g: Generation,
-    resource: ResourceId,
+    resource: ObjectId,
     access: Access,
 ) -> bool {
     &&& m.fragments.contains_key((g, resource))
@@ -432,13 +441,13 @@ pub open spec fn lend_outputs(
     g: Generation,
     holder: Holder,
     term: Term,
-    items: Vec<(ResourceId, Access)>,
+    items: Vec<(ObjectId, Access)>,
 ) -> Seq<Output> {
     let lent = out.push(Output::Lent(Loan::spec_new(g, holder, term, items)));
     if term == Term::Mount {
         lent
     } else {
-        lent.push(Output::Watch(Watch::spec_new(g, term)))
+        lent.push(Output::Reaper(Reaper::spec_new(g, term)))
     }
 }
 
@@ -481,7 +490,7 @@ pub open spec fn step(pre: Ledger, post: Ledger, input: Input) -> bool {
             refused(pre, post)
         },
         Input::Commit { resource, name } => if can_commit(m, resource) {
-            n == set_content(m, resource, Element::Excl(Content::Named(name))) && out2 == out
+            n == set_content(m, resource, Carrier::Excl(Value::Named(name))) && out2 == out
         } else {
             refused(pre, post)
         },
@@ -489,13 +498,13 @@ pub open spec fn step(pre: Ledger, post: Ledger, input: Input) -> bool {
             n == set_content(
                 m,
                 resource,
-                Element::Frac(WHOLE, value_of(m.resources[resource].content)),
+                Carrier::Frac(WHOLE, value_of(m.resources[resource].content)),
             ) && out2 == out
         } else {
             refused(pre, post)
         },
         Input::Reclaim { resource } => if can_reclaim(m, resource) {
-            n == set_content(m, resource, Element::Excl(value_of(m.resources[resource].content)))
+            n == set_content(m, resource, Carrier::Excl(value_of(m.resources[resource].content)))
                 && out2 == out
         } else {
             refused(pre, post)
@@ -562,7 +571,7 @@ pub open spec fn step(pre: Ledger, post: Ledger, input: Input) -> bool {
             let g = t.spec_generation();
             if m.loans.contains_key(g) && (m.loans[g].term == Term::Completion || m.loans[g].term
                 == Term::CrossHost) {
-                n == m && out2 == out.push(Output::Fence(Fence::spec_new(g)))
+                n == m && out2 == out.push(Output::Revocation(Revocation::spec_new(g)))
             } else {
                 refused(pre, post)
             }
@@ -574,22 +583,22 @@ pub open spec fn step(pre: Ledger, post: Ledger, input: Input) -> bool {
 // Executable pieces of the transitions
 // ---------------------------------------------------------------------------
 
-fn is_mount_point(kind: Kind) -> (res: bool)
+fn is_mount_point(kind: ObjectType) -> (res: bool)
     ensures
-        res == (kind == Kind::MountPoint),
+        res == (kind == ObjectType::MountPoint),
 {
     match kind {
-        Kind::MountPoint => true,
+        ObjectType::MountPoint => true,
         _ => false,
     }
 }
 
-fn is_unit(e: Element<Content>) -> (res: bool)
+fn is_unit(e: Carrier<Value>) -> (res: bool)
     ensures
-        res == (e == Element::<Content>::Unit),
+        res == (e == Carrier::<Value>::Unit),
 {
     match e {
-        Element::Unit => true,
+        Carrier::Unit => true,
         _ => false,
     }
 }
@@ -631,22 +640,22 @@ fn is_call(term: Term) -> (res: bool)
     }
 }
 
-fn record_lendable_exec(rec: &Record, access: Access, share: u64) -> (res: bool)
+fn record_lendable_exec(rec: &Auth, access: Access, share: u64) -> (res: bool)
     ensures
         res == record_lendable(*rec, access, share),
 {
     match access {
         Access::Whole => !is_mount_point(rec.kind) && is_unit(rec.lent) && match rec.content {
-            Element::Excl(_) => true,
+            Carrier::Excl(_) => true,
             _ => false,
         },
         Access::Share => {
             share > 0 && !rec.faulty && match rec.content {
-                Element::Frac(_, _) => true,
+                Carrier::Frac(_, _) => true,
                 _ => false,
             } && match rec.lent {
-                Element::Unit => true,
-                Element::Frac(s, _) => share <= WHOLE - s,
+                Carrier::Unit => true,
+                Carrier::Frac(s, _) => share <= WHOLE - s,
                 _ => false,
             }
         },
@@ -654,8 +663,8 @@ fn record_lendable_exec(rec: &Record, access: Access, share: u64) -> (res: bool)
     }
 }
 
-fn lent_element_exec(content: Element<Content>, access: Access, share: u64) -> (res: Element<
-    Content,
+fn lent_element_exec(content: Carrier<Value>, access: Access, share: u64) -> (res: Carrier<
+    Value,
 >)
     requires
         content is Excl || content is Frac,
@@ -665,89 +674,89 @@ fn lent_element_exec(content: Element<Content>, access: Access, share: u64) -> (
     match access {
         Access::Whole => content,
         Access::Share => match content {
-            Element::Excl(v) => Element::Frac(share, v),
-            Element::Frac(_, v) => Element::Frac(share, v),
-            _ => Element::Unit,
+            Carrier::Excl(v) => Carrier::Frac(share, v),
+            Carrier::Frac(_, v) => Carrier::Frac(share, v),
+            _ => Carrier::Unit,
         },
-        Access::Rearrange => Element::Unit,
+        Access::Rearrange => Carrier::Unit,
     }
 }
 
 /// The record after lending a fragment of it: `rec.lent` joined with the fragment's element.
-fn lend_record_exec(rec: Record, access: Access, share: u64, g: Generation) -> (res: Record)
+fn lend_record_exec(rec: Auth, access: Access, share: u64, g: Generation) -> (res: Auth)
     requires
         authoritative(rec.content),
-        fits(rec.lent, rec.content),
+        included(rec.lent, rec.content),
         record_lendable(rec, access, share),
     ensures
         res == lend_record(rec, access, share, g),
 {
     match access {
-        Access::Rearrange => Record { deciding: Some(g), ..rec },
-        Access::Whole => Record { lent: rec.content, ..rec },
+        Access::Rearrange => Auth { deciding: Some(g), ..rec },
+        Access::Whole => Auth { lent: rec.content, ..rec },
         Access::Share => {
             let v = match rec.content {
-                Element::Frac(_, v) => v,
-                _ => Content::Undefined,
+                Carrier::Frac(_, v) => v,
+                _ => Value::Undefined,
             };
             let lent = match rec.lent {
-                Element::Frac(s, _) => Element::Frac(share + s, v),
-                _ => Element::Frac(share, v),
+                Carrier::Frac(s, _) => Carrier::Frac(share + s, v),
+                _ => Carrier::Frac(share, v),
             };
-            Record { lent, ..rec }
+            Auth { lent, ..rec }
         },
     }
 }
 
-/// `l` without the returned element `e` ([`without`]).
-fn without_exec(l: Element<Content>, e: Element<Content>) -> (res: Element<Content>)
+/// `l` without the returned element `e` ([`frame`]).
+fn without_exec(l: Carrier<Value>, e: Carrier<Value>) -> (res: Carrier<Value>)
     ensures
-        res == without(l, e),
+        res == frame(l, e),
 {
     match (l, e) {
-        (_, Element::Unit) => l,
-        (Element::Frac(s, v), Element::Frac(q, _)) => {
+        (_, Carrier::Unit) => l,
+        (Carrier::Frac(s, v), Carrier::Frac(q, _)) => {
             if s <= q {
-                Element::Unit
+                Carrier::Unit
             } else {
-                Element::Frac(s - q, v)
+                Carrier::Frac(s - q, v)
             }
         },
-        _ => Element::Unit,
+        _ => Carrier::Unit,
     }
 }
 
 /// The record after its fragment `f` of an ending loan returns ([`end_record`]).
 fn end_record_exec(
-    rec: Record,
+    rec: Auth,
     f: Fragment,
     fault: bool,
-    picks: &DenseMap<ResourceId, ResourceId>,
-) -> (res: Record)
+    picks: &DenseMap<ObjectId, ObjectId>,
+) -> (res: Auth)
     requires
         picks.wf(),
     ensures
         res == end_record(rec, f, fault, picks.map_view()),
 {
     match f.access {
-        Access::Whole => Record {
+        Access::Whole => Auth {
             lent: without_exec(rec.lent, f.element),
-            content: Element::Excl(
+            content: Carrier::Excl(
                 if fault {
-                    Content::Undefined
+                    Value::Undefined
                 } else {
-                    Content::Written
+                    Value::Written
                 },
             ),
             ..rec
         },
-        Access::Share => Record { lent: without_exec(rec.lent, f.element), ..rec },
+        Access::Share => Auth { lent: without_exec(rec.lent, f.element), ..rec },
         Access::Rearrange => {
             let assignment = match picks.get(&f.resource) {
                 Some(t) => Some(*t),
                 None => rec.assignment,
             };
-            Record { deciding: None, assignment, ..rec }
+            Auth { deciding: None, assignment, ..rec }
         },
     }
 }
@@ -797,14 +806,14 @@ impl Ledger {
                 q,
             ) by {
                 assert(draws(m.resources, q) =~= Map::empty());
-                lemma_combine_empty::<ResourceId, Element<()>>();
+                lemma_combine_empty::<ObjectId, Carrier<()>>();
             }
         }
         res
     }
 
     /// Refuses the input being taken: one refusal output, nothing else changes.
-    fn refuse(&mut self, why: Refusal)
+    fn refuse(&mut self, why: Error)
         requires
             old(self).wf(),
         ensures
@@ -820,7 +829,7 @@ impl Ledger {
         }
     }
 
-    fn record_of(&self, r: ResourceId) -> (res: Option<Record>)
+    fn record_of(&self, r: ObjectId) -> (res: Option<Auth>)
         requires
             self.wf(),
         ensures
@@ -845,7 +854,7 @@ impl Ledger {
         }
     }
 
-    fn take_draw(&mut self, quota: QuotaId, resource: ResourceId, kind: Kind, amount: u64)
+    fn take_draw(&mut self, quota: QuotaId, resource: ObjectId, kind: ObjectType, amount: u64)
         requires
             old(self).wf(),
             inv(old(self).model()),
@@ -857,30 +866,30 @@ impl Ledger {
         let q = match self.quotas.get(&quota) {
             Some(q) => *q,
             None => {
-                self.refuse(Refusal::UnknownQuota(quota));
+                self.refuse(Error::UnknownQuota(quota));
                 return ;
             },
         };
         if self.resources.contains_key(&resource) {
-            self.refuse(Refusal::ResourceExists(resource));
+            self.refuse(Error::ResourceExists(resource));
             return ;
         }
         proof {
             assert(quota_valid(self.model(), quota));
         }
         if amount == 0 || amount > q.limit - q.drawn {
-            self.refuse(Refusal::QuotaExceeded(quota));
+            self.refuse(Error::QuotaExceeded(quota));
             return ;
         }
         let ghost pre = self.model();
         self.resources.insert(
             resource,
-            Record {
+            Auth {
                 kind,
                 quota,
                 amount,
-                content: Element::Excl(Content::Undefined),
-                lent: Element::Unit,
+                content: Carrier::Excl(Value::Undefined),
+                lent: Carrier::Unit,
                 assignment: None,
                 deciding: None,
                 depth: 0,
@@ -894,7 +903,7 @@ impl Ledger {
         }
     }
 
-    fn take_free(&mut self, resource: ResourceId)
+    fn take_free(&mut self, resource: ObjectId)
         requires
             old(self).wf(),
             inv(old(self).model()),
@@ -906,16 +915,16 @@ impl Ledger {
         let rec = match self.record_of(resource) {
             Some(rec) => rec,
             None => {
-                self.refuse(Refusal::UnknownResource(resource));
+                self.refuse(Error::UnknownResource(resource));
                 return ;
             },
         };
         let excl = match rec.content {
-            Element::Excl(_) => true,
+            Carrier::Excl(_) => true,
             _ => false,
         };
         if !is_unit(rec.lent) || rec.deciding.is_some() || !excl || rec.depth != 0 {
-            self.refuse(Refusal::NotWhole(resource));
+            self.refuse(Error::NotWhole(resource));
             return ;
         }
         let ghost pre = self.model();
@@ -937,7 +946,7 @@ impl Ledger {
     }
 
     /// Checks a loan's items before anything changes: `None` exactly when the ledger accepts them.
-    fn check_lend(&self, share: u64, items: &Vec<(ResourceId, Access)>) -> (res: Option<Refusal>)
+    fn check_lend(&self, share: u64, items: &Vec<(ObjectId, Access)>) -> (res: Option<Error>)
         requires
             self.wf(),
             inv(self.model()),
@@ -946,12 +955,12 @@ impl Ledger {
     {
         let ghost m = self.model();
         if self.next == u64::MAX {
-            return Some(Refusal::Exhausted);
+            return Some(Error::Exhausted);
         }
         if items.len() == 0 {
-            return Some(Refusal::EmptyLoan);
+            return Some(Error::EmptyLoan);
         }
-        let mut seen: DenseMap<ResourceId, ()> = DenseMap::new();
+        let mut seen: DenseMap<ObjectId, ()> = DenseMap::new();
         let mut mounts: u64 = 0;
         let mut i: usize = 0;
         while i < items.len()
@@ -963,7 +972,7 @@ impl Ledger {
                 items@.len() > 0,
                 0 <= i <= items.len(),
                 seen.wf(),
-                forall|x: ResourceId| #[trigger]
+                forall|x: ObjectId| #[trigger]
                     seen.map_view().contains_key(x) <==> item_resources(
                         items@.take(i as int),
                     ).contains(x),
@@ -989,23 +998,23 @@ impl Ledger {
                     let k = choose|k: int| 0 <= k < before.len() && before[k] == r;
                     assert(item_resources(items@)[k] == r);
                 }
-                return Some(Refusal::Duplicate(r));
+                return Some(Error::Duplicate(r));
             }
             let rec = match self.record_of(r) {
                 Some(rec) => rec,
                 None => {
-                    return Some(Refusal::UnknownResource(r));
+                    return Some(Error::UnknownResource(r));
                 },
             };
             if !record_lendable_exec(&rec, item.1, share) {
-                return Some(Refusal::NotLendable(r));
+                return Some(Error::NotLendable(r));
             }
             if is_mount_point(rec.kind) {
                 if mounts == 1 {
                     proof {
                         lemma_mount_items_prefix(m, items@, i + 1);
                     }
-                    return Some(Refusal::TwoMountPoints);
+                    return Some(Error::TwoMountPoints);
                 }
                 mounts = 1;
             }
@@ -1016,7 +1025,7 @@ impl Ledger {
             seen.insert(r, ());
             i = i + 1;
             proof {
-                assert forall|x: ResourceId| #[trigger]
+                assert forall|x: ObjectId| #[trigger]
                     seen.map_view().contains_key(x) <==> item_resources(
                         items@.take(i as int),
                     ).contains(x) by {
@@ -1039,7 +1048,7 @@ impl Ledger {
         holder: Holder,
         term: Term,
         share: u64,
-        items: &Vec<(ResourceId, Access)>,
+        items: &Vec<(ObjectId, Access)>,
     )
         requires
             old(self).wf(),
@@ -1060,8 +1069,8 @@ impl Ledger {
             lemma_open(pre, holder, term);
             assert(self.model().loans =~= m1.loans);
             assert(self.model() =~= m1);
-            assert(items@.take(0) =~= Seq::<(ResourceId, Access)>::empty());
-            assert(item_resources(items@.take(0)) =~= Seq::<ResourceId>::empty());
+            assert(items@.take(0) =~= Seq::<(ObjectId, Access)>::empty());
+            assert(item_resources(items@.take(0)) =~= Seq::<ObjectId>::empty());
         }
         let mut i: usize = 0;
         while i < items.len()
@@ -1102,7 +1111,7 @@ impl Ledger {
                     let k = choose|k: int| 0 <= k < before.len() && before[k] == r;
                     assert(item_resources(items@)[k] == r);
                 }
-                if prev.resources[r].kind == Kind::MountPoint {
+                if prev.resources[r].kind == ObjectType::MountPoint {
                     lemma_mount_items_prefix(pre, items@, i + 1);
                 }
                 assert(record_valid(prev, r));
@@ -1153,7 +1162,7 @@ impl Ledger {
         holder: Holder,
         term: Term,
         share: u64,
-        items: Vec<(ResourceId, Access)>,
+        items: Vec<(ObjectId, Access)>,
     )
         requires
             old(self).wf(),
@@ -1178,19 +1187,19 @@ impl Ledger {
                     _ => false,
                 };
                 if !mounted {
-                    self.outputs.push_back(Output::Watch(Watch { generation: g, term }));
+                    self.outputs.push_back(Output::Reaper(Reaper { generation: g, term }));
                 }
             },
         }
     }
 
     /// Replaces the content of a resource the core holds whole.
-    fn set_content_exec(&mut self, r: ResourceId, rec: Record, content: Element<Content>)
+    fn set_content_exec(&mut self, r: ObjectId, rec: Auth, content: Carrier<Value>)
         requires
             old(self).wf(),
             inv(old(self).model()),
             old(self).model().resources.get(r) == Some(rec),
-            rec.lent == Element::<Content>::Unit,
+            rec.lent == Carrier::<Value>::Unit,
             authoritative(content),
             content is Frac ==> value_of(content) is Named,
         ensures
@@ -1202,7 +1211,7 @@ impl Ledger {
         let ghost pre = self.model();
         self.resources.insert(
             r,
-            Record {
+            Auth {
                 kind: rec.kind,
                 quota: rec.quota,
                 amount: rec.amount,
@@ -1220,7 +1229,7 @@ impl Ledger {
         }
     }
 
-    fn take_commit(&mut self, resource: ResourceId, name: u64)
+    fn take_commit(&mut self, resource: ObjectId, name: u64)
         requires
             old(self).wf(),
             inv(old(self).model()),
@@ -1232,29 +1241,29 @@ impl Ledger {
         let rec = match self.record_of(resource) {
             Some(rec) => rec,
             None => {
-                self.refuse(Refusal::UnknownResource(resource));
+                self.refuse(Error::UnknownResource(resource));
                 return ;
             },
         };
         if is_mount_point(rec.kind) {
-            self.refuse(Refusal::WrongKind(resource));
+            self.refuse(Error::WrongKind(resource));
             return ;
         }
         if !is_unit(rec.lent) {
-            self.refuse(Refusal::NotWhole(resource));
+            self.refuse(Error::NotWhole(resource));
             return ;
         }
         match rec.content {
-            Element::Excl(Content::Written) => {},
+            Carrier::Excl(Value::Written) => {},
             _ => {
-                self.refuse(Refusal::WrongContent(resource));
+                self.refuse(Error::WrongContent(resource));
                 return ;
             },
         }
-        self.set_content_exec(resource, rec, Element::Excl(Content::Named(name)));
+        self.set_content_exec(resource, rec, Carrier::Excl(Value::Named(name)));
     }
 
-    fn take_publish(&mut self, resource: ResourceId)
+    fn take_publish(&mut self, resource: ObjectId)
         requires
             old(self).wf(),
             inv(old(self).model()),
@@ -1266,29 +1275,29 @@ impl Ledger {
         let rec = match self.record_of(resource) {
             Some(rec) => rec,
             None => {
-                self.refuse(Refusal::UnknownResource(resource));
+                self.refuse(Error::UnknownResource(resource));
                 return ;
             },
         };
         if is_mount_point(rec.kind) {
-            self.refuse(Refusal::WrongKind(resource));
+            self.refuse(Error::WrongKind(resource));
             return ;
         }
         if !is_unit(rec.lent) {
-            self.refuse(Refusal::NotWhole(resource));
+            self.refuse(Error::NotWhole(resource));
             return ;
         }
         match rec.content {
-            Element::Excl(Content::Named(n)) => {
-                self.set_content_exec(resource, rec, Element::Frac(WHOLE, Content::Named(n)));
+            Carrier::Excl(Value::Named(n)) => {
+                self.set_content_exec(resource, rec, Carrier::Frac(WHOLE, Value::Named(n)));
             },
             _ => {
-                self.refuse(Refusal::WrongContent(resource));
+                self.refuse(Error::WrongContent(resource));
             },
         }
     }
 
-    fn take_reclaim(&mut self, resource: ResourceId)
+    fn take_reclaim(&mut self, resource: ObjectId)
         requires
             old(self).wf(),
             inv(old(self).model()),
@@ -1300,36 +1309,36 @@ impl Ledger {
         let rec = match self.record_of(resource) {
             Some(rec) => rec,
             None => {
-                self.refuse(Refusal::UnknownResource(resource));
+                self.refuse(Error::UnknownResource(resource));
                 return ;
             },
         };
         if is_mount_point(rec.kind) {
-            self.refuse(Refusal::WrongKind(resource));
+            self.refuse(Error::WrongKind(resource));
             return ;
         }
         let v = match rec.content {
-            Element::Frac(_, v) => v,
+            Carrier::Frac(_, v) => v,
             _ => {
-                self.refuse(Refusal::WrongContent(resource));
+                self.refuse(Error::WrongContent(resource));
                 return ;
             },
         };
         if !is_unit(rec.lent) {
-            self.refuse(Refusal::NotWhole(resource));
+            self.refuse(Error::NotWhole(resource));
             return ;
         }
-        self.set_content_exec(resource, rec, Element::Excl(v));
+        self.set_content_exec(resource, rec, Carrier::Excl(v));
     }
 
     /// Unmounts the implementation at mount point `p`, revealing the one it covered.
-    fn fall_back(&mut self, p: ResourceId) -> (implementation: Option<u64>)
+    fn fall_back(&mut self, p: ObjectId) -> (implementation: Option<u64>)
         requires
             old(self).wf(),
             inv(old(self).model()),
             old(self).model().resources.contains_key(p),
-            old(self).model().resources[p].kind == Kind::MountPoint,
-            old(self).model().resources[p].lent == Element::<Content>::Unit,
+            old(self).model().resources[p].kind == ObjectType::MountPoint,
+            old(self).model().resources[p].lent == Carrier::<Value>::Unit,
         ensures
             final(self).wf(),
             inv(final(self).model()),
@@ -1361,11 +1370,11 @@ impl Ledger {
             };
             self.resources.insert(
                 p,
-                Record {
+                Auth {
                     kind: rec.kind,
                     quota: rec.quota,
                     amount: rec.amount,
-                    content: Element::Frac(WHOLE, Content::Named(revealed)),
+                    content: Carrier::Frac(WHOLE, Value::Named(revealed)),
                     lent: rec.lent,
                     assignment: rec.assignment,
                     deciding: rec.deciding,
@@ -1380,11 +1389,11 @@ impl Ledger {
         } else {
             self.resources.insert(
                 p,
-                Record {
+                Auth {
                     kind: rec.kind,
                     quota: rec.quota,
                     amount: rec.amount,
-                    content: Element::Excl(Content::Undefined),
+                    content: Carrier::Excl(Value::Undefined),
                     lent: rec.lent,
                     assignment: rec.assignment,
                     deciding: rec.deciding,
@@ -1399,7 +1408,7 @@ impl Ledger {
         }
     }
 
-    fn take_mount(&mut self, point: ResourceId, implementation: u64)
+    fn take_mount(&mut self, point: ObjectId, implementation: u64)
         requires
             old(self).wf(),
             inv(old(self).model()),
@@ -1411,20 +1420,20 @@ impl Ledger {
         let rec = match self.record_of(point) {
             Some(rec) => rec,
             None => {
-                self.refuse(Refusal::UnknownResource(point));
+                self.refuse(Error::UnknownResource(point));
                 return ;
             },
         };
         if !is_mount_point(rec.kind) {
-            self.refuse(Refusal::WrongKind(point));
+            self.refuse(Error::WrongKind(point));
             return ;
         }
         if !is_unit(rec.lent) {
-            self.refuse(Refusal::NotWhole(point));
+            self.refuse(Error::NotWhole(point));
             return ;
         }
         if rec.depth == u64::MAX {
-            self.refuse(Refusal::Exhausted);
+            self.refuse(Error::Exhausted);
             return ;
         }
         let ghost pre = self.model();
@@ -1433,7 +1442,7 @@ impl Ledger {
             assert(record_valid(pre, point));
         }
         let depth = match rec.content {
-            Element::Frac(_, Content::Named(current)) => {
+            Carrier::Frac(_, Value::Named(current)) => {
                 self.covered.insert((point, rec.depth), current);
                 rec.depth + 1
             },
@@ -1441,11 +1450,11 @@ impl Ledger {
         };
         self.resources.insert(
             point,
-            Record {
+            Auth {
                 kind: rec.kind,
                 quota: rec.quota,
                 amount: rec.amount,
-                content: Element::Frac(WHOLE, Content::Named(implementation)),
+                content: Carrier::Frac(WHOLE, Value::Named(implementation)),
                 lent: rec.lent,
                 assignment: rec.assignment,
                 deciding: rec.deciding,
@@ -1459,7 +1468,7 @@ impl Ledger {
         }
     }
 
-    fn take_unmount(&mut self, point: ResourceId)
+    fn take_unmount(&mut self, point: ObjectId)
         requires
             old(self).wf(),
             inv(old(self).model()),
@@ -1471,22 +1480,22 @@ impl Ledger {
         let rec = match self.record_of(point) {
             Some(rec) => rec,
             None => {
-                self.refuse(Refusal::UnknownResource(point));
+                self.refuse(Error::UnknownResource(point));
                 return ;
             },
         };
         if !is_mount_point(rec.kind) {
-            self.refuse(Refusal::WrongKind(point));
+            self.refuse(Error::WrongKind(point));
             return ;
         }
         if !is_unit(rec.lent) {
-            self.refuse(Refusal::NotWhole(point));
+            self.refuse(Error::NotWhole(point));
             return ;
         }
         match rec.content {
-            Element::Frac(_, _) => {},
+            Carrier::Frac(_, _) => {},
             _ => {
-                self.refuse(Refusal::WrongContent(point));
+                self.refuse(Error::WrongContent(point));
                 return ;
             },
         }
@@ -1508,12 +1517,12 @@ impl Ledger {
         let f = match self.fragments.get(&(g, r)) {
             Some(f) => *f,
             None => {
-                self.refuse(Refusal::NotHeld(g, r));
+                self.refuse(Error::NotHeld(g, r));
                 return ;
             },
         };
         if !same_holder(f.holder, action.holder) || !permitted(f.access, action.access) {
-            self.refuse(Refusal::NotPermitted(g, r));
+            self.refuse(Error::NotPermitted(g, r));
             return ;
         }
         self.outputs.push_back(Output::Allowed(action));
@@ -1525,7 +1534,7 @@ impl Ledger {
         &mut self,
         g: Generation,
         fault: bool,
-        picks: &DenseMap<ResourceId, ResourceId>,
+        picks: &DenseMap<ObjectId, ObjectId>,
         expire: bool,
     )
         requires
@@ -1644,7 +1653,7 @@ impl Ledger {
                 } else {
                     self.resources.insert(
                         p,
-                        Record {
+                        Auth {
                             kind: rec.kind,
                             quota: rec.quota,
                             amount: rec.amount,
@@ -1657,7 +1666,7 @@ impl Ledger {
                         },
                     );
                     proof {
-                        assert(self.model() =~= settle(mid, mount, expire));
+                        assert(self.model() =~= revert(mid, mount, expire));
                     }
                 }
             },
@@ -1675,10 +1684,10 @@ impl Ledger {
     {
         let g = x.generation;
         if !self.loans.contains_key(&g) {
-            self.refuse(Refusal::UnknownLoan(g));
+            self.refuse(Error::UnknownLoan(g));
             return ;
         }
-        let picks: DenseMap<ResourceId, ResourceId> = DenseMap::new();
+        let picks: DenseMap<ObjectId, ObjectId> = DenseMap::new();
         self.end_loan(g, false, &picks, false);
     }
 
@@ -1696,17 +1705,17 @@ impl Ledger {
         let term = match self.loans.get(&g) {
             Some(l) => l.term,
             None => {
-                self.refuse(Refusal::UnknownLoan(g));
+                self.refuse(Error::UnknownLoan(g));
                 return ;
             },
         };
         if !is_call(term) {
-            self.refuse(Refusal::WrongTerm(g));
+            self.refuse(Error::WrongTerm(g));
             return ;
         }
         // Check every pick before anything changes: a candidate the decision may rearrange,
         // assigned once, to a resource the decision was lent.
-        let mut picks: DenseMap<ResourceId, ResourceId> = DenseMap::new();
+        let mut picks: DenseMap<ObjectId, ObjectId> = DenseMap::new();
         let mut i: usize = 0;
         while i < x.picks.len()
             invariant
@@ -1721,7 +1730,7 @@ impl Ledger {
                 0 <= i <= x.picks.len(),
                 picks.wf(),
                 picks.map_view() == pick_map(x.picks@.take(i as int)),
-                x.picks@.take(i as int).map_values(|p: (ResourceId, ResourceId)| p.0).no_duplicates(),
+                x.picks@.take(i as int).map_values(|p: (ObjectId, ObjectId)| p.0).no_duplicates(),
                 forall|j: int|
                     0 <= j < i ==> {
                         &&& pre.fragments.contains_key((g, (#[trigger] x.picks@[j]).0))
@@ -1732,22 +1741,22 @@ impl Ledger {
         {
             let pick = x.picks[i];
             let ghost firsts = x.picks@.take(i as int).map_values(
-                |p: (ResourceId, ResourceId)| p.0,
+                |p: (ObjectId, ObjectId)| p.0,
             );
             proof {
                 assert(x.picks@.take(i + 1).drop_last() =~= x.picks@.take(i as int));
-                assert(x.picks@.take(i + 1).map_values(|p: (ResourceId, ResourceId)| p.0)
+                assert(x.picks@.take(i + 1).map_values(|p: (ObjectId, ObjectId)| p.0)
                     =~= firsts.push(pick.0));
                 lemma_pick_map_dom(x.picks@.take(i as int));
             }
             if picks.contains_key(&pick.0) {
                 proof {
                     let k = choose|k: int| 0 <= k < i && firsts[k] == pick.0;
-                    let all = x.picks@.map_values(|p: (ResourceId, ResourceId)| p.0);
+                    let all = x.picks@.map_values(|p: (ObjectId, ObjectId)| p.0);
                     assert(all[k] == pick.0);
                     assert(all[i as int] == pick.0);
                 }
-                self.refuse(Refusal::Duplicate(pick.0));
+                self.refuse(Error::Duplicate(pick.0));
                 return ;
             }
             proof {
@@ -1762,7 +1771,7 @@ impl Ledger {
                         assert(!pre.fragments.contains_key((g, x.spec_picks()[i as int].0)));
                         assert(!valid_picks(pre, g, x.spec_picks()));
                     }
-                    self.refuse(Refusal::NotHeld(g, pick.0));
+                    self.refuse(Error::NotHeld(g, pick.0));
                     return ;
                 },
             };
@@ -1775,14 +1784,14 @@ impl Ledger {
                     assert(pre.fragments[(g, x.spec_picks()[i as int].0)].access
                         != Access::Rearrange);
                 }
-                self.refuse(Refusal::NotHeld(g, pick.0));
+                self.refuse(Error::NotHeld(g, pick.0));
                 return ;
             }
             if !self.fragments.contains_key(&(g, pick.1)) {
                 proof {
                     assert(!pre.fragments.contains_key((g, x.spec_picks()[i as int].1)));
                 }
-                self.refuse(Refusal::NotHeld(g, pick.1));
+                self.refuse(Error::NotHeld(g, pick.1));
                 return ;
             }
             picks.insert(pick.0, pick.1);
@@ -1810,7 +1819,7 @@ impl Ledger {
         let term = match self.loans.get(&g) {
             Some(l) => l.term,
             None => {
-                self.refuse(Refusal::UnknownLoan(g));
+                self.refuse(Error::UnknownLoan(g));
                 return ;
             },
         };
@@ -1821,10 +1830,10 @@ impl Ledger {
             _ => false,
         };
         if !fits {
-            self.refuse(Refusal::WrongTerm(g));
+            self.refuse(Error::WrongTerm(g));
             return ;
         }
-        let picks: DenseMap<ResourceId, ResourceId> = DenseMap::new();
+        let picks: DenseMap<ObjectId, ObjectId> = DenseMap::new();
         self.end_loan(g, true, &picks, false);
     }
 
@@ -1843,15 +1852,15 @@ impl Ledger {
         let term = match self.loans.get(&g) {
             Some(l) => l.term,
             None => {
-                self.refuse(Refusal::UnknownLoan(g));
+                self.refuse(Error::UnknownLoan(g));
                 return ;
             },
         };
         if !is_call(term) {
-            self.refuse(Refusal::WrongTerm(g));
+            self.refuse(Error::WrongTerm(g));
             return ;
         }
-        let picks: DenseMap<ResourceId, ResourceId> = DenseMap::new();
+        let picks: DenseMap<ObjectId, ObjectId> = DenseMap::new();
         self.end_loan(g, true, &picks, true);
     }
 
@@ -1870,7 +1879,7 @@ impl Ledger {
         let term = match self.loans.get(&g) {
             Some(l) => l.term,
             None => {
-                self.refuse(Refusal::UnknownLoan(g));
+                self.refuse(Error::UnknownLoan(g));
                 return ;
             },
         };
@@ -1880,86 +1889,10 @@ impl Ledger {
             _ => false,
         };
         if !fenced {
-            self.refuse(Refusal::WrongTerm(g));
+            self.refuse(Error::WrongTerm(g));
             return ;
         }
-        self.outputs.push_back(Output::Fence(Fence { generation: g }));
-    }
-}
-
-proof fn lemma_push_contains<A>(s: Seq<A>, a: A, x: A)
-    ensures
-        s.push(a).contains(x) <==> (s.contains(x) || x == a),
-{
-    if s.push(a).contains(x) {
-        let k = choose|k: int| 0 <= k < s.push(a).len() && s.push(a)[k] == x;
-        if k < s.len() {
-            assert(s[k] == x);
-        }
-    }
-    if s.contains(x) {
-        let k = choose|k: int| 0 <= k < s.len() && s[k] == x;
-        assert(s.push(a)[k] == x);
-    }
-    if x == a {
-        assert(s.push(a)[s.len() as int] == x);
-    }
-}
-
-proof fn lemma_push_no_duplicates<A>(s: Seq<A>, a: A)
-    requires
-        s.no_duplicates(),
-        !s.contains(a),
-    ensures
-        s.push(a).no_duplicates(),
-{
-    assert forall|i: int, j: int| 0 <= i < j < s.push(a).len() implies s.push(a)[i] != s.push(
-        a,
-    )[j] by {
-        if j == s.len() {
-            assert(s[i] == s.push(a)[i]);
-        }
-    }
-}
-
-/// The domain of a pick map is the candidates picked.
-pub proof fn lemma_pick_map_dom(picks: Seq<(ResourceId, ResourceId)>)
-    ensures
-        forall|r: ResourceId|
-            #[trigger] pick_map(picks).contains_key(r) <==> picks.map_values(
-                |p: (ResourceId, ResourceId)| p.0,
-            ).contains(r),
-    decreases picks.len(),
-{
-    if picks.len() > 0 {
-        let prefix_picks = picks.drop_last();
-        lemma_pick_map_dom(prefix_picks);
-        let firsts = picks.map_values(|p: (ResourceId, ResourceId)| p.0);
-        let prefix = prefix_picks.map_values(|p: (ResourceId, ResourceId)| p.0);
-        let last = picks.last().0;
-        assert(firsts =~= prefix.push(last));
-        assert forall|r: ResourceId|
-            #[trigger] pick_map(picks).contains_key(r) <==> firsts.contains(r) by {
-            assert(pick_map(picks) == pick_map(prefix_picks).insert(last, picks.last().1));
-            assert(pick_map(prefix_picks).contains_key(r) <==> prefix.contains(r));
-            if firsts.contains(r) {
-                let k = choose|k: int| 0 <= k < firsts.len() && firsts[k] == r;
-                if k < prefix.len() {
-                    assert(prefix[k] == r);
-                } else {
-                    assert(r == last);
-                }
-            }
-            if prefix.contains(r) {
-                let k = choose|k: int| 0 <= k < prefix.len() && prefix[k] == r;
-                assert(firsts[k] == r);
-            }
-            if r == last {
-                assert(firsts[prefix.len() as int] == r);
-            }
-        }
-    } else {
-        assert(pick_map(picks) =~= Map::empty());
+        self.outputs.push_back(Output::Revocation(Revocation { generation: g }));
     }
 }
 
@@ -2006,232 +1939,3 @@ impl Machine for Ledger {
 }
 
 } // verus!
-
-// ---------------------------------------------------------------------------
-// Reading the ledger, and answering a loan
-// ---------------------------------------------------------------------------
-
-impl Ledger {
-    /// The authoritative record of `resource`, if it exists.
-    pub fn record(&self, resource: ResourceId) -> Option<Record> {
-        self.resources.get(&resource).copied()
-    }
-
-    /// The fragment of `resource` lent to loan `generation`, if it is live.
-    pub fn fragment(&self, generation: Generation, resource: ResourceId) -> Option<Fragment> {
-        self.fragments.get(&(generation, resource)).copied()
-    }
-
-    /// The quota `quota`, if it exists.
-    pub fn quota(&self, quota: QuotaId) -> Option<Quota> {
-        self.quotas.get(&quota).copied()
-    }
-
-    /// Whether loan `generation` is live: lent and not yet ended.
-    pub fn is_live(&self, generation: Generation) -> bool {
-        self.loans.contains_key(&generation)
-    }
-
-    /// The implementations covered at mount point `point`, the deepest first.
-    pub fn covered(&self, point: ResourceId) -> Vec<u64> {
-        let depth = self.record(point).map_or(0, |rec| rec.depth);
-        (0..depth)
-            .filter_map(|i| self.covered.get(&(point, i)).copied())
-            .collect()
-    }
-
-    /// Every resource with its record.
-    pub fn resources(&self) -> impl Iterator<Item = (ResourceId, Record)> + '_ {
-        self.resources.iter().map(|(r, rec)| (*r, *rec))
-    }
-
-    /// Every live fragment.
-    pub fn fragments(&self) -> impl Iterator<Item = Fragment> + '_ {
-        self.fragments.iter().map(|(_, f)| *f)
-    }
-
-    /// Every quota.
-    pub fn quotas(&self) -> impl Iterator<Item = (QuotaId, Quota)> + '_ {
-        self.quotas.iter().map(|(q, quota)| (*q, *quota))
-    }
-
-    /// The live loans' generations with their holder, term and resources.
-    pub fn loans(&self) -> impl Iterator<Item = (Generation, Holder, Term, &[ResourceId])> + '_ {
-        self.loans
-            .iter()
-            .map(|(g, l)| (*g, l.holder, l.term, l.resources.as_slice()))
-    }
-
-    /// How many inputs the ledger refused.
-    pub fn refusals(&self) -> u64 {
-        self.refusals
-    }
-}
-
-impl Loan {
-    /// The loan's generation: its name on the ledger, never given to another loan.
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-
-    pub fn holder(&self) -> Holder {
-        self.holder
-    }
-
-    pub fn term(&self) -> Term {
-        self.term
-    }
-
-    /// The resources lent, each with the access lent.
-    pub fn items(&self) -> &[(ResourceId, Access)] {
-        &self.items
-    }
-
-    // NAME-PENDING: act
-    /// Asks to act on `resource` with `access` through this loan: the ledger allows it only if
-    /// the loan holds a fragment of `resource` that permits `access`.
-    pub fn act(&self, resource: ResourceId, access: Access) -> Input {
-        Input::Act(Action {
-            holder: self.holder,
-            generation: self.generation,
-            resource,
-            access,
-        })
-    }
-
-    /// The borrower returns every fragment: a call returned, a completion was reported, an
-    /// implementation was unmounted.
-    pub fn returned(self) -> Input {
-        Input::Return(Return {
-            generation: self.generation,
-        })
-    }
-
-    /// A decision's answer as numbers (for an answer that crossed a module boundary as indices
-    /// and was converted back): each pick `(candidate, target)` assigns a candidate whose
-    /// assignment this loan may rearrange to a resource this loan was lent. The ledger accepts it
-    /// only if it is built from this loan's candidates.
-    pub fn rearranged(self, picks: Vec<(ResourceId, ResourceId)>) -> Input {
-        Input::Rearrange(Rearrangement {
-            generation: self.generation,
-            picks,
-        })
-    }
-
-    /// Lends this decision loan's resources to `choose` as the [`Candidates`] of one decision,
-    /// and gives back its answer as the decision's rearrangement: each target with the candidates
-    /// assigned to it.
-    ///
-    /// `choose` is generic over the decision's brand, so every pick it returns is one of this
-    /// loan's candidates and names it once ([`crate::decision`]): its answer is built from the
-    /// lent candidates by construction, which is what Theorem 1 requires of a plugin. The ledger
-    /// still checks that each assigned candidate is one whose assignment the loan may rearrange.
-    pub fn rearrange<F>(self, choose: F) -> Input
-    where
-        F: for<'s> FnOnce(
-            Candidates<'s, (ResourceId, Access)>,
-        ) -> Vec<(
-            Pick<'s, (ResourceId, Access)>,
-            Vec<Pick<'s, (ResourceId, Access)>>,
-        )>,
-    {
-        let views = self.items.clone();
-        let picks = Brand::new(|brand| {
-            let answer = choose(brand.lend(views.clone()));
-            let mut picks = Vec::new();
-            for (target, assigned) in answer {
-                let target = views[brand.index(target)].0;
-                for candidate in assigned {
-                    picks.push((views[brand.index(candidate)].0, target));
-                }
-            }
-            picks
-        });
-        self.rearranged(picks)
-    }
-}
-
-impl Watch {
-    /// The generation of the loan watched.
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-
-    pub fn term(&self) -> Term {
-        self.term
-    }
-
-    // NAME-PENDING: exited
-    /// The local process that held the loan exited with `status` (from `waitpid`): evidence of
-    /// its end, which only its supervisor observes.
-    pub fn exited(self, status: i32) -> Input {
-        Input::End(Evidence {
-            generation: self.generation,
-            status: Some(status),
-        })
-    }
-
-    // NAME-PENDING: expired
-    /// The plugin call that held the loan ended without an answer: it trapped, ran out of its
-    /// instruction budget or passed its wall-clock bound, which the runtime that runs it observes.
-    pub fn expired(self) -> Input {
-        Input::Expire(Expiry {
-            generation: self.generation,
-        })
-    }
-
-    // NAME-PENDING: timed_out
-    /// The borrower passed its time bound. This is a report, not evidence: the watch stays, and
-    /// the ledger answers with a [`Fence`].
-    pub fn timed_out(&self) -> Input {
-        Input::TimedOut(Timeout {
-            generation: self.generation,
-        })
-    }
-}
-
-impl Fence {
-    /// The generation of the loan whose borrower is fenced.
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-
-    // NAME-PENDING: revoked
-    /// The borrower's access was revoked (a remote host's memory registration, writes relayed
-    /// under the loan's generation): its late writes have no effect, which is evidence of its end.
-    pub fn revoked(self) -> Input {
-        Input::End(Evidence {
-            generation: self.generation,
-            status: None,
-        })
-    }
-}
-
-impl Evidence {
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-
-    /// The exit status, for evidence from a local process.
-    pub fn status(&self) -> Option<i32> {
-        self.status
-    }
-}
-
-impl Action {
-    pub fn holder(&self) -> Holder {
-        self.holder
-    }
-
-    pub fn generation(&self) -> Generation {
-        self.generation
-    }
-
-    pub fn resource(&self) -> ResourceId {
-        self.resource
-    }
-
-    pub fn access(&self) -> Access {
-        self.access
-    }
-}

@@ -10,14 +10,12 @@ The protocol's reference media (``minimax-h3-inputs``) are unpublished, so
 the references here are synthetic until they are: a picture, a voice track
 and a video with a soundtrack, written with PyAV into the deployment's
 ``media_config.directory``. Each response is a complete MP4 at the served
-size and the stated frame count; the test records each request's seconds
-from submission to the last byte in ``seconds.json`` beside its videos.
+size and the stated frame count.
 """
 
 from __future__ import annotations
 
 import json
-import time
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -47,8 +45,8 @@ WORKLOADS = Path("docs", "minimax_h3", "evaluation", "workloads")
 #: frames): 10 s and 5 s clips of 1000-token prompts.
 SHAPES = [(1000, 243), (1000, 124)]
 
-#: The latency workload's rows of each shape served after its warmup rows.
-MEASURED_PER_SHAPE = 2
+#: The latency workload's rows of each shape the test serves.
+ROWS_PER_SHAPE = 2
 
 #: The subject definition that names the picture reference in a prompt.
 SUBJECT = "subject_definitions:\n<Subject 1> is the figure in <Picture 1>.\n\n"
@@ -125,18 +123,15 @@ def _clip(path: Path) -> None:
 
 def _generate(
     api: httpx.Client, request: dict[str, Any], frames: int, video: Path
-) -> float:
+) -> None:
     """Serve `request`, assert a complete MP4 of `frames` frames at
-    :data:`SIZE`, write it to `video` and return the request's seconds.
+    :data:`SIZE` and write it to `video`.
     """  # noqa: D205
-    started = time.monotonic()
     response = api.post("/v1/videos/sync", json=request)
-    seconds = time.monotonic() - started
     media.assert_generated(
         response, size=SIZE, frames=frames, media_format=media.MINIMAX_H3
     )
     video.write_bytes(response.content)
-    return seconds
 
 
 @pytest.mark.gpus(4)
@@ -201,23 +196,17 @@ def test_omni_serves_each_reference_kind_and_long_prompts(
         layout,
     )
 
-    warmup = [
-        row
-        for row in _rows(repository, "fasth3-warmup.jsonl")
-        if (row["prompt_len"], row["num_frames"]) in SHAPES
-    ]
     latency = _rows(repository, "fasth3-latency.jsonl")
-    measured = [
+    long_prompts = [
         row
         for shape in SHAPES
         for row in [
             row
             for row in latency
             if (row["prompt_len"], row["num_frames"]) == shape
-        ][:MEASURED_PER_SHAPE]
+        ][:ROWS_PER_SHAPE]
     ]
 
-    seconds: dict[str, float] = {}
     with (
         deployments.serve(options, **packages.minimax_h3(repository)) as server,
         media.api(server) as api,
@@ -241,11 +230,9 @@ def test_omni_serves_each_reference_kind_and_long_prompts(
                 "seed": 42,
                 "input_references": references,
             }
-            seconds[name] = _generate(
-                api, request, 124, tmp_path / f"{name}.mp4"
-            )
+            _generate(api, request, 124, tmp_path / f"{name}.mp4")
 
-        for row in warmup + measured:
+        for row in long_prompts:
             request = {
                 "model": NAME,
                 "prompt": SUBJECT + row["prompt"],
@@ -254,10 +241,6 @@ def test_omni_serves_each_reference_kind_and_long_prompts(
                 "seed": row["seed"],
                 "input_references": [picture],
             }
-            label = ("warmup-" if row in warmup else "") + row["id"]
-            seconds[label] = _generate(
-                api, request, row["num_frames"], tmp_path / f"{label}.mp4"
+            _generate(
+                api, request, row["num_frames"], tmp_path / f"{row['id']}.mp4"
             )
-
-    (tmp_path / "seconds.json").write_text(json.dumps(seconds, indent=1))
-    print("SECONDS", json.dumps(seconds))

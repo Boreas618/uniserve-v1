@@ -210,8 +210,8 @@ def dsv41() -> None:
 
 
 # Engine (b): each checkpoint with the prompt capacity and the longest video its
-# workload asks (W1: 537-token prompts, 5 s; FastH3's latency rows: 1000 and
-# 10000 tokens, 5 to 15 s), one request at a time.
+# workload asks (t2va-5s: 537-token prompts, 5 s; FastH3's latency rows: 1000
+# and 10000 tokens, 5 to 15 s), one request at a time.
 VIDEO = {
     "minimax-h3-ulysses4": {
         "model": str(MODELS_DIR / "MiniMax-H3"),

@@ -1,8 +1,7 @@
 //! The fields of `config.json` the model reads, normalized once at the package's loading
 //! boundary.
 
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{Deserialize, Deserializer};
 
 /// An Ergo checkpoint's configuration (`model_type = "ergo"`), as vLLM's `ErgoConfig` and
 /// Hugging Face's state it.
@@ -22,9 +21,10 @@ pub struct Config {
     pub global_attention_every_n_layers: usize,
     /// The keys a sliding-window layer's query sees, its own included.
     pub local_attention_window: usize,
-    /// A global layer's attention logits are multiplied by this beside `1 / sqrt(head_dim)`.
-    #[serde(default)]
-    pub global_attention_scale: Option<f32>,
+    /// A global layer's attention logits are multiplied by this beside `1 / sqrt(head_dim)`:
+    /// one where the checkpoint states none or `null`, as the released checkpoint does.
+    #[serde(default = "unscaled", deserialize_with = "scale")]
+    pub global_attention_scale: f32,
     /// Routed experts of every layer after the dense ones.
     pub num_experts: usize,
     pub num_experts_per_tok: usize,
@@ -48,7 +48,22 @@ pub struct Config {
     /// How the checkpoint stores its projections: `{"quant_method": "mxfp4"}`, the routed
     /// experts in MXFP4 and every other weight dense ([`Config::check`]).
     #[serde(default)]
-    pub quantization_config: Option<Value>,
+    pub quantization_config: Option<QuantizationConfig>,
+}
+
+/// The checkpoint's `quantization_config`, of which the model reads the method alone.
+#[derive(Clone, Debug, Deserialize)]
+pub struct QuantizationConfig {
+    pub quant_method: String,
+}
+
+fn unscaled() -> f32 {
+    1.0
+}
+
+/// A stated attention scale, or one for `null`.
+fn scale<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(deserializer)?.unwrap_or_else(unscaled))
 }
 
 impl Config {
@@ -78,8 +93,7 @@ impl Config {
         let method = self
             .quantization_config
             .as_ref()
-            .and_then(|stated| stated.get("quant_method"))
-            .and_then(Value::as_str);
+            .map(|stated| stated.quant_method.as_str());
         match method {
             Some("mxfp4") => Ok(()),
             other => Err(format!(

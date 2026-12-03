@@ -433,6 +433,45 @@ async fn a_response_delivered_elsewhere_goes_to_a_dialed_connection() {
         .unwrap();
 }
 
+/// A streamed response that waits `server_config.stream_keep_alive` for its next event, once it
+/// wrote its first bytes, has its handler format a keep-alive, and again after each further wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stream_waiting_for_its_next_event_is_kept_alive() {
+    // One token, then nothing: the request runs on without another event.
+    let (client, _engine) = scripted_client(1, |_| {
+        vec![proto::request::Event::TextToken {
+            id: 7,
+            logprob: None,
+        }]
+    });
+    let mut config = Config {
+        model: Some(SERVED_MODEL.to_owned()),
+        ..Config::default()
+    };
+    config.server_config.stream_keep_alive = Duration::from_millis(50);
+    let leader = Arc::new(crate::test_support::leader_serving(
+        config,
+        crate::config::ModelKind::Chat,
+        vec![Arc::new(client)],
+    ));
+    let shutdown = CancellationToken::new();
+    let (address, _node) = serve_node(leader, &shutdown).await;
+
+    let mut connection = TcpStream::connect(&address).await.unwrap();
+    connection
+        .write_all(crate::test_support::STREAM)
+        .await
+        .unwrap();
+    let response = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_until(&mut connection, &mut Vec::new(), b"IDLE\nIDLE\n"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(String::from_utf8_lossy(&response), "EVENT\nIDLE\nIDLE\n");
+    shutdown.cancel();
+}
+
 /// A request through the client listener is traced under one trace id, which the daemon gives
 /// it as it receives it and hands its engine with its bytes: the daemon's stages of it
 /// (`receive`, `route`, `submit`, `send`), read through the observation store's `events` table

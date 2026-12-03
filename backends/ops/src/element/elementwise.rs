@@ -96,7 +96,11 @@ impl Op for ElementwiseUnary {
 /// The element type `function` writes over inputs of `dtype`: `u8` for a comparison, the inputs'
 /// own otherwise.
 pub fn output(function: Binary, dtype: DType) -> DType {
-    if function.compares() { DType::U8 } else { dtype }
+    if function.compares() {
+        DType::U8
+    } else {
+        dtype
+    }
 }
 
 /// The arguments of one `elementwise_binary`.

@@ -11,8 +11,8 @@ use evoserve::mesh::{Axis, DeviceMesh, Parallel};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result};
 
+use super::experts::Nvfp4Stacks;
 use super::gated_delta::GatedDeltaConfig;
-use super::packed::{Stack, largest};
 use crate::ops::{
     GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs, NVFP4_BLOCK,
     TensorExt,
@@ -77,7 +77,7 @@ pub struct GatedDeltaMoeLayer {
 
 impl GatedDeltaMoeLayer {
     /// Whether the operator's kernels serve this layer on this device and rank
-    /// ([`fused_device`]): the shapes they are written for ([`fused_blocks`]), 16 key heads and
+    /// (`fused_device`): the shapes they are written for (`fused_blocks`), 16 key heads and
     /// 48 value heads of 128 with a convolution of width 4, a sigmoid output gate, its matrices
     /// stored `[value, key]` and norms of ε 10⁻⁶.
     ///
@@ -124,6 +124,7 @@ impl GatedDeltaMoeLayer {
         config: &GatedDeltaConfig,
         streams: StreamShape,
         experts: ExpertShape,
+        routed: Nvfp4Stacks<'_>,
         mesh: &DeviceMesh,
     ) -> Result<Self> {
         let tensor = mesh.tensor;
@@ -236,7 +237,8 @@ impl GatedDeltaMoeLayer {
             &[(1, std::slice::from_ref(&shared_columns))],
         )?;
 
-        // The routed experts' NVFP4 shares of the rank's columns.
+        // The routed experts' NVFP4 shares of the rank's columns, borrowed from the block's
+        // already-loaded `Nvfp4FusedMoe` stacks so the checkpoint is read once.
         let columns = tensor.range(experts.width);
         if !columns.start.is_multiple_of(NVFP4_BLOCK) || !columns.len().is_multiple_of(NVFP4_BLOCK)
         {
@@ -244,22 +246,6 @@ impl GatedDeltaMoeLayer {
                 "the experts' columns {columns:?} of the rank are no whole NVFP4 blocks"
             )));
         }
-        let stack = Stack {
-            experts: mlp.at("experts"),
-            count: experts.experts,
-            columns: &columns,
-            hidden,
-        };
-        let up_gate = stack.up_gate("weight", 2, DType::U8)?;
-        let up_gate_scales = stack.up_gate("weight_scale", NVFP4_BLOCK, DType::Fp8)?;
-        let down = stack.down("weight", 2, DType::U8)?;
-        let down_scales = stack.down("weight_scale", NVFP4_BLOCK, DType::Fp8)?;
-        let up_gate_scale = stack
-            .scales(&["gate_proj", "up_proj"], "weight_scale_2")?
-            .reshape(&[2, experts.experts])?;
-        let down_scale = stack.scales(&["down_proj"], "weight_scale_2")?;
-        let hidden_scale = largest(&stack.scales(&["gate_proj", "up_proj"], "input_scale")?)?;
-        let gated_scale = largest(&stack.scales(&["down_proj"], "input_scale")?)?;
 
         let mut packed = Tensor::unbound();
         call::<GatedDeltaMoePack>(GatedDeltaMoePackArgs {
@@ -277,14 +263,14 @@ impl GatedDeltaMoeLayer {
             out_proj: &out_proj,
             router: &router,
             shared_down: &shared_down,
-            up_gate: &up_gate,
-            up_gate_scales: &up_gate_scales,
-            down: &down,
-            down_scales: &down_scales,
-            up_gate_scale: &up_gate_scale,
-            down_scale: &down_scale,
-            hidden_scale: &hidden_scale,
-            gated_scale: &gated_scale,
+            up_gate: &routed.up_gate.values,
+            up_gate_scales: &routed.up_gate.scales,
+            down: &routed.down.values,
+            down_scales: &routed.down.scales,
+            up_gate_scale: &routed.up_gate.scale,
+            down_scale: &routed.down.scale,
+            hidden_scale: routed.hidden_scale,
+            gated_scale: routed.gated_scale,
             packed: &mut packed,
         })?;
 

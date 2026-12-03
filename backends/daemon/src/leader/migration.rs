@@ -10,7 +10,7 @@
 //! request again with them to the engine that serves next: a drain's or a failed
 //! transfer's continuation through the hold of the replica that served it, a loss's
 //! and a handoff's where the deployment's schedule routes it over the replicas
-//! serving then ([`Replicas::route`]), so that a replica's lost engine leaves its
+//! serving then ([`super::replicas::Replicas::route`]), so that a replica's lost engine leaves its
 //! requests to the replicas that serve rather than to a relaunch that may never serve:
 //!
 //! - a token request's generated tokens, every one its engine counted, in
@@ -304,7 +304,7 @@ enum Pending {
 
 /// One request's events across the engines that serve it.
 ///
-/// It offers what an `EventStream` offers, as the API server's [`Events`]. An
+/// It offers what an `EventStream` offers. An
 /// `Event::Migratable` never reaches its consumer: the stream submits the
 /// request again and goes on with the next engine's events, or ends with an
 /// `Event::Error` when the request does not migrate. Dropping it before its

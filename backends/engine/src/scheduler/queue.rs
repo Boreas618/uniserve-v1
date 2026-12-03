@@ -1,23 +1,22 @@
 //! The queue-pair executor: the scheduler's end of its queue pair with the buffer pool, which
 //! writes the requests the serving machine's effects state into the submission queue, reads the
-//! completions, and hands each completion that places, moves or frees pages to the workers'
-//! device tables ([`Executor::map`]) before the scheduler applies it (BP §9, §11).
+//! completions, and hands each completion that places, moves or frees pages to the workers' device
+//! tables ([`Executor::map`]) before the scheduler applies it.
 //!
 //! It decides nothing of what a request holds: every request it writes is an effect of
 //! `evoserve_core::serving::Serving` (or the allocator's answer to the pool's question), and
 //! every completion it reads goes back to the scheduler. What it keeps is the queue pair's own
 //! protocol:
 //!
-//! - **Stamps** (BP §9, obligation 2): a `Release`, `Commit` or `Detach` is first applied to the
-//!   device tables of the owner's group, which stamps it with the sequence of the last batch the
-//!   group launched ([`Executor::stamp`]); it is written once the stamped copy returns
-//!   ([`Pair::stamped`]). Every later request of the same owner waits behind it, so the pool
-//!   takes one owner's requests in the order the machine stated them; a later request the
-//!   workers stamp too goes to its own stamp at once while nothing else waits behind the owner's
-//!   last, since a group's stamps return in the order they were asked. A step's end thus stamps
-//!   the commits and releases of its blocks together, in one call per group, rather than one
-//!   round trip through the workers each: a long prompt's chunk commits hundreds of blocks, and
-//!   its owner's next `Grow` waits behind them.
+//! - **Stamps**: a `Release`, `Commit` or `Detach` is first applied to the device tables of the
+//!   owner's group, which stamps it with the sequence of the last batch the group launched
+//!   ([`Executor::stamp`]); it is written once the stamped copy returns ([`Pair::stamped`]). Every
+//!   later request of the same owner waits behind it, so the pool takes one owner's requests in the
+//!   order the machine stated them; a later request the workers stamp too goes to its own stamp at
+//!   once while nothing else waits behind the owner's last, since a group's stamps return in the
+//!   order they were asked. A step's end thus stamps the commits and releases of its blocks
+//!   together, in one call per group, rather than one round trip through the workers each: a long
+//!   prompt's chunk commits hundreds of blocks, and its owner's next `Grow` waits behind them.
 //! - **Growth before release**: a `Release` or `Lend` of an owner one of whose `Grow`s is
 //!   unanswered waits, with every later request of the owner, until that `Grow`'s completion was
 //!   read ([`Pair::post`]). The pool takes a `Grow` across its allocator's questions and may take
@@ -33,14 +32,13 @@
 //!   question for the step's pages instead of one per row, and the request stays outstanding
 //!   until each item's `Place` or `Shortage` was read ([`Pair::next_completion`]).
 //! - **Room**: a request is written only while the completion queue has room for the response of
-//!   every request outstanding and its own ([`Pair::post`]); its number is drawn as it is
-//!   written, so numbers rise in the order the pool takes them (BP §7, R1).
+//!   every request outstanding and its own ([`Pair::post`]); its number is drawn as it is written,
+//!   so numbers rise in the order the pool takes them.
 //! - **Slots**: a completion that gives entries is passed to the executor under its owner's slot
 //!   row, which the owner's `Attached` states; one read before that `Attached` waits for it
 //!   ([`Pair::next_completion`]).
-//! - **Forgotten owners**: a completion that gives entries to an owner whose `Detach` was
-//!   submitted is dropped, since the `Detach` takes every entry of the owner back (BP §9,
-//!   obligation 1).
+//! - **Forgotten owners**: a completion that gives entries to an owner whose `Detach` was submitted
+//!   is dropped, since the `Detach` takes every entry of the owner back.
 //! - **Superseded entries**: an executor's tables take a release's entries away when they stamp
 //!   it, and enter a completion's when it is read. A completion read after a later request of
 //!   its owner took some of its positions away (a `Release` of them, a `Lend` or a `Detach`)
@@ -192,7 +190,7 @@ fn names(taken: Option<(u8, u32, u32)>, class: u8, at: u32) -> bool {
 }
 
 /// A completion as the scheduler applies it: the number and request it responds (number 0 and
-/// no request for one the pool wrote of its own: `Ask`, `Move`, `Freed`), and the completion.
+/// no request for one the pool wrote of its own: `Upcall`, `Move`, `Freed`), and the completion.
 pub(super) type Response = (runtime::RequestId, Option<runtime::Request>, Completion);
 
 impl Pair {
@@ -688,7 +686,7 @@ impl Pair {
     /// Processed in two passes so every returned stamped request lands in `self.held` before the
     /// `following` chains are re-enqueued, and any ready `Request::Grow` items released across
     /// owners of the same `(group, stamp)` are coalesced back into ring-sized batched `Grow`
-    /// requests (preventing `K` serial allocator `Ask`/`Answer` roundtrips when `submit_grows`
+    /// requests (preventing `K` serial allocator `Upcall`/`Reply` roundtrips when `submit_grows`
     /// queued individual post-stamp `Grow`s behind commits or releases).
     pub(super) fn stamped(&mut self, requests: Vec<runtime::Request>) {
         let mut followed = Vec::new();
@@ -862,14 +860,14 @@ impl Pair {
         let mut requests = std::mem::take(&mut self.held).into_iter();
         let mut record = Vec::new();
         let mut posted = Ok(());
-        // Once a request waits for room, those behind it wait too, but a reply: an `Answer` or a
+        // Once a request waits for room, those behind it wait too, but a reply: an `Reply` or a
         // `Moved` owes nothing of the completion queue, and the pool may wait for it before it
         // responds to the requests outstanding, so it never waits behind one.
         let mut waiting = false;
         for request in requests.by_ref() {
             let reply = matches!(
                 request,
-                runtime::Request::Answer { .. } | runtime::Request::Moved { .. }
+                runtime::Request::Reply { .. } | runtime::Request::Moved { .. }
             );
             let bytes = self.response_bytes(&request);
             if !reply && (waiting || owed.saturating_add(bytes) > ring) {
@@ -893,7 +891,7 @@ impl Pair {
                 }
             }
             self.next_submission += 1;
-            // An `Answer` or a `Moved` replies to a token the pool holds (the question, the
+            // An `Reply` or a `Moved` replies to a token the pool holds (the question, the
             // move): the Storage Server consumes it into the pool's input, and nothing responds
             // to it, so it owes nothing of the completion queue.
             if reply {
@@ -921,13 +919,13 @@ impl Pair {
         posted
     }
 
-    /// Reads the next completion the scheduler applies, and passes it to the executor first when
-    /// it gives or frees entries: `Attached` under its slot, then every completion that waited for
+    /// Reads the next completion the scheduler applies, and passes it to the executor first when it
+    /// gives or frees entries: `Attached` under its slot, then every completion that waited for
     /// that slot; `Place` and `Pinned` under the slot of their owner (or waiting for it); `Move`
     /// and `Freed` under [`NO_SLOT`] to the group of each page's arena. A completion of an owner
-    /// whose `Detach` was submitted is dropped, but a `Committed`, which outlives its owner (BP §9,
-    /// R6), and a `Shortage`, which answers the machine's question all the same. `None` when the
-    /// completion queue holds no more.
+    /// whose `Detach` was submitted is dropped, but a `Committed`, which outlives its owner, and a
+    /// `Shortage`, which answers the machine's question all the same. `None` when the completion
+    /// queue holds no more.
     ///
     /// # Errors
     ///
@@ -1338,7 +1336,7 @@ impl Pair {
     }
 
     /// The most bytes the completion of `request` takes in the completion queue, with its number,
-    /// variant and length word, padded, at most a whole ring (BP §11).
+    /// variant and length word, padded, at most a whole ring.
     fn response_bytes(&self, request: &runtime::Request) -> usize {
         let ring = self.ring();
 
@@ -1346,7 +1344,7 @@ impl Pair {
             runtime::Request::Detach { .. }
             | runtime::Request::Release { .. }
             | runtime::Request::Commit { .. }
-            | runtime::Request::Answer { .. }
+            | runtime::Request::Reply { .. }
             | runtime::Request::Moved { .. }
             | runtime::Request::Instance
             | runtime::Request::Lease { .. } => Some(0),
@@ -1427,8 +1425,8 @@ const DEMAND: usize = 39;
 
 /// The most a `Grow`'s response takes of the completion queue, summed over its items: a `Place`
 /// record per item (a `Shortage` is smaller), and the one question about every page the items
-/// may need, which the pool writes under number 0 and which must find room too (an `Ask` of one
-/// demand per page, `Answer` consuming it).
+/// may need, which the pool writes under number 0 and which must find room too (an `Upcall` of one
+/// demand per page, `Reply` consuming it).
 #[derive(Clone, Copy, Debug, Default)]
 struct GrowBytes {
     /// The bytes of the items' `Place` records, each padded.
@@ -1600,7 +1598,7 @@ mod tests {
     /// step's `Grow` items behind their pending stamps, returning the batched stamp coalesces
     /// those owners' `Grow` items back into one batched `Request::Grow` after every stamped
     /// `Commit`/`Release` rather than issuing `K` separate `Grow` requests (and `K` serial
-    /// allocator `Ask`/`Answer` roundtrips).
+    /// allocator `Upcall`/`Reply` roundtrips).
     #[test]
     fn post_stamp_grows_coalesce_into_a_single_batched_grow_after_stamps() {
         let (mut pair, mut pool) = test_pair();

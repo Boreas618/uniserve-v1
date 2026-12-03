@@ -8,8 +8,8 @@ use evoserve_core::{Access, Fault, Handle};
 use wasmtime::{Caller, Linker, Memory, TypedFunc};
 
 use super::store::{
-    Entry, KERNEL, ModuleExports, Origin, Span, StoreState, clear_rearmed, exchange_respond,
-    memory_slice, observe, take_rearmed,
+    Entry, KERNEL, ModuleExports, Origin, Span, StoreState, clear_replenished, exchange_respond,
+    memory_slice, observe, take_replenished,
 };
 use crate::objects::Objects;
 use crate::{Error, Result};
@@ -648,7 +648,7 @@ fn object(
     input_len: u32,
 ) -> wasmtime::Result<i64> {
     let memory = active_memory(&mut caller)?;
-    clear_rearmed();
+    clear_replenished();
     let outcome = {
         let (data, state) = memory.data_and_store_mut(&mut caller);
         let interface = std::str::from_utf8(memory_slice(data, interface, interface_len)?)?;
@@ -671,7 +671,7 @@ fn object(
         outcome
     };
     // The object delivered a batch of the call's input: the call's budget starts over.
-    if take_rearmed()
+    if take_replenished()
         && let Some(budget) = caller.data().budget
     {
         caller.set_fuel(budget.fuel)?;

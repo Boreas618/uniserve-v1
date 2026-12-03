@@ -16,9 +16,9 @@ use std::time::{Duration, Instant};
 use storage::runtime::{GroupId, Request};
 
 use crate::batch::{BatchOutput, CallStatus};
+pub use crate::error::Status;
 pub(crate) use crate::error::{Completion, Fault, Waker};
 use crate::error::{Error, Result};
-pub use crate::error::{Settled, Status};
 
 /// A submission's number within the queue or the peer link that made it.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]

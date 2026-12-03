@@ -39,7 +39,7 @@ change breaks. The workspace is never modified.
   Three hazards of the Transfer Server's tasks and of the restart in place, which the
   server carries out (`backends/storage-server/src/`) and the machine states in its spec
   (`spec_ts_report`, `spec_start_chunk`, `spec_handover`): each guard is changed in a
-  copy of `spec.rs`, and Verus must reject `lemma_step_misc_preserves`, which proves the
+  copy of `spec/actions.rs`, and Verus must reject `lemma_step_misc_preserves`, which proves the
   property of every such step, while the unchanged copy verifies; the server's guard is
   checked verbatim in `backends/storage-server/src/`.
     - `EarlyEnd`      -> `TaskEnd`       (a task reported ended with a chunk in flight)
@@ -172,7 +172,7 @@ HAZARDS: tuple[Hazard, ...] = (
         "QuotaBound",
         (
             mutation(
-                "tensors.rs",
+                "tensors/puts.rs",
                 """                    let held = match rec.state {
                         StorageState::Allocated(StorageHolder::Proc(q)) => q == p,""",
                 """                    let held = match rec.state {
@@ -330,7 +330,7 @@ HAZARDS: tuple[Hazard, ...] = (
 class SpecHazard:
     """A hazard of the Transfer Server or the restart in place.
 
-    The guard of its step in `spec.rs`, which Verus must then fail to prove the property
+    The guard of its step in `spec/actions.rs`, which Verus must then fail to prove the property
     of.
     """
 
@@ -348,7 +348,7 @@ SPEC_HAZARDS: tuple[SpecHazard, ...] = (
         "lemma_step_misc_preserves",
         "backends/storage-server/src/server/transfers.rs (`entry.lost = Some(pid)`, `settle_lost_tasks`)",
         mutation(
-            "spec.rs",
+            "spec/actions.rs",
             """    &&& pre.tasks[task_id].st == SpecTaskState::Run
     &&& !pre.tasks[task_id].inflight""",
             """    &&& pre.tasks[task_id].st == SpecTaskState::Run
@@ -361,7 +361,7 @@ SPEC_HAZARDS: tuple[SpecHazard, ...] = (
         "lemma_step_misc_preserves",
         "backends/storage-server/src/transfer/threads.rs (`State::take`, the highest priority level)",
         mutation(
-            "spec.rs",
+            "spec/actions.rs",
             "&&& forall|u: u64| pre.task_queued(u) ==> pre.tasks[u].prio <= pre.tasks[task_id].prio",
             "&&& true",
         ),
@@ -372,7 +372,7 @@ SPEC_HAZARDS: tuple[SpecHazard, ...] = (
         "lemma_step_misc_preserves",
         "backends/storage-server/src/server/exec.rs (`Server::quiescent`, `self.transfers.tasks.is_empty()`)",
         mutation(
-            "spec.rs",
+            "spec/actions.rs",
             """    &&& forall|t: u64| #[trigger] pre.tasks.contains_key(t) ==>
         (pre.tasks[t].st == SpecTaskState::Free || pre.tasks[t].st == SpecTaskState::Done)""",
             "    &&& true",
@@ -486,7 +486,7 @@ def run_verus(src_dir: Path, function: str) -> tuple[int, str]:
             "--num-threads",
             os.environ.get("VERUS_THREADS", "4"),
             "--verify-only-module",
-            "device_storage::spec",
+            "device_storage::spec::proofs",
             "--verify-function",
             function,
             str(src_dir / "lib.rs"),
@@ -500,7 +500,7 @@ def run_verus(src_dir: Path, function: str) -> tuple[int, str]:
 
 
 def run_spec_case(hazard: SpecHazard | None) -> tuple[bool, str]:
-    """Run Verus on `spec.rs` unchanged or with a hazard's guard changed.
+    """Run Verus on the spec unchanged or with a hazard's guard changed.
 
     Unchanged (`hazard` None) it must verify; with `hazard`'s guard changed it must
     fail to prove the property.

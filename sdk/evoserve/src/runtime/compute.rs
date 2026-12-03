@@ -185,7 +185,14 @@ pub fn module(source: Source, constants: &[Constant]) -> Result<Module> {
     })
 }
 
-/// Launches a compiled kernel over `grid`.
+/// Launches a compiled kernel over `grid`, as the rank's own work.
+///
+/// # Errors
+///
+/// The base's refusal, among them an argument in a [`collective::Symmetric`] buffer: the
+/// other ranks read and write that memory, so a kernel that takes it meets them and is launched
+/// as a collective of their axis ([`collective::launch`], [`collective::start`]).
+/// [`start`] refuses one alike.
 pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<()> {
     base::launch(module.id, grid.extents(), &listed(arguments))
 }
@@ -205,10 +212,7 @@ pub fn launch(module: &Module, grid: Grid, arguments: &mut [Arg<'_>]) -> Result<
 /// streamed from the host): the numbers are the same either way.
 pub fn start<'a>(module: &Module, grid: Grid, arguments: Vec<Arg<'a>>) -> Result<Started<'a>> {
     let id = base::start(module.id, grid.extents(), &listed(&arguments))?;
-    Ok(Started {
-        id: Some(id),
-        _held: arguments,
-    })
+    Ok(Started::holding(id, arguments))
 }
 
 /// A kernel started beside the forward ([`start`]), holding its arguments' tensors until it is
@@ -219,7 +223,15 @@ pub struct Started<'a> {
     _held: Vec<Arg<'a>>,
 }
 
-impl Started<'_> {
+impl<'a> Started<'a> {
+    /// The launch the base named `id`, holding `arguments` until it is waited for.
+    pub(crate) fn holding(id: u32, arguments: Vec<Arg<'a>>) -> Self {
+        Self {
+            id: Some(id),
+            _held: arguments,
+        }
+    }
+
     /// Orders the forward after the kernel: what it wrote is readable from here on, and its
     /// tensors are the caller's again.
     pub fn wait(mut self) -> Result<()> {
