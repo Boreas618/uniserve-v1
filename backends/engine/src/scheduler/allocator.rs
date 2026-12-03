@@ -222,6 +222,9 @@ pub(super) struct Allocator {
     /// queue pair. A destination still here when the next question comes is one the pool never
     /// held, which the instance is told is free ([`Self::forget_unstarted`]).
     unstarted: BTreeMap<(u32, u64), u64>,
+    /// The bytes of each page the last `allocate` placed nowhere: what a shortage that follows
+    /// it lacked, by page size (a context class's pages).
+    unplaced: Vec<u64>,
 }
 
 impl Allocator {
@@ -262,6 +265,7 @@ impl Allocator {
             called: false,
             indexed: BTreeMap::new(),
             unstarted: BTreeMap::new(),
+            unplaced: Vec::new(),
         })
     }
 
@@ -432,6 +436,16 @@ impl Allocator {
 
         let (offsets, moves) = match answer {
             Asked::Offsets(offsets) => {
+                // Refilled in place: an answer that places everything leaves it empty without
+                // allocating.
+                self.unplaced.clear();
+                self.unplaced.extend(
+                    demands
+                        .iter()
+                        .zip(&offsets)
+                        .filter(|(_, offset)| offset.is_none())
+                        .map(|(demand, _)| demand.bytes),
+                );
                 let mut places = lock(&self.host.0);
                 for (demand, offset) in demands.iter().zip(&offsets) {
                     if let Some(offset) = offset {
@@ -461,6 +475,11 @@ impl Allocator {
             },
         );
         Ok(answers)
+    }
+
+    /// The bytes of each page the last `allocate` answer placed nowhere.
+    pub(super) fn unplaced(&self) -> &[u64] {
+        &self.unplaced
     }
 
     /// Pages the pool learned are free: the host holds them no more, and the allocator is told.

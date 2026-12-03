@@ -11,14 +11,18 @@
 //! flight run: per group and context class it keeps at least the pages the steps that may be
 //! placed before the next refill take ([`Scheduler::refill`]'s low watermark), and refills to
 //! twice that by evicting the blocks no request holds that were released longest ago. It decides
-//! nothing a schedule decides: it never preempts a request or evicts a held block, and a true
-//! overload (room the unheld blocks cannot make) still falls short and is relieved by the
-//! schedule's `preempt` (`Scheduler::relieve`).
+//! nothing a schedule decides: it never preempts a request or evicts a held block, it evicts no
+//! block that the cache's least-recently-used order across the classes of an arena would not
+//! evict first (superseded decode checkpoints aside, `Blocks::supersede`), and what it leaves
+//! (a true overload, or room a class makes only from another class's bytes) still falls short
+//! and is relieved by the schedule's `preempt` (`Scheduler::relieve`).
 
 use std::collections::HashMap;
+use std::time::Instant;
 
 use evoserve::allocator::Room;
 use evoserve_core::serving::Input;
+use storage::Key;
 
 use super::super::Scheduler;
 use super::super::types::Error;
@@ -186,12 +190,41 @@ impl Scheduler {
         // The oldest released blocks no request of the group holds, offered to the machine in
         // one pass: each is granted, as nothing holds it.
         let contexts = self.serving.contexts();
+        let holders = |key: &Key| contexts.holder_count(index, &evoserve_core::key::Key(key.0));
+        // Each class's least recently used unheld block: a class gives way only blocks the
+        // cache as a whole gives way first. Its blocks used after another class's oldest one in
+        // the same arena stay; the rest of its lack falls short and is relieved as without a
+        // reserve, where the schedule's shortage policy frees the arena's bytes and the
+        // allocator moves pages to place the class's own (an arena whose classes keep pages of
+        // different sizes in separate runs makes one class's room from another's only so).
+        let oldest: Vec<(u8, u32, Option<Instant>)> = classes
+            .iter()
+            .map(|class| {
+                let used = self.blocks.oldest_use(class.class, holders);
+                (class.class, class.arena, used)
+            })
+            .collect();
         let mut victims: Vec<(u8, Vec<usize>)> = Vec::new();
         for (class, wanted) in evict {
-            let oldest = self.blocks.oldest_unheld(class, wanted, |key| {
-                contexts.holder_count(index, &evoserve_core::key::Key(key.0))
-            });
-            victims.push((class, oldest.into_iter().map(|(block, _)| block).collect()));
+            let arena = classes
+                .iter()
+                .find(|known| known.class == class)
+                .map(|known| known.arena);
+            let bound = oldest
+                .iter()
+                .filter(|&&(other, at, _)| other != class && Some(at) == arena)
+                .filter_map(|&(_, _, used)| used)
+                .min();
+            let candidates = self.blocks.oldest_unheld(class, wanted, holders);
+            // Superseded decode checkpoints lead the order and give way first whatever their age.
+            let blocks = candidates
+                .into_iter()
+                .take_while(|&(block, used)| {
+                    self.blocks.is_superseded(block) || bound.is_none_or(|bound| used <= bound)
+                })
+                .map(|(block, _)| block)
+                .collect();
+            victims.push((class, blocks));
         }
         for (class, blocks) in victims {
             if blocks.is_empty() {
