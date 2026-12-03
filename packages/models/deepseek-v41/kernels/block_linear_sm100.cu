@@ -95,9 +95,18 @@ __host__ __device__ constexpr size_t bl_smem_bytes() {
          128u;
 }
 
-template <int BM>
+// Pipeline depth of the cluster DSMEM split-K body. The low-row BF16-output form (`op = 13`:
+// `wq_kv` and `dspark.wkv`, K = 5120 split over 8 ranks = 5 slabs of 128) gets one stage per slab
+// of its K slice, so every weight slab is in flight before `griddepcontrol.wait` and no weight load
+// waits behind an MMA's stage release on the critical path after it (5 x 18 KiB of SMEM at BM = 16).
+// Other instantiations keep the 3-stage ring.
+template <int CLUSTER_Z, int BM, bool QUANT_OUT>
+__host__ __device__ constexpr int bl_dsmem_stages() {
+  return (!QUANT_OUT && CLUSTER_Z == 8 && BM <= 16) ? 5 : 3;
+}
+
+template <int BM, int STAGES = 3>
 __host__ __device__ constexpr size_t bl_c4_dsmem_smem_bytes() {
-  constexpr int STAGES = 3;
   const size_t raw = static_cast<size_t>(STAGES) *
                          (16384u + static_cast<size_t>(BM) * 128u + 1024u) +
                      static_cast<size_t>(2 * STAGES + 2) * 8u + 16u;
@@ -1726,7 +1735,7 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
   static_assert(CLUSTER_Z == 4 || CLUSTER_Z == 8, "CLUSTER_Z must be 4 or 8");
   static_assert(BM == 8 || BM == 16 || BM == 32 || BM == 64 || BM == 128, "invalid BM");
   static_assert(BM >= CLUSTER_Z, "BM must be >= CLUSTER_Z");
-  static constexpr int STAGES = 3;
+  static constexpr int STAGES = bl_dsmem_stages<CLUSTER_Z, BM, QUANT_OUT>();
   static constexpr int ACC_COLS = (BM < 32) ? 32 : BM;
   static constexpr int TMEM_COLS = (BM >= 128) ? 256 : ((BM < 32) ? 64 : 128);
   static constexpr uint32_t N_BITS = static_cast<uint32_t>(BM / 8) << 17;
@@ -3123,7 +3132,7 @@ cudaError_t launch_c8_dsmem_bf16_variant(
     unsigned n_tiles,
     unsigned tiles_m,
     cudaStream_t stream) {
-  constexpr size_t kSmem = bl_c4_dsmem_smem_bytes<BM>();
+  constexpr size_t kSmem = bl_c4_dsmem_smem_bytes<BM, bl_dsmem_stages<8, BM, false>()>();
   auto kernel = block_linear_c8_dsmem_bf16_kernel<BM>;
   const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem, /*max_shared=*/true);
   if (attr_err != cudaSuccess) return attr_err;
