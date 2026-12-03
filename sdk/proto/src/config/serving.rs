@@ -707,18 +707,21 @@ impl Default for ProfilingConfig {
 }
 
 /// The KV events every scheduler publishes (`kv_events_config`): which pages its cache holds
-/// on which medium, in SGLang's ZMQ format (`storage::events`), for KV-aware routers outside
-/// the deployment (Dynamo's, `sgl-router`, Mooncake's conductor). Each field takes effect at the
-/// schedulers' next step: a scheduler that starts publishing states the pages it commits from
-/// then on, after an `AllBlocksCleared`, and one whose endpoint changes publishes at the new one
-/// from its next step.
+/// on which medium, in SGLang's ZMQ format (`packages/protocols/kv-events`), for KV-aware
+/// routers outside the deployment (`sgl-router`, Mooncake's conductor, Dynamo's SGLang
+/// adapter). Each field takes effect at the schedulers' next step: a scheduler that starts
+/// publishing states the pages it commits from then on, and one whose endpoint changes
+/// publishes at the new one from its next step.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct KvEventsConfig {
-    /// The `tcp://<host>:<port>` endpoint the schedulers' publishers bind, `*` for every interface:
-    /// the deployment's scheduler `n` (the schedulers numbered across its replicas in order,
-    /// [`EngineArgs::replica`](crate::config::EngineArgs::replica)) binds the port plus `n`, as
-    /// SGLang's data-parallel rank `n` does. Unset, no scheduler publishes.
+    /// The `tcp://<host>:<port>` endpoint of the schedulers' publishers: the deployment's
+    /// scheduler `n` (the schedulers numbered across its replicas in order,
+    /// [`EngineArgs::replica`](crate::config::EngineArgs::replica)) publishes at the port plus
+    /// `n`, as SGLang's data-parallel rank `n` does. A wildcard host (`*`, or an IPv6 one, `::`)
+    /// is bound on the leader's node and subscribers dial it; any other host is a subscriber's
+    /// bound socket the publisher dials, which `server_config.egress` lists ([`Self::binds`]), as
+    /// SGLang decides. Unset, no scheduler publishes.
     #[reload(step)]
     pub endpoint: Option<String>,
     /// The endpoint each publisher's replay socket binds, offset as `endpoint` is: a subscriber
@@ -763,6 +766,18 @@ impl KvEventsConfig {
         let port = u16::try_from(u32::from(port).checked_add(ordinal)?).ok()?;
         let host = if host == "*" { "0.0.0.0" } else { host };
         Some(format!("tcp://{host}:{port}"))
+    }
+
+    /// Whether a publisher binds `endpoint` (its subscribers dial it) rather than dialing it:
+    /// SGLang's and vLLM's rule, a wildcard host (`*`) or an IPv6 one (`::`) binds.
+    pub fn binds(endpoint: &str) -> bool {
+        endpoint.contains('*') || endpoint.contains("::")
+    }
+
+    /// [`Self::offset`] as the `<host>:<port>` a package listens on or dials.
+    pub fn address(endpoint: &str, ordinal: u32) -> Option<String> {
+        let offset = Self::offset(endpoint, ordinal)?;
+        offset.strip_prefix("tcp://").map(str::to_owned)
     }
 }
 
@@ -954,7 +969,10 @@ mod tests {
             speculative.draft_sample_method,
             DraftSampleMethod::Probabilistic
         );
-        assert_eq!(speculative.rejection_sample_method, RejectionSampleMethod::Block);
+        assert_eq!(
+            speculative.rejection_sample_method,
+            RejectionSampleMethod::Block
+        );
         assert_eq!(speculative.check(), Ok(()));
         assert!(speculative.synthetic_conditional_rates().is_empty());
         assert!(

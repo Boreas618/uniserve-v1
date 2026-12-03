@@ -318,6 +318,13 @@ impl LeaderService {
             _ => None,
         };
         tracing::info!(connection, role = ?peer.role, "a connection of the process socket closed");
+        // The node releases the listeners the engine's packages held and what they took.
+        if let Some(engine) = engine {
+            let _ = self
+                .updater
+                .egress
+                .send((engine, proto::process::Report { kind: None }));
+        }
         self.stops
             .retain(|&(asker, _), _| asker != Asker::Connection(connection));
         self.spawning

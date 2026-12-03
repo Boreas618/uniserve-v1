@@ -30,6 +30,11 @@ either option the cases are skipped.
 - **Retirement.** As the deployment stops, the worker deletes its instance
   and then revokes its lease, which removes its card: discovery forgets it at
   once, not when its lease would have lapsed.
+- **Event plane.** A worker that states an event port registers its rank's
+  event channels (``kv-events``, ``kv_metrics``) and its KV event source
+  under its lease, and Dynamo's own KV router (``KvRouter`` of
+  ``--dynamo-python``), having routed a token request to it, scores the
+  worker by the request's blocks its events stated stored on the device.
 
 Each case registers in a namespace of its own, so cases that share the etcd
 read none of each other's records.
@@ -123,6 +128,7 @@ fn main() {
     settings.served_model_name = Some("{name}".to_owned());
     settings.lease_ttl = evoserve::time::Duration::from_secs({ttl});
     settings.files = serde_json::from_str(FILES).expect("a JSON object");
+    settings.events = {events};
     dynamo::register_with(settings);
 }
 """
@@ -164,6 +170,67 @@ asyncio.run(main(
     sys.argv[1], [int(n) for n in sys.argv[2].split(",")], int(sys.argv[3])
 ))
 """
+
+#: Routes one token request through Dynamo's KV router and waits for the
+#: router to score a worker by the request's blocks: argv is the namespace,
+#: the block size, the model's name, the request's tokens (comma-separated)
+#: and the seconds the scoring may take. Prints the router's overlap scores
+#: before and after the request as one JSON line.
+ROUTER = """
+import asyncio, json, sys, time
+from dynamo._core import DistributedRuntime, KvRouter, KvRouterConfig
+
+async def main(namespace, block_size, model, tokens, wait_s, joined_s):
+    runtime = DistributedRuntime(
+        asyncio.get_running_loop(), "etcd", "tcp", event_plane="zmq"
+    )
+    try:
+        endpoint = runtime.endpoint(f"{namespace}.backend.generate")
+        router = KvRouter(endpoint, block_size, KvRouterConfig())
+        before = await router.get_overlap_scores(tokens)
+        # The router's subscriber is admitted at the worker's next flush, at
+        # most a report period (1 s) after it dials; ZMQ delivers a
+        # subscriber only what is published after it joined.
+        await asyncio.sleep(joined_s)
+        stream = await router.generate(
+            tokens,
+            model,
+            stop_conditions={"max_tokens": 2},
+            sampling_options={"temperature": 0.0},
+        )
+        async for _ in stream:
+            pass
+        ended = time.monotonic() + wait_s
+        after = await router.get_overlap_scores(tokens)
+        while (
+            not any(w["device_blocks"] for w in after["workers"])
+            and time.monotonic() < ended
+        ):
+            await asyncio.sleep(0.5)
+            after = await router.get_overlap_scores(tokens)
+        print(json.dumps({"before": before, "after": after}), flush=True)
+    finally:
+        runtime.shutdown()
+
+asyncio.run(main(
+    sys.argv[1], int(sys.argv[2]), sys.argv[3],
+    [int(t) for t in sys.argv[4].split(",")], float(sys.argv[5]),
+    float(sys.argv[6]),
+))
+"""
+
+#: The full KV pages of the token request the event-plane case routes, and
+#: the request's tokens: those pages and a partial one.
+ROUTED_PAGES = 4
+ROUTED_TOKENS = list(range(1000, 1000 + ROUTED_PAGES * BLOCK_SIZE + 5))
+
+#: How long the router may take to score the worker once the request ended,
+#: in seconds.
+SCORED_S = 60
+
+#: How long the router waits for its subscriber to join the worker's KV
+#: events publisher before it routes, in seconds: two report periods.
+JOINED_S = 2
 
 
 class Etcd:
@@ -420,13 +487,16 @@ def worker(
     etcd: str,
     namespace: str,
     responses: str | None = None,
+    events: int | None = None,
 ) -> Iterator[tuple[Server, str]]:
     """The deployment registered as a Dynamo worker in `namespace` of
     `etcd`, until the block ends, and the address frontends reach its request
     plane at: its client listener, at a port the case chooses, since the
     address is part of its ``main``. Its egress lists `etcd` and, when given,
     `responses`, the frontend's response server it dials each response
-    stream to.
+    stream to. With `events`, the worker publishes its event plane at that
+    port, and the deployment states ``kv_events_config.endpoint`` (an SGLang
+    publisher at a port of its own), so that its scheduler states its pages.
     """  # noqa: D205
     port = free_port()
     address = f"127.0.0.1:{port}"
@@ -438,6 +508,7 @@ def worker(
         .replace("{namespace}", namespace)
         .replace("{name}", NAME)
         .replace("{ttl}", str(LEASE_TTL_S))
+        .replace("{events}", "None" if events is None else f"Some({events})")
     )
     config = {
         "model": CHECKPOINTS["qwen3"].model,
@@ -449,6 +520,8 @@ def worker(
         },
         "kv_cache_config": {"block_size": BLOCK_SIZE},
     }
+    if events is not None:
+        config["kv_events_config"] = {"endpoint": f"tcp://*:{free_port()}"}
     with deployments.serve(
         config,
         name="dynamo",
@@ -731,3 +804,109 @@ def test_a_planner_decision_becomes_the_deployments_replicas(
             "the card did not state the two ranks",
         )
         assert registered(store, namespace)[2] == lease
+
+
+def test_dynamos_kv_router_scores_the_worker_by_its_kv_events(
+    deployments: Deployments,
+    repository: Path,
+    etcd: str,
+    dynamo_python: Path,
+) -> None:
+    """The worker registers its rank's event channels and KV event source
+    under its lease, and Dynamo's KV router, having routed a token request to
+    it, scores it by the request's full pages, which its events stated
+    stored on the device.
+    """  # noqa: D205
+    namespace = f"dynamo-{uuid.uuid4().hex[:8]}"
+    store = Etcd(etcd)
+    events = free_port()
+    # The router's TCP response server, which the worker dials back with the
+    # routed request's response stream: pinned, and listed in its egress.
+    responses = f"127.0.0.1:{free_port()}"
+    response_host, _, response_port = responses.rpartition(":")
+    with worker(
+        deployments, repository, etcd, namespace, responses, events=events
+    ) as (
+        server,
+        _,
+    ):
+        # The scheduler flushes at its first pass, so the records stand
+        # before any request.
+        def channels() -> dict[str, tuple[Any, int]]:
+            return store.range(
+                f"v1/event_channels/namespace/{namespace}/component/backend/"
+            )
+
+        server.wait_until(
+            lambda: len(channels()) == 2,
+            server.scaled(60),
+            "the worker registered no event channels",
+        )
+        _, _, lease = registered(store, namespace)
+        published = {
+            record["topic"]: (record, held)
+            for record, held in channels().values()
+        }
+        assert set(published) == {"kv-events", "kv_metrics"}, published
+        for record, held in published.values():
+            assert held == lease, (record, held)
+            assert record["type"] == "EventChannel"
+            assert record["transport"] == {
+                "kind": "Zmq",
+                "config": {"endpoint": f"tcp://127.0.0.1:{events}"},
+            }
+        sources = store.range(
+            f"v1/event_sources/namespace/{namespace}/component/backend/"
+        )
+        ((source, held),) = sources.values()
+        assert held == lease
+        publisher = published["kv-events"][0]["instance_id"]
+        assert source["publisher_id"] == publisher
+        assert source["metadata"]["worker"] == {
+            "worker_id": lease,
+            "dp_rank": 0,
+        }
+        assert source["metadata"]["publisher_id"] == publisher
+
+        wait_s = server.scaled(SCORED_S)
+        ran = subprocess.run(
+            [
+                str(dynamo_python),
+                "-c",
+                ROUTER,
+                namespace,
+                str(BLOCK_SIZE),
+                NAME,
+                ",".join(str(token) for token in ROUTED_TOKENS),
+                str(wait_s),
+                str(server.scaled(JOINED_S)),
+            ],
+            env={
+                "PATH": os.environ["PATH"],
+                "HOME": os.environ["HOME"],
+                "ETCD_ENDPOINTS": f"http://{etcd}",
+                "DYN_DISCOVERY_BACKEND": "etcd",
+                "DYN_REQUEST_PLANE": "tcp",
+                "DYN_TCP_RESPONSE_STREAM_HOST": response_host,
+                "DYN_TCP_RESPONSE_STREAM_PORT": response_port,
+            },
+            capture_output=True,
+            text=True,
+            timeout=wait_s + 180,
+            check=False,
+        )
+        assert ran.returncode == 0, ran.stderr[-4000:]
+        (line,) = [line for line in ran.stdout.splitlines() if line]
+        scores = json.loads(line)
+
+    # Before the request the router held no block of it; after it, the
+    # worker's rank holds its full pages on the device.
+    assert not any(w["device_blocks"] for w in scores["before"]["workers"]), (
+        scores
+    )
+    scored = [
+        (w["worker_id"], w["dp_rank"], w["device_blocks"])
+        for w in scores["after"]["workers"]
+        if w["device_blocks"]
+    ]
+    assert scored == [(lease, 0, ROUTED_PAGES)], scores

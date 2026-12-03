@@ -254,7 +254,10 @@ impl Engine {
             command::Kind::Dialed(_)
             | command::Kind::Sent(_)
             | command::Kind::Received(_)
-            | command::Kind::HungUp(_) => Vec::new(),
+            | command::Kind::HungUp(_)
+            | command::Kind::Listened(_)
+            | command::Kind::Accepted(_)
+            | command::Kind::Unlistened(_) => Vec::new(),
             command::Kind::Room(room) => {
                 let asked = self.wanting.as_ref().is_some_and(|(id, _)| *id == room.id);
                 if !asked {

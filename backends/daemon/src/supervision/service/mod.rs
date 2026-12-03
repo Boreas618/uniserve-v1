@@ -815,7 +815,15 @@ fn asks_egress(report: &process::Report) -> bool {
     use process::report::Kind;
     matches!(
         report.kind,
-        Some(Kind::Dial(_) | Kind::Send(_) | Kind::Receive(_) | Kind::Hangup(_))
+        Some(
+            Kind::Dial(_)
+                | Kind::Send(_)
+                | Kind::Receive(_)
+                | Kind::Hangup(_)
+                | Kind::Listen(_)
+                | Kind::Accept(_)
+                | Kind::Unlisten(_)
+        )
     )
 }
 
@@ -830,6 +838,7 @@ pub(crate) struct Updater {
     pub(crate) reports: Sender<(u64, process::Report)>,
     /// Where each outbound connection ask an engine sends on its process link goes, with the
     /// engine that sent it (`supervision::EgressLink`): the node carries it out, not the updater.
+    /// A report of no kind states that the engine's process link closed.
     pub(crate) egress: Sender<(u64, process::Report)>,
     /// The updater's requests, each with where its reply goes: a request for this node gets its
     /// reply at once, one for another node when that node's daemon's reply arrives.
