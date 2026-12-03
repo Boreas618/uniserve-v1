@@ -1236,19 +1236,85 @@ LEMMA StepReceive ==
                    /\ \A k \in 0..L : GraphAt(s2, k) = GraphAt(s, k) /\ ReleasedAt(s2, k) = ReleasedAt(s, k)
             BY <5>1, StreamAppend DEF WF, GraphStep
           <5>4. WorldStreamInv(l)'
-            <6>1. stream'[l] = Append(s, j) /\ eng'[l] = e2 /\ switching'[l] = switching[l]
-              BY <1>1, <4>1, <5>1, <5>2 DEF WF, StreamInv, StreamTypeOK
-            <6>2. /\ \A x \in ReleasedAt(s, L) : x < e.next /\ x \in Nat
-                  /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
-                  /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e.next>> \in installed[r]
-              BY <2>2a, <3>a, <5>1 DEF WF, WorldStreamInv
+            <6> DEFINE s2 == Append(s, j)
+            <6>0. L \in Nat
+              BY <5>1 DEF WF
+            <6>1. stream'[l] = s2 /\ eng'[l] = e2 /\ switching'[l] = switching[l] /\ installed' = installed
+              BY <1>1, <1>2, <4>1, <5>1, <5>2 DEF WF, StreamInv, StreamTypeOK
+            <6>2. \A x \in ReleasedAt(s, L) : x < e.next /\ x \in Nat
+              BY <2>2a, <5>1 DEF WF, WorldStreamInv
             <6>3. e.next \notin ReleasedAt(s, L) \cup {e.gen}
               BY <4>0, <6>2
-            <6>4. /\ e2.gst = "preparing" /\ e2.gen = e.next /\ e2.next = m.g
-                  /\ e2.numbered = m.g
-              BY <1>1 DEF EFields
+            <6>4. /\ e2.gst = "preparing" /\ e2.gen = e.next /\ e2.next = m.g /\ e2.numbered = m.g
+                  /\ e.numbered \in Nat /\ e.gen \in Nat /\ m.g \in Nat /\ e.numbered < m.g
+              BY <1>1, <3>a DEF EFields
+            \* The conjuncts of the trial's invariant the next generation's preparation relies on.
+            <6>5. /\ \A i \in 1..L :
+                        /\ s[i].k = "bucket" =>
+                              s[i].b \in Buckets /\ \A r \in RanksOf(l) : <<s[i].b, s[i].g>> \in installed[r]
+                        /\ s[i].k = "rollback" => \A r \in RanksOf(l), b \in Buckets : <<b, s[i].kept>> \in installed[r]
+                        /\ s[i].k = "batch" => s[i].b \in Buckets
+                  /\ \A x \in ReleasedAt(s, L) : x \in Nat /\ x <= e.numbered
+                  /\ \A k \in 0..L, b \in Buckets : GraphAt(s, k)[b] \notin ReleasedAt(s, k)
+              BY <5>1 DEF WF, WorldStreamInv
+            <6>6. /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
+                  /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e.next>> \in installed[r]
+              BY <2>2a, <5>1 DEF WF, WorldStreamInv
+            <6>7. /\ Len(s2) = L + 1 /\ s2[L + 1] = j /\ \A i \in 1..L : s2[i] = s[i]
+                  /\ GraphAt(s2, L + 1) = GraphAt(s, L)
+                  /\ ReleasedAt(s2, L + 1) = ReleasedAt(s, L) \cup {e.gen}
+                  /\ \A k \in 0..L : GraphAt(s2, k) = GraphAt(s, k) /\ ReleasedAt(s2, k) = ReleasedAt(s, k)
+              BY <5>3
+            \* Each conjunct of `WorldStreamInv(l)'`, over the stream, graphs and engine it reads.
+            <6>8. \A i \in 1..Len(s2) :
+                    /\ s2[i].k = "bucket" =>
+                          s2[i].b \in Buckets /\ \A r \in RanksOf(l) : <<s2[i].b, s2[i].g>> \in installed[r]
+                    /\ s2[i].k = "rollback" => \A r \in RanksOf(l), b \in Buckets : <<b, s2[i].kept>> \in installed[r]
+                    /\ s2[i].k = "batch" => s2[i].b \in Buckets
+              <7> SUFFICES ASSUME NEW i \in 1..(L + 1)
+                           PROVE  /\ s2[i].k = "bucket" =>
+                                        s2[i].b \in Buckets /\ \A r \in RanksOf(l) : <<s2[i].b, s2[i].g>> \in installed[r]
+                                  /\ s2[i].k = "rollback" =>
+                                        \A r \in RanksOf(l), b \in Buckets : <<b, s2[i].kept>> \in installed[r]
+                                  /\ s2[i].k = "batch" => s2[i].b \in Buckets
+                BY <6>7
+              <7>1. CASE i \in 1..L
+                BY <6>5, <6>7, <7>1
+              \* The appended job releases: it is no bucket, rollback or batch.
+              <7>2. CASE i = L + 1
+                BY <6>7, <7>2
+              <7> QED
+                BY <6>0, <7>1, <7>2
+            <6>9. \A r \in RanksOf(l), b \in Buckets : <<b, e2.gen>> \in installed[r]
+              BY <6>4, <6>6
+            <6>10. e2.gst \in {"steady", "preparing", "prepared"} => \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.gen
+              BY <6>4, <6>6, <6>7
+            <6>11. /\ e2.gst = "switching" =>
+                         /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = IF b \in switching[l] THEN e2.next ELSE e2.gen
+                         /\ \A b \in switching[l], r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
+                         /\ e2.whole => switching[l] = Buckets
+                   /\ e2.gst = "trial" =>
+                         /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.next
+                         /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
+              BY <6>4
+            <6>12. e2.gen \notin ReleasedAt(s2, Len(s2))
+              BY <6>3, <6>4, <6>7
+            <6>13. /\ e2.gst # "steady" => \A x \in ReleasedAt(s2, Len(s2)) : x < e2.next
+                   /\ \A x \in ReleasedAt(s2, Len(s2)) : x \in Nat /\ x <= e2.numbered
+              BY <4>0, <6>2, <6>4, <6>5, <6>7
+            <6>14. \A k \in 0..Len(s2), b \in Buckets : GraphAt(s2, k)[b] \notin ReleasedAt(s2, k)
+              <7> SUFFICES ASSUME NEW k \in 0..(L + 1), NEW b \in Buckets
+                           PROVE  GraphAt(s2, k)[b] \notin ReleasedAt(s2, k)
+                BY <6>7
+              <7>1. CASE k \in 0..L
+                BY <6>5, <6>7, <7>1
+              \* The appended release names the trial's previous generation, which no bucket runs.
+              <7>2. CASE k = L + 1
+                BY <6>3, <6>6, <6>7, <7>2
+              <7> QED
+                BY <6>0, <7>1, <7>2
             <6> QED
-              BY <1>1, <1>2, <2>2a, <3>a, <4>0, <5>1, <5>3, <6>1, <6>2, <6>3, <6>4 DEF WorldStreamInv, WF
+              BY <6>1, <6>7, <6>8, <6>9, <6>10, <6>11, <6>12, <6>13, <6>14 DEF WorldStreamInv
           <5>5. LaunchInv(l)'
             BY <1>1, <3>a, <4>0, <5>2 DEF LaunchInv, EFields
           <5>6. /\ DOMAIN eng' = Launches /\ eng'[l] = e2 /\ \A v \in Launches \ {l} : eng'[v] = eng[v]
@@ -1414,14 +1480,85 @@ LEMMA StepReceive ==
                  /\ \A k \in 0..L : GraphAt(s2, k) = GraphAt(s, k) /\ ReleasedAt(s2, k) = ReleasedAt(s, k)
           BY <4>1, StreamAppend DEF WF, GraphStep
         <4>4. WorldStreamInv(l)'
-          <5>1. stream'[l] = Append(s, j) /\ eng'[l] = e2 /\ switching'[l] = switching[l]
-            BY <1>1, <3>1, <4>1, <4>2 DEF WF, StreamInv, StreamTypeOK
+          <5> DEFINE s2 == Append(s, j)
+          <5>0. L \in Nat
+            BY <4>1 DEF WF
+          <5>1. stream'[l] = s2 /\ eng'[l] = e2 /\ switching'[l] = switching[l] /\ installed' = installed
+            BY <1>1, <1>2, <3>1, <4>1, <4>2 DEF WF, StreamInv, StreamTypeOK
           <5>2. \A x \in ReleasedAt(s, L) : x < e.next /\ x \in Nat
             BY <2>3, <4>1 DEF WF, WorldStreamInv
           <5>3. e.next \notin ReleasedAt(s, L) \cup {e.gen}
             BY <3>0, <5>2
+          <5>4. /\ e2.gst = "steady" /\ e2.gen = e.next /\ e2.next = 0 /\ e2.numbered = e.numbered
+                /\ e.numbered \in Nat /\ e.gen \in Nat
+            BY <1>1 DEF EFields
+          \* The conjuncts of the trial's invariant the committed engine state relies on.
+          <5>5. /\ \A i \in 1..L :
+                      /\ s[i].k = "bucket" =>
+                            s[i].b \in Buckets /\ \A r \in RanksOf(l) : <<s[i].b, s[i].g>> \in installed[r]
+                      /\ s[i].k = "rollback" => \A r \in RanksOf(l), b \in Buckets : <<b, s[i].kept>> \in installed[r]
+                      /\ s[i].k = "batch" => s[i].b \in Buckets
+                /\ \A x \in ReleasedAt(s, L) : x \in Nat /\ x <= e.numbered
+                /\ \A k \in 0..L, b \in Buckets : GraphAt(s, k)[b] \notin ReleasedAt(s, k)
+            BY <4>1 DEF WF, WorldStreamInv
+          <5>6. /\ \A b \in Buckets : GraphAt(s, L)[b] = e.next
+                /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e.next>> \in installed[r]
+            BY <2>3, <4>1 DEF WF, WorldStreamInv
+          <5>7. /\ Len(s2) = L + 1 /\ s2[L + 1] = j /\ \A i \in 1..L : s2[i] = s[i]
+                /\ GraphAt(s2, L + 1) = GraphAt(s, L)
+                /\ ReleasedAt(s2, L + 1) = ReleasedAt(s, L) \cup {e.gen}
+                /\ \A k \in 0..L : GraphAt(s2, k) = GraphAt(s, k) /\ ReleasedAt(s2, k) = ReleasedAt(s, k)
+            BY <4>3
+          \* Each conjunct of `WorldStreamInv(l)'`, over the stream, graphs and engine it reads.
+          <5>8. \A i \in 1..Len(s2) :
+                  /\ s2[i].k = "bucket" =>
+                        s2[i].b \in Buckets /\ \A r \in RanksOf(l) : <<s2[i].b, s2[i].g>> \in installed[r]
+                  /\ s2[i].k = "rollback" => \A r \in RanksOf(l), b \in Buckets : <<b, s2[i].kept>> \in installed[r]
+                  /\ s2[i].k = "batch" => s2[i].b \in Buckets
+            <6> SUFFICES ASSUME NEW i \in 1..(L + 1)
+                         PROVE  /\ s2[i].k = "bucket" =>
+                                      s2[i].b \in Buckets /\ \A r \in RanksOf(l) : <<s2[i].b, s2[i].g>> \in installed[r]
+                                /\ s2[i].k = "rollback" =>
+                                      \A r \in RanksOf(l), b \in Buckets : <<b, s2[i].kept>> \in installed[r]
+                                /\ s2[i].k = "batch" => s2[i].b \in Buckets
+              BY <5>7
+            <6>1. CASE i \in 1..L
+              BY <5>5, <5>7, <6>1
+            \* The appended job releases: it is no bucket, rollback or batch.
+            <6>2. CASE i = L + 1
+              BY <5>7, <6>2
+            <6> QED
+              BY <5>0, <6>1, <6>2
+          <5>9. \A r \in RanksOf(l), b \in Buckets : <<b, e2.gen>> \in installed[r]
+            BY <5>4, <5>6
+          <5>10. e2.gst \in {"steady", "preparing", "prepared"} => \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.gen
+            BY <5>4, <5>6, <5>7
+          <5>11. /\ e2.gst = "switching" =>
+                       /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = IF b \in switching[l] THEN e2.next ELSE e2.gen
+                       /\ \A b \in switching[l], r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
+                       /\ e2.whole => switching[l] = Buckets
+                 /\ e2.gst = "trial" =>
+                       /\ \A b \in Buckets : GraphAt(s2, Len(s2))[b] = e2.next
+                       /\ \A b \in Buckets, r \in RanksOf(l) : <<b, e2.next>> \in installed[r]
+            BY <5>4
+          <5>12. e2.gen \notin ReleasedAt(s2, Len(s2))
+            BY <5>3, <5>4, <5>7
+          <5>13. /\ e2.gst # "steady" => \A x \in ReleasedAt(s2, Len(s2)) : x < e2.next
+                 /\ \A x \in ReleasedAt(s2, Len(s2)) : x \in Nat /\ x <= e2.numbered
+            BY <3>0, <5>4, <5>5, <5>7
+          <5>14. \A k \in 0..Len(s2), b \in Buckets : GraphAt(s2, k)[b] \notin ReleasedAt(s2, k)
+            <6> SUFFICES ASSUME NEW k \in 0..(L + 1), NEW b \in Buckets
+                         PROVE  GraphAt(s2, k)[b] \notin ReleasedAt(s2, k)
+              BY <5>7
+            <6>1. CASE k \in 0..L
+              BY <5>5, <5>7, <6>1
+            \* The appended release names the trial's previous generation, which no bucket runs.
+            <6>2. CASE k = L + 1
+              BY <5>3, <5>6, <5>7, <6>2
+            <6> QED
+              BY <5>0, <6>1, <6>2
           <5> QED
-            BY <1>1, <1>2, <2>3, <3>0, <4>1, <4>3, <5>1, <5>2, <5>3 DEF WorldStreamInv, WF, EFields
+            BY <5>1, <5>7, <5>8, <5>9, <5>10, <5>11, <5>12, <5>13, <5>14 DEF WorldStreamInv
         <4>5. LaunchInv(l)'
           BY <1>1, <3>0, <4>2 DEF LaunchInv, EFields
         <4>6. /\ DOMAIN eng' = Launches /\ eng'[l] = e2 /\ \A v \in Launches \ {l} : eng'[v] = eng[v]
