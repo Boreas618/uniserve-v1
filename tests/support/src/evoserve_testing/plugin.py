@@ -39,6 +39,7 @@ With pytest-xdist, ``-n auto`` starts one worker per GPU the run may lease
 from __future__ import annotations
 
 import shutil
+import signal
 import sysconfig
 import tomllib
 from pathlib import Path
@@ -203,6 +204,36 @@ def pytest_configure(config: pytest.Config) -> None:
                 f"{tested}: pass --rootdir=<the checkout of the tests>, or "
                 "state each path option as --option=PATH"
             )
+
+
+class Terminated(KeyboardInterrupt):
+    """The session was asked to end (``SIGTERM``, ``SIGHUP``)."""
+
+
+def _terminate(number: int, _frame: object) -> None:
+    """End the session as an interruption does, once: the case in progress
+    unwinds, so each deployment it started stops and is retired on every
+    host (:mod:`evoserve_testing.deployments`), and a second request while
+    it does so is ignored rather than cutting the retirement short.
+    """  # noqa: D205
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    raise Terminated(f"the session received {signal.Signals(number).name}")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_sessionstart(session: pytest.Session) -> None:
+    """Ends the session on ``SIGTERM`` or ``SIGHUP`` as on an interruption.
+
+    Python's default for both ends the process at once, which leaves every
+    server the case started running, on this host and on a second host,
+    with its GPUs claimed; a runner that holds GPU locks for the session
+    (a ``timeout`` around it, a ``kill`` of it) then releases them over GPUs
+    still in use. Ended this way, the session returns only once its cases'
+    deployments are retired, so whoever waits for it may release the GPUs.
+    """
+    signal.signal(signal.SIGTERM, _terminate)
+    signal.signal(signal.SIGHUP, _terminate)
 
 
 @pytest.fixture(scope="session")
