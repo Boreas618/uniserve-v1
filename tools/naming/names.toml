@@ -3753,7 +3753,7 @@ paths = ["core/src/requests.rs", "core/src/requests/**", "core/tests/**"]
 # source: Linux mm / CUDA: an allocation reserved but not yet populated (MAP_POPULATE /
 # cuMemCreate before cuMemMap)
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "pending"
 to = "unpopulated"
@@ -3763,7 +3763,7 @@ paths = ["core/src/device_storage/**"]
 # source: Linux mm: page reference (page_ref / get_page): the tensor holds a reference to the
 # process
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "refers"
 to = "references"
@@ -3772,7 +3772,7 @@ paths = ["core/src/device_storage/**"]
 
 # source: Linux mm: page reference
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "tensor_refers"
 to = "tensor_references"
@@ -3781,7 +3781,7 @@ paths = ["core/src/device_storage/**"]
 
 # source: Linux kernel: refcount drop (put/drop of a retained reference)
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "gone_retain"
 to = "dropped_retain"
@@ -3790,7 +3790,7 @@ paths = ["core/src/device_storage/**"]
 
 # source: root choice: fence → Revocation (seL4_CNode_Revoke)
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "spec_shoot_failed"
 to = "spec_revocation_failed"
@@ -3799,7 +3799,7 @@ paths = ["core/src/device_storage/**"]
 
 # source: root choice: fence → Revocation (seL4_CNode_Revoke)
 [[rename]]
-id = "h-worktree-agent-ac8b9e3bba578323d:core-src-device_storage-spec.rs"
+id = "h-core-src-device_storage-spec.rs"
 area = "device-storage"
 from = "spec_fenced"
 to = "spec_revoked"
@@ -4249,28 +4249,28 @@ name = "core/src/decision.rs 的 2 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-a208eee2bb4d81966:core-src-updater-spec.rs"
-name = "worktree-agent-a208eee2bb4d81966:core/src/updater/spec.rs 的 3 个证明辅助名"
+id = "h-core-src-updater-spec.rs"
+name = "core/src/updater/spec.rs 的 3 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-a208eee2bb4d81966:core-src-updater-transitions.rs"
-name = "worktree-agent-a208eee2bb4d81966:core/src/updater/transitions.rs 的 10 个证明辅助名"
+id = "h-core-src-updater-transitions.rs"
+name = "core/src/updater/transitions.rs 的 10 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-a964a4020f057f71f:core-src-scheduler.rs"
-name = "worktree-agent-a964a4020f057f71f:core/src/scheduler.rs 的 1 个证明辅助名"
+id = "h-core-src-scheduler.rs"
+name = "core/src/scheduler.rs 的 1 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-aa39032294ef6f39f:core-src-contexts-keys.rs"
-name = "worktree-agent-aa39032294ef6f39f:core/src/contexts/keys.rs 的 7 个证明辅助名"
+id = "h-core-src-contexts-keys.rs"
+name = "core/src/contexts/keys.rs 的 7 个证明辅助名"
 
 # proof helper names kept
 [[kept]]
-id = "h-worktree-agent-aa39032294ef6f39f:core-src-contexts-types.rs"
-name = "worktree-agent-aa39032294ef6f39f:core/src/contexts/types.rs 的 1 个证明辅助名"
+id = "h-core-src-contexts-types.rs"
+name = "core/src/contexts/types.rs 的 1 个证明辅助名"
 
 # `child::Result` (the decided name of `Outcome`) shadows the prelude's `Result` in its own
 # module.

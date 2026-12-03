@@ -59,7 +59,7 @@ $PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-tp1-module
 $PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-mtp-module|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 1800
 $PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-f16|$CASES/bespoke/revision-1/runs|--launch-timeout-s 1800
 $PRIMARY_HOST:0|$TREE/tools/cases/bespoke/profiles.toml|evoserve-qwen-chunked-delta|$CASES/bespoke/revision-1/runs|--launch-timeout-s 1800
-$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-h3-w1|$CASES/bespoke/revision-1/runs|--launch-timeout-s 3600
+$PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-h3-t2va-5s|$CASES/bespoke/revision-1/runs|--launch-timeout-s 3600
 $PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-fasth3|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 3600
 $PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-dsv41-tp4|$CASES/bespoke/revision-1/runs|--reuse-deployment --launch-timeout-s 2400
 $PRIMARY_HOST:0,1,2,3|$TREE/tools/cases/bespoke/profiles.toml|evoserve-dsv41-tp4-c16|$CASES/bespoke/revision-1/runs|--launch-timeout-s 2400

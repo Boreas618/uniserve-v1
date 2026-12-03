@@ -32,11 +32,11 @@ pub struct ContextDecl {
     pub by_content: bool,
     /// Bytes per position (for `Append`) or bytes per value (for `Overwrite`).
     pub bytes_per_position: u64,
-    /// R3: positions past a step's bound the step writes in this appended context (a drafter's
+    /// Positions past a step's bound the step writes in this appended context (a drafter's
     /// chain). They are reserved with the step, never published, and unwritten until a later
     /// step computes them. `0` for an overwritten context.
     pub ahead: usize,
-    /// R4: the tokens past a position its content depends on (an entry that embeds the token
+    /// The tokens past a position its content depends on (an entry that embeds the token
     /// after it). A step chooses one token after its last position, so this is `0` or `1`;
     /// `0` for an overwritten or `content` context. Block keys cover these tokens too.
     pub after: usize,
@@ -65,7 +65,7 @@ pub enum KeyForm {
     Tail,
 }
 
-/// R5: the key of a shared block. The executable identity is the SHA-256 chain digest of
+/// The key of a shared block. The executable identity is the SHA-256 chain digest of
 /// [`crate::key`] (`keys::block_digest`); the token preimage is ghost.
 ///
 /// Named backend assumption H1: SHA-256 chain digests do not collide. The layer compares keys by
@@ -567,14 +567,14 @@ impl ContextDecl {
         }
     }
 
-    /// R3: a step writes this appended context at up to `positions` positions past its bound.
+    /// A step writes this appended context at up to `positions` positions past its bound.
     #[must_use]
     pub fn ahead(mut self, positions: usize) -> Self {
         self.ahead = positions;
         self
     }
 
-    /// R4: each position of this appended context depends on the `positions` tokens after it.
+    /// Each position of this appended context depends on the `positions` tokens after it.
     #[must_use]
     pub fn after(mut self, positions: usize) -> Self {
         self.after = positions;
