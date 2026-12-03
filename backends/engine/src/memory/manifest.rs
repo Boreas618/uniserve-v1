@@ -311,11 +311,21 @@ pub(crate) fn fingerprints<'k>(
     fingerprints
 }
 
-/// The key a manifest of `text` is retained under: the digest of its text, so a rank whose
-/// weights did not change retains the same manifest again.
-pub(crate) fn key(text: &str) -> Key {
+/// The key the manifest of the weights retained under `records`, in the manifest's order, is
+/// retained under: the digest of the manifest's [`VERSION`] and of those records.
+///
+/// A record is the digest of a weight's whole key and of the GPU its copy lies on
+/// (`storage::key::device_weight`), and the manifest's text ([`text`]) states nothing but what
+/// those keys determine, in the form its version names. Equal records under one version are
+/// therefore one manifest, whatever process stated it: a rank whose weights did not change
+/// finds the manifest an earlier epoch retains under this key and retains it again, without
+/// stating its text anew.
+pub(crate) fn key(records: impl IntoIterator<Item = Key>) -> Key {
     let mut digest = storage::key::Digest::new(b"evoserve-weights-manifest");
-    digest.text(text);
+    digest.number(VERSION);
+    for record in records {
+        digest.bytes(&record.0);
+    }
     digest.key()
 }
 
@@ -484,7 +494,7 @@ mod tests {
                 ));
             }
             let text = text(&retained).unwrap();
-            let manifest = super::key(&text);
+            let manifest = super::key(keys.iter().map(|key| record(key, *gpu)));
             tensors.push(listed(manifest, NAME, Location::Host { numa_node: None }));
             manifests.insert(manifest, text);
         }
