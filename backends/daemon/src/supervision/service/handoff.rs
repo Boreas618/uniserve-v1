@@ -201,7 +201,7 @@ impl LeaderService {
     }
 
     /// The handoff of everything the service holds, with the updater's ends it held, which a
-    /// failed exec gives back to it ([`super::Daemon::take_back`]).
+    /// failed exec gives back to it ([`crate::supervision::Daemon::take_back`]).
     ///
     /// # Errors
     ///
