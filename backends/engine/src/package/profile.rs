@@ -1141,14 +1141,13 @@ fn assert_verification_profiles(what: &str, model: &Model, axes: &[Split], draft
 }
 
 /// The Ergo package with its DSpark drafter (`Amazon-FMR/Ergo-dspark`, composed as the drafter
-/// component) drafting 8 sampled drafts a step that block verification judges, the deployment
-/// step 4 of the model-support plan serves, loads and profiles on one rank holding the whole
-/// model and on every rank of its tensor split of eight: its prompt and decode steps, which
-/// draft, and its verification, which judges the drafts by the slots' draft distributions and
-/// drafts again. It declares the draft cache beside its two contexts; a rank opened for
-/// greedy drafts under the standard rule profiles too, and so does every rank of the timing
-/// version, sampled drafts under the synthetic rule at 7 tokens a verification, which keeps no
-/// distributions and draws each draft on the ranks' vocabulary shards.
+/// component) drafting 8 sampled drafts a step that block verification judges, which serves, loads
+/// and profiles on one rank holding the whole model and on every rank of its tensor split of eight:
+/// its prompt and decode steps, which draft, and its verification, which judges the drafts by the
+/// slots' draft distributions and drafts again. It declares the draft cache beside its two
+/// contexts; a rank opened for greedy drafts under the standard rule profiles too, and so does
+/// every rank of the timing version, sampled drafts under the synthetic rule at 7 tokens a
+/// verification, which keeps no distributions and draws each draft on the ranks' vocabulary shards.
 #[test]
 #[ignore = "reads the checkpoints the deployment tests/deployments/ergo and its drafter name and \
             builds a package for wasm32"]
