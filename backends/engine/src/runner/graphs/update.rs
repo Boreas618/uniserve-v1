@@ -273,7 +273,8 @@ pub(crate) struct RetargetPlan {
 }
 
 impl RetargetPlan {
-    /// Clones and retargets the CUDA graph templates and optionally pre-instantiates hot buckets.
+    /// Clones and retargets the CUDA graph templates, and instantiates the copy when the serving
+    /// graph it replaces is instantiated ([`Graphs::plan_retarget`]).
     ///
     /// # Errors
     ///
@@ -677,9 +678,17 @@ impl Graphs {
                 )));
             }
         };
-        // Pre-instantiate hot buckets that have already served traffic so the first replay after
-        // switching takes no `cuGraphInstantiate` stall on the serving thread.
-        let pre_instantiate = state.uses.get(bucket).copied().unwrap_or(0) > 0;
+        // A copy of a graph whose serving executable is instantiated is instantiated beside
+        // serving, as a graph captured again for its bucket is (`worker::capture`): every
+        // bucket the warm-up instantiated, whether a workload replayed it yet or not, so no
+        // first replay after the switch takes a `cuGraphInstantiate` on the serving thread. Its
+        // device memory lies in the rank's standing update room, which holds a second executable
+        // of every such graph (`Graphs::instantiate`).
+        let pre_instantiate = !graph.at_first_replay
+            && graph
+                .executable
+                .as_ref()
+                .is_some_and(|executable| executable.renewed().is_some());
         graph.plan_retarget(&next, replaced, pairs, pre_instantiate)
     }
 
