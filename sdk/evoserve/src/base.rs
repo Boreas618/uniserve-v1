@@ -768,6 +768,12 @@ pub fn launch_along(axis: Axis, module: u32, grid: [u64; 3], arguments: &[Argume
     Proxy::<dyn ModuleObject>::new(module).launch_along(axis.code(), grid, arguments)
 }
 
+/// Starts `module` over `grid` with `arguments` beside the forward as a collective of the ranks
+/// of `axis`; the value names it to [`finish`].
+pub fn start_along(axis: Axis, module: u32, grid: [u64; 3], arguments: &[Argument]) -> Result<u32> {
+    Proxy::<dyn ModuleObject>::new(module).start_along(axis.code(), grid, arguments)
+}
+
 /// Copies `from` into `to`.
 pub fn copy(to: u32, from: u32) -> Result<()> {
     Proxy::<dyn TensorObject>::new(to).copy_from(from)
@@ -1034,7 +1040,6 @@ pub fn observation_stats(names: &[String]) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::startup()?.stats_snapshot(names)
 }
 
-// NAME-PENDING: `fetch_stats`.
 /// Fetches the next rows of the cursor `cursor` over the daemon's `stats` observation table, as
 /// a JSON array, empty once it read every row; its first fetch declares it over the metrics
 /// `names` (every metric when empty).
@@ -1042,7 +1047,6 @@ pub fn fetch_stats(cursor: u32, names: &[String]) -> Result<Vec<u8>> {
     Proxy::<dyn ObservationObject>::startup()?.fetch_stats(cursor, names)
 }
 
-// NAME-PENDING: `fetch_events`.
 /// Fetches the next rows of the cursor `cursor` over the daemon's `events` observation table, as
 /// a JSON array, empty once it read every row; its first fetch declares it over the event `kinds`
 /// (every kind when empty).

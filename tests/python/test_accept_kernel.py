@@ -32,6 +32,8 @@ from types import ModuleType
 from typing import Any
 
 import pytest
+from evoserve_testing.devices import check_cuda as _checked
+from evoserve_testing.kernels import chi_square_z, u32
 
 torch = pytest.importorskip("torch")
 
@@ -73,18 +75,6 @@ def load(path: Path) -> ModuleType:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
-
-
-def _checked(result):
-    from cuda.bindings import driver
-
-    err = result[0] if isinstance(result, tuple) else result
-    assert err == driver.CUresult.CUDA_SUCCESS, f"CUDA driver error {err}"
-    return (
-        result[1]
-        if isinstance(result, tuple) and len(result) == 2
-        else result[1:]
-    )
 
 
 @pytest.fixture(scope="module")
@@ -137,11 +127,6 @@ def commit_kernels(
         }
     finally:
         _checked(driver.cuModuleUnload(mod))
-
-
-def u32(values: list[int]) -> torch.Tensor:
-    """A U32 device tensor of ``values``."""
-    return torch.tensor(values, dtype=torch.int64).to(torch.uint32).cuda()
 
 
 def i32(values: list[int]) -> torch.Tensor:
@@ -682,20 +667,6 @@ def verify(
     )
     second = torch.where(kept >= 1, chosen[:, 1], following)
     return kept, chosen[:, 0], second
-
-
-def chi_square_z(observed: torch.Tensor, expected: torch.Tensor) -> float:
-    """The chi-square statistic of ``observed`` against ``expected`` counts.
-
-    Over the cells that expect at least five, as a standard normal deviate by
-    the Wilson-Hilferty transformation.
-    """
-    cells = expected >= 5
-    statistic = float((((observed - expected) ** 2) / expected)[cells].sum())
-    freedom = int(cells.sum()) - 1
-    scaled = (statistic / freedom) ** (1 / 3)
-    mean, spread = 1 - 2 / (9 * freedom), math.sqrt(2 / (9 * freedom))
-    return (scaled - mean) / spread
 
 
 def assert_target_distributed(

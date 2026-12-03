@@ -1,5 +1,5 @@
 //! Batch output application and client event emission (`Scheduler::update`, `end`, `cancel`,
-//! `consumed`, SD §7.2).
+//! `consumed`).
 
 use std::collections::BTreeMap;
 use std::time::Instant;
@@ -16,7 +16,7 @@ use super::super::Scheduler;
 use super::super::entry::Entry;
 use super::super::types::Error;
 
-/// Batch outputs (SD §7.2).
+/// Batch outputs.
 impl Scheduler {
     /// Applies a batch's output: each row's outcome joins its launched step's, a failed call's
     /// error is kept for its request's terminal, and once every part of the step returned the

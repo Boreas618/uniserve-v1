@@ -1,6 +1,5 @@
-//! Speculation (SD §8.1): a deployment whose token groups verify in place of decoding (SD §3.3
-//! `Verify`; §7.2 "Speculation"). The proposals stay on the device (`evoserve::progress::Commit`):
-//! the host learns only what each call committed.
+//! Speculation: a deployment whose token groups verify in place of decoding. The proposals stay on
+//! the device (`evoserve::progress::Commit`): the host learns only what each call committed.
 //!
 //! How many drafts a verification carries is the model's `next` to state; a deployment that
 //! registers no model progresses one position a call with its group's progress function, here a
@@ -103,10 +102,10 @@ fn verifications(harness: &Harness, id: RequestId) -> Vec<(i32, Vec<u32>)> {
         .collect()
 }
 
-/// A deployment whose token groups verify in place of decoding, as a speculating rank states
-/// them, serves token requests: the workers serve understanding when they serve a prefill and
-/// token progress, and a verification is a speculating deployment's token progress (SD §7.2, the
-/// features of the workers). A request is admitted, verifies its way to its length and finishes.
+/// A deployment whose token groups verify in place of decoding, as a speculating rank states them,
+/// serves token requests: the workers serve understanding when they serve a prefill and token
+/// progress, and a verification is a speculating deployment's token progress. A request is
+/// admitted, verifies its way to its length and finishes.
 #[test]
 fn a_deployment_that_verifies_in_place_of_decoding_serves_token_requests() {
     let mut harness = Deployment::tokens().speculative(DRAFTS).verifying().build();
@@ -148,11 +147,11 @@ fn a_verification_behind_one_whose_drafts_were_rejected_writes_the_blocks_it_hol
     }
 }
 
-/// A change of numerics at a boundary of a speculating deployment (a generation's switch)
-/// replaces the machine's declarations: the boundary is reached only once the pool answered every
-/// placement the verifications in flight asked, so the machine's decision is closed and it takes
-/// the replacement. Every running request is preempted, resumed and generates the model's tokens
-/// to its length (SD §2.4 `Numerics`).
+/// A change of numerics at a boundary of a speculating deployment (a generation's switch) replaces
+/// the machine's declarations: the boundary is reached only once the pool answered every placement
+/// the verifications in flight asked, so the machine's decision is closed and it takes the
+/// replacement. Every running request is preempted, resumed and generates the model's tokens to its
+/// length.
 #[test]
 fn a_change_of_numerics_while_requests_verify_resumes_each_to_its_length() {
     for right in [0, 3] {
@@ -260,12 +259,12 @@ fn a_recurrent_verification_whose_drafts_are_rejected_commits_and_runs_on() {
     assert_eq!(harness.tokens(id), model(key, 10, 24));
 }
 
-/// A verification whose positions cross a block's end has its `Grow` place the recurrent
-/// state's checkpoint there, which its commit snapshots; when its drafts are taken back before
-/// that end, the checkpoint stays the request's own with no cell of the machine naming it, as
-/// does the live state page. A preemption gives both back with every page the request holds:
-/// once a change of numerics preempted every running request, the pool holds no page of theirs,
-/// only the slot rows they keep (SD §3.4 "Recurrent-state checkpoints").
+/// A verification whose positions cross a block's end has its `Grow` place the recurrent state's
+/// checkpoint there, which its commit snapshots; when its drafts are taken back before that end,
+/// the checkpoint stays the request's own with no cell of the machine naming it, as does the live
+/// state page. A preemption gives both back with every page the request holds: once a change of
+/// numerics preempted every running request, the pool holds no page of theirs, only the slot rows
+/// they keep.
 #[test]
 fn a_preemption_gives_back_the_checkpoints_a_rejected_verification_placed() {
     let mut harness = Deployment::tokens()

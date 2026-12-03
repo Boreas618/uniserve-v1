@@ -25,13 +25,11 @@ pub enum Fault {
     /// by another instance's call in progress.
     NoHandle(Handle),
 
-    // NAME-PENDING: Stale
     /// The handle named an entry whose term ended (the call that lent it returned, it was
     /// released or taken back): its slot's generation has moved past the handle's, as POSIX's
     /// `ESTALE` names a handle whose object is gone.
     Stale(Handle),
 
-    // NAME-PENDING: OutOfRange
     /// A view of the handle's object reaches a byte the handle does not name, as Zircon's
     /// `ZX_ERR_OUT_OF_RANGE` refuses an access past a VMO's range.
     OutOfRange(Handle),
@@ -57,7 +55,6 @@ pub enum Fault {
     /// The package attempted to register an implementation after `main` returned.
     Sealed { interface: String, key: String },
 
-    // NAME-PENDING: `Pinned`.
     /// A piece of work places a request whose steps are in flight on another group than the one
     /// computing them.
     Pinned { request: RequestId, group: GroupId },

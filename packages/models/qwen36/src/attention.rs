@@ -19,14 +19,35 @@ use layers::ops::{
 };
 use layers::prelude::*;
 
-/// Optional per-call attention coordinate overrides passed through to [`PagedAttentionArgs`].
+/// Where an attention call's tokens sit in the request's keys and values, passed to the
+/// rotation's cache write, the staged attention and the gated un-staging: the step's own
+/// columns ([`AttentionCoords::step`], every override unbound), or a drafter pass's
+/// (`layers::nn::Pass`).
 #[derive(Clone, Copy)]
 pub struct AttentionCoords<'a> {
+    /// `[rows]` U32: the positions each row holds once its tokens are written, or unbound.
     pub lengths: &'a Tensor,
+    /// `[rows + 1]` U32: where each row's tokens begin, or unbound.
     pub offsets: &'a Tensor,
+    /// `[rows]` U32: the tokens each row writes, or unbound.
     pub queries: &'a Tensor,
+    /// `[tokens]` U32: the cache slot each token writes, `u32::MAX` for none, or unbound.
     pub slots: &'a Tensor,
+    /// The tokens of a row's span: [`DEFAULT_SPAN`] for the step's own.
     pub span: usize,
+}
+
+impl<'a> AttentionCoords<'a> {
+    /// The step's own columns, every override `unbound`.
+    pub fn step(unbound: &'a Tensor) -> Self {
+        Self {
+            lengths: unbound,
+            offsets: unbound,
+            queries: unbound,
+            slots: unbound,
+            span: DEFAULT_SPAN,
+        }
+    }
 }
 
 /// Causal self-attention over the request's appended keys and values, its heads gated.
@@ -111,36 +132,9 @@ impl GatedAttention {
         })
     }
 
-    /// Attends the step's tokens `x`, `[tokens, hidden]`, over `context` as its layer `layer`:
-    /// the keys and values earlier steps wrote, and the ones this step writes at the tokens'
-    /// positions. `rope` is the batch's factor tables, which turn the leading channels of each
-    /// head they span.
-    pub fn forward(
-        &self,
-        x: &Tensor,
-        rope: (&Tensor, &Tensor),
-        context: &mut Context,
-        layer: usize,
-    ) -> Result<Partial> {
-        let unbound = Tensor::unbound();
-        self.forward_over(
-            x,
-            rope,
-            context,
-            layer,
-            AttentionCoords {
-                lengths: &unbound,
-                offsets: &unbound,
-                queries: &unbound,
-                slots: &unbound,
-                span: DEFAULT_SPAN,
-            },
-        )
-    }
-
     /// Attends `x` over `context` up to the `[tokens, heads * head_dim]` gated pre-`o_proj`
     /// activations, allowing callers to fuse `o_proj` with downstream projections.
-    pub fn core_forward_over(
+    pub fn core_forward(
         &self,
         x: &Tensor,
         rope: (&Tensor, &Tensor),
@@ -234,8 +228,11 @@ impl GatedAttention {
         self.output.dense_weight()
     }
 
-    /// Attends `x` over `context` using explicit per-call [`AttentionCoords`] overrides.
-    pub fn forward_over(
+    /// Attends the tokens `x`, `[tokens, hidden]`, over `context` as its layer `layer`: the keys
+    /// and values earlier steps wrote, and the ones this call writes at the places `coords`
+    /// state. `rope` is the call's factor tables, which turn the leading channels of each head
+    /// they span.
+    pub fn forward(
         &self,
         x: &Tensor,
         rope: (&Tensor, &Tensor),
@@ -243,7 +240,7 @@ impl GatedAttention {
         layer: usize,
         coords: AttentionCoords<'_>,
     ) -> Result<Partial> {
-        let gated = self.core_forward_over(x, rope, context, layer, coords)?;
+        let gated = self.core_forward(x, rope, context, layer, coords)?;
         self.output.forward(&gated)
     }
 }

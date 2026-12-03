@@ -935,6 +935,120 @@ def test_a_change_of_layout_moves_device_memory_and_reaches_the_host_tier(
     assert streaming.usage == reference_usage
 
 
+def _tensor_parallel(degree: int) -> Config:
+    """The options of one replica of `degree` tensor-parallel ranks on the
+    case's first `degree` GPUs.
+    """  # noqa: D205
+    return client.layout(
+        [
+            {
+                "id": "model",
+                "ranks": [f"cuda:{rank}" for rank in range(degree)],
+                "queue_depth": 2,
+                "blocks": {"model": {"tensor_parallel_size": degree}},
+            }
+        ]
+    )
+
+
+def _counted(tokens: list[str]) -> int:
+    """How many numbers of the count `tokens` spell, each one more than the
+    one before from 1; the last, which the stream may have cut, is left out.
+    """  # noqa: D205
+    numbers = "".join(tokens).split(", ")[:-1]
+    assert numbers == [str(n) for n in range(1, len(numbers) + 1)], numbers
+    return len(numbers)
+
+
+# Each change of degree leases the GPUs of the larger of its two degrees.
+@pytest.mark.parametrize(
+    ("serving", "target"),
+    [
+        pytest.param(2, 4, marks=pytest.mark.gpus(4)),
+        pytest.param(4, 2, marks=pytest.mark.gpus(4)),
+        pytest.param(4, 8, marks=pytest.mark.gpus(8)),
+        pytest.param(8, 4, marks=pytest.mark.gpus(8)),
+    ],
+)
+@pytest.mark.parametrize(
+    "checkpoint",
+    [
+        "qwen3",
+        pytest.param("qwen3.6", marks=pytest.mark.model("qwen3.6")),
+        pytest.param(
+            "qwen3.8-flash-next-nvfp4", marks=pytest.mark.model("qwen4_exp")
+        ),
+    ],
+)
+def test_a_change_of_tensor_parallel_degree_copies_the_weights_between_gpus(
+    deployments: Deployments, checkpoint: str, serving: int, target: int
+):
+    """A change of the tensor-parallel degree is another layout: the target
+    replica starts beside the serving one on the case's first GPUs (on the
+    serving replica's GPUs and more for a larger degree, on part of them for
+    a smaller one) and takes every weight from the copies the serving
+    epoch's GPUs hold, sliced anew for its ranks, through the Storage
+    Server's copy manifests within each GPU and over the links between them:
+    no rank of the committed epoch reads a byte from the checkpoint
+    (``evoserve_weights_checkpoint_bytes``), and each derived its weights
+    (``evoserve_weights_derived_bytes``). The count streaming across the
+    switch moves to the target, which continues it, so the client reads one
+    uninterrupted count. Qwen3-MoE splits its attention heads and every
+    expert's width; Qwen3.6 also its gated delta layers' heads and channels;
+    Qwen3.8 Flash Next's NVFP4 experts are padded to another width at each
+    degree (160 of 640 columns a rank at four, padded to 192), which the
+    target converts on its GPUs.
+    """  # noqa: D205
+    model = {"model": CHECKPOINTS[checkpoint].model}
+    with _serve(
+        deployments, model, _tensor_parallel(serving), READ_TRIAL
+    ) as server:
+        engines_before = updates.running_engine_pids(server)
+        streams = [Streaming(server)]
+        streams[0].wait_for(EARLY_TOKENS)
+        # The target derives its weights before its switch, which can take
+        # longer than one count streams: the count starts again whenever it
+        # ends, so a count is in flight when the target is promoted.
+        with _on_trial(server, _tensor_parallel(target), streams) as trial:
+            assert trial.update["shrink"] is True, trial.update
+            promoted = admin.wait_for_log(
+                server, "update", after=trial.after, phase="switching"
+            ).time
+            crossing, served = _crossing(server, streams, promoted)
+            _committed(trial)
+
+        # Once the previous epoch's engine ended, its series are stale, and
+        # the gauges state the committed epoch's ranks alone.
+        _released(server, trial.epoch, engines_before)
+        after = admin.now(server)
+        read = {
+            sample.labels["rank"]: int(sample.value)
+            for sample in admin.gauge(
+                server, "evoserve_weights_checkpoint_bytes", after=after
+            )
+        }
+        derived = {
+            sample.labels["rank"]: int(sample.value)
+            for sample in admin.gauge(
+                server, "evoserve_weights_derived_bytes", after=after
+            )
+        }
+
+    assert read == dict.fromkeys(map(str, range(target)), 0), read
+    assert set(derived) == set(read), derived
+    assert all(bytes_ > 0 for bytes_ in derived.values()), derived
+    # The count the serving epoch admitted before the promotion read tokens
+    # past it, to its full length, and counts on without a break.
+    assert any(read_at > promoted for read_at in crossing.read_at), (
+        "the crossing count read no token past the promotion"
+    )
+    count = COUNT["max_completion_tokens"]
+    assert served.fields["finish_reason"] == "length", served
+    assert crossing.usage is not None, "the count reported no usage"
+    assert crossing.usage["completion_tokens"] == count, crossing.usage
+    _counted(crossing.tokens)
+
+
 # The share of the GPU a deployment whose target loads every weight again
 # serves with: both epochs' weights, the target's graph pool and the KV
 # regions fit in it.

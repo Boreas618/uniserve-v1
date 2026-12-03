@@ -81,7 +81,6 @@ pub const REQUEST_ID_BYTES: usize = 128;
 /// ends, so the header's resolution, one second.
 pub const RETRY_AFTER: Duration = Duration::from_secs(1);
 
-// NAME-PENDING: `VideoJobs`, `max_jobs`, `max_retained_bytes`, `retention`.
 /// The records the leader daemon keeps of background requests, video jobs
 /// (`server_config.video_jobs`), when the deployment states none: as many records as a client
 /// lists at once, the retained videos of a few dozen five-second jobs, and an hour to download
@@ -135,8 +134,10 @@ pub struct ServerConfig {
     /// Longest drain of in-flight requests at shutdown; zero stops at once.
     #[serde(with = "values::duration")]
     pub shutdown_timeout: Duration,
-    /// Add an `X-Request-Id` response header with the ID the request ran
-    /// under.
+    /// Add an `X-Request-Id` header to every HTTP response with the ID the
+    /// request ran under: the client's `X-Request-Id` that `max_request_id`
+    /// admits, else one the server generates, which the request then runs
+    /// under (and is named by, in place of an ID its body states).
     pub request_id_headers: bool,
     /// Largest request head (request line and headers), and largest trailer
     /// section of a chunked request body; a larger head is responded to with 431.
@@ -147,8 +148,9 @@ pub struct ServerConfig {
     /// of it ([`video_body_bytes`]); a larger body is responded to with 413.
     #[serde(with = "values::byte_count")]
     pub max_request_body: usize,
-    /// Time a server-sent-events response waits for its next event before a
-    /// comment keeps the connection alive.
+    /// Time a server-sent-events response waits for its next event, once its
+    /// head is sent, before a comment keeps the connection alive; zero sends
+    /// none.
     #[serde(with = "values::duration")]
     pub stream_keep_alive: Duration,
     /// Longest client `X-Request-Id` taken as the request's ID; a longer one
@@ -682,7 +684,7 @@ pub struct ProfilingConfig {
     /// Whether the engine's NVTX ranges (the `evoserve.worker` domain and the scheduler's and
     /// control thread's ranges) are emitted, for a profiler that records them, such as Nsight
     /// Systems. They are host ranges no graph captures: every main process switches them with
-    /// its engine's next step values ([`Tuning`]).
+    /// its engine's next step values ([`Tuning`](crate::config::Tuning)).
     #[reload(step)]
     pub nvtx_ranges: bool,
     /// How far back a read of the `span` events reaches: the spans that ended longer ago are not
@@ -715,11 +717,11 @@ impl Default for ProfilingConfig {
 pub struct KvEventsConfig {
     /// The `tcp://<host>:<port>` endpoint of the schedulers' publishers: the deployment's
     /// scheduler `n` (the schedulers numbered across its replicas in order,
-    /// [`EngineArgs::replica`]) publishes at the port plus `n`, as SGLang's data-parallel rank
-    /// `n` does. A wildcard host (`*`, or an IPv6 one, `::`) is bound on the leader's node and
-    /// subscribers dial it; any other host is a subscriber's bound socket the publisher dials,
-    /// which `server_config.egress` lists ([`Self::binds`]), as SGLang decides. Unset, no
-    /// scheduler publishes.
+    /// [`EngineArgs::replica`](crate::config::EngineArgs::replica)) publishes at the port plus
+    /// `n`, as SGLang's data-parallel rank `n` does. A wildcard host (`*`, or an IPv6 one, `::`)
+    /// is bound on the leader's node and subscribers dial it; any other host is a subscriber's
+    /// bound socket the publisher dials, which `server_config.egress` lists ([`Self::binds`]), as
+    /// SGLang decides. Unset, no scheduler publishes.
     #[reload(step)]
     pub endpoint: Option<String>,
     /// The endpoint each publisher's replay socket binds, offset as `endpoint` is: a subscriber

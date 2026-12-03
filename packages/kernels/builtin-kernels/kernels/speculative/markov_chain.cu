@@ -10,21 +10,21 @@
 //
 // `step` rounds to BF16 when `rounded` (the chain of a BF16 head) and is the identity otherwise,
 // exactly as `markov_argmax` computes one depth. This persistent kernel runs all depths (`<= 8`)
-// for vocabularies up to `131,072` in one launch:
+// for vocabularies up to `262,144` in one launch:
 //
 // - CTA `b` owns column tiles `2b` and `2b + 1` (128 columns each) of this rank's shard and keeps
 //   their `[128, 256]` BF16 head rows resident in shared memory for the whole chain. They are
 //   loaded with `cp.async.cg` before `griddepcontrol.wait` (the head is an immutable weight),
 //   overlapping the head GEMM that writes `base`.
 // - Each depth gathers the previous tokens' embeddings, computes the correction with
-//   `mma.sync.m16n8k16`, adds the base logits, and reduces each request's best 49-bit
-//   `(ordered_f32[63:32], inv_token[31:15])` key over the CTA and into a rank-local `combine`
+//   `mma.sync.m16n8k16`, adds the base logits, and reduces each request's best 50-bit
+//   `(ordered_f32[63:32], inv_token[31:14])` key over the CTA and into a rank-local `combine`
 //   array via 64-bit `atomicMax`.
 // - The last-arriving CTA of the depth atomically claims and zeroes `combine[depth][r]` and
 //   `arrivals[depth]`, advances `depth_seq[depth]`, and directly publishes every row's 64-bit
 //   epoch-tagged key `(raw_key | tag)` to all ranks via `multimem.st.relaxed.sys.global.b64` into
 //   a 2-parity zero-initialized symmetric buffer `[parity 2][depth 8][row 64][rank 8]`.
-//   Epoch tagging (`1..32767`, period `65,534` with 2-parity) eliminates the init barrier,
+//   Epoch tagging (`1..16383`, period `32,766` with 2-parity) eliminates the init barrier,
 //   per-depth slot clearing, and per-depth `fence.acq_rel.sys`.
 // - Every CTA polls `[parity][depth][row][rank]` in rank-contiguous cache lines (`64 B`/row),
 //   speculatively L2-prefetches candidate next-depth embeddings while peers are in flight, and
@@ -56,10 +56,13 @@ constexpr int kTilesPerCta = 2;
 constexpr int kMaxRows = 64;        // requests a chain serves
 constexpr int kMaxDepths = 8;       // depths per persistent chain
 constexpr int kMaxRanks = 8;
-constexpr uint32_t kTagBits = 15u;
-constexpr uint32_t kTagMask = (1u << kTagBits) - 1u;       // 0x7FFF
-constexpr uint32_t kIndexBits = 17u;
-constexpr uint32_t kIndexMask = (1u << kIndexBits) - 1u;   // 131,071 (vocab <= 131,072)
+// A packed key is `[63:32]` ordered FP32, `[31:14]` inverted token, `[13:0]` epoch tag: 18 index
+// bits hold a 262,144-token vocabulary, and 14 tag bits still separate consecutive launches of a
+// parity, the only launches whose keys can share a slot.
+constexpr uint32_t kTagBits = 14u;
+constexpr uint32_t kTagMask = (1u << kTagBits) - 1u;       // 0x3FFF
+constexpr uint32_t kIndexBits = 18u;
+constexpr uint32_t kIndexMask = (1u << kIndexBits) - 1u;   // 262,143 (vocab <= 262,144)
 constexpr int64_t kMaxVocab = static_cast<int64_t>(kIndexMask) + 1LL;
 
 // Shared-memory row stride in BF16: 256 + 8 so the 16-byte `ldmatrix` rows of 8 consecutive
@@ -155,8 +158,8 @@ __device__ __forceinline__ float corrected(float base, float bias) {
   }
 }
 
-// Order-preserving untagged 49-bit key in `[63:15]` (`[63:32]` ordered FP32 with `-0.0 -> +0.0`,
-// `[31:15]` inverted 17-bit token so lower token wins ties, `[14:0]` = 0 for the 15-bit epoch tag).
+// Order-preserving untagged 50-bit key in `[63:14]` (`[63:32]` ordered FP32 with `-0.0 -> +0.0`,
+// `[31:14]` inverted 18-bit token so lower token wins ties, `[13:0]` = 0 for the 14-bit epoch tag).
 __device__ __forceinline__ uint64_t pack_raw_key(float value, uint32_t token) {
   if (token > kIndexMask || isnan(value)) {
     return 0ULL;
@@ -168,9 +171,9 @@ __device__ __forceinline__ uint64_t pack_raw_key(float value, uint32_t token) {
          (static_cast<uint64_t>(kIndexMask - token) << kTagBits);
 }
 
-// Nonzero 15-bit epoch tag (`1..32767`); coprime with 2-parity (`seq & 1`), giving period 65,534.
+// Nonzero 14-bit epoch tag (`1..16383`); coprime with 2-parity (`seq & 1`), giving period 32,766.
 __device__ __forceinline__ uint32_t epoch_tag(uint32_t seq) {
-  return 1u + (seq % 32767u);
+  return 1u + (seq % kTagMask);
 }
 
 __device__ __forceinline__ uint32_t decode_token(uint64_t tagged, int32_t vocab) {
@@ -374,7 +377,7 @@ __global__ void __launch_bounds__(kThreads, 1) evoserve_markov_chain_kernel(
         }
         __syncwarp();
         // Rewrite all `kMaxRows` slots of this parity/depth so varying batch sizes can never
-        // observe a stale matching epoch tag 65,534 launches later.
+        // observe a stale matching epoch tag 32,766 launches later.
         for (int r = lane; r < kMaxRows; r += 32) {
           uint64_t rk = 0ULL;
           if (r < rows) {
@@ -565,7 +568,7 @@ int launch_impl(evoserve_markov_chain_call* call, void* stream) {
   if (call->rank < 0 || call->rank >= call->ranks || call->columns <= 0 ||
       call->columns > call->stride || call->vocab <= 0 || call->vocab > kMaxVocab ||
       call->first < 0 || call->first + call->columns > kMaxVocab) {
-    return refuse(call, "markov_chain received an inconsistent shard or vocab > 131072");
+    return refuse(call, "markov_chain received an inconsistent shard or vocab > 262144");
   }
   const int64_t tiles = (call->columns + kTileColumns - 1) / kTileColumns;
   const int64_t ctas = (tiles + kTilesPerCta - 1) / kTilesPerCta;

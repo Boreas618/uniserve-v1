@@ -563,7 +563,7 @@ impl Carry<'_> {
             }
             output => match self.outstanding.take(output) {
                 Ok((queue, completion)) => {
-                    if let Completion::Ask {
+                    if let Completion::Upcall {
                         question, demands, ..
                     } = &completion
                     {
@@ -756,7 +756,7 @@ impl Turn<'_> {
                 .acted(deployment, || Input::Request(id, record.clone()));
             match Request::decode(&self.record) {
                 Ok((_, request)) if Outstanding::replies(&request) => {
-                    if let Request::Answer { question, .. } = &request {
+                    if let Request::Reply { question, .. } = &request {
                         let question = service::span::pool_id(id.0, *question);
                         service::span::end(service::span::Stage::Question, question);
                     }

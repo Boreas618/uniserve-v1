@@ -13,12 +13,17 @@
 //! retrieval and multi-chunk table loading while dispatching DeepSeek-V4.1's custom MXFP8 Engram
 //! Triton kernels.
 
+use evoserve::compute::{Started, collective};
 use layers::nn::{chunked_rows, token_history};
 use layers::prelude::*;
 
 use crate::config::Config;
 use crate::kernels::{
-    EngramGate, EngramGateArgs, EngramHash, EngramHashArgs, EngramLookup, EngramLookupArgs,
+    ENGRAM_FUSED_WKV_MAX_ROWS, ENGRAM_MAX_LAYERS, ENGRAM_PREFETCH_MAX_ROWS,
+    ENGRAM_SHARDED_MAX_ROWS, EngramGate, EngramGateArgs, EngramHash, EngramHashArgs, EngramLookup,
+    EngramLookupArgs, EngramLookupSource, EngramWkvPublishArgs, engram_mailbox,
+    launch_engram_collect_gate, launch_engram_publish_bf16, launch_engram_wkv_publish,
+    start_engram_lookup_all, start_engram_wkv_publish,
 };
 use crate::linear::BlockScaled;
 
@@ -100,6 +105,12 @@ pub struct Engram {
     /// `[(hc + 1) · hidden, (ngram - 1) · heads · head_dim]` E4M3: each stream's key, then the
     /// value.
     wkv: BlockScaled,
+    /// Zero-copy `1/TP` column slice of `wkv` (`[wkv_out / tp, wkv_in]`) used by the symmetric
+    /// Engram mailbox exchange on multi-GPU Blackwell deployments (preserves checkpoint layout).
+    wkv_quarter: Option<BlockScaled>,
+    wkv_start_col: usize,
+    wkv_in: usize,
+    wkv_out: usize,
     /// `[hc, hidden]` BF16.
     q_weight: Tensor,
     k_weight: Tensor,
@@ -125,6 +136,30 @@ impl Engram {
         let head_dim = config.engram_head_dim;
         let wkv_in = (config.engram_max_ngram_size - 1) * config.engram_n_heads * head_dim;
         let wkv_out = (config.hc_mult + 1) * config.hidden_size;
+        let wkv = BlockScaled::new(
+            weights.with_dtype(DType::Fp8).at("wkv"),
+            wkv_in,
+            wkv_out,
+            Parallel::None,
+        )?;
+
+        let ranks = split.parts as usize;
+        let rank = split.index as usize;
+        let (wkv_quarter, wkv_start_col) = if ranks > 1
+            && wkv_out.is_multiple_of(ranks * 128)
+            && let Some((weight, scale)) = wkv.quantized_parts()
+        {
+            let quarter_cols = wkv_out / ranks;
+            let start_col = rank * quarter_cols;
+            let w_slice = weight.narrow(0, start_col, quarter_cols)?;
+            let sc_slice = scale.narrow(0, start_col / 32, quarter_cols / 32)?;
+            (
+                Some(BlockScaled::from_parts(w_slice, Some(sc_slice))?),
+                start_col,
+            )
+        } else {
+            (None, 0)
+        };
 
         Ok(Self {
             table: chunked_rows(
@@ -139,12 +174,11 @@ impl Engram {
                 &[(0, std::slice::from_ref(&held))],
             )?,
             first: held.start,
-            wkv: BlockScaled::new(
-                weights.with_dtype(DType::Fp8).at("wkv"),
-                wkv_in,
-                wkv_out,
-                Parallel::None,
-            )?,
+            wkv,
+            wkv_quarter,
+            wkv_start_col,
+            wkv_in,
+            wkv_out,
             q_weight: weights
                 .at("q_weight")
                 .tensor(&[config.hc_mult, config.hidden_size], Parallel::None)?,
@@ -155,6 +189,18 @@ impl Engram {
             eps: config.rms_norm_eps,
             reduces: split.parts > 1,
         })
+    }
+
+    fn lookup_source(&self) -> EngramLookupSource<'_> {
+        EngramLookupSource {
+            table: &self.table,
+            scale: &self.scale,
+            first: self.first,
+        }
+    }
+
+    fn wkv_quarter_parts(&self) -> Option<(&Tensor, &Tensor)> {
+        self.wkv_quarter.as_ref()?.quantized_parts()
     }
 
     /// The streams `h` `[tokens, hc, hidden]` BF16 with the n-grams of `hashes` ([`Hashing::hash`]'s
@@ -186,6 +232,210 @@ impl Engram {
             eps: self.eps,
             out: &mut out,
         })?;
+        Ok(out)
+    }
+}
+
+/// Step-scoped Engram side-stream prefetch and TP-sharded NVSwitch mailbox plan:
+/// - Before Layer 0: runs multi-layer lookup on a branch stream while Layer 0 Attention runs.
+/// - At `reduce_at` (`first_engram_layer - 1`, between Attention and FFN): joins the lookup on
+///   the main stream, executes one combined `lamport_all_reduce` over all Engram layers, and (for
+///   `tokens <= ENGRAM_PREFETCH_MAX_ROWS`) starts Layer 0's zero-TMEM WKV quarter + NVSwitch
+///   mailbox publish on a branch stream overlapping Layer 0 FFN.
+/// - `ENGRAM_LATE_LEAD` layers ahead of each subsequent Engram layer (for `tokens <=
+///   ENGRAM_PREFETCH_MAX_ROWS`): starts its zero-TMEM WKV quarter + publish on a branch stream.
+/// - At each Engram layer: awaits any in-flight branch publish (or computes + publishes inline for
+///   `9..=ENGRAM_SHARDED_MAX_ROWS` without side-stream MoE contention), then runs fused
+///   `engram_collect_gate_sm100` on the main stream.
+pub struct EngramPlan {
+    /// Ordered block layer indices for every Engram layer in the model.
+    layer_ids: Vec<usize>,
+    tokens: usize,
+    wkv_out: usize,
+    mailbox: collective::Symmetric,
+    lookup_all: Tensor,
+    q_codes: Tensor,
+    q_scales: Tensor,
+    /// Bitmask of Engram layer orders whose WKV quarter has already been published this step.
+    published_mask: u8,
+}
+
+impl EngramPlan {
+    /// Allocates and reserves the step's Engram mailbox plan if every physical requirement holds;
+    /// returns `Ok(None)` to fall back cleanly to inline [`Engram::forward`].
+    pub fn try_new(
+        layers: &[(usize, &Engram)],
+        hashes: &Tensor,
+        tokens: usize,
+    ) -> Result<Option<Self>> {
+        if tokens == 0
+            || tokens > ENGRAM_SHARDED_MAX_ROWS
+            || layers.is_empty()
+            || layers.len() > ENGRAM_MAX_LAYERS
+        {
+            return Ok(None);
+        }
+        // Lookup overlaps Layer 0 Attention and reduces before Layer 0 FFN, so the first Engram
+        // layer must be at `layer_id > 0`.
+        if layers[0].0 == 0 {
+            return Ok(None);
+        }
+        let first = layers[0].1;
+        let wkv_in = first.wkv_in;
+        let wkv_out = first.wkv_out;
+        let head_dim = first.table.width();
+        let hc = first.q_weight.len();
+        let hidden = first.q_weight.width();
+        if hc != 4
+            || hidden != 5120
+            || head_dim == 0
+            || !head_dim.is_multiple_of(32)
+            || !wkv_in.is_multiple_of(512)
+            || hashes.dtype() != DType::I32
+            || hashes.shape()[1] != layers.len()
+        {
+            return Ok(None);
+        }
+        for (order, &(_, engram)) in layers.iter().enumerate() {
+            if !engram.reduces
+                || engram.index != order
+                || engram.wkv_quarter.is_none()
+                || engram.wkv_in != wkv_in
+                || engram.wkv_out != wkv_out
+                || engram.table.width() != head_dim
+                || engram.table.dtype() != DType::Fp8
+                || engram.scale.dtype() != DType::U8
+                || engram.q_weight.dtype() != DType::Bf16
+                || engram.k_weight.dtype() != DType::Bf16
+            {
+                return Ok(None);
+            }
+        }
+        let Some(mailbox) = engram_mailbox(Axis::Tensor, layers.len(), wkv_out)? else {
+            return Ok(None);
+        };
+        let lookup_all = Tensor::temporary(&[layers.len() * tokens, wkv_in], DType::Bf16);
+        let q_codes = Tensor::temporary(&[tokens, wkv_in], DType::Fp8);
+        let q_scales = Tensor::temporary(&[tokens, wkv_in / 32], DType::U8);
+        let layer_ids = layers.iter().map(|&(id, _)| id).collect();
+        Ok(Some(Self {
+            layer_ids,
+            tokens,
+            wkv_out,
+            mailbox,
+            lookup_all,
+            q_codes,
+            q_scales,
+            published_mask: 0,
+        }))
+    }
+
+    /// Block index whose post-Attention boundary reduces all Engram lookups on the main stream.
+    pub fn reduce_at(&self) -> usize {
+        self.layer_ids[0] - 1
+    }
+
+    /// Whether WKV quarters overlap on a branch stream (`tokens <= ENGRAM_PREFETCH_MAX_ROWS`).
+    pub fn uses_side_stream(&self) -> bool {
+        self.tokens <= ENGRAM_PREFETCH_MAX_ROWS
+    }
+
+    /// Starts the combined multi-layer lookup on a branch stream before Layer 0.
+    pub fn start_lookup<'a>(
+        &'a mut self,
+        layers: &[(usize, &'a Engram)],
+        hashes: &'a Tensor,
+    ) -> Result<Started<'a>> {
+        let sources: Vec<EngramLookupSource<'a>> =
+            layers.iter().map(|&(_, e)| e.lookup_source()).collect();
+        start_engram_lookup_all(hashes, &sources, &mut self.lookup_all)
+    }
+
+    /// Runs the single deterministic combined `lamport_all_reduce` over all Engram layers on the
+    /// main stream after the branch lookup completes.
+    pub fn reduce_lookups(&mut self) -> Result<()> {
+        crate::hyper::lamport_all_reduce(&mut self.lookup_all)
+    }
+
+    /// Starts zero-TMEM `quant + wkv_quarter + NVSwitch mailbox publish` on a branch stream.
+    pub fn start_wkv_publish<'a>(
+        &'a mut self,
+        order: usize,
+        engram: &'a Engram,
+    ) -> Result<Started<'a>> {
+        let (w_quarter, w_scale_quarter) = engram
+            .wkv_quarter_parts()
+            .ok_or_else(|| Error::new("EngramPlan missing FP8 wkv_quarter"))?;
+        self.published_mask |= 1u8 << order;
+        start_engram_wkv_publish(EngramWkvPublishArgs {
+            lookup_all: &self.lookup_all,
+            lookup_row_offset: order * self.tokens,
+            tokens: self.tokens,
+            w_quarter,
+            w_scale_quarter,
+            q_codes: &mut self.q_codes,
+            q_scales: &mut self.q_scales,
+            mailbox: &mut self.mailbox,
+            start_col: engram.wkv_start_col,
+            wkv_out: self.wkv_out,
+            layer_slot: order,
+        })
+    }
+
+    /// Computes and publishes this rank's WKV quarter inline on the main stream (used for
+    /// `9..=ENGRAM_SHARDED_MAX_ROWS`, or if a layer was not prefetched on the branch stream).
+    pub fn publish_inline(&mut self, order: usize, engram: &Engram) -> Result<()> {
+        if (self.published_mask & (1u8 << order)) != 0 {
+            return Ok(());
+        }
+        self.published_mask |= 1u8 << order;
+        if self.tokens <= ENGRAM_FUSED_WKV_MAX_ROWS {
+            let (w_quarter, w_scale_quarter) = engram
+                .wkv_quarter_parts()
+                .ok_or_else(|| Error::new("EngramPlan missing FP8 wkv_quarter"))?;
+            return launch_engram_wkv_publish(EngramWkvPublishArgs {
+                lookup_all: &self.lookup_all,
+                lookup_row_offset: order * self.tokens,
+                tokens: self.tokens,
+                w_quarter,
+                w_scale_quarter,
+                q_codes: &mut self.q_codes,
+                q_scales: &mut self.q_scales,
+                mailbox: &mut self.mailbox,
+                start_col: engram.wkv_start_col,
+                wkv_out: self.wkv_out,
+                layer_slot: order,
+            });
+        }
+        let wkv_quarter = engram
+            .wkv_quarter
+            .as_ref()
+            .ok_or_else(|| Error::new("EngramPlan missing wkv_quarter"))?;
+        let rows = self
+            .lookup_all
+            .narrow(0, order * self.tokens, self.tokens)?;
+        let quarter_bf16 = wkv_quarter.local(&rows, 1, DType::Bf16)?;
+        launch_engram_publish_bf16(
+            &quarter_bf16,
+            &mut self.mailbox,
+            engram.wkv_start_col,
+            self.wkv_out,
+            order,
+        )
+    }
+
+    /// Runs fused PDL mailbox-collect + signed-sqrt Engram gate on the main stream.
+    pub fn collect_gate(&mut self, order: usize, h: &Tensor, engram: &Engram) -> Result<Tensor> {
+        let mut out = h.like();
+        launch_engram_collect_gate(
+            h,
+            &engram.q_weight,
+            &engram.k_weight,
+            &mut out,
+            &mut self.mailbox,
+            order,
+            engram.eps,
+        )?;
         Ok(out)
     }
 }

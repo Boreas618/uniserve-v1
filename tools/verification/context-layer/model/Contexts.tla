@@ -138,7 +138,7 @@ Draft(v, c) == <<v, c, <<>>>>
 StateAt(v, c, s, d) == <<v, c, Prefix(s, d)>>
 
 \* A key carries the version of the declaration (the digest of the code that
-\* writes the block, §5.4); `Versionless` leaves it out.
+\* writes the block); `Versionless` leaves it out.
 KeyVersion(v) == IF "Versionless" \in Hazards THEN 1 ELSE v
 
 \* A key carries the isolation key of the request that computes the block

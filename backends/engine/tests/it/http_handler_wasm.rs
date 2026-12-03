@@ -114,6 +114,7 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
             consumed,
             key,
             request,
+            ..
         } => {
             assert_eq!(consumed, chat_req.len());
             assert_eq!(key, "/v1/chat/completions");

@@ -8,19 +8,19 @@
 //! Rendering converts each message of the conversation (`crate::conversation::Message`)
 //! into a `TemplateMessage`, the JSON shape that Hugging Face templates inspect: assistant
 //! messages split into visible `content`, `reasoning_content`, and `tool_calls`, and message
-//! content takes the shape selected by `ChatTemplateContentFormat` (configured, or detected in
+//! content takes the shape selected by `ContentFormat` (configured, or detected in
 //! `format` when unset). The template is given the tools the model may call. The template
 //! environment's compatibility with Python Jinja lives in `python`.
 
 use evoserve::processor::Refusal;
 
 use crate::conversation::{
-    Content, ContentPart, Function, GenerationPromptMode, Message, Render, Tool, ToolCall,
+    Content, ContentFormat, ContentPart, Function, GenerationPromptMode, Message, Render, Tool,
+    ToolCall,
 };
 use serde::Serialize;
 use serde_json::{Map, Value as JsonValue};
 
-use self::format::ChatTemplateContentFormat;
 use self::jinja::{CompiledChatTemplate, RequestVariables, TemplateContext};
 use self::metadata::SpecialTokens;
 use self::python::{TemplateValue, to_template_value};
@@ -32,19 +32,6 @@ mod python;
 
 pub use jinja::TemplateError;
 
-#[derive(Debug, Clone)]
-/// Image rendering settings for a renderer that accepts image parts.
-///
-/// Without this value, rendering refuses any image part. A binding sets it for a family that
-/// takes images, with the model's image markup as the placeholder,
-/// and leaves it unset for every other family, whose image parts are refused.
-pub struct MultimodalRenderInfo {
-    /// Text substituted for each image part when content is flattened to a
-    /// string. With list-shaped content, image parts become `{"type": "image"}`
-    /// items and this token is unused.
-    pub placeholder_token: String,
-}
-
 /// Hugging Face chat-template renderer for one served model.
 ///
 /// Holds at most one compiled template together with the default template
@@ -55,7 +42,11 @@ pub struct HfChatRenderer {
     default_template: Option<CompiledChatTemplate>,
     default_template_kwargs: Map<String, JsonValue>,
     special_tokens: Option<SpecialTokens>,
-    multimodal: Option<MultimodalRenderInfo>,
+    /// The text an image part flattens to in string-shaped content: the model's image markup
+    /// around its placeholder token. Unset for a model that takes no images, whose image parts
+    /// are refused; with list-shaped content an image part is `{"type": "image"}` and the
+    /// markup is unused.
+    image_markup: Option<String>,
 }
 
 impl HfChatRenderer {
@@ -71,7 +62,7 @@ impl HfChatRenderer {
     pub fn new(
         template: Option<String>,
         default_template_kwargs: Map<String, JsonValue>,
-        content_format: Option<ChatTemplateContentFormat>,
+        content_format: Option<ContentFormat>,
     ) -> Result<Self, TemplateError> {
         Ok(Self {
             default_template: template
@@ -79,7 +70,7 @@ impl HfChatRenderer {
                 .transpose()?,
             default_template_kwargs,
             special_tokens: None,
-            multimodal: None,
+            image_markup: None,
         })
     }
 
@@ -90,10 +81,11 @@ impl HfChatRenderer {
         self
     }
 
-    /// Attaches image rendering settings; with `None`, any image part fails rendering.
+    /// Attaches the model's image markup, which a string-shaped image part renders as; with
+    /// `None`, any image part fails rendering.
     #[must_use]
-    pub fn with_multimodal(mut self, multimodal: Option<MultimodalRenderInfo>) -> Self {
-        self.multimodal = multimodal;
+    pub fn with_image_markup(mut self, image_markup: Option<String>) -> Self {
+        self.image_markup = image_markup;
         self
     }
 
@@ -107,8 +99,8 @@ impl HfChatRenderer {
     /// # Errors
     ///
     /// Refuses an empty history, a `mode` that continues a history whose last message is not
-    /// the assistant's, a renderer with no template, an image part without
-    /// [`MultimodalRenderInfo`] or in an assistant message, template arguments that name a
+    /// the assistant's, a renderer with no template, an image part without image markup
+    /// ([`Self::with_image_markup`]) or in an assistant message, template arguments that name a
     /// variable the request itself determines, an assistant tool call without arguments or
     /// whose arguments are not JSON (naming the field at fault), and a template that fails to
     /// render.
@@ -149,7 +141,7 @@ impl HfChatRenderer {
         let messages = to_template_messages(
             &request.messages,
             template.content_format(),
-            self.multimodal.as_ref(),
+            self.image_markup.as_deref(),
         )?;
         let tools = request.tools.as_deref().map(to_template_tools);
 
@@ -265,12 +257,12 @@ struct TemplateToolDefinition {
 /// Converts chat messages into the value shape expected by Jinja chat templates.
 fn to_template_messages(
     messages: &[Message],
-    content_format: ChatTemplateContentFormat,
-    multimodal: Option<&MultimodalRenderInfo>,
+    content_format: ContentFormat,
+    image_markup: Option<&str>,
 ) -> Result<Vec<TemplateMessage>, Refusal> {
     messages
         .iter()
-        .map(|message| to_template_message(message, content_format, multimodal))
+        .map(|message| to_template_message(message, content_format, image_markup))
         .collect()
 }
 
@@ -282,13 +274,13 @@ fn to_template_messages(
 /// as request tools do, an empty list as none.
 fn to_template_message(
     message: &Message,
-    content_format: ChatTemplateContentFormat,
-    multimodal: Option<&MultimodalRenderInfo>,
+    content_format: ContentFormat,
+    image_markup: Option<&str>,
 ) -> Result<TemplateMessage, Refusal> {
     let message_of = |role, content: &Content| -> Result<TemplateMessage, Refusal> {
         Ok(TemplateMessage {
             role,
-            content: to_template_content(content, content_format, multimodal)?,
+            content: to_template_content(content, content_format, image_markup)?,
             tools: None,
             reasoning_content: None,
             tool_calls: None,
@@ -383,20 +375,20 @@ fn to_template_tool_calls(calls: &[ToolCall]) -> Result<Option<Vec<TemplateToolC
 /// templates that branch on `content is string` see the caller's shape.
 fn to_template_content(
     content: &Content,
-    content_format: ChatTemplateContentFormat,
-    multimodal: Option<&MultimodalRenderInfo>,
+    content_format: ContentFormat,
+    image_markup: Option<&str>,
 ) -> Result<TemplateContent, Refusal> {
     Ok(match content_format {
-        ChatTemplateContentFormat::String => {
-            TemplateContent::String(to_template_string_content(content, multimodal)?)
+        ContentFormat::String => {
+            TemplateContent::String(to_template_string_content(content, image_markup)?)
         }
-        ChatTemplateContentFormat::OpenAi => {
-            TemplateContent::OpenAi(to_template_openai_content(content, multimodal)?)
+        ContentFormat::OpenAi => {
+            TemplateContent::OpenAi(to_template_openai_content(content, image_markup)?)
         }
-        ChatTemplateContentFormat::Preserve => match content {
+        ContentFormat::Preserve => match content {
             Content::Text(text) => TemplateContent::String(text.clone()),
             Content::Parts(_) => {
-                TemplateContent::OpenAi(to_template_openai_content(content, multimodal)?)
+                TemplateContent::OpenAi(to_template_openai_content(content, image_markup)?)
             }
         },
     })
@@ -405,7 +397,7 @@ fn to_template_content(
 /// Converts message content into an OpenAI-style list of typed parts.
 fn to_template_openai_content(
     content: &Content,
-    multimodal: Option<&MultimodalRenderInfo>,
+    image_markup: Option<&str>,
 ) -> Result<Vec<TemplateContentPart>, Refusal> {
     match content {
         Content::Text(text) => Ok(vec![TemplateContentPart::Text { text: text.clone() }]),
@@ -416,7 +408,7 @@ fn to_template_openai_content(
                 // Image parts reach the template as `{"type": "image"}`; the
                 // image payload itself is not exposed to the template.
                 ContentPart::Image => {
-                    multimodal.ok_or_else(unsupported_image)?;
+                    image_markup.ok_or_else(unsupported_image)?;
                     Ok(TemplateContentPart::Image)
                 }
             })
@@ -424,10 +416,10 @@ fn to_template_openai_content(
     }
 }
 
-/// Flattens content into a string while substituting multimodal placeholder tokens.
+/// Flattens content into a string, each image part written as the model's image markup.
 fn to_template_string_content(
     content: &Content,
-    multimodal: Option<&MultimodalRenderInfo>,
+    image_markup: Option<&str>,
 ) -> Result<String, Refusal> {
     match content {
         Content::Text(text) => Ok(text.clone()),
@@ -437,8 +429,7 @@ fn to_template_string_content(
                 match part {
                     ContentPart::Text { text } => out.push_str(text),
                     ContentPart::Image => {
-                        let multimodal = multimodal.ok_or_else(unsupported_image)?;
-                        out.push_str(&multimodal.placeholder_token);
+                        out.push_str(image_markup.ok_or_else(unsupported_image)?);
                     }
                 }
             }

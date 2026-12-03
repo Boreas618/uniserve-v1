@@ -73,7 +73,6 @@ fn arrive_salted(
         seed: 0,
         stop: stop(max_tokens),
         home: 0,
-        params: vec![request as u8],
         inputs: Vec::new(),
         salt: salt.to_vec(),
         skip_reading_prefix_cache: false,
@@ -119,7 +118,7 @@ fn every<'s>(
 
 fn decide(s: &mut Serving, tokens: &[(RequestId, u32)]) -> Vec<Output> {
     let tokens: BTreeMap<RequestId, u32> = tokens.iter().copied().collect();
-    s.decide(|requests, groups| every(&tokens)(requests, groups));
+    s.dispatch(|requests, groups| every(&tokens)(requests, groups));
     settled(s)
 }
 
@@ -672,7 +671,6 @@ fn an_arrival_the_core_cannot_serve_is_refused() {
             seed: 0,
             stop: stop(8),
             home,
-            params: Vec::new(),
             inputs: Vec::new(),
             salt: Vec::new(),
             skip_reading_prefix_cache: false,
@@ -999,7 +997,7 @@ fn a_replaced_declaration_preempts_running_requests_and_maps_nothing_published_b
 /// An answer that computes `tokens` of each listed request on group `group`, and the outputs it
 /// gives.
 fn decide_on(s: &mut Serving, group: GroupId, tokens: &[(RequestId, u32)]) -> Vec<Output> {
-    s.decide(|requests, groups| {
+    s.dispatch(|requests, groups| {
         let (pick, _) = groups
             .split()
             .into_iter()
@@ -1033,7 +1031,6 @@ fn computed_on(
         seed: 0,
         stop: stop(8),
         home,
-        params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
@@ -1228,7 +1225,7 @@ fn a_request_moves_to_another_group_between_steps() {
 
     // The next step runs on group 1; an answer placing it on group 0 is refused.
     let _ = answer_next(&mut s, question, 1);
-    s.decide(|requests, groups| {
+    s.dispatch(|requests, groups| {
         let (group, _) = groups
             .split()
             .into_iter()
@@ -1245,7 +1242,7 @@ fn a_request_moves_to_another_group_between_steps() {
         o,
         Output::Fault(_)
     )));
-    s.decide(|requests, groups| {
+    s.dispatch(|requests, groups| {
         let (group, _) = groups
             .split()
             .into_iter()
@@ -1396,7 +1393,6 @@ fn a_continuation_learns_the_pools_blocks_and_clones_its_predecessors_tail() {
         seed: 0,
         stop: stop(7),
         home: 0,
-        params: vec![7],
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
@@ -1476,7 +1472,6 @@ fn a_continuation_loads_the_blocks_the_pools_tier_holds_then_is_admitted() {
         seed: 0,
         stop: stop(8),
         home: 0,
-        params: vec![7],
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
@@ -1802,7 +1797,6 @@ fn arrive_with(s: &mut Serving, request: RequestId, inputs: Vec<Placeholder>) ->
         seed: 0,
         stop: stop(2),
         home: 0,
-        params: Vec::new(),
         inputs,
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
@@ -2015,7 +2009,6 @@ fn arrive_importing(
         seed: 0,
         stop: stop(8),
         home: 0,
-        params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
@@ -2224,7 +2217,6 @@ fn a_request_that_writes_nothing_publishes_nothing() {
             seed: 0,
             stop: stop(4),
             home: 0,
-            params: Vec::new(),
             inputs: Vec::new(),
             salt: Vec::new(),
             skip_reading_prefix_cache: false,
@@ -2362,7 +2354,7 @@ fn a_deferred_row_launches_the_rest_and_rejoins_the_next_decision_once_placed() 
     // The next decision launches the row set aside before the schedule is asked, which then
     // finds request 2 in flight, no candidate of its decision.
     let mut lent: Vec<RequestId> = Vec::new();
-    s.decide(|requests, _| {
+    s.dispatch(|requests, _| {
         lent = requests.split().into_iter().map(|(_, id)| id).collect();
         Vec::new()
     });

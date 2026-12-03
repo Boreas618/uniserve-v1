@@ -1,6 +1,5 @@
-//! Statistics and warm-up (SD §8.1): the report a scheduler sends once a second (SD §2.5
-//! `Output::Stats`, §7.5 "The statistics message", "Statistics rules") and the warm-up requests
-//! the engine adds when admission opens (SD §3.2, §7.2 "Warm-up requests").
+//! Statistics and warm-up: the report a scheduler sends once a second and the warm-up requests the
+//! engine adds when admission opens.
 //!
 //! A report's counters count the second it covers (admissions, their queue waits and prefix
 //! hits, the batches whose outputs were applied and their tokens), its gauges state the scheduler
@@ -28,12 +27,12 @@ fn domain(report: &SchedulerStats, domain: &str) -> (u64, u64) {
     })
 }
 
-/// Each report counts the second it covers and states the gauges as they are when it leaves:
-/// the first second admits a request and a reader of its prompt (queries of `prompt_len - 1`
-/// tokens each, the reader's hit of three blocks) and leaves the reader running and a third
-/// request waiting; the next second admits nothing, and keeps the longest queue wait; the last
-/// admits the third. Over every report, the batches and their tokens are each counted once, and
-/// the batches submitted are a lifetime count (SD §7.5).
+/// Each report counts the second it covers and states the gauges as they are when it leaves: the
+/// first second admits a request and a reader of its prompt (queries of `prompt_len - 1` tokens
+/// each, the reader's hit of three blocks) and leaves the reader running and a third request
+/// waiting; the next second admits nothing, and keeps the longest queue wait; the last admits the
+/// third. Over every report, the batches and their tokens are each counted once, and the batches
+/// submitted are a lifetime count.
 #[test]
 fn each_report_counts_its_second_and_states_the_gauges_as_they_are() {
     let mut harness = Deployment::tokens().slots(1).build();
@@ -160,10 +159,10 @@ fn the_token_counters_advance_while_a_request_runs() {
 }
 
 /// A scheduler whose session the buffer pool opened beside another replica's states the pages of
-/// its own arenas in its reports (SD §7.5), as the same deployment opened alone does: their
-/// capacity, none in use while idle, and a running request's blocks in use. The leader reads a
-/// replica's free positions from these pages when it routes, so P/D's second replica on one host
-/// is offered the prompts its free pages hold.
+/// its own arenas in its reports, as the same deployment opened alone does: their capacity, none in
+/// use while idle, and a running request's blocks in use. The leader reads a replica's free
+/// positions from these pages when it routes, so P/D's second replica on one host is offered the
+/// prompts its free pages hold.
 #[test]
 fn a_session_opened_beside_another_replica_reports_its_arenas_pages() {
     let pages = |beside: bool| {
@@ -193,12 +192,12 @@ fn a_session_opened_beside_another_replica_reports_its_arenas_pages() {
     assert_eq!(beside_busy.used, alone_busy.used);
 }
 
-/// The pages of cached blocks no running request holds are reclaimable (SD §7.5): a shortage
-/// gives them up before any request gives way, so they are room for the next request. The
-/// leader routes by the pages a replica's request can take (`Pages::available`): a cache full
-/// of blocks no request reads routes the next request there, rather than holding it at the
-/// leader for room that only a shortage of an admitted request would free. A request that maps
-/// the blocks holds them, and they are no longer room.
+/// The pages of cached blocks no running request holds are reclaimable: a shortage gives them up
+/// before any request gives way, so they are room for the next request. The leader routes by the
+/// pages a replica's request can take (`Pages::available`): a cache full of blocks no request reads
+/// routes the next request there, rather than holding it at the leader for room that only a
+/// shortage of an admitted request would free. A request that maps the blocks holds them, and they
+/// are no longer room.
 #[test]
 fn the_pages_of_cached_blocks_no_request_holds_are_available_to_the_next_request() {
     let mut harness = Deployment::tokens().build();
@@ -217,8 +216,8 @@ fn the_pages_of_cached_blocks_no_request_holds_are_available_to_the_next_request
     assert!(read.available() < read.capacity, "{read:?}");
 }
 
-/// The warm-up request the engine hands a scheduler (SD §3.2): the prompt `[bos]`, greedy,
-/// ignoring the end of text, seed 0, cache read and write off, two tokens.
+/// The warm-up request the engine hands a scheduler: the prompt `[bos]`, greedy, ignoring the end
+/// of text, seed 0, cache read and write off, two tokens.
 fn warm_up_request() -> GenerationRequest {
     GenerationRequest {
         prompt_token_ids: vec![1],
@@ -243,8 +242,8 @@ fn warm_up_id(batches: &[Batch]) -> RequestId {
 }
 
 /// A warm-up request is served like any request, and gives back what it held, but no event of it
-/// reaches the daemon; it is counted as admitted like any request (SD §3.2, §7.2 "Warm-up
-/// requests", §9.2 question 4). A request after it is served as usual.
+/// reaches the daemon; it is counted as admitted like any request. A request after it is served as
+/// usual.
 #[test]
 fn a_warm_up_request_is_served_with_its_events_dropped() {
     let mut harness = Deployment::tokens().build();
@@ -288,7 +287,7 @@ fn a_warm_up_request_is_served_with_its_events_dropped() {
 
 /// A request of the daemon that takes the id of the warm-up request the scheduler holds is a
 /// request of its own: it waits until the warm-up request ended, then is served whole, with every
-/// event of its own and none of the warm-up's (SD §3.2).
+/// event of its own and none of the warm-up's.
 #[test]
 fn a_request_of_a_warm_up_request_s_id_waits_for_its_end() {
     let mut harness = Deployment::tokens().build();

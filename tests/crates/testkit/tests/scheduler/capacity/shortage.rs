@@ -1,22 +1,20 @@
-//! Shortage (SD §8.1): what a request whose pages find no room does, and what it takes from the
-//! cache (SD §3.6; BP: `Grow` answered `Shortage`).
+//! Shortage: what a request whose pages find no room does, and what it takes from the cache.
 //!
-//! The buffer pool answers a `Grow` whose pages the queue pair's allocator finds no room for,
-//! even after migrating, with `Shortage`: nothing of it is held, its step is dropped and the
-//! request stays ready with the positions the model stated. The scheduler then lends the
-//! schedule's `preempt` the shared blocks it published, and evicts by key each one it names that
-//! no request of the group holds, so that the request's next `Grow` finds their room; no request
-//! ends for it. The reports count the blocks evicted (SD §7.5). When the blocks do not cover the
-//! shortage, the running requests the schedule names give way: each is preempted, giving back
-//! every page it holds, and resumed once its group has room for its record, which it computes
-//! again before it samples on.
+//! The buffer pool answers a `Grow` whose pages the queue pair's allocator finds no room for, even
+//! after migrating, with `Shortage`: nothing of it is held, its step is dropped and the request
+//! stays ready with the positions the model stated. The scheduler then lends the schedule's
+//! `preempt` the shared blocks it published, and evicts by key each one it names that no request of
+//! the group holds, so that the request's next `Grow` finds their room; no request ends for it. The
+//! reports count the blocks evicted. When the blocks do not cover the shortage, the running
+//! requests the schedule names give way: each is preempted, giving back every page it holds, and
+//! resumed once its group has room for its record, which it computes again before it samples on.
 
 use engine::batch::cache::ContextPolicy;
 use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, BLOCK, Deployment, Harness, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, row_positions, token};
 
 /// The keys of every `Evict` the buffer pool took, in order.
 fn evicted(harness: &Harness) -> Vec<Key> {
@@ -394,10 +392,10 @@ fn the_short_request_gives_way_itself_when_the_schedule_names_it() {
     assert_eq!(restarted, [ids[1]], "the latest arrival gave way");
 }
 
-/// A group's slot row is given back once the pool takes its owner's `Detach`, which waits for
-/// the stamps of the owner's last batches: a request that arrives as an earlier one of the same
-/// row ends is attached only once the pool has taken that `Detach`, so every attach is answered
-/// with a slot row and the later request runs to its end (BP §9).
+/// A group's slot row is given back once the pool takes its owner's `Detach`, which waits for the
+/// stamps of the owner's last batches: a request that arrives as an earlier one of the same row
+/// ends is attached only once the pool has taken that `Detach`, so every attach is answered with a
+/// slot row and the later request runs to its end.
 #[test]
 fn a_request_arriving_as_another_leaves_is_attached_once_its_row_is_free() {
     let mut harness = Deployment::tokens().slots(1).build();
@@ -585,15 +583,14 @@ fn fill_with_unheld_blocks(harness: &mut Harness, count: u64) {
     harness.settle(100);
 }
 
-/// A shortage's relief frees what the step lacks and the room one step of the group takes
-/// beside it (its tokens' blocks and a block per running request, SD §4.5): a request decoding
-/// through an arena that unheld cached blocks fill is short once, not at every block it
-/// crosses, and runs to its end.
+/// The page reserve keeps room free ahead of the steps in flight: a request decoding through an
+/// arena that unheld cached blocks fill places every block it crosses on its first `Grow`, as
+/// the reserve evicts the blocks released longest ago before the room runs out, and runs to its
+/// end without a shortage.
 #[test]
-fn a_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
+fn a_decode_through_a_cache_full_of_unheld_blocks_is_never_short() {
     // 32 blocks of four positions: four ended requests leave 28 published, four are free. The
-    // decoding request reaches 44 positions (eleven blocks), seven past the free ones; one
-    // relief frees its block and a step's 64 tokens (16 blocks) beside it.
+    // decoding request reaches 44 positions (eleven blocks), seven past the free ones.
     let mut harness = Deployment::tokens().kv_units(32).build();
     fill_with_unheld_blocks(&mut harness, 4);
     assert_eq!(shortages(&harness), 0);
@@ -607,14 +604,18 @@ fn a_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
         harness.summary()
     );
     assert_eq!(harness.tokens(decoding).len(), 40);
-    assert_eq!(shortages(&harness), 1, "{}", harness.summary());
+    assert_eq!(shortages(&harness), 0, "{}", harness.summary());
+    assert!(
+        !evicted(&harness).is_empty(),
+        "the reserve evicted cached blocks"
+    );
 }
 
 /// A model with a recurrent state places, at each block a decode crosses, the appended block
-/// and the checkpoint the step writes: the relief counts the bytes of both, so a request
-/// decoding through an arena that unheld cached blocks and checkpoints fill is short once.
+/// and the checkpoint the step writes: the reserve keeps room for both classes, so a request
+/// decoding through an arena that unheld cached blocks and checkpoints fill is never short.
 #[test]
-fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
+fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_never_short() {
     let recurrent = [
         (ContextPolicy::append(), BLOCK),
         (ContextPolicy::overwrite(), BLOCK),
@@ -632,7 +633,186 @@ fn a_recurrent_decode_through_a_cache_full_of_unheld_blocks_is_short_once() {
         harness.summary()
     );
     assert_eq!(harness.tokens(decoding).len(), 40);
-    assert_eq!(shortages(&harness), 1, "{}", harness.summary());
+    assert_eq!(shortages(&harness), 0, "{}", harness.summary());
+}
+
+/// The reserve evicts the cached blocks released longest ago first, whenever they were
+/// published: a request that published its prompt's blocks first but ran longest releases them
+/// last, so the blocks of a later, shorter request, released before them, give way first.
+#[test]
+fn the_reserve_evicts_the_blocks_released_longest_ago_first() {
+    // 32 blocks of four positions. The long request publishes its 27-position prompt (six full
+    // blocks) and decodes 60 tokens; the short one, submitted once the long one's prompt is
+    // published, publishes six blocks and ends after one token, long before the long one.
+    let mut harness = Deployment::tokens().kv_units(32).build();
+    let long = harness.submit(token(1, 27, 60));
+    harness.run_until(100, |harness| harness.owner(long, A).is_some());
+    let owner = harness.owner(long, A).unwrap();
+    harness.run_until(100, |harness| harness.committed(owner).len() == 6);
+    let short = harness.submit(token(2, 27, 1));
+    harness.run_until(300, |harness| harness.terminal(short).is_some());
+    let short_keys = harness.committed(harness.owner(short, A).unwrap());
+    harness.run_until(800, |harness| harness.terminal(long).is_some());
+    assert!(evicted(&harness).is_empty(), "{}", harness.summary());
+
+    // A request growing into the full arena makes the reserve evict: the short request's
+    // blocks first.
+    let growing = harness.submit(token(3, 4, 60));
+    harness.run_until(800, |harness| harness.terminal(growing).is_some());
+    assert!(harness.finished_with(growing, FinishReason::MaxTokens));
+    let victims = evicted(&harness);
+    assert!(!victims.is_empty(), "{}", harness.summary());
+    let first = &victims[..victims.len().min(short_keys.len())];
+    assert!(
+        first.iter().all(|key| short_keys.contains(key)),
+        "evicted {victims:?}, the short request's blocks {short_keys:?}"
+    );
+}
+
+/// A block the reserve finds held stays in the eviction order, as last used: two requests that
+/// fill the cache together make the reserve read the order while every block in it is held by
+/// one of them, and once both ended, the blocks they published give way to a later request's
+/// decode, which runs to its end without falling short.
+#[test]
+fn blocks_held_when_the_reserve_reads_them_give_way_once_their_requests_end() {
+    // 40 blocks of four positions; each of the two requests reaches 20 + 58 positions, twenty
+    // blocks, so together they leave the reserve no room while holding every published block.
+    let mut harness = Deployment::tokens().kv_units(40).build();
+    let filling: Vec<_> = (0..2u64)
+        .map(|index| harness.submit(token(index + 1, 20, 58)))
+        .collect();
+    harness.run_until(2000, |harness| {
+        filling.iter().all(|id| harness.terminal(*id).is_some())
+    });
+    for id in &filling {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+    }
+    let short = shortages(&harness);
+
+    // The later request reaches 4 + 56 positions, fifteen blocks, of which the free room holds
+    // two: the rest is the room of the blocks the two ended requests published.
+    let decoding = harness.submit(token(9, 4, 56));
+    harness.run_until(2000, |harness| harness.terminal(decoding).is_some());
+
+    assert!(
+        harness.finished_with(decoding, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert_eq!(harness.tokens(decoding).len(), 56);
+    assert_eq!(shortages(&harness), short, "{}", harness.summary());
+}
+
+/// A prompt's checkpoint outlives the checkpoints a later decode leaves behind: a recurrent
+/// state's decode writes a checkpoint at every block it crosses, and each one it replaces is
+/// evicted before the blocks older requests left, so a request continuing the earlier prompt
+/// resumes from that prompt's checkpoint and computes its own positions alone.
+#[test]
+fn a_prompt_s_checkpoint_outlives_the_checkpoints_a_later_decode_leaves_behind() {
+    let recurrent = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    // 32 units: two ended requests leave twelve appended blocks and two checkpoints, the
+    // prompt four blocks and its checkpoint; the decode's blocks and checkpoints outgrow the rest.
+    let mut harness = Deployment::tokens().cache(&recurrent).kv_units(32).build();
+    fill_with_unheld_blocks(&mut harness, 2);
+
+    // A prompt of four blocks, which ends at a block boundary: its checkpoint closes them.
+    let prefix = crate::harness::prompt(50, 16);
+    let mut first = token(30, 16, 1);
+    first.prompt_token_ids = prefix.clone();
+    let first = harness.submit(first);
+    harness.run_until(400, |harness| harness.terminal(first).is_some());
+
+    // A decode of 40 tokens crosses ten blocks, a checkpoint at each, past the room the cache
+    // has free.
+    let decoding = harness.submit(token(31, 4, 40));
+    harness.run_until(800, |harness| harness.terminal(decoding).is_some());
+    assert!(
+        harness.finished_with(decoding, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    assert!(!evicted(&harness).is_empty(), "{}", harness.summary());
+
+    let mut later = token(32, 20, 1);
+    later.prompt_token_ids = prefix
+        .into_iter()
+        .chain(crate::harness::prompt(70, 4))
+        .collect();
+    let later = harness.submit(later);
+    harness.run_until(400, |harness| harness.terminal(later).is_some());
+    assert!(
+        harness.finished_with(later, FinishReason::MaxTokens),
+        "{}",
+        harness.summary()
+    );
+    // Its computation starts past the four blocks of the earlier prompt.
+    let first_written = harness
+        .batches()
+        .into_iter()
+        .find(|batch| batch.function == "prefill" && batch.requests.contains(&later))
+        .and_then(|batch| row_positions(&batch, later).first().copied());
+    assert_eq!(first_written, Some(16), "{}", harness.summary());
+}
+
+/// The reserve frees only cached blocks no request holds; a true overload, room that the cached
+/// blocks cannot make, is still decided by the schedule's configured shortage policy: requests
+/// of priorities 0, 9 and 0 that the cache, full of unheld cached blocks, holds together but not
+/// their decodes, served by the package `reclaim` (lowest priority gives way first), each run to
+/// their end, the priority-9 request gives way and ends last, and every cached block was evicted
+/// before any request gave way.
+#[test]
+fn the_schedule_s_shortage_policy_still_governs_a_true_overload_with_the_reserve() {
+    // Forty blocks of four positions: two ended requests leave 14 cached blocks; each of the
+    // three requests reaches 20 + 40 positions, fifteen blocks.
+    let mut harness = Deployment::tokens()
+        .kv_units(40)
+        .schedule(crate::execution::schedule::reclaim())
+        .build();
+    fill_with_unheld_blocks(&mut harness, 2);
+    let cached: Vec<Key> = harness
+        .taken()
+        .into_iter()
+        .filter_map(|request| match request {
+            Request::Commit { key, .. } => Some(key),
+            _ => None,
+        })
+        .collect();
+    let ids: Vec<_> = [0, 9, 0]
+        .into_iter()
+        .enumerate()
+        .map(|(index, priority)| {
+            let mut request = token(index as u64 + 20, 20, 40);
+            request.priority = priority;
+            harness.submit(request)
+        })
+        .collect();
+    harness.run_until(3000, |harness| {
+        ids.iter().all(|id| harness.terminal(*id).is_some())
+    });
+
+    for id in &ids {
+        assert!(
+            harness.finished_with(*id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(*id).len(), 40);
+    }
+    let order = finish_order(&harness);
+    assert!(resumed(&mut harness) >= 1, "finished {order:?}");
+    assert_eq!(order.last(), Some(&ids[1]), "finished {order:?}");
+    let victims = evicted(&harness);
+    assert!(
+        cached.iter().all(|key| victims.contains(key)),
+        "cached {cached:?}, evicted {victims:?}"
+    );
 }
 
 /// Two running requests short of room at once give up one of them, not both: the first shortage

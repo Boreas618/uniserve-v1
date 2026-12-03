@@ -16,11 +16,11 @@
 //! operation for operation, in `f64` where they compute in Python floats, so that every rounding
 //! lands on the same side.
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use evoserve::checkpoint::Checkpoint;
 use evoserve::processor::{Input, Refusal};
 use evoserve::{Error, Result as SdkResult};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The context block an image occupies: its merged rows, one context position each, and the
 /// rotary positions the text after it skips past its start ([`position_span`]).
@@ -143,7 +143,7 @@ impl ProcessorConfig {
     /// # Errors
     ///
     /// As [`Self::parse`].
-    pub fn from_values(image: &Value, video: &Value) -> Result<Self, String> {
+    fn from_values(image: &Value, video: &Value) -> Result<Self, String> {
         let [image_file, video_file] = Self::FILES;
         let patching = |file: &str, config: &Value| -> Result<(u32, u32, u32), String> {
             Ok((
@@ -465,7 +465,6 @@ pub fn render(
     Ok(prompt)
 }
 
-// NAME-PENDING: `Modalities`, `Modalities::IMAGES`.
 /// The inputs besides text a Qwen chat model's numerical implementation computes, which its
 /// request processing accepts ([`QwenProcessor`]). A model states what it implements: it
 /// accepts images only when it has an image context its `encode` ([`crate::ENCODE`]) writes and
@@ -475,7 +474,6 @@ pub trait Modalities {
     const IMAGES: bool;
 }
 
-// NAME-PENDING: `QwenProcessor`.
 /// The request processing of a Qwen chat model `M`: a conversation rendered through the
 /// checkpoint's chat template, `<think>` reasoning, tool calls written as function and parameter
 /// tags, and, when `M` encodes images ([`Modalities::IMAGES`]), each image standing at its

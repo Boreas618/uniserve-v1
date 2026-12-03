@@ -264,12 +264,6 @@ impl Completions {
         let generate = generate::completion(&body).map_err(|refused| failure(&refused))?;
         build_generate_request(generate, FIELDS, &fields, incremental)
     }
-
-    /// Formats `outputs` for `request` as an HTTP response: the head or one step's chunk of a
-    /// streamed response, the whole document otherwise.
-    pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
-        stop::respond_http::<Fields>(request, outputs)
-    }
 }
 
 impl Handler for Completions {
@@ -383,7 +377,8 @@ impl<'a> Gathered<'a> {
             | Output::ToolCall { .. }
             | Output::Arguments { .. }
             | Output::Job(_)
-            | Output::Media { .. } => {}
+            | Output::Media { .. }
+            | Output::Idle => {}
         }
     }
 

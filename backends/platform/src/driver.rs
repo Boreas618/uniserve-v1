@@ -118,8 +118,6 @@ driver_table! {
     thread_exchange_capture_mode = "cuThreadExchangeStreamCaptureMode": fn(
         *mut sys::CUstreamCaptureMode,
     );
-    profiler_start = "cuProfilerStart": fn();
-    profiler_stop = "cuProfilerStop": fn();
 
     stream_create_with_priority = "cuStreamCreateWithPriority": fn(*mut Handle, u32, i32);
     stream_get_priority = "cuStreamGetPriority": fn(Handle, *mut i32);

@@ -1,5 +1,4 @@
-//! Groups (SD §8.1): a request's home among the worker groups of a deployment (SD §3.5; §4.2
-//! "Owners of the classes").
+//! Groups: a request's home among the worker groups of a deployment.
 //!
 //! A request reaches the serving machine on the token group that holds the fewest requests below
 //! its slots (the first on a tie), which is its home: it is attached there by an owner of its
@@ -64,10 +63,9 @@ fn no_request_is_homed_on_a_group_that_serves_no_token_function() {
     }
 }
 
-/// A request the schedule places on another group than its own moves there with every position
-/// it holds (`MoveGroup`, `Migrate`): its old owner is lent, a new owner on the other group
-/// imports its positions, and its later steps run there, generating the rest of its budget
-/// (SD §3.5 "A change of group").
+/// A request the schedule places on another group than its own moves there with every position it
+/// holds (`MoveGroup`, `Migrate`): its old owner is lent, a new owner on the other group imports
+/// its positions, and its later steps run there, generating the rest of its budget.
 #[test]
 fn a_request_the_schedule_places_on_another_group_moves_there_with_its_positions() {
     const MOVED: i32 = -4;
@@ -118,10 +116,10 @@ fn a_session_opened_beside_another_replica_s_places_and_runs_its_requests() {
     assert_eq!(harness.tokens(id).len(), 4);
 }
 
-/// A request that moves to another group leaves its old owner lent for the import, which holds
-/// that group's slot row until the move ends and the old owner is detached: a request that
-/// arrives meanwhile for the old group's one row is attached once the pool has taken that row
-/// back, and both requests run to their end (SD §3.5 "A change of group", BP §9).
+/// A request that moves to another group leaves its old owner lent for the import, which holds that
+/// group's slot row until the move ends and the old owner is detached: a request that arrives
+/// meanwhile for the old group's one row is attached once the pool has taken that row back, and
+/// both requests run to their end.
 #[test]
 fn a_request_arriving_as_another_moves_away_is_attached_once_its_row_is_free() {
     const MOVED: i32 = -4;

@@ -450,7 +450,6 @@ pub fn arrive(
             ignore_eos: true,
         },
         home: 0,
-        params: Vec::new(),
         inputs: Vec::new(),
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
@@ -486,7 +485,7 @@ pub fn answer_next(
 /// it names, on the first lent group.
 pub fn decide(machine: &mut Serving, work: &[(ServingRequest, u32)]) -> Vec<ServingOutput> {
     let tokens: BTreeMap<ServingRequest, u32> = work.iter().copied().collect();
-    machine.decide(|requests, groups| {
+    machine.dispatch(|requests, groups| {
         let Some((group, _)) = groups.split().into_iter().next() else {
             return Vec::new();
         };

@@ -1,14 +1,13 @@
 //! Device code loaded as a CUDA library with `cuLibraryLoadData`: cubin,
 //! fatbin or PTX images, and the kernels resolved from them.
 //!
-//! A [`Library`] is what the design calls a module (4.2): a compiled kernel
+//! A [`Library`] is a loaded kernel module: a compiled kernel
 //! package for one descriptor, loaded on its device. Its kernels are
 //! resolved with `cuLibraryGetKernel` and `cuKernelGetFunction`. Each
 //! [`Function`] retains a shared reference to the loaded library, so
 //! `cuLibraryUnload` runs only when the [`Library`] and every [`Function`]
 //! resolved from it have been dropped; a captured graph that calls its
-//! kernels must still be rebound or destroyed first (design 7.3, release),
-//! because CUDA does not define a captured kernel's behaviour once its
+//! kernels must still be rebound or destroyed first, because CUDA does not define a captured kernel's behaviour once its
 //! library is unloaded.
 
 use std::ffi::{CString, c_void};

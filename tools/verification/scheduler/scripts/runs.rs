@@ -109,7 +109,7 @@ impl Run {
         self.record(
             |s| {
                 let mut lent = true;
-                s.decide(|requests, groups| picks(requests, groups, &answered, &mut lent));
+                s.dispatch(|requests, groups| picks(requests, groups, &answered, &mut lent));
             },
             |outputs, _, _| {
                 let refused = outputs

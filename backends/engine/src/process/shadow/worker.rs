@@ -1,0 +1,1870 @@
+//! The sandbox's own process ([`run_shadow_worker`]): its ranks loaded through the engine's
+//! start, the baseline it computes under the engine's grant ([`Grant`]), and the session that
+//! compiles, runs and stages each candidate generation ([`Session`]).
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Read, Write};
+use std::os::fd::{FromRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use half::{bf16, f16};
+use platform::{Allocator, Budget, Device, DeviceId, DeviceRange, Lender, PoolKind, Stream};
+use proto::config::{GraphOptions, ShadowBounds};
+use tensor::{DType, Tensor};
+
+use crate::memory::allocation::Storage;
+use crate::memory::pool::KvCacheMemory;
+use crate::memory::tables::BlockTables;
+use crate::memory::weights::WeightStore;
+use crate::package::PackageModel;
+use crate::process::binding::Target;
+use crate::process::generation::same_modules;
+use crate::process::ranks::{
+    Backing, Keys, LeadGuard, Loaded, Meeting, ModelRunner, ProfileRole, ProfileShare, Resolve,
+    is_symmetric_tp, load_model_weights, load_ranks, open_shadow_ranks,
+};
+use crate::runner::Forward;
+use crate::runner::buckets::{Bucket, Buckets};
+use crate::runner::step::{ShadowProfile, StepRunner};
+
+use super::judge::{OperatorCheck, ProbeMetrics, agreement, judge};
+use super::probes::{
+    ProbePlan, ProbeShape, ProbeStep, ProbeText, StepOutputs, SuiteOutputs, probe_tables,
+    tokenize_probe_passages,
+};
+use super::{ShadowFrame, ShadowRequest, ShadowSpec, VerifyOutcome, read_frame, write_frame};
+
+/// What a rank's region holds beside a candidate's peak, so a candidate whose forwards allocate a
+/// little more computes in a region of the same size.
+const REGION_HEADROOM: usize = 32 * 1024 * 1024;
+
+/// A budget that reserves whatever is asked: the sandbox's own allocations of a diagnosis lie
+/// outside every quota, in what the serving engine leaves of the device.
+struct Unbounded;
+
+impl Budget for Unbounded {
+    fn reserve(&self, _: DeviceId, _: PoolKind, _: u64) -> platform::Result<()> {
+        Ok(())
+    }
+}
+
+/// One rank of the sandbox.
+struct ShadowRank {
+    model_runner: ModelRunner,
+    device: DeviceId,
+    stream: Stream,
+    store: Arc<WeightStore>,
+    cache: Arc<Mutex<KvCacheMemory>>,
+    tables: BlockTables,
+    /// The memory the runner's region lies in, kept as long as the runner addresses it.
+    region: Arc<Storage>,
+    region_bytes: usize,
+    model: Arc<PackageModel>,
+    runner: StepRunner,
+    kernels: Arc<ops::Generation>,
+    keys: Keys,
+    /// Whether the difference kernels of the layouts the probe steps write are loaded.
+    differences: bool,
+    /// Whether this rank's worker-group communicator holds symmetric buffer support, checked before
+    /// adopting another symmetric TP rank's profile pass.
+    symmetric: bool,
+    /// The baseline's outputs; `None` for a rank that computes no logits (a pipeline stage
+    /// before the last, a dedicated expert rank).
+    baseline: Option<SuiteOutputs>,
+}
+
+/// Profile output published by rank 0 of a symmetric local TP group during [`Session::remodeled`]
+/// so peer ranks skip redundant meta-model loading and probe profiling.
+#[derive(Clone)]
+struct SharedShadowProfile {
+    symmetric: bool,
+    profile: ShadowProfile,
+    keys: Keys,
+}
+
+/// Combines per-rank preparation results in rank order, escalating to `poisoned: true` if any rank
+/// failed with a poisoned context even when an earlier rank failed cleanly.
+pub(super) fn collect_rank_results<T>(
+    results: Vec<std::result::Result<T, Failure>>,
+) -> std::result::Result<Vec<T>, Failure> {
+    let mut values = Vec::with_capacity(results.len());
+    let mut first_failure: Option<Failure> = None;
+    for outcome in results {
+        match outcome {
+            Ok(value) => values.push(value),
+            Err(failure) => match &mut first_failure {
+                None => first_failure = Some(failure),
+                Some(existing) if !existing.poisoned && failure.poisoned => {
+                    *existing = failure;
+                }
+                Some(_) => {}
+            },
+        }
+    }
+    match first_failure {
+        Some(failure) => Err(failure),
+        None => Ok(values),
+    }
+}
+
+/// [`Session::remodeled`] on one rank.
+fn remodel_rank(
+    compiler: &crate::modules::kernels::Compiler,
+    buckets: &[Bucket],
+    rank: &ShadowRank,
+    generation: u64,
+    (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
+    profile_role: ProfileRole<SharedShadowProfile>,
+) -> std::result::Result<Candidate, Failure> {
+    let target = target(&rank.model_runner, stated);
+    let aimed = rank
+        .model_runner
+        .aimed(&target)
+        .map_err(|error| Failure::clean(format!("aiming the rank: {error:#}")))?;
+    let experts = aimed.experts();
+    let unserved =
+        Arc::new(crate::modules::kernels::generation(generation).with_sources(Arc::clone(sources)));
+
+    let adopted = match &profile_role {
+        ProfileRole::Follower(share) => {
+            let shared = share
+                .wait()
+                .map_err(|reason| Failure::clean(format!("rank 0 profile failed: {reason}")))?;
+            (shared.symmetric == rank.symmetric).then_some(shared)
+        }
+        ProfileRole::Lead(_) | ProfileRole::Solo => None,
+    };
+    let lead_guard = match profile_role {
+        ProfileRole::Lead(share) => Some(LeadGuard::new(share)),
+        ProfileRole::Follower(_) | ProfileRole::Solo => None,
+    };
+
+    let (profile, keys) = if let Some(shared) = adopted {
+        (shared.profile, shared.keys)
+    } else {
+        // The kernels the model's opening launches are keyed by the candidate's sources.
+        let profiled = (|| -> std::result::Result<(ShadowProfile, Keys), Failure> {
+            let opening = ops::Context::meta(None);
+            opening.set_kernels(Arc::clone(&unserved));
+            opening.record_launches();
+            let meta = {
+                let _guard = opening.enter();
+                aimed.load_text(&nn::MetaWeights::new(), &experts)
+            }
+            .map_err(|error| Failure::clean(format!("loading the candidate's model: {error:#}")))?;
+            let open_keys: Keys = opening
+                .take_launches()
+                .into_iter()
+                .map(|(operator, key, ..)| (operator, key))
+                .collect();
+
+            let width = stated.num_draft_tokens.saturating_add(1);
+            let profile = rank
+                .runner
+                .profile_shadow_model(&meta, &unserved, buckets, width)
+                .map_err(|error| Failure::clean(format!("profiling the candidate: {error}")))?;
+            let mut keys = profile.keys.clone();
+            keys.extend(open_keys);
+            Ok((profile, keys))
+        })();
+        match profiled {
+            Ok((profile, keys)) => {
+                if let Some(guard) = lead_guard {
+                    guard.complete(SharedShadowProfile {
+                        symmetric: rank.symmetric,
+                        profile: profile.clone(),
+                        keys: keys.clone(),
+                    });
+                }
+                (profile, keys)
+            }
+            Err(failure) => {
+                if let Some(guard) = lead_guard {
+                    guard.fail(failure.reason.clone());
+                }
+                return Err(failure);
+            }
+        }
+    };
+
+    let wanted = crate::modules::kernels::module_keys(&keys)
+        .map_err(|error| Failure::clean(format!("reading the candidate's keys: {error:#}")))?;
+    let missing: BTreeSet<compile::Key> = wanted
+        .iter()
+        .filter(|key| rank.kernels.module(key).is_none())
+        .cloned()
+        .collect();
+    let loaded = compile_and_load(compiler, rank.device, &missing)?;
+    // The candidate's model launches exactly what its opening and its profile reached: it holds
+    // no other module of the serving generation, so a commit leaves those to the release of
+    // unused modules.
+    let unreached: Vec<compile::Key> = rank
+        .kernels
+        .module_keys()
+        .filter(|key| !wanted.contains(*key))
+        .cloned()
+        .collect();
+    let kernels = Arc::new(
+        rank.kernels
+            .next(generation)
+            .with_sources(Arc::clone(sources))
+            .without_modules(&unreached)
+            .with_modules(loaded),
+    );
+
+    let model = load_model_weights(
+        &aimed,
+        rank.store.as_ref(),
+        &experts,
+        (rank.device, &kernels),
+    )
+    .map_err(|error| Failure::poisoned(format!("opening the candidate's model: {error:#}")))?;
+    rank.store.finish().map_err(|error| {
+        Failure::poisoned(format!("recording the candidate's own weights: {error}"))
+    })?;
+
+    let peak = (profile.peak as usize).max(1);
+    let (range, region) = match peak <= rank.region_bytes {
+        true => (None, None),
+        false => {
+            let bytes = (peak + REGION_HEADROOM).next_multiple_of(2 * 1024 * 1024);
+            let region = Storage::linear(rank.device, bytes).map_err(|error| {
+                Failure::poisoned(format!("allocating the candidate's region: {error}"))
+            })?;
+            (Some(region.lease()), Some((region, bytes)))
+        }
+    };
+    let width = stated.num_draft_tokens.saturating_add(1);
+    let runner = rank
+        .runner
+        .remodel_shadow(
+            &model,
+            Arc::clone(&kernels),
+            (range, profile.inputs.max(1024 * 1024)),
+            &profile.profiles,
+            width,
+        )
+        .map_err(|error| Failure::poisoned(format!("opening the candidate's runner: {error}")))?;
+
+    let changed = changed_paths(&rank.keys, &keys);
+    Ok(Candidate {
+        kernels,
+        keys,
+        changed,
+        replacement: Some((model, *runner, region)),
+    })
+}
+
+/// A candidate of another model on a rank: its model, the runner over it, and the region the
+/// runner computes in when the rank's own is too small for it.
+type Replacement = (Arc<PackageModel>, StepRunner, Option<(Arc<Storage>, usize)>);
+
+/// What a candidate makes of one rank: its generation, the kernels its probe steps launch, the
+/// functions it changes, and for a candidate of another model the model, its runner and the
+/// region that runner computes in when it outgrew the rank's.
+struct Candidate {
+    kernels: Arc<ops::Generation>,
+    keys: Keys,
+    changed: Vec<String>,
+    replacement: Option<Replacement>,
+}
+
+/// A verified candidate, kept until it commits or is discarded: its kernel sources, each rank's
+/// candidate and outputs, and the step whose logits diverged most with its difference.
+struct Staged {
+    generation: u64,
+    sources: Arc<ops::compute::Sources>,
+    candidates: Vec<Candidate>,
+    outputs: Vec<Option<SuiteOutputs>>,
+    worst: Option<(usize, f64)>,
+}
+
+/// Why a request of the engine failed in the sandbox: `poisoned` when the sandbox's device
+/// context may be faulted, and the sandbox ends.
+#[derive(Debug)]
+pub(super) struct Failure {
+    pub(super) reason: String,
+    pub(super) poisoned: bool,
+}
+
+impl Failure {
+    pub(super) fn clean(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            poisoned: false,
+        }
+    }
+
+    pub(super) fn poisoned(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            poisoned: true,
+        }
+    }
+}
+
+/// The sandbox's process (`evoserve engine --shadow-worker SPEC --shadow-ipc IPC`): reads its
+/// specification, sets up ([`Session::load`], then `Loaded`), computes its baseline under the
+/// engine's grant ([`Session::compute_baseline`], then `Ready`) and serves the engine's requests
+/// until the engine shuts it down or is gone.
+///
+/// # Errors
+///
+/// A specification that cannot be read, a setup or a baseline that fails (reported to the engine
+/// first), or a frame that cannot be written.
+pub(crate) fn run_shadow_worker(spec: RawFd, ipc: RawFd) -> Result<()> {
+    // The socket is the engine's way to see this process end: no process this one starts (a
+    // compile job) inherits it, so it closes with this process.
+    // SAFETY: fcntl takes integers only; the descriptor is this process's.
+    unsafe { libc::fcntl(ipc, libc::F_SETFD, libc::FD_CLOEXEC) };
+    // SAFETY: the engine passed both descriptors for this process alone (`spawn_child`).
+    let (mut spec_file, mut ipc) = unsafe {
+        (
+            std::fs::File::from_raw_fd(spec),
+            UnixStream::from_raw_fd(ipc),
+        )
+    };
+    let mut encoded = Vec::new();
+    spec_file
+        .read_to_end(&mut encoded)
+        .context("reading the sandbox's specification")?;
+    drop(spec_file);
+    let spec: ShadowSpec =
+        service::msgpack::decode(&encoded).context("decoding the sandbox's specification")?;
+
+    let began = Instant::now();
+    let grant = Arc::new(Grant::new(QUIET_FLOOR));
+    let requests = listen(&ipc, &grant)?;
+    let mut session = match Session::load(&spec) {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = write_frame(
+                &mut ipc,
+                &ShadowFrame::Failed {
+                    reason: format!("{error:#}"),
+                    poisoned: true,
+                },
+            );
+            return Err(error);
+        }
+    };
+    // The ranks stated their files as their groups formed; a communicator the start formed since
+    // (a package's, for an expert union's transport) is stated with them now. The sandbox never
+    // destroys a communicator: it ends at once, and its engine, or the engine's daemon, removes
+    // what it stated once it was reaped (`ChildState::reaped`).
+    crate::process::state_shared_memory();
+    write_frame(
+        &mut ipc,
+        &ShadowFrame::Loaded {
+            init_ms: began.elapsed().as_millis() as u64,
+            ranks: session.ranks.len(),
+        },
+    )?;
+
+    // The baseline computes its probe steps under the engine's grant.
+    match session.compute_baseline(&grant) {
+        Ok((suite, held)) => write_frame(
+            &mut ipc,
+            &ShadowFrame::Ready {
+                suite_ms: suite.as_millis() as u64,
+                held_ms: held.as_millis() as u64,
+            },
+        )?,
+        Err(error) => {
+            let _ = write_frame(
+                &mut ipc,
+                &ShadowFrame::Failed {
+                    reason: format!("{error:#}"),
+                    poisoned: true,
+                },
+            );
+            return Err(error);
+        }
+    }
+
+    loop {
+        let Ok(request) = requests.recv() else {
+            // The engine closed its end: it ends, and the sandbox with it.
+            return Ok(());
+        };
+        let failed = match request {
+            // The reader applies the grant itself (`listen`); a ready sandbox needs none.
+            ShadowRequest::Grant { .. } | ShadowRequest::Hold => None,
+            ShadowRequest::Verify {
+                generation,
+                stated,
+                serving,
+                bounds,
+            } => match session.verify(generation, (&stated, &serving), &bounds, &mut ipc) {
+                Ok(outcome) => {
+                    write_frame(&mut ipc, &ShadowFrame::Verified(Box::new(outcome)))?;
+                    None
+                }
+                Err(failure) => Some(failure),
+            },
+            ShadowRequest::Commit { generation, .. } => match session.commit(generation) {
+                Ok(()) => {
+                    write_frame(&mut ipc, &ShadowFrame::Ack)?;
+                    None
+                }
+                Err(failure) => Some(failure),
+            },
+            ShadowRequest::Discard { generation } => {
+                session.discard(generation);
+                write_frame(&mut ipc, &ShadowFrame::Ack)?;
+                None
+            }
+            ShadowRequest::Shutdown => {
+                let _ = std::io::stderr().flush();
+                // SAFETY: ends the process at once: its device contexts and the read-only
+                // mappings go with it, with no destructor waiting on a device.
+                unsafe { libc::_exit(0) };
+            }
+        };
+        if let Some(Failure { reason, poisoned }) = failed {
+            let _ = write_frame(&mut ipc, &ShadowFrame::Failed { reason, poisoned });
+            if poisoned {
+                let _ = std::io::stderr().flush();
+                // SAFETY: as above: a context that faulted serves nothing more.
+                unsafe { libc::_exit(1) };
+            }
+        }
+    }
+}
+
+/// Reads the engine's requests from `ipc` on a thread of its own, so a grant reaches a baseline
+/// suite while it computes: `Grant` and `Hold` set `grant`, and every other request is passed on
+/// in order. The engine's end of the socket closing ends `grant`, which ends a suite held at a
+/// probe step, and the channel.
+///
+/// # Errors
+///
+/// A socket that cannot be shared with the thread, or a thread that does not start.
+fn listen(
+    ipc: &UnixStream,
+    grant: &Arc<Grant>,
+) -> Result<std::sync::mpsc::Receiver<ShadowRequest>> {
+    let mut reader = ipc
+        .try_clone()
+        .context("sharing the sandbox's socket with its reader")?;
+    let grant = Arc::clone(grant);
+    let (sender, requests) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("shadow-requests".to_owned())
+        .spawn(move || {
+            loop {
+                match read_frame::<ShadowRequest>(&mut reader) {
+                    Ok(ShadowRequest::Grant { forced }) => grant.set(true, forced),
+                    Ok(ShadowRequest::Hold) => grant.set(false, false),
+                    Ok(request) => {
+                        if sender.send(request).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            grant.end();
+        })
+        .context("starting the sandbox's reader")?;
+    Ok(requests)
+}
+
+/// The shortest time the engine must have stayed idle before a baseline suite passes a point
+/// unforced ([`Grant`]), whatever its measured probe steps: the bound before the suite has
+/// measured any step (its start and first step), and the least wait between one client's
+/// consecutive requests, whose scheduler goes idle for a round trip between them.
+pub(super) const QUIET_FLOOR: Duration = Duration::from_millis(250);
+
+/// How many of the suite's longest measured probe steps the engine must have stayed idle before
+/// a baseline suite passes a point unforced ([`Grant`]): a step a request interrupts runs to its
+/// end time-sliced against the serving engine without MPS, about ten times as long as idle (about
+/// one second against 45-150 ms for a TP4 suite).
+pub(super) const QUIET_STEPS: u32 = 10;
+
+/// The engine's grant of the GPUs to the sandbox's baseline suite, as the sandbox holds it: set
+/// by the engine's `Grant` and `Hold` ([`listen`]), and passed by every rank before each point of
+/// a baseline suite ([`Granted`]): its start, then each probe step.
+///
+/// A hold stops the suite before its next point, but a step it interrupts runs to its end under
+/// load, time-sliced against the serving engine. So an unforced grant passes a point only once
+/// the engine has stayed idle for the quiet period ([`GrantState::quiet`]): [`QUIET_STEPS`] times
+/// the longest probe step the suite measured, at least [`QUIET_FLOOR`]; an idle spell that has
+/// lasted that long is long compared with the step a request arriving now would overlap. A grant
+/// an update forces passes at once.
+///
+/// Every rank computes the same steps, whose collectives meet across the ranks, so whether a
+/// point is passed is decided once for all of them: the first rank to reach a point passes it
+/// only under the grant, and every rank that reaches it later passes it whatever the grant is
+/// by then. A hold therefore stops every rank before the same step, never one rank inside a
+/// collective the others do not join.
+pub(super) struct Grant {
+    state: Mutex<GrantState>,
+    changed: Condvar,
+}
+
+/// What [`Grant`] guards.
+struct GrantState {
+    /// Since when the engine has granted the GPUs, idle; `None` while it holds them.
+    granted_since: Option<Instant>,
+    /// Whether an update forced the grant.
+    forced: bool,
+    /// Whether the engine closed its socket: it ended, and no grant comes any more.
+    ended: bool,
+    /// The last point of the running suite the ranks were let compute: 0 its start, `i + 1` its
+    /// step `i`.
+    opened: Option<usize>,
+    /// When the running suite stopped at a point, held.
+    stopped: Option<Instant>,
+    /// How long the running suite stood held.
+    held: Duration,
+    /// The longest probe step a rank of the suite measured.
+    longest: Duration,
+    /// The least quiet period ([`QUIET_FLOOR`]).
+    floor: Duration,
+}
+
+impl GrantState {
+    /// How long the engine must have stayed idle before an unforced grant passes a point.
+    fn quiet(&self) -> Duration {
+        self.floor.max(self.longest * QUIET_STEPS)
+    }
+}
+
+impl Grant {
+    /// A held grant whose quiet period is at least `floor`.
+    pub(super) fn new(floor: Duration) -> Self {
+        Self {
+            state: Mutex::new(GrantState {
+                granted_since: None,
+                forced: false,
+                ended: false,
+                opened: None,
+                stopped: None,
+                held: Duration::ZERO,
+                longest: Duration::ZERO,
+                floor,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+
+    /// The engine grants the GPUs (`granted`, an update's grant when `forced`) or holds them. A
+    /// grant that continues keeps the time it began.
+    pub(super) fn set(&self, granted: bool, forced: bool) {
+        let mut state = service::lock(&self.state);
+        state.granted_since = match granted {
+            true => Some(state.granted_since.unwrap_or_else(Instant::now)),
+            false => None,
+        };
+        state.forced = granted && forced;
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    /// The engine ended.
+    pub(super) fn end(&self) {
+        service::lock(&self.state).ended = true;
+        self.changed.notify_all();
+    }
+
+    /// Begins a suite: none of its points is passed, and it stood held for no time.
+    pub(super) fn begin(&self) {
+        let mut state = service::lock(&self.state);
+        state.opened = None;
+        state.stopped = None;
+        state.held = Duration::ZERO;
+    }
+
+    /// How long the running suite, or the last one, stood held.
+    pub(super) fn held(&self) -> Duration {
+        service::lock(&self.state).held
+    }
+
+    /// A rank computed a probe step in `elapsed`.
+    fn measured(&self, elapsed: Duration) {
+        let mut state = service::lock(&self.state);
+        state.longest = state.longest.max(elapsed);
+    }
+
+    /// Passes `point` of the running suite: at once when another rank passed it or an update
+    /// forced the grant, else once the engine has granted the GPUs for the quiet period.
+    ///
+    /// # Errors
+    ///
+    /// The engine ended while the suite was held.
+    fn pass(&self, point: usize) -> Result<()> {
+        let mut state = service::lock(&self.state);
+        loop {
+            if state.opened.is_some_and(|opened| opened >= point) {
+                return Ok(());
+            }
+            let left = match state.granted_since {
+                Some(_) if state.forced => Duration::ZERO,
+                Some(since) => state.quiet().saturating_sub(since.elapsed()),
+                None => Duration::MAX,
+            };
+            if left.is_zero() {
+                if let Some(stopped) = state.stopped.take() {
+                    state.held += stopped.elapsed();
+                }
+                state.opened = Some(point);
+                return Ok(());
+            }
+            if state.ended {
+                bail!("the engine ended while the shadow sandbox's baseline waited for the GPUs");
+            }
+            state.stopped.get_or_insert_with(Instant::now);
+            state = match state.granted_since {
+                None => self
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                Some(_) => {
+                    self.changed
+                        .wait_timeout(state, left)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .0
+                }
+            };
+        }
+    }
+}
+
+/// A rank's side of a baseline suite that starts and computes each probe step only as `grant`
+/// passes it ([`Grant::pass`]), and tells it how long each step took.
+pub(super) struct Granted<'g, S> {
+    pub(super) side: S,
+    pub(super) grant: &'g Grant,
+}
+
+impl<S: ProbeSide> ProbeSide for Granted<'_, S> {
+    fn start(&mut self, plan: &ProbePlan) -> Result<()> {
+        self.grant.pass(0)?;
+        self.side.start(plan)
+    }
+
+    fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>> {
+        self.grant.pass(index + 1)?;
+        let began = Instant::now();
+        let outputs = self.side.step(plan, index)?;
+        self.grant.measured(began.elapsed());
+        Ok(outputs)
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        self.side.force(slot, futures)
+    }
+}
+
+/// The sandbox's state between the engine's requests.
+pub(super) struct Session {
+    compiler: Arc<crate::modules::kernels::Compiler>,
+    ranks: Vec<ShadowRank>,
+    plan: ProbePlan,
+    staged: Option<Staged>,
+}
+
+impl Session {
+    /// Sets up the sandbox of `spec`: loads and opens every rank of the engine's launch at the
+    /// serving generation's graph options, over the probe suite's buckets and slots. Its
+    /// baseline is computed apart ([`Self::compute_baseline`]).
+    ///
+    /// # Errors
+    ///
+    /// What loading or opening a rank fails with.
+    fn load(spec: &ShadowSpec) -> Result<Self> {
+        let mut launch = spec.launch.clone();
+        let config = &mut launch.engine_config;
+        config.cuda_graph.clone_from(&spec.serving.cuda_graph);
+        config.max_logprobs = spec.serving.max_logprobs;
+        config.speculative.num_draft_tokens = spec.serving.num_draft_tokens;
+        config.speculative.rejection_sample_method = spec.serving.rejection_sample_method;
+        config.speculative.draft_sample_method = spec.serving.draft_sample_method;
+        config.speculative.synthetic_acceptance_length = spec.serving.synthetic_acceptance_length;
+        config.speculative.model = None;
+        config.speculative.model_dir = spec.serving.drafter.as_ref().map(PathBuf::from);
+        config.package.clone_from(&spec.serving.package);
+        config.builtins.clone_from(&spec.serving.builtins);
+        let launch = &launch;
+
+        crate::modules::kernels::serve(launch)?;
+        let compiler = crate::modules::kernels::start(launch, false)?
+            .context("the shadow sandbox computes on devices, and compiles their modules")?;
+
+        // The probe suite's buckets are the deployment's prefill and decode functions at the
+        // suite's shapes, beside an expert union's join bucket.
+        let model_runner = ModelRunner::of(launch, None)?;
+        let function = |decode: bool| -> Cow<'static, str> {
+            model_runner
+                .buckets()
+                .iter()
+                .find(|bucket| bucket.is_decode() == decode && !bucket.is_expert_join())
+                .map_or(
+                    Cow::Borrowed(if decode { "decode" } else { "prefill" }),
+                    |bucket| bucket.function.clone(),
+                )
+        };
+        let shape = ProbeShape {
+            max_model_len: launch.engine_config.model.max_model_len,
+            prefill: function(false),
+            decode: function(true),
+            decode_rows: model_runner
+                .buckets()
+                .iter()
+                .filter(|bucket| bucket.is_decode() && !bucket.is_expert_join())
+                .map(|bucket| bucket.rows)
+                .max()
+                .unwrap_or(1),
+            drafts: launch.engine_config.speculative.num_draft_tokens,
+        };
+
+        // The suite's slots and buckets do not depend on its prompts' tokens, which the
+        // checkpoint's tokenizer gives once the ranks are loaded.
+        let page = model_runner.page_tokens();
+        let outline = ProbePlan::build(&shape, (page, &ProbeText::Formula { vocabulary: 2 }));
+        let slots = outline.slots;
+        let mut buckets = outline.buckets;
+        let probe_buckets = buckets.len();
+        buckets.extend(
+            model_runner
+                .buckets()
+                .iter()
+                .filter(|bucket| bucket.is_expert_join())
+                .cloned(),
+        );
+        let served = Buckets::new(buckets.clone());
+
+        // A slot beside the suite's is the padding row the runner holds.
+        let model_runners: Vec<ModelRunner> = model_runner
+            .ranks()?
+            .into_iter()
+            .map(|rank| rank.with_slots(slots + 1).with_buckets(served.clone()))
+            .collect();
+        if model_runners.is_empty() {
+            bail!("the shadow sandbox's launch places no rank on this host");
+        }
+
+        let resolve: &Resolve<'_> = &|device, keys| {
+            let modules = crate::modules::kernels::module_keys(keys)?;
+            let prepared = compiler.prepare_load(device, &modules)?;
+            compiler.finish_load(prepared)
+        };
+        let mut loaded = load_ranks(
+            model_runners,
+            Backing::Shadow {
+                storage: &spec.storage,
+                kernels: resolve,
+            },
+            launch,
+            Meeting::Local,
+        )?;
+
+        // The probe suite decides the arena each rank opens: the blocks its slots hold.
+        let vocabulary = loaded[0].text()?.model.vocabulary();
+        let text = tokenize_probe_passages(loaded[0].model_runner.checkpoint(), vocabulary);
+        let plan = ProbePlan::build(&shape, (page, &text));
+        let memories = open_shadow_ranks(&mut loaded, (plan.slots, plan.pages))?;
+        debug_assert_eq!(plan.buckets.len(), probe_buckets);
+        tracing::info!(
+            steps = plan.steps.len(),
+            slots = plan.slots,
+            pages = plan.pages,
+            buckets = ?plan.buckets.iter().map(|bucket| (bucket.label().into_owned(), bucket.rows, bucket.tokens)).collect::<Vec<_>>(),
+            "the shadow sandbox's probe suite"
+        );
+
+        let mut ranks = Vec::with_capacity(loaded.len());
+        for (rank, memory) in loaded.into_iter().zip(memories) {
+            let device = rank
+                .model_runner
+                .device()
+                .context("a shadow rank serves no device")?;
+            let store = rank.store.context("a shadow rank holds no weight store")?;
+            let Loaded::Text(text) = rank.loaded;
+            let symmetric = text
+                .group
+                .as_ref()
+                .is_some_and(|group| group.communicator().symmetric().is_some());
+            let runner = text.runner.context("a shadow rank was not opened")?;
+            let layout = Arc::clone(service::lock(&text.cache).layout());
+            let tables = probe_tables(&layout, (plan.slots, plan.pages))?;
+            service::lock(&text.cache).apply(&tables.changes(), Some(&memory.stream))?;
+            memory.stream.synchronize()?;
+
+            ranks.push(ShadowRank {
+                model_runner: rank.model_runner,
+                device,
+                stream: memory.stream,
+                store,
+                cache: text.cache,
+                tables,
+                region: memory.region,
+                region_bytes: memory.region_bytes,
+                model: text.model,
+                runner,
+                kernels: rank.kernels,
+                keys: rank.keys,
+                differences: false,
+                symmetric,
+                baseline: None,
+            });
+        }
+
+        Ok(Self {
+            compiler,
+            ranks,
+            plan,
+            staged: None,
+        })
+    }
+
+    /// Computes the serving generation's baseline, each probe step as `grant` passes it.
+    /// Returns the time the suite computed and the time it stood held.
+    ///
+    /// # Errors
+    ///
+    /// What the suite fails with, or the engine ending while it was held.
+    fn compute_baseline(&mut self, grant: &Grant) -> Result<(Duration, Duration)> {
+        let began = Instant::now();
+        let baselines = run_suites(&mut self.ranks, None, &self.plan, Some(grant))?;
+        for (rank, baseline) in self.ranks.iter_mut().zip(baselines) {
+            rank.baseline = baseline;
+        }
+        let held = grant.held();
+        Ok((began.elapsed().saturating_sub(held), held))
+    }
+
+    /// Verifies the candidate `generation` of graph options `stated` against the serving
+    /// `serving` under `bounds`: a candidate of the serving modules with other kernel sources
+    /// replaces the modules compiled from a changed source; any other is profiled, loaded and
+    /// opened over the serving weights. Every rank then runs the probe suite with it, its logits
+    /// are compared with the baseline's ([`ProbeMetrics`]), and, unless they lie within the
+    /// strict bound, its changed functions are compared call by call on the step that differed
+    /// most ([`Session::compare_operators`]). A refusal that is only marginal is judged once
+    /// more on a clean re-run ([`super::judge::Judgement::marginal`]). The candidate is staged until it
+    /// commits or is discarded. `ipc` is told when the candidate's forwards begin.
+    fn verify(
+        &mut self,
+        generation: u64,
+        (stated, serving): (&GraphOptions, &GraphOptions),
+        bounds: &ShadowBounds,
+        ipc: &mut UnixStream,
+    ) -> std::result::Result<VerifyOutcome, Failure> {
+        self.discard_staged();
+        let sources = Arc::new(
+            crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
+                .map_err(|error| Failure::clean(format!("reading the kernel sources: {error}")))?,
+        );
+        let kernels_only = same_model_options(stated, serving)
+            && same_modules(stated, serving)
+                .map_err(|error| Failure::clean(format!("comparing the modules: {error:#}")))?;
+
+        let candidates = match kernels_only {
+            true => self.replaced(generation, &sources)?,
+            false => self.remodeled(generation, (&sources, stated))?,
+        };
+        let require_operator = kernels_only
+            && candidates
+                .iter()
+                .any(|candidate| !candidate.changed.is_empty());
+
+        write_frame(ipc, &ShadowFrame::Executing)
+            .map_err(|error| Failure::poisoned(format!("telling the engine: {error:#}")))?;
+        let began = Instant::now();
+        self.staged = Some(Staged {
+            generation,
+            sources,
+            candidates,
+            outputs: Vec::new(),
+            worst: None,
+        });
+
+        let (mut metrics, mut operator) = self.compare_staged(bounds)?;
+        let mut judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
+        let rechecked = judgement.marginal;
+        if rechecked {
+            tracing::info!(
+                generation,
+                verdict = ?judgement.verdict,
+                "the candidate was refused marginally: its probe suite runs once more"
+            );
+            (metrics, operator) = self.compare_staged(bounds)?;
+            judgement = judge(&metrics, operator.as_ref(), bounds, require_operator);
+        }
+        let forward_ms = began.elapsed().as_millis() as u64;
+
+        let staged = self
+            .staged
+            .as_ref()
+            .map_or(&[][..], |staged| &staged.outputs[..]);
+        let (chosen, candidates_top) = agreement(staged.iter().flatten());
+        let (baseline_chosen, baseline_candidates) =
+            agreement(self.ranks.iter().filter_map(|rank| rank.baseline.as_ref()));
+        Ok(VerifyOutcome {
+            metrics,
+            operator,
+            verdict: judgement.verdict,
+            rechecked,
+            chosen,
+            candidates: candidates_top,
+            baseline_chosen,
+            baseline_candidates,
+            forward_ms,
+        })
+    }
+
+    /// Runs the probe suite with the staged candidate on every rank, keeps its outputs, and
+    /// compares them with the baseline's; past the strict bound, also compares the candidate's
+    /// changed functions call by call on the step that differed most.
+    fn compare_staged(
+        &mut self,
+        bounds: &ShadowBounds,
+    ) -> std::result::Result<(ProbeMetrics, Option<OperatorCheck>), Failure> {
+        let Some(mut staged) = self.staged.take() else {
+            return Err(Failure::clean("no candidate is staged"));
+        };
+        let outputs = run_suites(
+            &mut self.ranks,
+            Some(&mut staged.candidates),
+            &self.plan,
+            None,
+        )
+        .map_err(|error| Failure::poisoned(format!("{error:#}")));
+        let outputs = match outputs {
+            Ok(outputs) => outputs,
+            Err(failure) => {
+                self.staged = Some(staged);
+                return Err(failure);
+            }
+        };
+        let baselines: Vec<Option<&SuiteOutputs>> = self
+            .ranks
+            .iter()
+            .map(|rank| rank.baseline.as_ref())
+            .collect();
+        let metrics = ProbeMetrics::of(&self.plan, &baselines, &outputs, bounds.near_tie);
+        staged.outputs = outputs;
+        staged.worst = metrics
+            .worst_step
+            .as_ref()
+            .map(|(index, _, difference)| (*index, *difference));
+
+        let operator = match metrics.l_inf.is_finite() && metrics.l_inf <= bounds.strict_tolerance {
+            true => None,
+            false => self.compare_operators(&mut staged),
+        };
+        self.staged = Some(staged);
+        Ok((metrics, operator))
+    }
+
+    /// The candidate of the serving modules with the kernel sources `sources`, on every rank in
+    /// parallel: the serving generation with the modules compiled from a changed source replaced
+    /// by those the candidate compiles them under, each loaded on the rank's device.
+    fn replaced(
+        &mut self,
+        generation: u64,
+        sources: &Arc<ops::compute::Sources>,
+    ) -> std::result::Result<Vec<Candidate>, Failure> {
+        let compiler = Arc::clone(&self.compiler);
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .map(|rank| {
+                    let compiler = Arc::clone(&compiler);
+                    let sources = Arc::clone(sources);
+                    scope.spawn(move || -> std::result::Result<Candidate, Failure> {
+                        let serving =
+                            crate::modules::kernels::module_keys(&rank.keys).map_err(|error| {
+                                Failure::clean(format!("reading the serving keys: {error:#}"))
+                            })?;
+                        let next = rank.kernels.next(generation).with_sources(sources);
+                        let replaced = next.replaced(&serving).map_err(|error| {
+                            Failure::clean(format!("keying the candidate's modules: {error}"))
+                        })?;
+                        let missing: BTreeSet<compile::Key> = replaced
+                            .values()
+                            .filter(|key| rank.kernels.module(key).is_none())
+                            .cloned()
+                            .collect();
+                        let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                        // The serving modules a replaced key names are no launch's of the
+                        // candidate's: it holds them no more, so a commit leaves them to the
+                        // release of unused modules.
+                        let launched =
+                            crate::process::generation::sourced_modules(&serving, &replaced);
+                        let superseded: Vec<&compile::Key> =
+                            serving.difference(&launched).collect();
+                        Ok(Candidate {
+                            kernels: Arc::new(
+                                next.without_modules(superseded.iter().copied())
+                                    .with_modules(loaded),
+                            ),
+                            keys: relabeled(&rank.keys, &replaced),
+                            changed: replaced_paths(&rank.keys, &replaced),
+                            replacement: None,
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "replacing kernels on shadow rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        collect_rank_results(outcomes)
+    }
+
+    /// The candidate of other modules `stated` with the kernel sources `sources`, on every rank
+    /// in parallel: for symmetric local TP groups, rank 0 profiles once and shares the probe
+    /// profile with peer ranks, while compilation (single-flight deduplicated), CUDA loading,
+    /// weight mapping, and runner construction run concurrently across all devices.
+    fn remodeled(
+        &mut self,
+        generation: u64,
+        (sources, stated): (&Arc<ops::compute::Sources>, &GraphOptions),
+    ) -> std::result::Result<Vec<Candidate>, Failure> {
+        let given_back = |ranks: &[ShadowRank]| {
+            for rank in ranks {
+                rank.store.abandon();
+                rank.store.release_tables();
+            }
+        };
+        let symmetric_tp = is_symmetric_tp(self.ranks.iter().map(|rank| &rank.model_runner));
+        let shared_profile = symmetric_tp.then(|| Arc::new(ProfileShare::new()));
+        let compiler = Arc::clone(&self.compiler);
+        let buckets = &self.plan.buckets;
+
+        let outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .enumerate()
+                .map(|(index, rank)| {
+                    let compiler = Arc::clone(&compiler);
+                    let role = match &shared_profile {
+                        Some(share) if index == 0 => ProfileRole::Lead(Arc::clone(share)),
+                        Some(share) => ProfileRole::Follower(Arc::clone(share)),
+                        None => ProfileRole::Solo,
+                    };
+                    scope.spawn(move || {
+                        remodel_rank(
+                            &compiler,
+                            buckets,
+                            rank,
+                            generation,
+                            (sources, stated),
+                            role,
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "remodeling shadow rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        match collect_rank_results(outcomes) {
+            Ok(candidates) => Ok(candidates),
+            Err(failure) => {
+                given_back(&self.ranks);
+                Err(failure)
+            }
+        }
+    }
+
+    /// Compares every call of a function `staged` changes, computed by both sides on the same
+    /// inputs, on the probe step whose logits differed most: every rank runs the suite's steps
+    /// before it with the serving generation, then that step with each changed call computed by
+    /// the candidate's kernel, with its own model when it loaded another, and as the reference by
+    /// the serving model's kernel at the call, else the base's (`Graphs::run_shadow_diagnostic`,
+    /// `PackageModel::replaces`). `None` when no step was found or the candidate changes no
+    /// function; a comparison that cannot run states why.
+    fn compare_operators(&mut self, staged: &mut Staged) -> Option<OperatorCheck> {
+        let (step, _) = staged.worst?;
+        let changed: BTreeSet<String> = staged
+            .candidates
+            .iter()
+            .flat_map(|candidate| candidate.changed.iter().cloned())
+            .collect();
+        if changed.is_empty() {
+            return None;
+        }
+        let mut check = OperatorCheck {
+            step: self
+                .plan
+                .steps
+                .get(step)
+                .map_or_else(String::new, |step| step.label.clone()),
+            changed: changed.into_iter().collect(),
+            ..OperatorCheck::default()
+        };
+
+        // The difference kernels of the layouts the probe steps write are loaded once across all
+        // ranks in parallel.
+        let compiler = Arc::clone(&self.compiler);
+        let load_outcomes = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .map(|rank| {
+                    let compiler = Arc::clone(&compiler);
+                    scope.spawn(move || -> std::result::Result<(), Failure> {
+                        if rank.differences {
+                            return Ok(());
+                        }
+                        let layouts = Forward::graphs(&rank.runner).written_layouts();
+                        let keys: Keys = ops::comparison::profile_difference(
+                            Arc::clone(&rank.kernels),
+                            rank.model.packages(),
+                            &layouts,
+                        )
+                        .into_iter()
+                        .collect();
+                        let wanted = crate::modules::kernels::module_keys(&keys)
+                            .map_err(|error| Failure::clean(format!("{error:#}")))?;
+                        let missing: BTreeSet<compile::Key> = wanted
+                            .into_iter()
+                            .filter(|key| rank.kernels.module(key).is_none())
+                            .collect();
+                        if !missing.is_empty() {
+                            let loaded = compile_and_load(&compiler, rank.device, &missing)?;
+                            rank.kernels = Arc::new(
+                                rank.kernels
+                                    .next(rank.kernels.number())
+                                    .with_modules(loaded),
+                            );
+                        }
+                        rank.differences = true;
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .enumerate()
+                .map(|(index, handle)| {
+                    handle.join().unwrap_or_else(|_| {
+                        Err(Failure::poisoned(format!(
+                            "loading difference kernels on shadow rank {index} panicked"
+                        )))
+                    })
+                })
+                .collect()
+        });
+        if let Err(failure) = collect_rank_results(load_outcomes) {
+            check.refused = Some(failure.reason);
+            return Some(check);
+        }
+
+        let plan = &self.plan;
+        let slots: Vec<u32> = (1..=plan.slots).collect();
+        let results: Vec<Result<ops::Compared>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .ranks
+                .iter_mut()
+                .zip(staged.candidates.iter_mut())
+                .map(|(rank, candidate)| {
+                    let slots = &slots;
+                    scope.spawn(move || compare_rank(rank, candidate, plan, (step, slots)))
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow!("a rank's comparison panicked")))
+                })
+                .collect()
+        });
+
+        for result in results {
+            match result {
+                Ok(compared) => {
+                    check.calls += compared.calls;
+                    let largest = f64::from(compared.largest);
+                    let worse =
+                        largest.is_nan() || largest > check.largest || check.worst.is_none();
+                    if !check.largest.is_nan() && worse && compared.worst.is_some() {
+                        check.largest = largest;
+                        check.worst = compared.worst;
+                    }
+                }
+                Err(error) => {
+                    check.refused = Some(format!("{error:#}"));
+                    break;
+                }
+            }
+        }
+        Some(check)
+    }
+
+    /// Makes the staged candidate `generation` the baseline. The candidate's comparison run
+    /// becomes the baseline as it stands when it chose every token the baseline did; otherwise
+    /// it was teacher-forced after a flip ([`run_steps`]), and the suite runs once more under
+    /// the committed generation, free-running, to compute the baseline the next candidate is
+    /// compared with.
+    ///
+    /// # Errors
+    ///
+    /// The free-running suite failing, after which the sandbox holds no baseline it can trust:
+    /// the failure is poisoned, and the engine starts another sandbox from the committed options.
+    fn commit(&mut self, generation: u64) -> std::result::Result<(), Failure> {
+        let Some(staged) = self.staged.take() else {
+            return Ok(());
+        };
+        if staged.generation != generation {
+            self.staged = Some(staged);
+            return Ok(());
+        }
+        let baselines: Vec<Option<SuiteOutputs>> = self
+            .ranks
+            .iter()
+            .map(|rank| rank.baseline.clone())
+            .collect();
+        let refresh = refreshes_baseline(&baselines, &staged.outputs);
+
+        ops::set_sources(staged.sources);
+        for ((rank, candidate), outputs) in self
+            .ranks
+            .iter_mut()
+            .zip(staged.candidates)
+            .zip(staged.outputs)
+        {
+            rank.kernels = candidate.kernels;
+            rank.keys = candidate.keys;
+            rank.baseline = outputs;
+            rank.differences = false;
+            if let Some((model, runner, region)) = candidate.replacement {
+                rank.model = model;
+                rank.runner = runner;
+                if let Some((region, bytes)) = region {
+                    rank.region = region;
+                    rank.region_bytes = bytes;
+                }
+                rank.store.commit_tables();
+            }
+            Forward::graphs(&rank.runner).serve_eagerly(Arc::clone(&rank.kernels));
+        }
+        self.release_unused();
+
+        if refresh {
+            let began = Instant::now();
+            // Part of the update that committed, as its candidate's suite was: no grant paces it.
+            let baselines =
+                run_suites(&mut self.ranks, None, &self.plan, None).map_err(|error| {
+                    Failure::poisoned(format!("recomputing the committed baseline: {error:#}"))
+                })?;
+            for (rank, baseline) in self.ranks.iter_mut().zip(baselines) {
+                rank.baseline = baseline;
+            }
+            tracing::info!(
+                generation,
+                ms = began.elapsed().as_millis() as u64,
+                "the committed generation chose another token than the baseline at a probe \
+                 step: its baseline was computed again, free-running"
+            );
+        }
+        Ok(())
+    }
+
+    /// Drops the staged candidate `generation`.
+    fn discard(&mut self, generation: u64) {
+        if self
+            .staged
+            .as_ref()
+            .is_some_and(|staged| staged.generation == generation)
+        {
+            self.discard_staged();
+        }
+    }
+
+    /// Drops whatever candidate is staged, the tables its model wrote and the modules only it
+    /// loaded.
+    fn discard_staged(&mut self) {
+        if self.staged.take().is_some() {
+            for rank in &self.ranks {
+                rank.store.release_tables();
+            }
+            self.release_unused();
+        }
+    }
+
+    /// Unloads every module no generation the sandbox holds references any more (a dropped
+    /// candidate's, or the generation a commit replaced), its GPU module images and its package
+    /// modules alike, and waits for the release of what the dropped generations held: the
+    /// sandbox keeps only what its next verification needs.
+    fn release_unused(&self) {
+        let unloaded = self.compiler.release_unused_images();
+        let released_modules = crate::modules::release_unused_modules();
+        if let Err(error) = platform::reclaim::flush() {
+            tracing::warn!(%error, "the shadow sandbox's released modules were not reclaimed");
+        }
+        tracing::info!(
+            unloaded,
+            released_modules,
+            "the shadow sandbox released the modules it no longer uses"
+        );
+    }
+}
+
+/// Compiles `missing` through the compile cache with `compiler` and loads them on `device`: a
+/// compile error leaves the sandbox serving, a load error may have faulted its context.
+fn compile_and_load(
+    compiler: &crate::modules::kernels::Compiler,
+    device: DeviceId,
+    missing: &BTreeSet<compile::Key>,
+) -> std::result::Result<Vec<(compile::Key, Arc<ops::Image>)>, Failure> {
+    if missing.is_empty() {
+        return Ok(Vec::new());
+    }
+    let prepared = compiler
+        .prepare_load(device, missing)
+        .map_err(|error| Failure::clean(format!("compiling the candidate's kernels: {error:#}")))?;
+    compiler
+        .finish_load(prepared)
+        .map_err(|error| Failure::poisoned(format!("loading the candidate's kernels: {error:#}")))
+}
+
+/// One rank of [`Session::compare_operators`]: the suite's steps before `step` under the serving
+/// generation, then `step` compared call by call under `candidate`'s generation, with its model
+/// when it loaded another, whose compared calls take their references from the serving model.
+fn compare_rank(
+    rank: &mut ShadowRank,
+    candidate: &mut Candidate,
+    plan: &ProbePlan,
+    (step, slots): (usize, &[u32]),
+) -> Result<ops::Compared> {
+    let bytes = (Forward::graphs(&rank.runner).shadow_peak() as usize).max(16 * 1024 * 1024);
+    let device = Device::new(rank.device)?;
+    let mut allocator = Allocator::new(&device, &[], Arc::new(Unbounded))?;
+    allocator.reserve(PoolKind::Scratch, bytes)?;
+    let buffer = allocator.allocate(PoolKind::Scratch, bytes)?;
+    let range = DeviceRange::from(&buffer);
+    // Keep the scratch allocator mapped until the final `Lease` of `range` drops (normally at the
+    // end of `compare_rank`, or automatically when any surviving lease ends).
+    let lender = Lender::keeping(Mutex::new(allocator));
+    // SAFETY: `lender` retains the `Allocator` owning `range`'s `PoolKind::Scratch` pool until
+    // every derived `Lease` drops, and `allocator` is never mutated or freed while leased.
+    let region = unsafe { lender.lease(range) };
+    let comparison = Arc::new(Mutex::new(ops::Comparison::new(region)));
+
+    service::lock(&rank.cache).reset_arena(&rank.stream)?;
+    reset_region(&rank.region, &rank.stream)?;
+    rank.runner
+        .start_probe_slots(&plan.steps[0].columns, slots)?;
+    for earlier in &plan.steps[..step] {
+        let bucket = &plan.buckets[earlier.bucket];
+        let graphs = Forward::graphs(&rank.runner);
+        graphs.run_shadow_eager(
+            &rank.runner,
+            bucket,
+            Arc::clone(&rank.kernels),
+            |block| {
+                rank.runner
+                    .probe_inputs(bucket, &earlier.columns, &rank.tables, block)
+            },
+            |_| rank.runner.shadow_forward(bucket).map(drop),
+        )?;
+    }
+
+    // A candidate of another model computes the step with its own runner, over the slot state
+    // and cache the serving runner's steps left.
+    let runner = match candidate.replacement.as_mut() {
+        Some((model, runner, region)) => {
+            if let Some((region, _)) = region {
+                reset_region(region, &rank.stream)?;
+            }
+            model.replaces(&rank.model);
+            runner
+        }
+        None => &mut rank.runner,
+    };
+    let target = &plan.steps[step];
+    let bucket = &plan.buckets[target.bucket];
+    let graphs = Forward::graphs(runner);
+    Ok(graphs.run_shadow_diagnostic(
+        runner,
+        bucket,
+        (Arc::clone(&rank.kernels), Arc::clone(&candidate.kernels)),
+        rank.model.packages(),
+        &candidate.changed,
+        &comparison,
+        |block| runner.probe_inputs(bucket, &target.columns, &rank.tables, block),
+    )?)
+}
+
+/// Runs the probe suite on every rank at once, each on a thread of its own: with the baseline's
+/// generation and runner when `candidates` is `None`, else with each rank's candidate. With
+/// `grant`, the baseline's suite starts and computes each step only as the grant passes it.
+///
+/// A rank whose suite fails reports its error at once, on its own thread: the other ranks may be
+/// waiting inside a collective for it, so the join that returns every rank's result may never
+/// complete, and the engine's timeout would otherwise end the sandbox with no word of the cause.
+fn run_suites(
+    ranks: &mut [ShadowRank],
+    candidates: Option<&mut [Candidate]>,
+    plan: &ProbePlan,
+    grant: Option<&Grant>,
+) -> Result<Vec<Option<SuiteOutputs>>> {
+    if let Some(grant) = grant {
+        grant.begin();
+    }
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = match candidates {
+            Some(candidates) => ranks
+                .iter_mut()
+                .zip(candidates.iter_mut())
+                .enumerate()
+                .map(|(index, (rank, candidate))| {
+                    let kernels = Arc::clone(&candidate.kernels);
+                    scope.spawn(move || {
+                        let (runner, region) = match candidate.replacement.as_mut() {
+                            Some((_, runner, region)) => (
+                                runner,
+                                region.as_ref().map_or(&rank.region, |(region, _)| region),
+                            ),
+                            None => (&mut rank.runner, &rank.region),
+                        };
+                        reported(
+                            index,
+                            run_suite(
+                                runner,
+                                (&rank.cache, region, &rank.tables, &rank.stream),
+                                kernels,
+                                plan,
+                                (rank.baseline.as_ref(), None),
+                            ),
+                        )
+                    })
+                })
+                .collect(),
+            None => ranks
+                .iter_mut()
+                .enumerate()
+                .map(|(index, rank)| {
+                    let kernels = Arc::clone(&rank.kernels);
+                    scope.spawn(move || {
+                        reported(
+                            index,
+                            run_suite(
+                                &mut rank.runner,
+                                (&rank.cache, &rank.region, &rank.tables, &rank.stream),
+                                kernels,
+                                plan,
+                                (None, grant),
+                            ),
+                        )
+                    })
+                })
+                .collect(),
+        };
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .map_err(|_| anyhow!("a rank's probe suite panicked"))?
+            })
+            .collect()
+    })
+}
+
+/// `result`, the probe suite of rank `rank`, its error logged as it happens.
+fn reported<T>(rank: usize, result: Result<T>) -> Result<T> {
+    if let Err(error) = &result {
+        tracing::error!(rank, error = %format!("{error:#}"), "a rank's probe suite failed");
+    }
+    result
+}
+
+/// Zeroes the activation region `region` on `stream` so each probe suite and operator diagnostic
+/// starts from identical activation memory, matching [`KvCacheMemory::reset_arena`] and
+/// [`StepRunner::start_probe_slots`]. Without this, a prior verification's suite or diagnostic
+/// leaves bytes in the reused region that an out-of-bounds or uninitialized-read defect reads
+/// differently on a repeated attempt.
+fn reset_region(region: &Arc<Storage>, stream: &Stream) -> Result<()> {
+    platform::fill_u8(&region.lease(), 0, stream)
+        .context("clearing the shadow rank's activation region")?
+        .wait()
+        .context("waiting for the shadow rank's activation region clear")?;
+    Ok(())
+}
+
+/// Runs every step of `plan` on one rank under `kernels`, from a reset cache, activation region
+/// and freshly started slots, and reads each step's chosen tokens and logits; `None` for a rank
+/// that computes no logits ([`run_steps`]). With `grant`, the rank starts and computes each step
+/// only as the grant passes it ([`Granted`]).
+fn run_suite(
+    runner: &mut StepRunner,
+    (cache, region, tables, stream): (&Mutex<KvCacheMemory>, &Arc<Storage>, &BlockTables, &Stream),
+    kernels: Arc<ops::Generation>,
+    plan: &ProbePlan,
+    (baseline, grant): (Option<&SuiteOutputs>, Option<&Grant>),
+) -> Result<Option<SuiteOutputs>> {
+    let mut side = RankSide {
+        runner,
+        cache,
+        region,
+        tables,
+        stream,
+        kernels,
+    };
+    match grant {
+        Some(grant) => run_steps(&mut Granted { side, grant }, plan, baseline),
+        None => run_steps(&mut side, plan, baseline),
+    }
+}
+
+/// What computes the probe suite's steps on one rank: the device behind [`run_steps`].
+pub(super) trait ProbeSide {
+    /// Starts every slot of `plan` with no history, over an empty cache.
+    fn start(&mut self, plan: &ProbePlan) -> Result<()>;
+
+    /// Computes step `index` of `plan` and reads its outputs; `None` for a rank whose steps
+    /// compute no logits of their own.
+    fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>>;
+
+    /// Writes `futures` as the first next inputs of `slot`: the token the slot's next step
+    /// reads and, after it, the drafts a verification of the slot reads.
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()>;
+}
+
+/// A rank's runner computing the suite under `kernels` over the sandbox's cache and tables.
+struct RankSide<'a> {
+    runner: &'a mut StepRunner,
+    cache: &'a Mutex<KvCacheMemory>,
+    region: &'a Arc<Storage>,
+    tables: &'a BlockTables,
+    stream: &'a Stream,
+    kernels: Arc<ops::Generation>,
+}
+
+impl ProbeSide for RankSide<'_> {
+    fn start(&mut self, plan: &ProbePlan) -> Result<()> {
+        service::lock(self.cache).reset_arena(self.stream)?;
+        reset_region(self.region, self.stream)?;
+        let slots: Vec<u32> = (1..=plan.slots).collect();
+        self.runner
+            .start_probe_slots(&plan.steps[0].columns, &slots)?;
+        Ok(())
+    }
+
+    fn step(&mut self, plan: &ProbePlan, index: usize) -> Result<Option<StepOutputs>> {
+        let step = &plan.steps[index];
+        let bucket = &plan.buckets[step.bucket];
+        let rows = bucket.logits() as usize;
+        let runner = &*self.runner;
+        let tables = self.tables;
+        let read = Forward::graphs(runner).run_shadow_eager(
+            runner,
+            bucket,
+            Arc::clone(&self.kernels),
+            |block| runner.probe_inputs(bucket, &step.columns, tables, block),
+            |stream| match runner.shadow_forward(bucket)? {
+                Some((chosen, logits)) => Ok(Some((chosen, logits, stream.clone()))),
+                None => Ok(None),
+            },
+        )?;
+        let Some((chosen, logits, stream)) = read else {
+            return Ok(None);
+        };
+        let mut outputs = read_outputs(&stream, rows, &chosen, &logits)?;
+
+        // Where the suite verifies drafts, each step's proposer wrote its slots' drafts after
+        // the token they read next: what the slot's next step reads, a verification included.
+        if plan.speculates() {
+            for &slot in &step.columns.slots {
+                let slot = u32::try_from(slot).context("a probe slot past u32")?;
+                outputs.futures.push(self.runner.probe_futures(slot)?);
+            }
+        }
+        Ok(Some(outputs))
+    }
+
+    fn force(&mut self, slot: u32, futures: &[u32]) -> Result<()> {
+        Ok(self.runner.set_probe_futures(slot, futures)?)
+    }
+}
+
+/// Runs every step of `plan` on `side`, from freshly started slots, and returns each step's
+/// outputs; `None` for a side that computes no logits.
+///
+/// With `baseline`, a step after which a slot's next inputs differ from the baseline's has the
+/// baseline's written as the slot's, so the steps after it read what the baseline's did and
+/// compare their logits alone. The next inputs are the token the slot's last logits row chose (a
+/// flip at a near tie, or a defect the judgement refuses) and, in a suite that verifies drafts,
+/// the drafts the step's proposer wrote after it, which a verification reads as its rows'
+/// tokens: a draft its proposer chose otherwise (at a near tie of the proposer's own) would have
+/// the verification's draft rows compute over other tokens than the baseline's, as far apart as
+/// two distributions can be, so the drafts are forced too and counted apart
+/// ([`ProbeMetrics::draft_mismatches`]). Such a run is a comparison, never a baseline of its own:
+/// its later steps' logits follow the baseline's inputs, not the ones it chose
+/// ([`refreshes_baseline`]).
+pub(super) fn run_steps(
+    side: &mut impl ProbeSide,
+    plan: &ProbePlan,
+    baseline: Option<&SuiteOutputs>,
+) -> Result<Option<SuiteOutputs>> {
+    side.start(plan)?;
+
+    let mut steps = Vec::with_capacity(plan.steps.len());
+    for index in 0..plan.steps.len() {
+        let Some(outputs) = side
+            .step(plan, index)
+            .with_context(|| format!("probe step {index} ({})", plan.steps[index].label))?
+        else {
+            return Ok(None);
+        };
+
+        // The candidate goes on from the baseline's next inputs: the token, a row's chosen
+        // token at the slot's last logits row, and, where the suite verifies drafts, the drafts
+        // after it.
+        if let Some(kept) = baseline.and_then(|baseline| baseline.steps.get(index)) {
+            let step = &plan.steps[index];
+            let bucket = &plan.buckets[step.bucket];
+            if plan.speculates() {
+                let futures = step.columns.slots.iter().zip(&outputs.futures);
+                for ((&slot, next), kept) in futures.zip(&kept.futures) {
+                    // Both rows hold the token and every draft a verification of the serving
+                    // generation reads; a candidate's wider row keeps its own past them.
+                    let width = next.len().min(kept.len());
+                    if next[..width] != kept[..width] {
+                        let slot = u32::try_from(slot).context("a probe slot past u32")?;
+                        side.force(slot, &kept[..width])?;
+                    }
+                }
+            } else {
+                for (slot, chose, kept) in last_choices((step, bucket), &outputs, kept) {
+                    if chose != kept {
+                        side.force(slot, &[kept])?;
+                    }
+                }
+            }
+        }
+        steps.push(outputs);
+    }
+    Ok((!steps.is_empty()).then_some(SuiteOutputs { steps }))
+}
+
+/// Each slot of `step` with the token `outputs` and `kept` chose at its last logits row: the
+/// token the slot's next step reads. A packed bucket computes one logits row per row, its last
+/// token's; a progress bucket one per token, row `r`'s tokens being
+/// `query_offsets[r]..query_offsets[r + 1]`.
+fn last_choices(
+    (step, bucket): (&ProbeStep, &Bucket),
+    outputs: &StepOutputs,
+    kept: &StepOutputs,
+) -> Vec<(u32, u32, u32)> {
+    let rows = &step.columns.rows;
+    rows.calls
+        .iter()
+        .filter_map(|call| {
+            let last_row = call.rows.end.checked_sub(1)? as usize;
+            let logits_row = match bucket.is_decode() {
+                true => usize::try_from(*rows.query_offsets.get(last_row + 1)? - 1).ok()?,
+                false => last_row,
+            };
+            Some((
+                call.slot,
+                *outputs.chosen.get(logits_row)?,
+                *kept.chosen.get(logits_row)?,
+            ))
+        })
+        .collect()
+}
+
+/// Whether committing a candidate whose comparison run chose `staged` must compute the baseline
+/// again: the run was teacher-forced wherever a chosen token or a draft differed from
+/// `baseline`'s, so its logits after such a step follow inputs it did not choose
+/// ([`run_steps`]), and a baseline made of them would differ from any free-running suite of the
+/// same generation.
+pub(super) fn refreshes_baseline(
+    baseline: &[Option<SuiteOutputs>],
+    staged: &[Option<SuiteOutputs>],
+) -> bool {
+    baseline
+        .iter()
+        .zip(staged)
+        .any(|(kept, next)| match (kept, next) {
+            (Some(kept), Some(next)) => {
+                kept.steps.len() != next.steps.len()
+                    || kept.steps.iter().zip(&next.steps).any(|(kept, next)| {
+                        kept.chosen != next.chosen || kept.futures != next.futures
+                    })
+            }
+            (None, None) => false,
+            _ => true,
+        })
+}
+
+/// Copies a step's `chosen` tokens (`[rows]` U32) and `logits` (`[rows, vocabulary]`) to the
+/// host on `stream`, behind the step.
+fn read_outputs(
+    stream: &Stream,
+    rows: usize,
+    chosen: &Tensor,
+    logits: &Tensor,
+) -> crate::error::Result<StepOutputs> {
+    let read = |tensor: &Tensor| -> crate::error::Result<Vec<u8>> {
+        if !tensor.is_contiguous() {
+            return Err(crate::error::Error::Invariant(
+                "a probe step's outputs are not contiguous".into(),
+            ));
+        }
+        let bytes = tensor
+            .dtype()
+            .storage_bytes(tensor.elem_count())
+            .ok_or_else(|| {
+                crate::error::Error::Invariant("a probe output's size overflows".into())
+            })?;
+        let mut host = vec![0_u8; bytes];
+        // The output's `bytes` contiguous bytes, read once the stream passed what wrote them.
+        let from = crate::runner::span(tensor, bytes as u64)?;
+        platform::copy_to_host(&mut host, &from, stream)?;
+        Ok(host)
+    };
+    let chosen_bytes = read(chosen)?;
+    let logits_bytes = read(logits)?;
+    stream.synchronize()?;
+
+    let chosen: Vec<u32> = chosen_bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(rows)
+        .map(|word| u32::from_ne_bytes(*word))
+        .collect();
+    let logits = match logits.dtype() {
+        DType::F32 => logits_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|word| f32::from_ne_bytes(*word))
+            .collect(),
+        DType::BF16 => logits_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|half| bf16::from_bits(u16::from_ne_bytes(*half)).to_f32())
+            .collect(),
+        DType::F16 => logits_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|half| f16::from_bits(u16::from_ne_bytes(*half)).to_f32())
+            .collect(),
+        other => {
+            return Err(crate::error::Error::Invariant(format!(
+                "a probe step's logits are {other:?}"
+            )));
+        }
+    };
+    Ok(StepOutputs {
+        rows,
+        chosen,
+        logits,
+        futures: Vec::new(),
+    })
+}
+
+/// The paths of the calls among `keys` whose modules `replaced` maps: the functions a candidate
+/// of other kernel sources changes.
+fn replaced_paths(keys: &Keys, replaced: &BTreeMap<compile::Key, compile::Key>) -> Vec<String> {
+    keys.iter()
+        .filter(|(_, entry)| {
+            entry
+                .split(' ')
+                .skip(2)
+                .any(|word| compile::Key::parse(word).is_ok_and(|key| replaced.contains_key(&key)))
+        })
+        .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// The launch entries of `keys` as a generation of other kernel sources launches them: every
+/// module key of an entry that `replaced` maps named by the key it maps to. What a committed
+/// candidate of other sources serves, so a later candidate keys its replacements, a revert
+/// among them, against the modules the committed one holds.
+fn relabeled(keys: &Keys, replaced: &BTreeMap<compile::Key, compile::Key>) -> Keys {
+    keys.iter()
+        .map(|(operator, entry)| {
+            let entry = entry
+                .split(' ')
+                .map(|word| {
+                    compile::Key::parse(word)
+                        .ok()
+                        .and_then(|key| replaced.get(&key))
+                        .map_or_else(|| word.to_owned(), |key| key.as_str().to_owned())
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            (operator.clone(), entry)
+        })
+        .collect()
+}
+
+/// The paths of the calls among `candidate`, the kernels a candidate of another model launches,
+/// whose entry (the path, the kernel's identity and its modules' keys) no launch of `serving`
+/// states: the functions the candidate changes. A call the candidate launches as the serving
+/// model does computes alike on both sides, so a per-operator comparison leaves it out.
+pub(super) fn changed_paths(serving: &Keys, candidate: &Keys) -> Vec<String> {
+    let served: BTreeSet<&str> = serving.iter().map(|(_, entry)| entry.as_str()).collect();
+    candidate
+        .iter()
+        .filter(|(_, entry)| !served.contains(entry.as_str()))
+        .filter_map(|(_, entry)| entry.split(' ').next().map(str::to_owned))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Whether `stated` opens the same model target options as `serving` (draft count, acceptance
+/// rule, draft sample method, and external drafter checkpoint, which `Model::open` reads
+/// alongside the modules). A change in any of these must remodel the sandbox rather than take
+/// the kernel-source-only path.
+pub(super) fn same_model_options(stated: &GraphOptions, serving: &GraphOptions) -> bool {
+    stated.num_draft_tokens == serving.num_draft_tokens
+        && stated.rejection_sample_method == serving.rejection_sample_method
+        && stated.draft_sample_method == serving.draft_sample_method
+        && stated.synthetic_acceptance_length == serving.synthetic_acceptance_length
+        && stated.drafter == serving.drafter
+}
+
+/// What a rank of `model_runner` loads for a candidate of graph options `options`.
+fn target(model_runner: &ModelRunner, options: &GraphOptions) -> Target {
+    let mut target = Target::of(model_runner.engine_config(), model_runner.experts());
+    target.drafts = options.num_draft_tokens;
+    target.rejection_sampling = (
+        options.rejection_sample_method,
+        options.draft_sample_method,
+        options.synthetic_acceptance_length,
+    );
+    target.drafter = options.drafter.as_ref().map(PathBuf::from);
+    target.package.clone_from(&options.package);
+    target.builtins.clone_from(&options.builtins);
+    target
+}

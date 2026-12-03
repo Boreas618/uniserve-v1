@@ -24,14 +24,14 @@
 //! last writer ended, repoints, and frees the source after its readers ended. A wrong choice
 //! therefore costs memory or a refusal and never corrupts a page.
 //!
-//! An allocator learns an arena from the base the first time it names it: its bytes
-//! ([`arenas`]) and the pages the base already holds there ([`held`]), which an instance that
-//! takes over from another (a deployment's after an update or a promotion, the built-in one after
-//! a fault) has never placed itself. An arena two epochs share may be full of the other epoch's
-//! pages when an instance first names it, so the base delivers them a batch at a time
-//! ([`FETCH_MAX_PAGES`]), and each batch the call reads re-arms its budget: the budget bounds what
-//! an allocator does per batch of pages it learns, not per arena, and the call that learns an
-//! arena of any size runs within it as long as its work per page stays within the batch's share.
+//! An allocator learns an arena from the base the first time it names it: its bytes ([`arenas`])
+//! and the pages the base already holds there ([`held`]), which an instance that takes over from
+//! another (a deployment's after an update or a promotion, the built-in one after a fault) has
+//! never placed itself. An arena two epochs share may be full of the other epoch's pages when an
+//! instance first names it, so the base delivers them a batch at a time ([`FETCH_MAX_PAGES`]), and
+//! each batch the call reads replenishes its budget: the budget bounds what an allocator does per
+//! batch of pages it learns, not per arena, and the call that learns an arena of any size runs
+//! within it as long as its work per page stays within the batch's share.
 //!
 //! An allocator indexes an arena's bytes as well as its pages: the call that first names an
 //! arena, or first names it after its bytes changed (a target's arena grows as its device's quota
@@ -65,7 +65,7 @@ pub enum Location {
 ///
 /// A call names a demand for every page of every request it places (an admission of a long
 /// prompt names thousands), so a demand's message holds only what an allocator reads: its
-/// request crosses the module boundary as its identifier alone ([`request_id`]).
+/// request crosses the module boundary as its identifier alone (`request_id`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Demand {
     /// The request whose context grows, or whose page the copy duplicates: the view of the
@@ -127,6 +127,18 @@ pub struct Move {
     pub to: Location,
 }
 
+/// A page size whose free places the base asks about ([`Allocator::room`]): pages of `bytes`
+/// at alignment `align` in arena `arena`, counted up to `enough`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Room {
+    pub arena: u32,
+    pub bytes: u64,
+    pub align: u64,
+    /// The count past which the base reads no difference: an allocator may stop counting there
+    /// and answer `enough`.
+    pub enough: u64,
+}
+
 /// Where every page lies. A deployment registers one ([`crate::register::allocator`]) at the key
 /// `allocator`; the built-in packages register `slab` there.
 ///
@@ -146,6 +158,17 @@ pub trait Allocator {
     /// for them again); and every step with none unplaced, the moves the allocator wants on its
     /// own, such as a cold page to the host or a tier, or a host page back to a device.
     fn migrate(&mut self, unplaced: &[Demand]) -> Vec<Move>;
+
+    /// After every step, once the cache runs near full: for each size of `sizes`, how many more
+    /// pages of it `allocate` would place now without a move, at most its `enough`. The base
+    /// keeps that many free ahead of the steps in flight by evicting cached blocks no request
+    /// holds, so that a step's pages find room on their first `allocate`; the answer must not
+    /// count a place `allocate` would refuse. An allocator that does not answer (the default, a
+    /// reply of another length) leaves the base to count the arena's free bytes instead.
+    fn room(&mut self, sizes: &[Room]) -> Vec<u64> {
+        let _ = sizes;
+        Vec::new()
+    }
 }
 
 /// Every arena of the host, by its number.
@@ -153,24 +176,23 @@ pub fn arenas() -> Vec<Arena> {
     base::allocator_arenas()
 }
 
-// NAME-PENDING: `FETCH_MAX_PAGES`; `FETCH FORWARD n` (SQL cursors), the fetch size of a JDBC
-// `Statement` (`proto::FETCH_MAX_ROWS`).
-/// The pages one batch of [`held`] delivers at most. The calling instance's budget is re-armed as
-/// each batch arrives, so a batch bounds the work per page an allocator may do as it learns an
-/// arena: at the 10,000,000 instructions of a schedule's call (`scheduler_config.schedule_fuel`),
-/// a batch of this many pages leaves each about 9,700, seven times what the built-in `slab` takes
-/// to receive and record one (about 1,400: 33,772,179 for the 24,576 pages of a full 3 GiB arena
-/// of 128 KiB pages, measured through the built-in packages' module).
+/// The pages one batch of [`held`] delivers at most, its fetch size (the `n` of SQL's `FETCH
+/// FORWARD n`, as `proto::FETCH_MAX_ROWS` bounds a cursor's rows). The calling instance's budget is
+/// replenished as each batch arrives, so a batch bounds the work per page an allocator may do as it
+/// learns an arena: at the 10,000,000 instructions of a schedule's call
+/// (`scheduler_config.schedule_fuel`), a batch of this many pages leaves each about 9,700, seven
+/// times what the built-in `slab` takes to receive and record one (about 1,400: 33,772,179 for the
+/// 24,576 pages of a full 3 GiB arena of 128 KiB pages, measured through the built-in packages'
+/// module).
 pub const FETCH_MAX_PAGES: usize = 1024;
 
-// NAME-PENDING: `GRANULARITY`; CUDA's allocation granularity (`cuMemGetAllocationGranularity`).
-/// The driver's allocation granularity on Hopper and Blackwell: the quantum an arena's bytes
-/// change by when its device's quota changes, and the measure of the arena an allocator's call is
-/// given fuel to index. A call that names an arena its instance has not named at its current
-/// bytes, and every `migrate`, counts one item of work for every this many bytes of the arena
-/// beside the demands or pages it names, so an allocator whose index costs a bounded number of
-/// instructions per granule (re)builds it within its call's fuel at any arena size, as long as it
-/// does so in the call that names the arena.
+/// The driver's allocation granularity on Hopper and Blackwell (`cuMemGetAllocationGranularity`):
+/// the quantum an arena's bytes change by when its device's quota changes, and the measure of the
+/// arena an allocator's call is given fuel to index. A call that names an arena its instance has
+/// not named at its current bytes, and every `migrate`, counts one item of work for every this many
+/// bytes of the arena beside the demands or pages it names, so an allocator whose index costs a
+/// bounded number of instructions per granule (re)builds it within its call's fuel at any arena
+/// size, as long as it does so in the call that names the arena.
 pub const GRANULARITY: u64 = 2 << 20;
 
 /// The pages the base holds in arena `arena`, by offset: every page placed there and not yet
@@ -179,7 +201,7 @@ pub const GRANULARITY: u64 = 2 << 20;
 /// places nothing over pages an instance before it placed; the base answers during any call.
 ///
 /// The pages are fetched from the base a batch of [`FETCH_MAX_PAGES`] at a time as the iterator
-/// is advanced, and each batch re-arms the call's budget the first time the call reads it: an
+/// is advanced, and each batch replenishes the call's budget the first time the call reads it: an
 /// allocator that records each page as it comes learns an arena of any size within its budget,
 /// while one that collects them all before its work does that work under one budget.
 pub fn held(arena: u32) -> impl Iterator<Item = Page> {

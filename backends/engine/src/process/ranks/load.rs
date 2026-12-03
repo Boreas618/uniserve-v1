@@ -278,7 +278,7 @@ impl Backing<'_> {
 }
 
 /// One rank of this process: loaded to its division by [`load_ranks`], then opened over the
-/// session's memory by [`open_ranks`], which is what its worker is spawned over.
+/// session's memory by [`super::open::open_ranks`], which is what its worker is spawned over.
 pub(crate) struct LoadedRank {
     /// The rank's own model runner, whose one device is the rank's.
     pub(crate) model_runner: ModelRunner,
@@ -319,10 +319,10 @@ pub(crate) struct TextRank {
     /// The units of the rank's cache, the padding unit included: the division's count, which every
     /// rank of its host group agreed, in whole segments, numbering the region as if the epoch
     /// served the GPU alone; from the rank's opening on, the region's numbering as the session
-    /// holds it, which an earlier epoch of the layout may have stated ([`open_ranks`]).
+    /// holds it, which an earlier epoch of the layout may have stated ([`super::open::open_ranks`]).
     pub(crate) units: u32,
     /// The bytes of one unit of the rank's arena, one rank's part of a unit of its region: the
-    /// device's segment ([`super::memory::ModelRunner::segment_granularity`]), or
+    /// device's segment ([`super::ModelRunner::segment_granularity`]), or
     /// [`META_UNIT`] on the meta device.
     pub(crate) unit: u64,
     /// The units of `units` the rank's start creates segments for before its warm-up, which

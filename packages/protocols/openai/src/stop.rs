@@ -13,6 +13,11 @@ use serde_json::{Map, Value};
 use crate::error::{failure, refusal};
 use crate::response::{accepted, continuing, failed, immediate_reply, kept, stream_head, wire};
 
+/// What a streamed response writes when it produced nothing for `server_config.stream_keep_alive`
+/// ([`Output::Idle`]): an event stream's comment line (a line that begins with `:`), which a
+/// client ignores and a proxy between them sees as traffic.
+const KEEP_ALIVE: &[u8] = b":\n\n";
+
 /// Shared HTTP/SSE/stop-criteria dispatch contract implemented by each OpenAI generation
 /// endpoint's persisted request fields ([`crate::chat`] and [`crate::completions`]).
 pub(crate) trait GenerationFields: Sized + DeserializeOwned {
@@ -58,19 +63,6 @@ fn format_http<F: GenerationFields>(
     http::Response::new(200).body(fields.render_sse(outputs))
 }
 
-/// Formats `outputs` for a generation `request` as an HTTP response (head/chunk for SSE, or full
-/// JSON document otherwise).
-pub(crate) fn respond_http<F: GenerationFields>(
-    request: &Request,
-    outputs: &[Output],
-) -> http::Response {
-    let fields = match F::read(request) {
-        Ok(fields) => fields,
-        Err(refused) => return failure(&refused),
-    };
-    format_http(&fields, request, outputs)
-}
-
 /// Dispatches one generation [`evoserve::handler::Handler::respond`] step: immediate
 /// [`Action::Reply`] passthrough, protocol-side stop filtering when active, or standard HTTP/SSE
 /// wire framing.
@@ -82,6 +74,16 @@ pub(crate) fn respond<F: GenerationFields>(request: &Request, outputs: &[Output]
         Ok(fields) => fields,
         Err(refused) => return failed(&refused, request.is_streamed() && !outputs.is_empty()),
     };
+    if matches!(outputs, [Output::Idle]) {
+        // An event stream keeps its connection alive with a comment line, which its client
+        // ignores; a response that is one document says nothing until it completes.
+        let bytes = if fields.is_sse(request) {
+            http::encode_chunk(KEEP_ALIVE)
+        } else {
+            Vec::new()
+        };
+        return Response::more(bytes).keeping(request.state().to_vec());
+    }
     if fields.stop().is_active() {
         let is_sse = fields.is_sse(request);
         return fields.stop().respond(

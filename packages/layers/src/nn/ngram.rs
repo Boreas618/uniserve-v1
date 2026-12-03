@@ -10,16 +10,23 @@
 use std::ops::Range;
 
 use evoserve::checkpoint::{Selection, Weights};
+use evoserve::compute::{self, Arg, Grid, Source, Value};
 use evoserve::context::Context;
 use evoserve::kernel::call;
 use evoserve::mesh::{Axis, Parallel, Split};
-use evoserve::primitives::Unary;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, base};
 
-use super::hyper::centred_rms_norm;
 use super::layers::Linear;
 use crate::ops::{CausalConv1d, CausalConv1dArgs, TensorExt, concat};
+
+const PLE_CUDA: Source = Source::Cuda {
+    files: &[
+        evoserve::kernel_file!("ple_build.py", "ngram/ple_build.py"),
+        evoserve::kernel_file!("ple.cu", "ngram/ple.cu"),
+    ],
+    module: "ple_build",
+};
 
 /// One run of rows of a stored tensor, as a [`Selection`] of one axis lists it.
 type RowRun<'a> = [(usize, &'a [Range<usize>]); 1];
@@ -29,6 +36,44 @@ type RowRun<'a> = [(usize, &'a [Range<usize>]); 1];
 /// declaration and lends the step (`base::token_history`).
 pub fn token_history(width: usize, fill: usize) -> Result<Tensor> {
     Ok(Tensor::from_handle_raw(base::token_history(width, fill)?))
+}
+
+/// Each token's n-gram context, `[tokens, width + 1]` U32: the `width` ids before it, oldest
+/// first, then its own, from `ids` (`[tokens]` U32), per-entry history `before`
+/// (`[entries, width]` U32), and each token's `entry` (`[tokens]` U32) and `index`
+/// (`[tokens]` I32).
+pub fn ngram_context(
+    ids: &Tensor,
+    before: &Tensor,
+    entry: &Tensor,
+    index: &Tensor,
+) -> Result<Tensor> {
+    let (tokens, width) = (ids.len(), before.width());
+    let ids = ids.contiguous()?;
+    let before = before.contiguous()?;
+    let entry = entry.contiguous()?;
+    let index = index.contiguous()?;
+    let mut out = Tensor::temporary(&[tokens, width + 1], DType::U32);
+    if tokens > 0 {
+        let module = compute::module(
+            PLE_CUDA,
+            &[("KERNEL", Value::Text("evoserve_ngram_context"))],
+        )?;
+        compute::launch(
+            &module,
+            Grid::linear(tokens.div_ceil(128)),
+            &mut [
+                Arg::Read(&ids),
+                Arg::Read(&before),
+                Arg::Read(&entry),
+                Arg::Read(&index),
+                Arg::Write(&mut out),
+                Arg::from(tokens),
+                Arg::from(width),
+            ],
+        )?;
+    }
+    Ok(out)
 }
 
 /// Loads rows `held` of a `[rows, width]` table stored either whole at `weights` (when
@@ -277,53 +322,56 @@ impl NgramEmbedding {
     /// Decoded and scaled n-gram embedding `[tokens, heads · head_dim]`, summed over the tensor
     /// group when sharded.
     pub fn forward(&self, context: &Tensor) -> Result<Tensor> {
-        use evoserve::primitives::Binary::{Ge, Lt, Maximum, Minimum, Mul, Sub};
-
-        let ids = self.ids(context)?;
-        let (tokens, heads) = (ids.len(), ids.width());
+        let (tokens, order) = (context.len(), context.width());
+        let heads = self.ngram_heads_vocab_sizes.len();
         let rows = self.ngram_embedding.len() as i64;
         let dtype = self.weight_scale.dtype();
+        let kernel = match dtype {
+            DType::Bf16 => "evoserve_ngram_embed_bf16",
+            DType::F32 => "evoserve_ngram_embed_f32",
+            other => {
+                return Err(Error::new(format!(
+                    "ngram_embedding: unsupported scale dtype {other:?}, BF16 or FP32 expected"
+                )));
+            }
+        };
 
-        let local = ids
-            .reshape(&[tokens * heads])?
-            .binary(&scalar_int(self.first, &ids)?, Sub)?;
-        let owned = local
-            .scalar(Ge, 0.0)?
-            .binary(&local.binary(&scalar_int(rows, &local)?, Lt)?, Mul)?;
-        let index = local
-            .scalar(Maximum, 0.0)?
-            .binary(&scalar_int(rows - 1, &local)?, Minimum)?
-            .to_dtype(DType::U32)?;
-
-        let bytes = self
-            .ngram_embedding
-            .take(&index, 0)?
-            .view_as(DType::U8)?
-            .to_dtype(DType::U32)?;
-        let values = self
-            .values
-            .take(&bytes.reshape(&[tokens * heads * self.head_dim])?, 0)?
-            .reshape(&[tokens * heads, self.head_dim])?;
-
-        let scaled = values
-            .to_dtype(DType::F32)?
-            .binary(&self.weight_scale.to_dtype(DType::F32)?, Mul)?
-            .to_dtype(dtype)?;
-        if !self.sharded {
-            return scaled.reshape(&[tokens, heads * self.head_dim]);
+        let context = context.contiguous()?;
+        let table = self.ngram_embedding.view_as(DType::U8)?;
+        let mut held = Tensor::temporary(&[tokens, heads * self.head_dim], dtype);
+        if tokens > 0 && heads > 0 {
+            let module = compute::module(PLE_CUDA, &[("KERNEL", Value::Text(kernel))])?;
+            compute::launch(
+                &module,
+                Grid::new([tokens, heads, 1]),
+                &mut [
+                    Arg::Read(&context),
+                    Arg::Read(&self.layer_multipliers),
+                    Arg::Read(&self.ngram_heads_vocab_sizes),
+                    Arg::Read(&self.ngram_heads_offsets),
+                    Arg::Read(&table),
+                    Arg::Read(&self.values),
+                    Arg::Read(&self.weight_scale),
+                    Arg::Write(&mut held),
+                    Arg::from(tokens),
+                    Arg::from(order),
+                    Arg::from(self.heads_per_ngram),
+                    Arg::from(heads),
+                    Arg::from(self.head_dim),
+                    Arg::from(self.first),
+                    Arg::from(rows),
+                    Arg::from(self.eos),
+                    Arg::from(usize::from(self.sharded)),
+                ],
+            )?;
         }
 
-        let shape = [tokens * heads, self.head_dim];
-        let mut held = owned
-            .reshape(&[tokens * heads, 1])?
-            .broadcast_as(&shape)?
-            .where_cond(&scaled, &scaled.zeros_on(&shape, dtype)?)?
-            .reshape(&[tokens, heads * self.head_dim])?
-            .contiguous()?;
-        crate::ops::call::<crate::ops::AllReduce>(crate::ops::AllReduceArgs {
-            axis: Axis::Tensor.code() as usize,
-            x: &mut held,
-        })?;
+        if self.sharded {
+            crate::ops::call::<crate::ops::AllReduce>(crate::ops::AllReduceArgs {
+                axis: Axis::Tensor.code() as usize,
+                x: &mut held,
+            })?;
+        }
         Ok(held)
     }
 }
@@ -339,8 +387,6 @@ pub struct PleLayer {
     norm_conv: Tensor,
     /// `[C · H, taps]`: each channel's taps of the dilated convolution, oldest input first.
     conv1d: Tensor,
-    /// `[1]` FP32: `√H`, which the agreement of a key and a stream is divided by.
-    root_hidden: Tensor,
     hidden: usize,
     streams: usize,
     eps: f32,
@@ -378,7 +424,6 @@ impl PleLayer {
             norm_key: gain("norm_key")?,
             norm_query: gain("norm_query")?,
             norm_conv: gain("norm_conv")?,
-            root_hidden: conv1d.constant(&[(hidden as f32).sqrt()], &[1])?,
             conv1d,
             hidden,
             streams,
@@ -396,58 +441,82 @@ impl PleLayer {
         windows: &mut Context,
         layer: usize,
     ) -> Result<Tensor> {
-        use evoserve::primitives::Binary::{Add, Div, Maximum, Mul};
+        self.forward_impl(streams, context, windows, layer, false)
+    }
 
+    /// Computes `streams + delta` (`[tokens, C · H]`, added in FP32 and rounded once into
+    /// `streams`'s element type) and advances `windows` at `layer` in place.
+    pub fn forward_add(
+        &self,
+        streams: &Tensor,
+        context: &Tensor,
+        windows: &mut Context,
+        layer: usize,
+    ) -> Result<Tensor> {
+        self.forward_impl(streams, context, windows, layer, true)
+    }
+
+    fn forward_impl(
+        &self,
+        streams: &Tensor,
+        context: &Tensor,
+        windows: &mut Context,
+        layer: usize,
+        add_streams: bool,
+    ) -> Result<Tensor> {
         let tokens = streams.len();
         let (count, hidden) = (self.streams, self.hidden);
         let width = count * hidden;
         let dtype = streams.dtype();
-        let rounded = |x: Tensor| -> Result<Tensor> { x.to_dtype(dtype)?.to_dtype(DType::F32) };
-        let per_stream = [tokens * count, hidden];
+        let (gate_kernel, post_kernel) = match dtype {
+            DType::Bf16 => (
+                "evoserve_ple_gate_pre_conv_bf16",
+                "evoserve_ple_post_conv_add_bf16",
+            ),
+            DType::F32 => (
+                "evoserve_ple_gate_pre_conv_f32",
+                "evoserve_ple_post_conv_add_f32",
+            ),
+            other => {
+                return Err(Error::new(format!(
+                    "ple_layer: unsupported stream dtype {other:?}, BF16 or FP32 expected"
+                )));
+            }
+        };
 
         let embedded = self.ple_embedding.forward(context)?;
-        let projected = self.key_proj.forward(&embedded)?;
+        let projected = self.key_proj.forward(&embedded)?.contiguous()?;
         drop(embedded);
-        let key = projected.narrow(1, 0, width)?.contiguous()?;
-        let value = projected.narrow(1, width, hidden)?;
+        let streams = streams.contiguous()?;
 
-        // Signed-sqrt agreement gate between each stream's key and residual stream.
-        let key = centred_rms_norm(&key.reshape(&per_stream)?, &self.norm_key, self.eps)?;
-        let query = centred_rms_norm(&streams.reshape(&per_stream)?, &self.norm_query, self.eps)?;
-        let products = rounded(
-            key.to_dtype(DType::F32)?
-                .binary(&query.to_dtype(DType::F32)?, Mul)?,
-        )?;
-        drop((key, query));
-        let agreement = rounded(products.sum(1)?.reshape(&[tokens * count, 1])?)?;
-        let scaled = rounded(agreement.binary(&self.root_hidden, Div)?)?;
-        let magnitude = rounded(
-            scaled
-                .unary(Unary::Abs)?
-                .scalar(Maximum, 1e-6)?
-                .unary(Unary::Sqrt)?,
-        )?;
-        let gate = rounded(
-            scaled
-                .unary(Unary::Sign)?
-                .binary(&magnitude, Mul)?
-                .unary(Unary::Sigmoid)?,
-        )?;
-
-        let gated = gate
-            .reshape(&[tokens, count, 1])?
-            .binary(
-                &value.to_dtype(DType::F32)?.reshape(&[tokens, 1, hidden])?,
-                Mul,
-            )?
-            .to_dtype(dtype)?;
-        let normalized = centred_rms_norm(&gated.reshape(&per_stream)?, &self.norm_conv, self.eps)?;
-        drop((value, projected));
+        let mut gated = Tensor::temporary(&[tokens, width], dtype);
+        let mut normalized = Tensor::temporary(&[tokens, width], dtype);
+        if tokens > 0 {
+            let module = compute::module(PLE_CUDA, &[("KERNEL", Value::Text(gate_kernel))])?;
+            compute::launch(
+                &module,
+                Grid::linear(tokens * count),
+                &mut [
+                    Arg::Read(&projected),
+                    Arg::Read(&streams),
+                    Arg::Read(&self.norm_key),
+                    Arg::Read(&self.norm_query),
+                    Arg::Read(&self.norm_conv),
+                    Arg::Write(&mut gated),
+                    Arg::Write(&mut normalized),
+                    Arg::from(tokens),
+                    Arg::from(count),
+                    Arg::from(hidden),
+                    Arg::from(self.eps),
+                ],
+            )?;
+        }
+        drop(projected);
 
         let (past, present) = windows.split();
         let mut convolved = Tensor::temporary(&[tokens, width], dtype);
         call::<CausalConv1d>(CausalConv1dArgs {
-            x: &normalized.reshape(&[tokens, width])?,
+            x: &normalized,
             weight: &self.conv1d,
             silu: false,
             dilation: self.dilation,
@@ -456,13 +525,26 @@ impl PleLayer {
             layer,
             out: &mut convolved,
         })?;
-        let activated = rounded(convolved.to_dtype(DType::F32)?.unary(Unary::Silu)?)?;
+        drop(normalized);
 
-        gated
-            .reshape(&[tokens, width])?
-            .to_dtype(DType::F32)?
-            .binary(&activated, Add)?
-            .to_dtype(dtype)
+        let elements = tokens * width;
+        let mut out = Tensor::temporary(&[tokens, width], dtype);
+        if elements > 0 {
+            let module = compute::module(PLE_CUDA, &[("KERNEL", Value::Text(post_kernel))])?;
+            compute::launch(
+                &module,
+                Grid::linear(elements.div_ceil(256)),
+                &mut [
+                    Arg::Read(&gated),
+                    Arg::Read(&convolved),
+                    Arg::Read(&streams),
+                    Arg::Write(&mut out),
+                    Arg::from(elements as i64),
+                    Arg::from(usize::from(add_streams)),
+                ],
+            )?;
+        }
+        Ok(out)
     }
 }
 

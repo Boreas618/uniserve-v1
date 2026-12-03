@@ -25,6 +25,8 @@ LOG="$LOGS/verus-contexts.log"
     --verify-module contexts::ops_reserve \
     --verify-module contexts::ops_forward \
     --verify-module contexts::ops_commit \
+    --verify-module contexts::ops_commit::catalogue \
+    --verify-module contexts::ops_commit::preservation \
     --verify-module contexts::ops_fault \
     --verify-module contexts::ops_move \
     --verify-module contexts::ops_tier \

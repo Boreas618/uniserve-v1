@@ -7,9 +7,9 @@
 
 use std::collections::BTreeMap;
 
+use evoserve::prelude::*;
 use layers::quantization::{Fields, Quantization as LayerQuantization};
 use serde_json::{Map, Value};
-use evoserve::prelude::*;
 
 /// A packed export's manifest, at the root of the export.
 pub(crate) const MANIFEST: &str = "modelopt_manifest.json";

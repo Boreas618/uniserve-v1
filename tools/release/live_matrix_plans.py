@@ -328,8 +328,8 @@ PLANS: dict[str, Plan] = {
     # refused while the runners prepare, and an epoch that adds the drafter's
     # pages states the host KV region with another layout. Its weights take
     # 70 GB, so a move to more ranks shares each GPU's quota between both
-    # epochs' weights: the deployment holds 0.85 of every GPU, as the E2
-    # cost protocol's does.
+    # epochs' weights: the deployment holds 0.85 of every GPU, as the ownership
+    # checks' cost measurement does.
     "qwen36-host": Plan(
         QWEN36,
         (

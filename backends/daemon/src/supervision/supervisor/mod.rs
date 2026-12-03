@@ -194,7 +194,6 @@ impl Key {
     }
 }
 
-// NAME-PENDING: Reaped
 /// The evidence that a supervised process ended: its exit status, as the daemon that supervises
 /// it read it from `waitid` when it reaped it, with the process's launch and the reason the
 /// process stated. Only the supervisor makes one ([`Supervisor::exits`]); a member daemon's

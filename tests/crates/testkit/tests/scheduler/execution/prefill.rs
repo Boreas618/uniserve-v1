@@ -1,9 +1,8 @@
-//! Prefill (SD §8.1): how a prompt is computed and what its calls sample (SD §3.3, §3.4, §7.1
-//! "A prefill chunk", §7.2). A long prompt is computed in chunks of at most the policy's chunk,
-//! between the decodes of the requests that run beside it; only the chunk that ends the prompt
-//! samples; prompt scores reach the requests that ask for them at every position but the first;
-//! `min_tokens` holds the end of a request back; and a banned word bans its last token wherever
-//! the history ends with its prefix.
+//! Prefill: how a prompt is computed and what its calls sample. A long prompt is computed in chunks
+//! of at most the policy's chunk, between the decodes of the requests that run beside it; only the
+//! chunk that ends the prompt samples; prompt scores reach the requests that ask for them at every
+//! position but the first; `min_tokens` holds the end of a request back; and a banned word bans its
+//! last token wherever the history ends with its prefix.
 
 use engine::batch::{Batch, StepMode};
 use proto::request::{Event, FinishReason, RequestId};
@@ -62,9 +61,8 @@ fn pipelined(steps: &[Vec<Batch>], id: RequestId) -> bool {
         .any(|pair| carries(&pair[0]) && carries(&pair[1]))
 }
 
-/// A prompt longer than the policy's chunk is computed in chunks of the chunk, in order, while
-/// a request that decodes beside it is given its decodes in the steps between them (SD §3.4,
-/// §7.1 "A prefill chunk"; a prefill runs while nothing of its request is in flight, §3.3).
+/// A prompt longer than the policy's chunk is computed in chunks of the chunk, in order, while a
+/// request that decodes beside it is given its decodes in the steps between them.
 #[test]
 fn a_long_prompt_is_computed_in_chunks_between_the_decodes_of_a_running_request() {
     let mut harness = Deployment::tokens().batch(8, 32).chunk(8).build();
@@ -109,9 +107,9 @@ fn a_long_prompt_is_computed_in_chunks_between_the_decodes_of_a_running_request(
     assert_eq!(harness.tokens(long).len(), 2);
 }
 
-/// Of a prompt's chunks only the one that ends the prompt samples: the others name no logits
-/// row and are served by a variant that keeps no token, and the request's first token is the
-/// last chunk's (SD §7.2 "Only the chunk that ends the prompt samples"; §3.4 `seal`).
+/// Of a prompt's chunks only the one that ends the prompt samples: the others name no logits row
+/// and are served by a variant that keeps no token, and the request's first token is the last
+/// chunk's.
 #[test]
 fn only_the_chunk_that_ends_the_prompt_samples() {
     let mut harness = Deployment::tokens().chunk(8).build();
@@ -219,9 +217,8 @@ fn a_request_that_scores_a_cached_prompt_computes_it_from_the_start() {
 }
 
 /// A request that asks for prompt scores has every prompt position but its first scored, each
-/// chunk's tokens naming the prompt token after them, and is sent them before its first token;
-/// a request that does not ask names none and is sent none, in the same batches (SD §7.2
-/// "Prompt logprobs"; §3.4 "Prompt scoring and selection": its batch is `PrefillScored`).
+/// chunk's tokens naming the prompt token after them, and is sent them before its first token; a
+/// request that does not ask names none and is sent none, in the same batches.
 #[test]
 fn prompt_scores_cover_every_position_but_the_first_and_only_reach_the_requests_that_ask() {
     let mut harness = Deployment::tokens().chunk(8).build();
@@ -285,9 +282,8 @@ fn prompt_scores_cover_every_position_but_the_first_and_only_reach_the_requests_
 }
 
 /// Under `min_tokens`, the rows that sample a request's first `min_tokens` tokens ban its
-/// end-of-sequence tokens, and an end-of-sequence token sampled under the floor is a token like
-/// any other; the first one past the floor ends the request and is not sent (SD §7.2 "Tokens
-/// banned per step", "Stop conditions"; vLLM's `min_tokens`).
+/// end-of-sequence tokens, and an end-of-sequence token sampled under the floor is a token like any
+/// other; the first one past the floor ends the request and is not sent.
 #[test]
 fn min_tokens_bans_the_end_of_sequence_until_the_floor_and_an_end_under_it_continues() {
     let mut harness = Deployment::tokens().build();
@@ -306,11 +302,10 @@ fn min_tokens_bans_the_end_of_sequence_until_the_floor_and_an_end_under_it_conti
     assert!(harness.finished_with(id, FinishReason::Eos));
 }
 
-/// The `min_tokens` floor counts the tokens of the request's calls in flight: a decode formed
-/// while the one before it is still on the device bans the end-of-sequence tokens only while the
-/// tokens generated and in flight before it stay under the floor, so the pipelined rows ban them
-/// for exactly the first `min_tokens` tokens (SD §7.2 "Tokens banned per step", "Pipelined
-/// decodes").
+/// The `min_tokens` floor counts the tokens of the request's calls in flight: a decode formed while
+/// the one before it is still on the device bans the end-of-sequence tokens only while the tokens
+/// generated and in flight before it stay under the floor, so the pipelined rows ban them for
+/// exactly the first `min_tokens` tokens.
 #[test]
 fn min_tokens_counts_the_tokens_in_flight_before_a_pipelined_decode() {
     let mut harness = Deployment::tokens().build();
@@ -330,9 +325,8 @@ fn min_tokens_counts_the_tokens_in_flight_before_a_pipelined_decode() {
     assert_eq!(bans, [true, true, true, false, false, false, false, false]);
 }
 
-/// A banned word bans its last token at every row whose history, the request's generated
-/// tokens, ends with the word's prefix: a word of one token at every row (SD §7.2 "Tokens banned
-/// per step": the last tokens of banned words; vLLM's `apply_bad_words`).
+/// A banned word bans its last token at every row whose history, the request's generated tokens,
+/// ends with the word's prefix: a word of one token at every row.
 #[test]
 fn a_banned_word_bans_its_last_token_wherever_the_history_ends_with_its_prefix() {
     let mut harness = Deployment::tokens().build();
@@ -357,8 +351,7 @@ fn a_banned_word_bans_its_last_token_wherever_the_history_ends_with_its_prefix()
 
 /// A request that bans a word of several tokens decodes with nothing of it in flight, since its
 /// next ban depends on the token its last call samples; a request beside it that bans none
-/// pipelines its decodes (SD §3.3 `Decode`: "nothing in flight at all when the request bans a
-/// multi-token word"; §7.2 "Pipelined decodes").
+/// pipelines its decodes.
 #[test]
 fn a_request_banning_a_word_of_several_tokens_has_one_call_in_flight() {
     let mut harness = Deployment::tokens().build();

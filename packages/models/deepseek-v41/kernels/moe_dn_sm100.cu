@@ -768,7 +768,8 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
 
   if (warp == 4) {
     // Pure 1-thread `elect_one()` hardware TMA engine: zero `LDS`/`STS`, zero warp sync, zero
-    // `MEMBAR.ALL.CTA` on the normal hot path (identical discipline to `expert_up` `S2C3`).
+    // `MEMBAR.ALL.CTA` on the normal hot path (identical discipline to the packed `expert_up`,
+    // 2 stages at 3 CTAs/SM).
     if (elect_one()) {
       const uint64_t evict_norm = l2_evict_normal();
       int stage = 0;
@@ -1891,7 +1892,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
 // `ExpertDownAccum` with 74-cluster persistent 4-bucket LPT Snake scheduling:
 // - Pairs two CTAs (`clusterDim = (2, 1, 1)`) across `<= sms / 2` persistent clusters (`148` CTAs
 //   on GB200) — eliminating surplus CLC teardown overhead on downstream `AllReduce` while keeping
-//   all three silicon-proven `wave2u_v2` optimizations intact:
+//   all three of these optimizations intact:
 //   1. 4-slot `s_sfa_tile[0..3]` + 4-slot `tmem_sfa[0..3]` (`248 <= 256` TMEM cols) with 2-ahead
 //      cross-strip 1D-TMA `ws_raw` prefetch, unthrottling all `STAGES = 9` weight TMA slabs
 //      (`73.7 KiB/SM`).

@@ -100,11 +100,11 @@ pub(super) fn short(digest: &[u8; 32]) -> String {
 }
 
 /// The layout the engine epoch `launch` states to open its session with its host's buffer pool
-/// (`storage::runtime::Open`, the architecture documentation, §14.1), from `ranks`, this process's
+/// (`storage::runtime::Open`, `docs/architecture.md`, "Startup"), from `ranks`, this process's
 /// ranks loaded to their division: [`text_layout`] for the ranks of a text deployment, from the
 /// first rank's cache layout and units, its group's width, and its request slots and their bytes,
-/// which every rank of the deployment's one configuration states alike. It is the one statement of a session's
-/// layout, whoever builds the ranks behind it.
+/// which every rank of the deployment's one configuration states alike. It is the one statement of
+/// a session's layout, whoever builds the ranks behind it.
 ///
 /// # Errors
 ///

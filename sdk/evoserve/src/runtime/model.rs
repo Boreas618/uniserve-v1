@@ -113,7 +113,6 @@ pub trait Model: Sized + 'static {
     }
 }
 
-// NAME-PENDING: `Workspace`, `Model::workspace`.
 /// One buffer of a media request's calls ([`Model::workspace`]): the name a call asks for it by,
 /// its element type and its extents. The base lays it out contiguous, row-major.
 ///
@@ -151,7 +150,6 @@ impl Workspace {
         }
     }
 
-    // NAME-PENDING: `Workspace::flows`, `writers`, `readers`.
     /// The buffer written by the calls of `writers` and read by those of `readers`
     /// ([`Workspace::writers`]).
     #[must_use]
@@ -170,7 +168,6 @@ impl Workspace {
     }
 }
 
-// NAME-PENDING: `Decoding`, `Workspace::decoding`.
 /// A condition of a media request as the base decodes its container
 /// (`crate::request::Condition::decode`, through the base's media decoders): what a buffer of
 /// the request holds ([`Workspace::decoding`]). Each variant names the condition by its index in

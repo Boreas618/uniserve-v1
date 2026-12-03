@@ -271,12 +271,12 @@ impl Base {
 
         self.run(|| {
             Brand::new(|brand| {
-                let answer = schedule.pick(brand.lend(requests), brand.lend(groups), budget);
+                let answer = schedule.pick(brand.lease(requests), brand.lease(groups), budget);
                 let mut work = Vec::new();
                 for batch in answer {
-                    let group = numbers[brand.index(batch.group)];
+                    let group = numbers[brand.integer(batch.group)];
                     for entry in batch.work {
-                        work.push((group, ids[brand.index(entry.request)], entry.tokens.get()));
+                        work.push((group, ids[brand.integer(entry.request)], entry.tokens.get()));
                     }
                 }
                 work
@@ -296,10 +296,10 @@ impl Base {
 
         self.run(|| {
             Brand::new(|brand| {
-                let rejected = schedule.reject(brand.lend(requests));
+                let rejected = schedule.reject(brand.lease(requests));
                 rejected
                     .into_iter()
-                    .map(|request| ids[brand.index(request)])
+                    .map(|request| ids[brand.integer(request)])
                     .collect()
             })
         })
@@ -320,13 +320,13 @@ impl Base {
 
         self.run(|| {
             Brand::new(|brand| {
-                let victims = schedule.preempt(brand.lend(running), brand.lend(blocks), shortage);
+                let victims = schedule.preempt(brand.lease(running), brand.lease(blocks), shortage);
                 victims
                     .into_iter()
                     .map(|victim| match victim {
-                        Victim::Block(block) => format!("block {}", named[brand.index(block)]),
+                        Victim::Block(block) => format!("block {}", named[brand.integer(block)]),
                         Victim::Request(request) => {
-                            format!("request {}", ids[brand.index(request)])
+                            format!("request {}", ids[brand.integer(request)])
                         }
                     })
                     .collect()

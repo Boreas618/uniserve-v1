@@ -82,7 +82,8 @@ async fn tcp_loopback_roundtrips_through_the_connections_machine() {
     manager.set_consumer(Consumer::Sync(answering("ok")));
 
     let shutdown = CancellationToken::new();
-    let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
+    let server =
+        tokio::spawn(Arc::clone(&manager).serve_on(CLIENT_LISTENER, listener, shutdown.clone()));
 
     let mut client = TcpStream::connect(&addr).await.unwrap();
     // Send fragmented request across two writes to exercise `NeedMore` -> `Commit`.
@@ -115,7 +116,11 @@ async fn bytes_arriving_during_a_handover_are_delivered_once_after_resume() {
         ByteDecision::NeedMore
     })));
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
     client
         .write_all(b"POST /v1/chat HTTP/1.1\r\n")
@@ -176,7 +181,11 @@ async fn a_response_written_across_a_handover_reaches_the_client_once() {
         }
     })));
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
     client
         .write_all(b"GET /large HTTP/1.1\r\n\r\n")
@@ -220,7 +229,8 @@ async fn a_failed_handover_resumes_serving() {
     let manager = ConnectionManager::new(64 * 1024);
     manager.set_consumer(Consumer::Sync(answering("served")));
     let shutdown = CancellationToken::new();
-    let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
+    let server =
+        tokio::spawn(Arc::clone(&manager).serve_on(CLIENT_LISTENER, listener, shutdown.clone()));
 
     let mut client = UnixStream::connect(&sock_path).await.unwrap();
     client.write_all(b"GET / HTTP/1.1\r\n").await.unwrap();
@@ -268,7 +278,11 @@ async fn a_failed_handover_finishes_a_response_from_where_it_stopped() {
         }
     })));
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
     client
         .write_all(b"GET /large HTTP/1.1\r\n\r\n")
@@ -300,7 +314,8 @@ async fn a_client_connecting_while_accepting_is_stopped_waits_and_is_served() {
     let manager = ConnectionManager::new(64 * 1024);
     manager.set_consumer(Consumer::Sync(answering("served")));
     let shutdown = CancellationToken::new();
-    let server = tokio::spawn(Arc::clone(&manager).serve(listener, shutdown.clone()));
+    let server =
+        tokio::spawn(Arc::clone(&manager).serve_on(CLIENT_LISTENER, listener, shutdown.clone()));
 
     let stopped = manager.stop_accepting().await;
     let mut client = UnixStream::connect(&sock_path).await.unwrap();
@@ -387,8 +402,13 @@ async fn a_refused_commit_starts_no_stream() {
     let manager = ConnectionManager::new(64 * 1024);
     let calls = Arc::new(AtomicUsize::new(0));
     let started = Arc::new(AtomicUsize::new(0));
+    let generations = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mgr_weak = Arc::downgrade(&manager);
-    let (counted, starts) = (Arc::clone(&calls), Arc::clone(&started));
+    let (counted, starts, seen) = (
+        Arc::clone(&calls),
+        Arc::clone(&started),
+        Arc::clone(&generations),
+    );
     manager.set_consumer(Consumer::Sync(Arc::new(move |id, generation, bytes| {
         let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
             return ByteDecision::NeedMore;
@@ -396,6 +416,7 @@ async fn a_refused_commit_starts_no_stream() {
         let Some(mgr) = mgr_weak.upgrade() else {
             return ByteDecision::NeedMore;
         };
+        seen.lock().unwrap().push(generation);
         if counted.fetch_add(1, Ordering::SeqCst) == 0 {
             // The engine that ran this call is replaced before it answers.
             mgr.restart_engine();
@@ -411,7 +432,11 @@ async fn a_refused_commit_starts_no_stream() {
         }
     })));
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
     client
         .write_all(b"POST /v1/chat/completions HTTP/1.1\r\n\r\n")
@@ -420,12 +445,12 @@ async fn a_refused_commit_starts_no_stream() {
 
     // The response is the call's under the generation that replaced the first call's.
     let resp = read_all(&mut client).await;
+    let generations = generations.lock().unwrap().clone();
+    assert_eq!(generations.len(), 2);
+    assert_ne!(generations[0], generations[1]);
     assert_eq!(
         String::from_utf8(resp).unwrap(),
-        format!(
-            "HTTP/1.1 200 OK\r\n\r\ngeneration {}\n",
-            manager.engine_generation()
-        )
+        format!("HTTP/1.1 200 OK\r\n\r\ngeneration {}\n", generations[1])
     );
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_eq!(started.load(Ordering::SeqCst), 1);
@@ -441,7 +466,11 @@ async fn oversized_inbound_payload_receives_413_and_closes_connection() {
         ByteDecision::NeedMore
     })));
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
 
     let body = "x".repeat(256);
@@ -498,7 +527,11 @@ async fn a_fragmented_body_is_handed_over_once_it_is_whole() {
     })));
     let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
 
     // The head first, then the body a kibibyte at a time, each written before the next.
@@ -550,7 +583,11 @@ async fn a_request_read_a_byte_at_a_time_is_handed_whole_on_every_call() {
     })));
     let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
 
     for byte in request {
@@ -617,7 +654,11 @@ async fn the_buffer_holds_the_video_routes_media_allowance() {
     })));
     let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
     // The body arrives in fragments, so the buffer grows past the general limit first.
     for piece in request.as_bytes().chunks(100) {
@@ -631,7 +672,11 @@ async fn the_buffer_holds_the_video_routes_media_allowance() {
     // Past the ceiling, the daemon refuses before a handler decides.
     let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
     manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
     let past = "x".repeat(ceiling);
     client_sock
@@ -700,7 +745,11 @@ async fn handoff_omits_duplicate_rx_tx_bytes() {
     // No consumer is set, so the request stays unread until the next image's.
     let manager = ConnectionManager::new(64 * 1024);
     let conn_id = manager
-        .accept_stream(Either::Right(server_sock), shutdown.clone())
+        .accept_stream_on(
+            CLIENT_LISTENER,
+            Either::Right(server_sock),
+            shutdown.clone(),
+        )
         .unwrap();
     let payload = b"GET /health HTTP/1.1\r\nhost: local\r\n\r\n";
     client_sock.write_all(payload).await.unwrap();

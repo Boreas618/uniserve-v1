@@ -200,7 +200,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="NoNewAfterRollback",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="core/src/updater/transitions.rs",
+                rel_path="core/src/updater/transitions/progress.rs",
                 snippet="""        let all_serve = match &self.active {
             Some(u) => u.acknowledged.len() == u.nodes.len(),
             None => false,
@@ -212,7 +212,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         ),
         mutations=(
             SourceMutation(
-                target="core:updater/transitions.rs",
+                target="core:updater/transitions/progress.rs",
                 old="""        let all_serve = match &self.active {
             Some(u) => u.acknowledged.len() == u.nodes.len(),
             None => false,
@@ -236,7 +236,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="NoNewAfterRollback",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="core/src/updater/transitions.rs",
+                rel_path="core/src/updater/transitions/progress.rs",
                 snippet="""        let all_serve = match &self.active {
             Some(u) => u.acknowledged.len() == u.nodes.len(),
             None => false,
@@ -246,7 +246,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         }""",
             ),
             VerbatimGuard(
-                rel_path="core/src/updater/transitions.rs",
+                rel_path="core/src/updater/transitions/progress.rs",
                 snippet="""        if !all_left {
             return;
         }""",
@@ -254,7 +254,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         ),
         mutations=(
             SourceMutation(
-                target="core:updater/transitions.rs",
+                target="core:updater/transitions/progress.rs",
                 old="""        let all_serve = match &self.active {
             Some(u) => u.acknowledged.len() == u.nodes.len(),
             None => false,
@@ -271,7 +271,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         }""",
             ),
             SourceMutation(
-                target="core:updater/transitions.rs",
+                target="core:updater/transitions/progress.rs",
                 old="""        if !all_left {
             return;
         }""",
@@ -289,7 +289,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="core/src/updater/transitions.rs",
+                rel_path="core/src/updater/transitions/rollback.rs",
                 snippet="""                self.previous_serves(still_serving[si]);
                 si = si + 1;
             }
@@ -299,7 +299,7 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         ),
         mutations=(
             SourceMutation(
-                target="core:updater/transitions.rs",
+                target="core:updater/transitions/rollback.rs",
                 old="""                self.previous_serves(still_serving[si]);
                 si = si + 1;
             }
@@ -547,25 +547,25 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="core/src/updater/transitions.rs",
+                rel_path="core/src/updater/transitions/claims.rs",
                 snippet="""        let awaiting = match &self.active {
             Some(u) => Self::unproven(u, stopped.as_slice()),""",
             ),
             VerbatimGuard(
-                rel_path="core/src/updater/transitions.rs",
+                rel_path="core/src/updater/transitions/claims.rs",
                 snippet="            Some(u) => Self::unproven_epochs(u, stopped.as_slice()),",
             ),
         ),
         mutations=(
             SourceMutation(
-                target="core:updater/transitions.rs",
+                target="core:updater/transitions/claims.rs",
                 old="""        let awaiting = match &self.active {
             Some(u) => Self::unproven(u, stopped.as_slice()),""",
                 new="""        let awaiting = match &self.active {
             Some(u) => Vec::new(),""",
             ),
             SourceMutation(
-                target="core:updater/transitions.rs",
+                target="core:updater/transitions/claims.rs",
                 old="            Some(u) => Self::unproven_epochs(u, stopped.as_slice()),",
                 new="            Some(u) => Vec::new(),",
             ),
@@ -577,13 +577,13 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="Holding|Faithful",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="core/src/updater/transitions.rs",
+                rel_path="core/src/updater/transitions/retention.rs",
                 snippet="            if retention.unproven.len() > 0 {",
             ),
         ),
         mutations=(
             SourceMutation(
-                target="core:updater/transitions.rs",
+                target="core:updater/transitions/retention.rs",
                 old="            if retention.unproven.len() > 0 {",
                 new="            if false && retention.unproven.len() > 0 {",
             ),
@@ -595,13 +595,13 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         expected_prop="RoutedStarted",
         shipped_guards=(
             VerbatimGuard(
-                rel_path="core/src/updater/transitions.rs",
+                rel_path="core/src/updater/transitions/recovery.rs",
                 snippet="                    r.started.len() > 0,",
             ),
         ),
         mutations=(
             SourceMutation(
-                target="core:updater/transitions.rs",
+                target="core:updater/transitions/recovery.rs",
                 old="                    r.started.len() > 0,",
                 new="                    true,",
             ),

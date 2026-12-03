@@ -7,5 +7,7 @@
 
 pub mod nn;
 pub mod ops;
+pub mod precision;
 pub mod prelude;
 pub mod quantization;
+pub mod step;

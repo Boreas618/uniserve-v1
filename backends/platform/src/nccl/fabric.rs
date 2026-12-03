@@ -438,7 +438,9 @@ impl FabricTeam {
         let lease = |address: u64, bytes: usize| {
             // SAFETY: the ranges live inside `FabricTeam`, which `lender` keeps alive via
             // `Lender::keeping(Arc::clone(&team))` until the last lease drops.
-            unsafe { lender.lease(DeviceRange::new(DevicePtr::from_address(address), bytes)) }
+            unsafe {
+                lender.lease_symmetric(DeviceRange::new(DevicePtr::from_address(address), bytes))
+            }
         };
         let local_lease = if local_bytes == 0 {
             Lease::empty()

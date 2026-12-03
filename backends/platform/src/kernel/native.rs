@@ -19,19 +19,17 @@
 //! (destroy or rebind the graphs that call it first) is the owner's rule, not
 //! this module's.
 //!
-//! An object's bytes can be asked what it defines
-//! ([`NativeLibrary::defined_functions`]), what a named section of it holds
-//! ([`NativeLibrary::section`]) and the soname it states
-//! ([`NativeLibrary::soname`]): a reader of the ELF tables that runs no code
-//! of the object.
+//! An object's bytes can be asked the soname it states
+//! ([`NativeLibrary::soname`]): a reader of the ELF dynamic table that runs no
+//! code of the object.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use libloading::Library;
 use libloading::os::unix;
+use object::Endianness;
 use object::read::elf::ElfFile64;
-use object::{Endianness, Object as _, ObjectSection as _, ObjectSymbol as _, SymbolKind};
 
 use crate::{Error, Result};
 
@@ -112,39 +110,12 @@ impl NativeLibrary {
             })
     }
 
-    /// Every function name an ELF object defines for the dynamic linker, read from its bytes.
-    ///
-    /// This returns whether a built native module defines every entry its package declares,
-    /// without opening the object. The dynamic symbol table is read with the `object` crate's ELF
-    /// reader, which bounds-checks every read against `bytes`. Anything it does not understand -
-    /// another format, a table that runs off the end, a name that is not UTF-8 - is `None`, so a
-    /// caller diagnosing a fault cannot be passed a second one.
-    #[must_use]
-    pub fn defined_functions(bytes: &[u8]) -> Option<Vec<String>> {
-        let file = ElfFile64::<Endianness>::parse(bytes).ok()?;
-        file.dynamic_symbols()
-            // An undefined symbol is one the object imports, not one it defines.
-            .filter(|symbol| symbol.is_definition() && symbol.kind() == SymbolKind::Text)
-            .map(|symbol| symbol.name().ok().map(str::to_owned))
-            .collect()
-    }
-
-    /// The contents of the section `name` of an ELF object, read from its bytes: what an
-    /// executable states about itself for a reader that runs none of its code, such as the
-    /// interface version a cargo-built package's executable implements. `None` when the object has
-    /// no such section, or when the bytes are not an object the reader understands (as for
-    /// [`Self::defined_functions`]).
-    #[must_use]
-    pub fn section(bytes: &[u8], name: &str) -> Option<Vec<u8>> {
-        let file = ElfFile64::<Endianness>::parse(bytes).ok()?;
-        let section = file.section_by_name(name)?;
-        section.data().ok().map(<[u8]>::to_vec)
-    }
-
     /// The name an ELF shared object states for itself (`DT_SONAME`), read from its bytes: the
     /// name the dynamic linker records for it, which a loader that asked for a library by its
     /// soname compares with the object it was given. `None` when the object states none, or when
-    /// the bytes are not an object the reader understands (as for [`Self::defined_functions`]).
+    /// the bytes are not an object the reader understands: the `object` crate's ELF reader
+    /// bounds-checks every read against `bytes`, so another format, a table that runs off the end
+    /// or a name that is not UTF-8 is `None` rather than a second fault.
     #[must_use]
     pub fn soname(bytes: &[u8]) -> Option<String> {
         let file = ElfFile64::<Endianness>::parse(bytes).ok()?;
@@ -257,10 +228,10 @@ mod tests {
     /// The dynamic-table reader reports on a real object, and says nothing it cannot check.
     ///
     /// Every Linux process has its C library loaded, and the dynamic loader names the object that
-    /// defines `malloc` (`dladdr`); that object is asked what it defines. Bytes that are not an
-    /// object are no result at all.
+    /// defines `malloc` (`dladdr`); that object is asked its soname, which glibc states as
+    /// `libc.so.6`. Bytes that are not an object are no result at all.
     #[test]
-    fn the_functions_an_object_defines_are_read_from_its_bytes() {
+    fn the_soname_an_object_states_is_read_from_its_bytes() {
         // SAFETY: an all-zero `Dl_info` is a valid value of the plain C struct.
         let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
         // SAFETY: `malloc` is an address in a loaded object; the loader fills `info`.
@@ -273,26 +244,13 @@ mod tests {
             .to_owned();
         let bytes = std::fs::read(&libc).expect("a loaded object is readable");
 
-        let names = NativeLibrary::defined_functions(&bytes)
-            .unwrap_or_else(|| panic!("{libc} is a loaded object and its functions were not read"));
+        let soname = NativeLibrary::soname(&bytes)
+            .unwrap_or_else(|| panic!("{libc} is a loaded shared object and states no soname"));
 
         assert!(
-            names.len() > 100,
-            "{libc} defines {} functions, too few for a C library",
-            names.len()
+            soname.starts_with("libc.so"),
+            "{libc} states the soname {soname}"
         );
-        assert!(
-            names.iter().any(|name| name == "malloc"),
-            "{libc} does not list malloc"
-        );
-        assert!(
-            names.iter().all(
-                |name| name.starts_with(|held: char| held.is_ascii_alphabetic() || held == '_')
-            ),
-            "a name read out of an object is not a name: {:?}",
-            &names[..names.len().min(8)]
-        );
-        assert_eq!(NativeLibrary::defined_functions(b"not an object"), None);
-        assert_eq!(NativeLibrary::section(b"not an object", ".text"), None);
+        assert_eq!(NativeLibrary::soname(b"not an object"), None);
     }
 }

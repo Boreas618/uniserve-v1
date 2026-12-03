@@ -184,12 +184,6 @@ impl ChatCompletions {
         let generate = generate::chat(&body).map_err(|refused| failure(&refused))?;
         build_generate_request(generate, FIELDS, &fields, incremental)
     }
-
-    /// Formats `outputs` for `request` as an HTTP response (head/chunk for streamed, full document
-    /// otherwise).
-    pub fn respond_http(&self, request: &Request, outputs: &[Output]) -> http::Response {
-        stop::respond_http::<Fields>(request, outputs)
-    }
 }
 
 impl Handler for ChatCompletions {
@@ -365,7 +359,8 @@ fn chunks(fields: &Fields, outputs: &[Output]) -> Vec<Event> {
             | Output::Text(_)
             | Output::Reasoning(_)
             | Output::Job(_)
-            | Output::Media { .. } => {}
+            | Output::Media { .. }
+            | Output::Idle => {}
         }
     }
     events
@@ -428,7 +423,7 @@ fn completion(fields: &Fields, outputs: &[Output]) -> http::Response {
             } => finished = Some((reason, stop, *tool_calls)),
             Output::Done(total) => usage = Some(total),
             Output::Failed(failed) => return failure(failed),
-            Output::Choice(_) | Output::Job(_) | Output::Media { .. } => {}
+            Output::Choice(_) | Output::Job(_) | Output::Media { .. } | Output::Idle => {}
         }
     }
 
@@ -889,6 +884,30 @@ mod tests {
             chunk_text.contains("\"id\":\"chatcmpl-req-42\""),
             "streamed chunks must carry completion id: {chunk_text}"
         );
+    }
+
+    /// A streamed completion that produced nothing for the deployment's keep-alive
+    /// (`Output::Idle`) writes an event stream comment line, one HTTP chunk, and continues.
+    #[test]
+    fn an_idle_stream_writes_a_comment_line_and_continues() {
+        let served = vec!["qwen3-test".to_owned()];
+        let mut request = ChatCompletions
+            .accept_http_with(
+                &chat_http_request(Vec::new(), true),
+                &served,
+                1_700_000_000_000_000_000,
+            )
+            .expect("accept stream");
+        step(&mut request, &[]);
+
+        let idle = step(&mut request, &[Output::Idle]);
+        assert!(!idle.finished);
+        assert_eq!(idle.bytes, b"3\r\n:\n\n\r\n");
+
+        let done = step(&mut request, &finished_outputs("ok"));
+        assert!(done.finished);
+        let text = String::from_utf8(done.bytes).expect("UTF-8 SSE stream");
+        assert!(text.contains("\"content\":\"ok\""), "{text}");
     }
 
     #[test]

@@ -15,16 +15,13 @@ fn device_suffix(location: DeviceLocation) -> String {
 
 /// Options for Tensor pretty printing.
 #[derive(Debug, Clone)]
-pub struct PrinterOptions {
+struct PrinterOptions {
     pub precision: usize,
     pub threshold: usize,
     pub edge_items: usize,
     pub line_width: usize,
     pub sci_mode: Option<bool>,
 }
-
-static PRINT_OPTS: std::sync::Mutex<PrinterOptions> =
-    std::sync::Mutex::new(PrinterOptions::const_default());
 
 impl PrinterOptions {
     const fn const_default() -> Self {
@@ -38,66 +35,8 @@ impl PrinterOptions {
     }
 }
 
-pub fn print_options() -> &'static std::sync::Mutex<PrinterOptions> {
-    &PRINT_OPTS
-}
-
-/// The print options, locked for reading or writing.
-#[expect(
-    clippy::unwrap_used,
-    reason = "the options are poisoned only by a panic while they were held, which is not               recovered from"
-)]
-fn locked_options() -> std::sync::MutexGuard<'static, PrinterOptions> {
-    PRINT_OPTS.lock().unwrap()
-}
-
-pub fn set_print_options(options: PrinterOptions) {
-    *locked_options() = options
-}
-
-pub fn set_print_options_default() {
-    *locked_options() = PrinterOptions::const_default()
-}
-
-pub fn set_print_options_short() {
-    *locked_options() = PrinterOptions {
-        precision: 2,
-        threshold: 1000,
-        edge_items: 2,
-        line_width: 80,
-        sci_mode: None,
-    }
-}
-
-pub fn set_print_options_full() {
-    *locked_options() = PrinterOptions {
-        precision: 4,
-        threshold: usize::MAX,
-        edge_items: 3,
-        line_width: 80,
-        sci_mode: None,
-    }
-}
-
-pub fn set_line_width(line_width: usize) {
-    locked_options().line_width = line_width
-}
-
-pub fn set_precision(precision: usize) {
-    locked_options().precision = precision
-}
-
-pub fn set_edge_items(edge_items: usize) {
-    locked_options().edge_items = edge_items
-}
-
-pub fn set_threshold(threshold: usize) {
-    locked_options().threshold = threshold
-}
-
-pub fn set_sci_mode(sci_mode: Option<bool>) {
-    locked_options().sci_mode = sci_mode
-}
+/// The options every tensor prints with: PyTorch's defaults.
+const PRINT_OPTIONS: PrinterOptions = PrinterOptions::const_default();
 
 struct FmtSize {
     current_size: usize,
@@ -509,7 +448,7 @@ pub(crate) fn format_display(
     location: DeviceLocation,
     f: &mut std::fmt::Formatter,
 ) -> std::fmt::Result {
-    let po = locked_options();
+    let po = PRINT_OPTIONS;
     let summarize = dtype != DType::F4 && layout.shape().elem_count() > po.threshold;
     if dtype == DType::F4 {
         writeln!(f, "[packed {} elements]", dtype.as_str())?;

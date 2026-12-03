@@ -400,7 +400,7 @@ def build_and_run_case(
 
 
 # ===========================================================================
-# Model 1: Registry (`core/src/handles.rs`, `core/src/registry.rs`)
+# Model 1: Registry (`core/src/handles.rs`, `core/src/registry{.rs,/}`)
 # ===========================================================================
 
 REGISTRY_HARNESS_RS = (HERE / "registry" / "scripts" / "harness.rs").read_text()
@@ -415,7 +415,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/calls.rs",
                     old="""        let mut more = self.lent.len() > 0;
         while more
             invariant
@@ -434,7 +434,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="self.lend(interface, object, extent, access, term)",
                     new="self.lend(interface, object, extent, access, Term::Mount)",
                 ),
@@ -445,7 +445,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="""            if let Err(fault) = self.check(handle, interface, access) {
                 return Err(fault);
             }""",
@@ -458,7 +458,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="if !extent.subset_of(&outer) {",
                     new="if false && !extent.subset_of(&outer) {",
                 ),
@@ -469,7 +469,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="""        if access_lt(entry.access, access) {
             return Err(Fault::ReadOnly(handle));
         }""",
@@ -485,7 +485,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="if other == handle && writes {",
                     new="if false && other == handle && writes {",
                 ),
@@ -496,7 +496,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="""        let entry = Entry {
             object,
             interface,
@@ -519,7 +519,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="""        if access_lt(held, access) {
             return Err(Fault::ReadOnly(source));
         }""",
@@ -565,7 +565,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R5_UnregisterFallback",
             mutations=(
                 Mutation(
-                    rel_path="core/src/registry.rs",
+                    rel_path="core/src/registry/unregister.rs",
                     old="let stack_empty = self.table[ii].paths[pi].stack.is_empty();",
                     new="self.table[ii].paths[pi].stack.clear(); let stack_empty = true;",
                 ),
@@ -576,7 +576,7 @@ REGISTRY_MODEL = ModelSpec(
 
 
 # ===========================================================================
-# Model 2: Requests (`core/src/requests.rs`)
+# Model 2: Requests (`core/src/requests.rs`, `core/src/requests/`)
 # ===========================================================================
 
 REQUESTS_HARNESS_RS = (HERE / "requests" / "scripts" / "harness.rs").read_text()
@@ -592,7 +592,7 @@ LOSE_ENGINE_CLEAR = """            self.records.entries[i].1.mounted = false;
 
 
 def _requests(old: str, new: str, count: int = 1) -> Mutation:
-    return Mutation(rel_path="core/src/requests.rs", old=old, new=new, count=count)
+    return Mutation(rel_path="core/src/requests/handlers.rs", old=old, new=new, count=count)
 
 
 REQUESTS_MODEL = ModelSpec(

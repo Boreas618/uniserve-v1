@@ -1,6 +1,6 @@
 //! Toolchain children: the processes that run package code on the base's behalf, confined and
-//! bounded under backend assumption J1: a toolchain child ends within its time and memory limits
-//! and writes files only in its working directories.
+//! bounded under the toolchain confinement assumption: a toolchain child ends within its time and
+//! memory limits and writes files only in its working directories.
 //!
 //! A package's code runs natively in two places, both in a child of the base: the build of a
 //! deployment's root crate (cargo runs its build scripts and procedural macros) and a kernel's
@@ -72,8 +72,9 @@ const CHILDREN: &[u8] = b"/proc/thread-self/children\0";
 /// Why a toolchain child could not run.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// The host cannot confine a toolchain child as J1 requires, so none runs.
-    #[error("this host cannot confine a toolchain child (J1): {0}")]
+    /// The host cannot confine a toolchain child as the toolchain confinement assumption
+    /// requires, so none runs.
+    #[error("this host cannot confine a toolchain child (toolchain confinement): {0}")]
     Unconfined(String),
 
     /// The child could not be started: a pipe, the fork, its program, its directory.

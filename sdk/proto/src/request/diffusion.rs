@@ -13,7 +13,6 @@ use serde::{Deserialize, Serialize};
 use super::{CachePolicy, RequestId};
 use crate::media::MappedMedia;
 
-// NAME-PENDING: `MediaRequest`, `MediaRequestError`.
 /// A media generation request as the engine admits it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MediaRequest {

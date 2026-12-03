@@ -493,6 +493,8 @@ mod tests {
             transfer: Some(TransferListing {
                 pid: 1,
                 links: links(4),
+                ends: Vec::new(),
+                task_ns: None,
                 contexts: Vec::new(),
                 tasks: Vec::new(),
             }),
@@ -606,6 +608,8 @@ mod tests {
             target,
             gpus: vec![gpu(0), gpu(1)],
             links: links(4),
+            ends: Vec::new(),
+            task_ns: 0,
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -652,6 +656,8 @@ mod tests {
             target,
             gpus: (0..4).map(gpu).collect(),
             links: links(4),
+            ends: Vec::new(),
+            task_ns: 0,
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -732,6 +738,8 @@ mod tests {
             target,
             gpus: (0..4).map(gpu).collect(),
             links: links(4),
+            ends: Vec::new(),
+            task_ns: 0,
         };
         let manifest = Manifest::compute(&request).unwrap();
 
@@ -779,6 +787,8 @@ mod tests {
                 },
                 gpus: vec![own],
                 links: links(4),
+                ends: Vec::new(),
+                task_ns: 0,
             };
             let manifest = Manifest::compute(&request).unwrap();
             let (derivable, mapped) = crate::memory::derive::derivable(&manifest, keys.len());

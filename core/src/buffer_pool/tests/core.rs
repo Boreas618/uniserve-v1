@@ -469,6 +469,50 @@ fn a_clone_is_a_new_private_block_filled_by_the_worker() {
     );
 }
 
+/// R1: an owner number names one owner of its session at a time. After a `Detach`, a copy that
+/// still writes for the owner keeps its number taken: another queue pair of the session cannot
+/// attach an owner under it until the copy ends.
+#[test]
+fn an_owner_number_stays_taken_while_a_copy_writes_for_it() {
+    let mut fixture = Fixture::apart(4);
+    fixture.cached(1, 7);
+    fixture.attach(2, PREFILL);
+    let id = fixture.submit(
+        QUEUE,
+        Request::Clone {
+            owner: OwnerId(2),
+            class: KV,
+            at: 0,
+            key: key(7),
+        },
+    );
+    assert!(matches!(fixture.response(id), Some(Completion::Copy { .. })));
+    assert_eq!(fixture.detach(2, Vec::new()), Some(Completion::Done));
+
+    let attach_apart = |fixture: &mut Fixture| {
+        let id = fixture.submit(
+            APART_QUEUE,
+            Request::Attach {
+                owner: OwnerId(2),
+                group: DECODE,
+            },
+        );
+        fixture.response(id)
+    };
+    assert_eq!(
+        attach_apart(&mut fixture),
+        Some(Completion::Refused {
+            cause: Cause::Owner
+        })
+    );
+
+    fixture.finish(id, true);
+    assert!(matches!(
+        attach_apart(&mut fixture),
+        Some(Completion::Attached { .. })
+    ));
+}
+
 #[test]
 fn a_failed_copy_retires_its_destination_and_frees_its_position() {
     let mut fixture = Fixture::new();

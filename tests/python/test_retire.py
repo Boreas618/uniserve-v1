@@ -1,0 +1,121 @@
+"""Retiring what a deployment's daemon left on its host: its processes and
+its GPU claims, which a case ends before it releases the host's GPUs.
+"""  # noqa: D205
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+from evoserve_testing import retire
+
+pytestmark = pytest.mark.unit
+
+# A daemon's stand-in: it claims GPU `slot` of the registration file the way
+# a daemon does (an open file description lock on the slot, which names its
+# holder), ignores SIGTERM as a daemon stuck in its shutdown does, starts a
+# child that inherits its environment as an engine does, and waits.
+DAEMON = """
+import ctypes, fcntl, os, signal, subprocess, sys, time
+
+class Flock(ctypes.Structure):
+    _fields_ = [("l_type", ctypes.c_short), ("l_whence", ctypes.c_short),
+                ("l_start", ctypes.c_int64), ("l_len", ctypes.c_int64),
+                ("l_pid", ctypes.c_int32)]
+
+claims, slot = sys.argv[1], int(sys.argv[2])
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+fd = os.open(claims, os.O_RDWR | os.O_CREAT, 0o666)
+lock = Flock(fcntl.F_WRLCK, 0, slot * 256, 256, 0)
+fcntl.fcntl(fd, fcntl.F_OFD_SETLK, bytes(lock))
+name = f"deployment case of user 0, daemon process {os.getpid()}".encode()
+os.pwrite(fd, name.ljust(256, b"\\0"), slot * 256)
+subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+print("claimed", flush=True)
+time.sleep(600)
+"""
+
+
+def start_daemon(
+    claims: Path, slot: int, runtime: str | None
+) -> subprocess.Popen[str]:
+    """A stand-in daemon under `runtime` (none: outside every runtime
+    directory) that claimed GPU `slot` of `claims`, once it claimed it.
+    """  # noqa: D205
+    environment = dict(os.environ)
+    environment.pop("XDG_RUNTIME_DIR", None)
+    if runtime is not None:
+        environment["XDG_RUNTIME_DIR"] = runtime
+    daemon = subprocess.Popen(
+        [sys.executable, "-c", DAEMON, str(claims), str(slot)],
+        env=environment,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    assert daemon.stdout is not None
+    assert daemon.stdout.readline() == "claimed\n"
+    return daemon
+
+
+@pytest.fixture
+def claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """The node's registration file, in the case's directory, with the
+    waits for the kernel's release bounded for a case.
+    """  # noqa: D205
+    path = tmp_path / "evoserve-gpus"
+    monkeypatch.setattr(retire, "CLAIMS", path)
+    monkeypatch.setattr(retire, "KILLED_S", 5.0)
+    return path
+
+
+def test_every_process_under_the_runtime_ends_and_its_claims_are_released(
+    tmp_path: Path, claims: Path
+) -> None:
+    runtime = str(tmp_path / "runtime")
+    daemon = start_daemon(claims, 2, runtime)
+    # The daemon's child (the engine's stand-in) is under the runtime too.
+    deadline = time.monotonic() + 10
+    while len(retire.processes(runtime)) < 2 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert retire.claims([daemon.pid]) == [
+        f"GPU 2: deployment case of user 0, daemon process {daemon.pid}"
+    ]
+
+    running = retire.retire(runtime, bound_s=0.5)
+
+    daemon.wait(timeout=5)
+    assert daemon.pid in running
+    assert len(running) == 2
+    assert retire.processes(runtime) == []
+    assert retire.claims(running) == []
+
+
+def test_a_claim_its_daemon_still_holds_fails_the_retirement(
+    tmp_path: Path, claims: Path
+) -> None:
+    # A daemon outside the runtime directory (one the caller owns and ends
+    # itself) that has not ended: its claim stays held, which the
+    # retirement reports rather than returning over GPUs still claimed.
+    daemon = start_daemon(claims, 0, None)
+    try:
+        with pytest.raises(RuntimeError, match="GPU claims outlived"):
+            retire.retire(None, daemons=[daemon.pid], bound_s=0.5)
+    finally:
+        daemon.kill()
+        daemon.wait()
+
+
+def test_another_deployments_claim_is_not_waited_for(
+    tmp_path: Path, claims: Path
+) -> None:
+    other = start_daemon(claims, 1, None)
+    try:
+        assert retire.retire(str(tmp_path / "runtime"), bound_s=0.5) == []
+        assert retire.claims([other.pid]) != []
+    finally:
+        other.kill()
+        other.wait()

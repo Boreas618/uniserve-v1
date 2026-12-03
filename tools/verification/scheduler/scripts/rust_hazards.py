@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rust-side hazards of the core scheduler and the executor (`core/src/scheduler.rs`).
+"""Rust-side hazards of the core scheduler and executor (`core/src/scheduler*`).
 
 Each hazard is one guard of the shipped source mutated in a temporary copy (the guard is first
 found verbatim in the shipped file; the workspace is never touched). The harness compiled against
@@ -18,7 +18,7 @@ unmutated source it must report none.
   `Unstamped`, checked on the executor's own scenarios.
 - The serving/KV view and host tier, whose executable guards live in
   `backends/engine/src/scheduler/serving/` and whose laws S3 and S5 are Verus lemmas of
-  `core/src/scheduler.rs`: `NoResync` and `StoreLoop` mutate the lemma's statement and Verus must
+  `core/src/scheduler/safety.rs`: `NoResync` and `StoreLoop` mutate the lemma's statement and Verus must
   reject it; the engine guards are checked verbatim.
 
 Usage:
@@ -48,7 +48,14 @@ import rust_hazards as shared_hazards  # noqa: E402
 import tool_paths as _tool_paths  # noqa: E402
 
 VERUS_BIN = _tool_paths.find_verus()
-SCHEDULER_RS = "core/src/scheduler.rs"
+# The scheduler machine's parts whose guards the hazards mutate.
+OBSERVERS_RS = "core/src/scheduler/observers.rs"
+CHECK_RS = "core/src/scheduler/check.rs"
+LAUNCH_RS = "core/src/scheduler/launch.rs"
+HANDLERS_RS = "core/src/scheduler/handlers.rs"
+PROPOSAL_RS = "core/src/scheduler/proposal.rs"
+SAFETY_RS = "core/src/scheduler/safety.rs"
+EXECUTOR_RS = "core/src/scheduler/executor.rs"
 
 # Engine guards of the hazards whose code lives in the engine, checked verbatim so that a change
 # of them is seen here.
@@ -94,13 +101,17 @@ HARNESS_RS = core_rs.COMMON_RS + core_rs.RUNS_RS + (HERE / "harness.rs").read_te
 
 
 def guard(
-    name: str, prop: str, old: str, new: str
+    name: str,
+    prop: str,
+    old: str,
+    new: str,
+    path: str,
 ) -> shared_hazards.HazardSpec:
-    """A hazard that replaces the guard `old` of `core/src/scheduler.rs` with `new`."""
+    """A hazard replacing the guard `old` of the source `path` with `new`."""
     return shared_hazards.HazardSpec(
         name=name,
         expected_prop=prop,
-        mutations=(shared_hazards.Mutation(SCHEDULER_RS, old, new),),
+        mutations=(shared_hazards.Mutation(path, old, new),),
     )
 
 
@@ -115,68 +126,91 @@ MODEL = shared_hazards.ModelSpec(
             "Depth|FromCandidates",
             "if self.running[g] < self.budget.queue_depth {\n                groups.push(g as GroupId);",
             "if true {\n                groups.push(g as GroupId);",
+            OBSERVERS_RS,
         ),
         guard(
             "NoWindow",
             "Window|FromCandidates",
             "if r.pending > 0 && r.in_flight < self.budget.call_window && room {",
             "if r.pending > 0 && room {",
+            OBSERVERS_RS,
         ),
         guard(
-            "AnyFinish", "InOrder", "|| self.group_steps[g_idx][0] != step", ""
+            "AnyFinish",
+            "InOrder",
+            "|| self.group_steps[g_idx][0] != step",
+            "",
+            HANDLERS_RS,
         ),
         guard(
             "KeepPending",
             "Stated|FromCandidates",
             "pending: 0,\n                            group: Some(batch.group),",
             "pending: self.requests[idx].1.pending,\n                            group: Some(batch.group),",
+            LAUNCH_RS,
         ),
         guard(
             "NoWatchdog",
             "Watchdog",
             "if next_idle > self.stall && stalled.is_none() {",
             "if false && next_idle > self.stall && stalled.is_none() {",
+            CHECK_RS,
         ),
         guard(
             "NoCheck",
             "Isolation",
             "Some(rg) => rg != batch.group,",
             "Some(rg) => false,",
+            CHECK_RS,
         ),
         guard(
             "PastEnd",
             "Reads",
             "if work.tokens > req_pending {",
             "if false && work.tokens > req_pending {",
+            CHECK_RS,
         ),
         guard(
             "Twice",
             "Incremental",
             "if !self.is_ready(request) || named {",
             "if !self.is_ready(request) {",
+            PROPOSAL_RS,
         ),
         # The executor (`KvExecutor.tla`'s hazards, and `KvScheduler`'s `Unstamped` at its stamp).
-        guard("LargestWord", "Completed", "if e < level {", "if e > level {"),
+        guard(
+            "LargestWord",
+            "Completed",
+            "if e < level {",
+            "if e > level {",
+            EXECUTOR_RS,
+        ),
         guard(
             "LaunchReport",
             "Completed",
             "let done_val = self.ranks[r_idx].done;",
             "let done_val = self.ranks[r_idx].launched;",
+            EXECUTOR_RS,
         ),
         guard(
             "EndedStamp",
             "Stamped",
             "let launched = rk.launched;",
             "let launched = rk.done;",
+            EXECUTOR_RS,
         ),
-        guard("Unstamped", "Stamps", "stamp: max_s,", "stamp: 0,"),
+        guard(
+            "Unstamped", "Stamps", "stamp: max_s,", "stamp: 0,", EXECUTOR_RS
+        ),
     ),
 )
 
 
 @dataclasses.dataclass(frozen=True)
 class VerusLawHazard:
-    """KV-view/host-tier hazard verified by Verus S3/S5 laws in `scheduler.rs`.
+    """KV-view/host-tier hazard verified by Verus S3/S5 laws.
+
+    The laws are lemmas of `core/src/scheduler/safety.rs`.
 
     The executable engine guards live in `backends/engine/src/scheduler/kv/`.
     """
@@ -198,7 +232,7 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
         ),
         mutations=(
             shared_hazards.Mutation(
-                rel_path="core/src/scheduler.rs",
+                rel_path=SAFETY_RS,
                 old="let stale1 = pre.stale || got_full;",
                 new="let stale1 = pre.stale;",
             ),
@@ -213,7 +247,7 @@ VERUS_LAW_HAZARDS: tuple[VerusLawHazard, ...] = (
         ),
         mutations=(
             shared_hazards.Mutation(
-                rel_path="core/src/scheduler.rs",
+                rel_path=SAFETY_RS,
                 old="&& (v.host_stores > v.refused[key].0 || v.word_host_free > v.refused[key].1)",
                 new="&& true",
             ),
@@ -261,7 +295,7 @@ def run_verus_law_case(
                 "--triggers-mode",
                 "silent",
                 "--verify-only-module",
-                "scheduler",
+                "scheduler::safety",
                 "--verify-function",
                 haz.verus_fn,
                 str(src_dir / "lib.rs"),

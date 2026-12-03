@@ -108,14 +108,23 @@ __host__ __device__ constexpr size_t bl_c4_dsmem_smem_bytes() {
 // Shared device helpers (used across both reduction and tcgen05 kernels)
 // ---------------------------------------------------------------------------
 
-// Coherent non-`.nc` global load for upstream-produced buffers so `ptxas` never emits
-// `LDG.E.CONSTANT` or hoists loads above `griddepcontrol.wait`.
+// Re-anchor a step-produced global pointer immediately after `griddepcontrol.wait` so non-volatile
+// `ld.global.ca.*` loads stay strictly below `ACQBULK` while letting `ptxas` overlap consecutive
+// activation and split-K partial loads in flight without `::: "memory"` serialization.
+template <typename T>
+__device__ __forceinline__ const T* launder_after_wait(const T* ptr) {
+  asm volatile("" : "+l"(ptr) : : "memory");
+  return ptr;
+}
+
+// Coherent non-`.nc` global load for upstream-produced buffers (paired with `launder_after_wait`
+// after `griddepcontrol.wait`) so `ptxas` emits weak `LDG.E.128` strictly post-`ACQBULK` (avoiding
+// `.ca` which lowers to `.STRONG.SM` on sm_100a) and schedules 4-way split-K loads back-to-back.
 __device__ __forceinline__ float4 ld_global_f4(const void* ptr) {
   float4 v;
-  asm volatile("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
-               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
-               : "l"(ptr)
-               : "memory");
+  asm("ld.global.v4.f32 {%0, %1, %2, %3}, [%4];"
+      : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+      : "l"(ptr));
   return v;
 }
 
@@ -244,27 +253,43 @@ __device__ __forceinline__ void tma_load_2d_hint(
       : "memory");
 }
 
+// Pin pre-wait static weight/scale loads in live registers before `griddepcontrol.wait` so
+// `ptxas` cannot sink immutable preloads below `ACQBULK`.
+__device__ __forceinline__ void pin_before_wait_u32x4(
+    uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
+  asm volatile("" : "+r"(a), "+r"(b), "+r"(c), "+r"(d) : : "memory");
+}
+
+// Streaming read-only load for warp-coalesced static weight scales (loaded once per 4096-K block
+// in DSMEM split-K kernels with zero L1 reuse): bypasses L1 (`L1::no_allocate`), requests 256B L2
+// sectors (`L2::256B`), and applies `hint` (`L2_EVICT_FIRST` when `tiles_m == 1`).
+__device__ __forceinline__ uint32_t ld_weight_sc_stream_u32(const void* ptr, uint64_t hint) {
+  uint32_t v;
+  asm("ld.global.nc.L1::no_allocate.L2::256B.L2::cache_hint.u32 %0, [%1], %2;"
+      : "=r"(v)
+      : "l"(ptr), "l"(hint));
+  return v;
+}
+
 __device__ __forceinline__ uint4 ld_global_u4(const void* ptr) {
   uint4 v;
-  asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
-               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-               : "l"(ptr)
-               : "memory");
+  asm("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+      : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+      : "l"(ptr));
   return v;
 }
 
 __device__ __forceinline__ uint2 ld_global_u2(const void* ptr) {
   uint2 v;
-  asm volatile("ld.global.v2.u32 {%0, %1}, [%2];"
-               : "=r"(v.x), "=r"(v.y)
-               : "l"(ptr)
-               : "memory");
+  asm("ld.global.v2.u32 {%0, %1}, [%2];"
+      : "=r"(v.x), "=r"(v.y)
+      : "l"(ptr));
   return v;
 }
 
 __device__ __forceinline__ uint32_t ld_global_u32(const void* ptr) {
   uint32_t v;
-  asm volatile("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr) : "memory");
+  asm("ld.global.u32 %0, [%1];" : "=r"(v) : "l"(ptr));
   return v;
 }
 
@@ -284,10 +309,10 @@ __device__ __forceinline__ void cp_async_cg16_hint(
                : : "r"(dst_smem), "l"(src_gmem), "l"(policy));
 }
 
-__device__ __forceinline__ void cp_async_cg16_zfill(
-    uint32_t dst_smem, const void* src_gmem, int src_bytes) {
-  asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;"
-               : : "r"(dst_smem), "l"(src_gmem), "r"(src_bytes));
+__device__ __forceinline__ void cp_async_cg16_zfill_hint(
+    uint32_t dst_smem, const void* src_gmem, int src_bytes, uint64_t policy) {
+  asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;"
+               : : "r"(dst_smem), "l"(src_gmem), "r"(src_bytes), "l"(policy));
 }
 
 __device__ __forceinline__ void cp_async_ca4(uint32_t dst_smem, const void* src_gmem) {
@@ -748,11 +773,14 @@ __device__ __forceinline__ void block_linear_tcgen05_body(
         ws3_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g0 + 3 * ks_w + ks0));
       }
     }
+    pin_before_wait_u32x4(ws0_pre, ws1_pre, ws2_pre, ws3_pre);
   }
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   // `tcgen05.alloc` also stays below it.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  a_ptr = launder_after_wait(a_ptr);
+  a_sc_ptr = launder_after_wait(a_sc_ptr);
   if (warp == 0) {
     const uint32_t a = smem_u32(&s_tmem);
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
@@ -1267,7 +1295,7 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
   const int m0 = mt * BM;
   const int ks_w = static_cast<int>(depth >> 5);
   const int k_end_s = k_end >> 5;
-  const uint64_t pf_policy = l2_evict_normal();
+  const uint64_t pf_policy = (gridDim.y > 1u) ? l2_evict_normal() : L2_EVICT_FIRST;
 
   const uint32_t mb_full = smem_u32(&s_mbars[0]);
   const uint32_t mb_emp = smem_u32(&s_mbars[STAGES]);
@@ -1303,14 +1331,16 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
     const uint8_t* w_sc_g = w_sc_ptr + static_cast<int64_t>(n0 >> 5) * ks_w;
     const int ks_l = (k_start >> 5) + lane * 4;
     if (ks_l < k_end_s) {
-      ws0_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 0 * ks_w + ks_l));
-      ws1_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 1 * ks_w + ks_l));
-      ws2_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 2 * ks_w + ks_l));
-      ws3_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 3 * ks_w + ks_l));
+      ws0_pre = ld_weight_sc_stream_u32(w_sc_g + 0 * ks_w + ks_l, pf_policy);
+      ws1_pre = ld_weight_sc_stream_u32(w_sc_g + 1 * ks_w + ks_l, pf_policy);
+      ws2_pre = ld_weight_sc_stream_u32(w_sc_g + 2 * ks_w + ks_l, pf_policy);
+      ws3_pre = ld_weight_sc_stream_u32(w_sc_g + 3 * ks_w + ks_l, pf_policy);
     }
+    pin_before_wait_u32x4(ws0_pre, ws1_pre, ws2_pre, ws3_pre);
   }
 
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  a_sc_ptr = launder_after_wait(a_sc_ptr);
   if (warp == 0) {
     const uint32_t a = smem_u32(s_tmem_ptr);
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
@@ -1365,10 +1395,10 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
         ws2 = 0u;
         ws3 = 0u;
         if (ks_l < k_end_s) {
-          ws0 = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 0 * ks_w + ks_l));
-          ws1 = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 1 * ks_w + ks_l));
-          ws2 = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 2 * ks_w + ks_l));
-          ws3 = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 3 * ks_w + ks_l));
+          ws0 = ld_weight_sc_stream_u32(w_sc_g + 0 * ks_w + ks_l, pf_policy);
+          ws1 = ld_weight_sc_stream_u32(w_sc_g + 1 * ks_w + ks_l, pf_policy);
+          ws2 = ld_weight_sc_stream_u32(w_sc_g + 2 * ks_w + ks_l, pf_policy);
+          ws3 = ld_weight_sc_stream_u32(w_sc_g + 3 * ks_w + ks_l, pf_policy);
         }
       }
 
@@ -1740,7 +1770,7 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
   const int k_a_base = g * static_cast<int>(depth);
   const int ks_w = static_cast<int>(depth >> 5);
   const int k_end_s = k_end >> 5;
-  const uint64_t pf_policy = l2_evict_normal();
+  const uint64_t pf_policy = (gridDim.y > 1u) ? l2_evict_normal() : L2_EVICT_FIRST;
 
   const uint32_t mb_full = smem_u32(&s_mbars[0]);
   const uint32_t mb_emp = smem_u32(&s_mbars[STAGES]);
@@ -1773,14 +1803,16 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
     const uint8_t* w_sc_g = w_sc_ptr + static_cast<int64_t>(n0 >> 5) * ks_w;
     const int ks_l = (k_start >> 5) + lane * 4;
     if (ks_l < k_end_s) {
-      ws0_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 0 * ks_w + ks_l));
-      ws1_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 1 * ks_w + ks_l));
-      ws2_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 2 * ks_w + ks_l));
-      ws3_pre = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 3 * ks_w + ks_l));
+      ws0_pre = ld_weight_sc_stream_u32(w_sc_g + 0 * ks_w + ks_l, pf_policy);
+      ws1_pre = ld_weight_sc_stream_u32(w_sc_g + 1 * ks_w + ks_l, pf_policy);
+      ws2_pre = ld_weight_sc_stream_u32(w_sc_g + 2 * ks_w + ks_l, pf_policy);
+      ws3_pre = ld_weight_sc_stream_u32(w_sc_g + 3 * ks_w + ks_l, pf_policy);
     }
+    pin_before_wait_u32x4(ws0_pre, ws1_pre, ws2_pre, ws3_pre);
   }
 
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  a_sc_ptr = launder_after_wait(a_sc_ptr);
   if (warp == 0) {
     const uint32_t a = smem_u32(s_tmem_ptr);
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], %1;"
@@ -1835,10 +1867,10 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
         ws2 = 0u;
         ws3 = 0u;
         if (ks_l < k_end_s) {
-          ws0 = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 0 * ks_w + ks_l));
-          ws1 = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 1 * ks_w + ks_l));
-          ws2 = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 2 * ks_w + ks_l));
-          ws3 = __ldg(reinterpret_cast<const uint32_t*>(w_sc_g + 3 * ks_w + ks_l));
+          ws0 = ld_weight_sc_stream_u32(w_sc_g + 0 * ks_w + ks_l, pf_policy);
+          ws1 = ld_weight_sc_stream_u32(w_sc_g + 1 * ks_w + ks_l, pf_policy);
+          ws2 = ld_weight_sc_stream_u32(w_sc_g + 2 * ks_w + ks_l, pf_policy);
+          ws3 = ld_weight_sc_stream_u32(w_sc_g + 3 * ks_w + ks_l, pf_policy);
         }
       }
       int slab_in_blk = 0;
@@ -2156,6 +2188,7 @@ __global__ void __launch_bounds__(256) linear_sum_sm100(
   const int64_t idx = (static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x) * 4;
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  part_ptr = launder_after_wait(part_ptr);
   // Zero SMEM / zero TMEM reduction: allow downstream PDL kernels to launch immediately and
   // stream immutable weights into SMEM while partials are reduced and stored.
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
@@ -2214,6 +2247,7 @@ __global__ void __launch_bounds__(256) linear_sum_publish_sm100(
   const int64_t count_u4 = count >> 3;
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  part_ptr = launder_after_wait(part_ptr);
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
   using lamport_rings::kBtInBytes;
   using lamport_rings::kDataLamportOffset;
@@ -2314,6 +2348,7 @@ __global__ void __launch_bounds__(128) linear_sum_quant_sm100(
   const int64_t n_blks = count >> 5;
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  part_ptr = launder_after_wait(part_ptr);
   // Zero SMEM / zero TMEM reduction: allow downstream `wo_b` to launch immediately and stream its
   // immutable weights into SMEM while partials are reduced, quantized, and stored.
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
@@ -2581,6 +2616,8 @@ mxfp8_warp_splitk_sm100(
   if (warp_idx < COMPUTE_WARP_BASE) {
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     asm volatile("griddepcontrol.wait;" : : : "memory");
+    a_ptr = launder_after_wait(a_ptr);
+    a_sc_ptr = launder_after_wait(a_sc_ptr);
     const int local_tid = tid - A_LOADER_THREADS;
 #pragma unroll 1
     for (int kt = 0; kt < k_tile_count; ++kt) {
@@ -2605,7 +2642,8 @@ mxfp8_warp_splitk_sm100(
         const int src_bytes = (global_r < static_cast<int>(rows)) ? 16 : 0;
         const uint8_t* src =
             a_ptr + static_cast<int64_t>(safe_r) * a_pitch + k_byte + col16 * 2;
-        cp_async_cg16_zfill(stage_sB_u32 + static_cast<uint32_t>(dst16 * 2), src, src_bytes);
+        cp_async_cg16_zfill_hint(
+            stage_sB_u32 + static_cast<uint32_t>(dst16 * 2), src, src_bytes, L2_EVICT_LAST);
       }
       const int k_sf_off = a_sc_k_base + kt * (K_TILE >> 5);
 #pragma unroll

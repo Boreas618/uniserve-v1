@@ -521,6 +521,9 @@ pub struct AllReduceGatedResidualNormArgs<'a> {
     /// Optional `[rows, width]` BF16 view (possibly strided along axis 0) receiving
     /// `bf16_rn(residual)` after the gated residual update.
     pub captured: Option<&'a mut Tensor>,
+    /// Pre-publish mode from an immediately preceding producer kernel: `0` = publish here,
+    /// `1` = Path 1 Lamport 1-shot pre-published, `2` = Path 2 BT 2-shot Stage-1 pre-published.
+    pub skip_publish: usize,
 }
 
 impl Op for AllReduceGatedResidualNorm {
@@ -539,6 +542,7 @@ impl Op for AllReduceGatedResidualNorm {
             Arg::from(arguments.eps),
             Arg::Write(arguments.next),
             Arg::write_bound(arguments.captured.as_deref_mut()),
+            Arg::from(arguments.skip_publish),
         ]
     }
 
@@ -556,6 +560,7 @@ impl Op for AllReduceGatedResidualNorm {
             eps,
             next,
             captured,
+            skip_publish,
         ] = listed(Self::NAME, arguments)?;
         Ok(AllReduceGatedResidualNormArgs {
             axis: axis.integer()?,
@@ -568,6 +573,7 @@ impl Op for AllReduceGatedResidualNorm {
             eps: eps.float()?,
             next: next.write()?,
             captured: captured.bound_mut()?,
+            skip_publish: skip_publish.integer()?,
         })
     }
 }

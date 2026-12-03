@@ -255,7 +255,7 @@ impl Store {
             .into_iter()
             .filter(|event| kinds.is_empty() || kinds.iter().any(|k| k == event.kind.as_str()))
             .collect();
-        let rows = (!events.is_empty()).then(|| Self::encode_event_rows(events, kinds));
+        let rows = (!events.is_empty()).then(|| Self::encode_event_rows(events));
 
         Some(Batch { last, rows })
     }
@@ -276,13 +276,12 @@ impl Store {
         out
     }
 
-    // NAME-PENDING: `Store::cursor`.
     /// A cursor over the rows of `table` that `filter` admits, which reads them a bounded batch
     /// at a time ([`Cursor::fetch`]): over `stats`, the rows of the series the metrics `filter`
-    /// names (every metric when empty) hold now, in the schema of [`Self::stats_snapshot_json`];
-    /// over `events`, the events of the kinds `filter` names (every kind when empty) appended up
-    /// to now and the spans the deployment's processes hold now when those kinds admit spans, in
-    /// the schema of [`Self::events_snapshot_json`]; over `metrics`, the series the deployment
+    /// names (every metric when empty) hold now, as [`write_stat_row_json`] writes a row; over
+    /// `events`, the events of the kinds `filter` names (every kind when empty) appended up to now
+    /// and the spans the deployment's processes hold now when those kinds admit spans, as
+    /// [`event_row`] states a row; over `metrics`, the series the deployment
     /// exports at `/metrics`, as [`Self::prometheus_snapshot_json`] states them (`filter` unread).
     ///
     /// # Errors
@@ -318,62 +317,9 @@ impl Store {
         }
     }
 
-    /// Serializes a JSON array snapshot of `stats` rows (optionally filtered by metric `names`)
-    /// matching the schema consumed by `packages/sql-query` and `packages/telemetry`.
-    pub fn stats_snapshot_json(&self, names: &[String]) -> Vec<u8> {
-        let now = nanos(self.now());
-        let filter = (!names.is_empty()).then_some(names);
-        let mut out = Vec::with_capacity(64 * 1024);
-        out.push(b'[');
-        let mut first = true;
-        self.core.read_stats_named(filter, now, |table| {
-            table.rows(filter, now, |row| {
-                let inst = table.instrument(row.name).unwrap_or(Instrument::Gauge);
-                write_stat_row_json(
-                    &mut out,
-                    &mut first,
-                    row.name,
-                    inst,
-                    row.labels,
-                    row.revision,
-                    row.bucket,
-                );
-            });
-        });
-        out.push(b']');
-        out
-    }
-
-    /// Serializes a JSON array snapshot of `events` appended after `after` (optionally filtered
-    /// by event `kinds`), up to `limit` rows, matching `packages/sql-query` and
-    /// `packages/telemetry`.
-    pub fn events_snapshot_json(&self, kinds: &[String], after: u64, limit: usize) -> Vec<u8> {
-        let events = self.events_of(kinds, after, limit.max(1));
-        Self::encode_event_rows(events, kinds)
-    }
-
-    /// Serializes a JSON array snapshot of `events` plus on-demand distributed `span` events
-    /// (fetched from the configured span source only when `kinds` is empty or includes `"span"`).
-    pub async fn events_with_spans_snapshot_json(
-        &self,
-        kinds: &[String],
-        after: u64,
-        limit: usize,
-    ) -> Vec<u8> {
-        let mut events = self.events_of(kinds, after, limit.max(1));
-        let wants_spans = kinds.is_empty() || kinds.iter().any(|k| k == "span");
-        if wants_spans {
-            events.extend(self.core.spans().await);
-        }
-        Self::encode_event_rows(events, kinds)
-    }
-
-    fn encode_event_rows(events: Vec<Event>, kinds: &[String]) -> Vec<u8> {
-        let rows: Vec<serde_json::Value> = events
-            .into_iter()
-            .filter(|event| kinds.is_empty() || kinds.iter().any(|k| k == event.kind.as_str()))
-            .map(event_row)
-            .collect();
+    /// The JSON array of `events`' rows ([`event_row`]); `events` holds only rows to read.
+    fn encode_event_rows(events: Vec<Event>) -> Vec<u8> {
+        let rows: Vec<serde_json::Value> = events.into_iter().map(event_row).collect();
         serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec())
     }
 }
@@ -384,7 +330,7 @@ pub struct Batch {
     /// The id of the batch's last event, whatever its kind: the next batch reads after it.
     pub last: u64,
     /// The JSON rows of the batch's events of the subscription's kinds, as
-    /// [`Store::events_snapshot_json`] writes them; `None` when none is of them.
+    /// [`event_row`] states each; `None` when none is of them.
     pub rows: Option<Vec<u8>>,
 }
 

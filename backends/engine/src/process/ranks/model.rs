@@ -701,23 +701,142 @@ pub(crate) fn member(rank: usize, ranks: usize) -> (u64, u64) {
 
 /// The checkpoint the model of a deployment of `config` reads: its model's checkpoint
 /// (`model.model`, continuing `model.base` where it states one), with the drafter
-/// `speculative.model_dir` states as a checkpoint of its own composed as its `drafter` component;
-/// its configuration alone under `load_format = "dummy"`. A rank opens its model over it, and the
-/// schedulers ask theirs what each request computes next.
+/// `speculative.model_dir` states as a checkpoint of its own composed as its `drafter` component
+/// and the weight adapter `model.lora_path` states fused into it ([`adapted`]); its configuration
+/// alone under `load_format = "dummy"`, which reads no weight to fuse an adapter into. A rank
+/// opens its model over it, and the schedulers ask theirs what each request computes next, so
+/// both read the adapter's files (its student's contract) beside the checkpoint's.
 ///
 /// # Errors
 ///
-/// A checkpoint or drafter that does not open or compose.
+/// A checkpoint or drafter that does not open or compose, or an adapter [`adapted`] refuses.
 pub(crate) fn read_checkpoint(config: &proto::config::EngineConfig) -> Result<nn::Checkpoint> {
     let root = Path::new(&config.model.model);
     let base = config.model.base.as_deref().map(Path::new);
     let drafter = config.speculative.drafter();
-    let opened = if config.load.format == "dummy" {
-        crate::package::config_checkpoint(root, drafter)
-    } else {
-        crate::package::open_checkpoint(root, base, drafter)
+    if config.load.format == "dummy" {
+        return crate::package::config_checkpoint(root, drafter)
+            .with_context(|| format!("opening the checkpoint {}", root.display()));
+    }
+
+    let opened = crate::package::open_checkpoint(root, base, drafter)
+        .with_context(|| format!("opening the checkpoint {}", root.display()))?;
+    match config.model.lora_path.as_deref() {
+        None => Ok(opened),
+        Some(directory) => adapted(opened, Path::new(directory), config).with_context(|| {
+            format!(
+                "fusing the weight adapter lora_path = {directory} into {}",
+                root.display()
+            )
+        }),
+    }
+}
+
+/// `checkpoint` with the weight adapter in `directory` (`model.lora_path`, a `fastvideo-lora-v2`
+/// container, `nn::adapter::FastVideoLora`) fused into the weights it edits, so every read of an
+/// edited tensor returns the adapted value (`nn::Checkpoint::attach`): a flat checkpoint's own
+/// shards, or the one stage of a pipeline that holds every parameter the adapter edits. Where
+/// several stages hold them (a release's networks of one architecture), the stage is the one
+/// the deployment's worker groups read: a deployment places one of them.
+///
+/// The adapter's directory is presented beside the checkpoint's own (`package::host::Files`),
+/// which is how the model reads the contract of the student the adapter is; a checkpoint that
+/// states one of the adapter directory's files itself (a student export's contract) would be
+/// served the adapter's in its place, and is refused.
+///
+/// # Errors
+///
+/// An adapter that does not open or whose directory holds no file beside its container (the
+/// student's contract), a checkpoint that states a file of the adapter's directory,
+/// no stage or several the deployment reads that hold what the adapter edits, or a fusion the
+/// stage refuses (a delta of other extents, an assignment of a tensor it holds).
+fn adapted(
+    checkpoint: nn::Checkpoint,
+    directory: &Path,
+    config: &proto::config::EngineConfig,
+) -> Result<nn::Checkpoint> {
+    let format = nn::adapter::FastVideoLora;
+    let adapter = nn::Adapter::open(&nn::Source::Local(directory.to_path_buf()), &format)?;
+
+    // The files the adapter's directory presents over the checkpoint's root: its container is
+    // read as the adapter, every other visible file in place of the checkpoint's own. An
+    // adapter states the student it is (its contract) beside its container; without one the
+    // model would read the release's own schedule for the student's weights.
+    let listed =
+        std::fs::read_dir(directory).with_context(|| format!("listing {}", directory.display()))?;
+    let mut presented = 0_usize;
+    for entry in listed {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name == nn::adapter::FastVideoLora::FILE {
+            continue;
+        }
+        if !entry.path().is_file() {
+            continue;
+        }
+        if checkpoint.root().join(&name).exists() {
+            bail!(
+                "the checkpoint states {name} itself, which the adapter's directory states for \
+                 the student it is: an adapter is fused into a release, not into an export"
+            );
+        }
+        presented += 1;
+    }
+    if presented == 0 {
+        bail!(
+            "the adapter's directory holds only {}, and no contract of the student it is",
+            nn::adapter::FastVideoLora::FILE
+        );
+    }
+
+    if !checkpoint.is_pipeline() {
+        return Ok(checkpoint.attach(adapter)?);
+    }
+
+    let holds = |stage: &str| {
+        checkpoint
+            .stage(stage)
+            .is_ok_and(|stage| adapter.edited().all(|name| stage.tensor(name).is_some()))
     };
-    opened.with_context(|| format!("opening the checkpoint {}", root.display()))
+    let mut fits: Vec<String> = checkpoint
+        .stages()
+        .filter(|stage| holds(stage))
+        .map(str::to_owned)
+        .collect();
+    if fits.len() > 1 {
+        let unread = deployment_unread(config, checkpoint.root())?;
+        fits.retain(|stage| !unread.contains(stage));
+    }
+
+    match fits.as_slice() {
+        [stage] => Ok(checkpoint.attach_stage(stage, adapter)?),
+        [] => bail!(
+            "no stage of the checkpoint the deployment reads holds every parameter the adapter \
+             edits (stages {:?})",
+            checkpoint.stages().collect::<Vec<_>>()
+        ),
+        several => bail!(
+            "the stages {several:?} the deployment reads each hold every parameter the adapter \
+             edits; a deployment that fuses an adapter places one of them"
+        ),
+    }
+}
+
+/// The checkpoint components at `root` that no worker group of the deployment of `config` reads
+/// (`super::blocks::unread`), by the blocks its model declares.
+fn deployment_unread(config: &proto::config::EngineConfig, root: &Path) -> Result<Vec<String>> {
+    let built = crate::package::module(&config.builtins)?;
+    let module = config
+        .package
+        .as_ref()
+        .map(crate::package::module)
+        .transpose()?;
+    let declared = crate::package::blocks(
+        (&built, module.as_ref()),
+        &nn::Checkpoint::config_only(root),
+    )?;
+
+    super::blocks::unread(&declared, &config.parallel.worker_groups)
 }
 
 impl ModelRunner {
@@ -880,4 +999,109 @@ pub(crate) fn standby(launch: &EngineArgs) -> bool {
         .predecessor
         .as_ref()
         .is_some_and(|predecessor| predecessor.epoch == launch.epoch)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use nn::DType;
+    use nn_testing::{encode, write_file};
+
+    use super::read_checkpoint;
+
+    /// A deployment whose checkpoint is the one at `model` and whose weight adapter
+    /// (`lora_path`) is the one in `adapter`.
+    fn deployment(model: &Path, adapter: &Path) -> proto::config::EngineConfig {
+        let mut config = testkit::serving::launch().engine_config;
+        config.model.model = model.to_string_lossy().into_owned();
+        config.model.lora_path = Some(adapter.to_string_lossy().into_owned());
+        config.load.format = "safetensors".to_owned();
+        config
+    }
+
+    /// Writes the BF16 safetensors file `path` of `tensors`, stating `metadata`.
+    fn shard(path: &Path, metadata: &[(&str, &str)], tensors: &[(&str, &[usize], &[f32])]) {
+        let stored: Vec<(&str, DType, Vec<usize>, Vec<u8>)> = tensors
+            .iter()
+            .map(|(name, shape, values)| {
+                (
+                    *name,
+                    DType::BF16,
+                    shape.to_vec(),
+                    encode(DType::BF16, values),
+                )
+            })
+            .collect();
+        write_file(path, metadata, &stored);
+    }
+
+    /// A flat checkpoint of one `[2, 3]` projection and an untouched vector, and a rank-one
+    /// `fastvideo-lora-v2` adapter of the projection whose down factor has `inputs` columns.
+    fn checkpoint_and_adapter(inputs: usize) -> (tempfile::TempDir, tempfile::TempDir) {
+        let model = tempfile::tempdir().unwrap();
+        std::fs::write(
+            model.path().join("config.json"),
+            r#"{"architectures":["TestForCausalLM"]}"#,
+        )
+        .unwrap();
+        shard(
+            &model.path().join("model.safetensors"),
+            &[],
+            &[
+                ("proj.weight", &[2, 3], &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+                ("other.weight", &[2], &[7.0, 8.0]),
+            ],
+        );
+
+        // The adapter beside the contract of the student it is, which the model reads.
+        let adapter = tempfile::tempdir().unwrap();
+        std::fs::write(adapter.path().join("contract.json"), "{}").unwrap();
+        let down: Vec<f32> = (1..=inputs).map(|value| value as f32).collect();
+        shard(
+            &adapter.path().join("adapter_model.safetensors"),
+            &[
+                ("format", "fastvideo-lora-v2"),
+                ("low_rank_tensors", "2"),
+                ("diff_tensors", "0"),
+                ("set_weight_tensors", "0"),
+                ("rank", "1"),
+            ],
+            &[
+                ("proj.lora_A.weight", &[1, inputs], &down),
+                ("proj.lora_B.weight", &[2, 1], &[0.5, -1.0]),
+            ],
+        );
+        (model, adapter)
+    }
+
+    /// The BF16 values a read of `name` returns from `checkpoint`.
+    fn read(checkpoint: &nn::Checkpoint, name: &str) -> Vec<f32> {
+        ops::values::decode(DType::BF16, &checkpoint.read(name).unwrap()).unwrap()
+    }
+
+    /// A deployment that states a weight adapter reads its checkpoint with the adapter fused:
+    /// an edited weight is the base plus the product of the adapter's factors, every other
+    /// weight as stored; an adapter whose factors do not match the weight they edit refuses the
+    /// load, naming `lora_path`, rather than serving the base weights.
+    #[test]
+    fn a_deployment_reads_its_checkpoint_with_its_weight_adapter_fused() {
+        let (model, adapter) = checkpoint_and_adapter(3);
+        let checkpoint = read_checkpoint(&deployment(model.path(), adapter.path())).unwrap();
+
+        // `W + up @ down`: [1, 2, 3] scaled by 0.5 and by -1, added to each row.
+        assert_eq!(
+            read(&checkpoint, "proj.weight"),
+            [1.5, 3.0, 4.5, 3.0, 3.0, 3.0]
+        );
+        assert_eq!(read(&checkpoint, "other.weight"), [7.0, 8.0]);
+
+        // A down factor of four inputs edits a weight of three.
+        let (model, adapter) = checkpoint_and_adapter(4);
+        let Err(refused) = read_checkpoint(&deployment(model.path(), adapter.path())) else {
+            panic!("an adapter of other extents is refused at load");
+        };
+        let message = format!("{refused:#}");
+        assert!(message.contains("lora_path"), "{message}");
+    }
 }

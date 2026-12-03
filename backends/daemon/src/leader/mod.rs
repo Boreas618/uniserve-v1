@@ -64,13 +64,6 @@ pub(crate) use self::replica::{Adapter, EngineHandoff, Replica};
 pub(crate) use self::replicas::{Quiescence, StatusChanges};
 pub(crate) use crate::updates::UpdateError;
 
-/// A task an engine serves.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Task {
-    Generate,
-    VideoGeneration,
-}
-
 /// One deployment served over its engine processes.
 pub struct Leader {
     /// The name the API serves, which a change renames from the next request on: in place, or
@@ -664,19 +657,6 @@ impl Leader {
         );
         let name: Arc<str> = name.into();
         tokio::spawn(async move { rename_at_commit(&updates, number, &served, name).await });
-    }
-
-    /// The tasks this deployment serves.
-    pub fn supported_tasks(&self) -> Vec<Task> {
-        match self.model_kind {
-            ModelKind::Chat => vec![Task::Generate],
-            ModelKind::Video => vec![Task::VideoGeneration],
-        }
-    }
-
-    /// Whether any ready engine serves requests.
-    pub fn is_healthy(&self) -> bool {
-        self.replicas.any_serving()
     }
 
     /// Submits one engine request using optional `(replica, scheduler)` prefill and decode targets

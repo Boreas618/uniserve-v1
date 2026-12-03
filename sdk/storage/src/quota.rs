@@ -29,17 +29,17 @@ pub enum Item {
     /// process; the Transfer Server reserves the stagings it keeps for other
     /// hosts' peers on the GPU in every quota of the GPU.
     Staging,
-    /// The device storage of the Transfer Server's CUDA context, at the
-    /// bytes its host's calibration states ([`Request::Measured`]). Reserved by
-    /// the Transfer Server before it retains the context on the GPU, which
-    /// it holds only while it has work there, and ended when it released
-    /// it.
+    /// The device storage of the Transfer Server's CUDA context, at the bytes its host's
+    /// calibration states ([`Request::Measured`](crate::protocol::Request::Measured)). Reserved by
+    /// the Transfer Server before it retains the context on the GPU, which it holds only while it
+    /// has work there, and ended when it released it.
     TransferContext,
 }
 
 impl Item {
-    /// Whether a process reserves the item itself ([`Request::Quota`]), rather
-    /// than the server deriving it from the storages it retains.
+    /// Whether a process reserves the item itself
+    /// ([`Request::Quota`](crate::protocol::Request::Quota)), rather than the server deriving it
+    /// from the storages it retains.
     pub fn of_process(self) -> bool {
         matches!(
             self,

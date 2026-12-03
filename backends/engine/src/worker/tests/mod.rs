@@ -23,7 +23,7 @@ use super::{Change, Closing, Sequences, Worker};
 use crate::executor::Route;
 use crate::executor::peers::{Liveness, Remote, accept, register};
 use crate::executor::upstream::Upstream;
-use crate::memory::tables::{BlockCopy, BlockTables, Run};
+use crate::memory::tables::{BlockCopy, BlockTables};
 use crate::runner::buckets::Bucket;
 use crate::runner::graphs::Graphs;
 use crate::runner::step::{PageWork, PageWorkHook};
@@ -54,6 +54,9 @@ const PRODUCTS: [u8; 2] = [2, 3];
 /// three units.
 const UNIT: u64 = 1024;
 const BUDGET: u64 = 3 * UNIT;
+
+/// A block's place in a region of units: the region, the first unit and the units it spans.
+type Run = (u8, u32, u32);
 
 /// The page of `run`, units of [`UNIT`] bytes each.
 fn page((region, first, count): Run) -> Page {

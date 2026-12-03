@@ -97,13 +97,13 @@
 //! some to ([`Runner::wait_copies`]) before it applies their `Finish`. A copy is reported run
 //! when its runner issued it, and failed when the runner refused it or no runner maps it.
 //!
-//! No copy runs outside a batch. A group whose worker holds copies not yet finished, and for
-//! which a step formed no other batch, is sent a batch with no rows (the architecture documentation
-//! §2.1): it takes its number, hands the runners the tables' changes and starts the copies the
-//! budget admits like any batch, and runs no forward; its runner ends the copies and returns an
-//! output with no calls. A batch whose runner fails after copies started with it reports each of
-//! them failed: once the device has passed what the batch issued, the batch's failure carries
-//! their `Finish { ok: false }`, stamped with the batch ([`Error::Copies`]).
+//! No copy runs outside a batch. A group whose worker holds copies not yet finished, and for which
+//! a step formed no other batch, is sent a batch with no rows: it takes its number, hands the
+//! runners the tables' changes and starts the copies the budget admits like any batch, and runs no
+//! forward; its runner ends the copies and returns an output with no calls. A batch whose runner
+//! fails after copies started with it reports each of them failed: once the device has passed what
+//! the batch issued, the batch's failure carries their `Finish { ok: false }`, stamped with the
+//! batch ([`Error::Copies`]).
 //!
 //! The rank counts the numbered jobs it has *launched* (the stamp a request gets when the rank
 //! applies it) and the ones it has *ended*: the last number whose job, and every earlier one,

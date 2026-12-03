@@ -16,7 +16,7 @@
 //!
 //! The daemon and the engine log to stdout. A deployment's server, whose standard error is the
 //! log beside its socket, logs to stderr ([`Output`]). A line is written by a thread of its own
-//! ([`NonBlocking`]): the output may be a file of a network file system, which several processes
+//! (`NonBlocking`): the output may be a file of a network file system, which several processes
 //! append to and whose write can stall for seconds, and the threads that log include the ones a
 //! step waits for (a scheduler's, the engine's control thread), which therefore never wait for
 //! the output. ANSI colors follow the `fmt` layer's default: they are on unless
@@ -118,7 +118,7 @@ static INSTALLED: OnceLock<Levels> = OnceLock::new();
 
 /// Installs the process-wide tracing subscriber with `levels`, writing to `output`, keeps
 /// `levels` as the process's configuration ([`arguments`]), and reports every later panic of the
-/// process as an error event of that log ([`report_panics`]).
+/// process as an error event of that log (`report_panics`).
 ///
 /// Installation failure, for example because a global subscriber is already set, is reported on
 /// stderr and is not fatal; panics then keep the default report on stderr.
@@ -301,7 +301,7 @@ extern "C" fn flush_at_exit() {
     flush();
 }
 
-/// Waits, at most [`FLUSH`], until every line logged before is written: what a process that is
+/// Waits, at most `FLUSH`, until every line logged before is written: what a process that is
 /// about to end calls, so its last lines (a panic's report, why it exits) reach the output.
 pub fn flush() {
     let Some(writer) = WRITER.get() else {

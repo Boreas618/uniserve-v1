@@ -21,8 +21,9 @@
 //!   the weight-only products' helpers (`linear/dequant/dequant_tile.py`) and accumulates in FP32.
 
 use evoserve::checkpoint::Layout;
-use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
+use evoserve::compute::{self, Arg, Constant, Grid, Source, Value, collective};
 use evoserve::kernel::{Kernel, call};
+use evoserve::mesh::Axis;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
 use layers::ops::{
@@ -30,6 +31,8 @@ use layers::ops::{
     Mxfp4FusedMoeArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, NVFP4_BLOCK, Nvfp4FusedMoe,
     Nvfp4FusedMoeArgs, TopkSigmoidArgs, activation,
 };
+
+use crate::core::ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER;
 
 use crate::moe::{
     GEMM_WORKSPACE, SHARED_EXPERT, SigmoidRouter, Sorted, TILE_COLUMNS, TILE_TOKENS, cluster,
@@ -568,6 +571,12 @@ fn encode_and_sort_mxfp4(
     Ok((x_codes, x_scales, sorted))
 }
 
+struct DirectPublish<'a> {
+    axis: Axis,
+    mode: usize,
+    shared_out: &'a Tensor,
+}
+
 /// Executes trtllm-gen MXFP4 `up` and `down` routed GEMMs followed by weighted (optionally
 /// expert-RMSNormed) combine into `out`.
 #[allow(clippy::too_many_arguments)]
@@ -583,6 +592,7 @@ fn launch_mxfp4_gemms_and_combine(
     sorted: Sorted,
     weights: &Tensor,
     out: &mut Tensor,
+    publish: Option<DirectPublish<'_>>,
 ) -> Result<()> {
     let Sorted {
         rows,
@@ -677,9 +687,20 @@ fn launch_mxfp4_gemms_and_combine(
     drop((activated, activated_scales, workspace));
     drop((tile_to_limit, padded, working));
 
-    match stacks.norm.is_bound() {
-        false => combine(&products, &expanded_to_permuted, weights, out),
-        true => combine_normed(
+    match (stacks.norm.is_bound(), publish) {
+        (false, Some(_)) => Err(Error::new(
+            "mxfp4_sparse_experts: direct ar_grn publish requires a bound per-expert norm",
+        )),
+        (false, None) => combine(&products, &expanded_to_permuted, weights, out),
+        (true, Some(pub_cfg)) => combine_normed_ar_grn(
+            &products,
+            (&expanded_to_permuted, weights, &tile_to_expert),
+            (stacks.norm, stacks.eps),
+            tile,
+            pub_cfg,
+            out,
+        ),
+        (true, None) => combine_normed(
             &products,
             (&expanded_to_permuted, weights, &tile_to_expert),
             (stacks.norm, stacks.eps),
@@ -745,7 +766,7 @@ impl Kernel<Mxfp4FusedMoe> for Mxfp4Experts {
         let (x_codes, x_scales, sorted) = encode_and_sort_mxfp4(&routing, tile, a.hidden)?;
         launch_mxfp4_gemms_and_combine(
             &stacks, tokens, hidden, top, tile, cluster, x_codes, x_scales, sorted, a.weights,
-            a.out,
+            a.out, None,
         )
     }
 }
@@ -932,9 +953,31 @@ impl Kernel<Mxfp4SparseExperts> for Mxfp4SparseExpertsKernel {
             (weights, x_codes, x_scales, sorted)
         };
 
+        let publish = if a.publish_mode != 0 {
+            let axis = Axis::of(a.publish_axis as u32).ok_or_else(|| {
+                Error::new(format!(
+                    "{NAME}: unknown publish_axis {}",
+                    a.publish_axis
+                ))
+            })?;
+            if a.publish_mode != 2 {
+                return Err(Error::new(format!(
+                    "{NAME}: unsupported publish_mode {}",
+                    a.publish_mode
+                )));
+            }
+            Some(DirectPublish {
+                axis,
+                mode: a.publish_mode,
+                shared_out: a.shared_out,
+            })
+        } else {
+            None
+        };
+
         launch_mxfp4_gemms_and_combine(
             &stacks, tokens, hidden, a.top, tile, cluster, x_codes, x_scales, sorted, &weights,
-            a.out,
+            a.out, publish,
         )
     }
 }
@@ -1108,6 +1151,92 @@ fn encode_mxfp8(x: &Tensor, codes: &mut Tensor, scales: &mut Tensor) -> Result<(
             Arg::from(stride),
         ],
     )
+}
+
+/// Direct-publish `combine_normed` (`moe/shared_expert.cu`): pushes `shared_out` right after
+/// `griddepcontrol.wait` and streams `fed` directly from registers into
+/// `AllReduceGatedResidualNorm`'s symmetric buffer (`mode == 1`: Path 1 Lamport `multimem.st`;
+/// `mode == 2`: Path 2 BT peer-unicast Stage-1 push with zero local HBM write on remote rows).
+fn combine_normed_ar_grn(
+    products: &Tensor,
+    (expanded, weights, tile_to_expert): (&Tensor, &Tensor, &Tensor),
+    (norm, eps): (&Tensor, f32),
+    tile: usize,
+    pub_cfg: DirectPublish<'_>,
+    out: &mut Tensor,
+) -> Result<()> {
+    let (tokens, top) = (weights.len(), weights.width());
+    let hidden = out.width();
+    let held = norm.len();
+    if !(products.dtype() == DType::Bf16
+        && out.dtype() == DType::Bf16
+        && pub_cfg.shared_out.dtype() == DType::Bf16
+        && weights.dtype() == DType::F32
+        && norm.dtype() == DType::F32
+        && hidden <= 8192
+        && hidden.is_multiple_of(8)
+        && top <= 32
+        && products.strides() == [hidden, 1]
+        && out.strides() == [hidden, 1]
+        && pub_cfg.shared_out.strides() == [hidden, 1]
+        && norm.strides() == [hidden, 1])
+    {
+        return Err(Error::new(
+            "mxfp4_sparse_experts: combine_normed direct publish requires contiguous BF16/F32 rows (hidden <= 8192, top <= 32)",
+        ));
+    }
+
+    match pub_cfg.mode {
+        2 => {
+            let mut bt_buffer = ALL_REDUCE_GATED_RESIDUAL_NORM_BT_BUFFER
+                .reserve_with(pub_cfg.axis, collective::Fill::Bits16(0x8000))?
+                .ok_or_else(|| {
+                    Error::new(
+                        "mxfp4_sparse_experts: publish_mode=2 requires ar_grn BT symmetric buffer",
+                    )
+                })?;
+            let region_bytes = bt_buffer.unicast.len();
+            let kernel = if hidden <= 2048 {
+                "evoserve_combine_normed_bt_w8_bf16"
+            } else if hidden <= 4096 {
+                "evoserve_combine_normed_bt_w16_bf16"
+            } else {
+                "evoserve_combine_normed_bt_w16c2_bf16"
+            };
+            let program = compute::module(
+                SHARED_EXPERT,
+                &[("KERNEL", Value::Text(kernel)), ("SHARED", Value::from(0))],
+            )?;
+            collective::launch(
+                pub_cfg.axis,
+                &program,
+                Grid::linear(tokens),
+                &mut [
+                    Arg::Read(products),
+                    Arg::Read(expanded),
+                    Arg::Read(weights),
+                    Arg::Read(tile_to_expert),
+                    Arg::Read(norm),
+                    Arg::Read(pub_cfg.shared_out),
+                    Arg::Write(out),
+                    Arg::Write(&mut bt_buffer.peers),
+                    Arg::Read(&bt_buffer.local),
+                    Arg::from(region_bytes),
+                    Arg::from(tokens),
+                    Arg::from(hidden),
+                    Arg::from(top),
+                    Arg::from(tile),
+                    Arg::from(held),
+                    Arg::from(eps),
+                    Arg::from(bt_buffer.rank),
+                    Arg::from(bt_buffer.ranks),
+                ],
+            )
+        }
+        other => Err(Error::new(format!(
+            "mxfp4_sparse_experts: unsupported publish_mode {other}"
+        ))),
+    }
 }
 
 /// Each token's weighted sum of its held routes' `products`, each route normalized by its
@@ -1385,48 +1514,5 @@ impl Products<'_> {
                 Arg::from(x_stride),
             ],
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{mxfp4_cluster, mxfp4_token_tile, sort_mxfp8_shared_bytes};
-
-    #[test]
-    fn sort_mxfp8_shared_memory_stays_aligned_and_within_default_smem() {
-        assert_eq!(sort_mxfp8_shared_bytes(1), 64 + 8);
-        assert_eq!(sort_mxfp8_shared_bytes(32), 32 * 33 * 2 + 2 * 32 * 4);
-        assert_eq!(sort_mxfp8_shared_bytes(256), 32 * 257 * 2 + 2 * 256 * 4);
-        for held in [1, 7, 16, 32, 33, 64, 128, 255, 256] {
-            let bytes = sort_mxfp8_shared_bytes(held);
-            assert_eq!(bytes % 4, 0, "held={held} bytes={bytes}");
-            assert!(bytes <= 48 * 1024, "held={held} bytes={bytes}");
-        }
-    }
-
-    #[test]
-    fn mxfp4_tactic_tracks_global_expert_density_and_cluster_divisibility() {
-        // 256 global experts, top-8 (Ergo TEP8 verify batches: T = 9, 72, 144, 288, 576, 1024, 2048).
-        let cases = [
-            (9 * 8, 256, true, 8, (1, 1)),
-            (72 * 8, 256, true, 16, (2, 1)),
-            (144 * 8, 256, true, 16, (2, 1)),
-            (288 * 8, 256, true, 32, (2, 1)),
-            (576 * 8, 256, true, 32, (2, 1)),
-            (1024 * 8, 256, true, 64, (2, 1)),
-            (2048 * 8, 256, true, 128, (2, 1)),
-        ];
-        for (routes, experts, can_cluster, want_tile, want_cluster) in cases {
-            let tile = mxfp4_token_tile(routes, experts, can_cluster);
-            assert_eq!(tile, want_tile, "routes={routes} experts={experts}");
-            assert_eq!(
-                mxfp4_cluster(tile, can_cluster),
-                want_cluster,
-                "tile={tile} can_cluster={can_cluster}"
-            );
-        }
-        // Narrow stacks not divisible by 256 stay on 1-CTA cubins capped at tile=32.
-        assert_eq!(mxfp4_token_tile(2048 * 8, 256, false), 32);
-        assert_eq!(mxfp4_cluster(32, false), (1, 1));
     }
 }

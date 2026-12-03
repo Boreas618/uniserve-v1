@@ -1,8 +1,8 @@
 //! Serving replicas, standby lifecycle, failure recovery, and replica-set registry.
 //!
 //! Each independent replica owns its request hold, migrator, served arguments, standby
-//! failure-domain state, and recovery loop. [`Replicas`] owns the shared serving set,
-//! active request processor/processors, adapter table, routing schedule, and deployment
+//! failure-domain state, and recovery loop. [`super::replicas::Replicas`] owns the shared serving
+//! set, active request processor/processors, adapter table, routing schedule, and deployment
 //! replacement lock.
 
 use std::collections::BTreeMap;
@@ -153,8 +153,9 @@ pub(crate) struct EpochTarget {
     /// where the target computes otherwise (`in_flight = keep`).
     pub(crate) keep: bool,
     /// Serving replicas whose GPU memory fraction limit was raised ahead of the epoch switch so
-    /// the target epoch can reserve under its higher `mem_fraction_static` without violating S1;
-    /// restored if the epoch update rolls back or ends before committing.
+    /// the target epoch can reserve under its higher `mem_fraction_static` without violating the
+    /// quota bound (`QuotaBound`); restored if the epoch update rolls back or ends before
+    /// committing.
     pub(crate) raised_fractions: Vec<(usize, f64, std::collections::BTreeMap<String, f64>)>,
 }
 

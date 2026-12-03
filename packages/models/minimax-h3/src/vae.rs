@@ -12,6 +12,8 @@
 
 use std::ops::Range;
 
+use evoserve::compute::collective;
+use evoserve::mesh::{Axis, Split};
 use evoserve::primitives::{RgbBytes, RgbBytesArgs};
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
@@ -20,8 +22,6 @@ use layers::ops::{
     ScaledResidualLayerNormArgs, ScaledResidualRmsNorm, ScaledResidualRmsNormArgs, StitchTiles,
     StitchTilesArgs, ValueFirstSwiglu, ValueFirstSwigluArgs, made,
 };
-use evoserve::compute::collective;
-use evoserve::mesh::{Axis, Split};
 use layers::prelude::*;
 use layers::quantization::Quantization;
 use serde::Deserialize;
@@ -565,7 +565,10 @@ impl VideoDecoder {
         let latents = match held < tiles {
             false => own,
             true => {
-                let missing = latents.zeros_on(&[(tiles - held) * voxels, latents.shape()[1]], latents.dtype())?;
+                let missing = latents.zeros_on(
+                    &[(tiles - held) * voxels, latents.shape()[1]],
+                    latents.dtype(),
+                )?;
                 concat(&[&own, &missing], 0)?
             }
         };

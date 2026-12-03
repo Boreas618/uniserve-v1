@@ -8,8 +8,6 @@
 //! aligns up to the `17n + 5` frame rule, and a frame count must already be one of it. Every
 //! refusal names the public request parameter at fault.
 
-use qwen3_vl::ProcessorConfig;
-use serde_json::{Map, Value, json};
 use evoserve::checkpoint::Checkpoint;
 use evoserve::processor::{
     Completion, Decoded, Messages, Muxing, Processor, Prompt as SdkPrompt, Refusal, Served, Video,
@@ -18,8 +16,9 @@ use evoserve::request::{
     AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
 };
 use evoserve::{Error as SdkError, Result as SdkResult};
+use qwen3_vl::ProcessorConfig;
+use serde_json::{Map, Value, json};
 
-use super::{Vocabulary, VocabularyError};
 use super::prompt::present;
 use super::rules::{
     Generation, KEYFRAME_ANCHORS, PROMPT, Preparation, PreparedCondition, REFERENCES,
@@ -33,15 +32,17 @@ use super::video::{
     VideoInput, VideoMetadata, VideoSpec,
 };
 use super::{
-    AUDIO_SAMPLE_RATE, ConditionPacking, DenoiserInfo, FPS, FRAMES, MAX_SECONDS, MIN_SECONDS,
-    PROCESSOR_FILES, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions, patch_rows,
+    AUDIO_SAMPLE_RATE, ConditionPacking, DEFAULT_SIZES, DenoiserInfo, FPS, FRAMES, MAX_SECONDS,
+    MIN_SECONDS, REFERENCE_LIMITS, RESOLUTION_RULE, VideoTask, named_resolutions, patch_rows,
 };
+use super::{Vocabulary, VocabularyError};
 
 /// A deployment's MiniMax-H3 processor: what its placed denoiser serves and how it sizes
 /// references.
 #[derive(Clone)]
 pub struct H3Processor {
-    /// What the placed denoiser serves, as its workers described it.
+    /// What the denoiser serves: the checkpoint's description ([`Processor::open`]), narrowed to
+    /// what the deployment serves once it binds ([`H3Processor::deployed`]).
     denoiser: DenoiserInfo,
     /// The resolution of a request that states no size: the first the deployment serves.
     default_resolution: Resolution,
@@ -58,50 +59,6 @@ pub struct H3Processor {
 }
 
 impl H3Processor {
-    /// Binds the processor of a deployment whose workers described its denoiser in
-    /// `description`.
-    pub fn bind_parts(
-        description: &[u8],
-        max_seconds: f64,
-        processor_options: &Map<String, Value>,
-        files: &[String],
-    ) -> Result<Self, String> {
-        if !(MIN_SECONDS..=MAX_SECONDS).contains(&max_seconds) {
-            return Err(format!(
-                "`video_config.max_seconds` must lie in [{MIN_SECONDS}, {MAX_SECONDS}] for \
-                 MiniMax-H3, got {max_seconds}"
-            ));
-        }
-        let denoiser = DenoiserInfo::decode(description)
-            .map_err(|error| format!("the video worker's denoiser: {error}"))?;
-        let default_resolution = denoiser
-            .resolutions
-            .first()
-            .map(|served| served.resolution)
-            .ok_or_else(|| "the video worker's denoiser serves no resolution".to_owned())?;
-
-        let sizing = ReferenceSizing::from_options(processor_options, &denoiser.references)
-            .map_err(|message| format!("invalid mm_processor_kwargs: {message}"))?;
-
-        let [image, video] = files else {
-            return Err(format!(
-                "the conditioner's processor is {} files, not {}",
-                PROCESSOR_FILES.len(),
-                files.len()
-            ));
-        };
-        let vision = ProcessorConfig::parse(image, video)?;
-
-        Ok(Self {
-            denoiser,
-            default_resolution,
-            max_seconds,
-            sizing,
-            vision,
-            prompt_capacity: None,
-        })
-    }
-
     /// Refuses the request options MiniMax-H3 does not take or that this deployment's denoiser
     /// fixes: guidance, extra parameters, another frame rate or schedule length.
     fn check_options(&self, request: &VideoSpec) -> Result<(), InputError> {
@@ -472,8 +429,9 @@ impl H3Processor {
 
 impl H3Processor {
     /// The processor bound to what the deployment `served` serves: the sizes it prepared (a
-    /// subset of the resolutions MiniMax-H3 generates, the first a request's that names none),
-    /// its longest output, its longest prompt capacity, the condition rows one request may take,
+    /// subset of the resolutions MiniMax-H3 generates, the first a request's that names none;
+    /// [`DEFAULT_SIZES`] when it names none), its longest output ([`MAX_SECONDS`] when it states
+    /// none), its longest prompt capacity, the condition rows one request may take,
     /// the tasks of the networks it places (of those the checkpoint presents, the ones
     /// `served.blocks` names) and the reference sizing its processor options state
     /// (`served.options`, `mm_processor_kwargs`), which an option the processor does not take
@@ -493,30 +451,32 @@ impl H3Processor {
             .map_err(|message| {
                 InputError::Internal(format!("invalid mm_processor_kwargs: {message}"))
             })?;
-        if !served.sizes.is_empty() {
-            deployed.denoiser.resolutions = served
+        // A deployment that names no size prepares the family's default sizes.
+        let sizes: Vec<Resolution> = match served.sizes.is_empty() {
+            true => DEFAULT_SIZES.to_vec(),
+            false => served
                 .sizes
                 .iter()
-                .map(|&(width, height)| {
-                    let size = Resolution { width, height };
-                    self.denoiser
-                        .resolutions
-                        .iter()
-                        .find(|served| served.resolution == size)
-                        .cloned()
-                        .ok_or_else(|| {
-                            InputError::Internal(format!(
-                                "the deployment serves {width}x{height}, which MiniMax-H3 does \
-                                 not generate"
-                            ))
-                        })
-                })
-                .collect::<Result<_, _>>()?;
-            deployed.default_resolution = Resolution {
-                width: served.sizes[0].0,
-                height: served.sizes[0].1,
-            };
-        }
+                .map(|&(width, height)| Resolution { width, height })
+                .collect(),
+        };
+        deployed.denoiser.resolutions = sizes
+            .iter()
+            .map(|&size| {
+                self.denoiser
+                    .resolutions
+                    .iter()
+                    .find(|served| served.resolution == size)
+                    .cloned()
+                    .ok_or_else(|| {
+                        InputError::Internal(format!(
+                            "the deployment serves {}x{}, which MiniMax-H3 does not generate",
+                            size.width, size.height
+                        ))
+                    })
+            })
+            .collect::<Result<_, _>>()?;
+        deployed.default_resolution = sizes[0];
 
         let max_seconds = served.max_seconds.unwrap_or(MAX_SECONDS);
         if !(MIN_SECONDS..=MAX_SECONDS).contains(&max_seconds) {
@@ -574,7 +534,8 @@ impl H3Processor {
             .filter(|capacity| *capacity >= prompt)
             .min()
             .unwrap_or(prompt);
-        let max_frames = frame_count(self.max_seconds, self.max_seconds).unwrap_or(input.num_frames);
+        let max_frames =
+            frame_count(self.max_seconds, self.max_seconds).unwrap_or(input.num_frames);
 
         Media {
             width: input.size.width,
@@ -681,7 +642,9 @@ fn spec_of(video: &Video) -> VideoSpec {
     VideoSpec {
         prompt: video.prompt.clone(),
         negative_prompt: video.negative_prompt.clone(),
-        size: video.size.map(|(width, height)| Resolution { width, height }),
+        size: video
+            .size
+            .map(|(width, height)| Resolution { width, height }),
         length,
         fps: video.fps,
         seed: video.seed,
@@ -716,10 +679,12 @@ fn probed(
         evoserve::processor::ReferenceKind::Video => "video",
         evoserve::processor::ReferenceKind::Audio => "audio",
     };
-    let unreadable = |error: String| reference(index, format!("the {kind} cannot be read: {error}"));
+    let unreadable =
+        |error: String| reference(index, format!("the {kind} cannot be read: {error}"));
     let bytes = evoserve::media::probe(kind, &reference_.bytes)
         .map_err(|error| unreadable(error.to_string()))?;
-    let facts: Value = serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
+    let facts: Value =
+        serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
     media_facts(&facts).map_err(unreadable)
 }
 
@@ -1322,10 +1287,9 @@ impl Processor for H3Processor {
         // Each network the checkpoint presents serves its own tasks: the base network
         // text-to-video and keyframes, the reference-conditioned one references. A student
         // presents the one network it distils; a release presents both.
-        let networks = crate::config::networks(checkpoint)?;
         let tasks: Vec<VideoTask> = VideoTask::ALL
             .into_iter()
-            .filter(|task| networks.iter().any(|network| *network == task.network()))
+            .filter(|task| config.networks.contains(&task.network()))
             .collect();
         let denoiser = DenoiserInfo {
             tasks,
@@ -1335,20 +1299,15 @@ impl Processor for H3Processor {
             resolutions,
             references: REFERENCE_LIMITS,
             condition_packing: match &config.vsa {
-                Some(vsa) => ConditionPacking::tiled(0, vsa.tile_rows, vsa.tile_shape())
-                    .unwrap_or_else(|| ConditionPacking::dense(0)),
+                // A student's tile is never empty ([`crate::config::VsaConfig`]).
+                Some(vsa) => ConditionPacking::tiled(0, vsa.tile_rows, vsa.tile_shape)
+                    .ok_or_else(|| SdkError::new("a sparse denoiser of an empty tile"))?,
                 None => ConditionPacking::dense(0),
             },
         };
-        let mut files = Vec::with_capacity(PROCESSOR_FILES.len());
-        for (stage, file) in PROCESSOR_FILES {
-            let path = format!("{stage}/{file}");
-            let bytes = checkpoint.file(&path)?;
-            let text = String::from_utf8(bytes)
-                .map_err(|err| SdkError::new(format!("{path}: {err}")))?;
-            files.push(text);
-        }
-        let vision = ProcessorConfig::parse(&files[0], &files[1]).map_err(SdkError::new)?;
+        let [preprocessor, video_preprocessor] = super::processor_texts(checkpoint)?;
+        let vision =
+            ProcessorConfig::parse(&preprocessor, &video_preprocessor).map_err(SdkError::new)?;
         let sizing = ReferenceSizing::from_options(&Map::new(), &denoiser.references)
             .map_err(SdkError::new)?;
         Ok(Self {

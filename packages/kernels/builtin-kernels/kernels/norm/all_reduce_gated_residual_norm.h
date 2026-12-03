@@ -58,6 +58,11 @@ struct evoserve_all_reduce_gated_residual_norm_call {
   void *bt_local;
   int64_t bt_region_bytes;
   int64_t bt_local_bytes;
+  /// Pre-publish mode from an immediately preceding producer kernel:
+  ///   0 = none (this kernel publishes `partial` itself),
+  ///   1 = Path 1 (Lamport 1-shot) already published into `mc_lamport` when `init_done != 0`,
+  ///   2 = Path 2 (BT 2-shot) Stage-1 peer rows already pushed into `bt_peers` (`tok % ranks != rank`).
+  int64_t skip_publish;
   /// NUL-terminated refusal message on a nonzero return.
   char error[EVOSERVE_MESSAGE];
 };
@@ -93,8 +98,11 @@ static_assert(
     offsetof(evoserve_all_reduce_gated_residual_norm_call, bt_local_bytes) == 200,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, error) == 208,
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, skip_publish) == 208,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
 static_assert(
-    sizeof(evoserve_all_reduce_gated_residual_norm_call) == 720,
+    offsetof(evoserve_all_reduce_gated_residual_norm_call, error) == 216,
+    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+static_assert(
+    sizeof(evoserve_all_reduce_gated_residual_norm_call) == 728,
     "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
