@@ -19,7 +19,7 @@ use crate::config::{AdminConfig, Config, Stated};
 use crate::connections::listener::{Listener, ListenerHandoff};
 use crate::connections::ready::Ready;
 use crate::connections::{ConnectionManager, ConnectionsHandoff};
-use crate::engine::control::EngineControl;
+use crate::engine::control::{EngineControl, WorldControls};
 use crate::leader::{Adapter, Leader};
 use crate::observation::record::Recorder;
 use crate::package::revision::Revisions;
@@ -30,9 +30,9 @@ pub(crate) use super::handover::{
     FORMATS, HandoverPayload, HandoverReplica, adopt_handover_replicas, build_adopted_leader,
     decode_and_validate_handover, encode_handover, restore_handover_jobs, serialize_handover_jobs,
 };
-use super::handover::{ReplicaHandoff, adopt_replicas, read_config, replica_options};
 #[cfg(test)]
 use super::handover::{HandoverJob, adopted_epoch, resolved_adopted_processes};
+use super::handover::{ReplicaHandoff, adopt_replicas, read_config, replica_options};
 
 /// The option of `evoserve serve` that names the handoff's descriptor in the next image.
 pub const OPTION: &str = "exec";
@@ -55,6 +55,22 @@ pub(crate) struct Target {
     pub(crate) sysroot: Option<Named>,
     /// How the exec learns that the image reads the handoff.
     pub(crate) reading: Reading,
+    /// What the exec does with the member daemons before it executes the image.
+    pub(crate) members: Members,
+}
+
+/// What a leader's exec does with its member daemons once the deployment stopped at a boundary.
+#[derive(Debug, Clone)]
+pub(crate) enum Members {
+    /// They go on with their images: the members of a change execute their next images apart
+    /// from this exec.
+    Stay,
+    /// They return to the images they kept before their last exec, the rollback of a change.
+    /// They do so only once the deployment stopped at the boundary, right before this image
+    /// executes its previous one, so no engine starts between the two and no world is launched
+    /// across images of two builds. The token ends the members' wait when the leader stops. An
+    /// exec that then fails leaves the members on their previous images under this image.
+    RollBack(CancellationToken),
 }
 
 /// How an exec learns that the image it executes reads the handoff it writes.
@@ -528,6 +544,7 @@ pub(crate) async fn exec(
         image,
         sysroot,
         reading,
+        members,
     } = target;
     let (then, submitted) = match next {
         Next::Serve => (None, None),
@@ -605,6 +622,9 @@ pub(crate) async fn exec(
         image = image.as_raw_fd(),
         "the daemon executes its next image: the deployment stops at a boundary"
     );
+    if let Members::RollBack(shutdown) = &members {
+        crate::node::serve::roll_back_members(&daemon, None, shutdown).await;
+    }
 
     let mut descriptors = Descriptors::default();
     let (connections_handoff, conn_fd_triples, _held) = connections
@@ -753,10 +773,18 @@ fn take_back(
 /// The clients whose engines' control connections an exec took, by their replica's index.
 type Controlled = Vec<(usize, Arc<crate::engine::client::EngineClient>)>;
 
+/// A control connection as a handoff states it: its descriptor's index, whether it is a Unix
+/// socket, and the bytes it received and did not read yet.
+type ControlHandoff = (usize, bool, Vec<u8>);
+
 /// The engines whose control connections an exec hands over: the replica handoffs of `engines`
 /// (with their printed configurations `configs`), each control connection's descriptor pushed
 /// onto `descriptors`, and the clients whose connections were taken, which
 /// [`give_back_controls`] returns them to when the exec does not replace the image.
+///
+/// Every engine of a replica's world goes over under its own connection, the scheduler's and each
+/// peer's: the node that runs an engine ends it when the connection that asked for its launch
+/// closes, so a peer's connection left behind would end the peer, and its world, with this image.
 ///
 /// # Errors
 ///
@@ -770,36 +798,9 @@ fn hand_controls(
     let mut controlled = Vec::new();
     let mut replicas = Vec::new();
     for (index, (replica, config)) in engines.iter().zip(configs).enumerate() {
-        let control = match replica.client.as_ref() {
-            Some(client) => match client.take_control() {
-                Some(control) if control.passes_on() => {
-                    // A connection that can pass on hands over; were it to fail, the controls
-                    // taken so far are given back before the exec gives up.
-                    let control = match control.hand_over() {
-                        Ok(control) => control,
-                        Err(error) => {
-                            give_back_controls(descriptors, &replicas, controlled);
-                            return Err(anyhow::Error::new(error)
-                                .context("handing over an engine's control connection"));
-                        }
-                    };
-                    controlled.push((index, Arc::clone(client)));
-                    let at = descriptors.push(control.descriptor);
-                    Some((at, control.unix, control.received))
-                }
-                Some(control) => {
-                    client.restore_control(control);
-                    give_back_controls(descriptors, &replicas, controlled);
-                    anyhow::bail!(
-                        "an engine's control connection has frames to write: it is not handed over"
-                    );
-                }
-                None => None,
-            },
-            None => None,
-        };
-        replicas.push(ReplicaHandoff {
-            control,
+        let mut handoff = ReplicaHandoff {
+            control: None,
+            peer_controls: Vec::new(),
             engine: replica.engine,
             next_engine: replica.next_engine,
             processes: replica.processes.clone(),
@@ -809,33 +810,97 @@ fn hand_controls(
             asleep: replica.asleep,
             sleep_paused: replica.sleep_paused,
             unavailable: replica.unavailable.clone(),
-        });
+        };
+        let taken = match replica.client.as_ref() {
+            Some(client) => {
+                controlled.push((index, Arc::clone(client)));
+                take_world_controls(client, &mut handoff, descriptors)
+            }
+            None => Ok(()),
+        };
+        // The handoff states what was taken even when a later connection failed, so that every
+        // connection taken so far is given back before the exec gives up.
+        replicas.push(handoff);
+        if let Err(error) = taken {
+            give_back_controls(descriptors, &replicas, controlled);
+            return Err(error);
+        }
     }
     Ok((replicas, controlled))
 }
 
-/// Gives each engine's control connection the exec took back to its client: its process lives
-/// under it again.
+/// Takes the control connections of `client`'s world, the scheduler's then each peer's, into
+/// `handoff`, stopping at the first that cannot pass on.
+fn take_world_controls(
+    client: &crate::engine::client::EngineClient,
+    handoff: &mut ReplicaHandoff,
+    descriptors: &mut Descriptors,
+) -> anyhow::Result<()> {
+    handoff.control = take_control(client, descriptors)?;
+    for peer in client.peers() {
+        let control = take_control(peer, descriptors)?;
+        handoff.peer_controls.push(control);
+    }
+    Ok(())
+}
+
+/// Takes one engine's control connection for the exec, its descriptor pushed onto `descriptors`;
+/// `None` when `client` holds none (an engine whose process another connection supervises).
+fn take_control(
+    client: &crate::engine::client::EngineClient,
+    descriptors: &mut Descriptors,
+) -> anyhow::Result<Option<ControlHandoff>> {
+    let Some(control) = client.take_control() else {
+        return Ok(None);
+    };
+    if !control.passes_on() {
+        client.restore_control(control);
+        anyhow::bail!("an engine's control connection has frames to write: it is not handed over");
+    }
+    let control = control.hand_over().map_err(|error| {
+        anyhow::Error::new(error).context("handing over an engine's control connection")
+    })?;
+    let at = descriptors.push(control.descriptor);
+    Ok(Some((at, control.unix, control.received)))
+}
+
+/// Gives each engine's control connection the exec took back to its client, the scheduler's and
+/// each peer's: its process lives under it again.
 fn give_back_controls(
     descriptors: &mut Descriptors,
     replicas: &[ReplicaHandoff],
     controlled: Controlled,
 ) {
     for (index, client) in controlled {
-        let Some((at, unix, received)) = replicas.get(index).and_then(|r| r.control.clone()) else {
+        let Some(replica) = replicas.get(index) else {
             continue;
         };
-        let Some(descriptor) = descriptors.take(at) else {
-            continue;
-        };
-        match service::Connection::resume(SocketHandoff {
-            descriptor,
-            unix,
-            received,
-        }) {
-            Ok(connection) => client.restore_control(connection),
-            Err(error) => warn!(%error, "an engine's control connection could not be given back"),
+        give_back_control(descriptors, &client, replica.control.as_ref());
+        for (peer, control) in client.peers().iter().zip(&replica.peer_controls) {
+            give_back_control(descriptors, peer, control.as_ref());
         }
+    }
+}
+
+/// Gives the control connection `control` states back to `client`.
+fn give_back_control(
+    descriptors: &mut Descriptors,
+    client: &crate::engine::client::EngineClient,
+    control: Option<&ControlHandoff>,
+) {
+    let Some((at, unix, received)) = control.cloned() else {
+        return;
+    };
+    let Some(descriptor) = descriptors.take(at) else {
+        return;
+    };
+    match service::Connection::resume(SocketHandoff {
+        descriptor,
+        unix,
+        received,
+    }) {
+        Ok(connection) => client.restore_control(connection),
+        Err(error) => warn!(%error, "an engine's control connection could not be given back"),
     }
 }
 
@@ -1259,8 +1324,7 @@ impl Drop for CloexecGuard<'_> {
 }
 
 fn inherit(descriptor: &OwnedFd) -> std::io::Result<()> {
-    rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::empty())
-        .map_err(std::io::Error::from)
+    rustix::io::fcntl_setfd(descriptor, rustix::io::FdFlags::empty()).map_err(std::io::Error::from)
 }
 
 fn c_strings<'a>(
@@ -1316,9 +1380,16 @@ pub(crate) async fn resume_handoff(
             network: None,
             moved: None,
         };
-        return Box::pin(restore(handoff, taken, shutdown, Some(reason), began, bound))
-            .await
-            .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
+        return Box::pin(restore(
+            handoff,
+            taken,
+            shutdown,
+            Some(reason),
+            began,
+            bound,
+        ))
+        .await
+        .map(|resumed| ResumedNode::Leader(Box::new(resumed)));
     }
     // A handoff this image cannot read whole is refused as one it reads and does not accept, so
     // the previous image goes on serving in either case.
@@ -1592,8 +1663,8 @@ fn bind_network(
 /// Why this image would refuse the handoff.
 pub(crate) fn reads(encoded: &[u8]) -> anyhow::Result<()> {
     if let Some(payload) = encoded.strip_prefix(MEMBER_HANDOFF_MAGIC) {
-        let handoff: MemberHandoff = service::msgpack::decode_lenient(payload)
-            .context("decoding the member handoff")?;
+        let handoff: MemberHandoff =
+            service::msgpack::decode_lenient(payload).context("decoding the member handoff")?;
         return accepts_member(&handoff);
     }
     let handoff: Handoff =
@@ -1936,28 +2007,36 @@ async fn bind_moved_client_listener(
     Ok(Some(moved))
 }
 
-/// Each replica the exec handed over with its engine's control connection resumed from the
-/// descriptors `taken`; none for a replica whose connection was not handed over.
+/// Each replica the exec handed over with its engines' control connections, the scheduler's and
+/// each peer's, resumed from the descriptors `taken`; none for an engine whose connection was not
+/// handed over.
 fn resume_controls(
     replicas: Vec<ReplicaHandoff>,
     taken: &mut [Option<OwnedFd>],
-) -> anyhow::Result<Vec<(ReplicaHandoff, Option<service::Connection>)>> {
+) -> anyhow::Result<Vec<(ReplicaHandoff, WorldControls)>> {
+    let mut resume = |control: &Option<ControlHandoff>| {
+        control
+            .as_ref()
+            .map(|(at, unix, received)| {
+                service::Connection::resume(SocketHandoff {
+                    descriptor: take(taken, *at)?,
+                    unix: *unix,
+                    received: received.clone(),
+                })
+                .context("resuming an engine's control connection")
+            })
+            .transpose()
+    };
     replicas
         .into_iter()
         .map(|replica| {
-            let connection = replica
-                .control
-                .as_ref()
-                .map(|(at, unix, received)| {
-                    service::Connection::resume(SocketHandoff {
-                        descriptor: take(taken, *at)?,
-                        unix: *unix,
-                        received: received.clone(),
-                    })
-                    .context("resuming a replica's engine control connection")
-                })
-                .transpose()?;
-            Ok((replica, connection))
+            let head = resume(&replica.control)?;
+            let peers = replica
+                .peer_controls
+                .iter()
+                .map(&mut resume)
+                .collect::<anyhow::Result<Vec<_>>>()?;
+            Ok((replica, WorldControls { head, peers }))
         })
         .collect()
 }
