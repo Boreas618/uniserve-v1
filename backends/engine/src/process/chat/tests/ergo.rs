@@ -51,7 +51,7 @@ fn ergo_checkpoint(controls: bool) -> tempfile::TempDir {
 /// the tree's built-in packages' and the deployment `tests/deployments/ergo`'s, which
 /// registers Ergo's processor.
 fn ergo_engine(dir: &Path) -> (ChatEngine, Modules) {
-    let engine = ChatEngine::load(dir, None, false, 0, &[]);
+    let engine = ChatEngine::load(dir, None, false, 0, &[], &Default::default());
     let deployment = proto::config::Package {
         directory: Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/deployments/ergo")
@@ -126,7 +126,7 @@ fn piece_ids(tokenizer: &LoadedTokenizer, pieces: &[&str]) -> Vec<u32> {
 #[test]
 fn a_skipping_decode_keeps_the_declared_delimiters_alone() {
     let dir = ergo_checkpoint(true);
-    let ergo = ChatEngine::load(dir.path(), None, false, 0, &[]);
+    let ergo = ChatEngine::load(dir.path(), None, false, 0, &[], &Default::default());
     let tok = ergo.tokenizer.as_ref().unwrap();
 
     let kept: Vec<u32> = ["<ctrl1>", "<ctrl2>"]

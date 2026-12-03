@@ -129,17 +129,7 @@ pub struct FunctionCall {
     pub arguments: Option<String>,
 }
 
-/// The shape a chat template takes message `content` in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ContentFormat {
-    /// Content is one string.
-    String,
-    /// Content is a list of typed parts, as OpenAI states it.
-    OpenAi,
-    /// String content stays a string and a list stays a list.
-    Preserve,
-}
+pub use evoserve::processor::ContentFormat;
 
 /// How a prompt ends after the conversation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

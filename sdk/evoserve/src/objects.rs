@@ -14,7 +14,9 @@
 
 use crate::Result;
 use crate::abi::{Argument, Part};
-use crate::boundary::{Acceptance, Arena, Event, Layout, Media, Page, Properties, Trial};
+use crate::boundary::{
+    Acceptance, Arena, ChatOptions, Event, Layout, Media, Page, Properties, Trial,
+};
 use crate::interface;
 use crate::mesh::{DeviceMesh, Split};
 
@@ -40,6 +42,9 @@ pub trait CheckpointObject: Send {
     /// How the deployment's verifications accept drafts (`speculative_config`): the rule, how
     /// the drafter drafts, and the synthetic rule's rates.
     fn acceptance(&self) -> Acceptance;
+    /// How the deployment renders and parses chat requests (`chat_config`): lent to a
+    /// processor's checkpoint alone.
+    fn chat(&self) -> Result<ChatOptions>;
 }
 
 /// A tensor handle in the instance's handle table.

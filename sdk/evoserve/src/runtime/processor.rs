@@ -249,7 +249,7 @@ pub struct Muxing {
     pub sample_rate: u32,
 }
 
-pub use crate::boundary::Messages;
+pub use crate::boundary::{ChatOptions, ContentFormat, Messages, ReasoningParser};
 
 /// A conversation lowered into the model's prompt.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -773,5 +773,28 @@ mod tests {
                 .contains("the processor was opened by another architecture"),
             "unexpected error: {err}"
         );
+    }
+
+    /// The deployment's chat options reach a processor as the engine states them, template
+    /// arguments of every JSON shape among them.
+    #[test]
+    fn chat_options_cross_the_boundary_whole() {
+        let options = ChatOptions {
+            template: Some("{{ pad }}".to_owned()),
+            template_kwargs: serde_json::json!({
+                "pad": 2,
+                "enable_thinking": false,
+                "names": ["a", "b"],
+                "nested": {"ratio": 0.5, "none": null},
+            })
+            .as_object()
+            .cloned()
+            .unwrap(),
+            content_format: Some(ContentFormat::OpenAi),
+            reasoning_parser: ReasoningParser::None,
+        };
+
+        let encoded = abi::encode(&options).unwrap();
+        assert_eq!(abi::decode::<ChatOptions>(&encoded).unwrap(), options);
     }
 }

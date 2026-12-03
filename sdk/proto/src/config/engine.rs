@@ -484,6 +484,13 @@ pub struct EngineConfig {
     #[serde(default)]
     #[reload(epoch)]
     pub processor_options: serde_json::Map<String, serde_json::Value>,
+    /// How the model's processors render and parse chat requests (`chat_config`), as they read
+    /// it (`evoserve::checkpoint::Checkpoint::chat`): the template as its text, which the leader
+    /// reads from a template file as the configuration resolves. Each processor reads it as it
+    /// opens, so a change builds a new epoch.
+    #[serde(default)]
+    #[reload(epoch)]
+    pub chat: evoserve::processor::ChatOptions,
     #[reload(fields)]
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
@@ -571,6 +578,7 @@ impl EngineConfig {
             speculative,
             video,
             processor_options,
+            chat,
             profiling,
             kv_events: _,
             // The deployment's root crate and the built-in packages: a generation captures its
@@ -659,6 +667,7 @@ impl EngineConfig {
             host_queue_depth: *host_queue_depth,
             video,
             processor_options,
+            chat,
         }
     }
 
@@ -748,6 +757,7 @@ pub struct BuildPart<'a> {
     pub host_queue_depth: NonZeroUsize,
     pub video: &'a VideoConfig,
     pub processor_options: &'a serde_json::Map<String, serde_json::Value>,
+    pub chat: &'a evoserve::processor::ChatOptions,
 }
 
 /// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
@@ -1263,6 +1273,7 @@ mod tests {
             speculative: SpeculativeConfig::default(),
             video: VideoConfig::default(),
             processor_options: serde_json::Map::new(),
+            chat: Default::default(),
             profiling: ProfilingConfig::default(),
             kv_events: KvEventsConfig::default(),
             package: None,

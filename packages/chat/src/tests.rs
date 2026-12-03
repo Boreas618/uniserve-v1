@@ -3,7 +3,9 @@
 //! in the model's formats.
 
 use serde_json::{Value, json};
-use evoserve::processor::{Completion, Messages, Piece, Prompt};
+use evoserve::processor::{
+    ChatOptions, Completion, ContentFormat, Messages, Piece, Prompt, ReasoningParser,
+};
 
 use super::{Chat, Formats, ImageMarkup, ReasoningFormat, ToolCallFormat};
 
@@ -41,7 +43,13 @@ const FORMATS: Formats = Formats {
 };
 
 fn chat() -> Chat {
-    Chat::new(FORMATS, Some(TEMPLATE.to_owned()), Some(TOKENIZER_CONFIG.as_bytes())).unwrap()
+    Chat::new(
+        FORMATS,
+        Some(TEMPLATE.to_owned()),
+        Some(TOKENIZER_CONFIG.as_bytes()),
+        ChatOptions::default(),
+    )
+    .unwrap()
 }
 
 fn messages(document: Value) -> Messages {
@@ -147,7 +155,7 @@ fn the_formats_declare_the_delimiter_tokens_their_parse_consumes() {
     };
     assert!(plain.delimiters().is_empty());
 
-    let chat = Chat::new(control, Some(TEMPLATE.to_owned()), None).unwrap();
+    let chat = Chat::new(control, Some(TEMPLATE.to_owned()), None, ChatOptions::default()).unwrap();
     let tools = json!([{"type": "function", "function": {"name": "f", "parameters": {
         "type": "object", "properties": {"x": {"type": "integer"}}}}}]);
     let text = r#"plan<ctrl2>answer<ctrl3>{"name":"f","arguments":{"x":1}}<ctrl4>"#;
@@ -195,6 +203,7 @@ fn an_image_is_an_input_at_its_placeholder() {
         Formats { images: None, ..FORMATS },
         Some(TEMPLATE.to_owned()),
         None,
+        ChatOptions::default(),
     )
     .unwrap();
     assert!(text.render(&messages(image)).is_err());
@@ -203,9 +212,66 @@ fn an_image_is_an_input_at_its_placeholder() {
 /// A checkpoint without a template refuses every conversation, naming why.
 #[test]
 fn a_checkpoint_without_a_template_refuses_conversations() {
-    let chat = Chat::new(FORMATS, None, None).unwrap();
+    let chat = Chat::new(FORMATS, None, None, ChatOptions::default()).unwrap();
     let refusal = chat
         .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
         .unwrap_err();
     assert!(refusal.message.contains("chat template is required"), "{refusal:?}");
+}
+
+/// The deployment's options: its template renders in place of the checkpoint's, with its
+/// arguments beneath the request's of the same name, in the content shape it states.
+#[test]
+fn the_deployments_template_and_arguments_render_beneath_the_requests() {
+    let options = ChatOptions {
+        template: Some(concat!(
+            "{{ greeting }} {{ name }}:",
+            "{% for message in messages %}{% if message.content is string %}[string]",
+            "{% else %}[parts]{% endif %}{% endfor %}",
+        )
+        .to_owned()),
+        template_kwargs: json!({"greeting": "hello", "name": "deployment"})
+            .as_object()
+            .cloned()
+            .unwrap(),
+        content_format: Some(ContentFormat::OpenAi),
+        ..ChatOptions::default()
+    };
+    let chat = Chat::new(FORMATS, Some(TEMPLATE.to_owned()), None, options).unwrap();
+
+    let prompt = chat
+        .render(&messages(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"name": "request"},
+        })))
+        .unwrap();
+    assert_eq!(markup(&prompt), "hello request:[parts]");
+}
+
+/// A deployment that parses no reasoning keeps the reasoning delimiters and what they enclose
+/// in the content, and begins every completion in content; the base still keeps the
+/// delimiters in the completion.
+#[test]
+fn a_deployment_that_parses_no_reasoning_streams_it_as_content() {
+    let options = ChatOptions {
+        reasoning_parser: ReasoningParser::None,
+        ..ChatOptions::default()
+    };
+    let chat = Chat::new(
+        FORMATS,
+        Some(TEMPLATE.to_owned()),
+        Some(TOKENIZER_CONFIG.as_bytes()),
+        options,
+    )
+    .unwrap();
+
+    let prompt = chat
+        .render(&messages(json!({"messages": [{"role": "user", "content": "hi"}]})))
+        .unwrap();
+    assert!(!prompt.reasoning);
+    assert_eq!(chat.delimiters(), FORMATS.delimiters());
+
+    let message = parsed(&chat, &Completion::new("<think>\nplan</think>\n\nanswer", true, false));
+    assert_eq!(message["content"], "<think>\nplan</think>\n\nanswer");
+    assert!(message.get("reasoning_content").is_none_or(Value::is_null), "{message}");
 }

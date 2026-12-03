@@ -32,7 +32,9 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{Completion, Input, Messages, Piece, Prompt, Refusal};
+use evoserve::processor::{
+    ChatOptions, Completion, Input, Messages, Piece, Prompt, ReasoningParser, Refusal,
+};
 
 use conversation::{Conversation, Tool};
 use output::{Event, Options, Parser};
@@ -111,7 +113,13 @@ pub struct ImageMarkup {
 /// [`Input`] for each image, states whether the prompt opens the model's reasoning, and parses
 /// a completion in the model's [`Formats`].
 pub struct Chat {
+    /// The formats the processor renders and parses in: the model's, without its reasoning
+    /// format when the deployment parses no reasoning.
     formats: Formats,
+    /// The tokens the model's own formats delimit its reasoning and tool calls with, which the
+    /// base keeps in a completion whether or not the deployment parses reasoning, so that
+    /// unparsed delimiters stream as content.
+    delimiters: Vec<String>,
     /// The renderer of the checkpoint's template, or why the checkpoint has none.
     renderer: Result<HfChatRenderer, String>,
     /// The text of every special token of the tokenizer: what bounds the prompt's last turn.
@@ -121,14 +129,15 @@ pub struct Chat {
 impl Chat {
     /// The processor of a model writing `formats`, over `checkpoint`'s template
     /// (`chat_template.jinja`, else the `chat_template` field of `tokenizer_config.json`, as
-    /// `transformers` loads it) and tokenizer metadata.
+    /// `transformers` loads it) and tokenizer metadata, rendering and parsing as the deployment
+    /// states ([`Checkpoint::chat`]).
     ///
     /// A checkpoint whose template is missing or does not compile opens all the same: every
     /// render refuses, naming why.
     ///
     /// # Errors
     ///
-    /// A `tokenizer_config.json` that is not one.
+    /// A `tokenizer_config.json` that is not one, and a checkpoint that states no chat options.
     pub fn open(checkpoint: &Checkpoint, formats: Formats) -> evoserve::Result<Self> {
         let template = checkpoint
             .file(TEMPLATE_FILE)
@@ -136,11 +145,13 @@ impl Chat {
             .and_then(|bytes| String::from_utf8(bytes).ok());
         let tokenizer_config = checkpoint.file(metadata::TOKENIZER_CONFIG).ok();
 
-        Self::new(formats, template, tokenizer_config.as_deref())
+        Self::new(formats, template, tokenizer_config.as_deref(), checkpoint.chat()?)
     }
 
     /// The processor of a model writing `formats`, over the checkpoint's template file's source
-    /// `template` and its `tokenizer_config.json`, each when the checkpoint publishes it.
+    /// `template` and its `tokenizer_config.json`, each when the checkpoint publishes it, as the
+    /// deployment's `options` state: their template in place of the checkpoint's, their template
+    /// arguments beneath each request's, their content shape, and whether reasoning is parsed.
     ///
     /// # Errors
     ///
@@ -149,6 +160,7 @@ impl Chat {
         formats: Formats,
         template: Option<String>,
         tokenizer_config: Option<&[u8]>,
+        options: ChatOptions,
     ) -> evoserve::Result<Self> {
         // A checkpoint without the file states no special token.
         let (config, declared): (TokenizerConfig, DeclaredTokens) = match tokenizer_config {
@@ -156,21 +168,39 @@ impl Chat {
             None => Default::default(),
         };
 
-        let source = template.or_else(|| config.chat_template.clone());
+        // The deployment's template renders in place of the checkpoint's.
+        let (source, origin) = match options.template {
+            Some(source) => (Some(source), "the deployment's"),
+            None => (template.or_else(|| config.chat_template.clone()), "the checkpoint's"),
+        };
         let special_tokens = Some(config.special_tokens.clone()).filter(|tokens| !tokens.is_empty());
         let renderer = match source {
             None => Err("chat template is required but none was found in checkpoint".to_owned()),
-            Some(source) => HfChatRenderer::new(Some(source), serde_json::Map::new(), None)
-                .map(|renderer| {
-                    renderer
-                        .with_special_tokens(special_tokens)
-                        .with_image_markup(formats.images.map(|images| images.markup.to_owned()))
-                })
-                .map_err(|error| format!("invalid checkpoint chat template: {error}")),
+            Some(source) => {
+                HfChatRenderer::new(Some(source), options.template_kwargs, options.content_format)
+                    .map(|renderer| {
+                        renderer.with_special_tokens(special_tokens).with_image_markup(
+                            formats.images.map(|images| images.markup.to_owned()),
+                        )
+                    })
+                    .map_err(|error| format!("invalid {origin} chat template: {error}"))
+            }
+        };
+
+        // A deployment that parses no reasoning renders and parses as a model that writes none,
+        // and keeps the delimiters in the completion as content.
+        let delimiters = formats.delimiters();
+        let formats = match options.reasoning_parser {
+            ReasoningParser::Auto => formats,
+            ReasoningParser::None => Formats {
+                reasoning: None,
+                ..formats
+            },
         };
 
         Ok(Self {
             formats,
+            delimiters,
             renderer,
             specials: declared.specials(),
         })
@@ -238,7 +268,7 @@ impl Chat {
     /// ([`Formats::delimiters`]), which the base keeps in the completion it hands [`Self::parse`]
     /// where they are special tokens of the checkpoint's tokenizer.
     pub fn delimiters(&self) -> Vec<String> {
-        self.formats.delimiters()
+        self.delimiters.clone()
     }
 
     /// Whether `prompt` ends opening the model's reasoning: the last of its reasoning

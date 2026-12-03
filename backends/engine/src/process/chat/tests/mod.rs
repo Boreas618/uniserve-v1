@@ -42,7 +42,7 @@ fn modules() -> Modules {
 /// The chat engine of the checkpoint at `dir`, its requests processed by the processors the
 /// tree's built-in packages register, which read images through the engine's media backend.
 fn engine(dir: &Path, max_model_len: u32) -> ChatEngine {
-    let engine = ChatEngine::load(dir, None, false, max_model_len, &[]);
+    let engine = ChatEngine::load(dir, None, false, max_model_len, &[], &Default::default());
     let builtins = registry::tree_builtins().expect("the built-in packages build");
     engine
         .processors
