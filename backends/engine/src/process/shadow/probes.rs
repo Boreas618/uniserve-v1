@@ -4,7 +4,7 @@
 //! rank keeps of each step ([`StepOutputs`], [`SuiteOutputs`]).
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
@@ -48,9 +48,26 @@ const LONG_PROMPT: [u32; 2] = [512, 255];
 /// The decode steps that follow the long prompt.
 pub(super) const LONG_DECODES: u32 = 2;
 
-/// The rows of the wide verification, when the deployment speculates and decodes four rows or
-/// more together.
-const VERIFY_ROWS: u32 = 4;
+/// The model length from which the suite also prefills contexts of one to four thousand tokens
+/// for its wide verification: a deployment that serves such contexts, whose verifications attend
+/// over many key blocks and whose sparse attention selects among more keys than an index top-k
+/// of 2048 holds.
+const SERVED_CONTEXT: u32 = 4096;
+
+/// The prompt chunks of the wide verification's longest context: 2303 tokens, past an index
+/// top-k of 2048 keys, its last chunk a partial tail. The chunks are the long prompt's sizes, so
+/// they add no prompt function to the suite.
+const LONGEST_PROMPT: [u32; 5] = [512, 512, 512, 512, 255];
+
+/// The prompt chunks of the wide verification's middle context: 1279 tokens, between the long
+/// prompt and the longest, so the wide verification's rows attend over contexts of four
+/// different lengths.
+const MIDDLE_PROMPT: [u32; 3] = [512, 512, 255];
+
+/// The rows of the wide verification: the concurrency of the greedy check a live server runs
+/// beside an update, so the sandbox verifies as many requests together as that check does. A
+/// deployment that decodes fewer rows together verifies as many as it decodes.
+const VERIFY_ROWS: u32 = 8;
 
 /// The coherent passages the probe suite's prompts read, tokenized with the checkpoint's own
 /// tokenizer ([`tokenize_probe_passages`]): technical reasoning and code, text a model's router
@@ -71,12 +88,18 @@ const PASSAGE_VOCABULARY: u32 = 1024;
 /// step's slots: the token the slot reads next and the drafts the proposer wrote after it
 /// ([`crate::runner::step::StepRunner::probe_futures`]). Those are what the slot's next step reads, a verification
 /// its drafts included, so a candidate's run is forced onto the baseline's ([`super::worker::run_steps`]).
+/// Beside them, each slot's committed length after the step
+/// ([`crate::runner::step::StepRunner::probe_length`]): a verification commits the drafts its
+/// model agrees with, so where a candidate chose otherwise at a near tie of a verification its
+/// slot continues from another length than the baseline's, and its later rows compare with none
+/// of the baseline's ([`super::judge::ProbeMetrics::diverged_rows`]).
 #[derive(Clone, Default)]
 pub(super) struct StepOutputs {
     pub(super) rows: usize,
     pub(super) chosen: Vec<u32>,
     pub(super) logits: Vec<f32>,
     pub(super) futures: Vec<Vec<u32>>,
+    pub(super) lengths: Vec<u32>,
 }
 
 /// A rank's outputs of every step of the probe suite.
@@ -91,6 +114,26 @@ pub(super) struct ProbeStep {
     pub(super) label: String,
     pub(super) bucket: usize,
     pub(super) columns: Columns,
+}
+
+impl ProbeStep {
+    /// The slot of each of the step's logits rows, of `bucket` (the step's): a decode computes
+    /// one logits row per token, row `r`'s tokens being `query_offsets[r]..query_offsets[r + 1]`,
+    /// and a prompt chunk one per row, its last token's.
+    pub(super) fn logits_slots(&self, bucket: &Bucket) -> Vec<u32> {
+        let rows = &self.columns.rows;
+        rows.calls
+            .iter()
+            .flat_map(|call| {
+                let offset = |row: u32| rows.query_offsets[row as usize] as usize;
+                let tokens: usize = match bucket.is_decode() {
+                    true => offset(call.rows.end) - offset(call.rows.start),
+                    false => call.rows.len(),
+                };
+                std::iter::repeat_n(call.slot, tokens)
+            })
+            .collect()
+    }
 }
 
 /// The tokens the probe suite's prompts read: the passages as the checkpoint's tokenizer encodes
@@ -202,11 +245,11 @@ pub(super) fn tokenize_probe_passages(checkpoint: &Path, vocabulary: u32) -> Pro
     }
 }
 
-/// The probe suite every rank runs (module documentation): its slots, the pages each takes, its
-/// buckets and its steps, fixed at the sandbox's start.
+/// The probe suite every rank runs (module documentation): its slots, the pages each takes
+/// (`pages[s - 1]` those of slot `s`), its buckets and its steps, fixed at the sandbox's start.
 pub(super) struct ProbePlan {
     pub(super) slots: u32,
-    pub(super) pages: u32,
+    pub(super) pages: Vec<u32>,
     pub(super) buckets: Vec<Bucket>,
     pub(super) steps: Vec<ProbeStep>,
 }
@@ -236,7 +279,10 @@ pub(super) struct ProbeShape {
 }
 
 /// The suite under construction ([`ProbePlan::build`]): its buckets, its steps, and how far each
-/// slot has come.
+/// slot has come. A slot a verification computed has come at most that far: the verification
+/// commits only the drafts its model agrees with, and the slot's next decode continues from its
+/// progress on the device, wherever that is (`crate::batch::StepMode::progress`); such a slot is
+/// among `verified`, and its length bounds the positions its later steps reach.
 struct PlanBuilder<'a> {
     shape: &'a ProbeShape,
     page: u32,
@@ -244,6 +290,7 @@ struct PlanBuilder<'a> {
     buckets: Vec<Bucket>,
     steps: Vec<ProbeStep>,
     lengths: BTreeMap<u32, u32>,
+    verified: BTreeSet<u32>,
 }
 
 impl PlanBuilder<'_> {
@@ -308,7 +355,10 @@ impl PlanBuilder<'_> {
         );
         let positions = rows
             .iter()
-            .map(|(slot, position)| format!("{slot}@{position}"))
+            .map(|(slot, position)| match self.verified.contains(slot) {
+                true => format!("{slot}@≤{position}"),
+                false => format!("{slot}@{position}"),
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let kind = if stride > 1 { "verification" } else { "decode" };
@@ -319,6 +369,19 @@ impl PlanBuilder<'_> {
         });
         for (slot, position) in rows {
             self.lengths.insert(slot, position + stride);
+            if stride > 1 {
+                self.verified.insert(slot);
+            }
+        }
+    }
+
+    /// A prompt of `chunks` on `slot`, unless the slot already holds one.
+    fn prompt_once(&mut self, slot: u32, chunks: &[u32]) {
+        if self.lengths.contains_key(&slot) {
+            return;
+        }
+        for &chunk in chunks {
+            self.prompt(slot, chunk);
         }
     }
 }
@@ -333,10 +396,15 @@ impl ProbePlan {
     ///   both slots decode [`BATCHED_DECODE_STEPS`] tokens together at different lengths;
     /// - from [`LONG_CONTEXT`] tokens of model length, slot 3 prefills the [`LONG_PROMPT`] chunks
     ///   and decodes [`LONG_DECODES`] tokens, past a sparse attention's top-k and window;
-    /// - when the deployment speculates, slot 1 ends with a verification of one row, and, when
-    ///   it decodes [`VERIFY_ROWS`] rows together, slots 2 to 5 end with one of four rows, each
-    ///   row the token and its drafts. A verification accepts as many drafts as the model
-    ///   agrees with, so it is the last step of every slot it computes.
+    /// - when the deployment speculates, slot 1 verifies its token and drafts in a row of its
+    ///   own; then the slots of the wide verification (slots 2 onward, [`VERIFY_ROWS`] of them
+    ///   or as many as the deployment decodes together, slot 1 alone when it decodes one row)
+    ///   verify together, verify again and decode once. A verification commits the drafts its
+    ///   model agrees with, so the second verification and the decode continue from wherever
+    ///   the first left each slot, over the state its rejected drafts wrote. From
+    ///   [`SERVED_CONTEXT`] tokens of model length, slots 4 and 5 of the wide verification
+    ///   prefill the [`LONGEST_PROMPT`] and [`MIDDLE_PROMPT`] chunks; its other new slots
+    ///   prefill [`SHORT_PROMPT`] tokens.
     ///
     /// A deployment shorter than 256 tokens prefills half its length, at most 64 tokens, and
     /// decodes what is left, at most [`DECODE_STEPS`] tokens, on slot 1 alone.
@@ -348,6 +416,7 @@ impl ProbePlan {
             buckets: Vec::new(),
             steps: Vec::new(),
             lengths: BTreeMap::new(),
+            verified: BTreeSet::new(),
         };
 
         if shape.max_model_len < 256 {
@@ -379,23 +448,38 @@ impl ProbePlan {
             if shape.drafts > 0 {
                 let stride = 1 + shape.drafts;
                 builder.decode(&[1], stride);
-                if shape.decode_rows >= VERIFY_ROWS {
-                    let slots = [2, 3, 4, 5];
-                    for slot in slots {
-                        if !builder.lengths.contains_key(&slot) {
-                            builder.prompt(slot, SHORT_PROMPT);
+
+                let wide: Vec<u32> = match shape.decode_rows.min(VERIFY_ROWS) {
+                    0 | 1 => vec![1],
+                    rows => (2..2 + rows).collect(),
+                };
+                if shape.max_model_len >= SERVED_CONTEXT {
+                    for (slot, chunks) in [(4, &LONGEST_PROMPT[..]), (5, &MIDDLE_PROMPT[..])] {
+                        if wide.contains(&slot) {
+                            builder.prompt_once(slot, chunks);
                         }
                     }
-                    builder.decode(&slots, stride);
                 }
+                for &slot in &wide {
+                    builder.prompt_once(slot, &[SHORT_PROMPT]);
+                }
+                builder.decode(&wide, stride);
+                builder.decode(&wide, stride);
+                builder.decode(&wide, 1);
             }
         }
 
+        // Each slot takes the pages of the furthest position it may reach, at least two.
         let slots = builder.lengths.keys().copied().max().unwrap_or(1);
-        let longest = builder.lengths.values().copied().max().unwrap_or(0);
+        let pages = (1..=slots)
+            .map(|slot| {
+                let reach = builder.lengths.get(&slot).copied().unwrap_or(0);
+                reach.div_ceil(page.max(1)).max(2)
+            })
+            .collect();
         Self {
             slots,
-            pages: longest.div_ceil(page.max(1)).max(2),
+            pages,
             buckets: builder.buckets,
             steps: builder.steps,
         }
@@ -487,17 +571,19 @@ fn decode_columns(
     }
 }
 
-/// The sandbox's block tables over `layout`'s arena: slots `1..=slots` attached, each holding the
-/// blocks [`probe_placement`] places for `pages` blocks of every appended context, as the buffer
-/// pool's `Place` of a step that reaches that far would enter them, every block writable.
+/// The sandbox's block tables over `layout`'s arena: slots `1..=pages.len()` attached, slot `s`
+/// holding the blocks [`probe_placement`] places for `pages[s - 1]` blocks of every appended
+/// context, as the buffer pool's `Place` of a step that reaches that far would enter them, every
+/// block writable.
 ///
 /// # Errors
 ///
 /// A placement the tables refuse.
 pub(super) fn probe_tables(
     layout: &crate::memory::pool::CacheLayout,
-    (slots, pages): (u32, u32),
+    pages: &[u32],
 ) -> Result<BlockTables> {
+    let slots = pages.len() as u32;
     let shapes: Vec<usize> = layout
         .classes
         .iter()
@@ -525,9 +611,9 @@ pub(super) fn probe_tables(
 
     // Each slot's blocks enter with one `Grow` that reaches every appended context's last probe
     // position and every overwritten context's live block.
-    let (placed, _) = probe_placement(layout, (slots, pages));
-    let through = pages.saturating_mul(layout.positions);
-    for slot in 1..=slots {
+    let (placed, _) = probe_placement(layout, pages);
+    for (slot, &taken) in (1..=slots).zip(pages) {
+        let through = taken.saturating_mul(layout.positions);
         let reaches = layout
             .appended()
             .map(|(class, _)| (class, through))

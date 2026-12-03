@@ -844,18 +844,19 @@ impl Session {
     ///
     /// What loading or opening a rank fails with.
     fn load(spec: &ShadowSpec) -> Result<Self> {
+        let serving = judged(&spec.serving);
         let mut launch = spec.launch.clone();
         let config = &mut launch.engine_config;
-        config.cuda_graph.clone_from(&spec.serving.cuda_graph);
-        config.max_logprobs = spec.serving.max_logprobs;
-        config.speculative.num_draft_tokens = spec.serving.num_draft_tokens;
-        config.speculative.rejection_sample_method = spec.serving.rejection_sample_method;
-        config.speculative.draft_sample_method = spec.serving.draft_sample_method;
-        config.speculative.synthetic_acceptance_length = spec.serving.synthetic_acceptance_length;
+        config.cuda_graph.clone_from(&serving.cuda_graph);
+        config.max_logprobs = serving.max_logprobs;
+        config.speculative.num_draft_tokens = serving.num_draft_tokens;
+        config.speculative.rejection_sample_method = serving.rejection_sample_method;
+        config.speculative.draft_sample_method = serving.draft_sample_method;
+        config.speculative.synthetic_acceptance_length = serving.synthetic_acceptance_length;
         config.speculative.model = None;
-        config.speculative.model_dir = spec.serving.drafter.as_ref().map(PathBuf::from);
-        config.package.clone_from(&spec.serving.package);
-        config.builtins.clone_from(&spec.serving.builtins);
+        config.speculative.model_dir = serving.drafter.as_ref().map(PathBuf::from);
+        config.package.clone_from(&serving.package);
+        config.builtins.clone_from(&serving.builtins);
         let launch = &launch;
 
         crate::modules::kernels::serve(launch)?;
@@ -934,12 +935,12 @@ impl Session {
         let vocabulary = loaded[0].text()?.model.vocabulary();
         let text = tokenize_probe_passages(loaded[0].model_runner.checkpoint(), vocabulary);
         let plan = ProbePlan::build(&shape, (page, &text));
-        let memories = open_shadow_ranks(&mut loaded, (plan.slots, plan.pages))?;
+        let memories = open_shadow_ranks(&mut loaded, &plan.pages)?;
         debug_assert_eq!(plan.buckets.len(), probe_buckets);
         tracing::info!(
             steps = plan.steps.len(),
             slots = plan.slots,
-            pages = plan.pages,
+            pages = ?plan.pages,
             buckets = ?plan.buckets.iter().map(|bucket| (bucket.label().into_owned(), bucket.rows, bucket.tokens)).collect::<Vec<_>>(),
             "the shadow sandbox's probe suite"
         );
@@ -958,7 +959,7 @@ impl Session {
                 .is_some_and(|group| group.communicator().symmetric().is_some());
             let runner = text.runner.context("a shadow rank was not opened")?;
             let layout = Arc::clone(service::lock(&text.cache).layout());
-            let tables = probe_tables(&layout, (plan.slots, plan.pages))?;
+            let tables = probe_tables(&layout, &plan.pages)?;
             service::lock(&text.cache).apply(&tables.changes(), Some(&memory.stream))?;
             memory.stream.synchronize()?;
 
@@ -1022,6 +1023,7 @@ impl Session {
         ipc: &mut UnixStream,
     ) -> std::result::Result<VerifyOutcome, Failure> {
         self.discard_staged();
+        let (stated, serving) = (&judged(stated), &judged(serving));
         let sources = Arc::new(
             crate::modules::sources(&stated.builtins, stated.package.as_ref(), None)
                 .map_err(|error| Failure::clean(format!("reading the kernel sources: {error}")))?,
@@ -1767,11 +1769,13 @@ impl ProbeSide for RankSide<'_> {
         let mut outputs = read_outputs(&stream, rows, &chosen, &logits)?;
 
         // Where the suite verifies drafts, each step's proposer wrote its slots' drafts after
-        // the token they read next: what the slot's next step reads, a verification included.
+        // the token they read next: what the slot's next step reads, a verification included;
+        // and the slot's length is what its verifications committed.
         if plan.speculates() {
             for &slot in &step.columns.slots {
                 let slot = u32::try_from(slot).context("a probe slot past u32")?;
                 outputs.futures.push(self.runner.probe_futures(slot)?);
+                outputs.lengths.push(self.runner.probe_length(slot)?);
             }
         }
         Ok(Some(outputs))
@@ -1885,7 +1889,9 @@ pub(super) fn refreshes_baseline(
             (Some(kept), Some(next)) => {
                 kept.steps.len() != next.steps.len()
                     || kept.steps.iter().zip(&next.steps).any(|(kept, next)| {
-                        kept.chosen != next.chosen || kept.futures != next.futures
+                        kept.chosen != next.chosen
+                            || kept.futures != next.futures
+                            || kept.lengths != next.lengths
                     })
             }
             (None, None) => false,
@@ -1960,6 +1966,7 @@ fn read_outputs(
         chosen,
         logits,
         futures: Vec::new(),
+        lengths: Vec::new(),
     })
 }
 
@@ -2014,6 +2021,23 @@ pub(super) fn changed_paths(serving: &Keys, candidate: &Keys) -> Vec<String> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
+}
+
+/// The graph options the sandbox computes for `options`, a generation's: a synthetic rule's
+/// verifications are judged under the standard rule. The synthetic rule accepts a draft by the
+/// request's draw against a rate, whatever the tokens, so its probe steps would commit drafts the
+/// model did not choose and never reach a partial acceptance the model's choices make; under the
+/// standard rule a greedy verification accepts exactly the drafts the target chooses, which is
+/// the path every standard deployment serves and the one the near-tie judgement reads. The
+/// verification's forward is the same under both rules: only the acceptance kernel's rule
+/// differs. The block rule reads distributions, which shape its verifications, and is kept.
+pub(super) fn judged(options: &GraphOptions) -> GraphOptions {
+    let mut judged = options.clone();
+    if judged.rejection_sample_method == proto::config::RejectionSampleMethod::Synthetic {
+        judged.rejection_sample_method = proto::config::RejectionSampleMethod::Standard;
+        judged.synthetic_acceptance_length = None;
+    }
+    judged
 }
 
 /// Whether `stated` opens the same model target options as `serving` (draft count, acceptance

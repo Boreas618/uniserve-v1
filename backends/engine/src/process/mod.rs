@@ -4497,6 +4497,7 @@ fn verify(
         rows = metrics.rows,
         flips = metrics.flips,
         draft_mismatches = metrics.draft_mismatches,
+        diverged_rows = metrics.diverged_rows,
         worst_step,
         step_difference,
         operator_calls = operator.map(|check| check.calls),
