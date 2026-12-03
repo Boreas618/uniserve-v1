@@ -19,10 +19,12 @@
 //!   same connection: the daemon's next image reports the rest of it.
 //!
 //! A daemon that executes its next image runs it as `serve --exec FD` (`daemon::exec`), which
-//! goes on with the deployment the handoff at that descriptor states.
+//! goes on with the deployment the handoff at that descriptor states. One that executes an image
+//! it replaced again first runs it as `serve --read-handoff`, which reads the handoff from its
+//! standard input and states whether it would go on with it.
 
 use std::future::Future;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
@@ -37,6 +39,14 @@ use service::logging;
 
 /// Runs the `serve` command with `args`, logging under `log`.
 pub(crate) fn run(args: ServeArgs, log: &LogLevels) -> Result<ExitCode> {
+    if args.read_handoff {
+        let mut encoded = Vec::new();
+        std::io::stdin()
+            .read_to_end(&mut encoded)
+            .context("reading the handoff from the standard input")?;
+        daemon::exec::read(&encoded)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if let Some(descriptor) = args.exec {
         return run_daemon(log, |shutdown| daemon::exec::resume(descriptor, shutdown));
     }

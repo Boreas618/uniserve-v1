@@ -37,6 +37,45 @@ use super::handover::{HandoverJob, adopted_epoch, resolved_adopted_processes};
 /// The option of `evoserve serve` that names the handoff's descriptor in the next image.
 pub const OPTION: &str = "exec";
 
+/// The option of `evoserve serve` under which an image reads a handoff from its standard input
+/// as the next image would and exits, successfully when it would go on with it ([`reads`]):
+/// how an exec learns that an image it may not be newer than reads what it writes
+/// ([`Reading::Confirmed`]).
+pub const READ_OPTION: &str = "read-handoff";
+
+/// How long an image may take to state whether it reads a handoff ([`confirm`]): reading one
+/// decodes it and parses the configurations it names, which takes milliseconds.
+const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The image an exec executes.
+pub(crate) struct Target {
+    /// The image's executable.
+    pub(crate) image: OwnedFd,
+    /// The sysroot the image's environment states ([`environment`]); `None` keeps this image's.
+    pub(crate) sysroot: Option<Named>,
+    /// How the exec learns that the image reads the handoff.
+    pub(crate) reading: Reading,
+}
+
+/// How an exec learns that the image it executes reads the handoff it writes.
+///
+/// An image that cannot read a handoff it is executed with ends, and the deployment with it,
+/// unless it refuses the handoff and executes the image that wrote it again ([`resume_handoff`]).
+/// An image newer than the writer does that; an image older than the refusal does not, and
+/// may not know every field the writer states (a configuration option the writer added).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// The image is executed at once: the next image of a change, which is newer than this one
+    /// and refuses a handoff it cannot read.
+    Refused,
+    /// The image is first asked to read a copy of the handoff in a child process
+    /// ([`confirm`]), and executed only once it states that it reads it: an image this one
+    /// replaced, executed again on a rollback, which may be older than the refusal. An image
+    /// that does not state it (it refuses the handoff, cannot read it, or predates
+    /// [`READ_OPTION`]) is not executed, and this image goes on serving.
+    Confirmed,
+}
+
 /// Magic prefix distinguishing a member-daemon handoff payload from a leader msgpack `Handoff`.
 /// Msgpack structs always begin with a map/array tag (`0x80..`), never ASCII `'E'` (`0x45`), so
 /// leader handoffs remain byte-for-byte compatible with earlier daemon images.
@@ -463,7 +502,7 @@ fn take(taken: &mut [Option<OwnedFd>], index: usize) -> anyhow::Result<OwnedFd> 
         .with_context(|| format!("the handoff lacks its descriptor {index}"))
 }
 
-/// Executes `image` in place with the deployment captured in `ctx`.
+/// Executes `target`'s image in place with the deployment captured in `ctx`.
 ///
 /// Everything the exec hands over is given back to this image when the exec does not replace
 /// it, in the reverse order it was taken: the engines' control connections and the daemon's
@@ -472,18 +511,24 @@ fn take(taken: &mut [Option<OwnedFd>], index: usize) -> anyhow::Result<OwnedFd> 
 /// the leader's admissions; so a failed exec leaves every engine supervised and every client
 /// served.
 ///
-/// `sysroot` states the sysroot the next image serves with, as its environment's
+/// The target's `sysroot` states the sysroot the next image serves with, as its environment's
 /// `EVOSERVE_SYSROOT` names it ([`Named`]): the command's for a submission, the image's own for an
-/// exec of an image again; `None` keeps this image's environment.
+/// exec of an image again; `None` keeps this image's environment. An image its `reading` asks to
+/// confirm that it reads the handoff and that does not is not executed ([`Reading::Confirmed`]):
+/// this image executes itself again with the handoff, refused, and goes on serving.
 pub(crate) async fn exec(
     ctx: ExecContext,
     config: Option<Config>,
     next: Next,
-    image: OwnedFd,
-    sysroot: Option<Named>,
+    target: Target,
     previous: Option<(OwnedFd, Option<Named>)>,
     commanded: Option<OwnedFd>,
 ) -> anyhow::Result<std::convert::Infallible> {
+    let Target {
+        image,
+        sysroot,
+        reading,
+    } = target;
     let (then, submitted) = match next {
         Next::Serve => (None, None),
         Next::Converge(change) => (Some(change), None),
@@ -658,7 +703,13 @@ pub(crate) async fn exec(
             client.attach(&handoff.requests.value);
         }
     }
-    let error = execute(&mut handoff, &descriptors, &image, sysroot.as_ref());
+    let error = execute(
+        &mut handoff,
+        &descriptors,
+        &image,
+        reading,
+        sysroot.as_ref(),
+    );
 
     // The exec did not replace this image: it goes on with what it handed over.
     take_back(&daemon, &serving, handoff, &mut descriptors, controlled);
@@ -789,12 +840,14 @@ fn give_back_controls(
 }
 
 /// Executes `image` with `handoff` in an environment that states `sysroot` ([`environment`]),
-/// then this daemon's own image in its own environment when `image` cannot be executed, with the
-/// refusal stated; returns why neither replaced the process.
+/// once it confirmed it reads the handoff when `reading` asks it to; then this daemon's own image
+/// in its own environment when `image` was not executed, with the refusal stated, so the image
+/// that wrote the handoff goes on with it; returns why neither replaced the process.
 fn execute(
     handoff: &mut Handoff,
     descriptors: &Descriptors,
     image: &OwnedFd,
+    reading: Reading,
     sysroot: Option<&Named>,
 ) -> anyhow::Error {
     handoff.descriptors = descriptors
@@ -802,7 +855,15 @@ fn execute(
         .iter()
         .map(|descriptor| descriptor.as_ref().map_or(-1, AsRawFd::as_raw_fd))
         .collect();
-    let error = match exec_with(handoff, descriptors, image, sysroot) {
+    let executed = service::msgpack::encode(&*handoff)
+        .context("encoding the handoff")
+        .and_then(|encoded| {
+            if reading == Reading::Confirmed {
+                confirm(&encoded, image, sysroot)?;
+            }
+            exec_bytes(&encoded, descriptors, image, sysroot)
+        });
+    let error = match executed {
         Ok(never) => match never {},
         Err(error) => error,
     };
@@ -832,6 +893,7 @@ pub(crate) fn exec_member(
     ctx: MemberExecContext,
     exec_id: u64,
     image: OwnedFd,
+    reading: Reading,
     sysroot: Option<Named>,
     previous: Option<(OwnedFd, Option<Named>)>,
 ) -> Result<std::convert::Infallible, Box<MemberExecFailure>> {
@@ -918,7 +980,13 @@ pub(crate) fn exec_member(
         sysroot: previous_sysroot,
         descriptors: Vec::new(),
     };
-    let error = execute_member(&mut handoff, &descriptors, &image, sysroot.as_ref());
+    let error = execute_member(
+        &mut handoff,
+        &descriptors,
+        &image,
+        reading,
+        sysroot.as_ref(),
+    );
     // Both target exec and self-fallback failed: restore the member service in-process if possible.
     let service_fds: Option<Vec<OwnedFd>> = handoff
         .service_descriptors
@@ -942,10 +1010,12 @@ pub(crate) fn exec_member(
     }
 }
 
+/// As [`execute`], for a member's handoff.
 fn execute_member(
     handoff: &mut MemberHandoff,
     descriptors: &Descriptors,
     image: &OwnedFd,
+    reading: Reading,
     sysroot: Option<&Named>,
 ) -> anyhow::Error {
     handoff.descriptors = descriptors
@@ -953,7 +1023,13 @@ fn execute_member(
         .iter()
         .map(|descriptor| descriptor.as_ref().map_or(-1, AsRawFd::as_raw_fd))
         .collect();
-    let error = match exec_member_with(handoff, descriptors, image, sysroot) {
+    let executed = encode_member(handoff).and_then(|encoded| {
+        if reading == Reading::Confirmed {
+            confirm(&encoded, image, sysroot)?;
+        }
+        exec_bytes(&encoded, descriptors, image, sysroot)
+    });
+    let error = match executed {
         Ok(never) => match never {},
         Err(error) => error,
     };
@@ -975,11 +1051,16 @@ fn exec_member_with(
     image: &OwnedFd,
     sysroot: Option<&Named>,
 ) -> anyhow::Result<std::convert::Infallible> {
+    exec_bytes(&encode_member(handoff)?, descriptors, image, sysroot)
+}
+
+/// The bytes of a member's handoff: [`MEMBER_HANDOFF_MAGIC`], then the handoff.
+fn encode_member(handoff: &MemberHandoff) -> anyhow::Result<Vec<u8>> {
     let payload = service::msgpack::encode(handoff).context("encoding the member handoff")?;
     let mut encoded = Vec::with_capacity(MEMBER_HANDOFF_MAGIC.len() + payload.len());
     encoded.extend_from_slice(MEMBER_HANDOFF_MAGIC);
     encoded.extend_from_slice(&payload);
-    exec_bytes(&encoded, descriptors, image, sysroot)
+    Ok(encoded)
 }
 
 fn exec_with(
@@ -1045,6 +1126,88 @@ fn exec_bytes(
     // returns only on failure.
     unsafe { libc::fexecve(image.as_raw_fd(), argv.as_ptr(), envp.as_ptr()) };
     Err(std::io::Error::last_os_error()).context("fexecve")
+}
+
+/// Asks `image`, run as a child process in an environment that states `sysroot`
+/// ([`environment`]), to read `encoded` as the next image would ([`READ_OPTION`]); returns why it
+/// does not state that it reads it: the child refuses the handoff, cannot read it, does not know
+/// the option (an image older than it), cannot be run, or runs past [`CONFIRM_TIMEOUT`].
+///
+/// The child takes nothing over: it reads the handoff from its standard input, and none of the
+/// descriptors the handoff names is passed to it.
+fn confirm(encoded: &[u8], image: &OwnedFd, sysroot: Option<&Named>) -> anyhow::Result<()> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::process::CommandExt as _;
+
+    // The image is run by its descriptor, which names the executable it was opened at even when
+    // that path now holds another build. The kernel resolves the path before the exec closes
+    // the descriptor in the child.
+    let program = format!("/proc/self/fd/{}", image.as_raw_fd());
+    let name = std::env::args_os()
+        .next()
+        .unwrap_or_else(|| "evoserve".into());
+    let variables = environment(std::env::vars_os(), sysroot);
+    let variables = variables.iter().filter_map(|pair| {
+        let bytes = pair.as_bytes();
+        let at = bytes.iter().position(|&byte| byte == b'=')?;
+        Some((
+            std::ffi::OsStr::from_bytes(&bytes[..at]),
+            std::ffi::OsStr::from_bytes(&bytes[at + 1..]),
+        ))
+    });
+    let mut child = std::process::Command::new(&program)
+        .arg0(name)
+        .args(["serve", &format!("--{READ_OPTION}")])
+        .env_clear()
+        .envs(variables)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("running the image to read the handoff")?;
+
+    // The handoff is written and the child's error read on threads of their own, so a child
+    // that stops reading (one that exits on an option it does not know) or writes a long error
+    // blocks neither. A write the child does not read fails, which its status then explains.
+    let mut input = child.stdin.take().context("the child's standard input")?;
+    let handoff = encoded.to_vec();
+    let writer = std::thread::spawn(move || input.write_all(&handoff));
+    let mut output = child.stderr.take().context("the child's standard error")?;
+    let reader = std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let _ = output.read_to_end(&mut said);
+        said
+    });
+
+    let deadline = std::time::Instant::now() + CONFIRM_TIMEOUT;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .context("waiting for the image to read the handoff")?
+        {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let _ = writer.join();
+    let said = reader.join().unwrap_or_default();
+    let said = String::from_utf8_lossy(&said);
+    let said = said.trim();
+    match status {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => {
+            anyhow::bail!("the image does not state that it reads the handoff ({status}): {said}")
+        }
+        None => anyhow::bail!(
+            "the image did not state whether it reads the handoff within {CONFIRM_TIMEOUT:?}: \
+             {said}"
+        ),
+    }
 }
 
 /// The environment the next image runs in, each variable as `NAME=value`: this image's
@@ -1417,6 +1580,25 @@ fn bind_network(
         )
     })?;
     Ok(Some(bound))
+}
+
+/// Reads the handoff `encoded` (a leader's or a member's) as an image executed with it would
+/// before taking anything over, and returns why this image would refuse it: it cannot read it
+/// whole, or does not accept it. What the exec passes beside the handoff (its descriptors, the
+/// addresses its listeners bind) is not read.
+///
+/// # Errors
+///
+/// Why this image would refuse the handoff.
+pub(crate) fn reads(encoded: &[u8]) -> anyhow::Result<()> {
+    if let Some(payload) = encoded.strip_prefix(MEMBER_HANDOFF_MAGIC) {
+        let handoff: MemberHandoff = service::msgpack::decode_lenient(payload)
+            .context("decoding the member handoff")?;
+        return accepts_member(&handoff);
+    }
+    let handoff: Handoff =
+        service::msgpack::decode_lenient(encoded).context("decoding the handoff")?;
+    accepts(&handoff)
 }
 
 fn accepts(handoff: &Handoff) -> anyhow::Result<()> {

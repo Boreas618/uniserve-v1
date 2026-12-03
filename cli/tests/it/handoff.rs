@@ -53,3 +53,39 @@ fn a_handoff_the_next_image_cannot_read_is_handed_back_to_the_previous_image() {
     assert!(refused < handed_back, "{log}");
     assert!(!ended.status.success());
 }
+
+/// An image asked to read a handoff (`serve --read-handoff`, which an image asks an image it
+/// replaced before executing it again on a rollback) reads it from its standard input and states
+/// whether it goes on with it by its exit status: a handoff it cannot read whole it refuses, saying
+/// why, and it takes nothing over.
+#[test]
+fn an_image_asked_to_read_a_handoff_it_cannot_read_states_that_it_refuses_it() {
+    let runtime = tempfile::tempdir().unwrap();
+    let written = serde_json::json!({
+        "format": 2,
+        "replicas": "no list of replicas",
+        "descriptors": [],
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_evoserve"))
+        .args(["serve", "--read-handoff"])
+        .env("XDG_RUNTIME_DIR", runtime.path())
+        .env("XDG_STATE_HOME", runtime.path())
+        .env("CUDA_VISIBLE_DEVICES", "")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&service::msgpack::encode(&written).unwrap())
+        .unwrap();
+    let ended = child.wait_with_output().unwrap();
+
+    let said = String::from_utf8_lossy(&ended.stderr);
+    assert!(!ended.status.success(), "{said}");
+    assert!(said.contains("decoding the handoff"), "{said}");
+}
