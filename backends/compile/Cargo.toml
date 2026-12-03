@@ -19,7 +19,7 @@ getrandom.workspace = true
 # The ignore files that leave files out of a package's source (`package`).
 ignore.workspace = true
 # Toolchain children (`child`): the reaper's fork, Landlock, resource limits, and O_NOFOLLOW
-# workspace enforcement (J1).
+# workspace enforcement (toolchain confinement).
 libc.workspace = true
 # The deployment's options of the cache, its roots and its jobs' bounds
 # (`proto::config::CompileConfig`, `compile_config`).

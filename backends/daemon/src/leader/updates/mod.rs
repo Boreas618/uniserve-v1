@@ -1205,8 +1205,9 @@ impl Leader {
         record.generation = None;
 
         // If the target raises `mem_fraction_static` above a moved serving replica's current limit,
-        // raise the serving replica's quota limit first so the Storage Server's S1 min-across-epochs
-        // limit does not trap the starting target epoch under the predecessor's lower fraction.
+        // raise the serving replica's quota limit first so the Storage Server's quota bound
+        // (`QuotaBound`), whose limit is the minimum across epochs, does not trap the
+        // starting target epoch under the predecessor's lower fraction.
         let mut raised_fractions = Vec::new();
         for &index in &moved {
             let Some(replica) = replicas.get(index) else {

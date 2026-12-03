@@ -83,7 +83,7 @@
 //! process, and every task it held fails once that process has exited,
 //! since it may copy until then: a task's end is produced only after the
 //! task stopped touching its regions (`tools/verification/device-storage`,
-//! S4). The update a task served then aborts, and the next Transfer Server
+//! `TaskEnd`). The update a task served then aborts, and the next Transfer Server
 //! maps the allocations of new tasks again. An exposure waiting for it is
 //! refused, its live exposures end with the process, and the next Transfer
 //! Server's agent registers ranges afresh when a peer asks again. While none is

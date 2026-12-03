@@ -3,7 +3,8 @@
 //! Each compilation is a process of its own, the compile environment's interpreter running the
 //! compile driver ([`crate::Environment::compile`]) in a workspace that holds the source's files,
 //! so a compiler's crash, its memory and its time are never the serving engine's. The jobs of a
-//! host are bounded under backend assumption J1:
+//! host are bounded under the toolchain confinement assumption (a toolchain child ends within its
+//! time and memory limits and writes files only in its working directories):
 //!
 //! - **in parallelism**: a job runs only while it holds one of the host's `max_jobs` slots, a
 //!   lock file of the host's job directory (`flock`), so every process of the host that compiles
@@ -54,7 +55,7 @@ use crate::{Error, Result};
 /// How long a job waits on the slot gate before re-probing cross-process locks or host memory.
 const WAIT: Duration = Duration::from_millis(200);
 
-/// The wall-clock limit of every compile job (J1).
+/// The wall-clock limit of every compile job (toolchain confinement).
 pub const JOB_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The most times one request's job runs: once, and once more after each provisioning of the
@@ -140,7 +141,8 @@ const fn peak(peak_memory: &PeakMemory, kind: Kind) -> u64 {
 }
 
 /// Validates that `relative` stays strictly inside `workspace` without absolute paths, parent
-/// directory traversal (`..`), NUL bytes, or symlinks along any prefix or target component (J1).
+/// directory traversal (`..`), NUL bytes, or symlinks along any prefix or target component
+/// (toolchain confinement).
 ///
 /// Returns the validated destination path inside `workspace`.
 ///
@@ -222,7 +224,7 @@ pub fn validate_workspace_path(workspace: &Path, relative: &str) -> Result<PathB
     Ok(canonical_workspace.join(clean))
 }
 
-/// Writes `files` into `workspace` while enforcing J1 workspace confinement on every path and
+/// Writes `files` into `workspace` while confining every path to the workspace and
 /// opening each target file with `O_NOFOLLOW`.
 fn write_workspace_files<S: AsRef<str>>(workspace: &Path, files: &[SourceFile<S>]) -> Result<()> {
     std::fs::create_dir_all(workspace).map_err(|error| Error::io(workspace, error))?;
@@ -368,7 +370,7 @@ pub struct Jobs {
     host_reserve: u64,
     /// The memory one job of each toolchain reserves (and the per-job RSS ceiling).
     peak_memory: PeakMemory,
-    /// Wall-clock deadline enforced on each compile subprocess (J1).
+    /// Wall-clock deadline enforced on each compile subprocess (toolchain confinement).
 
     /// The host's directory of job slots, on a file system of this host alone: every process of
     /// the host that compiles shares the slots it holds.
@@ -600,9 +602,9 @@ impl Jobs {
         published
     }
 
-    /// Runs one compile job: the source's files written strictly inside `workspace`, the driver
-    /// run there as a toolchain child (J1) with the request on its standard input and its output
-    /// in the log, recording each pinned file the cache lacks in `misses`.
+    /// Runs one compile job: the source's files written strictly inside `workspace`, the driver run
+    /// there as a toolchain child (toolchain confinement) with the request on its standard input
+    /// and its output in the log, recording each pinned file the cache lacks in `misses`.
     fn run(
         &self,
         environment: &Environment,
@@ -930,10 +932,10 @@ mod tests {
         assert_eq!(observed, 2048);
     }
 
-    /// J1: paths escaping the workspace (`..`, absolute, NUL, or symlinks) are refused and never
-    /// write outside the workspace.
+    /// Toolchain confinement: paths escaping the workspace (`..`, absolute, NUL, or symlinks) are
+    /// refused and never write outside the workspace.
     #[test]
-    fn j1_escaping_workspace_paths_are_rejected() {
+    fn escaping_workspace_paths_are_rejected() {
         let parent = tempfile::tempdir().unwrap();
         let workspace = parent.path().join("work");
         let outside = parent.path().join("outside");
