@@ -22,6 +22,7 @@ members = [
     # Cross-layer SDK & wire contracts
     "sdk/evoserve",
     "sdk/evoserve/macros",
+    "sdk/evoserve/identity",
     "sdk/proto",
     "sdk/proto/derive",
     "sdk/service",
@@ -121,6 +122,7 @@ evoserve-core = { path = "core" }
 # ---- Cross-layer SDK ----
 evoserve = { path = "sdk/evoserve" }
 evoserve-macros = { path = "sdk/evoserve/macros" }
+evoserve-identity = { path = "sdk/evoserve/identity" }
 proto = { path = "sdk/proto" }
 proto-derive = { path = "sdk/proto/derive" }
 service = { path = "sdk/service" }
@@ -342,7 +344,7 @@ disallowed-types = [
 ledger = ["evoserve-core"]
 # The interface packages are written against and the wire formats between processes, with their
 # derive macros.
-interface = ["evoserve", "evoserve-macros", "proto", "proto-derive"]
+interface = ["evoserve", "evoserve-macros", "evoserve-identity", "proto", "proto-derive"]
 # The crates whose job is performing outputs: the device boundary (`platform`), the module runtime
 # (`registry`), the Storage Server and its client's transfers (`storage-server`, `storage`), the
 # descriptors, sockets, signals, memory files and mappings every process uses (`service`), and

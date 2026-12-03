@@ -4,7 +4,7 @@
 
 The `evoserve-eval` measurement tool (Apache-2.0), built from the source release.
 
-318 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 247 linked, 71 used only by the build.
+319 crates for `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`: 247 linked, 72 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -69,6 +69,7 @@ The `evoserve-eval` measurement tool (Apache-2.0), built from the source release
 | eval | 2.0.0 | Apache-2.0 | workspace: tools/eval | linked |  |
 | evoserve | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve | linked |  |
 | evoserve-core | 2.0.0 | Apache-2.0 | workspace: core | linked |  |
+| evoserve-identity | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve/identity | build |  |
 | evoserve-macros | 2.0.0 | Apache-2.0 | workspace: sdk/evoserve/macros | build |  |
 | fastrand | 2.4.1 | Apache-2.0 OR MIT | crates.io | linked |  |
 | fdeflate | 0.3.7 | MIT OR Apache-2.0 | crates.io | linked |  |
