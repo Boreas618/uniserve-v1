@@ -48,7 +48,5 @@ def compile(request):
             signature=SIGNATURE,
             shared=0,
             pdl=True,
-            # The weight, a model parameter no kernel of a step writes.
-            constant=("weight",),
         ),
     )

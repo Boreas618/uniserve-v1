@@ -1,11 +1,14 @@
 """The compile driver's dependency-wait check of programmatic dependent launch.
 
-A cubin module whose kernel launches with programmatic dependent launch is
-also compiled to PTX and refused when the kernel reads step data before its
-``griddepcontrol.wait``, writes global memory before it, or reads step data
-through the read-only path after it (:mod:`evoserve_compile.pdl`). These tests
-compile the built-in kernels' fused rope/KV stage through its build module, as
-a compile job runs it, with the host's CUDA toolkit; no GPU is needed.
+A module whose kernel waits on its predecessors (a cubin module's kernel
+launched with programmatic dependent launch, a native module's kernel stating
+a ``griddepcontrol.wait``) is refused when the kernel reads step data before
+its wait, writes global memory before it, or reads step data through the
+read-only path after it; step data is every pointer the kernel does not
+declare constant with ``EVOSERVE_PDL_CONSTANT`` (:mod:`evoserve_compile.pdl`).
+These tests compile the built-in kernels' fused rope/KV stage through its
+build module, and small native modules through ``cuda.native``, as a compile
+job runs them, with the host's CUDA toolkit; no GPU is needed.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import re
 import shutil
 
 import pytest
+from evoserve_compile import cuda
 from evoserve_compile import request as request_module
 from evoserve_compile import toolchain as toolchain_module
 
@@ -117,3 +121,254 @@ def test_the_stage_reading_only_its_gains_before_the_wait_is_built(
     metadata = json.loads((output / "metadata.json").read_text())
     assert metadata["name"] == kernel
     assert metadata["launch_pdl"] is True
+
+
+#: A native kernel of a structure parameter passed by value: it scales the
+#: step's `input` by the model parameter `weight` into `output`. `{declare}`,
+#: `{early}` and `{late}` are its declarations, what it reads before its wait
+#: and how it reads `input` after it.
+NATIVE = """
+#include <cstdint>
+
+#include "evoserve_pdl.h"
+
+struct Scale {{
+  const float* weight;
+  const float* input;
+  float* output;
+}};
+
+__device__ __noinline__ float coherent(const float* values, int index) {{
+  return values[index];
+}}
+
+__device__ __noinline__ float read_only(const float* values, int index) {{
+  return __ldg(values + index);
+}}
+
+extern "C" __global__ void scale(const __grid_constant__ Scale p) {{
+  {declare}
+  const int index = threadIdx.x;
+  float gain = p.weight[index];
+  {early}
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  p.output[index] = gain * {late};
+}}
+"""
+
+
+def compile_native(
+    directory: pathlib.Path, template: str = NATIVE, **parts: str
+) -> pathlib.Path:
+    """Compile the native kernels of ``template`` (:data:`NATIVE`) with
+    ``parts`` into a module, as a compile job compiles a package's unit; the
+    module's directory.
+    """  # noqa: D205
+    package = directory / "package"
+    package.mkdir()
+    source = package / "scale.cu"
+    source.write_text(template.format(**parts))
+
+    output = directory / "module"
+    output.mkdir()
+    request = request_module.Request(
+        kind="cuda",
+        key="scale",
+        module="build",
+        kernel=None,
+        fields={},
+        package=package,
+        output=output,
+        target=TARGET,
+        jobs=2,
+        cache=directory / "pins",
+        misses=directory / "misses",
+        toolchain=TOOLCHAIN,
+    )
+    cuda.native(request, [cuda.Unit(source=source, standard="c++17")])
+    return output
+
+
+@pytest.mark.parametrize(
+    "late",
+    ["p.input[index]", "coherent(p.input, index)"],
+)
+def test_a_native_kernel_declaring_its_weight_is_built(tmp_path, late):
+    output = compile_native(
+        tmp_path,
+        declare="EVOSERVE_PDL_CONSTANT(p, weight);",
+        early="",
+        late=late,
+    )
+
+    assert (output / cuda.MODULE_SO).exists()
+
+
+@pytest.mark.parametrize(
+    ("declare", "early", "late", "rule", "slot"),
+    [
+        # The weight, read before the wait, undeclared: field 0 of `p`.
+        (
+            "",
+            "",
+            "p.input[index]",
+            "reads step data before griddepcontrol.wait",
+            "p+0",
+        ),
+        # The step's input, read before the wait: field 8 of `p`.
+        (
+            "EVOSERVE_PDL_CONSTANT(p, weight);",
+            "gain += p.input[index];",
+            "p.input[index]",
+            "reads step data before griddepcontrol.wait",
+            "p+8",
+        ),
+        # The step's input, read through the read-only path after the wait.
+        (
+            "EVOSERVE_PDL_CONSTANT(p, weight);",
+            "",
+            "__ldg(p.input + index)",
+            "reads step data through the non-coherent read-only path",
+            "p+8",
+        ),
+        # The same, in a function the kernel calls after the wait, whose
+        # first parameter (#0) receives the field.
+        (
+            "EVOSERVE_PDL_CONSTANT(p, weight);",
+            "",
+            "read_only(p.input, index)",
+            "reads step data through the non-coherent read-only path, in "
+            "_Z9read_onlyPKfi",
+            "#0",
+        ),
+        # A declaration of the structure itself, which is no pointer.
+        (
+            "EVOSERVE_PDL_CONSTANT(p, weight); EVOSERVE_PDL_CONSTANT(p);",
+            "",
+            "p.input[index]",
+            "declares constant what is no pointer parameter",
+            "",
+        ),
+    ],
+)
+def test_a_native_kernel_breaking_the_contract_is_refused(
+    tmp_path, declare, early, late, rule, slot
+):
+    with pytest.raises(SystemExit) as refusal:
+        compile_native(tmp_path, declare=declare, early=early, late=late)
+
+    message = str(refusal.value)
+    assert message.startswith("scale breaks the dependency-wait contract")
+    assert rule in message, message
+    assert slot in message, message
+    assert not (tmp_path / "module" / cuda.MODULE_SO).exists()
+
+
+#: Two native kernels launched back to back: `produce` copies the step's
+#: `input` into `middle`, and `consume` adds `middle` to `record`, which a
+#: launch before `produce` wrote. `consume` reads `record` before its wait
+#: (and through the read-only path), naming `{predecessor}` as the kernel
+#: launched directly before it; `produce` states `{trigger}`, waits as
+#: `{wait}` and releases its dependents at `{before}` or `{after}` its wait.
+CHAIN = """
+#include "evoserve_pdl.h"
+
+extern "C" __global__ void produce(const float* input, float* middle) {{
+  {trigger}
+  {before}
+  {wait}
+  {after}
+  middle[threadIdx.x] = input[threadIdx.x];
+}}
+
+extern "C" __global__ void consume(
+    const float* __restrict__ record, const float* middle, float* output) {{
+  EVOSERVE_PDL_UPSTREAM({predecessor}, record);
+  const float first = __ldg(record + threadIdx.x);
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  output[threadIdx.x] = first + middle[threadIdx.x];
+}}
+"""
+
+WAIT = 'asm volatile("griddepcontrol.wait;" ::: "memory");'
+RELEASE = 'asm volatile("griddepcontrol.launch_dependents;" ::: "memory");'
+
+
+def test_a_read_ordered_by_a_predecessor_releasing_after_its_wait_is_built(
+    tmp_path,
+):
+    output = compile_native(
+        tmp_path,
+        CHAIN,
+        trigger="EVOSERVE_PDL_TRIGGER_AFTER_WAIT();",
+        before="",
+        wait=WAIT,
+        after=RELEASE,
+        predecessor="produce",
+    )
+
+    assert (output / cuda.MODULE_SO).exists()
+
+
+@pytest.mark.parametrize(
+    ("trigger", "before", "wait", "after", "predecessor", "rule"),
+    [
+        # The predecessor releases before its wait.
+        (
+            "EVOSERVE_PDL_TRIGGER_AFTER_WAIT();",
+            RELEASE,
+            WAIT,
+            "",
+            "produce",
+            "releases its dependents on a path that has not passed "
+            "griddepcontrol.wait",
+        ),
+        # The predecessor waits on one path only, and releases after it.
+        (
+            "EVOSERVE_PDL_TRIGGER_AFTER_WAIT();",
+            "",
+            f"if (threadIdx.x == 0) {{ {WAIT} }}",
+            RELEASE,
+            "produce",
+            "griddepcontrol.wait",
+        ),
+        # The predecessor does not state that it releases after its wait.
+        (
+            "",
+            "",
+            WAIT,
+            RELEASE,
+            "produce",
+            "consume reads before its wait what it states its predecessor "
+            "produce ordered, but build defines no produce whose release "
+            "after its wait the check verified",
+        ),
+        # The named predecessor is not a kernel of the module.
+        (
+            "EVOSERVE_PDL_TRIGGER_AFTER_WAIT();",
+            "",
+            WAIT,
+            RELEASE,
+            "route",
+            "build defines no route",
+        ),
+    ],
+)
+def test_a_read_the_predecessor_does_not_order_is_refused(
+    tmp_path, trigger, before, wait, after, predecessor, rule
+):
+    with pytest.raises(SystemExit) as refusal:
+        compile_native(
+            tmp_path,
+            CHAIN,
+            trigger=trigger,
+            before=before,
+            wait=wait,
+            after=after,
+            predecessor=predecessor,
+        )
+
+    message = str(refusal.value)
+    assert "dependency-wait contract" in message, message
+    assert rule in message, message
+    assert not (tmp_path / "module" / cuda.MODULE_SO).exists()

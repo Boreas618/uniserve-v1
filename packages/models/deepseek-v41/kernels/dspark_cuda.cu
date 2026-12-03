@@ -13,6 +13,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "evoserve_pdl.h"
 
 #ifndef EVOSERVE_SWIZZLE_SCALES
 #define EVOSERVE_SWIZZLE_SCALES 0
@@ -444,6 +445,9 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_sm10
     int64_t page_stride,
     int64_t stage_off,
     float eps) {
+  // The RMSNorm gains and RoPE inverse frequencies, model parameters no kernel of a step writes.
+  EVOSERVE_PDL_CONSTANT(kv_norm_ptr);
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
   const int64_t tok = blockIdx.x;
   const int tid = threadIdx.x;  // 0..63
   const int warp = tid >> 5;    // 0..1
@@ -716,6 +720,11 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_
     int64_t page_stride,
     int64_t stage_stride,
     float eps) {
+  // The RMSNorm gains and RoPE inverse frequencies, model parameters no kernel of a step writes.
+  EVOSERVE_PDL_CONSTANT(kv_norm0_ptr);
+  EVOSERVE_PDL_CONSTANT(kv_norm1_ptr);
+  EVOSERVE_PDL_CONSTANT(kv_norm2_ptr);
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
   const int64_t tok = blockIdx.x;
   const int64_t stage = blockIdx.y;
   const int tid = threadIdx.x;  // 0..63

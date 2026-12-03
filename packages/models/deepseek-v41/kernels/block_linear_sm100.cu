@@ -45,6 +45,7 @@
 #include <type_traits>
 
 #include "lamport_rings.cuh"
+#include "evoserve_pdl.h"
 
 typedef struct evoserve_block_linear_call {
   const void* a_ptr;
@@ -1176,6 +1177,12 @@ block_linear_mxfp8_small_kernel(
     int64_t groups,
     int64_t splits,
     int64_t chunk_k) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(rows);
+  EVOSERVE_PDL_CONSTANT(depth);
+  EVOSERVE_PDL_CONSTANT(chunk_k);
   block_linear_tcgen05_body<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES>(
       &w_tmap, nullptr, a_ptr, a_sc_ptr, w_sc_ptr, out_ptr, part_ptr, out_codes_ptr,
       out_scales_ptr, rows, width, depth, a_pitch, s_pitch, out_pitch, groups, splits, chunk_k);
@@ -1201,6 +1208,12 @@ block_linear_mxfp8_tma_kernel(
     int64_t groups,
     int64_t splits,
     int64_t chunk_k) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(rows);
+  EVOSERVE_PDL_CONSTANT(depth);
+  EVOSERVE_PDL_CONSTANT(chunk_k);
   block_linear_tcgen05_body<BM, SPLIT_K, QUANT_OUT, SWIZZLE_SCALES, SWIZZLED_A_SC>(
       &w_tmap, &a_tmap, nullptr, a_sc_ptr, w_sc_ptr, out_ptr, part_ptr, out_codes_ptr,
       out_scales_ptr, rows, width, depth, a_pitch, s_pitch, out_pitch, groups, splits, chunk_k);
@@ -1227,6 +1240,11 @@ block_linear_mxfp8_tma_publish_kernel(
     int64_t out_pitch,
     int64_t rank,
     int64_t ranks) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(rows);
+  EVOSERVE_PDL_CONSTANT(depth);
   block_linear_tcgen05_body<BM, false, false, false, true, true>(
       &w_tmap, &a_tmap, nullptr, a_sc_ptr, w_sc_ptr, out_ptr, nullptr, nullptr, nullptr, rows,
       width, depth, a_pitch, s_pitch, out_pitch, 1, 1, depth, mc_window_base, local_window_base,
@@ -1254,6 +1272,10 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
         int64_t s_pitch,
         int64_t out_pitch) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(depth);
   static_assert(BM == 32 || BM == 64 || BM == 128,
                 "block_linear_c4_dsmem_kernel supports BM in {32, 64, 128}");
   static constexpr int STAGES = 3;
@@ -2171,6 +2193,10 @@ __global__ void __cluster_dims__(1, 1, 8) __launch_bounds__(224, 1)
         int64_t depth,
         int64_t s_pitch,
         int64_t out_pitch) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(depth);
   block_linear_cluster_dsmem_body<8, BM, false, false>(
       w_tmap, a_tmap, a_sc_ptr, w_sc_ptr, out_ptr, nullptr, nullptr, rows, width, depth, s_pitch,
       out_pitch, 1);
@@ -2474,6 +2500,12 @@ mxfp8_warp_splitk_sm100(
     int64_t rank,
     int64_t ranks) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_ptr);
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
+  EVOSERVE_PDL_CONSTANT(depth);
   static_assert(OUTPUT_TILE == 16 || OUTPUT_TILE == 32, "OUTPUT_TILE must be 16 or 32");
   static_assert(TOKEN_TILE == 8 || TOKEN_TILE == 16, "TOKEN_TILE must be 8 or 16");
   static_assert(K_TILE == 256 || K_TILE == 512, "K_TILE must be 256 or 512");

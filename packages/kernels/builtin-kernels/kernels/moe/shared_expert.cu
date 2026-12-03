@@ -28,6 +28,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -78,6 +79,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_b
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
+    // The weight, a model parameter no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(weight);
     constexpr int kMaxSmallTokens = 8;
     extern __shared__ uint8_t smem[];
     __nv_bfloat16* s_h = reinterpret_cast<__nv_bfloat16*>(smem);
@@ -253,6 +256,8 @@ __device__ __forceinline__ void shared_expert_mma_impl(
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
+    // The weight, a model parameter no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(weight);
     constexpr int kBK = 64;
     constexpr int kSmemStride = kBK + 8;  // 72 BF16 = 144 B (16-byte aligned, bank-conflict free)
     constexpr int kThreads = 128;
@@ -626,6 +631,8 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
     int64_t gate_stride,
     int64_t up_stride,
     int64_t router_gate_stride) {
+    // The weight, a model parameter no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(weight);
     static_assert(kBK == 32 || kBK == 64, "kBK must be 32 or 64");
     constexpr int kSmemStride = kBK + 8;
     constexpr int kOutStride = kBN + 4;
@@ -1270,6 +1277,8 @@ __device__ __forceinline__ void combine_normed_impl(
     float eps,
     int32_t rank,
     int32_t ranks) {
+    // The RMSNorm gain, a model parameter no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(norm);
     constexpr int kMaxTop = 32;
     constexpr int kStride = kWarps * 32 * 8;
     const int32_t token = static_cast<int32_t>(blockIdx.x);

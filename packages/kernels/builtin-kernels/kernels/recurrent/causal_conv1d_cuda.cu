@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
+#include "evoserve_pdl.h"
 
 #ifndef EVOSERVE_DTYPE
 #define EVOSERVE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
@@ -144,6 +145,7 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   // row metadata (offsets, queries, lengths, page columns), `x` and the `WINDOW` state pages are
   // produced or updated within the step and become visible only after the wait, and `out` and
   // the state pages may still be in use by a predecessor until then.
+  EVOSERVE_PDL_CONSTANT(weight_ptr);
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif

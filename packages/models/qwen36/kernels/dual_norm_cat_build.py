@@ -43,8 +43,5 @@ def compile(request):
             warps=8,
             signature=signature,
             pdl=True,
-            # The two RMSNorm gains, model parameters no kernel of a step
-            # writes.
-            constant=("left_weight", "right_weight"),
         ),
     )

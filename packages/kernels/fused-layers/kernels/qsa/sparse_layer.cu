@@ -39,6 +39,7 @@
 #include "sparse_layer.h"
 #include "vendor/vllm/topk_histogram_4096.cuh"
 #include "vendor/vllm/topk_histogram_4096_overflow.cuh"
+#include "evoserve_pdl.h"
 
 #include "common.cuh"
 #include "lamport.cuh"

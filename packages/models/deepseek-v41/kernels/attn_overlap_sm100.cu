@@ -29,6 +29,7 @@
 #include <cstdint>
 
 #include "overlap_launch.cuh"
+#include "evoserve_pdl.h"
 
 typedef struct evoserve_attn_overlap_call {
   const void* p0;
@@ -181,6 +182,10 @@ __global__ void __launch_bounds__(256, 4) indexer_weights_proj_sm100(
     int64_t rows,
     int64_t cols,
     int64_t depth) {
+  // Model parameters and the launch scalars that address them, read before the dependency wait:
+  // no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_ptr);
+  EVOSERVE_PDL_CONSTANT(depth);
   constexpr int kWarps = 8;
   const int tid = threadIdx.x;
   const int k_warp = tid >> 5;
@@ -413,6 +418,11 @@ __global__ void __launch_bounds__(256) compress_aux_sm100(
     float factor,
     float low,
     float high) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(norm_ptr);
+  EVOSERVE_PDL_CONSTANT(wk_ptr);
+  EVOSERVE_PDL_CONSTANT(k_norm_ptr);
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
   const int32_t tok_i32 = static_cast<int32_t>(blockIdx.x);
   const int64_t tok = tok_i32;
   const int tid = threadIdx.x;

@@ -41,6 +41,7 @@ constexpr int COMBINE_THREADS = 320;
 template <int G, bool First>
 __global__ void __launch_bounds__(COMBINE_THREADS, 2) k_combine(const __grid_constant__ CombineP p) {
 #if GDN_TARGET
+  EVOSERVE_PDL_CONSTANT(p, normw);  // a weight, read before the wait
   extern __shared__ __align__(128) uint4 xbuf[];
   __shared__ float wsum[COMBINE_THREADS / 32][2];
   const int v = threadIdx.x, lane = v & 31, warp = v >> 5;
@@ -249,6 +250,7 @@ __device__ __forceinline__ int tile_rows(int rows, int tile) { return min(128, r
 
 __global__ void __launch_bounds__(G_THREADS, 1) k_gemm(const __grid_constant__ GemmP p) {
 #if GDN_TARGET
+  EVOSERVE_PDL_CONSTANT(p, A);  // a weight, read before the wait
   extern __shared__ __align__(128) uint8_t sm[];
   uint64_t* full = reinterpret_cast<uint64_t*>(sm);
   uint64_t* empty = full + G_NSLOT;
@@ -747,6 +749,7 @@ constexpr int UP_FR = 5;   // fused: items of the M operand a thread works out (
 template <bool Fuse>
 __device__ __forceinline__ void k_up_body(const UpP& p) {
 #if GDN_TARGET
+  EVOSERVE_PDL_CONSTANT(p, W);  // a weight, read before the wait
   extern __shared__ __align__(128) uint8_t sm[];
   uint64_t* full = reinterpret_cast<uint64_t*>(sm);        // [UP_MAXSLOT]
   uint64_t* empty = full + UP_MAXSLOT;                       // [UP_MAXSLOT]
@@ -1131,6 +1134,7 @@ __device__ __forceinline__ float gdn_reduce_f1(const GdnP& p, int tok, int g, in
 template <bool WriteMatrices>
 __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const __grid_constant__ GdnP p) {
 #if GDN_TARGET
+  EVOSERVE_PDL_CONSTANT(p, gnorm);  // a weight, read before the wait
   extern __shared__ __align__(128) uint8_t gsm[];
   __shared__ uint64_t bar0;   // state (64 KB), conv window (2.3 KB), taps (6 KB)
   uint8_t* sst = gsm;
@@ -1899,6 +1903,7 @@ __device__ __forceinline__ void route_quant_block(const uint4 v0, const uint4 v1
 template <bool FuseSh>
 __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __grid_constant__ RouteP p) {
 #if GDN_TARGET
+  EVOSERVE_PDL_CONSTANT(p, scales);  // a weight, read before the wait
   __shared__ float rbuf[7 * 128];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   trace_start(p.tr);

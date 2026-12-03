@@ -26,6 +26,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include "evoserve_pdl.h"
 
 // Keep static weight loads pinned above `griddepcontrol.wait` (`ACQBULK`): without a
 // never-taken trap depending on the loaded value and a non-null weight pointer, `ptxas` may sink
@@ -193,6 +194,8 @@ __device__ __forceinline__ void routes_up_gate(
     int32_t intermediate,
     int32_t first_expert,
     int32_t held_experts) {
+    // The expert weight stacks, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(up_gate);
     const int32_t route = blockIdx.y;
     const int32_t total_routes = tokens * top;
     if (route >= total_routes) {
@@ -422,7 +425,9 @@ __device__ __forceinline__ void routes_down(
 
     // A dependent launch may start while earlier kernels of the step still run; the wait makes all
     // their writes visible. `gated`, `ids` and `weights` are produced in the step, so every global
-    // read follows it.
+    // read follows it. The expert weight stack `down`, a model parameter no kernel of a step
+    // writes, is the one pointer the kernel may read before the wait.
+    EVOSERVE_PDL_CONSTANT(down);
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -625,6 +630,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) evoserve_routes_down_shared
     int64_t shared_gate_stride,
     int64_t shared_up_stride,
     int64_t router_gate_stride) {
+    // The expert weight stacks, model parameters no kernel of a step writes: read before the wait.
+    EVOSERVE_PDL_CONSTANT(down);
+    EVOSERVE_PDL_CONSTANT(shared_down);
     const int32_t token = blockIdx.y;
     if (token >= tokens) {
         return;
