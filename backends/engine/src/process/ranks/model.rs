@@ -619,13 +619,23 @@ impl ModelRunner {
     ///
     /// A host that states no CPUs the process may run on, when the deployment states no budget.
     pub(crate) fn host_threads(&self) -> Result<NonZeroUsize> {
-        if let Some(threads) = self.engine_config().worker.host_threads {
-            return Ok(threads);
-        }
-        let cpus = std::thread::available_parallelism()
-            .context("reading the CPUs the process may run on for its host work")?;
-        Ok(NonZeroUsize::new(cpus.get() / 2).unwrap_or(NonZeroUsize::MIN))
+        host_threads(self.engine_config().worker.host_threads)
     }
+}
+
+/// The threads of the process's host work: `stated` (`worker_config.host_threads`), or half the
+/// CPUs the process may run on, at least one ([`ModelRunner::host_threads`]).
+///
+/// # Errors
+///
+/// A host that states no CPUs the process may run on, when `stated` is none.
+pub(crate) fn host_threads(stated: Option<NonZeroUsize>) -> Result<NonZeroUsize> {
+    if let Some(threads) = stated {
+        return Ok(threads);
+    }
+    let cpus = std::thread::available_parallelism()
+        .context("reading the CPUs the process may run on for its host work")?;
+    Ok(NonZeroUsize::new(cpus.get() / 2).unwrap_or(NonZeroUsize::MIN))
 }
 
 /// The members of the deployment's worker groups the main process of `launch` holds, in rank
