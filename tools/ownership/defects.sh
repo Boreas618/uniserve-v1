@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Experiment E1 of the ownership design: runs every test of `tests/ownership/` (the compile-fail
-# doctests, their controls and the ledger-refusal tests) and
-# writes `artifacts/ownership/e1/results.json` and `summary.md` from the defects' classification
+# The ownership design's defect experiment: runs every test of `tests/ownership/` (the
+# compile-fail doctests, their controls and the ledger-refusal tests) and writes
+# `artifacts/ownership/defects/results.json` and `summary.md` from the defects' classification
 # (`tests/ownership/defects.toml`) and the tests' outcomes.
 #
 # The run needs no device and builds only the core and the test crate. It exits non-zero when a
@@ -12,7 +12,7 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$root"
 
-out="artifacts/ownership/e1"
+out="artifacts/ownership/defects"
 mkdir -p "$out"
 log="$out/tests.log"
 
@@ -43,7 +43,7 @@ if [[ -n "$(git status --porcelain -- tests/ownership core)" ]]; then
 fi
 
 report=0
-"$python" -I tools/ownership/e1_report.py tests/ownership/defects.toml "$log" "$out" "$commit" || report=$?
+"$python" -I tools/ownership/defects_report.py tests/ownership/defects.toml "$log" "$out" "$commit" || report=$?
 
 if [[ $status -ne 0 && $report -eq 0 ]]; then
   echo "cargo test failed before running every test; see $log" >&2

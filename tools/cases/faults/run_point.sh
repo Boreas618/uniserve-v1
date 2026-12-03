@@ -1,6 +1,6 @@
 #!/bin/bash
 # Runs one point of profiles.toml (protocol.md) from a fresh deployment start into
-# artifacts/ownership/e5/<run>/: the harness bundle (<point>/), the server's log (server-logs/),
+# artifacts/ownership/faults/<run>/: the harness bundle (<point>/), the server's log (server-logs/),
 # harness-<point>.log, samples-<point>.jsonl (the deployment's metrics, its GPUs and its
 # processes once a second), host-start-<point>.txt and host-end-<point>.txt (host load, memory,
 # GPU processes, the commit and the binaries' digests); for a remote point also the second
@@ -12,7 +12,7 @@
 # harness is stopped and the point is invalid. A bundle that exists is never overwritten:
 # earlier evidence is moved out of the canonical path by hand. Whatever the outcome, every
 # process of the point's deployment, on both hosts, is stopped before the script returns. A
-# remote point (`remote-*`) runs replica 1 on a free GPU of the second host (E5_PEER), whose GPU
+# remote point (`remote-*`) runs replica 1 on a free GPU of the second host (FAULTS_PEER), whose GPU
 # lock, `$EVOSERVE_GPU_LOCKS/<host>-<gpu>.lock`, it holds for the whole point. The point holds
 # the host's measurement
 # lock, the file EVOSERVE_MEASURE_LOCK names, for its whole run
@@ -33,12 +33,12 @@ main() {
   # The cases' configuration (../scripts/env.sh); the profile reads these variables.
   source "$REPO/tools/cases/scripts/env.sh"
   export PATH EVOSERVE_CASES_STATE
-  export E5_WORK=${E5_WORK:-$EVOSERVE_CASES_WORK/faults}
-  export E5_PROMPTS=${E5_PROMPTS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
-  export E5_BIN=${E5_BIN:-$EVOSERVE_CASES_WORK/e4e5/release}
+  export FAULTS_WORK=${FAULTS_WORK:-$EVOSERVE_CASES_WORK/faults}
+  export FAULTS_PROMPTS=${FAULTS_PROMPTS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
+  export FAULTS_BIN=${FAULTS_BIN:-$EVOSERVE_CASES_WORK/ownership-binaries/release}
   export MAX_JOBS=8 CARGO_BUILD_JOBS=16
   export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0}
-  out=$EVOSERVE_ARTIFACTS_DIR/ownership/e5/$run
+  out=$EVOSERVE_ARTIFACTS_DIR/ownership/faults/$run
   remote=false
   case $point in remote-*) remote=true ;; esac
 
@@ -47,9 +47,9 @@ main() {
     return 1
   fi
   mkdir -p "$out"
-  if ! echo "4df00392c6b7ca488698f4cb31fb5dce29b948ad4d5cff00893e6a28caca0e83  $E5_PROMPTS" \
+  if ! echo "4df00392c6b7ca488698f4cb31fb5dce29b948ad4d5cff00893e6a28caca0e83  $FAULTS_PROMPTS" \
       | sha256sum -c --quiet; then
-    echo "run_point.sh: $E5_PROMPTS is not the protocol's prompt set" >&2
+    echo "run_point.sh: $FAULTS_PROMPTS is not the protocol's prompt set" >&2
     return 1
   fi
 
@@ -78,20 +78,20 @@ main() {
   fi
 
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  export E5_STATE=$E5_WORK/state/$point-$stamp
-  mkdir -p "$E5_STATE"
+  export FAULTS_STATE=$FAULTS_WORK/state/$point-$stamp
+  mkdir -p "$FAULTS_STATE"
 
   # A remote point's second host: a GPU of it free under its lock, held until the point ends.
   peer_args=()
   if $remote; then
-    export E5_PEER=${E5_PEER:?set E5_PEER to the second host of a remote point}
+    export FAULTS_PEER=${FAULTS_PEER:?set FAULTS_PEER to the second host of a remote point}
     locks=${EVOSERVE_GPU_LOCKS:?set EVOSERVE_GPU_LOCKS to the directory of the GPU locks}
-    export E5_PEER_RUNTIME=/tmp/e5-peer-$stamp
+    export FAULTS_PEER_RUNTIME=/tmp/faults-peer-$stamp
     peer_gpu=
     for gpu in 0 1 2 3; do
-      exec {peer_lock}> "$locks/$E5_PEER-$gpu.lock"
+      exec {peer_lock}> "$locks/$FAULTS_PEER-$gpu.lock"
       if flock -n "$peer_lock"; then
-        if [ -z "$(ssh -o BatchMode=yes "$E5_PEER" nvidia-smi -i "$gpu" \
+        if [ -z "$(ssh -o BatchMode=yes "$FAULTS_PEER" nvidia-smi -i "$gpu" \
             --query-compute-apps=pid --format=csv,noheader < /dev/null)" ]; then
           peer_gpu=$gpu
           break
@@ -101,20 +101,20 @@ main() {
       exec {peer_lock}>&-
     done
     if [ -z "$peer_gpu" ]; then
-      echo "run_point.sh: no GPU of $E5_PEER is free under its lock" >&2
+      echo "run_point.sh: no GPU of $FAULTS_PEER is free under its lock" >&2
       return 1
     fi
-    peer_args=(--peer "$E5_PEER" --peer-gpu 0)
-    peer_env=(env "XDG_RUNTIME_DIR=$E5_PEER_RUNTIME" "XDG_STATE_HOME=$E5_STATE-peer"
+    peer_args=(--peer "$FAULTS_PEER" --peer-gpu 0)
+    peer_env=(env "XDG_RUNTIME_DIR=$FAULTS_PEER_RUNTIME" "XDG_STATE_HOME=$FAULTS_STATE-peer"
       "XDG_CACHE_HOME=$EVOSERVE_CASES_STATE/cache" "CUDA_VISIBLE_DEVICES=$peer_gpu"
       "CUDA_DEVICE_ORDER=PCI_BUS_ID" "HF_HUB_OFFLINE=1" "MAX_JOBS=8" "CARGO_BUILD_JOBS=16"
       "PATH=$PATH")
-    ssh -o BatchMode=yes "$E5_PEER" mkdir -p "$EVOSERVE_CASES_STATE/compile-venv" "$E5_PEER_RUNTIME" \
-      "$E5_STATE-peer" < /dev/null
+    ssh -o BatchMode=yes "$FAULTS_PEER" mkdir -p "$EVOSERVE_CASES_STATE/compile-venv" "$FAULTS_PEER_RUNTIME" \
+      "$FAULTS_STATE-peer" < /dev/null
     # Each host's transfer calibration with NIXL's READs, on the GPU of the deployment there.
-    if ! "$E5_BIN/evoserve" storage-server calibrate --reads \
+    if ! "$FAULTS_BIN/evoserve" storage-server calibrate --reads \
         --output "$EVOSERVE_CASES_STATE/calibration-faults.json" > "$out/calibration-$point.log" 2>&1 \
-      || ! ssh -o BatchMode=yes "$E5_PEER" "${peer_env[@]}" "$E5_BIN/evoserve" storage-server \
+      || ! ssh -o BatchMode=yes "$FAULTS_PEER" "${peer_env[@]}" "$FAULTS_BIN/evoserve" storage-server \
         calibrate --reads --output "$EVOSERVE_CASES_STATE/calibration-faults.json" \
         > "$out/peer-calibration-$point.log" 2>&1 < /dev/null; then
       echo "run_point.sh: a transfer calibration failed: $out/*calibration-$point.log" >&2
@@ -123,14 +123,14 @@ main() {
   fi
 
   # The packages, written again byte for byte.
-  python3 "$HERE/packages.py" "$REPO" "$E5_WORK/packages" "${peer_args[@]}" > /dev/null || return 1
+  python3 "$HERE/packages.py" "$REPO" "$FAULTS_WORK/packages" "${peer_args[@]}" > /dev/null || return 1
 
   host_state() {
     date -u +%FT%TZ
     uname -n
     echo "commit $(git -C "$REPO" rev-parse HEAD) $(git -C "$REPO" status --short | wc -l) modified"
-    sha256sum "$E5_BIN/evoserve" "$E5_BIN/evoserve-eval"
-    echo "GPUs $CUDA_VISIBLE_DEVICES, state $E5_STATE"
+    sha256sum "$FAULTS_BIN/evoserve" "$FAULTS_BIN/evoserve-eval"
+    echo "GPUs $CUDA_VISIBLE_DEVICES, state $FAULTS_STATE"
     uptime
     free -g
     nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
@@ -138,7 +138,7 @@ main() {
     ps -eo pid,etimes,cmd | grep -E 'evoserve|sglang|vllm' | grep -v grep
   }
   peer_state() {
-    ssh -o BatchMode=yes "$E5_PEER" "date -u +%FT%TZ; uname -n; uptime; free -g; \
+    ssh -o BatchMode=yes "$FAULTS_PEER" "date -u +%FT%TZ; uname -n; uptime; free -g; \
       nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv; \
       nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv; \
       ps -eo pid,etimes,cmd | grep -E 'evoserve' | grep -v grep" < /dev/null
@@ -147,12 +147,12 @@ main() {
   $remote && { echo "peer GPU $peer_gpu"; peer_state; } > "$out/peer-start-$point.txt" 2>&1
 
   python3 "$REPO/tools/cases/scripts/sample_deployment.py" "http://127.0.0.1:$port/metrics" \
-    "XDG_STATE_HOME=$E5_STATE" "$out/samples-$point.jsonl" &
+    "XDG_STATE_HOME=$FAULTS_STATE" "$out/samples-$point.jsonl" &
   sampler=$!
 
   cd "$REPO" || return 1
   timeout --signal=TERM --kill-after=120 "$limit" \
-    "$E5_BIN/evoserve-eval" run --config "$HERE/profiles.toml" "$point" \
+    "$FAULTS_BIN/evoserve-eval" run --config "$HERE/profiles.toml" "$point" \
     --output-root "$out" --launch-timeout-s 1800 > "$out/harness-$point.log" 2>&1 &
   harness=$!
 
@@ -165,12 +165,12 @@ main() {
       kill -0 "$harness" 2> /dev/null || break
       sleep 1
     done
-    ssh -o BatchMode=yes "$E5_PEER" "${peer_env[@]}" "$E5_BIN/evoserve" serve \
-      "$E5_WORK/packages/remote/base" > "$out/peer-$point.log" 2>&1 < /dev/null &
+    ssh -o BatchMode=yes "$FAULTS_PEER" "${peer_env[@]}" "$FAULTS_BIN/evoserve" serve \
+      "$FAULTS_WORK/packages/remote/base" > "$out/peer-$point.log" 2>&1 < /dev/null &
     peer=$!
-    ssh -o BatchMode=yes "$E5_PEER" "${peer_env[@]}" python3 \
+    ssh -o BatchMode=yes "$FAULTS_PEER" "${peer_env[@]}" python3 \
       "$REPO/tools/cases/scripts/sample_deployment.py" "http://127.0.0.1:1/none" \
-      "XDG_RUNTIME_DIR=$E5_PEER_RUNTIME" /dev/stdout > "$out/peer-samples-$point.jsonl" \
+      "XDG_RUNTIME_DIR=$FAULTS_PEER_RUNTIME" /dev/stdout > "$out/peer-samples-$point.jsonl" \
       2> /dev/null < /dev/null &
     peer_sampler=$!
   fi
@@ -185,7 +185,7 @@ main() {
   # closes; what is left of it there is stopped the same way, and counted.
   ours() {
     for pid in $(ls /proc | grep -E '^[0-9]+$'); do
-      grep -qaF "XDG_STATE_HOME=$E5_STATE" "/proc/$pid/environ" 2>/dev/null && echo "$pid"
+      grep -qaF "XDG_STATE_HOME=$FAULTS_STATE" "/proc/$pid/environ" 2>/dev/null && echo "$pid"
     done
   }
   left=$(ours)
@@ -208,16 +208,16 @@ main() {
       kill -0 "$peer" 2> /dev/null || break
       sleep 1
     done
-    ssh -o BatchMode=yes "$E5_PEER" "pkill -f -TERM 'sample_deployment.py.*$E5_PEER_RUNTIME'" \
+    ssh -o BatchMode=yes "$FAULTS_PEER" "pkill -f -TERM 'sample_deployment.py.*$FAULTS_PEER_RUNTIME'" \
       < /dev/null
-    { echo "peer GPU $peer_gpu"; peer_state; echo "processes left under $E5_PEER_RUNTIME:";
-      ssh -o BatchMode=yes "$E5_PEER" "for p in \$(ls /proc | grep -E ^[0-9]+\$); do \
-        tr '\\0' '\\n' < /proc/\$p/environ 2>/dev/null | grep -qxF 'XDG_RUNTIME_DIR=$E5_PEER_RUNTIME' \
+    { echo "peer GPU $peer_gpu"; peer_state; echo "processes left under $FAULTS_PEER_RUNTIME:";
+      ssh -o BatchMode=yes "$FAULTS_PEER" "for p in \$(ls /proc | grep -E ^[0-9]+\$); do \
+        tr '\\0' '\\n' < /proc/\$p/environ 2>/dev/null | grep -qxF 'XDG_RUNTIME_DIR=$FAULTS_PEER_RUNTIME' \
         && ps -o pid,etimes,cmd -p \$p | tail -1; done" < /dev/null; } \
       > "$out/peer-end-$point.txt" 2>&1
-    ssh -o BatchMode=yes "$E5_PEER" "for p in \$(ls /proc | grep -E ^[0-9]+\$); do \
-      tr '\\0' '\\n' < /proc/\$p/environ 2>/dev/null | grep -qxF 'XDG_RUNTIME_DIR=$E5_PEER_RUNTIME' \
-      && kill -KILL \$p; done; rm -rf $E5_PEER_RUNTIME" < /dev/null
+    ssh -o BatchMode=yes "$FAULTS_PEER" "for p in \$(ls /proc | grep -E ^[0-9]+\$); do \
+      tr '\\0' '\\n' < /proc/\$p/environ 2>/dev/null | grep -qxF 'XDG_RUNTIME_DIR=$FAULTS_PEER_RUNTIME' \
+      && kill -KILL \$p; done; rm -rf $FAULTS_PEER_RUNTIME" < /dev/null
     kill "$peer" "$peer_sampler" 2> /dev/null
     wait "$peer" "$peer_sampler" 2> /dev/null
   fi

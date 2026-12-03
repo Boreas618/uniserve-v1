@@ -1,6 +1,6 @@
 """Measures the composition experiment's runs and writes its summary.
 
-`python3 report.py ROOT` reads `ROOT` (`artifacts/ownership/e4`): the
+`python3 report.py ROOT` reads `ROOT` (`artifacts/ownership/composition`): the
 `alone` bundle under `calibration/`, and for each repetition `r<n>/` the
 bundles `<package>-<level>/` (`requests.jsonl`, `summary.json`), the samples
 of its suite (`samples-<package>-rates.jsonl`) and its server log
@@ -402,7 +402,7 @@ def main() -> None:
     )
 
     lines = [
-        "# Composed schedules (E4)",
+        "# Composed schedules",
         "",
         "Protocol: `tools/cases/composition/protocol.md`. Qwen3.6-35B-A3B on "
         "two GB200 of one host (one replica each), two tenants under Poisson "

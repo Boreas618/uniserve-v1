@@ -8,7 +8,7 @@ so that no other deployment's process is named) and whose command line
 matches `PATTERN`, and sends it SIGKILL: the end of a host's process with no
 chance to clean up, as a crash or the kernel's OOM killer ends it.
 
-It prints one line, `E5-KILL <json>`: the host, the process and its command
+It prints one line, `FAULT-KILL <json>`: the host, the process and its command
 line, the instant the signal was sent on that host (`killed`, nanoseconds of
 its `CLOCK_REALTIME`), and the instants on this host before the ssh began and
 after it returned (`asked`, `answered`), which bound the kill on this host's
@@ -93,7 +93,7 @@ def main() -> None:
         "killed": remote.get("killed"),
         "error": remote.get("error"),
     }
-    print("E5-KILL " + json.dumps(result), flush=True)
+    print("FAULT-KILL " + json.dumps(result), flush=True)
     sys.exit(0 if len(matches) == 1 and remote.get("killed") else 1)
 
 

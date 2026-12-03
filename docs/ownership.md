@@ -202,7 +202,7 @@ Each result below was measured by a fixed protocol, stated before its runs; figu
 
 ### Which defects the rules stop
 
-Protocol: every defect of an audit of EvoServe's base (17 defects) and every KV-cache defect KVGuard collected from the patch histories of vLLM and SGLang (29 defects) [KVGuard] is written as the plugin or base code that commits it against EvoServe's interfaces, and its outcome on the serving path is counted as a compile error, a ledger refusal, an act inside the trusted base, or pending on a named interface (`tests/ownership/defects.toml`, run by `tools/ownership/e1.sh`). The compile-fail doctests run with their error codes checked, which rustdoc does only with `RUSTC_BOOTSTRAP=1`. All 46 ran on commit `2b3143c88`, none failed or unclassified.
+Protocol: every defect of an audit of EvoServe's base (17 defects) and every KV-cache defect KVGuard collected from the patch histories of vLLM and SGLang (29 defects) [KVGuard] is written as the plugin or base code that commits it against EvoServe's interfaces, and its outcome on the serving path is counted as a compile error, a ledger refusal, an act inside the trusted base, or pending on a named interface (`tests/ownership/defects.toml`, run by `tools/ownership/defects.sh`). The compile-fail doctests run with their error codes checked, which rustdoc does only with `RUSTC_BOOTSTRAP=1`. All 46 ran on commit `2b3143c88`, none failed or unclassified.
 
 | Outcome | All | EvoServe audit | KVGuard |
 | --- | ---: | ---: | ---: |

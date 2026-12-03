@@ -1,9 +1,9 @@
 #!/bin/bash
 # Runs one selection of profiles.toml (protocol.md) from a fresh deployment start into
-# artifacts/ownership/e4/<run>/: the harness bundle of each point (<point>/), the server's log
-# (server-logs/), harness-<selection>.log, samples-<selection>.jsonl (the deployment's metrics,
-# its GPUs and its processes once a second), host-start-<selection>.txt and
-# host-end-<selection>.txt (host load, memory, GPU processes, the commit and the binaries'
+# artifacts/ownership/composition/<run>/: the harness bundle of each point (<point>/), the
+# server's log (server-logs/), harness-<selection>.log, samples-<selection>.jsonl (the
+# deployment's metrics, its GPUs and its processes once a second), host-start-<selection>.txt
+# and host-end-<selection>.txt (host load, memory, GPU processes, the commit and the binaries'
 # digests).
 #
 # Usage: run_point.sh SELECTION RUN LIMIT_S. SELECTION is a point or a suite of the profile (a
@@ -29,12 +29,12 @@ main() {
   # The cases' configuration (../scripts/env.sh); the profile reads these variables.
   source "$REPO/tools/cases/scripts/env.sh"
   export PATH EVOSERVE_CASES_STATE
-  export E4_WORK=${E4_WORK:-$EVOSERVE_CASES_WORK/composition}
-  export E4_ROWS=${E4_ROWS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/composition}
-  export E4_BIN=${E4_BIN:-$EVOSERVE_CASES_WORK/e4e5/release}
+  export COMPOSITION_WORK=${COMPOSITION_WORK:-$EVOSERVE_CASES_WORK/composition}
+  export COMPOSITION_ROWS=${COMPOSITION_ROWS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/composition}
+  export COMPOSITION_BIN=${COMPOSITION_BIN:-$EVOSERVE_CASES_WORK/ownership-binaries/release}
   export MAX_JOBS=8 CARGO_BUILD_JOBS=16
   export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
-  out=$EVOSERVE_ARTIFACTS_DIR/ownership/e4/$run
+  out=$EVOSERVE_ARTIFACTS_DIR/ownership/composition/$run
 
   # The points the selection runs: a suite's, or the point itself.
   points=$(python3 - "$HERE/profiles.toml" "$selection" <<'EOF'
@@ -56,12 +56,12 @@ EOF
   mkdir -p "$out"
 
   # The rows the protocol fixed (manifest.json beside them).
-  if ! (cd "$E4_ROWS" && sha256sum -c --quiet <<'EOF'
+  if ! (cd "$COMPOSITION_ROWS" && sha256sum -c --quiet <<'EOF'
 4a2e338f402ffdfeec211cee1cb24ac1d3e81629699d3a8e86ba1277a87eee93  tenants.jsonl
 49c599e105cec7eed8082e49203c123907aa9314c011f2d20dcc2133d1d74ba8  alone.jsonl
 EOF
   ); then
-    echo "run_point.sh: the rows under $E4_ROWS are not the protocol's" >&2
+    echo "run_point.sh: the rows under $COMPOSITION_ROWS are not the protocol's" >&2
     return 1
   fi
 
@@ -99,7 +99,7 @@ EOF
 
   # The transfer calibration the packages name, measured on this run's GPUs: the Transfer Server
   # copies a handoff's pages by it.
-  if ! "$E4_BIN/evoserve" storage-server calibrate --output "$EVOSERVE_CASES_STATE/calibration-composition.json" \
+  if ! "$COMPOSITION_BIN/evoserve" storage-server calibrate --output "$EVOSERVE_CASES_STATE/calibration-composition.json" \
       > "$out/calibration-$selection.log" 2>&1; then
     echo "run_point.sh: the transfer calibration failed: $out/calibration-$selection.log" >&2
     return 1
@@ -107,17 +107,17 @@ EOF
 
   # The packages, written again byte for byte, and a state directory of the run's own, so that
   # the start finds no revision another run left.
-  python3 "$HERE/packages.py" "$REPO" "$E4_WORK/packages" > /dev/null || return 1
+  python3 "$HERE/packages.py" "$REPO" "$COMPOSITION_WORK/packages" > /dev/null || return 1
   stamp=$(date -u +%Y%m%dT%H%M%SZ)
-  export E4_STATE=$E4_WORK/state/$selection-$stamp
-  mkdir -p "$E4_STATE" "$out"
+  export COMPOSITION_STATE=$COMPOSITION_WORK/state/$selection-$stamp
+  mkdir -p "$COMPOSITION_STATE" "$out"
 
   host_state() {
     date -u +%FT%TZ
     uname -n
     echo "commit $(git -C "$REPO" rev-parse HEAD) $(git -C "$REPO" status --short | wc -l) modified"
-    sha256sum "$E4_BIN/evoserve" "$E4_BIN/evoserve-eval"
-    echo "GPUs $CUDA_VISIBLE_DEVICES, state $E4_STATE"
+    sha256sum "$COMPOSITION_BIN/evoserve" "$COMPOSITION_BIN/evoserve-eval"
+    echo "GPUs $CUDA_VISIBLE_DEVICES, state $COMPOSITION_STATE"
     uptime
     free -g
     nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
@@ -127,12 +127,12 @@ EOF
   host_state > "$out/host-start-$selection.txt" 2>&1
 
   python3 "$REPO/tools/cases/scripts/sample_deployment.py" "http://127.0.0.1:$port/metrics" \
-    "XDG_STATE_HOME=$E4_STATE" "$out/samples-$selection.jsonl" &
+    "XDG_STATE_HOME=$COMPOSITION_STATE" "$out/samples-$selection.jsonl" &
   sampler=$!
 
   cd "$REPO" || return 1
   timeout --signal=TERM --kill-after=120 "$limit" \
-    "$E4_BIN/evoserve-eval" run --config "$HERE/profiles.toml" "$selection" \
+    "$COMPOSITION_BIN/evoserve-eval" run --config "$HERE/profiles.toml" "$selection" \
     --output-root "$out" --launch-timeout-s 1800 "${reuse[@]}" > "$out/harness-$selection.log" 2>&1
   status=$?
   echo "exit status $status" >> "$out/harness-$selection.log"
@@ -142,7 +142,7 @@ EOF
   # after a grace period.
   ours() {
     for pid in $(ls /proc | grep -E '^[0-9]+$'); do
-      grep -qaF "XDG_STATE_HOME=$E4_STATE" "/proc/$pid/environ" 2>/dev/null && echo "$pid"
+      grep -qaF "XDG_STATE_HOME=$COMPOSITION_STATE" "/proc/$pid/environ" 2>/dev/null && echo "$pid"
     done
   }
   left=$(ours)

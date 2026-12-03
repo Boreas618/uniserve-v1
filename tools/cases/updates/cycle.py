@@ -11,14 +11,14 @@ the deployment's working directory and environment (protocol.md section 3):
   reach `trial` with effect `generation` and end `rolled_back`.
 
 Times are the host's `CLOCK_REALTIME` in nanoseconds. The script stamps every
-line the command prints as it arrives (the update's phases as the daemon
-reports them), and reads each change's revision record from the deployment's
-state directory (`$XDG_STATE_HOME/evoserve/deployments/<name>/revisions/`),
-which states when the change began, how long it took and how it ended
-(protocol.md sections 4 and 12). It prints one line, `E3-CYCLE <json>`, which
-the harness keeps in `timeline.json` with the change, and exits 0 when the
-cycle went as the protocol states, 1 otherwise (the harness then stops issuing
-the cycles that follow).
+line the command prints as it arrives (the update's phases as the daemon reports
+them), and reads each change's revision record from the deployment's state
+directory (`$XDG_STATE_HOME/evoserve/deployments/<name>/revisions/`), which
+states when the change began, how long it took and how it ended (protocol.md
+sections 4 and 12). It prints one line, `UPDATE-CYCLE <json>`, which the harness
+keeps in `timeline.json` with the change, and exits 0 when the cycle went as the
+protocol states, 1 otherwise (the harness then stops issuing the cycles that
+follow).
 """
 
 from __future__ import annotations
@@ -38,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 #: The deployment's name, which every package of the experiment states.
-DEPLOYMENT = "e3-updates"
+DEPLOYMENT = "hot-updates"
 
 #: The line the command prints once a change converged, rolled back or was
 #: abandoned (cli/src/serve.rs).
@@ -355,7 +355,9 @@ def main() -> int:
     else:
         result = kernel_cycle(evoserve, args.to, args.hold_s)
     result.update({"kind": args.kind, "issued": issued})
-    print("E3-CYCLE " + json.dumps(result, separators=(",", ":")), flush=True)
+    print(
+        "UPDATE-CYCLE " + json.dumps(result, separators=(",", ":")), flush=True
+    )
     return 0 if result.get("as_stated") else 1
 
 

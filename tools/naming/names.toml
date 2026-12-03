@@ -72,7 +72,7 @@ area = "rules"
 from = "tools/ownership/rules.py"
 to = "tools/layering/layers.py"
 
-# source: 目录主体是分层规则检查，THE 分层最贴切；deny 只对应其中一条规则，ownership 指 E1 实验而非检查本身。
+# source: 目录主体是分层规则检查，THE 分层最贴切；deny 只对应其中一条规则，ownership 指缺陷实验而非检查本身。
 [[move]]
 id = "a-rules-tools-ownership"
 area = "rules"
@@ -230,14 +230,14 @@ exclude = ["tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { holder = "principal", holders = "principals" }
 
 # Decided `Completion` (the user's fixed vocabulary; the saved vocabulary record still reads
-# `DeadToken`). E1's measurement evidence keeps its word.
+# `DeadToken`). The defect experiment's measurement evidence keeps its word.
 # source: Rule 3 和定理 5 的证明里用的就是 RustBelt 的 †κ（dead token）：只有寿命真正结束时才拿得到；代码和论文用同一个词。
 [[vocab]]
 id = "v-evidence"
 area = "vocabulary"
 prose = true
 paths = ["core/src/permission_map/**", "core/src/handles.rs", "core/src/handles/**", "core/src/policy.rs", "core/src/lib.rs", "core/src/fault.rs", "core/src/scheduler.rs", "core/src/scheduler/check.rs", "core/src/scheduler/handlers.rs", "core/src/scheduler/launch.rs", "core/src/scheduler/observers.rs", "core/src/scheduler/proposal.rs", "core/src/scheduler/recorded.rs", "core/src/scheduler/safety.rs", "core/src/scheduler/tests.rs", "core/tests/**", "tests/ownership/**", "backends/registry/**", "tools/verification/registry/**", "docs/architecture.md", "docs/configuration.md", "docs/ownership.md", "tools/layering/**", "tools/ownership/**", "Cargo.toml"]
-exclude = ["tests/ownership/defects.toml", "tools/layering/e1*", "tools/ownership/e1*", "tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
+exclude = ["tests/ownership/defects.toml", "tools/ownership/defects*", "tests/ownership/src/kvguard.rs", "tests/ownership/tests/kvguard.rs"]
 words = { evidence = "completion" }
 
 # source: 持有这枚凭证的一方负责收回已结束持有者的资源，等同 Unix 的 reaper（PR_SET_CHILD_SUBREAPER）；凭证用

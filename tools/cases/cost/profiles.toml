@@ -78,7 +78,7 @@ server = "evoserve"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.evoserve-slice.load]
 num_prompts = 64
@@ -107,7 +107,7 @@ server = "evoserve"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.evoserve-c1.load]
 num_prompts = 16
@@ -136,7 +136,7 @@ server = "evoserve"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.evoserve-c16.load]
 num_prompts = 64
@@ -165,7 +165,7 @@ server = "evoserve"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.evoserve-c64.load]
 num_prompts = 256
@@ -194,7 +194,7 @@ server = "evoserve"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.evoserve-c256.load]
 num_prompts = 1024
@@ -224,7 +224,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-slice.load]
 num_prompts = 64
@@ -253,7 +253,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-c1.load]
 num_prompts = 16
@@ -282,7 +282,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-c16.load]
 num_prompts = 64
@@ -311,7 +311,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-c64.load]
 num_prompts = 256
@@ -340,7 +340,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-c256.load]
 num_prompts = 1024
@@ -370,7 +370,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-slice.load]
 num_prompts = 64
@@ -399,7 +399,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-c1.load]
 num_prompts = 16
@@ -428,7 +428,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-c16.load]
 num_prompts = 64
@@ -457,7 +457,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-c64.load]
 num_prompts = 256
@@ -486,7 +486,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/e2/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-c256.load]
 num_prompts = 1024
