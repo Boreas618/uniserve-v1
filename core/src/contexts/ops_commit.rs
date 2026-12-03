@@ -1403,74 +1403,11 @@ impl Contexts {
                 commit_inserted(pre, p.group as int, map.map_view(), inserted@),
             decreases hi - k,
         {
+            Self::land_cell(
+                decl, c, k, row, map, held_map, unheld_map, g_holders, rec, inputs, chain, ver, b, n,
+                kept, no_write, reserved, published, released, inserted, Ghost(pre), Ghost(r), Ghost(snaps),
+            );
             proof {
-                assert(((k + 1) as int) * bi <= ni * bi) by (nonlinear_arith)
-                    requires (k as int) < ni, bi >= 1;
-                assert((k as int) * bi + bi == ((k + 1) as int) * bi) by (nonlinear_arith);
-            }
-            let ghost m0 = map.map_view();
-            // Whether the window passed block `k` (`commit_passed`), without overflow.
-            let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;
-            proof {
-                assert(passed == commit_passed(pre, p, c as int, k as int));
-            }
-            let cell = row[k];
-            match cell {
-                Cell::Own => {
-                    if k * b >= reserved || passed {
-                        // Dropped: past what the steps in flight reserve, or out of the window.
-                        row.set(k, Cell::Empty);
-                        released.push((c, k));
-                        proof {
-                            assert(!commit_full(pre, p, c as int, k as int));
-                            lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
-                        }
-                    } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {
-                        // Newly filled by the kept positions: handed the pool under its key over
-                        // `r2` (`land_filled`). A block an earlier commit filled is a duplicate it
-                        // handed the pool already, and a request that writes nothing keeps its
-                        // filled blocks as its own.
-                        proof {
-                            assert(commit_full(pre, p, c as int, k as int));
-                            assert((k + 1) * b + decl.after <= rec@.len());
-                        }
-                        let filled = Self::land_filled(
-                            decl, c, k, map, rec, inputs, chain, ver, b, published, inserted,
-                            Ghost(pre), Ghost(r), Ghost(snaps),
-                        );
-                        row.set(k, filled);
-                        if let Cell::Shared(d) = filled {
-                            inc_held_cell(held_map, unheld_map, map, g_holders, d, Ghost((r, c as int, k as int)));
-                        }
-                    } else {
-                        // Still reserved and not filled, filled by an earlier commit (a
-                        // duplicate), or filled by a request that writes nothing: it stays
-                        // private.
-                        proof {
-                            assert(!commit_full(pre, p, c as int, k as int));
-                            lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
-                        }
-                    }
-                },
-                Cell::Shared(d) => {
-                    if passed {
-                        // Out of the window: the request no longer holds the shared block.
-                        row.set(k, Cell::Empty);
-                        dec_held_cell(held_map, unheld_map, map, g_holders, d, Ghost((r, c as int, k as int)));
-                        released.push((c, k));
-                    }
-                    proof {
-                        lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
-                    }
-                },
-                Cell::Empty => {
-                    proof {
-                        lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
-                    }
-                },
-            }
-            proof {
-                assert(commit_cell(pre, p, snaps, c as int, k as int, row@[k as int]));
                 assert forall|k2: int| 0 <= k2 < ni implies if lo as int <= k2 < k as int + 1 {
                     commit_cell(pre, p, snaps, c as int, k2, #[trigger] row@[k2])
                 } else {
@@ -1496,6 +1433,176 @@ impl Contexts {
                 lemma_commit_outside(pre, r, snaps, c as int, k2);
             };
             lemma_map_at_advance(pre, p, snaps, map.map_view(), c as int, k as int, c as int + 1, 0);
+        }
+    }
+
+    /// One step of `land_row`'s walk: lands cell `k` of appended context `c`, with
+    /// `commit_lo <= k < commit_hi`. An own block past what the steps in flight reserve, or out
+    /// of the window, is dropped; one the kept positions newly fill goes to the pool
+    /// (`land_filled`); a shared block the window passed is released; any other cell stays.
+    /// Only cell `k` of the row and the holders of `(r, c, k)` change.
+    #[verifier::spinoff_prover]
+    fn land_cell(
+        decl: &ContextDecl,
+        c: usize,
+        k: usize,
+        row: &mut Vec<Cell>,
+        map: &mut DenseMap<Key, Shared>,
+        held_map: &mut DenseMap<Key, usize>,
+        unheld_map: &mut DenseMap<usize, usize>,
+        g_holders: &mut Ghost<Map<Key, Set<(int, int, int)>>>,
+        rec: &Vec<Token>,
+        inputs: &Vec<Placeholder>,
+        chain: &Vec<Key>,
+        ver: usize,
+        b: usize,
+        n: usize,
+        kept: usize,
+        no_write: bool,
+        reserved: usize,
+        published: &mut Vec<(usize, usize, BlockKey)>,
+        released: &mut Vec<(usize, usize)>,
+        inserted: &mut Vec<Key>,
+        Ghost(pre): Ghost<Contexts>,
+        Ghost(r): Ghost<int>,
+        Ghost(snaps): Ghost<Seq<usize>>,
+    )
+        requires
+            pre.state_wf(),
+            commit_landing(pre, r),
+            0 <= c < pre.decls@.len(),
+            *decl == pre.decls@[c as int],
+            decl.kind == Kind::Append,
+            ver == pre.ver,
+            b == pre.block_size,
+            n == pre.reqs@[r].n,
+            kept == pre.reqs@[r].steps@[0].committed_pos,
+            no_write == pre.reqs@[r].no_write,
+            (kept as int) < rec@.len(),
+            reserved as int == commit_reserved(pre, pre.reqs@[r], c as int),
+            kept <= reserved,
+            commit_lo(pre, pre.reqs@[r], c as int) <= k < commit_hi(pre, pre.reqs@[r], c as int),
+            commit_hi(pre, pre.reqs@[r], c as int) <= pre.num_indices,
+            (pre.num_indices as int) * (b as int) <= usize::MAX,
+            decl.after <= 1,
+            decl.by_content ==> decl.after == 0,
+            rec@ == pre.reqs@[r].steps@[0].record@,
+            inputs@ == pre.reqs@[r].inputs@,
+            chain@.len() == (rec@.len() as int) / (b as int) + 1,
+            forall|j: int| 0 <= j < chain@.len() ==> (#[trigger] chain@[j]).0@ == spec_chain(pre.reqs@[r].salt@, rec@, inputs@, j as nat, b as nat),
+            old(row)@.len() == pre.num_indices,
+            old(row)@[k as int] == pre.reqs@[r].tab@[c as int]@[k as int],
+            old(map).wf(),
+            Contexts::group_held_ok(*old(held_map), old(g_holders)@),
+            old(unheld_map).wf(),
+            forall|d2: Key, cell: (int, int, int)|
+                #[trigger] has_holder(old(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
+                0 <= cell.2 < pre.num_indices as int && old(row)@[cell.2] == Cell::Shared(d2),
+            forall|kk: int| 0 <= kk < pre.num_indices as int ==>
+                match #[trigger] old(row)@[kk] {
+                    Cell::Shared(d2) => has_holder(old(g_holders)@, d2, (r, c as int, kk)),
+                    _ => true,
+                },
+            commit_map_at(pre, pre.reqs@[r], snaps, old(map).map_view(), c as int, k as int),
+            commit_inserted(pre, pre.reqs@[r].group as int, old(map).map_view(), old(inserted)@),
+        ensures
+            final(row)@.len() == old(row)@.len(),
+            forall|k2: int| 0 <= k2 < old(row)@.len() && k2 != k ==> #[trigger] final(row)@[k2] == old(row)@[k2],
+            commit_cell(pre, pre.reqs@[r], snaps, c as int, k as int, final(row)@[k as int]),
+            final(map).wf(),
+            Contexts::group_held_ok(*final(held_map), final(g_holders)@),
+            final(unheld_map).wf(),
+            forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(final(g_holders)@, d2, cell) ==>
+                has_holder(old(g_holders)@, d2, cell),
+            forall|d2: Key, cell: (int, int, int)| (cell.0 != r || cell.1 != c as int) && #[trigger] has_holder(old(g_holders)@, d2, cell) ==>
+                has_holder(final(g_holders)@, d2, cell),
+            forall|d2: Key, cell: (int, int, int)|
+                #[trigger] has_holder(final(g_holders)@, d2, cell) && cell.0 == r && cell.1 == c as int ==>
+                0 <= cell.2 < pre.num_indices as int && final(row)@[cell.2] == Cell::Shared(d2),
+            forall|kk: int| 0 <= kk < pre.num_indices as int ==>
+                match #[trigger] final(row)@[kk] {
+                    Cell::Shared(d2) => has_holder(final(g_holders)@, d2, (r, c as int, kk)),
+                    _ => true,
+                },
+            commit_map_at(pre, pre.reqs@[r], snaps, final(map).map_view(), c as int, k as int + 1),
+            commit_inserted(pre, pre.reqs@[r].group as int, final(map).map_view(), final(inserted)@),
+    {
+        let ghost p = pre.reqs@[r];
+        let ghost bi = b as int;
+        let ghost ni = pre.num_indices as int;
+        proof {
+            lemma_landing(pre, r);
+            assert(pre.decl_ok(pre.decls@[c as int]));
+        }
+        let w = decl.window;
+        proof {
+            assert(((k + 1) as int) * bi <= ni * bi) by (nonlinear_arith)
+                requires (k as int) < ni, bi >= 1;
+            assert((k as int) * bi + bi == ((k + 1) as int) * bi) by (nonlinear_arith);
+        }
+        let ghost m0 = map.map_view();
+        // Whether the window passed block `k` (`commit_passed`), without overflow.
+        let passed = w > 0 && w <= kept && (k + 1) * b <= kept - w;
+        proof {
+            assert(passed == commit_passed(pre, p, c as int, k as int));
+        }
+        let cell = row[k];
+        match cell {
+            Cell::Own => {
+                if k * b >= reserved || passed {
+                    // Dropped: past what the steps in flight reserve, or out of the window.
+                    row.set(k, Cell::Empty);
+                    released.push((c, k));
+                    proof {
+                        assert(!commit_full(pre, p, c as int, k as int));
+                        lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                    }
+                } else if !no_write && (k + 1) * b > n && (k + 1) * b <= kept {
+                    // Newly filled by the kept positions: handed the pool under its key over
+                    // `r2` (`land_filled`). A block an earlier commit filled is a duplicate it
+                    // handed the pool already, and a request that writes nothing keeps its
+                    // filled blocks as its own.
+                    proof {
+                        assert(commit_full(pre, p, c as int, k as int));
+                        assert((k + 1) * b + decl.after <= rec@.len());
+                    }
+                    let filled = Self::land_filled(
+                        decl, c, k, map, rec, inputs, chain, ver, b, published, inserted,
+                        Ghost(pre), Ghost(r), Ghost(snaps),
+                    );
+                    row.set(k, filled);
+                    if let Cell::Shared(d) = filled {
+                        inc_held_cell(held_map, unheld_map, map, g_holders, d, Ghost((r, c as int, k as int)));
+                    }
+                } else {
+                    // Still reserved and not filled, filled by an earlier commit (a
+                    // duplicate), or filled by a request that writes nothing: it stays
+                    // private.
+                    proof {
+                        assert(!commit_full(pre, p, c as int, k as int));
+                        lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                    }
+                }
+            },
+            Cell::Shared(d) => {
+                if passed {
+                    // Out of the window: the request no longer holds the shared block.
+                    row.set(k, Cell::Empty);
+                    dec_held_cell(held_map, unheld_map, map, g_holders, d, Ghost((r, c as int, k as int)));
+                    released.push((c, k));
+                }
+                proof {
+                    lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                }
+            },
+            Cell::Empty => {
+                proof {
+                    lemma_map_at_advance(pre, p, snaps, m0, c as int, k as int, c as int, k as int + 1);
+                }
+            },
+        }
+        proof {
+            assert(commit_cell(pre, p, snaps, c as int, k as int, row@[k as int]));
         }
     }
 
