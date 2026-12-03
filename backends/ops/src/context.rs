@@ -334,6 +334,17 @@ impl Context {
     /// happens there, on a stream no serving forward uses, without any rank's device waiting for
     /// another.
     ///
+    /// A rehearsal is where a native module first meets each of its shapes, so it is where a
+    /// module loads its kernel libraries (cuBLASLt's `cuLibraryLoadData` inside a first
+    /// `cublasLtMatmul`). It holds one invariant for that: no kernel library is loaded while an
+    /// earlier kernel of the rehearsal is still in flight, so every native launch under it waits
+    /// for the stream first. A load can serialize the kernels of its context, which can deadlock
+    /// a kernel that is in flight (CUDA Programming Guide, Lazy Loading, "Concurrent
+    /// Execution"). On the devices of a tensor group spanning two GB200 trays, such a load was
+    /// observed to spin without end whenever its stream still had kernels in flight, and to finish
+    /// on an idle stream. Which in-flight condition it waits on is not established. A capture and
+    /// a replay load nothing, because the warm-up rehearses every bucket before it captures any.
+    ///
     /// The rehearsal's tensors hold `region`'s lease.
     ///
     /// # Errors

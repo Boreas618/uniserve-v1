@@ -480,6 +480,13 @@ fn launch_on_stream(
     if !offloaded.is_empty() {
         crate::offload::before(&mut context.state().offload, &offloaded, stream)?;
     }
+
+    // A rehearsal loads no kernel library behind kernels still in flight ([`Context::rehearsal`]):
+    // a native module's first call on a shape may load one, so it finds its stream idle.
+    if context.is_rehearsal() && matches!(**image, Image::Native { .. }) {
+        stream.synchronize()?;
+    }
+
     let launched = launch_image(image, grid, arguments, stream);
     if !offloaded.is_empty() && launched.is_ok() {
         crate::offload::after(&mut context.state().offload, &offloaded, stream)?;
