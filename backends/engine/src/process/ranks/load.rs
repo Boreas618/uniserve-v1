@@ -703,12 +703,6 @@ impl<T: Clone> LeadGuard<T> {
             share.publish(Ok(profile));
         }
     }
-
-    pub(crate) fn fail(mut self, reason: String) {
-        if let Some(share) = self.0.take() {
-            share.publish(Err(reason));
-        }
-    }
 }
 
 impl<T: Clone> Drop for LeadGuard<T> {
@@ -1166,12 +1160,8 @@ fn load_rank(
             // The weights the serving epoch retains are mapped read-only, and any other weight
             // (one the model writes after its load) lies in this process's own memory.
             let store = Arc::new(WeightStore::new_readonly(Arc::clone(&client), device)?);
-            let model = load_model_weights(
-                &model_runner,
-                store.as_ref(),
-                &experts,
-                (device, &kernels),
-            )?;
+            let (model, _) =
+                load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
             store
                 .finish()
                 .context("recording the shadow rank's own weights")?;
@@ -1306,12 +1296,8 @@ fn load_rank(
             "the rank's weights from another epoch's copies"
         );
     }
-    let model = load_model_weights(
-        &model_runner,
-        store.as_ref(),
-        &experts,
-        (device, &kernels),
-    )?;
+    let (model, _) =
+        load_model_weights(&model_runner, store.as_ref(), &experts, (device, &kernels))?;
     tracing::info!(
         rank = model_runner.rank(),
         device = %device,
@@ -1431,7 +1417,8 @@ fn load_rank(
 /// it under a recording meta context that launches nothing, and those tables would stay zero.
 /// Whether an opening launches kernels is not read from a meta load of the model: a meta load
 /// under a caller's recording context (the shadow sandbox's candidate, keyed by its sources)
-/// states no `PackageModel::open_keys`, though its device load launches them.
+/// states no `PackageModel::open_keys`, though its device load launches them, so the load
+/// returns, beside the model, what the opening launched as `(operator, entry)`.
 ///
 /// # Errors
 ///
@@ -1441,7 +1428,7 @@ pub(crate) fn load_model_weights(
     weights: &dyn nn::RetainedWeights,
     experts: &ExpertOrder,
     (device, kernels): (DeviceId, &Arc<Generation>),
-) -> Result<Arc<crate::package::PackageModel>> {
+) -> Result<(Arc<crate::package::PackageModel>, Keys)> {
     let stream = Stream::new(device).context("creating weight-load stream")?;
     let context = ops::Context::new(
         device.0 as usize,
@@ -1449,16 +1436,22 @@ pub(crate) fn load_model_weights(
         Arc::clone(kernels),
         platform::Lease::empty(),
     );
+    context.record_launches();
     let loaded = {
         let _guard = context.enter();
         model_runner
             .load_text(weights, experts)
             .context("loading the epoch's model")?
     };
+    let launched = context
+        .take_launches()
+        .into_iter()
+        .map(|(operator, key, ..)| (operator, key))
+        .collect();
     stream
         .synchronize()
         .context("synchronizing device weight initialization")?;
-    Ok(loaded)
+    Ok((loaded, launched))
 }
 
 /// `count` instances of the profiled runner of `model_runner`'s rank beside the one the rank
