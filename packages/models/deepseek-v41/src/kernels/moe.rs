@@ -380,7 +380,8 @@ fn launch_sm100_expert_up(
         // (`Up+Down` at BS=32 `65..=128` and `Down`-only at BS=64 `129..=256`; `59,392 B` SMEM,
         // `72r`/`48r`, `128` TMEM cols, `MaxShared` `228 KiB`) on `shared_aux` (`424 + 20 = 444
         // = 3 * 148` on GB200). Strict `4 * 59,392 = 237,568 B > 233,472 B` enforces `<= 3 CTAs/SM`
-        // (`<= 384/512` TMEM cols) across every `(s, u, d)` tuple with `S2C3`.
+        // (`<= 384/512` TMEM cols) across every `(s, u, d)` tuple with the packed `ExpertUp`
+        // (2 stages at 3 CTAs/SM).
         (3 * sms).saturating_sub(20).max(sms)
     } else {
         3 * sms
