@@ -49,6 +49,7 @@ mod blocks;
 mod bounds;
 mod events;
 mod relief;
+mod reserve;
 mod tier;
 
 use std::collections::{HashMap, HashSet};
@@ -73,6 +74,8 @@ use super::entry::Launched;
 use super::package::Fault;
 use super::probes::BlockEvent;
 use super::types::{Error, GrowItem};
+
+pub(super) use reserve::Reserve;
 
 /// The serving schedule's fault for a value the serving machine refused, stated as the
 /// router states the same value of a request it routes.
@@ -966,6 +969,12 @@ impl Scheduler {
             self.unhold(home);
             return;
         };
+        // The shared blocks it still held may have lost their last holder.
+        for key in entry.shared.values() {
+            if let Some(block) = self.blocks.id_of(key) {
+                self.blocks.release(block);
+            }
+        }
         // A load under way into the owner, or waiting to start, ends with it: the machine
         // forgot the request.
         self.loading
