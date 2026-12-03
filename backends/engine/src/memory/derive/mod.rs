@@ -373,7 +373,9 @@ pub(crate) fn derive(
         outcome.bytes += length;
         store.note_derived(length);
     }
-    outcome.loaded = targets.len() - outcome.mapped - outcome.derived;
+    // The weights the listing showed mapped in place are not among the targets: the load reads
+    // the targets the manifest neither maps nor derives.
+    outcome.loaded = targets.len() - mapped.len() - outcome.derived;
 
     // The sources the rank does not map itself, now or once its load ends, were retained for the
     // copies alone: a reload's sources include the weights the rank serves, which stay retained.
