@@ -57,6 +57,7 @@
 #include <mutex>
 
 #include "lamport_rings.cuh"
+#include "evoserve_pdl.h"
 
 typedef struct evoserve_dsv41_lamport_call {
   const void* f;          // op0/3/4: BF16 or F32 (kFlagInputF32) [rows, 5120]; op1: unused; op2: I32 [rows, 2]
@@ -1285,6 +1286,8 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_lamport_1k(
     int64_t rows,
     float eps,
     int32_t flags) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(gamma_ptr);
   constexpr int64_t kLlLaneU4 = (kBtInBytes / NRanks) >> 4;
   constexpr int kRowU4 = 5120 / 8;  // 640
 
@@ -1768,6 +1771,8 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_consumer_320(
     int64_t rows,
     float eps,
     int32_t flags) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(gamma_ptr);
   constexpr int kRowU4 = 5120 / 8;  // 640
 
   const int64_t tok = static_cast<int64_t>(blockIdx.x);
@@ -2061,6 +2066,8 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_fused_320(
     int64_t rows,
     float eps,
     int32_t flags) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(gamma_ptr);
   static_assert(NRanks <= 4, "dsv41_bt_fused_320 targets NRanks in {2, 4} for <=96 regs / 2 CTA/SM");
   constexpr int kRankShift = (NRanks == 2) ? 1 : 2;
   constexpr int64_t kBtInLaneU4 = (kBtInBytes / NRanks) >> 4;
@@ -2305,6 +2312,8 @@ dsv41_lamport_mhc_consumer(
     int64_t rows,
     float eps,
     int32_t flags) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(gamma_ptr);
   static_assert(!(ReducedInput && SelfPublish), "ReducedInput cannot self-publish");
   static_assert(!(HasRoutes && !SelfPublish), "HasRoutes requires SelfPublish");
   static_assert(ClusterY == 10 || ClusterY == 5 || ClusterY == 4 || ClusterY == 2,
@@ -2921,6 +2930,8 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
     float eps,
     int32_t arrival_stride,
     int32_t flags) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(gamma_ptr);
   constexpr int kThreads = 640;
   constexpr int kRowU4 = 5120 / 8;  // 640
 

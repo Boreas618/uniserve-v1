@@ -17,9 +17,7 @@ The routines are this module's stable interface:
 - :func:`native`: compile units into objects and link them into the module's
   ``module.so``, a native library launched through its C entries;
 - :func:`cubin`: compile one unit into ``module.cubin`` and write its launch
-  metadata from a :class:`Kernel`, refusing a kernel launched with
-  programmatic dependent launch that breaks its dependency-wait contract
-  (:mod:`evoserve_compile.pdl`);
+  metadata from a :class:`Kernel`;
 - :func:`objects` and :func:`link`: the two steps of :func:`native`, for a
   build that links objects it made otherwise (a CuTe DSL export) or links
   several modules;
@@ -34,6 +32,14 @@ request's ``jobs`` compiler processes at once, keeps its intermediates in a
 scratch directory of the output the compile cache does not publish, and prints
 each command and the compiler's whole output into the build's log; a failed
 step refuses the build, naming it.
+
+On a target that launches dependent grids, every compilation keeps the PTX
+nvcc assembles the unit from, and every kernel of it that waits on its
+predecessors (``griddepcontrol.wait``) is held to the dependency-wait contract
+of programmatic dependent launch (:mod:`evoserve_compile.pdl`): a kernel that
+breaks it refuses the build, naming each offending instruction, its line in
+that PTX and the parameter it reaches. The PTX is the one the compilation
+already produces, so the check costs no second compile.
 """
 
 from __future__ import annotations
@@ -46,7 +52,7 @@ import pathlib
 import subprocess
 import sys
 import tempfile
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 from evoserve_compile import pdl
 from evoserve_compile.request import Request
@@ -116,12 +122,9 @@ class Kernel:
     ``num_ctas`` is the 1-D thread-block cluster size (1 when unclustered).
 
     ``pdl`` launches the kernel with programmatic dependent launch on a target
-    that has it. ``constant`` names the pointer parameters such a kernel may
-    read before its ``griddepcontrol.wait``: those holding model parameters or
-    constant tables, which no kernel of a step writes. Every other pointer
-    parameter holds data the step produces, which the kernel reads only after
-    the wait (:mod:`evoserve_compile.pdl`). It is the compile driver's
-    knowledge alone; the launch metadata does not record it.
+    that has it; the pointers such a kernel reads before its
+    ``griddepcontrol.wait`` are declared in its source
+    (``EVOSERVE_PDL_CONSTANT``, :mod:`evoserve_compile.pdl`).
     """
 
     name: str
@@ -130,24 +133,6 @@ class Kernel:
     shared: int = 0
     pdl: bool = False
     num_ctas: int = 1
-    constant: Collection[str] = frozenset()
-
-    def __post_init__(self) -> None:
-        # A build module states the declaration as any collection of names;
-        # one naming no pointer parameter (a misspelling, a scalar) refuses
-        # the build rather than silently declaring nothing.
-        constant = frozenset(self.constant)
-        named = sorted(
-            parameter
-            for parameter in constant
-            if not self.signature.get(parameter, "").startswith("*")
-        )
-        if named:
-            raise SystemExit(
-                f"{self.name}: a constant parameter is a pointer parameter of "
-                f"its signature, which {', '.join(named)} is not"
-            )
-        object.__setattr__(self, "constant", constant)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -166,7 +151,8 @@ def includes(request: Request) -> list[pathlib.Path]:
     """The include directories every native compile gets: the kernel
     library's C ABI headers, generated from the operator crate (``ops::abi``),
     which declare each operator's call structure and the enumerations a
-    package reads.
+    package reads, beside the shared kernel headers (``evoserve_pdl.h``, the
+    declaration of a dependent kernel's constant pointers).
     """  # noqa: D205
     return [pathlib.Path(request.toolchain.require_kernels().include)]
 
@@ -225,9 +211,11 @@ def compile_command(
     output: pathlib.Path,
     *,
     form: str = "object",
+    keep: pathlib.Path | None = None,
 ) -> list[str]:
     """The nvcc command compiling ``unit`` into ``output`` in ``form``
-    (:data:`FORMS`): an object, a cubin, or PTX.
+    (:data:`FORMS`): an object, a cubin, or PTX; with ``keep``, one that also
+    keeps its intermediates, the PTX among them, in that directory.
     """  # noqa: D205
     command = [
         request.toolchain.require_cuda().nvcc,
@@ -238,6 +226,8 @@ def compile_command(
     ]
     if unit.cuda:
         command += ["-x", "cu"]
+    if keep is not None:
+        command += ["--keep", f"--keep-dir={keep}"]
     if unit.relaxed_constexpr:
         command.append("--expt-relaxed-constexpr")
     if unit.extended_lambda:
@@ -289,23 +279,181 @@ def run(request: Request, steps: Sequence[tuple[list[str], str]]) -> None:
         raise SystemExit(failed)
 
 
+def kept(
+    request: Request, keep: pathlib.Path, suffix: str
+) -> pathlib.Path | None:
+    """The file of the request's target a compilation kept in ``keep`` whose
+    name ends in ``suffix`` (``ptx``, the PTX; ``cpp1.ii``, the preprocessed
+    device source), or ``None`` for a unit with no device code.
+
+    A compilation into an object, which also compiles host code, tags each
+    device file with its virtual architecture
+    (``<stem>.compute_100a.ptx``); one into a cubin compiles device code
+    alone and does not (``<stem>.ptx``).
+    """  # noqa: D205
+    architecture = request.target.name.replace("sm_", "compute_", 1)
+    found = sorted(keep.glob(f"*.{architecture}.{suffix}"))
+    if not found and not any(keep.glob("*.compute_*")):
+        found = sorted(keep.glob(f"*.{suffix}"))
+    if len(found) > 1:
+        raise SystemExit(
+            f"the compilation kept several {suffix} files of {architecture} "
+            f"in {keep}: {[one.name for one in found]}"
+        )
+    return found[0] if found else None
+
+
+@dataclasses.dataclass
+class Ordering:
+    """The launch order a module's kernels state (:func:`dependence`)."""
+
+    #: The predecessors each kernel names for its upstream pointers.
+    required: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    #: The kernels whose statement that they release their dependents after
+    #: their wait holds, by their PTX and their unqualified names.
+    verified: set[str] = dataclasses.field(default_factory=set)
+
+    def add(self, other: Ordering) -> None:
+        """Gather ``other``'s statements into this one."""
+        for name, predecessors in other.required.items():
+            self.required.setdefault(name, set()).update(predecessors)
+        self.verified |= other.verified
+
+    def refuse(self, module: str) -> None:
+        """Refuse a module one of whose kernels names an upstream pointer's
+        predecessor that the module does not define with a verified release
+        after its wait (:func:`evoserve_compile.pdl.released`).
+        """  # noqa: D205
+        missing = [
+            f"  {name} reads before its wait what it states its predecessor "
+            f"{predecessor} ordered, but {module} defines no {predecessor} "
+            "whose release after its wait the check verified "
+            "(EVOSERVE_PDL_TRIGGER_AFTER_WAIT)"
+            for name, predecessors in sorted(self.required.items())
+            for predecessor in sorted(predecessors)
+            if predecessor not in self.verified
+        ]
+        if missing:
+            raise SystemExit(
+                "the dependency-wait contract of programmatic dependent "
+                "launch is broken:\n" + "\n".join(missing)
+            )
+
+
+def dependence(
+    ptx: pathlib.Path,
+    source: pathlib.Path,
+    kernels: Mapping[str, Mapping[str, str] | None],
+    preprocessed: pathlib.Path | None = None,
+    owned: Sequence[pathlib.Path] = (),
+) -> Ordering:
+    """Refuse the build when a kernel of ``ptx`` breaks the dependency-wait
+    contract (:func:`evoserve_compile.pdl.check`), naming each offending
+    instruction, its line in that PTX and the parameter it reaches; the
+    kernels' launch-order statements otherwise.
+
+    A kernel that states it releases its dependents after its wait is held
+    to it (:func:`evoserve_compile.pdl.released`) and, when it holds, is
+    verified; a kernel that names an upstream pointer requires its named
+    predecessor to be verified, which the caller decides over the whole
+    module (:meth:`Ordering.refuse`).
+
+    ``kernels`` are the entries checked, each with its parameters' types when
+    the build states them (a cubin module's signature), else ``None``: its
+    parameters are then named as its definition in ``preprocessed``, the
+    unit's preprocessed device source, names them. With ``owned``, such a
+    kernel is checked only when its definition lies in one of those
+    directories: a kernel a third-party header defines (a pinned source, a
+    distribution's data tree) keeps its vendor's contract, which this
+    repository does not state.
+    """  # noqa: D205
+    text = ptx.read_text()
+    device = preprocessed.read_text() if preprocessed is not None else None
+    roots = [root.resolve() for root in owned]
+    refused = []
+    ordering = Ordering()
+    for name, types in kernels.items():
+        if types is None and device is not None and roots:
+            file = pdl.defined_in(text, name, device)
+            if file is not None:
+                path = (source.parent / file).resolve()
+                if not any(path.is_relative_to(root) for root in roots):
+                    continue
+        violations = pdl.check(text, name, types, device)
+        predecessors, triggers = pdl.ordering(text, name)
+        if predecessors:
+            ordering.required[name] = predecessors
+        if triggers:
+            unreleased = pdl.released(text, name)
+            violations.extend(unreleased)
+            if not unreleased:
+                ordering.verified |= {name, pdl.unqualified(name) or name}
+        if violations:
+            refused.append(
+                f"{name} breaks the dependency-wait contract of programmatic "
+                f"dependent launch in {source} ({ptx}):\n"
+                + "\n".join(f"  {violation}" for violation in violations)
+            )
+    if refused:
+        raise SystemExit("\n".join(refused))
+    return ordering
+
+
 def objects(
     request: Request, units: Sequence[Unit], directory: pathlib.Path
 ) -> list[pathlib.Path]:
     """Compile each unit into an object in ``directory``; the objects, in the
     units' order.
+
+    On a target that launches dependent grids, each unit's kernels that wait
+    on their predecessors are held to the dependency-wait contract
+    (:func:`dependence`): a native module's entry may launch any of them with
+    programmatic dependent launch, and the PTX states no parameter's type, so
+    each is checked with every 64-bit parameter taken for a pointer and its
+    parameters named as its definition in the unit's preprocessed device
+    source names them. A kernel defined outside the package's sources and the
+    shared kernel headers is a third party's and is not checked.
     """  # noqa: D205
     made = [
         directory / f"{index}-{unit.source.name}.o"
         for index, unit in enumerate(units)
     ]
+    dependent = request.target.dependent_launch
+    keeps = [
+        directory / f"{index}-{unit.source.name}.keep" if dependent else None
+        for index, unit in enumerate(units)
+    ]
+    for keep in keeps:
+        if keep is not None:
+            keep.mkdir()
     run(
         request,
         [
-            (compile_command(request, unit, output), f"compiling {unit.source}")
-            for unit, output in zip(units, made, strict=True)
+            (
+                compile_command(request, unit, output, keep=keep),
+                f"compiling {unit.source}",
+            )
+            for unit, output, keep in zip(units, made, keeps, strict=True)
         ],
     )
+    # A kernel's predecessor may be another unit's: the launch-order
+    # statements are decided over the whole module.
+    ordering = Ordering()
+    for unit, keep in zip(units, keeps, strict=True):
+        ptx = kept(request, keep, "ptx") if keep is not None else None
+        if ptx is not None:
+            waiting = pdl.entries(ptx.read_text())
+            preprocessed = kept(request, keep, "cpp1.ii")
+            ordering.add(
+                dependence(
+                    ptx,
+                    unit.source,
+                    dict.fromkeys(waiting),
+                    preprocessed,
+                    [request.package, *includes(request)],
+                )
+            )
+    ordering.refuse(request.module)
     return made
 
 
@@ -413,42 +561,29 @@ def cubin(request: Request, unit: Unit, kernel: Kernel) -> None:
     profile scratch, and its signature in parameter order; it also records the
     definitions the unit was compiled with, the module's compile constants.
 
-    A kernel launched with programmatic dependent launch is also compiled to
-    PTX, with the same options, and refused when its entry breaks the
-    dependency-wait contract (:func:`evoserve_compile.pdl.check`), naming
-    each offending instruction, its line in that PTX and the parameter it
-    reaches.
+    A kernel launched with programmatic dependent launch is held to the
+    dependency-wait contract (:func:`dependence`) with the parameter types its
+    signature states.
     """
     output = request.output
     dependent = bool(kernel.pdl and request.target.dependent_launch)
     with scratch(request) as directory:
-        ptx = directory / f"{kernel.name}.ptx"
-        steps = [
-            (
-                compile_command(
-                    request, unit, output / MODULE_CUBIN, form="cubin"
-                ),
-                f"compiling {unit.source}",
-            )
-        ]
-        if dependent:
-            steps.append(
-                (
-                    compile_command(request, unit, ptx, form="ptx"),
-                    f"compiling {unit.source} to PTX",
-                )
-            )
-        run(request, steps)
-        if dependent:
-            violations = pdl.check(
-                ptx.read_text(), kernel.name, kernel.signature, kernel.constant
-            )
-            if violations:
+        keep = directory if dependent else None
+        command = compile_command(
+            request, unit, output / MODULE_CUBIN, form="cubin", keep=keep
+        )
+        run(request, [(command, f"compiling {unit.source}")])
+        if keep is not None:
+            ptx = kept(request, keep, "ptx")
+            if ptx is None:
                 raise SystemExit(
-                    f"{kernel.name} breaks the dependency-wait contract of "
-                    f"programmatic dependent launch in {unit.source}:\n"
-                    + "\n".join(f"  {violation}" for violation in violations)
+                    f"the compilation of {unit.source} kept no PTX"
                 )
+            # A cubin module holds one kernel, so an upstream pointer's
+            # predecessor is never verified in it.
+            dependence(
+                ptx, unit.source, {kernel.name: kernel.signature}
+            ).refuse(request.module)
     metadata = {
         "name": kernel.name,
         "num_warps": kernel.warps,

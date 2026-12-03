@@ -65,6 +65,7 @@
 #include <type_traits>
 
 #include "all_reduce_gated_residual_norm.h"
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -964,6 +965,12 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
     float eps,
     int32_t arrival_stride,
     int32_t skip_publish) {
+  // Model parameters, which no kernel of a step writes: read before the wait and through the
+  // read-only path.
+  EVOSERVE_PDL_CONSTANT(shared_weight);
+  EVOSERVE_PDL_CONSTANT(post_weight);
+  EVOSERVE_PDL_CONSTANT(gate);
+  EVOSERVE_PDL_CONSTANT(next_weight);
   constexpr int64_t kLaneU4 = (kLamportSlotBytes / NRanks) >> 4;
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -1216,6 +1223,12 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
     float eps,
     int32_t split_shift,
     int32_t chunk_shift) {
+  // Model parameters, which no kernel of a step writes: read before the wait and through the
+  // read-only path.
+  EVOSERVE_PDL_CONSTANT(shared_weight);
+  EVOSERVE_PDL_CONSTANT(post_weight);
+  EVOSERVE_PDL_CONSTANT(gate);
+  EVOSERVE_PDL_CONSTANT(next_weight);
   constexpr int kRankShift = (NRanks == 2) ? 1 : (NRanks == 4) ? 2 : 3;
   constexpr int64_t kBtInLaneU4 = (kBtInBytes / NRanks) >> 4;
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
@@ -1546,6 +1559,12 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_oneshot_bf16(
     int64_t hidden,
     float eps,
     int32_t arrival_stride) {
+  // Model parameters, which no kernel of a step writes: read before the wait and through the
+  // read-only path.
+  EVOSERVE_PDL_CONSTANT(shared_weight);
+  EVOSERVE_PDL_CONSTANT(post_weight);
+  EVOSERVE_PDL_CONSTANT(gate);
+  EVOSERVE_PDL_CONSTANT(next_weight);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -1664,6 +1683,12 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_b
     float eps,
     int32_t arrival_stride,
     int32_t act) {
+  // Model parameters, which no kernel of a step writes: read before the wait and through the
+  // read-only path.
+  EVOSERVE_PDL_CONSTANT(shared_weight);
+  EVOSERVE_PDL_CONSTANT(post_weight);
+  EVOSERVE_PDL_CONSTANT(gate);
+  EVOSERVE_PDL_CONSTANT(next_weight);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;

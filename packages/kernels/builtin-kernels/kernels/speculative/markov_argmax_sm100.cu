@@ -23,6 +23,8 @@
 #include <cstdio>
 #include <mutex>
 
+#include "evoserve_pdl.h"
+
 #ifndef EVOSERVE_MARKOV_ROUNDED
 #define EVOSERVE_MARKOV_ROUNDED 0
 #endif
@@ -277,6 +279,8 @@ dspark_markov_tma_kernel(
     int64_t vocab,
     int64_t parts) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // The Markov embedding table, a model parameter, read through the non-coherent path.
+  EVOSERVE_PDL_CONSTANT(markov_embed_ptr);
   static_assert(BM == 8 || BM == 16 || BM == 32 || BM == 64, "BM must be 8, 16, 32, or 64");
   static constexpr int kThreads = SINGLE_TILE ? 160 : 192;
   static constexpr int STAGES = 4;

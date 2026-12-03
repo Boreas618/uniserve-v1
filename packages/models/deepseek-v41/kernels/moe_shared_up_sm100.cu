@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include "evoserve_pdl.h"
 
 typedef struct evoserve_shared_up_call {
   const void* a_ptr;
@@ -964,6 +965,10 @@ __global__ void __launch_bounds__(192, 3) shared_up_small_kernel(
     float limit,
     int64_t splits,
     int64_t chunk_k) {
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(inter);
+  EVOSERVE_PDL_CONSTANT(depth);
+  EVOSERVE_PDL_CONSTANT(chunk_k);
   shared_up_impl<BM, STAGES, SPLIT_K, SWIZZLE>(
       &w_tmap,
       nullptr,
@@ -996,6 +1001,10 @@ __global__ void __launch_bounds__(224, (BM == 64 && !SPLIT_K) ? 2 : 3) shared_up
     float limit,
     int64_t splits,
     int64_t chunk_k) {
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(inter);
+  EVOSERVE_PDL_CONSTANT(depth);
+  EVOSERVE_PDL_CONSTANT(chunk_k);
   shared_up_impl<BM, STAGES, SPLIT_K, SWIZZLE>(
       &w_tmap,
       &a_tmap,
@@ -1037,6 +1046,9 @@ __global__ void __cluster_dims__(1, 1, 2) __launch_bounds__(224, 1)
         int64_t depth,
         float limit) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(inter);
+  EVOSERVE_PDL_CONSTANT(depth);
   static constexpr int BM = 64;
   static constexpr int STAGES = 3;
   static constexpr int ACC_COLS = 64;
@@ -1411,6 +1423,9 @@ __global__ void __cluster_dims__(1, 1, 4) __launch_bounds__(224, 1)
         int64_t depth,
         float limit) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(inter);
+  EVOSERVE_PDL_CONSTANT(depth);
   static_assert(
       BM == 32 || BM == 64 || BM == 128,
       "shared_up_c4_dsmem_kernel supports BM in {32, 64, 128}");

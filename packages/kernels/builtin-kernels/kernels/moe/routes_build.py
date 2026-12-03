@@ -67,14 +67,6 @@ KERNELS = {
 }
 
 
-#: Each kernel's expert weight stacks, model parameters no kernel of a step
-#: writes.
-CONSTANT = {
-    "evoserve_routes_up_gate_bf16": ("up_gate",),
-    "evoserve_routes_down_bf16": ("down",),
-    "evoserve_routes_down_shared_bf16": ("down", "shared_down"),
-}
-
 # The FP16 first and second products take the BF16 ones' parameters in FP16.
 for _element in ("up_gate", "down"):
     _warps, _signature = KERNELS[f"evoserve_routes_{_element}_bf16"]
@@ -85,9 +77,6 @@ for _element in ("up_gate", "down"):
             for name, kind in _signature.items()
         },
     )
-    CONSTANT[f"evoserve_routes_{_element}_f16"] = CONSTANT[
-        f"evoserve_routes_{_element}_bf16"
-    ]
 
 
 def compile(request):
@@ -107,6 +96,5 @@ def compile(request):
             signature=signature,
             shared=shared,
             pdl=True,
-            constant=CONSTANT[name],
         ),
     )

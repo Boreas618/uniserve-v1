@@ -25,6 +25,7 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
+#include "evoserve_pdl.h"
 
 #ifndef EVOSERVE_SWIZZLE_SCALES
 #define EVOSERVE_SWIZZLE_SCALES 0
@@ -349,6 +350,9 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
     int64_t tokens,
     int64_t width,
     int64_t chunk) {
+  // The hyper-connection mixing weights: model parameters, which no kernel of a step writes, read
+  // before the wait.
+  EVOSERVE_PDL_CONSTANT(fn_ptr);
   static constexpr int BM = 64;
   static constexpr int STAGES = 2;
   static constexpr int XT_BYTES = BM * 128;
@@ -591,6 +595,8 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
     uint8_t* __restrict__ scales_ptr,
     int64_t first,
     float eps) {
+    // The RMSNorm gain: a model parameter, which no kernel of a step writes, read before the wait.
+    EVOSERVE_PDL_CONSTANT(gamma_ptr);
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;  // 0..319
     const int warp = tid >> 5;    // 0..9
@@ -811,6 +817,9 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
     float factor,
     float low,
     float high) {
+    // The RoPE inverse frequencies: model parameters, which no kernel of a step writes, read before
+    // the wait.
+    EVOSERVE_PDL_CONSTANT(freq_ptr);
     static constexpr int DIM = EVOSERVE_DIM;
     static constexpr int ROPE = EVOSERVE_ROPE;
     static constexpr int PAIRS = ROPE / 2;  // 32
@@ -987,6 +996,8 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     uint8_t* __restrict__ codes_ptr,
     uint8_t* __restrict__ scales_ptr,
     float eps) {
+    // The RMSNorm gain: a model parameter, which no kernel of a step writes, read before the wait.
+    EVOSERVE_PDL_CONSTANT(gamma_ptr);
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;  // 0..319
     const int warp = tid >> 5;    // 0..9
@@ -1189,6 +1200,8 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
     uint8_t* __restrict__ codes_ptr,
     uint8_t* __restrict__ scales_ptr,
     float eps) {
+    // The RMSNorm gain: a model parameter, which no kernel of a step writes, read before the wait.
+    EVOSERVE_PDL_CONSTANT(gamma_ptr);
     static constexpr int THR = 160;
     static constexpr int VECS = 5120 / (THR * 8);  // 4
     static constexpr int WARPS = THR / 32;         // 5
@@ -1357,6 +1370,9 @@ extern "C" __global__ void __launch_bounds__(64) rope_heads_inv_quant_sm100(
     float factor,
     float low,
     float high) {
+    // The RoPE inverse frequencies: model parameters, which no kernel of a step writes, read before
+    // the wait.
+    EVOSERVE_PDL_CONSTANT(freq_ptr);
     static constexpr bool YARN = (EVOSERVE_YARN != 0);
     const int64_t blk = blockIdx.x;  // tok * heads + head
     const int64_t tok = blk / heads;
@@ -1529,6 +1545,11 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     float factor,
     float low,
     float high) {
+    // The query and KV RMSNorm gains and the RoPE inverse frequencies: model parameters, which no
+    // kernel of a step writes, read before the wait.
+    EVOSERVE_PDL_CONSTANT(q_norm_ptr);
+    EVOSERVE_PDL_CONSTANT(kv_norm_ptr);
+    EVOSERVE_PDL_CONSTANT(freq_ptr);
     static constexpr bool YARN = (EVOSERVE_YARN != 0);
     static constexpr int RATIO = EVOSERVE_RATIO;
     const int64_t tok = blockIdx.x;
@@ -1748,6 +1769,9 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
     float factor,
     float low,
     float high) {
+    // The RoPE inverse frequencies: model parameters, which no kernel of a step writes, read before
+    // the wait.
+    EVOSERVE_PDL_CONSTANT(freq_ptr);
     static constexpr bool YARN = (EVOSERVE_YARN != 0);
     const int64_t tok = static_cast<int64_t>(blockIdx.x >> 1);
     if (tok >= tokens) return;
@@ -1940,6 +1964,12 @@ extern "C" __global__ void __launch_bounds__(128) engram_hash_sm100(
     int64_t requests,
     int64_t tokens,
     int64_t vocabulary) {
+    // The engram's vocabulary map and hash tables: model parameters, which no kernel of a step
+    // writes, read before the wait.
+    EVOSERVE_PDL_CONSTANT(map_ptr);
+    EVOSERVE_PDL_CONSTANT(multipliers_ptr);
+    EVOSERVE_PDL_CONSTANT(primes_ptr);
+    EVOSERVE_PDL_CONSTANT(starts_ptr);
     static constexpr int LAYERS = EVOSERVE_LAYERS;
     static constexpr int NGRAM = EVOSERVE_NGRAM;
     static constexpr int HEADS = EVOSERVE_HEADS;
@@ -2040,6 +2070,10 @@ extern "C" __global__ void __launch_bounds__(32) engram_lookup_sm100(
     int64_t layer,
     int64_t first,
     int64_t rows) {
+    // The engram's embedding table and its scales: model parameters, which no kernel of a step
+    // writes, read before the wait.
+    EVOSERVE_PDL_CONSTANT(table_ptr);
+    EVOSERVE_PDL_CONSTANT(scale_ptr);
     static constexpr int LAYERS = EVOSERVE_LAYERS;
     static constexpr int COLS = EVOSERVE_COLS;
     static constexpr int DIM = EVOSERVE_DIM;
@@ -2126,6 +2160,10 @@ extern "C" __global__ void __launch_bounds__(320, 4) engram_gate_sm100(
     const __nv_bfloat16* __restrict__ k_weight_ptr,
     __nv_bfloat16* __restrict__ out_ptr,
     float eps) {
+    // The gate's query and key RMSNorm gains: model parameters, which no kernel of a step writes,
+    // read before the wait.
+    EVOSERVE_PDL_CONSTANT(q_weight_ptr);
+    EVOSERVE_PDL_CONSTANT(k_weight_ptr);
     static constexpr int HC = EVOSERVE_HC;
     static constexpr int DIM = 5120;
 
@@ -2284,6 +2322,11 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_sm100(
     float factor,
     float low,
     float high) {
+    // The query and KV RMSNorm gains and the RoPE inverse frequencies: model parameters, which no
+    // kernel of a step writes, read before the wait.
+    EVOSERVE_PDL_CONSTANT(q_norm_ptr);
+    EVOSERVE_PDL_CONSTANT(kv_norm_ptr);
+    EVOSERVE_PDL_CONSTANT(freq_ptr);
     static constexpr bool YARN = (EVOSERVE_YARN != 0);
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;
@@ -2481,6 +2524,12 @@ extern "C" __global__ void __launch_bounds__(256) compress_sm100(
     float factor,
     float low,
     float high) {
+    // The compressor's RMSNorm gains and key projection and the RoPE inverse frequencies: model
+    // parameters, which no kernel of a step writes, read before the wait.
+    EVOSERVE_PDL_CONSTANT(norm_ptr);
+    EVOSERVE_PDL_CONSTANT(wk_ptr);
+    EVOSERVE_PDL_CONSTANT(k_norm_ptr);
+    EVOSERVE_PDL_CONSTANT(freq_ptr);
     static constexpr int RATIO = EVOSERVE_RATIO;
     static constexpr int PROJ = EVOSERVE_PROJ;
     static constexpr bool YARN = (EVOSERVE_YARN != 0);
