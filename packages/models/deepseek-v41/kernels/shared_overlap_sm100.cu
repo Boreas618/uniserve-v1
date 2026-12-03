@@ -93,12 +93,13 @@ namespace {
 #define SHARED_PDL_RELEASE()
 #endif
 
-// The multiprocessors of `device`, which bound the few-SM `tcgen05` grids.
+// The multiprocessors of `device`, which bound the few-SM `tcgen05` grids; `0` when they cannot
+// be read, which the launch refuses.
 int device_sms(int device) {
   int sms = 0;
   if (cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device) != cudaSuccess ||
       sms <= 0) {
-    sms = 1;
+    return 0;
   }
   return sms;
 }
@@ -2033,7 +2034,12 @@ extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw
     if (carve_err != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(carve_err));
     }
-    const cudaError_t status = launch_shared_mlp(call, stream, device_sms(device));
+    const int sms = device_sms(device);
+    if (sms <= 0) {
+      return fail(call->error, sizeof(call->error),
+                  "shared_overlap_sm100 cannot read the device's multiprocessor count");
+    }
+    const cudaError_t status = launch_shared_mlp(call, stream, sms);
     if (status != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
     }
@@ -2081,7 +2087,12 @@ extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw
     if (carve_err != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(carve_err));
     }
-    const cudaError_t status = launch_shared_down_tcgen05(call, stream, device_sms(device));
+    const int sms = device_sms(device);
+    if (sms <= 0) {
+      return fail(call->error, sizeof(call->error),
+                  "shared_overlap_sm100 cannot read the device's multiprocessor count");
+    }
+    const cudaError_t status = launch_shared_down_tcgen05(call, stream, sms);
     if (status != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
     }
