@@ -962,9 +962,9 @@ pub trait Profiler: Send + Sync {
 
     /// A call of `operator` at `key` (the operator's name and the path its arguments specialize
     /// on, [`crate::call`]) is about to launch on `stream` inside the innermost range at `path`
-    /// (empty outside every range): launches a probe before it and returns the site
-    /// [`Profiler::launched`] is given, or `None` when the call carries no probe. The default
-    /// places none.
+    /// (empty outside every range, and under a context that records no launch table): launches a
+    /// probe before it and returns the site [`Profiler::launched`] is given, or `None` when the
+    /// call carries no probe. The default places none.
     ///
     /// # Errors
     ///
