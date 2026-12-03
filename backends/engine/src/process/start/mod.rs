@@ -595,13 +595,10 @@ pub(crate) fn start(
     // The compile environment of the executable's sysroot is brought to its lock while the
     // packages' modules build: a sysroot the host has not served before (an image's first
     // epoch) runs `uv sync` and describes its toolchain, seconds the start would otherwise
-    // wait for after the builds.
+    // wait for after the builds. A start that returns before its compile jobs take the
+    // environment waits for the sync as it drops it (`kernels::Syncing`).
     let environment = (!meta)
-        .then(|| {
-            std::thread::Builder::new()
-                .name("compile-environment".to_owned())
-                .spawn(crate::modules::kernels::environment)
-        })
+        .then(crate::modules::kernels::Syncing::spawn)
         .transpose()
         .context("spawning the compile environment's sync")?;
 
@@ -624,12 +621,7 @@ pub(crate) fn start(
     // The built-in kernels as the base every generation resolves its calls in, keyed for the
     // start's devices, and the compile jobs of what their profile runs name.
     let compiler = crate::modules::kernels::start(launch, meta, || match environment {
-        Some(syncing) => syncing.join().unwrap_or_else(|_| {
-            Err(compile::Error::Toolchain {
-                kind: None,
-                message: "the compile environment's sync panicked".to_owned(),
-            })
-        }),
+        Some(syncing) => syncing.wait(),
         None => crate::modules::kernels::environment(),
     })?;
 

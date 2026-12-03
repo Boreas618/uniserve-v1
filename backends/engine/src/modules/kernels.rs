@@ -384,6 +384,61 @@ pub(crate) fn environment() -> compile::Result<(compile::Environment, compile::T
     compile::Environment::of(sysroot())
 }
 
+/// What the compile environment's sync ([`environment`]) gives.
+type Synced = compile::Result<(compile::Environment, compile::Toolchain)>;
+
+/// The compile environment's sync ([`environment`]) running on a thread of its own beside the
+/// start's other work, which the start waits for on every path it takes: for the environment
+/// ([`Self::wait`]), or when it drops this, as a start does that fails before its compile jobs
+/// need the environment. A start that fails so never ends while uv writes the environment, so
+/// the epoch it belongs to is never torn down under an install uv has not finished (which leaves
+/// distributions without their files, for the next start to install again).
+pub(crate) struct Syncing(Option<std::thread::JoinHandle<Synced>>);
+
+impl Syncing {
+    /// Starts the sync on a thread named `compile-environment`.
+    ///
+    /// # Errors
+    ///
+    /// When the thread cannot be spawned.
+    pub(crate) fn spawn() -> std::io::Result<Self> {
+        Self::of(environment)
+    }
+
+    /// Starts `sync` on a thread named `compile-environment`.
+    fn of(sync: impl FnOnce() -> Synced + Send + 'static) -> std::io::Result<Self> {
+        let thread = std::thread::Builder::new()
+            .name("compile-environment".to_owned())
+            .spawn(sync)?;
+        Ok(Self(Some(thread)))
+    }
+
+    /// The environment, once the sync has ended.
+    ///
+    /// # Errors
+    ///
+    /// As [`environment`], and when the sync panicked.
+    pub(crate) fn wait(mut self) -> Synced {
+        let panicked = || compile::Error::Toolchain {
+            kind: None,
+            message: "the compile environment's sync panicked".to_owned(),
+        };
+        match self.0.take() {
+            Some(thread) => thread.join().unwrap_or_else(|_| Err(panicked())),
+            None => Err(panicked()),
+        }
+    }
+}
+
+impl Drop for Syncing {
+    /// Waits for a sync the start did not wait for, discarding what it gives.
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 /// What a module of a process that holds no device is keyed for: its keys only name the modules a
 /// profile run reaches, and no module of it is compiled or loaded.
 fn meta_build() -> Arc<Build> {
@@ -984,7 +1039,7 @@ mod tests {
     use compile::Key;
     use platform::DeviceId;
 
-    use super::{MAX_UNUSED_IMAGES, StageCache, prune_unused_entries};
+    use super::{MAX_UNUSED_IMAGES, StageCache, Syncing, prune_unused_entries};
 
     fn key(byte: char) -> Key {
         Key::parse(&byte.to_string().repeat(64)).unwrap()
@@ -1232,5 +1287,26 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
         assert_eq!(*third[0], 42);
         assert!(Arc::ptr_eq(&first[1], &third[1]));
+    }
+
+    #[test]
+    fn a_start_that_drops_the_sync_returns_only_once_the_sync_has_ended() {
+        let ended = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let syncing = {
+            let ended = std::sync::Arc::clone(&ended);
+            Syncing::of(move || {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(compile::Error::Toolchain {
+                    kind: None,
+                    message: "stand-in sync".to_owned(),
+                })
+            })
+            .unwrap()
+        };
+
+        drop(syncing);
+
+        assert!(ended.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
