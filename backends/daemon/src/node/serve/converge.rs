@@ -394,6 +394,7 @@ impl Node {
             peer_secret: target_info.peer_secret,
             spoken,
             highest_epoch: leader.epochs().highest_epoch(),
+            launches: leader.updater().launch_records(),
         };
         let payload_bytes = match handoff::encode_handover(&payload) {
             Ok(bytes) => bytes,

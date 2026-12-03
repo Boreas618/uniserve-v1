@@ -23,6 +23,7 @@ use crate::engine::control::EngineControl;
 use crate::leader::{Adapter, Leader};
 use crate::observation::record::Recorder;
 use crate::package::revision::Revisions;
+use crate::supervision::processes::LaunchRecord;
 use crate::supervision::{self, Daemon, ServiceHandoff};
 use crate::updates::{Updater, spawn_advancer};
 
@@ -298,6 +299,10 @@ struct Handoff {
     /// preserved across daemon `exec` so rolled-back/discarded epoch numbers are never reused.
     #[serde(default)]
     highest_epoch: u64,
+    /// Every launch the leader's updater knows ([`Updater::launch_records`]), so the next
+    /// image's retention of a closed epoch still proves the engines this image saw end.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    launches: Vec<LaunchRecord>,
     descriptors: Vec<RawFd>,
 }
 
@@ -649,6 +654,7 @@ pub(crate) async fn exec(
         previous,
         sysroot: Some(previous_sysroot.unwrap_or(own_sysroot)),
         highest_epoch: leader.epochs().highest_epoch(),
+        launches: leader.updater().launch_records(),
         descriptors: Vec::new(),
     };
     // The engines dial the request socket again once the next image runs; the dial waits in its
@@ -1518,6 +1524,7 @@ async fn restore(
         versions,
         sysroot,
         highest_epoch,
+        launches,
         ..
     } = handoff;
     let jobs = taken_jobs(jobs, &mut taken)?;
@@ -1644,6 +1651,9 @@ async fn restore(
     if highest_epoch > 0 {
         epoch_records.observe_epoch(highest_epoch);
     }
+    // The launches are taken before the updater's thread reads the first event: the exit of an
+    // engine the supervisor adopted alive finds its launch, and proves its end, here.
+    updates.adopt_launches(launches);
     spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
     let control = Arc::new(control);
     let adopted = adopt_replicas(&control, replicas, &config, &recorder).await?;

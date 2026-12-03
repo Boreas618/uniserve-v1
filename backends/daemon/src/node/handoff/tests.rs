@@ -416,6 +416,7 @@ fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
         peer_secret: None,
         spoken: Vec::new(),
         highest_epoch: 7,
+        launches: Vec::new(),
     };
     let encoded = encode_handover(&payload).unwrap();
     let (decoded, _) = decode_and_validate_handover(&encoded, "model", "10.0.0.2").unwrap();
