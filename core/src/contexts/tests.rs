@@ -53,6 +53,7 @@ fn add_salted(m: &mut Contexts, home: usize, prompt: Vec<Token>, salt: Vec<u8>) 
         salt,
         skip_reading_prefix_cache: false,
         no_write: false,
+        chain: None,
     };
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
@@ -69,6 +70,7 @@ fn add_no_write(m: &mut Contexts, home: usize, prompt: Vec<Token>) -> usize {
         salt: Vec::new(),
         skip_reading_prefix_cache: false,
         no_write: true,
+        chain: None,
     };
     match take(m, input).as_slice() {
         [Output::Added { request }] => *request,
@@ -230,6 +232,48 @@ fn requests_of_different_salts_share_no_block_or_snapshot() {
     for (_, _, digest) in &mapped {
         assert!(published.contains(digest));
     }
+}
+
+/// Adds a request whose chain values were hashed beforehand as `chain`.
+fn add_chained(m: &mut Contexts, prompt: Vec<Token>, chain: Option<Chained>) -> usize {
+    let input = Input::AddRequest {
+        home: 0,
+        prompt,
+        inputs: Vec::new(),
+        salt: Vec::new(),
+        skip_reading_prefix_cache: false,
+        no_write: false,
+        chain,
+    };
+    match take(m, input).as_slice() {
+        [Output::Added { request }] => *request,
+        other => panic!("expected Added, got {other:?}"),
+    }
+}
+
+/// A request registered with its chain hashed beforehand maps the cached prefix of its own
+/// record; a chain of another record or block size is not taken for it.
+#[test]
+fn a_chain_hashed_beforehand_maps_only_its_own_record() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv()], 1);
+    let prompt = vec![1, 2, 3, 4, 5];
+    let a = add(&mut m, 0, prompt.clone());
+    admit_request(&mut m, a);
+    assert_eq!(step(&mut m, a, 4, Vec::new()).published.len(), 2);
+
+    // The chain of the same record maps both published blocks.
+    let own = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 2);
+    let b = add_chained(&mut m, prompt.clone(), own);
+    assert_eq!(admit_request(&mut m, b).0, 4);
+
+    // The chain of a record that shares no block, or of another block size, is hashed again
+    // from the record itself, which still maps the published blocks.
+    let other = Chained::new(Vec::new(), vec![9, 9, 9, 9, 9], Vec::new(), 2);
+    let c = add_chained(&mut m, prompt.clone(), other);
+    assert_eq!(admit_request(&mut m, c).0, 4);
+    let wider = Chained::new(Vec::new(), prompt.clone(), Vec::new(), 4);
+    let d = add_chained(&mut m, prompt, wider);
+    assert_eq!(admit_request(&mut m, d).0, 4);
 }
 
 /// A request starts at the deepest block-aligned depth every context reaches: past the
@@ -1597,6 +1641,7 @@ fn reclaim_and_learned_stay_fast_at_full_prefix_cache_scale() {
                 salt: Vec::new(),
                 skip_reading_prefix_cache: false,
                 no_write: false,
+                chain: None,
             },
         );
         let slot = match out.as_slice() {

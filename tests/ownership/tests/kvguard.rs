@@ -95,6 +95,7 @@ fn b05_positions_past_a_request_s_length_are_refused() {
             salt: Vec::new(),
             skip_reading_prefix_cache: false,
             no_write: false,
+            chain: None,
         },
     );
     step(&mut machine, ContextInput::Admit { request: 0 });

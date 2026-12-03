@@ -68,4 +68,5 @@ mod types;
 
 #[cfg(verus_keep_ghost)]
 pub use spec::*;
+pub use keys::Chained;
 pub use types::*;

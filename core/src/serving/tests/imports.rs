@@ -22,6 +22,7 @@ fn arrive_importing(
         no_write: false,
         continues: false,
         import: Some(through),
+        chain: None,
     }));
     settled(s)
 }
