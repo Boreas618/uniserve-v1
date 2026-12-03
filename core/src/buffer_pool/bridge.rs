@@ -12,13 +12,17 @@
 //! - Every such state's projection satisfies P1 isolation ([`spec::spec_p1_isolation`]) and P2
 //!   integrity apart from its pin clause ([`spec_p2_integrity_except_pins`])
 //!   (`lemma_inv_refines_spec_isolation`), also invoked by every [`crate::Machine::take`].
+//! - Every such state's projection satisfies P5 trial visibility
+//!   ([`spec::spec_p5_trial_visibility`]): an owner pins a device copy only when its session
+//!   sees the copy's maker (`lemma_inv_refines_spec_visibility`), also invoked by every
+//!   [`crate::Machine::take`].
 //! - The memory the code places a run in, [`BufferPool::lies_in_spec`], is the one the model
 //!   names, [`spec::spec_lies_in`] (`lemma_lies_in_refines`).
 //!
 //! The projection states the regions and the memory of each region that lies in one, owners, slots, host copies, trial, `completed` words,
-//! epochs, and capacity words; it does not project owner tables, device copies, validity,
-//! deferred work, copies, or tasks (they project to empty), and its unit roles are only `Free`
-//! and `Retired`. `KvCore`'s inductive invariant [`spec::spec_inv`] therefore does not hold of
+//! epochs, capacity words, owner tables, device copies with their makers, and validity; it does
+//! not project deferred work, copies, or tasks (they project to empty), and its unit roles are
+//! only `Free` and `Retired`. `KvCore`'s inductive invariant [`spec::spec_inv`] therefore does not hold of
 //! the projection of a pool that holds blocks, and the model's per-action refinement lemmas do
 //! not apply to it: a block of the pool has several units and runs where the model's has one,
 //! and one handler is a path of several model steps (a load of several keys, an open's `Grow`
@@ -1822,6 +1826,11 @@ impl BufferPool {
             spec_block_first(self.blocks@, bid).0 == r,
             self.blocks@[bid as int].unwrap().valid.nonempty_spec(),
             super::entry_device_refs(self.cache.map_view()[k], bid) >= 1,
+            // The projected visibility is the maker of that block's device copy.
+            exists|d: int|
+                0 <= d < self.cache.map_view()[k].device@.len()
+                    && (#[trigger] self.cache.map_view()[k].device@[d]).0 == bid
+                    && self.spec_view().vis_d[(k, r)] == self.cache.map_view()[k].device@[d].1,
     {
         assert(self.cache.keys_spec().subrange(0, self.cache.keys_spec().len() as int) =~= self.cache.keys_spec());
         assert(self.cache.vals_spec().subrange(0, self.cache.vals_spec().len() as int) =~= self.cache.vals_spec());
@@ -1844,6 +1853,7 @@ impl BufferPool {
         let ci = choose|i: int| 0 <= i < self.cache.keys_spec().len() && self.cache.keys_spec()[i] == k;
         self.cache.lemma_map_view_at(ci);
         assert(self.cache.vals_spec()[ci].device@[d].0 == bid);
+        assert(self.spec_view().vis_d[(k, r)] == dev[d].1);
         bid
     }
 
@@ -2236,6 +2246,72 @@ impl BufferPool {
             &&& s.valid.dom().contains(u)
         } by {
             self.lemma_spec_hcache_entry_integrity(k);
+        };
+    }
+
+    /// P5 pin clause for one pin of one device-cache entry: an owner pinning the unit of a device
+    /// copy that an epoch on trial made is of a session of that epoch (`pins_visible_wf`).
+    proof fn lemma_spec_pin_visible(&self, k: Key, r: u8, o: SpecOwner, c: u8, p: u32)
+        requires
+            self.inv(),
+            self.spec_view().cache.dom().contains((k, r)),
+            self.spec_view().vis_d[(k, r)].is_some(),
+            self.spec_view().table.dom().contains((o, c, p)),
+            self.spec_view().table[(o, c, p)] == SpecTableEntry::Shared(self.spec_view().cache[(k, r)]),
+        ensures
+            self.spec_view().owner_epoch.dom().contains(o),
+            self.spec_view().owner_epoch[o] == self.spec_view().vis_d[(k, r)].unwrap(),
+    {
+        let s = self.spec_view();
+        let b = self.lemma_cache_block(k, r);
+        let b2 = self.lemma_table_block(o, c, p);
+        self.lemma_first_injective(b, b2);
+        let dev = self.cache.map_view()[k].device@;
+        let d = choose|d: int|
+            0 <= d < dev.len() && (#[trigger] dev[d]).0 == b && s.vis_d[(k, r)] == dev[d].1;
+        let owners = self.owners.map_view();
+        assert(super::table_sorted(owners[o].tables@[c as int]@));
+        lemma_owner_shared_ref(owners[o], c, p, b);
+        assert(super::owner_pins(owners, o, b));
+        assert(self.cache.map_view().dom().contains(k));
+        reveal(super::pins_visible_wf);
+        assert(super::device_pins_visible(owners, self.sessions.map_view(), dev[d]));
+        assert(super::spec_visible_client(self.sessions.map_view(), dev[d].1, o.0));
+    }
+
+    /// P5 (trial visibility) holds of the projection of every pool satisfying
+    /// [`BufferPool::inv`]: an owner pins a device copy that an epoch on trial made only while its
+    /// session is of that epoch. The projection has no copies or tasks, so P5's clauses about them
+    /// hold of it vacuously.
+    pub proof fn lemma_inv_refines_spec_visibility(&self)
+        requires
+            self.inv(),
+        ensures
+            spec::spec_p5_trial_visibility(self.spec_view()),
+    {
+        let s = self.spec_view();
+        assert forall|k: Key, r: u8|
+            #[trigger] s.cache.dom().contains((k, r))
+                && s.vis_d.dom().contains((k, r))
+                && s.vis_d[(k, r)].is_some()
+        implies {
+            let u = s.cache[(k, r)];
+            let maker = s.vis_d[(k, r)].unwrap();
+            &&& forall|o: SpecOwner, cls: u8, pos: u32|
+                #[trigger] s.table.dom().contains((o, cls, pos))
+                    && s.table[(o, cls, pos)] == SpecTableEntry::Shared(u)
+                    ==> s.owner_epoch.dom().contains(o) && s.owner_epoch[o] == maker
+            &&& forall|cp: SpecCopy|
+                #[trigger] s.copies.contains(cp) && cp.read == u ==> cp.epoch == maker
+        } by {
+            let u = s.cache[(k, r)];
+            assert forall|o: SpecOwner, cls: u8, pos: u32|
+                #[trigger] s.table.dom().contains((o, cls, pos))
+                    && s.table[(o, cls, pos)] == SpecTableEntry::Shared(u)
+            implies s.owner_epoch.dom().contains(o) && s.owner_epoch[o] == s.vis_d[(k, r)].unwrap()
+            by {
+                self.lemma_spec_pin_visible(k, r, o, cls, pos);
+            };
         };
     }
 

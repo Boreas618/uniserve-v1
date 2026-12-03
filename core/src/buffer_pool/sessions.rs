@@ -148,6 +148,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).sessions_spec() == old(self).sessions_spec(),
             final(self).inv(),
             super::keeps_held(*old(self), *final(self)),
             super::keeps_outputs(*old(self), *final(self)),
@@ -403,6 +404,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
             held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
@@ -418,6 +420,7 @@ impl BufferPool {
         }
         while self.segments.len() <= space as usize
             invariant
+                self.sessions == old(self).sessions,
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
                 held_eq(self.ghost_priv@, old(self).ghost_priv@),
@@ -433,6 +436,7 @@ impl BufferPool {
         let mut at: usize = 0;
         while at < table.len() && table[at].1 < first
             invariant
+                self.sessions == old(self).sessions,
                 0 <= at <= table@.len(),
             decreases table@.len() - at,
         {
@@ -661,6 +665,7 @@ impl BufferPool {
             old(self).inv(),
             match memory { Some(m) => m < 64, None => true },
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -1003,6 +1008,7 @@ impl BufferPool {
         let mut ri: usize = 0;
         while ri < open.regions.len()
             invariant
+                self.sessions == old(self).sessions,
                 self.inv(),
                 self.ghost_held@ == old(self).ghost_held@,
                 self.ghost_priv@ == old(self).ghost_priv@,
@@ -1025,6 +1031,7 @@ impl BufferPool {
         let mut rj: usize = 0;
         while rj < open.regions.len()
             invariant
+                self.sessions == old(self).sessions,
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
                 held_eq(self.ghost_priv@, old(self).ghost_priv@),
@@ -1048,6 +1055,7 @@ impl BufferPool {
             let mut si: usize = 0;
             while si < stated.segments.len()
                 invariant
+                    self.sessions == old(self).sessions,
                     self.inv(),
                     held_eq(self.ghost_held@, old(self).ghost_held@),
                     held_eq(self.ghost_priv@, old(self).ghost_priv@),
@@ -1099,6 +1107,7 @@ impl BufferPool {
         let mut ci: usize = 0;
         while ci < open.classes.len()
             invariant
+                self.sessions == old(self).sessions,
                 0 <= ci <= open.classes@.len(),
             decreases open.classes@.len() - ci,
         {
@@ -1117,6 +1126,7 @@ impl BufferPool {
         let mut gi: usize = 0;
         while gi < open.groups.len()
             invariant
+                self.sessions == old(self).sessions,
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
                 held_eq(self.ghost_priv@, old(self).ghost_priv@),
@@ -1136,6 +1146,7 @@ impl BufferPool {
             let mut pi: usize = 0;
             while pi < group.parts.len()
                 invariant
+                    self.sessions == old(self).sessions,
                     self.inv(),
                     held_eq(self.ghost_held@, old(self).ghost_held@),
                     held_eq(self.ghost_priv@, old(self).ghost_priv@),
@@ -1151,6 +1162,7 @@ impl BufferPool {
                 let mut pj: usize = 0;
                 while pj < plist.len()
                     invariant
+                        self.sessions == old(self).sessions,
                         self.inv(),
                         held_eq(self.ghost_held@, old(self).ghost_held@),
                         held_eq(self.ghost_priv@, old(self).ghost_priv@),
@@ -1243,6 +1255,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             held_eq(final(self).ghost_held@, old(self).ghost_held@),
             held_eq(final(self).ghost_priv@, old(self).ghost_priv@),
@@ -1254,6 +1267,7 @@ impl BufferPool {
         let mut i: usize = 0;
         while i < self.spaces.len()
             invariant
+                self.sessions == old(self).sessions,
                 self.inv(),
                 held_eq(self.ghost_held@, old(self).ghost_held@),
                 held_eq(self.ghost_priv@, old(self).ghost_priv@),
@@ -1300,6 +1314,7 @@ impl BufferPool {
         requires
             old(self).inv(),
         ensures
+            final(self).sessions == old(self).sessions,
             final(self).inv(),
             final(self).ghost_held@ == old(self).ghost_held@,
             final(self).ghost_priv@ == old(self).ghost_priv@,
@@ -2576,6 +2591,7 @@ impl BufferPool {
     )
         requires
             old(self).inv(),
+            !old(self).sessions.dom_spec().contains(client),
             forall|k: int| 0 <= k < groups@.len() ==> (#[trigger] groups@[k]).1.deferred@.len() == 0
                 && groups@[k].1.memory < 64,
         ensures
@@ -3211,6 +3227,7 @@ impl BufferPool {
             decreases self.cache.keys_spec().len() - i,
         {
             let ghost pre_cache = self.cache.vals_spec();
+            let ghost pre_map = self.cache.map_view();
             let ghost pre_entry = pre_cache[i as int];
             let mut entry = super::Entry {
                 class: 0,
@@ -3230,6 +3247,8 @@ impl BufferPool {
                     0 <= d <= dlen,
                     forall|q: int| 0 <= q < dlen ==> (#[trigger] entry.device@[q]).0 == orig_dev[q].0,
                     forall|q: int| 0 <= q < d ==> (#[trigger] entry.device@[q]).1 != Some(epoch),
+                    forall|q: int| 0 <= q < dlen
+                        ==> #[trigger] entry.device@[q] == orig_dev[q] || entry.device@[q].1 is None,
                 decreases dlen - d,
             {
                 if entry.device[d].1 == Some(epoch) {
@@ -3246,6 +3265,44 @@ impl BufferPool {
             let ghost new_entry = entry;
             self.cache.swap_val(i, &mut entry);
             proof {
+                // Clearing a maker makes a copy visible to every session: every pin stays visible (P5).
+                let key = self.cache.keys_spec()[i as int];
+                self.cache.lemma_wf_lens();
+                self.cache.lemma_map_view_at(i as int);
+                assert(pre_map.dom().contains(key));
+                assert(pre_map[key] == pre_entry);
+                assert(self.cache.map_view() =~= pre_map.insert(key, new_entry));
+                assert forall|q: int| 0 <= q < new_entry.device@.len()
+                implies (exists|d2: int| 0 <= d2 < pre_map[key].device@.len()
+                        && pre_map[key].device@[d2] == #[trigger] new_entry.device@[q])
+                    || super::device_pins_visible(
+                        self.owners.map_view(),
+                        self.sessions.map_view(),
+                        new_entry.device@[q],
+                    )
+                by {
+                    if new_entry.device@[q] == orig_dev[q] {
+                        assert(pre_map[key].device@[q] == new_entry.device@[q]);
+                    }
+                };
+                super::lemma_pins_visible_entry(
+                    self.owners.map_view(),
+                    pre_map,
+                    self.sessions.map_view(),
+                    key,
+                    new_entry,
+                );
+                // Every device copy keeps its position and block, so every load fill stays
+                // visible.
+                assert(pre_entry.device@ == orig_dev);
+                super::lemma_cache_entry_kept(pre_map, key, new_entry, None);
+                super::lemma_fills_visible_cache(
+                    self.copies.map_view(),
+                    pre_map,
+                    self.cache.map_view(),
+                    self.sessions.map_view(),
+                    None,
+                );
                 assert forall|b: BlockId| #[trigger] block_refs_ok_fields(
                     self.blocks@,
                     self.ghost_held@,
