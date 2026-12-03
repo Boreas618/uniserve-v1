@@ -1618,7 +1618,7 @@ impl MainProcess {
                 let handled = match accepted {
                     handlers::AcceptedFrame::NeedMore => wire::HandledBytes {
                         need_more: true,
-                        need_bytes: u64::try_from(handlers::awaited_bytes(&req.input))
+                        need_bytes: u64::try_from(handlers::low_water_mark(&req.input))
                             .unwrap_or(u64::MAX),
                         consumed: 0,
                         response: Vec::new(),

@@ -84,7 +84,7 @@ async fn a_job_survives_the_daemons_exec() {
 
     // The exec's pause, and the records as the handoff carries them.
     let mut descriptors = Descriptors::default();
-    let handed = hand_jobs(leader.jobs().pause().await, &mut descriptors).unwrap();
+    let handed = hand_jobs(leader.jobs().save().await, &mut descriptors).unwrap();
     let encoded = service::msgpack::encode(&handed).unwrap();
     drop(leader);
     let handed: Vec<JobHandoff> = service::msgpack::decode(&encoded).unwrap();
