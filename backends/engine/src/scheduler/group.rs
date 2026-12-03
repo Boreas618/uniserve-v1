@@ -101,8 +101,8 @@ pub(super) fn served_features(groups: &[WorkerGroup]) -> GenerationFeatures {
     }
 }
 
-/// `config` with its limits lowered to what `groups`' workers hold, once the deployment passes
-/// the startup checks (SD §7.1).
+/// `config` with its limits lowered to what `groups`' workers hold, once the deployment passes the
+/// startup checks.
 ///
 /// # Errors
 ///

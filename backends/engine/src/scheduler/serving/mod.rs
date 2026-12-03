@@ -2,8 +2,7 @@
 //! [`evoserve_core::serving::Serving`].
 //!
 //! The machine decides; the driver performs. Every output of the machine becomes its effect here,
-//! and every completion of an effect goes back to the machine as an input (core-audit §2,
-//! principles 4 and 5):
+//! and every completion of an effect goes back to the machine as an input:
 //!
 //! | Output | Effect | Input fed back |
 //! | --- | --- | --- |
@@ -1035,11 +1034,11 @@ impl Scheduler {
 }
 
 impl Scheduler {
-    /// The host tier's write policy (SD §4.4 "The write policy"): every block a commit
-    /// published of a class with a host tier is offered to the machine to store there, once; a
-    /// sliding window's block only when the window still reads it at an aligned boundary of
-    /// the request's prompt (the deepest a reissue of the prompt can reuse, and the prompt's
-    /// last), so that a later prompt that reuses that boundary finds its window on the host.
+    /// The host tier's write policy: every block a commit published of a class with a host tier is
+    /// offered to the machine to store there, once; a sliding window's block only when the window
+    /// still reads it at an aligned boundary of the request's prompt (the deepest a reissue of the
+    /// prompt can reuse, and the prompt's last), so that a later prompt that reuses that boundary
+    /// finds its window on the host.
     pub(in crate::scheduler::serving) fn offer(&mut self, request: RequestId, blocks: Vec<(usize, usize, Key, usize)>) {
         if self.hosted.is_empty() {
             return;

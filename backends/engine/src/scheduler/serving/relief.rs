@@ -1,5 +1,5 @@
 //! Capacity calculations, shortage relief, preemption, and readmission (`Scheduler::relieve`,
-//! `preempt`, `readmit`, SD §4.4).
+//! `preempt`, `readmit`).
 
 use std::collections::HashMap;
 
@@ -12,8 +12,8 @@ use storage::runtime::{self, OwnerId};
 use super::Loading;
 use super::super::Scheduler;
 
-/// The low watermark of a shortage's relief: the blocks of each appended context a running
-/// request takes beyond its next step, which the relief frees ahead for it (SD §4.4).
+/// The low watermark of a shortage's relief: the blocks of each appended context a running request
+/// takes beyond its next step, which the relief frees ahead for it.
 const LOW_WATERMARK: usize = 1;
 
 /// The fewest unheld blocks a shortage's relief lends the schedule's `preempt`.
@@ -554,10 +554,9 @@ impl Scheduler {
         lack
     }
 
-    /// The bytes per arena one step of group `index` may place (SD §4.5, as main's victim
-    /// reserve states it): per class, the blocks of the step's tokens and
-    /// [`LOW_WATERMARK`] blocks per running request of an appended context, and a checkpoint
-    /// page per running request of an overwritten one.
+    /// The bytes per arena one step of group `index` may place: per class, the blocks of the step's
+    /// tokens and [`LOW_WATERMARK`] blocks per running request of an appended context, and a
+    /// checkpoint page per running request of an overwritten one.
     fn step_reserve(&self, index: usize) -> HashMap<u32, u64> {
         let mut reserve: HashMap<u32, u64> = HashMap::new();
         for &class in &self.contexts {

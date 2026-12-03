@@ -19,10 +19,9 @@ use storage::runtime::{self, GroupId, OwnerId};
 
 use crate::batch::{Batch, BatchId, Capacity};
 
-/// The executor of a scheduler's worker groups, as the scheduler drives it (BP §9 and §17, A1
-/// to A4): the seam between the scheduler, which decides through the core's machines what each
-/// batch computes and which pages each request holds, and the workers, which run the batches and
-/// keep the device tables.
+/// The executor of a scheduler's worker groups, as the scheduler drives it: the seam between the
+/// scheduler, which decides through the core's machines what each batch computes and which pages
+/// each request holds, and the workers, which run the batches and keep the device tables.
 ///
 /// - `submit`: the batch's output arrives exactly once as [`Message::Output`]. Each call row of
 ///   a token batch ([`crate::batch::Row`]) is one row of a step the core launched
@@ -215,8 +214,8 @@ pub enum Output {
     Events(Vec<(RequestId, Event)>),
     /// The statistics of the last second.
     Stats(SchedulerStats),
-    /// The serving schedule faulted, with this fault, and the schedule it replaced serves again,
-    /// or with none a fresh instance of it (SD §5.2 "Faults").
+    /// The serving schedule faulted, with this fault, and the schedule it replaced serves again, or
+    /// with none a fresh instance of it.
     ScheduleRolledBack(String),
     /// A batch computed non-finite logits for these requests.
     NumericalFault(BatchId, Vec<RequestId>),
@@ -357,8 +356,7 @@ pub(super) fn migratable(cause: MigrationCause) -> Event {
     }
 }
 
-/// The base's clock, in seconds since the Unix epoch, at the instant `at` (SD §7.2 "Timestamps
-/// of `Scheduled`", `S/clock.rs:39`).
+/// The base's clock, in seconds since the Unix epoch, at the instant `at`.
 pub(super) fn unix_secs(at: Instant) -> f64 {
     registry::clock::at(at) as f64 / 1e9
 }

@@ -498,7 +498,7 @@ fn steps_function(calls: &[u32], steps: u32) -> Option<u32> {
     None
 }
 
-/// The events a request's window keeps free for its terminal events (SD §7.1).
+/// The events a request's window keeps free for its terminal events.
 pub(super) const TERMINAL_RESERVE: u32 = 2;
 
 /// A request's entry in the execution cache, from its arrival to its `Forget`.
@@ -563,7 +563,7 @@ pub(super) struct Entry {
     pub(super) terminal: Option<Event>,
     /// Whether its terminal was sent.
     pub(super) ended: bool,
-    /// A warm-up request of the engine: its events are dropped (SD §3.2).
+    /// A warm-up request of the engine: its events are dropped.
     pub(super) warm_up: bool,
     /// The lend of its committed positions the pool took for the replica that continues it, with
     /// the cause its end names (`Migratable { cause, lend }`): `Handoff` for P/D, the drain's
