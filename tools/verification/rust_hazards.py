@@ -415,7 +415,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/calls.rs",
                     old="""        let mut more = self.lent.len() > 0;
         while more
             invariant
@@ -434,7 +434,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="self.lend(interface, object, extent, access, term)",
                     new="self.lend(interface, object, extent, access, Term::Mount)",
                 ),
@@ -445,7 +445,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="""            if let Err(fault) = self.check(handle, interface, access) {
                 return Err(fault);
             }""",
@@ -458,7 +458,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R1",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="if !extent.subset_of(&outer) {",
                     new="if false && !extent.subset_of(&outer) {",
                 ),
@@ -469,7 +469,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="""        if access_lt(entry.access, access) {
             return Err(Fault::ReadOnly(handle));
         }""",
@@ -485,7 +485,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="if other == handle && writes {",
                     new="if false && other == handle && writes {",
                 ),
@@ -496,7 +496,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="""        let entry = Entry {
             object,
             interface,
@@ -519,7 +519,7 @@ REGISTRY_MODEL = ModelSpec(
             expected_prop="R2",
             mutations=(
                 Mutation(
-                    rel_path="core/src/handles.rs",
+                    rel_path="core/src/handles/lending.rs",
                     old="""        if access_lt(held, access) {
             return Err(Fault::ReadOnly(source));
         }""",
