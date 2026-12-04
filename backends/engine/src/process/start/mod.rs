@@ -820,6 +820,8 @@ pub(crate) fn start(
     } else {
         Counters::start(&streams)
     };
+    // The kernels' records, which the counters' kernel record carries, once the counters run.
+    crate::profiling::kernel_records::set(launch.engine_config.profiling.kernel_records.as_deref());
 
     let peers = binding.served_by_peers()?;
     let mut capacities = capacities(&ranks, &open, (&peers, stated_by_peers))?;
@@ -1025,6 +1027,8 @@ fn start_peer(
     } else {
         Counters::start(&streams)
     };
+    // The kernels' records, which the counters' kernel record carries, once the counters run.
+    crate::profiling::kernel_records::set(launch.engine_config.profiling.kernel_records.as_deref());
 
     let mut capacities = capacities(&ranks, &open, (&[], Vec::new()))?;
     served(&mut capacities, (&ranks, &workers), &open)?;

@@ -887,6 +887,7 @@ impl Deployment {
             compare_timeout: proto::config::DEFAULT_COMPARE_TIMEOUT,
             shadow: proto::config::ShadowBounds::default(),
             nvtx_ranges: false,
+            kernel_records: None,
             kv_events: Default::default(),
             // Each step takes the bound of its step values, so they state the deployment's.
             starvation_timeout: proto::config::DEFAULT_STARVATION_TIMEOUT,

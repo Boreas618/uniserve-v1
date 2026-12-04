@@ -687,6 +687,14 @@ pub struct ProfilingConfig {
     /// its engine's next step values ([`Tuning`](crate::config::Tuning)).
     #[reload(step)]
     pub nvtx_ranges: bool,
+    /// The directory each main process writes CUPTI's record of every kernel its ranks run to,
+    /// while set: `kernel-records-<pid>.jsonl`, started anew each time the value is set
+    /// (`docs/profiling.md`, Kernel records). A graph launch's kernels are recorded one by one,
+    /// so while set every graph executable is instantiated again for node records and each
+    /// kernel pays its timestamps; unset, the executables are instantiated again for whole-graph
+    /// records. Every main process switches it with its engine's next step values.
+    #[reload(step)]
+    pub kernel_records: Option<PathBuf>,
     /// How far back a read of the `span` events reaches: the spans that ended longer ago are not
     /// read, whatever the processes' rings still hold. Read by the leader at each query.
     #[serde(with = "values::duration")]
@@ -701,6 +709,7 @@ impl Default for ProfilingConfig {
     fn default() -> Self {
         Self {
             nvtx_ranges: false,
+            kernel_records: None,
             span_window: DEFAULT_SPAN_WINDOW,
         }
     }

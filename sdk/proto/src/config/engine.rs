@@ -654,6 +654,7 @@ impl EngineConfig {
         } = speculative;
         let ProfilingConfig {
             nvtx_ranges: _,
+            kernel_records: _,
             span_window: _,
         } = profiling;
         BuildPart {
@@ -1080,6 +1081,10 @@ pub struct Tuning {
     pub shadow: ShadowBounds,
     /// Whether the processes emit their NVTX ranges (`profiling_config.nvtx_ranges`).
     pub nvtx_ranges: bool,
+    /// Where the processes write the kernels' CUPTI records, while set
+    /// (`profiling_config.kernel_records`).
+    #[serde(default)]
+    pub kernel_records: Option<std::path::PathBuf>,
     /// Where and how the schedulers publish their KV events (`kv_events_config`).
     #[serde(default)]
     pub kv_events: KvEventsConfig,
@@ -1125,6 +1130,7 @@ impl Tuning {
             compare_timeout: config.worker.compare_timeout,
             shadow: config.worker.shadow,
             nvtx_ranges: config.profiling.nvtx_ranges,
+            kernel_records: config.profiling.kernel_records.clone(),
             kv_events: config.kv_events.clone(),
             starvation_timeout: config.scheduler.starvation_timeout,
             prefetch_min_tokens: config.scheduler.prefetch_min_tokens,
@@ -1168,6 +1174,10 @@ impl Tuning {
                 operator_tolerance: self.shadow.operator_tolerance,
             }),
             nvtx_ranges: self.nvtx_ranges,
+            kernel_records: self
+                .kernel_records
+                .as_ref()
+                .map(|directory| directory.to_string_lossy().into_owned()),
             kv_events_endpoint: self.kv_events.endpoint.clone(),
             kv_events_replay_endpoint: self.kv_events.replay_endpoint.clone(),
             kv_events_topic: self.kv_events.topic.clone(),
@@ -1225,6 +1235,10 @@ impl Tuning {
                     operator_tolerance: bounds.operator_tolerance,
                 }),
             nvtx_ranges: command.nvtx_ranges,
+            kernel_records: command
+                .kernel_records
+                .as_ref()
+                .map(std::path::PathBuf::from),
             kv_events: KvEventsConfig {
                 endpoint: command.kv_events_endpoint.clone(),
                 replay_endpoint: command.kv_events_replay_endpoint.clone(),

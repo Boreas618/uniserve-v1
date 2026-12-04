@@ -5,6 +5,8 @@
 //!   time.
 //! - [`counters`]: the process's CUPTI subscription, and the watch of its threads' waits for the
 //!   device and the record of its streams' device time.
+//! - [`kernel_records`]: CUPTI's record of every kernel, written to a file while the step values
+//!   name a directory.
 //! - [`markers`]: the stamps of the device's timer a capture places at either side of the kernels
 //!   and functions the deployment's probes attached to, the process's `ops::Profiler`, whose
 //!   device code the built-in package's kernel sources hold (`sequence/range_marker`); their
@@ -26,6 +28,7 @@
 
 pub(crate) mod copies;
 pub(crate) mod counters;
+pub(crate) mod kernel_records;
 pub(crate) mod markers;
 pub(crate) mod probes;
 pub(crate) mod ranges;
