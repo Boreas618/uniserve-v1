@@ -32,6 +32,7 @@ pub mod batch;
 pub mod command;
 mod error;
 pub mod executor;
+mod heap;
 pub mod memory;
 pub mod modules;
 mod package;

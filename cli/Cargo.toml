@@ -32,6 +32,8 @@ daemon.workspace = true
 # executable's own image.
 engine.workspace = true
 mimalloc.workspace = true
+# The C allocator of every process of the executable (`main.rs`).
+tikv-jemalloc-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 service.workspace = true

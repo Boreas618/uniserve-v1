@@ -260,6 +260,9 @@ impl Capturer {
                     Some(Ok(context)) => context.enter().ok(),
                     _ => None,
                 };
+                // The driver's host memory of what the thread captures and instantiates lies in
+                // the capture arena, apart from the serving threads' (`crate::heap`).
+                crate::heap::bind();
 
                 // The native kernels whose first use ran on the device, over every generation
                 // the thread captures: each is rehearsed once. And the buckets rehearsed on the
@@ -277,6 +280,9 @@ impl Capturer {
                                 work,
                                 (&mut used, &mut rehearsed),
                             );
+                            // What the capture and its rehearsals freed goes back to the system
+                            // here, on this thread, rather than waiting for the next boundary.
+                            crate::heap::purge();
                         }
                         CaptureJob::Renew(runner, pair, done) => {
                             let previous = instances.insert(runner, pair);
@@ -432,6 +438,7 @@ fn capture(
                             Some(Ok(c)) => c.enter().ok(),
                             _ => None,
                         };
+                        crate::heap::bind();
                         run_retarget();
                     });
             }
@@ -605,6 +612,7 @@ fn capture(
                                         Some(Ok(c)) => c.enter().ok(),
                                         _ => None,
                                     };
+                                    crate::heap::bind();
                                     while !cancelled.load(Ordering::Acquire)
                                         && !failed_ref.load(Ordering::Acquire)
                                     {

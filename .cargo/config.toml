@@ -13,3 +13,10 @@
 # from its own crate's directory, which need not be the program's.
 [target.wasm32-unknown-unknown]
 rustflags = ["--cfg", 'getrandom_backend="custom"']
+
+# The options jemalloc, the executable's C allocator, is built with. `oversize_threshold:0` serves
+# a large allocation from its allocating thread's arena instead of jemalloc's dedicated arena for
+# them, which purges every such block on the thread that frees it: a serving thread would
+# otherwise purge pages on the step path (`engine::heap`).
+[env]
+JEMALLOC_SYS_WITH_MALLOC_CONF = "oversize_threshold:0"

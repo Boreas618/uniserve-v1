@@ -77,6 +77,13 @@ crate = "onig_sys"
 expression = "MIT AND BSD-2-Clause"
 license-files = [{ path = "oniguruma/COPYING", hash = 0x03585aee }]
 
+# `tikv-jemalloc-sys` builds the jemalloc C library it bundles, which is licensed apart from the
+# crate's own MIT or Apache-2.0 license; the program that links it carries both.
+[[licenses.clarify]]
+crate = "tikv-jemalloc-sys"
+expression = "(MIT OR Apache-2.0) AND BSD-2-Clause"
+license-files = [{ path = "jemalloc/COPYING", hash = 0x2cf035f8 }]
+
 [licenses.private]
 # The workspace's crates are unpublished and are checked like every other crate: each states its
 # license (`license.workspace = true`, or the tensor crate's own).
