@@ -1325,3 +1325,178 @@ fn member_disconnect_during_exec_fails_without_hanging() {
     );
     leader.stop().unwrap();
 }
+
+/// A member's lease outlasts a Storage Server start on the leader's node that takes longer than
+/// the third of the lease the member runs on past each renewal: the leader's service answers the
+/// member's heartbeats while its server's start reads the transfer calibration, so the process
+/// the member runs lives on, and the member's claim, which names the leader's server as its
+/// cluster directory, is answered once that server serves. The start is slow at an environmental
+/// boundary: the calibration record the settings name is a FIFO whose writer fills it only after
+/// the whole lease.
+#[test]
+fn a_members_lease_outlasts_a_slow_storage_start_on_the_leaders_node() {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use storage_server::transfer::calibration::{Calibration, Cost, FORMAT, LinkCost, Method};
+
+    let dir = tempfile::tempdir().unwrap();
+    let image = sleeper_image(dir.path());
+    // The member runs on a third of the lease past each renewal: one second.
+    let node_lease = Duration::from_secs(3);
+    let delay = node_lease;
+
+    // Both nodes' servers read the calibration their settings name: a current record of a host
+    // calibrated without its GPUs (host storage's link to itself alone), so no start runs the
+    // calibration step. The leader's server reads it first, at its start, from a FIFO.
+    let mut settings = storage::Settings::default();
+    settings.server.tcp = Some("127.0.0.1:0".parse().unwrap());
+    let record = dir.path().join("record.json");
+    Calibration {
+        format: FORMAT,
+        method: Method {
+            chunk_us: settings.server.transfer_chunk_us,
+            sample_bytes: 1 << 20,
+            samples: 1,
+        },
+        gpus: Vec::new(),
+        links: vec![LinkCost {
+            link: storage::protocol::Link {
+                source: storage::protocol::LinkEnd::Host,
+                destination: storage::protocol::LinkEnd::Host,
+            },
+            cost: Cost {
+                bytes_per_second: 1 << 30,
+                overhead_ns: 1,
+            },
+        }],
+        ends: Vec::new(),
+        remote: Vec::new(),
+    }
+    .write(&record)
+    .unwrap();
+    let calibration = dir.path().join("transfer-calibration.json");
+    let path = std::ffi::CString::new(calibration.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `path` is a valid NUL-terminated path for the call's duration.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    settings.server.transfer_calibration = Some(calibration.clone());
+
+    // The FIFO's writer: once the leader's start opened it for its first read, it waits the
+    // whole lease, puts the record in the FIFO's place for the start's later reads, and then
+    // writes the record through the FIFO and closes it, which ends the first read.
+    let writer = std::thread::spawn({
+        let calibration = calibration.clone();
+        let record = record.clone();
+        move || {
+            let opened = std::time::Instant::now();
+            let mut fifo = loop {
+                // A writer's non-blocking open fails until a reader holds the FIFO open.
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&calibration)
+                {
+                    Ok(fifo) => break fifo,
+                    Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
+                        assert!(
+                            opened.elapsed() < Duration::from_secs(60),
+                            "the leader's Storage Server reads its calibration"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("{error}"),
+                }
+            };
+            std::thread::sleep(delay);
+            let document = std::fs::read(&record).unwrap();
+            std::fs::rename(&record, &calibration).unwrap();
+            std::io::Write::write_all(&mut fifo, &document).unwrap();
+        }
+    });
+
+    let (join, join_ep) = Daemon::bind_join(&"127.0.0.1:0".parse().unwrap()).unwrap();
+    let options = |rank: u32, host: &str, ip: [u8; 4]| {
+        let runtime = dir.path().join(host);
+        std::fs::create_dir_all(&runtime).unwrap();
+        DaemonOptions {
+            deployment: "model".to_owned(),
+            runtime: ::service::RuntimeDirectory::within(&runtime).unwrap(),
+            gpus: dir.path().join(format!("{host}.gpus")),
+            nnodes: 2,
+            node_rank: rank,
+            host: host.to_owned(),
+            address: Some(ip.into()),
+            dist_init_addr: Some(join_ep.clone()),
+            socket: dir.path().join(format!("{host}.sock")),
+            join_timeout: JOIN_TIMEOUT,
+            join_wait: JOIN_WAIT,
+            node_lease,
+            storage: settings.clone(),
+            image: image.clone(),
+        }
+    };
+    let leader_thread = std::thread::spawn({
+        let options = options(0, "leader", [127, 0, 0, 1]);
+        move || Daemon::start(options, Some(join)).unwrap()
+    });
+    let member = Daemon::start(options(1, "member", [127, 0, 0, 2]), None).unwrap();
+    let mut leader = leader_thread.join().unwrap();
+    let mut client = connect_client(leader.address().unwrap(), "model");
+
+    let spawned = ask(
+        &mut client,
+        1,
+        request::Kind::Spawn(proto::process::Spawn {
+            host: "member".to_owned(),
+            group: "engine".to_owned(),
+            rank: 0,
+            generation: 1,
+            inherit: Vec::new(),
+            launch: cpu_launch("member", 1, 1),
+        }),
+    );
+    let Some(reply::Kind::Spawned(spawned)) = spawned.kind else {
+        panic!("the member starts the process: {spawned:?}");
+    };
+
+    // The member's claim states the leader's server as its directory, which starts the leader's
+    // server now; its reply comes once that server serves and the member claimed.
+    let asked = std::time::Instant::now();
+    let claimed = ask(
+        &mut client,
+        2,
+        request::Kind::Claim(proto::process::Claim {
+            host: "member".to_owned(),
+            deployment: "model".to_owned(),
+            epoch: 1,
+            ..proto::process::Claim::default()
+        }),
+    );
+    assert!(
+        matches!(claimed.kind, Some(reply::Kind::Claimed(_))),
+        "{claimed:?}"
+    );
+    assert!(
+        asked.elapsed() >= delay,
+        "the claim awaited the leader's server's start"
+    );
+    writer.join().unwrap();
+    assert!(
+        pid_alive(spawned.pid),
+        "the member keeps its process through the leader's Storage Server start"
+    );
+
+    // The member still serves under its lease: it stops and reaps its process.
+    let stopped = ask(
+        &mut client,
+        3,
+        request::Kind::Stop(Stop {
+            group: "engine".to_owned(),
+            generation: Some(1),
+        }),
+    );
+    assert!(stopped.error.is_empty(), "{stopped:?}");
+    assert!(!pid_alive(spawned.pid));
+
+    drop(member);
+    leader.stop().unwrap();
+}
