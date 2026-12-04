@@ -820,6 +820,7 @@ fn restore(client: &mut storage::ClaimClient, epoch: u64) -> anyhow::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use storage_server::transfer::calibration::{Calibration, Cost, FORMAT, LinkCost, Method};
 
     #[test]
     fn usage_returns_empty_for_unclaimed_deployment_and_refuses_other_deployment() {
@@ -845,6 +846,35 @@ mod tests {
         let runtime = service::RuntimeDirectory::within(dir.path()).unwrap();
         let mut settings = storage::Settings::default();
         settings.server.tcp = Some("127.0.0.1:0".parse().unwrap());
+        // The server reads the calibration its settings name, a current record of a host
+        // calibrated without its GPUs (host storage's link to itself alone) in this test's own
+        // directory: it never reads or measures the user's own record, and never runs the
+        // calibration step. The test copies nothing, so the cost is any the record accepts.
+        let calibration = dir.path().join("transfer-calibration.json");
+        Calibration {
+            format: FORMAT,
+            method: Method {
+                chunk_us: settings.server.transfer_chunk_us,
+                sample_bytes: 1 << 20,
+                samples: 1,
+            },
+            gpus: Vec::new(),
+            links: vec![LinkCost {
+                link: storage::protocol::Link {
+                    source: storage::protocol::LinkEnd::Host,
+                    destination: storage::protocol::LinkEnd::Host,
+                },
+                cost: Cost {
+                    bytes_per_second: 1 << 30,
+                    overhead_ns: 1,
+                },
+            }],
+            ends: Vec::new(),
+            remote: Vec::new(),
+        }
+        .write(&calibration)
+        .unwrap();
+        settings.server.transfer_calibration = Some(calibration);
         let mut holder = ClaimHolder::new(
             runtime,
             "dep-dir".to_owned(),
