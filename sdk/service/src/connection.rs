@@ -731,6 +731,11 @@ impl Connection {
         };
         let message = format!("{action}: {error}");
         self.failure = Some((kind, message.clone()));
+        // Nothing is written on a failed connection again (every send and flush reports the
+        // failure first), so the frames it could not write are dropped with their descriptors: the
+        // connection then passes on ([`Connection::hand_over`]) for the process that goes on with
+        // it to find the failure.
+        self.outbox.clear();
         io::Error::new(kind, message)
     }
 
