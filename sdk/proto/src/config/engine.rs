@@ -107,6 +107,23 @@ pub fn fraction_effect(previous: Option<&f64>, next: &f64) -> crate::reload::Eff
     }
 }
 
+/// How a change of `max_num_batched_tokens` from `previous` to `next` takes effect: a budget no
+/// wider takes effect at each scheduler's next step (`step`), within the prefill tiers the
+/// serving epoch captured for its own budget; a wider one, an unset one after a stated one (the
+/// longest sequence), and a start take a new epoch, whose ranks capture the prefill tiers the
+/// wider budget reaches (`graph_buckets`).
+pub fn budget_effect(
+    previous: Option<&Option<NonZeroUsize>>,
+    next: &Option<NonZeroUsize>,
+) -> crate::reload::Effect {
+    // An unset budget admits up to the longest sequence: the widest of all.
+    let width = |budget: &Option<NonZeroUsize>| budget.map_or(usize::MAX, NonZeroUsize::get);
+    match previous {
+        Some(previous) if width(next) <= width(previous) => crate::reload::Effect::Step,
+        _ => crate::reload::Effect::Epoch,
+    }
+}
+
 /// How a change of `worker_groups` from `previous` to `next` takes effect: at the next step when
 /// the groups differ only in their queue depths and in lowered per-group GPU shares (as
 /// [`fraction_effect`]); otherwise, and at a start, as a new epoch.
@@ -441,8 +458,10 @@ pub struct EngineConfig {
     /// of its GPU holds.
     #[reload(epoch)]
     pub max_running_requests: NonZeroUsize,
-    /// Token work admitted in one scheduling step; the engine's default when unset.
-    #[reload(step)]
+    /// Token work admitted in one scheduling step; the engine's default when unset. It bounds
+    /// the prefill tiers the ranks capture, so a wider budget takes a new epoch
+    /// ([`budget_effect`]).
+    #[reload(by = budget_effect)]
     pub max_num_batched_tokens: Option<NonZeroUsize>,
     /// The most likely tokens a request may ask for at a generated or a prompt position
     /// (`top_logprobs`, `prompt_logprobs`): every sampling graph computes this many for each row
@@ -563,7 +582,7 @@ impl EngineConfig {
             model,
             parallel,
             max_running_requests,
-            max_num_batched_tokens: _,
+            max_num_batched_tokens,
             max_logprobs: _,
             device,
             scheduler: _,
@@ -642,6 +661,7 @@ impl EngineConfig {
             model,
             parallel,
             max_running_requests: *max_running_requests,
+            max_num_batched_tokens: *max_num_batched_tokens,
             device: *device,
             devices,
             worker_hosts,
@@ -740,6 +760,8 @@ pub struct BuildPart<'a> {
     pub model: &'a ModelConfig,
     pub parallel: &'a ParallelConfig,
     pub max_running_requests: NonZeroUsize,
+    /// The token budget, which bounds the prefill tiers the ranks capture.
+    pub max_num_batched_tokens: Option<NonZeroUsize>,
     pub device: DeviceKind,
     pub devices: &'a [u32],
     pub worker_hosts: &'a [String],

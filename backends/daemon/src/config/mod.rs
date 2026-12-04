@@ -37,7 +37,7 @@ pub use proto::config::{
     ReasoningParser, SchedulerConfig, SchedulerOptions, ServerConfig, SpeculativeConfig,
     VideoConfig, WorkerConfig,
 };
-use proto::config::{fraction_effect, positive, values, worker_groups_effect};
+use proto::config::{budget_effect, fraction_effect, positive, values, worker_groups_effect};
 
 /// The source text of a checkpoint stated as a repository or a directory, whichever is stated.
 fn stated<'a>(repository: Option<&'a str>, directory: Option<&'a Path>) -> Option<&'a str> {
@@ -278,8 +278,9 @@ pub struct Config {
     #[reload(epoch)]
     pub max_running_requests: NonZeroUsize,
     /// Token work admitted in one scheduling step, 8192 when unset; token
-    /// models only.
-    #[reload(step)]
+    /// models only. It bounds the prefill tiers the ranks capture, so a wider
+    /// budget takes a new epoch ([`budget_effect`]).
+    #[reload(by = budget_effect)]
     pub max_num_batched_tokens: Option<NonZeroUsize>,
     /// The most likely tokens a request may ask for at a generated or a
     /// prompt position (`top_logprobs`, `prompt_logprobs`), which every
