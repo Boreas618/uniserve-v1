@@ -1451,6 +1451,27 @@ impl Harness {
         self.sent().filter_map(of).collect()
     }
 
+    /// The tokens the scheduler sent request `id` in each of its outputs that sent it any, in
+    /// order: the units the engine writes to its daemon as one frame each.
+    pub(crate) fn token_units(&self, id: RequestId) -> Vec<Vec<u32>> {
+        self.record
+            .iter()
+            .filter_map(|output| match output {
+                Output::Events(events) => Some(
+                    events
+                        .iter()
+                        .filter_map(|(to, event)| match event {
+                            Event::TextToken { id: token, .. } if *to == id => Some(*token),
+                            _ => None,
+                        })
+                        .collect::<Vec<u32>>(),
+                ),
+                _ => None,
+            })
+            .filter(|tokens| !tokens.is_empty())
+            .collect()
+    }
+
     /// The tokens the scheduler sent request `id` (`Event::TextToken`), in order.
     pub(crate) fn tokens(&self, id: RequestId) -> Vec<u32> {
         let token = |event: Event| match event {

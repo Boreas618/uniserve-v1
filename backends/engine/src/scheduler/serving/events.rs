@@ -162,10 +162,18 @@ impl Scheduler {
 /// The client's events.
 impl Scheduler {
     /// Sends the tokens `Requests` committed to request `id` that are not sent yet, each with its
-    /// scores when the request asks for them.
+    /// scores when the request asks for them, together: the tokens one step committed are one
+    /// unit of the request's events ([`Scheduler::send_events`]).
     pub(super) fn send_tokens(&mut self, id: RequestId) {
+        let events = self.token_events(id);
+        self.send_events(id, events);
+    }
+
+    /// The events of the tokens `Requests` committed to request `id` that are not sent yet, each
+    /// with its scores when the request asks for them, counted as sent.
+    fn token_events(&mut self, id: RequestId) -> Vec<Event> {
         let Some(entry) = self.cache.get_mut(&id) else {
-            return;
+            return Vec::new();
         };
         let tokens = std::mem::take(&mut entry.unsent);
         let count = entry.input.sampling.n_logprobs;
@@ -194,14 +202,12 @@ impl Scheduler {
             entry.sent = entry.sent.saturating_add(1);
         }
         entry.emitted = Instant::now();
-        for event in events {
-            self.send_event(id, event);
-        }
+        events
     }
 
-    /// The end of request `id`'s record: its last committed tokens are sent (an end-of-sequence
-    /// token that ended it is not), then its terminal: the one the scheduler chose, or the
-    /// machine's end as the client reads it.
+    /// The end of request `id`'s record: its last committed tokens (an end-of-sequence token that
+    /// ended it is not) and its terminal, the one the scheduler chose or the machine's end as the
+    /// client reads it, are sent together, as the last step's unit.
     pub(super) fn end(&mut self, id: RequestId, end: End) {
         let eos = self
             .homes
@@ -236,7 +242,7 @@ impl Scheduler {
         }
         let cancelled = entry.cancelled.take();
         let chosen = entry.terminal.take();
-        self.send_tokens(id);
+        let mut unit = self.token_events(id);
 
         // The owner whose commits a migration's terminal waits for, if any are on their way.
         let committing = self
@@ -316,9 +322,8 @@ impl Scheduler {
             }
         }
         entry.ended = true;
-        for terminal in terminals {
-            self.send_event(id, terminal);
-        }
+        unit.extend(terminals);
+        self.send_events(id, unit);
         // A refused arrival was never held: nothing forgets it but its end, which detaches the
         // owner its arrival attached.
         if end == End::Refused {

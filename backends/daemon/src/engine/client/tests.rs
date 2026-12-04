@@ -1179,3 +1179,121 @@ async fn a_handler_s_media_ask_is_answered_with_the_media_beside_it() {
         "{refused}"
     );
 }
+
+/// The events of one `Events` frame, one step of a request, reach its consumer as one unit:
+/// after the first, `same_step` hands out the rest of that frame and nothing of the frame
+/// after it, however soon that one arrived, so a response formats each step whole and never
+/// joins two.
+#[tokio::test]
+async fn a_frame_of_events_is_one_step_of_its_stream() {
+    let supervision = Supervision::serve(|_| Ok(()));
+    let (client, mut engine) = linked(supervised(7, &supervision));
+    let token = |id: u32| Event::TextToken { id, logprob: None };
+    let stepping = std::thread::spawn(move || {
+        let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+        let Some(to_engine::Kind::Submit(submit)) = frame.kind else {
+            panic!("the daemon submits first, not {frame:?}");
+        };
+        let id = submit.requests[0].id;
+        let unit = |events: Vec<Event>| {
+            from_engine::Kind::Events(wire::Events {
+                events: events
+                    .into_iter()
+                    .map(|event| event.to_wire(RequestId(id)).0)
+                    .collect(),
+            })
+        };
+        let finished = Event::Finished {
+            reason: FinishReason::MaxTokens,
+            stop_reason: None,
+            prompt_tokens: 4,
+            completion_tokens: 5,
+        };
+        // Both steps are on the link before the consumer reads the first.
+        for kind in [
+            from_engine::Kind::Accepted(wire::Accepted {
+                request: id,
+                scheduler: 0,
+                engine_request: id,
+            }),
+            unit(vec![token(1), token(2), token(3)]),
+            unit(vec![token(4), token(5), finished]),
+        ] {
+            engine
+                .deliver(&wire::FromEngine { kind: Some(kind) })
+                .unwrap();
+        }
+        engine
+    });
+
+    let (mut stream, _) = client.submit(request(5), None).await.unwrap();
+    let ids = |events: Vec<Event>| -> Vec<Option<u32>> {
+        events
+            .into_iter()
+            .map(|event| match event {
+                Event::TextToken { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect()
+    };
+    let step = |stream: &mut EventStream, first: Event| {
+        let mut events = vec![first];
+        events.extend(std::iter::from_fn(|| stream.same_step()));
+        ids(events)
+    };
+
+    let first = stream.recv().await.unwrap();
+    assert_eq!(step(&mut stream, first), [Some(1), Some(2), Some(3)]);
+    let second = stream.recv().await.unwrap();
+    assert_eq!(step(&mut stream, second), [Some(4), Some(5), None]);
+    assert!(stream.recv().await.is_none());
+    drop(stepping.join().unwrap());
+}
+
+/// An engine whose link agreed on a version before `STEP_EVENTS` writes every event as a frame of
+/// its own: the stream takes the events already received as the step, as a response formatted
+/// them before steps were stated.
+#[tokio::test]
+async fn an_earlier_engine_s_step_is_the_events_already_received() {
+    let supervision = Supervision::serve(|_| Ok(()));
+    let (client, mut engine) = linked(supervised(7, &supervision));
+    let client = client.speaking(proto::LEADER_EXEC);
+    let token = |id: u32| Event::TextToken { id, logprob: None };
+    let (wrote, written) = std::sync::mpsc::channel();
+    let stepping = std::thread::spawn(move || {
+        let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+        let Some(to_engine::Kind::Submit(submit)) = frame.kind else {
+            panic!("the daemon submits first, not {frame:?}");
+        };
+        let id = submit.requests[0].id;
+        let accepted = from_engine::Kind::Accepted(wire::Accepted {
+            request: id,
+            scheduler: 0,
+            engine_request: id,
+        });
+        let events = [token(1), token(2), token(3)]
+            .into_iter()
+            .map(|event| from_engine::Kind::Event(event.to_wire(RequestId(id)).0));
+        for kind in std::iter::once(accepted).chain(events) {
+            engine
+                .deliver(&wire::FromEngine { kind: Some(kind) })
+                .unwrap();
+        }
+        wrote.send(()).unwrap();
+        engine
+    });
+
+    let (mut stream, _) = client.submit(request(3), None).await.unwrap();
+    written.recv().unwrap();
+    let first = stream.recv().await.unwrap();
+    assert!(matches!(first, Event::TextToken { id: 1, .. }));
+    // The reader files the frames in order; the third may still be on its way.
+    let second = loop {
+        if let Some(event) = stream.same_step() {
+            break event;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert!(matches!(second, Event::TextToken { id: 2, .. }));
+    drop(stepping.join().unwrap());
+}

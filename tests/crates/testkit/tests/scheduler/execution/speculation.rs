@@ -124,6 +124,29 @@ fn a_deployment_that_verifies_in_place_of_decoding_serves_token_requests() {
     assert!(!verifications(&harness, id).is_empty());
 }
 
+/// The tokens one step commits for a request leave the scheduler together, in one output: the
+/// prefill's first token, then each verification's accepted drafts with its bonus token, so the
+/// engine writes them to the daemon as one unit and the response streams one chunk per step.
+#[test]
+fn the_tokens_a_verification_commits_leave_the_scheduler_together() {
+    let mut harness = Deployment::tokens().speculative(DRAFTS).verifying().build();
+    drafter(&harness, 2);
+    let id = harness.submit(token(1, 6, 20));
+    harness.settle(200);
+
+    assert!(matches!(harness.terminal(id), Some(Event::Finished { .. })));
+    let units = harness.token_units(id);
+    let key = stream(&harness, id);
+    assert_eq!(units.concat(), model(key, 6, 20));
+    // One unit for the prefill's token and one for each verification, each of a verification's
+    // carrying its accepted drafts and its bonus token, the last as many as the length leaves.
+    assert_eq!(units.len(), 1 + verifications(&harness, id).len(), "{units:?}");
+    assert_eq!(units[0].len(), 1);
+    let (last, full) = units[1..].split_last().unwrap();
+    assert!(full.iter().all(|unit| unit.len() == 3), "{units:?}");
+    assert!((1..=3).contains(&last.len()), "{units:?}");
+}
+
 /// A verification formed while the one before it was on the device is stated where the device
 /// writes it: when the one before commits fewer tokens than it verified (its drafts rejected), the
 /// landing takes the later steps back to the committed positions and releases the blocks past

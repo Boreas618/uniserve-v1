@@ -2007,13 +2007,32 @@ impl Scheduler {
     /// of the batch output's events while an output is applied, and at once otherwise. The events
     /// of a warm-up request are dropped.
     pub(super) fn send_event(&mut self, id: RequestId, event: Event) {
+        self.send_events(id, vec![event]);
+    }
+
+    /// Sends `events` of request `id` together, one unit the engine writes to the daemon as one
+    /// frame (a step's tokens, with the terminal that follows them), each event one of its
+    /// consumer's credit: with the rest of the batch output's events while an output is applied,
+    /// and at once otherwise. The events of a warm-up request are dropped.
+    pub(super) fn send_events(&mut self, id: RequestId, events: Vec<Event>) {
+        if events.is_empty() {
+            return;
+        }
         if let Some(entry) = self.cache.get_mut(&id) {
             if entry.warm_up {
                 return;
             }
-            entry.credit = entry.credit.saturating_sub(1);
+            let count = u32::try_from(events.len()).unwrap_or(u32::MAX);
+            entry.credit = entry.credit.saturating_sub(count);
         }
-        self.send_unheld(id, event);
+        match &mut self.outbox {
+            Some(outbox) => outbox.extend(events.into_iter().map(|event| (id, event))),
+            // An engine that no longer listens has stopped this scheduler's epoch.
+            None => {
+                let events = events.into_iter().map(|event| (id, event)).collect();
+                let _ = self.output.send(Output::Events(events));
+            }
+        }
     }
 
     /// The worker group `id`.

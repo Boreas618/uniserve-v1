@@ -96,7 +96,21 @@ message FromEngine {
     ResponsePart response_part = 13;
     // The main process's counters for the frontend's `/metrics`.
     Metrics metrics = 11;
+    // The events one scheduler output produced for one request, in order
+    // (`proto::STEP_EVENTS`).
+    Events events = 14;
   }
+}
+
+// The events one scheduler output produced for one request, in the order
+// the engine produced them: a step's tokens with their scores, a prompt's
+// scores, a terminal after the last tokens. Every event names the same
+// request. The daemon hands them to the request's consumer as one unit, so a
+// step's tokens reach the response together. An `Artifact` among them rides
+// the frame's descriptor or the `artifact_part`s before it; a frame carries
+// at most one `Artifact`.
+message Events {
+  repeated Event events = 1;
 }
 
 // The main process's counters for the deployment's `/metrics`, which the

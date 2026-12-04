@@ -701,16 +701,17 @@ impl RequestEvents {
         self.next_event().await
     }
 
-    /// Receives an immediately buffered non-migration event without blocking.
+    /// The next event of the unit the last received event came with (`EventStream::same_step`),
+    /// without waiting.
     ///
     /// Stops and returns `None` if a migration boundary is pending or encountered so the next
     /// [`Self::recv`] drives the migration cleanly.
-    pub fn try_recv(&mut self) -> Option<Event> {
+    pub fn same_step(&mut self) -> Option<Event> {
         loop {
             if self.pending.is_some() {
                 return None;
             }
-            let event = self.stream.try_recv()?;
+            let event = self.stream.same_step()?;
             if let Some(event) = self.pends(event) {
                 self.observe(&event);
                 return Some(event);

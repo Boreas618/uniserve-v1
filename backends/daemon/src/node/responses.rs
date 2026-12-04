@@ -1075,8 +1075,8 @@ pub(super) async fn resume_compute_request(
 }
 
 /// Formats a compute response's `choices`' events onto `conn_id` until the response ends: each
-/// batch of events of one choice as it comes when the response streams, every choice's events at
-/// once otherwise, each write a `send` of the request of trace id `trace`; and hands the response
+/// step of one choice as it comes when the response streams (the events the engine produced for
+/// it together, [`Choices::same_step`]), every choice's events at once otherwise, each write a `send` of the request of trace id `trace`; and hands the response
 /// over at an exec's pause, with `arrived`, when its request arrived.
 #[expect(
     clippy::too_many_arguments,
@@ -1166,6 +1166,7 @@ async fn run_compute_loop(
         // its head, which the response head's deadline governs until then.
         let keep_alive = Some(leader.server_config().stream_keep_alive).filter(|d| !d.is_zero());
         let mut wrote = false;
+        // The event an earlier image read and handed over unformatted, formatted first.
         let mut lookahead: Option<(u32, u64, Event)> =
             buffered.drain(..).next().and_then(|timed| {
                 let choice = timed.choice;
@@ -1236,34 +1237,13 @@ async fn run_compute_loop(
                     }
                 },
             };
-            // A batch holds events of one choice, which a stop string or an acknowledgement then
-            // concerns.
-            let mut terminal = ev.is_terminal();
+            // A batch is the events of one step of one choice, as the engine produced them
+            // together: its tokens with their scores, and a terminal that follows them. The
+            // handler formats it as one event of the stream, and a stop string or an
+            // acknowledgement concerns that choice.
             let mut batch = vec![(at_ns, ev)];
-            // Drain any additional events of the choice already buffered in its channel (e.g.
-            // all accepted tokens emitted together by one speculative verification step) so they
-            // share a single `EngineOp::FormatEvents` IPC round-trip.
-            const MAX_COALESCED_EVENTS: usize = 64;
-            while !terminal && batch.len() < MAX_COALESCED_EVENTS {
-                if let Some(next_ev) = choices.try_recv(choice) {
-                    terminal = next_ev.is_terminal();
-                    batch.push((clock::now_unix_nanos(), next_ev));
-                } else {
-                    break;
-                }
-            }
-            // Pair a trailing `TextToken` with its immediately following `TokenLogprobs` so
-            // streamed OpenAI chunks include both `delta` and `logprobs` in one SSE event.
-            if return_logprobs && let Some((_, Event::TextToken { id, .. })) = batch.last() {
-                let id = *id;
-                if let Some(next_ev) = choices.recv_from(choice).await {
-                    let next_ns = clock::now_unix_nanos();
-                    if matches!(&next_ev, Event::TokenLogprobs { id: lid, .. } if *lid == id) {
-                        batch.push((next_ns, next_ev));
-                    } else {
-                        lookahead = Some((choice, next_ns, next_ev));
-                    }
-                }
+            while let Some(next_ev) = choices.same_step(choice) {
+                batch.push((clock::now_unix_nanos(), next_ev));
             }
             let wire_events: Vec<wire::TimedEvent> = batch
                 .into_iter()

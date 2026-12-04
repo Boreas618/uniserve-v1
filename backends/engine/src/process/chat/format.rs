@@ -755,8 +755,8 @@ impl ChatEngine {
                             }
                         }
 
-                        // A streamed session's batch holds the events the daemon drained together,
-                        // one step's tokens; a session that does not stream receives its whole
+                        // A streamed session's batch is one engine step of the choice, as the
+                        // daemon reads it from the engine's frame of the step; a session that does not stream receives its whole
                         // response in one batch once it ended, so each of its tokens is a run of
                         // its own and its spans keep the times its tokens reached the daemon:
                         // coalescing them would close one span at the last token, measuring the
