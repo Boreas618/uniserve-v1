@@ -72,7 +72,7 @@ use super::entry::Launched;
 use super::package::Fault;
 use super::probes::BlockEvent;
 use super::types::{Error, GrowItem};
-use super::{Scheduler, WorkerGroup};
+use super::{Listing, Scheduler, WorkerGroup};
 
 pub(super) use reserve::Reserve;
 
@@ -160,7 +160,7 @@ impl Scheduler {
                 Output::Load(load) => self.load(load),
                 Output::List(list) => {
                     self.pair.submit(runtime::Request::List);
-                    self.listing.push_back(list);
+                    self.listing.push_back(Listing::Arrival(list));
                 }
                 Output::Lend(lend) => self.lend(lend),
                 Output::Import(import) => self.import(import),

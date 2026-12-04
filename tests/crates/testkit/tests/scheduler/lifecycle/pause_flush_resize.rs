@@ -588,16 +588,47 @@ fn last_unit(pages: &[Page]) -> u32 {
     u32::try_from((end - 1) / KV_UNIT).unwrap()
 }
 
-/// A bound below cached blocks no request holds evicts them and is responded to once the arena took
-/// it, with the units it holds; it waits for no request.
+/// The first prompt token a later request of `id` computes: 0 when it reads no cached block of
+/// its prompt, past the blocks it reads otherwise.
+fn first_computed(harness: &Harness, id: proto::request::RequestId, skip: usize) -> i32 {
+    let batches = harness.batches().into_iter().skip(skip);
+    let mut prefills = batches.filter(|batch| batch.requests.contains(&id));
+    let first = prefills.next().expect("a prefill of the request");
+    crate::harness::row_positions(&first, id)[0]
+}
+
+/// A bound below cached blocks no request holds evicts the blocks past it and no other, and is
+/// responded to once the arena took it, with the units it holds; it waits for no request. A later
+/// request of a prompt cached within the bound reads its blocks; one of a prompt cached past it
+/// computes it from its start.
 #[test]
-fn a_bound_below_cached_blocks_evicts_them_and_is_reached() {
+fn a_bound_evicts_the_cached_blocks_past_it_and_keeps_those_within_it() {
     let mut harness = Deployment::tokens().build();
+    let mut pages = Vec::new();
     for id in 1..=8 {
+        let skip = harness.responses().len();
         harness.submit(token(id, 64, 1));
         harness.settle(200);
+        pages.push(placed(&mut harness, skip));
     }
-    let units = last_unit(&placed(&mut harness, 0));
+    // The bound ends where the first four prompts' pages end; a prompt placed wholly past it is
+    // the one a bound evicts.
+    let units = u32::try_from(
+        pages[..4]
+            .iter()
+            .flatten()
+            .map(|page| page.offset + page.bytes)
+            .max()
+            .unwrap()
+            .div_ceil(KV_UNIT),
+    )
+    .unwrap();
+    let bytes = u64::from(units) * KV_UNIT;
+    let past = (5..=8u64)
+        .zip(&pages[4..])
+        .find(|(_, pages)| pages.iter().all(|page| page.offset >= bytes))
+        .map(|(id, _)| id)
+        .expect("a prompt placed wholly past the first four");
 
     let replied = bound(
         &mut harness,
@@ -609,10 +640,19 @@ fn a_bound_below_cached_blocks_evicts_them_and_is_reached() {
         Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
         other => panic!("{other:?}"),
     }
+
+    let skip = harness.batches().len();
+    let within = harness.submit(sharing(101, 1, 64, 2));
+    let beyond = harness.submit(sharing(102, past, 64, 2));
+    harness.settle(200);
     assert!(
-        !evicted(&harness).is_empty(),
-        "the cached blocks were evicted"
+        first_computed(&harness, within, skip) > 0,
+        "the blocks within the bound stay cached"
     );
+    assert_eq!(first_computed(&harness, beyond, skip), 0);
+    for id in [within, beyond] {
+        assert!(harness.finished_with(id, FinishReason::MaxTokens), "{id:?}");
+    }
 }
 
 /// A bound below the pages a running request holds waits for it: the request runs to its end, every
@@ -777,51 +817,42 @@ fn a_drain_responds_to_the_bounds_it_ends() {
     assert_eq!(replied.try_recv(), Ok(Bounded::Ended(256)));
 }
 
-/// A bound evicts the cached blocks no request holds as it begins, while a running request still
-/// holds pages past it: within the bound those blocks may hold the only room the request can grow
-/// into, and a request that cannot grow never lets its pages past the bound go. The request then
-/// runs to its end and the bound is reached.
+/// A running request past a bound whose room the cached blocks fill grows within it by evicting
+/// only the blocks its steps take, the least recently used first: it runs to its end, the bound
+/// is reached, and the prompt cached last is still read by a later request of it.
 #[test]
-fn a_bound_evicts_the_unheld_cached_blocks_as_it_begins() {
-    let mut harness = Deployment::tokens().build();
-    let mut cached = Vec::new();
+fn a_request_past_a_bound_evicts_only_the_cached_blocks_it_grows_into() {
+    // Three cached prompts of 16 blocks each fill most of a 64-unit arena.
+    let mut harness = Deployment::tokens().kv_units(64).build();
     for id in 1..=3 {
-        let ended = harness.submit(token(id, 64, 1));
-        harness.run_until(10, |harness| harness.owner(ended, A).is_some());
-        let owner = harness.owner(ended, A).unwrap();
+        harness.submit(token(id, 64, 1));
         harness.settle(200);
-        cached.extend(harness.committed(owner));
     }
-    let running = harness.submit(token(9, 40, 40));
+    let running = harness.submit(token(9, 8, 40));
     harness.run_until(30, |harness| harness.tokens(running).len() >= 2);
     let units = last_unit(&placed(&mut harness, 0));
 
-    let before = evicted(&harness).len();
     let replied = bound(
         &mut harness,
         units,
         Instant::now() + Duration::from_secs(600),
     );
-    harness.run(3);
-    let gone: Vec<Key> = evicted(&harness).into_iter().skip(before).collect();
-    for key in &cached {
-        assert!(
-            gone.contains(key),
-            "{key:?} was not evicted as the bound began"
-        );
-    }
-    assert!(
-        harness.terminal(running).is_none(),
-        "the request still runs"
-    );
-
     harness.settle(400);
     assert!(harness.finished_with(running, FinishReason::MaxTokens));
+    assert_eq!(harness.tokens(running).len(), 40);
     harness.run_until(50, |_| !replied.is_empty());
     match replied.try_recv().unwrap() {
         Bounded::Reached(reached) => assert!(reached <= units, "{reached} > {units}"),
         other => panic!("{other:?}"),
     }
+
+    let skip = harness.batches().len();
+    let reads = harness.submit(sharing(10, 3, 64, 2));
+    harness.settle(200);
+    assert!(
+        first_computed(&harness, reads, skip) > 0,
+        "the prompt cached last stays cached"
+    );
 }
 
 /// A cached block past a bound that every arriving request would map (a prompt prefix they all
@@ -832,8 +863,8 @@ fn a_bound_evicts_the_unheld_cached_blocks_as_it_begins() {
 #[test]
 fn a_bound_past_a_prefix_every_arrival_shares_is_reached_while_they_keep_arriving() {
     let mut harness = Deployment::tokens().build();
-    // Cached blocks of prompts no later request shares fill the arena's low units: the bound's
-    // flush evicts them, and the room they leave within the bound serves the arrivals.
+    // Cached blocks of prompts no later request shares fill the arena's low units: the arrivals
+    // evict them as they grow within the bound.
     for id in 1..=8 {
         harness.submit(token(id, 64, 1));
         harness.settle(200);
