@@ -324,7 +324,8 @@ pub(crate) fn state_growth(
 
 /// The ranks' side of a grow ([`grow`]) and of a warm start: the ranks of each device region of
 /// the KV planes create as many of the segments they gave back as their quotas and devices have
-/// room for, and the head grants them. A start creates its regions' segments before its warm-up, as
+/// room for, every rank up to the same segment ([`WeightBinding::grow_segments`]), and the head
+/// grants them. A start creates its regions' segments before its warm-up, as
 /// far as its quotas held them then, and gives back once warm what no longer fits beside the warm
 /// processes ([`keep_warm_segments`]), so what it creates here is what a predecessor's drain
 /// freed meanwhile; a
@@ -335,8 +336,9 @@ pub(crate) fn state_growth(
 /// (`kv_cache_config.arena_bytes`) when a start creates its regions: such a region is created
 /// whole, and refused, naming the stated bytes and the warm processes of this process's ranks, when a rank's quota cannot hold what
 /// it gave back even as the epochs it starts beside drain (`Room::elsewhere`); what those epochs
-/// hold now it grows into by `Grow` as they drain. `limit` caps the segments each region creates,
-/// a round of a grow's ([`grow`]); `None` creates every one that fits. Returns the segments the
+/// hold now it grows into by `Grow` as they drain. `limit` caps the segments each region creates
+/// past the most any of its ranks holds, a round of a grow's ([`grow`]); `None` creates every one
+/// that fits. Returns the segments the
 /// head granted, over every region.
 ///
 /// # Errors
@@ -356,13 +358,9 @@ pub(crate) fn create_fitting(
         if let Some(bytes) = arena {
             whole(binding, &groups, number, (&name, bytes))?;
         }
-        let fitting = binding.fitting_segments(&groups, number)?;
-        let fitting = limit.map_or(fitting, |limit| fitting.min(limit));
-        if fitting == 0 {
+        let Some(tables) = binding.grow_segments(&groups, number, limit)? else {
             continue;
-        }
-
-        let tables = binding.create_segments(&groups, number, Some(fitting))?;
+        };
         // Where the peers' ranks keep the created units is stated before they are granted.
         binding.place_peers(head, Some(&groups))?;
         let granted = grant_held(head, index, &tables)?;
