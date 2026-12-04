@@ -167,18 +167,19 @@ pub fn along<T>(axis: usize, operation: impl FnOnce() -> T) -> Result<T> {
 /// buffers ([`crate::context::Member::symmetric`]), the same answer under every context of a
 /// forward, or outside any context.
 ///
-/// The first reservation of a name, under any context but one whose stream is being captured,
-/// makes the buffer for every rank of the axis, filled as `reservation` states; every later
-/// reservation of the name returns the same buffer. A meta context reserves as a launching one
+/// A buffer is its name and its reservation. The first reservation of the two, under any context
+/// but one whose stream is being captured, makes the buffer for every rank of the axis, filled as
+/// `reservation` states; every later reservation of both returns the same buffer, and one of the
+/// name that states another reservation (a generation whose kernel resized its buffer) is another
+/// buffer, beside the one the serving generation keeps. A meta context reserves as a launching one
 /// does, so the start's profile run, which runs every bucket's forward before any capture, makes
 /// every buffer the forwards reserve. A forward being captured only finds its buffers: making one
 /// allocates and fills memory of every rank and waits for it, host work a graph cannot record.
 ///
 /// # Errors
 ///
-/// [`Error::Collective`] for a reservation under a capture that finds no buffer of its name;
-/// [`Error::Platform`] for a reservation that states another buffer than the one its name made
-/// (the message names both), or a buffer the driver cannot make.
+/// [`Error::Collective`] for a reservation under a capture that finds no buffer of its name and
+/// reservation; [`Error::Platform`] for a buffer the driver cannot make.
 pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<SymmetricWindow>> {
     let Some(context) = context::installed() else {
         return Ok(None);
@@ -195,7 +196,7 @@ pub fn symmetric(name: &str, reservation: Reservation) -> Result<Option<Symmetri
     if !capturing {
         return Ok(Some(heap.reserve(name, reservation)?));
     }
-    match heap.reserved(name, reservation)? {
+    match heap.reserved(name, reservation) {
         Some(window) => Ok(Some(window)),
         None => Err(misuse(
             "symmetric",
