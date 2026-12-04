@@ -289,8 +289,27 @@ pub(crate) fn scripted_client_with(
             };
             // An event's media crosses as an engine on another host sends it: in bounded parts
             // ahead of the event that states it (`proto::media::PART_BYTES`).
+            //
+            // An engine loses its requests only once it told the daemon it serves no more, as the
+            // engine's `lose_requests` states `Draining` and its failure states `Failed` first:
+            // the daemon then holds a lost request's continuation until another engine serves,
+            // instead of submitting it to this one again.
             let events = |engine: &mut Connection, id: RequestId, events: Vec<Event>| {
                 events.into_iter().try_for_each(|event| {
+                    if matches!(
+                        event,
+                        Event::Migratable {
+                            cause: proto::request::MigrationCause::Loss,
+                            ..
+                        }
+                    ) {
+                        let draining = wire::State {
+                            state: wire::EngineState::Draining as i32,
+                            info: None,
+                            error: String::new(),
+                        };
+                        write(engine, wire::from_engine::Kind::State(draining))?;
+                    }
                     let (event, media) = event.to_wire(id);
                     if let Some(media) = media {
                         let bytes = media.bytes();
@@ -332,10 +351,12 @@ pub(crate) fn scripted_client_with(
                                 scheduler: 0,
                                 engine_request: id.0,
                             };
-                            write(&mut engine, wire::from_engine::Kind::Accepted(accepted))?;
-                            events(&mut engine, id, script(Arrival::Submitted(&request)))?;
+                            // The submission is recorded before the engine answers it, so a test
+                            // that read the answer to its end finds what the engine was given.
+                            let answer = script(Arrival::Submitted(&request));
                             let _ = submissions.send(request);
-                            Ok(())
+                            write(&mut engine, wire::from_engine::Kind::Accepted(accepted))?;
+                            events(&mut engine, id, answer)
                         })
                     }
                     Some(wire::to_engine::Kind::Command(command)) => {
