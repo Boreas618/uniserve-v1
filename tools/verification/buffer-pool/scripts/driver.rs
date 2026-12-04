@@ -225,6 +225,9 @@ struct Driver {
     pending_commits: Vec<(String, String, String, QueueId, RequestId)>, // (o, p, k, q, rid)
     pending_finishes: BTreeMap<i64, (QueueId, RequestId, bool)>,        // tla_cid -> (q, rid, ok)
     pending_lends: BTreeMap<String, (QueueId, RequestId)>,              // o -> (q, rid)
+    // Lends in effect: the queue pair whose `Lend` took effect, which the pool tells
+    // `Returned { owner }` under request number 0 when the lend ends (`GiveBack`).
+    lent: BTreeMap<String, QueueId>, // o -> q
     pending_replicates: Vec<(String, String, String, QueueId, RequestId)>, // (o, p, to, q, rid)
     // Active tasks (import / replicate / prefetch / put)
     active_tasks: BTreeMap<TaskKey, (QueueId, RequestId, Vec<Key>)>,
@@ -571,6 +574,7 @@ impl Driver {
             pending_commits: Vec::new(),
             pending_finishes: BTreeMap::new(),
             pending_lends: BTreeMap::new(),
+            lent: BTreeMap::new(),
             pending_replicates: Vec::new(),
             active_tasks: BTreeMap::new(),
             active_borrows: BTreeMap::new(),
@@ -1692,6 +1696,17 @@ impl Driver {
                     .remove(o)
                     .unwrap_or_else(|| panic!("missing pending lend {o} at step {step_idx}"));
                 self.exp_completions.push((q, rid, Completion::Done));
+
+                // The lend stands only for an owner still live (`LendDue` adds its task); the
+                // pool's `BufferPool::lent` likewise records it only for an owner it still holds.
+                let added =
+                    jval_set_diff(post.get("tasks").as_tla_set(), prev.get("tasks").as_tla_set());
+                let stands = added
+                    .iter()
+                    .any(|t| t.get("kind").as_str() == "lend" && t.get("o").as_str() == o);
+                if stands {
+                    self.lent.insert(o.to_owned(), q);
+                }
             }
 
             "SimDueReplicate" => {
@@ -1837,6 +1852,14 @@ impl Driver {
                 let changed = self.pool.give_back(client, oid);
                 assert!(changed, "step {step_idx} SimGiveBack({o}) returned false");
                 self.drain_outputs();
+
+                // The queue pair whose `Lend` took effect is told that the lend ended.
+                let lender = self
+                    .lent
+                    .remove(o)
+                    .unwrap_or_else(|| panic!("missing lend of {o} at step {step_idx}"));
+                self.exp_completions
+                    .push((lender, RequestId(0), Completion::Returned { owner: oid }));
             }
 
             "SimReleaseBorrow" => {
@@ -2296,6 +2319,7 @@ impl Driver {
                 self.pending_commits.retain(|(_, _, _, q, _)| q.0 != client);
                 self.pending_finishes.retain(|_, (q, _, _)| q.0 != client);
                 self.pending_lends.retain(|_, (q, _)| q.0 != client);
+                self.lent.retain(|_, q| q.0 != client);
                 self.pending_replicates.retain(|(_, _, _, q, _)| q.0 != client);
 
                 self.pool.close(client);
