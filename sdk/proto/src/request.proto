@@ -318,7 +318,7 @@ message Request {
   // epoch), the scheduler with the fewest requests in flight serves it.
   optional uint32 scheduler = 5;
   // The request's trace id, which the daemon gave it as it received it and
-  // which every span of the request names (`docs/profiling.md`); it stays the
+  // which every span of the request names (`service::span`); it stays the
   // same when the request migrates. Zero for a request the daemon traces not.
   uint64 trace = 6;
 }
@@ -624,7 +624,7 @@ message UnloadAdapter {
 }
 
 // Read one page of the spans every process of the engine keeps
-// (`docs/profiling.md`, `service::span::page`): those that ended at or after
+// (`service::span::page`): those that ended at or after
 // `since`, nanoseconds since the Unix epoch on the host clock. Responded with
 // `Spans`.
 message ReadSpans {

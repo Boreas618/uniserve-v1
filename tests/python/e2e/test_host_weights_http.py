@@ -45,7 +45,8 @@ PROMPTS = (
 )
 
 #: The device's allocation granularity, which a weight of its own
-#: allocation takes its length rounded up to (``docs/architecture.md``).
+#: allocation takes its length rounded up to
+#: (``backends/engine/src/memory/weights/``).
 GRANULARITY = 2 << 20
 
 #: The line the rank logs once its layer stack lies in host storage

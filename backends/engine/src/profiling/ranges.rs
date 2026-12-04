@@ -1,6 +1,6 @@
 //! NVTX ranges of the `hlse.worker` domain, switched at run time.
 //!
-//! An external profiler's timeline (Nsight Systems, `docs/profiling.md`) shows each host phase of
+//! An external profiler's timeline (Nsight Systems) shows each host phase of
 //! a batch and each storage job beside the kernels they issue, and when the scheduler applies a
 //! batch's output and the control thread writes its events to the daemon. These ranges mark what
 //! a thread of the engine does on the host; the time a kernel or a function of the model takes on

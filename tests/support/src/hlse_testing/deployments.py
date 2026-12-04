@@ -494,7 +494,7 @@ class Deployments:
         joins the leader at the first host's ``admin_config.join``, and the
         leader serves once it joined (within `timeout_s` seconds, scaled,
         when stated), which this waits for before the block begins. Each
-        host resolves the other's name (``docs/testing.md``, Two hosts).
+        host resolves the other's name (:func:`two_hosts`).
 
         The second host serves a copy of the leader's package, in a package
         directory of the same name, whose options it reads (its ``hosts``,

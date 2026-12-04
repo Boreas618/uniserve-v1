@@ -113,7 +113,7 @@ pub struct Arguments {
     pub reads: bool,
     /// Also time Mooncake Transfer Engine READs into host storage and each GPU through the
     /// host's RDMA ports, as the Transfer Engine's READs from another host run; needs the
-    /// Transfer Engine (`docs/mooncake.md`) and a usable RDMA port.
+    /// Transfer Engine (`libtransfer_engine.so` of the Mooncake package) and a usable RDMA port.
     #[arg(long)]
     pub mooncake_reads: bool,
     /// Measure only while the paths the step times are quiet, and write the record only when they

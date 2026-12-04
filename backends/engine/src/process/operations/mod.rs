@@ -42,12 +42,12 @@ use crate::process::binding::WeightBinding;
 use crate::scheduler::{Bounded, Message};
 use crate::worker::Worker;
 
-/// Puts the engine to sleep (`docs/admin.md`, `/admin/sleep`): every scheduler drains at once
-/// with its device memory given back, as a drain to another layout does (token requests leave
-/// as migratable and are computed again, video requests at the denoising step boundary their
+/// Puts the engine to sleep (`asleep = true`, `docs/admin.md`, Operations): every scheduler drains
+/// at once with its device memory given back, as a drain to another layout does (token requests
+/// leave as migratable and are computed again, video requests at the denoising step boundary their
 /// calls in flight end at with their trajectories stored, and one whose steps are all scheduled
-/// runs to its end), the head withdraws every segment of the KV planes, and the ranks release
-/// them and suspend their graph pools. The drained schedulers form no batch until [`wake`].
+/// runs to its end), the head withdraws every segment of the KV planes, and the ranks release them
+/// and suspend their graph pools. The drained schedulers form no batch until [`wake`].
 ///
 /// # Errors
 ///
@@ -79,10 +79,10 @@ pub(crate) fn sleep(
     Ok(())
 }
 
-/// Wakes the engine from [`sleep`] (`docs/admin.md`, `/admin/wake_up`): the ranks restore their
-/// graph pools, then create the segments of their KV planes their quotas hold beside what they
-/// reserve, their warm processes included, as a grow does ([`epoch::create_fitting`]), the head
-/// grants them, every scheduler grows its device regions back into them, and admits again.
+/// Wakes the engine from [`sleep`] (`asleep = false`, `docs/admin.md`, Operations): the ranks
+/// restore their graph pools, then create the segments of their KV planes their quotas hold beside
+/// what they reserve, their warm processes included, as a grow does ([`epoch::create_fitting`]),
+/// the head grants them, every scheduler grows its device regions back into them, and admits again.
 /// Returns each device region's number with the units it reached.
 ///
 /// # Errors
@@ -354,7 +354,7 @@ pub(crate) fn lower_fractions(
         .context("reserving under the lower shares of the GPUs")
 }
 
-/// Flushes the cache (`docs/admin.md`, `/admin/flush_cache`): at one boundary every scheduler
+/// Flushes the cache (`flush`, `docs/admin.md`, Operations): at one boundary every scheduler
 /// evicts every cached block it knows of; the requests it holds keep theirs.
 ///
 /// # Errors
@@ -442,7 +442,7 @@ fn here(binding: &Arc<WeightBinding>, operation: &RankOperation) -> Result<RankR
     })
 }
 
-/// The spans this process keeps in its rings (`docs/profiling.md`) that ended at or after
+/// The spans this process keeps in its rings (`service::span`) that ended at or after
 /// `since` (nanoseconds since the Unix epoch): its control thread's, its schedulers' and its
 /// workers'.
 fn read_spans(since: u64) -> Vec<service::span::Span> {

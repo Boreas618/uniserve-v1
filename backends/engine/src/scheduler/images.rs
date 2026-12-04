@@ -34,7 +34,7 @@
 //! An image's encoder output lives for the step that encodes it: a later request reuses the
 //! image only through the cached prefix blocks that hold it. Reusing an encoder output under
 //! another prefix needs the serving machine's encoder outputs as rows of a context keyed by the
-//! input alone (`docs/image_encoder_outputs.md`).
+//! input alone.
 
 use std::collections::HashMap;
 use std::num::NonZeroU32;

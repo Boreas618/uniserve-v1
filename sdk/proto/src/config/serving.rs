@@ -676,8 +676,8 @@ impl Default for LoggingConfig {
 }
 
 /// What the engine's host ranges and the request timelines show (`profiling_config`,
-/// `docs/profiling.md`). What a deployment measures of its own calls, kernels and functions is
-/// its probes', which its package registers.
+/// `docs/admin.md`, Observation). What a deployment measures of its own calls, kernels and
+/// functions is its probes', which its package registers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfilingConfig {
@@ -689,7 +689,7 @@ pub struct ProfilingConfig {
     pub nvtx_ranges: bool,
     /// The directory each main process writes CUPTI's record of every kernel its ranks run to,
     /// while set: `kernel-records-<pid>.jsonl`, started anew each time the value is set
-    /// (`docs/profiling.md`, Kernel records). A graph launch's kernels are recorded one by one,
+    /// (`engine::profiling::kernel_records`). A graph launch's kernels are recorded one by one,
     /// so while set every graph executable is instantiated again for node records and each
     /// kernel pays its timestamps; unset, the executables are instantiated again for whole-graph
     /// records. Every main process switches it with its engine's next step values.

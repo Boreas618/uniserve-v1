@@ -28,7 +28,7 @@ daemon serves the same package there and joins the leader
 Server there that installs the tree's packages from this repository's path,
 which the second host must mount at the same path. Its Transfer Server reads
 the prefill replica's pages through the NIXL package each host has installed
-(``docs/nixl.md``).
+(``docs/configuration.md``, ``storage_config``).
 
 The switch case serves the one-host deployment while its prompts are asked
 one round after another: the deployment's module changes to one that

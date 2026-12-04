@@ -949,7 +949,7 @@ impl Member {
     /// The split this rank's causal language model loads at, for a deployment that drafts
     /// `draft_tokens` tokens a step: its tensor, pipeline and sequence splits, its share of the
     /// expert union's experts, and, when expert parallelism shards its own group's experts,
-    /// whole experts of its tensor-parallel group's slots (`docs/expert_parallelism.md`).
+    /// whole experts of its tensor-parallel group's slots.
     ///
     /// # Errors
     ///

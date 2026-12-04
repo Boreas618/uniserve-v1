@@ -1,6 +1,6 @@
 """A request's timeline across its processes, read through ``/admin/query``.
 
-Every request is traced (``docs/profiling.md``, Request timelines): the
+Every request is traced (``docs/admin.md``, Observation): the
 daemon gives it a trace id as it receives it, the engine's handler records
 its stages under that id and every request it lowers carries it to the
 scheduler, whose membership records join it to its batches and so to their

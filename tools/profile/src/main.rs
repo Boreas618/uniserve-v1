@@ -1,5 +1,5 @@
 //! `hlse-profile`: reads a deployment's timeline and the captures of
-//! external profilers (`docs/profiling.md`).
+//! external profilers (`docs/admin.md`, Observation).
 
 use std::path::PathBuf;
 use std::process::ExitCode;

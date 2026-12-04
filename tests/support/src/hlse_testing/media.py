@@ -62,7 +62,7 @@ class MediaFormat:
 
 
 #: MiniMax-H3's responses, FastH3's among them: an H.264/AAC MP4 at 24 fps
-#: with stereo 32-kHz audio (``docs/minimax_h3/minimax_h3.md``).
+#: with stereo 32-kHz audio.
 MINIMAX_H3 = MediaFormat(
     video_codec="h264",
     audio_codec="aac",
