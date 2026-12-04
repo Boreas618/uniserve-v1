@@ -41,7 +41,8 @@ use crate::kernels::{
     SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull, SelectTopkFullArgs,
     SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows, SplitQKvNormCommit,
     SplitQKvNormCommitArgs, start_compress, start_select_candidate_blocks_blkmax,
-    start_select_topk_candidates, start_select_topk_full_blkmax, start_weights_proj,
+    start_select_topk_candidates, start_select_topk_full_blkmax, start_split_q_kv_norm_commit,
+    start_weights_proj,
 };
 use crate::linear::BlockScaled;
 
@@ -509,7 +510,23 @@ impl Attention {
         } else {
             Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8)
         };
-        {
+        // At 1-8 tokens on the layers without an indexer, nothing reads `qr` but `wq_b`, so `wq_b`
+        // normalizes and quantizes the q-LoRA rows of `q_kv` itself (BlockLinear op 14, the split's
+        // reduction tree and MXFP8 rounding, so `query` is the same bits) and follows `wq_kv`
+        // directly, while the split, started beside it, writes the window (and pool) KV rows; the
+        // attention that reads them follows the wait.
+        let q_norm_in_wq_b = sm100
+            && self.indexer.is_none()
+            && !swizzle_qr_scales
+            && tokens <= 8
+            && self.q_lora_rank == 1280
+            && q_kv.width() == self.q_lora_rank + 512
+            && rotation.freq.len() == 32
+            && self.wq_b.is_fp8()
+            && q_kv.dtype() == DType::Bf16
+            && self.q_norm.dtype() == DType::Bf16
+            && projections.as_ref().unwrap_or(&self.sink).dtype() == DType::F32;
+        let fused_query = {
             let mut planes = batch.planes.borrow_mut();
             let win_idx = self.rows.win_plane;
             // Disjoint plane borrows: win_plane is always in 0..10, while pool planes are in 10..16.
@@ -527,7 +544,7 @@ impl Attention {
                     (&mut lo[0], &mut hi[0])
                 }
             };
-            call::<SplitQKvNormCommit>(SplitQKvNormCommitArgs {
+            let split = SplitQKvNormCommitArgs {
                 q_kv: &q_kv,
                 q_norm: &self.q_norm,
                 kv_norm: &self.kv_norm,
@@ -542,11 +559,26 @@ impl Attention {
                 win_plane,
                 pool_kv_plane,
                 pool_sc_plane,
-            })?;
-        }
+            };
+            if q_norm_in_wq_b {
+                let started = start_split_q_kv_norm_commit(split)?;
+                let query = self.wq_b.forward_qnorm(&q_kv, &self.q_norm, self.eps)?;
+                started.wait()?;
+                Some(query)
+            } else {
+                call::<SplitQKvNormCommit>(split)?;
+                None
+            }
+        };
         drop(q_kv);
 
-        let mut query = if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
+        let mut query = if let Some(query) = fused_query {
+            if let (Some(compressor), Some(projections)) = (compressor, &projections) {
+                launch_serial_compress(compressor, projections, batch, rotation, place)?;
+            }
+            drop(projections);
+            query.reshape(&[tokens, heads, dim])?
+        } else if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
             // On indexer layers, hand `compressor` + `projections` and the `Attention::wq_b`
             // closure into `Indexer::select` so non-TMEM `Compress` + `weights_proj` overlap
             // `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`, started beside the forward,

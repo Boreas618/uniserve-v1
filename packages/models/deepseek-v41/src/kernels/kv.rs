@@ -1,7 +1,7 @@
 //! Compact 16-plane KV context descriptors (`SourceRows`, `Place`), key commit, fused Q/KV commit,
 //! and compression.
 
-use evoserve::compute::{self, Arg, Constant, Grid, Value};
+use evoserve::compute::{self, Arg, Constant, Grid, Started, Value};
 use evoserve::kernel::{Kernel, Op, listed};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
@@ -554,6 +554,80 @@ impl Op for SplitQKvNormCommit {
     }
 }
 
+/// Whether the fused `sm_100a` `split_q_kv_norm_commit_sm100` kernel serves `a`'s shapes: q-LoRA
+/// rank 1280, KV width 512, 32 RoPE frequencies, BF16 `q_kv`, MXFP8 `qr` and FP32 projections.
+fn fused_split_serves(a: &SplitQKvNormCommitArgs<'_>) -> Result<bool> {
+    let q_dim = a.qr_codes.width();
+    Ok(is_sm100()?
+        && q_dim == 1280
+        && a.q_kv.width().saturating_sub(q_dim) == 512
+        && a.rotation.freq.len() == 32
+        && a.q_kv.dtype() == DType::Bf16
+        && a.qr_codes.dtype() == DType::Fp8
+        && a.qr_scales.dtype() == DType::U8
+        && a.projections.dtype() == DType::F32)
+}
+
+/// The fused kernel's module and arguments for `a` (one CTA a token, see [`fused_split_serves`]);
+/// 1D `qr_scales` select the 128x4 pre-swizzled scale layout.
+fn fused_split<'a>(a: SplitQKvNormCommitArgs<'a>) -> Result<(compute::Module, Vec<Arg<'a>>)> {
+    let swizzle_scales = a.qr_scales.shape().len() == 1;
+    let width = a.win_plane.width();
+    let page_size = a.win_plane.shape()[1];
+    let page_stride = shared_stride(&[a.win_plane, a.pool_kv_plane, a.pool_sc_plane])?;
+    let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
+    let module = compute::module(
+        HC_ROPE_QUANT_SM100,
+        &[
+            ("kernel", Value::Text("split_q_kv_norm_commit_sm100")),
+            ("yarn", Value::Bool(a.rotation.yarn.is_some())),
+            ("ratio", Value::from(a.ratio)),
+            ("swizzle_scales", Value::Bool(swizzle_scales)),
+        ],
+    )?;
+    let args = vec![
+        Arg::Read(a.q_kv),
+        Arg::Read(a.q_norm),
+        Arg::Read(a.kv_norm),
+        Arg::Read(a.place.positions),
+        Arg::Read(a.place.slots),
+        Arg::Read(a.rotation.freq),
+        Arg::Read(a.projections),
+        Arg::Write(a.qr_codes),
+        Arg::Write(a.qr_scales),
+        Arg::Write(a.win_plane),
+        Arg::Write(a.pool_kv_plane),
+        Arg::Write(a.pool_sc_plane),
+        Arg::from(width),
+        Arg::from(page_size),
+        Arg::from(page_stride),
+        Arg::from(a.window),
+        Arg::from(a.eps),
+        Arg::from(factor),
+        Arg::from(low),
+        Arg::from(high),
+    ];
+    Ok((module, args))
+}
+
+/// Starts [`SplitQKvNormCommit`]'s fused kernel beside the forward, so the window (and pool) KV
+/// norm + RoPE + commit runs beside a `wq_b` that normalizes and quantizes the q-LoRA rows itself
+/// ([`crate::linear::BlockScaled::forward_qnorm`]). The started launch holds the planes until it
+/// is waited for; the attention that reads them follows the wait.
+///
+/// Errors where the fused kernel does not serve `a`'s shapes (the caller checks them first), so
+/// no step goes on without its KV rows.
+pub fn start_split_q_kv_norm_commit<'a>(a: SplitQKvNormCommitArgs<'a>) -> Result<Started<'a>> {
+    if !fused_split_serves(&a)? {
+        return Err(Error::new(
+            "split_q_kv_norm_commit: the started form serves only the fused sm_100a kernel's shapes",
+        ));
+    }
+    let tokens = a.q_kv.len();
+    let (module, args) = fused_split(a)?;
+    compute::start(&module, Grid::linear(tokens), args)
+}
+
 struct SplitQKvNormCommitKernel;
 
 impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
@@ -574,50 +648,8 @@ impl Kernel<SplitQKvNormCommit> for SplitQKvNormCommitKernel {
                 )));
             }
         }
-        if is_sm100()?
-            && q_dim == 1280
-            && kv_dim == 512
-            && a.rotation.freq.len() == 32
-            && a.q_kv.dtype() == DType::Bf16
-            && a.qr_codes.dtype() == DType::Fp8
-            && a.qr_scales.dtype() == DType::U8
-            && a.projections.dtype() == DType::F32
-        {
-            let width = a.win_plane.width();
-            let page_size = a.win_plane.shape()[1];
-            let page_stride = shared_stride(&[a.win_plane, a.pool_kv_plane, a.pool_sc_plane])?;
-            let (factor, low, high) = a.rotation.yarn.unwrap_or((1.0, 0.0, 1.0));
-            let module = compute::module(
-                HC_ROPE_QUANT_SM100,
-                &[
-                    ("kernel", Value::Text("split_q_kv_norm_commit_sm100")),
-                    ("yarn", Value::Bool(a.rotation.yarn.is_some())),
-                    ("ratio", Value::from(a.ratio)),
-                    ("swizzle_scales", Value::Bool(swizzle_scales)),
-                ],
-            )?;
-            let mut args = vec![
-                Arg::Read(a.q_kv),
-                Arg::Read(a.q_norm),
-                Arg::Read(a.kv_norm),
-                Arg::Read(a.place.positions),
-                Arg::Read(a.place.slots),
-                Arg::Read(a.rotation.freq),
-                Arg::Read(a.projections),
-                Arg::Write(a.qr_codes),
-                Arg::Write(a.qr_scales),
-                Arg::Write(a.win_plane),
-                Arg::Write(a.pool_kv_plane),
-                Arg::Write(a.pool_sc_plane),
-                Arg::from(width),
-                Arg::from(page_size),
-                Arg::from(page_stride),
-                Arg::from(a.window),
-                Arg::from(a.eps),
-                Arg::from(factor),
-                Arg::from(low),
-                Arg::from(high),
-            ];
+        if fused_split_serves(&a)? {
+            let (module, mut args) = fused_split(a)?;
             return compute::launch(&module, Grid::linear(tokens), &mut args);
         }
 
