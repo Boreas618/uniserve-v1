@@ -176,7 +176,7 @@ fn closing_the_request_socket_ends_every_wait_for_a_dial() {
     let control = Arc::clone(&leader.control);
     let front = spawn(move || {
         control
-            .adopt(8, 9, 1, None, Box::new(|_| {}), None)
+            .adopt(8, 1, None, Box::new(|_| {}), None)
             .map(drop)
     });
 

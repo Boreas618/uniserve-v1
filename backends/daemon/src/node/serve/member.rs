@@ -651,6 +651,9 @@ async fn commit_and_promote(
     if payload.highest_epoch > 0 {
         epoch_records.observe_epoch(payload.highest_epoch);
     }
+    // The old leader's launches are taken before the updater's thread reads the first event, so
+    // the closed epochs whose engines it saw end stay retainable here.
+    updates.adopt_launches(payload.launches);
     spawn_advancer(Arc::clone(&updates), awake).context("starting the updater's thread")?;
 
     let adopted = handoff::adopt_handover_replicas(

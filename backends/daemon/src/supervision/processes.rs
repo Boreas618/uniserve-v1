@@ -23,6 +23,7 @@ use std::time::Duration;
 use evoserve_core::updater as core;
 use proto::admin::{ManagedProcess, ProcessState};
 use proto::process::{self, Command, Report, Request, Spawn};
+use serde::{Deserialize, Serialize};
 
 use crate::epoch::Epochs;
 use crate::observation::record::Recorder;
@@ -101,6 +102,21 @@ struct Launch {
     /// Whether its node reaped it: its end is proven. The record stays once the process table
     /// drops the ended process's row.
     ended: bool,
+}
+
+/// One launch as the updater knows it, which the leader's next image (a daemon's exec, a
+/// leader's handover) takes over ([`Processes::launch_records`], [`Processes::adopt_launches`]):
+/// the evidence that a closed epoch's engines ended outlives the image that saw them end, so the
+/// next image's retention can still prove them ended and return the epoch's storage. The
+/// process id and interface stay behind: a live engine the next image adopts states them again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LaunchRecord {
+    pub(crate) generation: u64,
+    pub(crate) host: String,
+    pub(crate) group: String,
+    pub(crate) rank: u64,
+    pub(crate) epoch: Option<u64>,
+    pub(crate) ended: bool,
 }
 
 /// The engines of closed epochs a retention names ([`Processes::closed_engines`]).
@@ -589,6 +605,41 @@ impl Processes {
                         .any(|(_, launch)| launch.epoch == Some(*epoch))
                 })
                 .collect(),
+        }
+    }
+
+    /// Every launch this updater knows, ended or not, for the leader's next image to take over
+    /// ([`Self::adopt_launches`]).
+    pub(crate) fn launch_records(&self) -> Vec<LaunchRecord> {
+        self.launches
+            .iter()
+            .map(|(generation, launch)| LaunchRecord {
+                generation: *generation,
+                host: launch.host.clone(),
+                group: launch.group.clone(),
+                rank: launch.rank,
+                epoch: launch.epoch,
+                ended: launch.ended,
+            })
+            .collect()
+    }
+
+    /// Takes over the launches the leader's previous image knew (`records`,
+    /// [`Self::launch_records`]): an ended one stays proven ended, so a retention of its closed
+    /// epoch names it as the previous image would have, and the exit of a live one, which this
+    /// image's supervisor reaps once it adopted the process, proves its end here. A launch this
+    /// image knows already keeps what it knows.
+    pub(crate) fn adopt_launches(&mut self, records: Vec<LaunchRecord>) {
+        for record in records {
+            self.launches.entry(record.generation).or_insert(Launch {
+                host: record.host,
+                group: record.group,
+                rank: record.rank,
+                epoch: record.epoch,
+                pid: None,
+                interface: None,
+                ended: record.ended,
+            });
         }
     }
 

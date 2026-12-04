@@ -990,6 +990,19 @@ impl Updater {
         self.lock().processes.closed_engines(closed)
     }
 
+    /// Every launch this updater knows, which the leader's next image takes over
+    /// ([`Self::adopt_launches`]).
+    pub(crate) fn launch_records(&self) -> Vec<crate::supervision::processes::LaunchRecord> {
+        self.lock().processes.launch_records()
+    }
+
+    /// Takes over the launches the leader's previous image knew, before this image's updater
+    /// reads any event: a closed epoch whose engines that image saw end stays retainable here,
+    /// and its storage returns at the next retention instead of staying held for good.
+    pub(crate) fn adopt_launches(&self, records: Vec<crate::supervision::processes::LaunchRecord>) {
+        self.lock().processes.adopt_launches(records);
+    }
+
     /// Keeps the weights of `epochs`, which no replica serves, on `hosts` and releases the rest of
     /// their storage there once every engine of theirs, `engines` by group and launch, is proven
     /// ended: the machine stops each that is not among `ended`, which their nodes reaped

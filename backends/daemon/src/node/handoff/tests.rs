@@ -417,6 +417,7 @@ fn handover_payload_preserves_highest_epoch_and_defaults_for_pre_fix_images() {
         peer_secret: None,
         spoken: Vec::new(),
         highest_epoch: 7,
+        launches: Vec::new(),
     };
     let encoded = encode_handover(&payload).unwrap();
     let (decoded, _) = decode_and_validate_handover(&encoded, "model", "10.0.0.2").unwrap();
@@ -521,6 +522,53 @@ fn a_handoff_with_configuration_this_image_lacks_reads_as_what_it_hands_over() {
     assert_eq!(config.model.as_deref(), Some("m"));
     assert_eq!(config.admin_config.port, 7);
     assert!(crate::config::parse(printed).is_err());
+}
+
+/// An exec whose replica runs no engine (its epoch failed before the exec) still continues the
+/// previous image's launch numbers: the next launch takes the number the handoff states next,
+/// never one the previous image gave out, whose sessions and regions the Storage Server still
+/// keeps.
+#[tokio::test]
+async fn a_launch_after_an_exec_with_no_engine_takes_no_handed_over_number() {
+    let directory = tempfile::tempdir().unwrap();
+    let control = Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            service::Endpoint::unix(directory.path().join("processes.sock")).to_string(),
+            "host-0".into(),
+            "model".into(),
+        )
+        .unwrap(),
+    );
+    let served =
+        proto::config::EngineArgs::new(crate::config::engine_config(&Config::default()).unwrap());
+    // The previous image launched engines 1 to 5; the epoch of the last one failed, so no engine
+    // serves at the exec.
+    let replica = ReplicaHandoff {
+        control: None,
+        peer_controls: Vec::new(),
+        engine: 0,
+        next_engine: 6,
+        processes: Vec::new(),
+        served,
+        config: "model = \"m\"\n".to_owned(),
+        paused: false,
+        asleep: false,
+        sleep_paused: false,
+        unavailable: Vec::new(),
+    };
+
+    let adopted = adopt_replicas(
+        &control,
+        vec![(replica, crate::engine::control::WorldControls::default())],
+        &Config::default(),
+        &crate::test_support::recorder(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(adopted.len(), 1);
+    assert_eq!(control.launch_number(), 6);
 }
 
 /// The handoff a refusal gives back is the previous image's own, field for field, fields this

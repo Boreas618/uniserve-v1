@@ -496,10 +496,24 @@ impl EngineControl {
         &self.request_address
     }
 
-    /// The launch number [`Self::launch_number`] hands out next, which an exec hands to the next
-    /// image ([`Self::adopt`]) and which numbers a deployment's first epoch.
+    /// The launch number [`Self::launch_number`] hands out next, which an exec or a leader
+    /// handover hands to the daemon that replaces this one ([`Self::continue_numbers`]) and which
+    /// numbers a deployment's first epoch.
     pub fn next_engine(&self) -> u64 {
         self.next_engine.load(Ordering::Relaxed)
+    }
+
+    /// Continues the deployment's launch numbers from `next_engine`, the number the daemon this
+    /// one replaced (the image before an exec, or the leader before a handover) would have
+    /// handed out next: every later [`Self::launch_number`] lies above every number that daemon
+    /// gave out. Those numbers outlive it whether or not an engine of theirs still runs: the
+    /// Storage Server, which an exec does not restart, keeps the sessions and the regions they
+    /// named (`slots {engine} {group}`), and the updater keeps the launches whose ends prove a
+    /// closed epoch's storage free. A number handed out again would state another layout for
+    /// a region a closed session left, which the buffer pool refuses, or prove the wrong
+    /// launch ended. A lower `next_engine` changes nothing.
+    pub fn continue_numbers(&self, next_engine: u64) {
+        self.next_engine.fetch_max(next_engine, Ordering::Relaxed);
     }
 
     /// Joins an epoch update's target world, which executes `epoch`: every engine of `processes`
@@ -576,8 +590,8 @@ impl EngineControl {
     /// which executes `epoch` and lives under `control`: the engine connects
     /// to this daemon's request socket, as the replaced daemon commanded it
     /// (`EngineClient::attach`), is welcomed, and reports itself ready.
-    /// Later engines this control starts take the identities from
-    /// `next_engine` on. `stats` receives its schedulers' statistics.
+    /// `stats` receives its schedulers' statistics. The caller continued the
+    /// launch numbers of the daemon it replaced first ([`Self::continue_numbers`]).
     /// With no control connection, this is a borrowed front: another daemon
     /// retains process ownership and performs recovery, and this daemon learns
     /// nothing of the process's exit, so the wait for the dial ends once its
@@ -593,13 +607,11 @@ impl EngineControl {
     pub fn adopt(
         &self,
         engine: u64,
-        next_engine: u64,
         epoch: u64,
         mut control: Option<Connection>,
         stats: StatsSink,
         abandoned: Option<&Cancellation>,
     ) -> anyhow::Result<EngineClient> {
-        self.next_engine.fetch_max(next_engine, Ordering::Relaxed);
         let exits = control.as_mut().map_or(Exits::Unreported, Exits::Passed);
         let (mut reader, mut writer, hello) = self.accept(engine, exits, abandoned)?;
         let version = welcome(&mut writer, &hello, engine)?;
@@ -648,7 +660,6 @@ impl EngineControl {
     pub fn adopt_world(
         &self,
         processes: &[(String, u64)],
-        next_engine: u64,
         epoch: u64,
         controls: WorldControls,
         stats: StatsSink,
@@ -662,7 +673,7 @@ impl EngineControl {
             peers: peer_controls,
         } = controls;
         let scheduler = self
-            .adopt(*head_engine, next_engine, epoch, head, stats, abandoned)?
+            .adopt(*head_engine, epoch, head, stats, abandoned)?
             .on_host(head_host);
         if rest.is_empty() {
             return Ok(scheduler);
@@ -673,14 +684,7 @@ impl EngineControl {
         for (peer_host, peer_engine) in rest {
             let control = peer_controls.next().flatten();
             let peer = self
-                .adopt(
-                    *peer_engine,
-                    next_engine,
-                    epoch,
-                    control,
-                    Box::new(|_| {}),
-                    abandoned,
-                )?
+                .adopt(*peer_engine, epoch, control, Box::new(|_| {}), abandoned)?
                 .on_host(peer_host);
             peers.push(peer);
         }
