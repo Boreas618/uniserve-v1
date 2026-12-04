@@ -30,7 +30,9 @@
 //   `linear_sum_sm100` / `linear_sum_quant_sm100`, and power-of-2 shift indexing (0 64-bit div).
 // - Full Programmatic Dependent Launch (`cudaLaunchAttributeProgrammaticStreamSerialization=1`)
 //   with `tcgen05.alloc` and coherent activation/scale loads strictly after `griddepcontrol.wait`,
-//   and `tcgen05.dealloc` strictly before `griddepcontrol.launch_dependents`.
+//   and `tcgen05.dealloc` strictly before `griddepcontrol.launch_dependents`, except that the
+//   cluster split-K product (`op=13`) releases right after its wait when the caller states that
+//   its next launch holds no tensor memory (`release`).
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -67,12 +69,16 @@ typedef struct hlse_block_linear_call {
   int64_t bm;
   int64_t grid_blocks;
   int64_t op;
+  // 1 when the caller's next launch on the stream holds no tensor memory: the cluster split-K
+  // product (`op=13`) then releases its dependents right after its dependency wait instead of
+  // after freeing its tensor memory. The other ops ignore it.
+  int64_t release;
   char error[512];
 } hlse_block_linear_call;
 
-static_assert(sizeof(hlse_block_linear_call) == 664,
+static_assert(sizeof(hlse_block_linear_call) == 672,
               "hlse_block_linear_call size must match block_linear_sm100_build.py");
-static_assert(offsetof(hlse_block_linear_call, error) == 152,
+static_assert(offsetof(hlse_block_linear_call, error) == 160,
               "hlse_block_linear_call::error offset must match metadata.json");
 
 namespace {
@@ -1760,7 +1766,8 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
     int64_t depth,
     int64_t s_pitch,
     int64_t out_pitch,
-    int64_t groups) {
+    int64_t groups,
+    int64_t release) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   static_assert(CLUSTER_Z == 4 || CLUSTER_Z == 8, "CLUSTER_Z must be 4 or 8");
   static_assert(BM == 8 || BM == 16 || BM == 32 || BM == 64 || BM == 128, "invalid BM");
@@ -1858,6 +1865,12 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
   }
 
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  // With `release`, the caller's next launch holds no tensor memory: the dependents become
+  // resident and stream their weights while this grid runs, and their own wait still waits for
+  // its completion. Otherwise they launch only after this grid frees its tensor memory (below).
+  if (release != 0 && warp == 0) {
+    asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+  }
   a_sc_ptr = launder_after_wait(a_sc_ptr);
   if (warp == 0) {
     const uint32_t a = smem_u32(s_tmem_ptr);
@@ -2184,7 +2197,9 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, %1;"
                  :
                  : "r"(tmem), "n"(TMEM_COLS));
-    asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+    if (release == 0) {
+      asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+    }
   }
 #else
   (void)w_tmap;
@@ -2200,6 +2215,7 @@ __device__ __forceinline__ void block_linear_cluster_dsmem_body(
   (void)s_pitch;
   (void)out_pitch;
   (void)groups;
+  (void)release;
   __trap();
 #endif
 }
@@ -2216,14 +2232,15 @@ __global__ void __cluster_dims__(1, 1, 8) __launch_bounds__(224, 1)
         int64_t width,
         int64_t depth,
         int64_t s_pitch,
-        int64_t out_pitch) {
+        int64_t out_pitch,
+        int64_t release) {
   // Model parameters and the launch scalars that address them, read before the dependency wait:
   // no kernel of a step writes them.
   HLSE_PDL_CONSTANT(w_sc_ptr);
   HLSE_PDL_CONSTANT(depth);
   block_linear_cluster_dsmem_body<8, BM, false, false>(
       w_tmap, a_tmap, a_sc_ptr, w_sc_ptr, out_ptr, nullptr, nullptr, rows, width, depth, s_pitch,
-      out_pitch, 1);
+      out_pitch, 1, release);
 }
 
 // ---------------------------------------------------------------------------
@@ -2536,14 +2553,8 @@ mxfp8_warp_splitk_sm100(
     // reads it through the read-only path before the wait; the other variants pass the step's
     // activation scales there, which they read only after the wait.
     HLSE_PDL_CONSTANT(a_sc_ptr);
-    // `q_kv` (`a_ptr`) is `wq_kv`'s output, complete when this kernel starts: the split kernel
-    // launched directly before it (`hc_rope_quant_sm100.cu`) releases its dependents only after
-    // its own wait, which `wq_kv`'s completion satisfies. The q-LoRA RMSNorm reads it, and the
-    // whole projection runs, before this kernel's wait; only the output stores follow it.
-    HLSE_PDL_UPSTREAM(split_q_kv_norm_commit_sm100, a_ptr);
-    // The row pitch of `q_kv`, a launch scalar its pre-wait address arithmetic uses.
-    HLSE_PDL_CONSTANT(a_pitch);
-    // The B-loader warp releases the dependent (the attention) right after its wait.
+    // The first q-LoRA warp releases the dependent (the split kernel) right after its wait,
+    // before the RMSNorm, so the split launches while this kernel normalizes and multiplies.
     HLSE_PDL_TRIGGER_AFTER_WAIT();
   }
   static_assert(OUTPUT_TILE == 16 || OUTPUT_TILE == 32, "OUTPUT_TILE must be 16 or 32");
@@ -2718,10 +2729,17 @@ mxfp8_warp_splitk_sm100(
     // 5-warp (`warps 2..6`, 160 threads) bit-exact `split_q_kv_norm_commit_sm100` q-LoRA RMSNorm
     // + per-32 MXFP8 quant into `sB[0..4]`/`sSFB[0..4]` while A-loader warps stream `wq_b`
     // weights in parallel. Batches up to 4 active rows into 1 L2 round-trip and 2 total barriers.
-    // It runs before the wait: `q_kv` is complete when the kernel starts (see the declaration).
+    // `q_kv` is the output of `wq_kv`, launched directly before this kernel, so it is read after
+    // the wait. `wq_kv` releases this kernel right after its own wait, so the weight tiles above
+    // stream in while `wq_kv` runs; the first of these warps releases the split kernel at once.
     static_assert(K_TILE == 256 && STAGES == 5 && !REUSE_STAGES && B_LOADER_WARPS == 1,
                   "FUSE_QNORM requires K_TILE=256, STAGES=5, REUSE_STAGES=false, 1 B-loader warp");
-    const __nv_bfloat16* q_kv_ptr = reinterpret_cast<const __nv_bfloat16*>(a_ptr);
+    asm volatile("griddepcontrol.wait;" : : : "memory");
+    if (warp_idx == A_LOADER_WARPS) {
+      asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
+    }
+    const __nv_bfloat16* q_kv_ptr =
+        launder_after_wait(reinterpret_cast<const __nv_bfloat16*>(a_ptr));
     const float eps = __uint_as_float(static_cast<uint32_t>(rank));
     const int q_warp = warp_idx - A_LOADER_WARPS;  // 0..4 == stage `kt`
     const int q_tid = q_warp * 32 + lane;
@@ -2809,11 +2827,6 @@ mxfp8_warp_splitk_sm100(
     }
     asm volatile("bar.sync 2, 160;" ::: "memory");
     if (warp_idx < COMPUTE_WARP_BASE) {
-      // The B-loader warp waits for the split kernel and releases the attention at once: the
-      // attention's launch and prologue overlap this kernel's MMA and epilogue, and its own wait
-      // still waits for this grid to complete.
-      asm volatile("griddepcontrol.wait;" : : : "memory");
-      asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
       return;
     }
   } else if (warp_idx < COMPUTE_WARP_BASE) {
@@ -3057,10 +3070,6 @@ mxfp8_warp_splitk_sm100(
   asm volatile("barrier.cta.sync 1, 128;" ::: "memory");
 
   if (compute_warp == 0) {
-    if constexpr (FUSE_QNORM) {
-      // The fused projection computed everything before its wait; its output stores follow it.
-      asm volatile("griddepcontrol.wait;" : : : "memory");
-    }
     if constexpr (QUANT_OUT) {
       // `OUTPUT_TILE == 32`: lane `0..31` directly holds one complete 32-channel MXFP8 scale
       // block per token (`n_global = n_global_base + lane`), 100% bit-exact with `store_quant_row`.
@@ -3340,7 +3349,7 @@ cudaError_t launch_c8_dsmem_bf16_variant(
       kernel, dim3(n_tiles, tiles_m, 8u), 224, kSmem, stream, w_tmap, a_tmap,
       static_cast<const uint8_t*>(call->a_sc_ptr), static_cast<const uint8_t*>(call->w_sc_ptr),
       static_cast<__nv_bfloat16*>(call->out_ptr), call->rows, call->width, call->depth,
-      call->s_pitch, call->out_pitch);
+      call->s_pitch, call->out_pitch, call->release);
 }
 
 bool encode_tmap_u8_2d(

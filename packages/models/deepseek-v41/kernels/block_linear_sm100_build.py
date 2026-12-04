@@ -16,24 +16,7 @@ def compile(request):
         source=request.package / "block_linear_sm100.cu",
         standard="c++20",
     )
-    # The fused q-LoRA `wq_b` (op 14) reads `q_kv` before its wait after the
-    # split kernel launched directly before it, which releases its dependents
-    # only after its own wait: the variants the attention launches there,
-    # without compressed pools or swizzled scales, with or without YaRN.
-    split = [
-        cuda.Unit(
-            source=request.package / "hc_rope_quant_sm100.cu",
-            standard="c++20",
-            definitions={
-                "HLSE_KERNEL_SPLIT_Q_KV_NORM_COMMIT": 1,
-                "HLSE_YARN": yarn,
-                "HLSE_RATIO": 0,
-                "HLSE_SWIZZLE_SCALES": 0,
-            },
-        )
-        for yarn in (0, 1)
-    ]
-    cuda.native(request, [unit], libraries=["cuda"], predecessors=split)
+    cuda.native(request, [unit], libraries=["cuda"])
     metadata = {
         "name": "hlse_launch",
         "signature": {
@@ -56,6 +39,7 @@ def compile(request):
             "bm": "i64",
             "grid_blocks": "i64",
             "op": "i64",
+            "release": "i64",
         },
         "error_bytes": 512,
     }

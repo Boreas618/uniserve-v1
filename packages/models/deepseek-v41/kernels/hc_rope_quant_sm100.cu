@@ -1550,9 +1550,9 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     HLSE_PDL_CONSTANT(q_norm_ptr);
     HLSE_PDL_CONSTANT(kv_norm_ptr);
     HLSE_PDL_CONSTANT(freq_ptr);
-    // Every thread releases the dependents right after its wait, before any work: the fused
-    // q-LoRA `wq_b` launched directly after it reads `q_kv` before its own wait, which this
-    // kernel's wait orders (`block_linear_sm100.cu`, op 14).
+    // Every thread releases the dependents right after its wait, before any work, so the
+    // attention launched after it becomes resident while it runs; a dependent may read before
+    // its own wait what the launches before this one produced.
     HLSE_PDL_TRIGGER_AFTER_WAIT();
     static constexpr bool YARN = (HLSE_YARN != 0);
     static constexpr int RATIO = HLSE_RATIO;

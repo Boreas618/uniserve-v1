@@ -506,10 +506,33 @@ impl Attention {
             started: head_weights_started,
         });
 
-        let q_kv = self
-            .wq_kv
-            .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?;
         let compressor = self.compressor.as_ref();
+        // At 1-8 tokens on the layers without an indexer or compressor, nothing reads `qr` but
+        // `wq_b`, so `wq_b` normalizes and quantizes the q-LoRA rows of `q_kv` itself (BlockLinear
+        // op 14, the split's reduction tree and MXFP8 rounding, so `query` is the same bits). Then
+        // `wq_kv`, `wq_b`, the split and the attention form one chain on the forward's stream,
+        // each started by its predecessor's programmatic release: `wq_kv` releases right after its
+        // wait (`wq_b` holds no tensor memory), so `wq_b` streams its weights while `wq_kv` runs
+        // and only normalizes, multiplies and stores once `q_kv` is complete; `wq_b` releases the
+        // split right after its own wait, and the split the attention after its. Each kernel's
+        // wait still waits for its predecessor's completion, so the attention reads the split's
+        // KV row and, through the split's wait, `wq_b`'s query.
+        let q_norm_in_wq_b = sm100
+            && self.indexer.is_none()
+            && compressor.is_none()
+            && tokens <= 8
+            && self.q_lora_rank == 1280
+            && self.wq_kv.features() == self.q_lora_rank + 512
+            && rotation.freq.len() == 32
+            && self.wq_b.is_fp8()
+            && self.q_norm.dtype() == DType::Bf16
+            && self.sink.dtype() == DType::F32;
+        let q_kv = if q_norm_in_wq_b {
+            self.wq_kv.forward_releasing(x_codes, x_scales)?
+        } else {
+            self.wq_kv
+                .forward_quantized(x_codes, x_scales, 1, DType::Bf16)?
+        };
         let projections = match compressor {
             Some(compressor) => Some(compressor.projections.forward(x, DType::F32)?),
             None => None,
@@ -534,27 +557,6 @@ impl Attention {
         } else {
             Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8)
         };
-        // At 1-8 tokens on the layers without an indexer or compressor, nothing reads `qr` but
-        // `wq_b`, so `wq_b` normalizes and quantizes the q-LoRA rows of `q_kv` itself (BlockLinear
-        // op 14, the split's reduction tree and MXFP8 rounding, so `query` is the same bits). The
-        // split, `wq_b` and the attention then form one chain on the forward's stream, each
-        // started by its predecessor's programmatic release: the split releases right after its
-        // wait, so `wq_b` reads `q_kv` and runs its whole projection while the split writes the
-        // window KV row, and `wq_b` releases right after its own wait, so the attention launches
-        // while `wq_b` stores. Each kernel's wait still waits for its predecessor's completion,
-        // so the attention reads the split's KV row and `wq_b`'s query.
-        let q_norm_in_wq_b = sm100
-            && self.indexer.is_none()
-            && compressor.is_none()
-            && !swizzle_qr_scales
-            && tokens <= 8
-            && self.q_lora_rank == 1280
-            && q_kv.width() == self.q_lora_rank + 512
-            && rotation.freq.len() == 32
-            && self.wq_b.is_fp8()
-            && q_kv.dtype() == DType::Bf16
-            && self.q_norm.dtype() == DType::Bf16
-            && projections.as_ref().unwrap_or(&self.sink).dtype() == DType::F32;
         let fused_query = {
             let mut planes = batch.planes.borrow_mut();
             let win_idx = self.rows.win_plane;
@@ -590,8 +592,9 @@ impl Attention {
                 pool_sc_plane,
             };
             if q_norm_in_wq_b {
+                let query = self.wq_b.forward_qnorm(&q_kv, &self.q_norm, self.eps)?;
                 call::<SplitQKvNormCommit>(split)?;
-                Some(self.wq_b.forward_qnorm(&q_kv, &self.q_norm, self.eps)?)
+                Some(query)
             } else {
                 call::<SplitQKvNormCommit>(split)?;
                 None

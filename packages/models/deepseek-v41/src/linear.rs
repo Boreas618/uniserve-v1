@@ -196,7 +196,7 @@ impl BlockScaled {
             } else {
                 quantize(x)?
             };
-            return self.local_quantized(&codes, &a_scale, scale, groups, dtype);
+            return self.local_quantized(&codes, &a_scale, scale, groups, dtype, false);
         }
 
         if groups != 1 {
@@ -252,7 +252,7 @@ impl BlockScaled {
             })?;
             return Ok((out, true));
         }
-        let out = self.local_quantized(codes, a_scale, scale, 1, DType::Bf16)?;
+        let out = self.local_quantized(codes, a_scale, scale, 1, DType::Bf16, false)?;
         Ok((out, false))
     }
 
@@ -270,7 +270,7 @@ impl BlockScaled {
                 "local_quantized_input called on a non-FP8 BlockScaled linear",
             ));
         };
-        self.local_quantized(codes, a_scale, scale, groups, dtype)
+        self.local_quantized(codes, a_scale, scale, groups, dtype, false)
     }
 
     /// This rank's BF16 `wq_b` rows `[rows, features]` over the q-LoRA part of `q_kv`
@@ -280,8 +280,9 @@ impl BlockScaled {
     /// the split's `qr` through [`Self::forward_quantized`]. Serves 1-8 rows; errors on a
     /// non-FP8 weight (the kernel refuses other shapes).
     ///
-    /// The caller launches it directly after `SplitQKvNormCommit` over the same `q_kv`
-    /// ([`crate::kernels::BlockLinearQNorm`]), which orders `q_kv` before this launch starts.
+    /// The caller launches it directly after the projection that writes `q_kv`
+    /// ([`crate::kernels::BlockLinearQNorm`]), preferably through [`Self::forward_releasing`],
+    /// so its weights stream in while that projection runs.
     pub fn forward_qnorm(&self, q_kv: &Tensor, q_norm: &Tensor, eps: f32) -> Result<Tensor> {
         let Some(scale) = &self.scale else {
             return Err(Error::new(
@@ -314,7 +315,7 @@ impl BlockScaled {
                 "forward_quantized called on a non-FP8 BlockScaled linear",
             ));
         };
-        let mut out = self.local_quantized(codes, a_scale, scale, groups, dtype)?;
+        let mut out = self.local_quantized(codes, a_scale, scale, groups, dtype, false)?;
         if self.reduces {
             call::<layers::ops::AllReduce>(layers::ops::AllReduceArgs {
                 axis: Axis::Tensor.code() as usize,
@@ -324,6 +325,25 @@ impl BlockScaled {
         Ok(out)
     }
 
+    /// [`Self::forward_quantized`] over one group into BF16, for a caller whose next launch on
+    /// the stream holds no tensor memory: the product may then release its programmatic
+    /// dependents right after its dependency wait (the small-batch cluster split-K product does),
+    /// so that launch becomes resident and loads its weights while the product runs. A product
+    /// that reduces across the tensor axis releases as [`Self::forward_quantized`] does, since the
+    /// all-reduce is then its next launch.
+    pub fn forward_releasing(&self, codes: &Tensor, a_scale: &Tensor) -> Result<Tensor> {
+        if self.reduces {
+            return self.forward_quantized(codes, a_scale, 1, DType::Bf16);
+        }
+        let Some(scale) = &self.scale else {
+            return Err(Error::new(
+                "forward_releasing called on a non-FP8 BlockScaled linear",
+            ));
+        };
+        self.local_quantized(codes, a_scale, scale, 1, DType::Bf16, true)
+    }
+
+    /// `release`: the caller's next launch holds no tensor memory ([`BlockLinear`]'s `release`).
     fn local_quantized(
         &self,
         codes: &Tensor,
@@ -331,6 +351,7 @@ impl BlockScaled {
         scale: &Tensor,
         groups: usize,
         dtype: DType,
+        release: bool,
     ) -> Result<Tensor> {
         let rows = codes.len();
         let mut out = Tensor::temporary(&[rows, self.features()], dtype);
@@ -387,6 +408,7 @@ impl BlockScaled {
             weight: &self.weight,
             scale,
             groups,
+            release: usize::from(release),
             out: &mut out,
         })?;
         Ok(out)

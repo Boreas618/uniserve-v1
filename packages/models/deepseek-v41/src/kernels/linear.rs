@@ -17,9 +17,6 @@ const BLOCK_LINEAR_SM100: Source = Source::Cuda {
         hlse::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
         // The Lamport data ring's layout, which op 6 stores into.
         hlse::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
-        // The split kernel launched directly before op 14, whose release after its wait the
-        // build verifies: op 14 reads `q_kv` before its own wait.
-        hlse::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
     ],
     module: "block_linear_sm100_build",
 };
@@ -107,6 +104,11 @@ operator! {
         weight: read,
         scale: read,
         groups: integer,
+        /// 1 when the caller's next launch on the stream holds no tensor memory: the small-batch
+        /// cluster split-K product (`op=13`), which holds tensor memory, then releases its
+        /// dependents right after its dependency wait rather than after freeing that memory, so
+        /// they become resident and load their weights while it runs. 0 otherwise.
+        release: integer,
         out: write,
     }
 }
@@ -213,6 +215,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                     Arg::from(if rows <= 8 { 8i64 } else { 16i64 }),
                     Arg::from(0i64),
                     Arg::from(3i64),
+                    Arg::from(a.release),
                 ];
                 return compute::launch(&module, Grid::linear(1), &mut args);
             }
@@ -252,6 +255,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                     Arg::from(bm),
                     Arg::from(0i64),
                     Arg::from(13i64),
+                    Arg::from(a.release),
                 ];
                 return compute::launch(&module, Grid::linear(1), &mut args);
             }
@@ -317,6 +321,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                         Arg::from(bm),
                         Arg::from(if a_scale_swizzled { 1i64 } else { 0i64 }),
                         Arg::from(7i64),
+                        Arg::from(a.release),
                     ];
                     return compute::launch(&module, Grid::linear(1), &mut args);
                 }
@@ -425,6 +430,7 @@ impl Kernel<BlockLinear> for BlockLinearKernel {
                 Arg::from(bm),
                 Arg::from(grid_blocks),
                 Arg::from(op),
+                Arg::from(a.release),
             ];
             return compute::launch(&module, Grid::linear(1), &mut args);
         }
@@ -614,6 +620,7 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
                 weight: a.weight,
                 scale: a.scale,
                 groups: a.groups,
+                release: 0,
                 out: &mut tmp,
             })?;
             return QuantizeKernel.launch(QuantizeArgs {
@@ -656,6 +663,7 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
                 Arg::from(if rows <= 8 { 8i64 } else { 16i64 }),
                 Arg::from(0i64),
                 Arg::from(5i64),
+                Arg::from(0i64),
             ];
             return compute::launch(&module, Grid::linear(1), &mut args);
         }
@@ -732,6 +740,7 @@ impl Kernel<BlockLinearQuant> for BlockLinearQuantKernel {
             Arg::from(bm),
             Arg::from(grid_blocks),
             Arg::from(op),
+            Arg::from(0i64),
         ];
         compute::launch(&module, Grid::linear(1), &mut args)
     }
@@ -985,6 +994,7 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
                 Arg::from(window.rank),
                 Arg::from(0i64),
                 Arg::from(6i64),
+                Arg::from(0i64),
             ];
             return collective::launch(axis, &module, Grid::linear(1), &mut args);
         }
@@ -1050,6 +1060,7 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
                 Arg::from(window.rank),
                 Arg::from(grid_blocks),
                 Arg::from(8i64),
+                Arg::from(0i64),
             ];
             return collective::launch(axis, &module, Grid::linear(1), &mut args);
         }
@@ -1076,6 +1087,7 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
             Arg::from(bm),
             Arg::from(grid_blocks),
             Arg::from(9i64),
+            Arg::from(0i64),
         ];
         compute::launch(&module, Grid::linear(1), &mut gemm_args)?;
 
@@ -1099,6 +1111,7 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
             Arg::from(window.rank),
             Arg::from(0i64),
             Arg::from(10i64),
+            Arg::from(0i64),
         ];
         collective::launch(axis, &module, Grid::linear(1), &mut pub_args)
     }
@@ -1108,11 +1121,9 @@ operator! {
     /// Low-latency `wq_b` (`rows <= 8`, `depth == 1280`) with bit-exact q-LoRA RMSNorm + per-32
     /// MXFP8 quantization fused directly into the WarpSplitK kernel (`op=14`).
     ///
-    /// The kernel reads `q_kv` and computes the whole projection before its dependency wait, so
-    /// the caller launches it directly after [`crate::kernels::SplitQKvNormCommit`]'s fused
-    /// kernel over the same `q_kv`, without compressed pools or swizzled scales: that kernel
-    /// releases its dependents only after its own wait, so `q_kv` is complete when this one
-    /// starts.
+    /// The kernel streams its weights before its dependency wait and reads `q_kv` after it, so
+    /// the caller launches it directly after the projection that writes `q_kv`; its q-LoRA warps
+    /// release its dependents right after that wait.
     BlockLinearQNorm, BlockLinearQNormArgs = "block_linear_qnorm" {
         q_kv: read,
         q_norm: read,
@@ -1156,6 +1167,7 @@ impl Kernel<BlockLinearQNorm> for BlockLinearQNormKernel {
             Arg::from(8i64),
             Arg::from(0i64),
             Arg::from(14i64),
+            Arg::from(0i64),
         ];
         compute::launch(&module, Grid::linear(1), &mut args)
     }
