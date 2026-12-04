@@ -627,6 +627,21 @@ pub trait Runner: Forward {
     fn wait_copies(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// Makes request slot `slot`'s live blocks hold the state the request continues from,
+    /// before they leave the runner (a lend of the request to another engine): a runner that
+    /// keeps a request's recurrent state in other pages of its own returns it to the live blocks
+    /// behind every step launched before, and returns once the device has done so, so a copy of
+    /// the live blocks that follows reads it. The default keeps the state in the live blocks
+    /// always, and does nothing.
+    ///
+    /// # Errors
+    ///
+    /// A slot outside the runner's; the device's failure.
+    fn settle_slot(&mut self, slot: u32) -> Result<()> {
+        let _ = slot;
+        Ok(())
+    }
 }
 
 /// The forward instance of a runner whose work is the host's (`Runner::capturer`): it states no

@@ -561,11 +561,20 @@ impl Thread {
     }
 
     /// Applies `requests` to the tables and stamps each with the number of the last job the rank
-    /// launched, as this group's stamp.
+    /// launched, as this group's stamp. A lend's request slot is settled first: its live blocks
+    /// hold the request's state on the device before the pool copies them
+    /// ([`Runner::settle_slot`]).
     fn stamp(&mut self, mut requests: Vec<Request>) -> Result<Vec<Request>> {
         let group = self.tables.group();
 
         for request in &mut requests {
+            if let Request::Lend { owner, .. } = request
+                && let Some(slot) = self.tables.slot(*owner)
+            {
+                for runner in &mut self.runners {
+                    runner.settle_slot(slot)?;
+                }
+            }
             self.tables.apply(request)?;
             add_stamp(request, group, self.launched);
         }

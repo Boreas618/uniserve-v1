@@ -115,8 +115,13 @@ fn recorded_step(
         // The model's contexts as an arena of `rows` slots lends them, each row on its slot,
         // every token's cache slot in each layer stated, and the batch's state rows its rows.
         let strided = batch.span() > 1;
+        // Each row's slot keeps a ring of the step's span: its live block and `span − 1` spares.
         let step = StepCounts {
-            tokens: if strided { tokens as u32 } else { 0 },
+            pages: if strided {
+                (rows * (batch.span() - 1)) as u32
+            } else {
+                0
+            },
         };
         let arena = meta_arena(
             &contexts,

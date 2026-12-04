@@ -435,7 +435,7 @@ pub fn view(address: u64, bytes: u64, offset: u64) {
 }
 
 /// States that a spare segment of an arena was mapped (`mapped`) for the step pages of a shape
-/// of `tokens` token pages, or given up: segment `segment` of the arena's reservation on
+/// of `tokens` spare pages, or given up: segment `segment` of the arena's reservation on
 /// `device`, `bytes` from `address`.
 pub fn spare(mapped: bool, device: i32, segment: usize, (address, bytes): (u64, u64), tokens: u32) {
     let op = if mapped { "map" } else { "drop" };

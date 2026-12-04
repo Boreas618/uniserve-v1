@@ -3,10 +3,11 @@
 //!
 //! A step that continues its rows at a stride above one (a speculative verification) keeps the
 //! recurrent state after each of its tokens, so that whichever tokens stand, the state after the
-//! last of them goes into the row's live page (`commit`'s `state_from`, `copy_pages`). Token `t`
-//! of the step keeps layer field `f`'s state in page `t` of the field's token pages, which the
-//! commit reads in the same step: the pages are the step's, sized by the largest strided
-//! bucket's tokens, not by the requests.
+//! last of them is kept without a copy. Each request slot's state lies in a ring of `R` pages of
+//! every layer field, `R` the widest stride (`hlse::progress`): its live block, which the
+//! buffer pool places, and `R − 1` spare pages, which are these. The step pages are the request
+//! slots' spares, `slots · (R − 1)` pages of each layer field, slot `s`'s spare `i` at page
+//! `s · (R − 1) + i`.
 //!
 //! Every range starts at a multiple of [`MAX_ALIGN`], so a page at a multiple of its own bytes
 //! from it lies at a multiple of its alignment, as the tables and the kernels address it.
@@ -16,17 +17,17 @@ use super::layout::{CacheLayout, MAX_ALIGN};
 /// How many step pages the rank keeps.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StepCounts {
-    /// The tokens of the largest step laid out at a stride above one: its token pages per
-    /// layer field. Zero for a model of no overwritten context, or no strided step.
-    pub tokens: u32,
+    /// The spare pages of each layer field: the request slots times the spares of a slot's ring.
+    /// Zero for a model of no overwritten context, or no strided step.
+    pub pages: u32,
 }
 
 /// Where the step pages lie in the arena's view: every offset is a byte offset of the arena.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct StepPages {
     pub(crate) counts: StepCounts,
-    /// Per layer field, the offset of its first token page.
-    tokens: Vec<u64>,
+    /// Per layer field, the offset of its first spare page.
+    bases: Vec<u64>,
     /// The first byte of the step pages and the bytes past it they take.
     pub(crate) range: (u64, u64),
 }
@@ -37,7 +38,7 @@ impl StepPages {
         let start = region.next_multiple_of(MAX_ALIGN);
         let mut end = start;
         // Each field's pages from the next multiple of the largest alignment.
-        let tokens: Vec<u64> = match counts.tokens {
+        let bases: Vec<u64> = match counts.pages {
             0 => Vec::new(),
             count => layout
                 .fields
@@ -49,11 +50,11 @@ impl StepPages {
                 })
                 .collect(),
         };
-        let bytes = if tokens.is_empty() { 0 } else { end - region };
+        let bytes = if bases.is_empty() { 0 } else { end - region };
 
         Self {
             counts,
-            tokens,
+            bases,
             range: (region, bytes),
         }
     }
@@ -63,19 +64,19 @@ impl StepPages {
         self.range.1
     }
 
-    /// The token pages of a step of `tokens` tokens, `[fields, tokens]` byte offsets, layer field
-    /// `f`'s state after token `t` at `[f, t]`; `None` when the rank keeps fewer token pages.
-    pub(crate) fn token_pages(&self, layout: &CacheLayout, tokens: u32) -> Option<Vec<i64>> {
-        if tokens > self.counts.tokens || self.tokens.len() != layout.fields.len() {
+    /// The first `pages` spare pages of each layer field, `[fields, pages]` byte offsets, layer
+    /// field `f`'s page `i` at `[f, i]`; `None` when the rank keeps fewer.
+    pub(crate) fn spares(&self, layout: &CacheLayout, pages: u32) -> Option<Vec<i64>> {
+        if pages > self.counts.pages || self.bases.len() != layout.fields.len() {
             return None;
         }
         Some(
             layout
                 .fields
                 .iter()
-                .zip(&self.tokens)
+                .zip(&self.bases)
                 .flat_map(|(page, base)| {
-                    (0..u64::from(tokens)).map(move |token| (base + token * page.bytes) as i64)
+                    (0..u64::from(pages)).map(move |index| (base + index * page.bytes) as i64)
                 })
                 .collect(),
         )
@@ -111,20 +112,20 @@ mod tests {
         CacheLayout::new(&contexts, 16, DType::BF16).unwrap()
     }
 
-    /// Token pages lie after the region's memory, each field's from a multiple of the largest
-    /// alignment, a token's page at its index times the page's bytes.
+    /// Spare pages lie after the region's memory, each field's from a multiple of the largest
+    /// alignment, a spare at its index times the page's bytes.
     #[test]
-    fn a_token_s_state_page_follows_the_region_at_its_field_s_stride() {
+    fn a_spare_page_follows_the_region_at_its_field_s_stride() {
         let layout = layout();
-        let counts = StepCounts { tokens: 4 };
+        let counts = StepCounts { pages: 4 };
         let pages = StepPages::new(&layout, counts, 3 << 20);
 
-        let columns = pages.token_pages(&layout, 2).unwrap();
+        let columns = pages.spares(&layout, 2).unwrap();
         let start = 4u64 << 20;
         assert_eq!(columns[..2], [start as i64, (start + 512) as i64]);
         // The second field's pages from the next multiple of 2 MiB.
         assert_eq!(columns[2], (start + (2 << 20)) as i64);
-        assert!(pages.token_pages(&layout, 5).is_none());
+        assert!(pages.spares(&layout, 5).is_none());
         assert_eq!(pages.bytes(), (4 << 20) + (1 << 20));
     }
 }

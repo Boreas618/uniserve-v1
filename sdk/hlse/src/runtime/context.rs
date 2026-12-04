@@ -583,9 +583,12 @@ pub struct Field {
     pub arena: Tensor,
     /// `[tokens]` page column, bound only in a step that keeps a state after each token (a
     /// speculative verification): the byte offset of the page that receives the state after
-    /// token `t`, [`NO_PAGE`] for none, so the base can keep the state after the last accepted
-    /// token whatever the acceptance. A kernel that reads the field once per request cannot
-    /// serve such a step and refuses it.
+    /// token `t`, [`NO_PAGE`] for none, so the state after the last accepted token is kept
+    /// whatever the acceptance. A request's last token's page is its own `pages[r]`, which the
+    /// kernel reads before it writes it; every earlier token's is another page of the request's
+    /// state ring (`crate::progress`), which the commit makes the live one when that token is the
+    /// last to stand. A kernel that reads the field once per request cannot serve such a step and
+    /// refuses it.
     pub token_pages: Tensor,
     /// The positions one page of the context holds: every checkpoint lies at a multiple of it,
     /// so a kernel that advances in chunks of `c` positions keeps checkpoints at chunk ends only
@@ -762,11 +765,11 @@ pub fn pages(present: &Tensor, layer: usize, name: &str) -> Result<Pages> {
 /// `arena[into[f, r] ..][.. bytes[f]] = arena[from[f, pick[r]] ..][.. bytes[f]]`, where both
 /// offsets name a page (are not [`NO_PAGE`]) and differ.
 ///
-/// The base restores the state a verification left after the last token each request accepted
-/// ([`Commit`](crate::progress::Commit)'s `state_from`) into the request's live pages this way:
-/// `into` is the step's live pages ([`Field::pages`] of every field), `from` the pages after each
-/// token ([`Field::token_pages`]). The page columns are I64 holding byte offsets, as
-/// [`Field`] states them.
+/// The base settles a request slot's state ring this way before the request's live block leaves
+/// the runner (a lend to another engine, a switch to a shape of other rings): `into` is the
+/// slots' live blocks, `from` their spare pages, and `pick` the spare that holds each slot's
+/// state, −1 for a slot whose live block holds it already (`crate::progress`). The page columns
+/// are I64 holding byte offsets, as [`Field`] states them.
 pub struct CopyPages;
 
 /// The arguments of [`CopyPages`].
