@@ -543,6 +543,10 @@ mod tests {
             ("kv_cache_config.arena_bytes", |config: &mut Config| {
                 config.kv_cache_config.arena_bytes = std::num::NonZeroU64::new(8 << 30)
             }),
+            // A process subscribes to CUPTI for its counters only as it starts.
+            ("profiling_config.counters", |config: &mut Config| {
+                config.profiling_config.counters = false
+            }),
             // The processor's options size the requests an engine profiles at its start.
             ("mm_processor_kwargs", |config: &mut Config| {
                 config.mm_processor_kwargs.insert(

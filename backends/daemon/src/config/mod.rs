@@ -824,6 +824,13 @@ pub fn validate(config: &Config, stated: &Stated) -> anyhow::Result<()> {
             );
         }
     }
+    // A kernel's records are CUPTI's, which a process whose counters are off never loads.
+    let profiling = &config.profiling_config;
+    anyhow::ensure!(
+        profiling.counters || profiling.kernel_records.is_none(),
+        "`profiling_config.kernel_records` is recorded by CUPTI, which `profiling_config.counters \
+         = false` keeps unloaded: switch the counters on or leave the records unset"
+    );
     let mut hosts = std::collections::BTreeSet::new();
     for host in &config.hosts {
         anyhow::ensure!(!host.trim().is_empty(), "`hosts` names an empty host");
