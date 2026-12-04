@@ -6,8 +6,12 @@
 // `Combine` or direct `ExpertDownAccum` accumulation into `shared_out`.
 //
 // Invariants:
-// - `phase == 0, tokens <= 64` (BS=1..16): ZERO TMEM (`tcgen05`) — uses warp-level
-//   `F2FP.F16.E4M3` + `HMMA.16816.F32` + `cp.async` + `ldmatrix` (`m16`, `m32`).
+// - `phase == 0, tokens <= 48` (the routed 8-row chain's rows): ZERO TMEM (`tcgen05`) — the
+//   streamed shared expert (section 4): warp-level `F2FP.F16.E4M3` + `HMMA.16816.F32` +
+//   `ldmatrix` fed by TMA, on `inter / 32` (up) and `hidden / 256` (down) CTAs per 16-row tile,
+//   each filling its SM's shared memory.
+// - `phase == 0, 49 <= tokens <= 64`: ZERO TMEM — uses warp-level `F2FP.F16.E4M3` +
+//   `HMMA.16816.F32` + `cp.async` + `ldmatrix` (`m16`, `m32`).
 // - `phase == 0, 65 <= tokens <= 128` (BS=32) & `phase == 3, 129 <= tokens <= 256` (BS=64):
 //   few-SM (`<= 20` CTAs) `128`-col `tcgen05` MXFP8 kernels (`shared_up_swiglu_quant_tcgen05`
 //   `72r` + `shared_down_f32_tcgen05` `48r`; `0 B` static SMEM, `58,368 B` dyn SMEM = `59,392 B`
@@ -92,6 +96,19 @@ namespace {
 #define SHARED_PDL_WAIT()
 #define SHARED_PDL_RELEASE()
 #endif
+
+// The shared memory one CTA of `device` may opt in to, which the streamed shared expert of
+// `rows <= kStreamRows` fills (`launch_shared_stream`); `0` when it cannot be read, which the
+// launch refuses.
+int device_smem_optin(int device) {
+  int bytes = 0;
+  if (cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) !=
+          cudaSuccess ||
+      bytes <= 0) {
+    return 0;
+  }
+  return bytes;
+}
 
 // The multiprocessors of `device`, which bound the few-SM `tcgen05` grids; `0` when they cannot
 // be read, which the launch refuses.
@@ -1022,7 +1039,8 @@ bool encode_tmap_u8_2d(
     uint64_t dim1,
     uint64_t row_stride_bytes,
     uint32_t box0,
-    uint32_t box1) {
+    uint32_t box1,
+    CUtensorMapSwizzle swizzle = CU_TENSOR_MAP_SWIZZLE_128B) {
   const cuuint64_t global_dim[2] = {dim0, dim1};
   const cuuint64_t global_strides[1] = {row_stride_bytes};
   const cuuint32_t box_dim[2] = {box0, box1};
@@ -1037,7 +1055,7 @@ bool encode_tmap_u8_2d(
              box_dim,
              elem_strides,
              CU_TENSOR_MAP_INTERLEAVE_NONE,
-             CU_TENSOR_MAP_SWIZZLE_128B,
+             swizzle,
              CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
@@ -1081,6 +1099,29 @@ __device__ __forceinline__ uint32_t load_sc_coh(const uint8_t* p, bool is_tail) 
   }
   return static_cast<uint32_t>(ld_global_u16_coh(p)) |
          (static_cast<uint32_t>(ld_global_u16_coh(p + 2)) << 16);
+}
+
+// Asynchronous 4-byte global -> shared copy (`.ca`: the only `cp.async` form below 16 bytes).
+__device__ __forceinline__ void cp_async_ca_4(void* smem_ptr, const void* gmem_ptr) {
+  const uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" : : "r"(smem_addr), "l"(gmem_ptr));
+}
+
+// Stages `bytes` UE8M0 scale bytes from `src` into shared `dst` for the whole K extent a CTA
+// reads, so its main loop reads scales from shared memory only. The whole 4-byte words go out as
+// `cp.async` operations of the caller's next commit group, which therefore covers them; the at
+// most 3 trailing bytes are one plain load each, stored before the caller's next barrier. A
+// synchronous load per K stage would instead hold the loading warps, and through the stage's
+// barrier the whole CTA, for one memory latency per stage. `src` and `dst` are 4-byte aligned.
+__device__ __forceinline__ void stage_scale_bytes(
+    uint8_t* dst, const uint8_t* src, int32_t bytes, int32_t tid, int32_t threads) {
+  const int32_t words = bytes >> 2;
+  for (int32_t w = tid; w < words; w += threads) {
+    cp_async_ca_4(dst + w * 4, src + w * 4);
+  }
+  for (int32_t b = (words << 2) + tid; b < bytes; b += threads) {
+    dst[b] = load_coherent_u8(src + b);
+  }
 }
 
 __device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
@@ -1827,6 +1868,459 @@ extern "C" __global__ void __launch_bounds__(224, 3) shared_down_f32_tcgen05_m64
 #endif
 }
 
+// ============================================================================
+// 4. Streamed non-TMEM MXFP8 shared expert beside the routed 8-row chain (`rows <= kStreamRows`)
+// ============================================================================
+// Up to `kStreamRows` rows the routed experts run upstream's 8-row chain, whose GEMM CTAs take
+// 216,832 B (GEMM1) and 182,912 B (GEMM2) of an SM's shared memory (`routed_moe_sm100.cu`), so an
+// SM that holds any shared-expert CTA holds no routed GEMM CTA beside it, and an SM a shared-expert
+// CTA holds while it waits on memory is an SM the routed chain loses. The shared expert therefore
+// takes as few SMs as its quantization layout allows and streams through each at the SM's whole
+// shared-memory capacity, by TMA:
+// - the up projection keeps one CTA per per-32 quantization block and 16-row tile (`inter / 32`
+//   CTAs per tile, 18 at DeepSeek V4.1 Flash TP4), fed through a ring of as many
+//   `kUpStreamStage`-byte stages as the SM's opt-in shared memory holds (`up_stream_stages`);
+// - the down projection takes `kDownStreamBN = 256` output columns per CTA (`hidden / 256` CTAs
+//   per tile, 20 at 5120) and loads its whole `256 x inter` weight slice before its dependency
+//   wait, overlapping the up projection; after the up projection completes, only the 16-row
+//   activation tile (`16 x inter` bytes from L2) remains to load.
+// Each CTA stages the UE8M0 scales of its whole K extent once (`stage_scale_bytes`).
+//
+// Numerics are those of `shared_up_swiglu_quant_impl<16>` and `shared_down_f32_impl<16>` bit for
+// bit: every output element gets the same `m16n8k32` E4M3 products over the same fragments
+// (the TMA 128-byte / 64-byte swizzles place each 16-byte chunk where those kernels' `cp.async`
+// swizzles `c ^ (r & 7)` / `c ^ ((r >> 1) & 3)` place it), the same `activation scale x weight
+// scale` factor, and the same `fmaf` chain in K order. Rows past `rows` are zero-filled by TMA
+// and never stored.
+
+constexpr int32_t kStreamRows = 48;  // the routed 8-row chain's rows (`routed_moe_sm100.cu`)
+constexpr int32_t kStreamBM = 16;    // token rows per CTA
+constexpr int32_t kUpStreamBK = 128;  // K bytes per up stage: 4 scale groups of 32
+// One up stage: `64 x 128` weight bytes (gate rows 0..31, up rows 32..63) and `16 x 128`
+// activation bytes, each a multiple of the 128-byte swizzle's 1,024-byte atom.
+constexpr uint32_t kUpStreamStage = (64 + kStreamBM) * kUpStreamBK;
+constexpr int32_t kDownStreamBN = 256;  // output columns per down CTA (TMA box rows <= 256)
+constexpr int32_t kDownStreamBK = 64;   // K bytes per down chunk (the 64-byte swizzle's row)
+
+__host__ __device__ constexpr uint32_t align16(uint32_t bytes) { return (bytes + 15u) & ~15u; }
+
+// The up projection's dynamic shared memory past its ring: the whole K extent's scales (2 weight
+// rows and `kStreamBM` activation rows of `hidden / 32` bytes), the `kStreamBM x 32` FP32 SwiGLU
+// tile, and one mbarrier per stage.
+__host__ __device__ constexpr uint32_t up_stream_tail(int32_t hidden, int32_t stages) {
+  return align16(static_cast<uint32_t>((2 + kStreamBM) * (hidden / 32))) +
+         static_cast<uint32_t>(kStreamBM * 32 * sizeof(float)) +
+         static_cast<uint32_t>(stages) * 8u;
+}
+
+// The down projection's dynamic shared memory: the whole `kDownStreamBN x inter` weight slice and
+// `kStreamBM x inter` activation tile, the scales of `kDownStreamBN / 32` weight rows and
+// `kStreamBM` activation rows of `inter / 32` bytes, and two mbarriers.
+__host__ __device__ constexpr uint32_t down_stream_smem(int32_t inter) {
+  return static_cast<uint32_t>((kDownStreamBN + kStreamBM) * inter) +
+         align16(static_cast<uint32_t>((kDownStreamBN / 32 + kStreamBM) * (inter / 32))) + 16u;
+}
+
+// Up projection: grid `(inter / 32, ceil(rows / 16))`, 128 threads, dynamic shared memory
+// `stages * kUpStreamStage + up_stream_tail(hidden, stages)`. `w_tmap` maps `up_weight`
+// `[2 * inter, hidden]` with box `{128, 32}`, `a_tmap` maps `x_codes` `[rows, hidden]` with box
+// `{128, 16}`, both with the 128-byte swizzle. Releases its dependents once its last stage's
+// loads are issued, so the down projection preloads its weights while this kernel finishes.
+extern "C" __global__ void __launch_bounds__(128, 1) shared_up_swiglu_quant_stream_sm100(
+    const __grid_constant__ CUtensorMap w_tmap,
+    const __grid_constant__ CUtensorMap a_tmap,
+    const uint8_t* __restrict__ x_scales,
+    const uint8_t* __restrict__ up_scale,
+    uint8_t* __restrict__ sh_codes,
+    uint8_t* __restrict__ sh_scales,
+    int32_t rows,
+    int32_t inter,
+    int32_t hidden,
+    int32_t stages,
+    float limit) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(up_scale);
+  constexpr int32_t kBM = kStreamBM;
+  constexpr int32_t kBK = kUpStreamBK;
+  constexpr uint32_t kWBox = 32u * kBK;  // 32 weight rows of 128 bytes
+
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+
+  const int32_t tid = threadIdx.x;
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t group_id = lane >> 2;  // 0..7
+  const int32_t tid4 = lane & 3;       // 0..3
+
+  const int32_t g_blk = static_cast<int32_t>(blockIdx.x);  // 0 .. inter/32 - 1
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
+  const int32_t g_r0 = g_blk * 32;
+  const int32_t inter_s = inter >> 5;
+  const int32_t ks_w = hidden >> 5;
+  const int32_t n_iters = hidden / kBK;
+  const int32_t valid_rows = (rows - m_base < kBM) ? (rows - m_base) : kBM;
+
+  // Ring stage `s`: weight rows `[64][128]` (gate 0..31, up 32..63), then activation rows
+  // `[16][128]`; then the scales `[2][ks_w]` (gate, up) and `[16][ks_w]`, the SwiGLU tile and
+  // one mbarrier per stage.
+  uint8_t* const ring = smem_raw;
+  uint8_t* const w_scales = ring + static_cast<uint32_t>(stages) * kUpStreamStage;
+  uint8_t* const a_scales = w_scales + 2 * ks_w;
+  float (*const hv)[32] = reinterpret_cast<float (*)[32]>(
+      w_scales + align16(static_cast<uint32_t>((2 + kBM) * ks_w)));
+  uint64_t* const full = reinterpret_cast<uint64_t*>(&hv[kBM][0]);
+
+  if (tid == 0) {
+    for (int32_t s = 0; s < stages; ++s) {
+      mbar_init(smem_u32(&full[s]), 1);
+    }
+    asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+  }
+  // Rows past `rows`: zero scale bytes (their TMA rows are zero and their outputs never stored).
+  for (int32_t b = valid_rows * ks_w + tid; b < kBM * ks_w; b += 128) {
+    a_scales[b] = 0u;
+  }
+  __syncthreads();
+
+  const uint64_t a_policy = l2_evict_normal();
+  const int32_t prefetch = (n_iters < stages) ? n_iters : stages;
+
+  // The weight halves of the first `prefetch` stages and the weight scales, before the wait.
+  // Each stage's barrier expects the whole stage, so it completes once the activation rows
+  // issued after the wait have also landed.
+  if (tid == 0) {
+    for (int32_t s = 0; s < prefetch; ++s) {
+      const uint32_t bar = smem_u32(&full[s]);
+      const uint32_t dst = smem_u32(ring + static_cast<uint32_t>(s) * kUpStreamStage);
+      mbar_expect_tx(bar, kUpStreamStage);
+      tma_load_2d_hint(dst, &w_tmap, s * kBK, g_r0, bar, kL2EvictFirst);
+      tma_load_2d_hint(dst + kWBox, &w_tmap, s * kBK, inter + g_r0, bar, kL2EvictFirst);
+    }
+  }
+  stage_scale_bytes(w_scales, up_scale + static_cast<int64_t>(g_blk) * ks_w, ks_w, tid, 128);
+  stage_scale_bytes(w_scales + ks_w, up_scale + static_cast<int64_t>(inter_s + g_blk) * ks_w,
+                    ks_w, tid, 128);
+  cp_async_commit();
+
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  SHARED_PDL_WAIT();
+
+  if (tid == 0) {
+    for (int32_t s = 0; s < prefetch; ++s) {
+      const uint32_t dst = smem_u32(ring + static_cast<uint32_t>(s) * kUpStreamStage);
+      tma_load_2d_hint(dst + 2 * kWBox, &a_tmap, s * kBK, m_base, smem_u32(&full[s]), a_policy);
+    }
+  }
+  stage_scale_bytes(a_scales, x_scales + static_cast<int64_t>(m_base) * ks_w, valid_rows * ks_w,
+                    tid, 128);
+  cp_async_commit();
+  if (n_iters <= stages) {
+    // Every load is in flight: let the down projection preload its weights.
+    SHARED_PDL_RELEASE();
+  }
+  cp_async_wait<0>();
+  __syncthreads();
+
+  // Warp `w` multiplies gate channels `w * 8 .. w * 8 + 7` and the same up channels, as warp `w`
+  // of `shared_up_swiglu_quant_impl<16>`.
+  const int32_t a_row = lane & 15;
+  const int32_t a_c_off = lane >> 4;        // 0 or 1
+  const int32_t b_c_off = (lane >> 3) & 1;  // 0 or 1
+  const int32_t bg_row = warp * 8 + (lane & 7);
+  const int32_t bu_row = 32 + bg_row;
+  float dg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float du[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (int32_t iter = 0; iter < n_iters; ++iter) {
+    const int32_t s = iter % stages;
+    mbar_wait(smem_u32(&full[s]), static_cast<uint32_t>((iter / stages) & 1));
+    const uint8_t* const w = ring + static_cast<uint32_t>(s) * kUpStreamStage;
+    const uint8_t* const a = w + 2 * kWBox;
+
+#pragma unroll
+    for (int kl = 0; kl < 4; ++kl) {
+      const int32_t c_base = kl * 2;
+      const int32_t k32 = iter * (kBK / 32) + kl;
+      const int32_t a_sc = (c_base + a_c_off) ^ (a_row & 7);
+      uint32_t a0, a1, a2, a3;
+      ldmatrix_x4(a0, a1, a2, a3, a + a_row * kBK + a_sc * 16);
+
+      const float sa0 = ue8m0_to_f32(a_scales[group_id * ks_w + k32]);
+      const float sa1 = ue8m0_to_f32(a_scales[(group_id + 8) * ks_w + k32]);
+      const float swg = ue8m0_to_f32(w_scales[k32]);
+      const float swu = ue8m0_to_f32(w_scales[ks_w + k32]);
+      const float sg0 = sa0 * swg;
+      const float sg1 = sa1 * swg;
+      const float su0 = sa0 * swu;
+      const float su1 = sa1 * swu;
+
+      const int32_t bg_sc = (c_base + b_c_off) ^ (bg_row & 7);
+      uint32_t bg0, bg1;
+      ldmatrix_x2(bg0, bg1, w + bg_row * kBK + bg_sc * 16);
+      float pg0, pg1, pg2, pg3;
+      mma_m16n8k32_e4m3_zero_c(pg0, pg1, pg2, pg3, a0, a1, a2, a3, bg0, bg1);
+      dg[0] = fmaf(pg0, sg0, dg[0]);
+      dg[1] = fmaf(pg1, sg0, dg[1]);
+      dg[2] = fmaf(pg2, sg1, dg[2]);
+      dg[3] = fmaf(pg3, sg1, dg[3]);
+
+      const int32_t bu_sc = (c_base + b_c_off) ^ (bu_row & 7);
+      uint32_t bu0, bu1;
+      ldmatrix_x2(bu0, bu1, w + bu_row * kBK + bu_sc * 16);
+      float pu0, pu1, pu2, pu3;
+      mma_m16n8k32_e4m3_zero_c(pu0, pu1, pu2, pu3, a0, a1, a2, a3, bu0, bu1);
+      du[0] = fmaf(pu0, su0, du[0]);
+      du[1] = fmaf(pu1, su0, du[1]);
+      du[2] = fmaf(pu2, su1, du[2]);
+      du[3] = fmaf(pu3, su1, du[3]);
+    }
+
+    // Every warp has read stage `s`: refill it with stage `iter + stages`.
+    __syncthreads();
+    if (iter + stages < n_iters) {
+      if (tid == 0) {
+        const int32_t k0 = (iter + stages) * kBK;
+        const uint32_t bar = smem_u32(&full[s]);
+        const uint32_t dst = smem_u32(w);
+        mbar_expect_tx(bar, kUpStreamStage);
+        tma_load_2d_hint(dst, &w_tmap, k0, g_r0, bar, kL2EvictFirst);
+        tma_load_2d_hint(dst + kWBox, &w_tmap, k0, inter + g_r0, bar, kL2EvictFirst);
+        tma_load_2d_hint(dst + 2 * kWBox, &a_tmap, k0, m_base, bar, a_policy);
+      }
+      if (iter + stages == n_iters - 1) {
+        SHARED_PDL_RELEASE();
+      }
+    }
+  }
+
+  // Bounded SwiGLU of the `16 x 32` block, then per-32 E4M3 quantization: each warp quantizes
+  // 4 rows of 32 contiguous channels (`shared_up_swiglu_quant_impl<16>`'s epilogue).
+  {
+    const int32_t r0 = group_id;
+    const int32_t r1 = group_id + 8;
+    const int32_t col = warp * 8 + tid4 * 2;
+    hv[r0][col + 0] = bounded_swiglu_bf16(dg[0], du[0], limit);
+    hv[r0][col + 1] = bounded_swiglu_bf16(dg[1], du[1], limit);
+    hv[r1][col + 0] = bounded_swiglu_bf16(dg[2], du[2], limit);
+    hv[r1][col + 1] = bounded_swiglu_bf16(dg[3], du[3], limit);
+  }
+  __syncthreads();
+
+  const int32_t col_g = g_r0 + lane;
+#pragma unroll
+  for (int r = warp; r < kBM; r += 4) {
+    const int32_t gm = m_base + r;
+    if (gm < rows) {
+      const float h = hv[r][lane];
+      float am = fabsf(h);
+#pragma unroll
+      for (int d = 16; d > 0; d >>= 1) {
+        am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, d));
+      }
+      am = fmaxf(am, 1e-4f);
+      const uint8_t eb = pow2_ceil_exp(am * (1.0f / 448.0f));
+      const float inv = __uint_as_float(static_cast<uint32_t>(254u - eb) << 23);
+      __nv_fp8_e4m3 f8(fmaxf(fminf(h * inv, 448.0f), -448.0f));
+      sh_codes[static_cast<int64_t>(gm) * inter + col_g] = *reinterpret_cast<uint8_t*>(&f8);
+      if (lane == 0) {
+        sh_scales[static_cast<int64_t>(gm) * inter_s + g_blk] = eb;
+      }
+    }
+  }
+
+  SHARED_PDL_RELEASE();
+#else
+  (void)w_tmap;
+  (void)a_tmap;
+  (void)x_scales;
+  (void)up_scale;
+  (void)sh_codes;
+  (void)sh_scales;
+  (void)rows;
+  (void)inter;
+  (void)hidden;
+  (void)stages;
+  (void)limit;
+  __trap();
+#endif
+}
+
+// Down projection: grid `(hidden / 256, ceil(rows / 16))`, 128 threads, dynamic shared memory
+// `down_stream_smem(inter)`. `w_tmap` maps `down_weight` `[hidden, inter]` with box `{64, 256}`,
+// `a_tmap` maps `sh_codes` `[rows, inter]` with box `{64, 16}`, both with the 64-byte swizzle.
+// Warp `w` owns output columns `w * 64 .. w * 64 + 63` of the CTA's 256.
+extern "C" __global__ void __launch_bounds__(128, 1) shared_down_f32_stream_sm100(
+    const __grid_constant__ CUtensorMap w_tmap,
+    const __grid_constant__ CUtensorMap a_tmap,
+    const uint8_t* __restrict__ sh_scales,
+    const uint8_t* __restrict__ down_scale,
+    float* __restrict__ shared_out,
+    int32_t rows,
+    int32_t hidden,
+    int32_t inter) {
+#if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(down_scale);
+  constexpr int32_t kBM = kStreamBM;
+  constexpr int32_t kBN = kDownStreamBN;
+  constexpr int32_t kBK = kDownStreamBK;
+  constexpr uint32_t kWChunk = static_cast<uint32_t>(kBN * kBK);  // 16,384 B
+  constexpr uint32_t kAChunk = static_cast<uint32_t>(kBM * kBK);  // 1,024 B
+  constexpr int32_t kMmaN = kBN / 4 / 8;                           // 8 n8 tiles a warp
+
+  extern __shared__ __align__(1024) uint8_t smem_raw[];
+
+  const int32_t tid = threadIdx.x;
+  const int32_t warp = tid >> 5;
+  const int32_t lane = tid & 31;
+  const int32_t group_id = lane >> 2;
+  const int32_t tid4 = lane & 3;
+
+  const int32_t n_base = static_cast<int32_t>(blockIdx.x) * kBN;
+  const int32_t m_base = static_cast<int32_t>(blockIdx.y) * kBM;
+  const int32_t ks_w = inter >> 5;
+  const int32_t chunks = inter / kBK;
+  const int32_t valid_rows = (rows - m_base < kBM) ? (rows - m_base) : kBM;
+
+  // Weight chunks `[chunks][256][64]`, activation chunks `[chunks][16][64]`, weight scales
+  // `[8][ks_w]` (rows `n_base / 32 ..`), activation scales `[16][ks_w]`, then two mbarriers
+  // (weights, activations).
+  uint8_t* const w_all = smem_raw;
+  uint8_t* const a_all = w_all + static_cast<uint32_t>(chunks) * kWChunk;
+  uint8_t* const w_scales = a_all + static_cast<uint32_t>(chunks) * kAChunk;
+  uint8_t* const a_scales = w_scales + (kBN / 32) * ks_w;
+  uint64_t* const bars = reinterpret_cast<uint64_t*>(
+      w_scales + align16(static_cast<uint32_t>((kBN / 32 + kBM) * ks_w)));
+
+  if (tid == 0) {
+    mbar_init(smem_u32(&bars[0]), 1);
+    mbar_init(smem_u32(&bars[1]), 1);
+    asm volatile("fence.mbarrier_init.release.cluster;" : : : "memory");
+  }
+  // Rows past `rows`: zero scale bytes (their TMA rows are zero and their outputs never stored).
+  for (int32_t b = valid_rows * ks_w + tid; b < kBM * ks_w; b += 128) {
+    a_scales[b] = 0u;
+  }
+  __syncthreads();
+
+  // The whole weight slice and its scales, before the wait.
+  if (tid == 0) {
+    const uint32_t bar = smem_u32(&bars[0]);
+    mbar_expect_tx(bar, static_cast<uint32_t>(chunks) * kWChunk);
+    for (int32_t c = 0; c < chunks; ++c) {
+      tma_load_2d_hint(smem_u32(w_all + static_cast<uint32_t>(c) * kWChunk), &w_tmap, c * kBK,
+                       n_base, bar, kL2EvictFirst);
+    }
+  }
+  stage_scale_bytes(w_scales, down_scale + static_cast<int64_t>(n_base / 32) * ks_w,
+                    (kBN / 32) * ks_w, tid, 128);
+  cp_async_commit();
+
+  // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+  SHARED_PDL_WAIT();
+
+  if (tid == 0) {
+    const uint32_t bar = smem_u32(&bars[1]);
+    const uint64_t a_policy = l2_evict_normal();
+    mbar_expect_tx(bar, static_cast<uint32_t>(chunks) * kAChunk);
+    for (int32_t c = 0; c < chunks; ++c) {
+      tma_load_2d_hint(smem_u32(a_all + static_cast<uint32_t>(c) * kAChunk), &a_tmap, c * kBK,
+                       m_base, bar, a_policy);
+    }
+  }
+  stage_scale_bytes(a_scales, sh_scales + static_cast<int64_t>(m_base) * ks_w, valid_rows * ks_w,
+                    tid, 128);
+  cp_async_commit();
+  cp_async_wait<0>();
+  __syncthreads();
+  mbar_wait(smem_u32(&bars[0]), 0u);
+  mbar_wait(smem_u32(&bars[1]), 0u);
+
+  float d[kMmaN][4];
+#pragma unroll
+  for (int ni = 0; ni < kMmaN; ++ni) {
+    d[ni][0] = 0.0f;
+    d[ni][1] = 0.0f;
+    d[ni][2] = 0.0f;
+    d[ni][3] = 0.0f;
+  }
+
+  const int32_t warp_n0 = warp * (kMmaN * 8);
+  const int32_t a_row = lane & 15;
+  const int32_t a_c_off = lane >> 4;        // 0 or 1
+  const int32_t b_c_off = (lane >> 3) & 1;  // 0 or 1
+
+  // K in `shared_down_f32_impl<16>`'s order: 32-element group `k32` is half `k32 & 1` of the
+  // 64-byte chunk `k32 >> 1`.
+  for (int32_t k32 = 0; k32 < ks_w; ++k32) {
+    const int32_t c_base = (k32 & 1) * 2;
+    const uint8_t* const a = a_all + static_cast<uint32_t>(k32 >> 1) * kAChunk;
+    const uint8_t* const w = w_all + static_cast<uint32_t>(k32 >> 1) * kWChunk;
+
+    const int32_t a_sc = (c_base + a_c_off) ^ ((a_row >> 1) & 3);
+    uint32_t a0, a1, a2, a3;
+    ldmatrix_x4(a0, a1, a2, a3, a + a_row * kBK + a_sc * 16);
+    const float sa0 = ue8m0_to_f32(a_scales[group_id * ks_w + k32]);
+    const float sa1 = ue8m0_to_f32(a_scales[(group_id + 8) * ks_w + k32]);
+
+#pragma unroll
+    for (int ni = 0; ni < kMmaN; ni += 2) {
+      // Tiles `ni` and `ni + 1` lie in one 32-column weight scale group.
+      const float sw = ue8m0_to_f32(w_scales[((warp_n0 + ni * 8) >> 5) * ks_w + k32]);
+      const float s0 = sa0 * sw;
+      const float s1 = sa1 * sw;
+
+      const int32_t b_row = warp_n0 + (ni + (lane >> 4)) * 8 + (lane & 7);
+      const int32_t b_sc = (c_base + b_c_off) ^ ((b_row >> 1) & 3);
+      uint32_t b00, b01, b10, b11;
+      ldmatrix_x4(b00, b01, b10, b11, w + b_row * kBK + b_sc * 16);
+
+      float p0, p1, p2, p3;
+      mma_m16n8k32_e4m3_zero_c(p0, p1, p2, p3, a0, a1, a2, a3, b00, b01);
+      d[ni + 0][0] = fmaf(p0, s0, d[ni + 0][0]);
+      d[ni + 0][1] = fmaf(p1, s0, d[ni + 0][1]);
+      d[ni + 0][2] = fmaf(p2, s1, d[ni + 0][2]);
+      d[ni + 0][3] = fmaf(p3, s1, d[ni + 0][3]);
+
+      mma_m16n8k32_e4m3_zero_c(p0, p1, p2, p3, a0, a1, a2, a3, b10, b11);
+      d[ni + 1][0] = fmaf(p0, s0, d[ni + 1][0]);
+      d[ni + 1][1] = fmaf(p1, s0, d[ni + 1][1]);
+      d[ni + 1][2] = fmaf(p2, s1, d[ni + 1][2]);
+      d[ni + 1][3] = fmaf(p3, s1, d[ni + 1][3]);
+    }
+  }
+
+  // Direct FP32 `float2` stores into `shared_out`.
+  const int32_t r0 = m_base + group_id;
+  const int32_t r1 = r0 + 8;
+#pragma unroll
+  for (int ni = 0; ni < kMmaN; ++ni) {
+    const int32_t col = n_base + warp_n0 + ni * 8 + tid4 * 2;
+    if (r0 < rows) {
+      *reinterpret_cast<float2*>(&shared_out[static_cast<int64_t>(r0) * hidden + col]) =
+          make_float2(d[ni][0], d[ni][1]);
+    }
+    if (r1 < rows) {
+      *reinterpret_cast<float2*>(&shared_out[static_cast<int64_t>(r1) * hidden + col]) =
+          make_float2(d[ni][2], d[ni][3]);
+    }
+  }
+
+  SHARED_PDL_RELEASE();
+#else
+  (void)w_tmap;
+  (void)a_tmap;
+  (void)sh_scales;
+  (void)down_scale;
+  (void)shared_out;
+  (void)rows;
+  (void)hidden;
+  (void)inter;
+  __trap();
+#endif
+}
+
 // Configure all SMEM-using started kernels to the `228 KiB` MaxShared carveout (and dynamic SMEM
 // limit `kTcgen05SmemBytes` for the `tcgen05` kernels) once per device.
 // Without this, static-SMEM (`<= 32 KiB`) kernels default to a `32 KiB` SMEM / `196 KiB` L1
@@ -1847,15 +2341,19 @@ cudaError_t ensure_max_shared_carveout(int device) {
   }
   cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
   const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-  const void* const kernels[5] = {
+  const void* const kernels[7] = {
       reinterpret_cast<const void*>(shared_up_swiglu_quant_m16_sm100),
       reinterpret_cast<const void*>(shared_down_f32_m16_sm100),
       reinterpret_cast<const void*>(shared_down_f32_m32_sm100),
       reinterpret_cast<const void*>(shared_up_swiglu_quant_tcgen05_m64_sm100),
       reinterpret_cast<const void*>(shared_down_f32_tcgen05_m64_sm100),
+      reinterpret_cast<const void*>(shared_up_swiglu_quant_stream_sm100),
+      reinterpret_cast<const void*>(shared_down_f32_stream_sm100),
   };
-  cudaError_t err = cudaSuccess;
-  for (int i = 0; i < 5; ++i) {
+  // The streamed kernels size their dynamic shared memory up to the device's opt-in limit.
+  const int optin = device_smem_optin(device);
+  cudaError_t err = (optin > 0) ? cudaSuccess : cudaErrorInvalidValue;
+  for (int i = 0; err == cudaSuccess && i < 7; ++i) {
     err = cudaFuncSetAttribute(
         kernels[i],
         cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -1867,7 +2365,7 @@ cudaError_t ensure_max_shared_carveout(int device) {
       err = cudaFuncSetAttribute(
           kernels[i],
           cudaFuncAttributeMaxDynamicSharedMemorySize,
-          static_cast<int>(kTcgen05SmemBytes));
+          i >= 5 ? optin : static_cast<int>(kTcgen05SmemBytes));
       if (err != cudaSuccess) {
         break;
       }
@@ -1929,8 +2427,86 @@ cudaError_t launch_shared_down_tcgen05(
                     rows, hidden, inter);
 }
 
+// The up projection's ring stages that fit `optin` bytes of shared memory beside its tail, at
+// most one per K stage; 0 when not even one fits.
+int32_t up_stream_stages(int32_t hidden, int32_t optin) {
+  const int32_t n_iters = hidden / kUpStreamBK;
+  int32_t stages = n_iters;
+  while (stages > 0 &&
+         static_cast<int64_t>(stages) * kUpStreamStage + up_stream_tail(hidden, stages) >
+             static_cast<int64_t>(optin)) {
+    --stages;
+  }
+  return stages;
+}
+
+// Whether the streamed shared expert (section 4) serves `rows` on a device with `optin` bytes of
+// opt-in shared memory per CTA: up to `kStreamRows` rows, `hidden` a multiple of the down
+// projection's 256-column CTA, and both kernels' shared memory within `optin`.
+bool shared_stream_serves(int32_t rows, int32_t hidden, int32_t inter, int32_t optin) {
+  return rows <= kStreamRows && hidden % kDownStreamBN == 0 && inter % kDownStreamBK == 0 &&
+         up_stream_stages(hidden, optin) > 0 &&
+         static_cast<int64_t>(down_stream_smem(inter)) <= static_cast<int64_t>(optin);
+}
+
+// The streamed shared expert (section 4): the TMA-fed up projection, then the down projection
+// that preloads its weight slice before its dependency wait.
+cudaError_t launch_shared_stream(
+    const evoserve_shared_overlap_call* call, cudaStream_t stream, int32_t optin) {
+  const auto* up_w = static_cast<const uint8_t*>(call->up_weight);
+  const auto* up_s = static_cast<const uint8_t*>(call->up_scale);
+  const auto* dn_w = static_cast<const uint8_t*>(call->down_weight);
+  const auto* dn_s = static_cast<const uint8_t*>(call->down_scale);
+  const auto* x_codes = static_cast<const uint8_t*>(call->x_codes);
+  const auto* x_scales = static_cast<const uint8_t*>(call->x_scales);
+  auto* sh_codes = static_cast<uint8_t*>(call->sh_codes);
+  auto* sh_scales = static_cast<uint8_t*>(call->sh_scales);
+  const int32_t rows = static_cast<int32_t>(call->tokens);
+  const int32_t hidden = static_cast<int32_t>(call->hidden);
+  const int32_t inter = static_cast<int32_t>(call->inter);
+
+  CUtensorMap up_w_tmap{};
+  CUtensorMap x_a_tmap{};
+  CUtensorMap dn_w_tmap{};
+  CUtensorMap sh_a_tmap{};
+  if (!encode_tmap_u8_2d(&up_w_tmap, up_w, static_cast<uint64_t>(hidden),
+                         static_cast<uint64_t>(2 * inter), static_cast<uint64_t>(hidden),
+                         static_cast<uint32_t>(kUpStreamBK), 32u) ||
+      !encode_tmap_u8_2d(&x_a_tmap, x_codes, static_cast<uint64_t>(hidden),
+                         static_cast<uint64_t>(rows), static_cast<uint64_t>(hidden),
+                         static_cast<uint32_t>(kUpStreamBK), static_cast<uint32_t>(kStreamBM)) ||
+      !encode_tmap_u8_2d(&dn_w_tmap, dn_w, static_cast<uint64_t>(inter),
+                         static_cast<uint64_t>(hidden), static_cast<uint64_t>(inter),
+                         static_cast<uint32_t>(kDownStreamBK),
+                         static_cast<uint32_t>(kDownStreamBN), CU_TENSOR_MAP_SWIZZLE_64B) ||
+      !encode_tmap_u8_2d(&sh_a_tmap, sh_codes, static_cast<uint64_t>(inter),
+                         static_cast<uint64_t>(rows), static_cast<uint64_t>(inter),
+                         static_cast<uint32_t>(kDownStreamBK), static_cast<uint32_t>(kStreamBM),
+                         CU_TENSOR_MAP_SWIZZLE_64B)) {
+    return cudaErrorInvalidValue;
+  }
+
+  const int32_t tiles = (rows + kStreamBM - 1) / kStreamBM;
+  const int32_t stages = up_stream_stages(hidden, optin);
+  const size_t up_smem =
+      static_cast<size_t>(stages) * kUpStreamStage + up_stream_tail(hidden, stages);
+  cudaError_t status = launch_pdl(
+      shared_up_swiglu_quant_stream_sm100,
+      dim3(static_cast<unsigned>(inter / 32), static_cast<unsigned>(tiles), 1), 128, up_smem,
+      stream, up_w_tmap, x_a_tmap, x_scales, up_s, sh_codes, sh_scales, rows, inter, hidden,
+      stages, call->limit);
+  if (status != cudaSuccess) {
+    return status;
+  }
+  return launch_pdl(
+      shared_down_f32_stream_sm100,
+      dim3(static_cast<unsigned>(hidden / kDownStreamBN), static_cast<unsigned>(tiles), 1), 128,
+      static_cast<size_t>(down_stream_smem(inter)), stream, dn_w_tmap, sh_a_tmap,
+      static_cast<const uint8_t*>(sh_scales), dn_s, call->shared_out, rows, hidden, inter);
+}
+
 cudaError_t launch_shared_mlp(
-    const evoserve_shared_overlap_call* call, cudaStream_t stream, int32_t sms) {
+    const evoserve_shared_overlap_call* call, cudaStream_t stream, int32_t sms, int32_t optin) {
   const auto* x_codes = static_cast<const uint8_t*>(call->x_codes);
   const auto* x_scales = static_cast<const uint8_t*>(call->x_scales);
   const auto* up_w = static_cast<const uint8_t*>(call->up_weight);
@@ -1943,6 +2519,10 @@ cudaError_t launch_shared_mlp(
   const int32_t rows = static_cast<int32_t>(call->tokens);
   const int32_t hidden = static_cast<int32_t>(call->hidden);
   const int32_t inter = static_cast<int32_t>(call->inter);
+
+  if (shared_stream_serves(rows, hidden, inter, optin)) {
+    return launch_shared_stream(call, stream, optin);
+  }
 
   cudaError_t status;
   if (rows <= 64) {
@@ -2051,7 +2631,12 @@ extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw
       return fail(call->error, sizeof(call->error),
                   "shared_overlap_sm100 cannot read the device's multiprocessor count");
     }
-    const cudaError_t status = launch_shared_mlp(call, stream, sms);
+    const int optin = device_smem_optin(device);
+    if (optin <= 0) {
+      return fail(call->error, sizeof(call->error),
+                  "shared_overlap_sm100 cannot read the device's opt-in shared memory");
+    }
+    const cudaError_t status = launch_shared_mlp(call, stream, sms, optin);
     if (status != cudaSuccess) {
       return fail(call->error, sizeof(call->error), cudaGetErrorString(status));
     }
