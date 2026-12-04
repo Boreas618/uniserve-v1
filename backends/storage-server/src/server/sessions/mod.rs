@@ -93,6 +93,8 @@ mod hosts;
 mod imports;
 mod polling;
 use polling::Notice;
+pub(in crate::server) use polling::{Grant, SegmentHolders};
+use polling::{Granters, Seen};
 #[cfg(test)]
 mod tests;
 
@@ -256,10 +258,6 @@ pub(crate) struct Sessions {
     /// theirs was open: the pool rolls each back once its last session
     /// closes.
     rolled: BTreeSet<(String, u64)>,
-    /// The epochs a claim retired while a session of theirs was open or waited for its engine's
-    /// processes: the segments of each that no storage backs leave the pool's tables once its
-    /// last session closes ([`Self::retire_segments`]).
-    retired: BTreeSet<(String, u64)>,
     /// The version of the buffer pool's runtime interface each session agreed on when it
     /// opened, by its number in the pool, while it is open or waits for its engine's processes:
     /// its queue pair's records are of that version, and a restart's successor must speak it.
@@ -356,9 +354,17 @@ pub(crate) struct SessionsHandoff {
     remote: Vec<(Engine, BTreeSet<(u32, String)>)>,
     next: u64,
     rolled: Vec<(String, u64)>,
-    #[serde(default)]
-    retired: Vec<(String, u64)>,
     versions: Vec<(PoolSession, u32)>,
+    /// Per deployment, the epoch whose head granted each entry of its pool's tables, by the
+    /// region it was granted through (`polling::Deployment::grant`). An entry passed on without
+    /// one has no granter: no live epoch granted it.
+    #[serde(default)]
+    granters: Vec<(String, Granters)>,
+    /// Per deployment, the entries of its pool's tables whose storage this host's ledger held at
+    /// their grant (`polling::Deployment::grant`). An entry passed on without that record is
+    /// judged by whether this host sees its region's storage.
+    #[serde(default)]
+    seen: Vec<(String, Seen)>,
     /// The quarantined tasks, each by its deployment, its queue pair and its request's number.
     #[serde(default)]
     quarantined: Vec<(String, QueueId, u64)>,
@@ -544,53 +550,30 @@ impl Sessions {
             .send(move |pools| pools.roll_back(&named, epoch));
     }
 
-    /// A claim of `deployment` retired `epochs`, which end their retention of what they created:
-    /// each epoch's segments that no storage of the deployment backs any more (`retained` lists
-    /// the segments of the storages the server still holds) leave the pool's memory spaces
-    /// ([`polling::Pools::forget_retired`]) once no session of the epoch is open or waits for
-    /// its engine's processes, whose ranks may still map them. An epoch retired earlier whose
-    /// last session closed since leaves them now; call with no `epochs` once a session closed.
-    pub(super) fn retire_segments(
-        &mut self,
-        deployment: &str,
-        epochs: &[u64],
-        retained: BTreeSet<Segment>,
-    ) {
-        self.retired
-            .extend(epochs.iter().map(|epoch| (deployment.to_owned(), *epoch)));
-        let held: BTreeSet<u64> = self
-            .open
+    /// Withdraws from `deployment`'s pool every table entry that is held by nothing live
+    /// ([`polling::Pools::reclaim`]): its granter is not among `holders`' live epochs, and no
+    /// live epoch holds storage for its segment. Called whenever the live epochs or the storage
+    /// they hold may have shrunk: at a claim, which retires epochs and rolls trials back, and
+    /// when a session closes, whose epoch may have been retired while it was open.
+    pub(super) fn reclaim(&mut self, deployment: &str, holders: SegmentHolders) {
+        let named = deployment.to_owned();
+        let reclaimed = self
+            .thread
+            .call(move |pools| pools.reclaim(&named, &holders));
+        if let Err(error) = reclaimed {
+            tracing::error!(%error, "the buffer pools' thread reclaimed no table entry");
+        }
+    }
+
+    /// The epochs of `deployment` with a session of its pool open or waiting for its engine's
+    /// processes.
+    pub(super) fn session_epochs(&self, deployment: &str) -> BTreeSet<u64> {
+        self.open
             .keys()
             .chain(self.gone.keys())
             .filter(|(of, ..)| of == deployment)
             .map(|(_, epoch, _)| *epoch)
-            .collect();
-        let ended: Vec<u64> = self
-            .retired
-            .iter()
-            .filter(|(of, epoch)| of == deployment && !held.contains(epoch))
-            .map(|(_, epoch)| *epoch)
-            .collect();
-        if ended.is_empty() {
-            return;
-        }
-        for epoch in &ended {
-            self.retired.remove(&(deployment.to_owned(), *epoch));
-        }
-
-        let named = deployment.to_owned();
-        let forgotten = self
-            .thread
-            .call(move |pools| pools.forget_retired(&named, &ended, &retained));
-        if let Err(error) = forgotten {
-            tracing::error!(%error, "the buffer pools' thread did not withdraw a retired epoch's segments");
-        }
-    }
-
-    /// Whether a retired epoch of `deployment` still waits for its last session to close before
-    /// its segments leave the pool's tables ([`Self::retire_segments`]).
-    pub(super) fn retiring_segments(&self, deployment: &str) -> bool {
-        self.retired.iter().any(|(of, _)| of == deployment)
+            .collect()
     }
 
     fn with(thread: polling::Thread, settings: &ServerSettings) -> io::Result<Self> {
@@ -613,7 +596,6 @@ impl Sessions {
             lost_here: Vec::new(),
             quarantined: BTreeMap::new(),
             rolled: BTreeSet::new(),
-            retired: BTreeSet::new(),
             versions: BTreeMap::new(),
             transfer_deadline: settings.transfer_deadline(),
             transports: settings.handoff_transports.clone(),
@@ -664,6 +646,7 @@ impl Sessions {
             self.quarantine(running);
         }
         self.lost_here.clear();
+        let (granters, seen) = self.thread.call(|pools| (pools.granters(), pools.seen()))?;
         let (image, descriptors) = self.thread.call(|pools| pools.hand_over())??;
         let handoff = SessionsHandoff {
             image,
@@ -676,8 +659,9 @@ impl Sessions {
             remote: std::mem::take(&mut self.remote).into_iter().collect(),
             next: self.next,
             rolled: std::mem::take(&mut self.rolled).into_iter().collect(),
-            retired: std::mem::take(&mut self.retired).into_iter().collect(),
             versions: std::mem::take(&mut self.versions).into_iter().collect(),
+            granters,
+            seen,
             quarantined: std::mem::take(&mut self.quarantined)
                 .into_keys()
                 .map(|(deployment, (queue, request))| (deployment, queue, request.0))
@@ -707,6 +691,11 @@ impl Sessions {
         let limits = crate::buffer_pool::limits(settings);
         let thread = polling::Thread::start(limits, image)?;
         let mut sessions = Self::with(thread, settings)?;
+        let (granters, seen) = (handoff.granters, handoff.seen);
+        sessions.thread.call(move |pools| {
+            pools.resume_granters(granters);
+            pools.resume_seen(seen);
+        })?;
         sessions.open = handoff.open.into_iter().collect();
         sessions.hosts = handoff.hosts.into_iter().collect();
         sessions.part_bytes = handoff.part_bytes.into_iter().collect();
@@ -721,7 +710,6 @@ impl Sessions {
         sessions.remote = handoff.remote.into_iter().collect();
         sessions.next = handoff.next;
         sessions.rolled = handoff.rolled.into_iter().collect();
-        sessions.retired = handoff.retired.into_iter().collect();
         sessions.versions = handoff.versions.into_iter().collect();
         sessions.quarantined = handoff
             .quarantined
@@ -870,11 +858,18 @@ impl Sessions {
         region: &str,
         segment: Segment,
         (first, units): (u32, u32),
+        holders: SegmentHolders,
     ) -> Result<Handling, (ErrorKind, String)> {
         self.session_head(id, deployment, epoch)?;
         let (named, region_name) = (deployment.to_owned(), region.to_owned());
+        let granted = Grant {
+            epoch,
+            segment,
+            first,
+            units,
+        };
         self.thread
-            .call(move |pools| pools.grant(&named, &region_name, segment, first, units))
+            .call(move |pools| pools.grant(&named, &region_name, granted, &holders))
             .map_err(resource)?
             .map_err(|refusal| invalid(&format!("{region}: {refusal}")))?;
         tracing::debug!(

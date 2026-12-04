@@ -92,7 +92,8 @@ use crate::buffer_pool::serde_image::PoolOwned;
 use crate::buffer_pool::{ClientId, LentBlocks, QueueId, Revoke};
 use crate::timer::monotonic;
 
-pub(super) use self::deployment::{Copy, HostPart, Notice};
+pub(super) use self::deployment::{Copy, Granters, HostPart, Notice, Seen};
+pub(in crate::server) use self::deployment::{Grant, SegmentHolders};
 
 /// Work the main loop sends the thread, run with the thread's state.
 pub(super) type Work = Box<dyn FnOnce(&mut Pools) + Send>;
@@ -396,21 +397,19 @@ impl Pools {
         self.notifier.send(notice);
     }
 
-    /// See [`BufferPool::grant_segment`], for the region `region` of the
-    /// pool of `deployment`.
+    /// See [`Deployment::grant`], for the region `region` of the pool of `deployment`.
     pub(super) fn grant(
         &mut self,
         deployment: &str,
         region: &str,
-        segment: Segment,
-        first: u32,
-        units: u32,
+        grant: Grant,
+        holders: &SegmentHolders,
     ) -> Result<(), String> {
         let hosted = self
             .deployments
             .get_mut(deployment)
             .ok_or_else(|| format!("{deployment} has no buffer pool"))?;
-        hosted.grant(deployment, region, segment, first, units)
+        hosted.grant(deployment, region, grant, holders)
     }
 
     /// See [`BufferPool::withdraw_segment`], for the region `region` of the
@@ -428,23 +427,49 @@ impl Pools {
         hosted.withdraw(deployment, region, segment)
     }
 
-    /// Withdraws from every memory space of `deployment`'s pool the segments of the retired
-    /// `epochs` whose storage the server retains no more (`retained` lists the segments of the
-    /// deployment's storages it still holds), each table's last first, as [`Self::withdraw`]
-    /// does. An engine withdraws its segments before its ranks release them; one that ended
-    /// without withdrawing them (its drain's shrink stopped short, or it was lost) leaves them in
-    /// the table, where a later session of the layout would map memory nothing backs and be
-    /// refused its own grants over their units. A segment a successor maps is retained by it and
-    /// stays, the successor's. A withdrawal the pool refuses (a block still holds a unit of the
-    /// segment) leaves the segment, and is logged.
-    pub(super) fn forget_retired(
-        &mut self,
-        deployment: &str,
-        epochs: &[u64],
-        retained: &BTreeSet<Segment>,
-    ) {
+    /// The granter of each entry of every deployment's pool tables ([`Deployment::granters`]),
+    /// which an exec passes on beside the pools' images.
+    pub(super) fn granters(&self) -> Vec<(String, Granters)> {
+        self.deployments
+            .iter()
+            .map(|(deployment, hosted)| (deployment.clone(), hosted.granters()))
+            .collect()
+    }
+
+    /// Takes the granters a predecessor image passed on ([`Self::granters`]). A pool's entry
+    /// passed on without one has no granter: no live epoch granted it.
+    pub(super) fn resume_granters(&mut self, granters: Vec<(String, Granters)>) {
+        for (deployment, granted) in granters {
+            if let Some(hosted) = self.deployments.get_mut(&deployment) {
+                hosted.resume_granters(granted);
+            }
+        }
+    }
+
+    /// The entries of every deployment's pool tables whose storage this host's ledger held at
+    /// their grant ([`Deployment::seen`]), which an exec passes on beside the pools' images.
+    pub(super) fn seen(&self) -> Vec<(String, Seen)> {
+        self.deployments
+            .iter()
+            .map(|(deployment, hosted)| (deployment.clone(), hosted.seen()))
+            .collect()
+    }
+
+    /// Takes the entries a predecessor image passed on as seen at their grant
+    /// ([`Self::seen`]). An entry passed on without that record is judged by whether this host
+    /// sees its region's storage.
+    pub(super) fn resume_seen(&mut self, seen: Vec<(String, Seen)>) {
+        for (deployment, entries) in seen {
+            if let Some(hosted) = self.deployments.get_mut(&deployment) {
+                hosted.resume_seen(entries);
+            }
+        }
+    }
+
+    /// See [`Deployment::reclaim`], for the pool of `deployment`.
+    pub(super) fn reclaim(&mut self, deployment: &str, holders: &SegmentHolders) {
         if let Some(hosted) = self.deployments.get_mut(deployment) {
-            hosted.forget_retired(deployment, epochs, retained);
+            hosted.reclaim(deployment, holders);
         }
     }
 
