@@ -441,6 +441,7 @@ impl Deployment {
             late: None,
             busy: false,
             again: None,
+            taken: None,
             started: Vec::new(),
             stopped: Vec::new(),
             ledger: &mut self.ledger,
@@ -624,6 +625,9 @@ struct Turn<'a> {
     /// The request taken last gave up blocks: the words are read again next ([`Turn::again`]),
     /// `Some(true)` while a word the pool holds may still be given again when none moved.
     again: Option<bool>,
+    /// The request taken last off a submission queue, with the index of its queue pair and its
+    /// record, until the pool is handed it ([`Turn::hand_taken`]).
+    taken: Option<(usize, Vec<u8>, PoolInput)>,
     /// The tasks to start and to stop, sent once the turn ends.
     started: Vec<(QueueId, RequestId)>,
     stopped: Vec<(QueueId, RequestId)>,
@@ -655,8 +659,17 @@ impl Turn<'_> {
         }
     }
 
-    /// The next `completed` word that moved, from group `group` of the queue pair `queue` on.
+    /// The next `completed` word that moved, from group `group` of the queue pair `queue` on;
+    /// the turn's phase goes on from the group after it.
     fn register(&mut self, queue: usize, group: usize) -> Option<PoolInput> {
+        let (next, input) = self.moved(queue, group)?;
+        self.phase = Phase::Registers { queue, group: next };
+        Some(input)
+    }
+
+    /// The next `completed` word that moved, from group `group` of the queue pair `queue` on,
+    /// with the index of the group after it.
+    fn moved(&mut self, queue: usize, group: usize) -> Option<(usize, PoolInput)> {
         let deployment = self.to.deployment;
         let id = *self.order.get(queue)?;
         let served = self.to.queues.get_mut(&id)?;
@@ -668,18 +681,49 @@ impl Turn<'_> {
             if completed != *last {
                 *last = completed;
                 self.busy = true;
-                self.phase = Phase::Registers { queue, group };
                 let named = *named;
                 self.watch
                     .acted(deployment, || Input::Completed(id.0, named, completed));
-                return Some(PoolInput::Advance {
+                let input = PoolInput::Advance {
                     client: id.0,
                     group: named,
                     completed,
-                });
+                };
+                return Some((group, input));
             }
         }
         None
+    }
+
+    /// The pool's next input while a request is taken: each `completed` word of its queue pair
+    /// that moved since the pool last took it, then the request.
+    ///
+    /// An engine writes a request after it read what its workers returned, and its workers raise
+    /// a group's word before they return a batch: a word read after the request was taken has
+    /// passed every batch the engine saw return before it wrote the request. Handed first, it
+    /// frees what waited for those batches (a detached owner's slot row, the blocks of a
+    /// release) before the request that counts on them is taken, however long ago the turn read
+    /// the words at its start.
+    fn hand_taken(&mut self) -> Option<PoolInput> {
+        let (queue, record, input) = self.taken.take()?;
+        if let Some((_, word)) = self.moved(queue, 0) {
+            self.taken = Some((queue, record, input));
+            return Some(word);
+        }
+
+        let deployment = self.to.deployment;
+        if let PoolInput::Request {
+            queue: id, request, ..
+        } = &input
+        {
+            self.watch.acted(deployment, || Input::Request(*id, record));
+            self.again = matches!(
+                request,
+                Request::Detach { .. } | Request::Release { .. } | Request::Evict { .. }
+            )
+            .then_some(true);
+        }
+        Some(input)
     }
 
     /// The `completed` words read again after a request that gave up blocks: each word that moved
@@ -732,7 +776,9 @@ impl Turn<'_> {
     }
 
     /// The next request of the queue pair `queue` the pool takes: a reply consumes the token
-    /// it names, and one that names nothing held is dropped.
+    /// it names, and one that names nothing held is dropped. Any other request is taken and
+    /// handed once the queue pair's words were read again ([`Turn::hand_taken`]); the trace
+    /// keeps each record as the pool is handed it.
     fn request(&mut self, queue: usize) -> Option<PoolInput> {
         let deployment = self.to.deployment;
         let id = *self.order.get(queue)?;
@@ -752,10 +798,10 @@ impl Turn<'_> {
             }
             self.busy = true;
             let record = &self.record;
-            self.watch
-                .acted(deployment, || Input::Request(id, record.clone()));
-            match Request::decode(&self.record) {
+            match Request::decode(record) {
                 Ok((_, request)) if Outstanding::replies(&request) => {
+                    self.watch
+                        .acted(deployment, || Input::Request(id, record.clone()));
                     if let Request::Reply { question, .. } = &request {
                         let question = service::span::pool_id(id.0, *question);
                         service::span::end(service::span::Stage::Question, question);
@@ -773,18 +819,17 @@ impl Turn<'_> {
                 Ok((number, request)) => {
                     let held = service::span::pool_id(id.0, number.0);
                     service::span::begin(service::span::Stage::Held, held);
-                    self.again = matches!(
-                        request,
-                        Request::Detach { .. } | Request::Release { .. } | Request::Evict { .. }
-                    )
-                    .then_some(true);
-                    return Some(PoolInput::Request {
+                    let input = PoolInput::Request {
                         queue: id,
                         id: number,
                         request,
-                    });
+                    };
+                    self.taken = Some((queue, self.record.clone(), input));
+                    return self.hand_taken();
                 }
                 Err(error) => {
+                    self.watch
+                        .acted(deployment, || Input::Request(id, record.clone()));
                     tracing::warn!(deployment, scheduler = id.1, %error, "an engine submitted a record of no request");
                     if let Some(number) = storage::runtime::number(&self.record) {
                         let refused = Completion::Refused {
@@ -851,6 +896,9 @@ impl Turn<'_> {
             && let Some(input) = self.again(held_too)
         {
             return Some(input);
+        }
+        if self.taken.is_some() {
+            return self.hand_taken();
         }
         loop {
             match self.phase {

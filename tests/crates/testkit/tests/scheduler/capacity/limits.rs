@@ -280,6 +280,53 @@ fn a_request_waits_for_a_free_slot_and_runs_where_one_was_given_back() {
     assert_eq!(harness.tokens(long).len(), 30);
 }
 
+/// A slot row a request gave back takes another request only once the buffer pool freed it: the
+/// pool takes the request's `Detach` at once, and frees its row once the group's `completed` word
+/// passed the batch the `Detach` was stamped behind. With two slots, the short request ends while
+/// the long one's next batch is still on the device, and its `Detach` is stamped behind that
+/// batch: while the device keeps it, the request that waits for a slot is not attached, and once
+/// it returned, that request takes the slot and runs to its end.
+#[test]
+fn a_returned_slot_takes_a_request_once_the_batches_its_detach_was_stamped_behind_returned() {
+    let mut harness = Deployment::tokens().slots(2).build();
+    harness.fake.hold();
+    let short = harness.submit(token(1, 6, 3));
+    let long = harness.submit(token(2, 6, 40));
+    let waiting = harness.submit(token(3, 6, 3));
+
+    // The device returns its oldest batch and keeps the one launched after it.
+    for _ in 0..100 {
+        harness.step();
+        if harness.fake.held() > 1 {
+            harness.fake.release(1);
+        }
+        if harness.terminal(short).is_some() {
+            break;
+        }
+    }
+    assert_eq!(harness.tokens(short).len(), 3, "{}", harness.summary());
+    assert!(
+        harness.fake.held() > 0,
+        "the long request's batch is on the device"
+    );
+
+    // The device keeps that batch a while: the short request's row is still the pool's.
+    harness.run(5);
+
+    harness.fake.resume();
+    harness.run_until(200, |harness| harness.terminal(waiting).is_some());
+    assert!(
+        harness.terminal(long).is_none(),
+        "the long request still runs"
+    );
+    assert_eq!(
+        format!("{:?}", harness.terminal(waiting).unwrap()),
+        finished(FinishReason::MaxTokens, 6, 3),
+        "{}",
+        harness.summary()
+    );
+}
+
 /// A step launches only once the buffer pool placed every page it writes: while the `Place` of
 /// one request's `Grow` is withheld, no batch of the step that reserved it runs, and the rows
 /// that ran wrote only positions of blocks their request held; once the placement arrives, the
