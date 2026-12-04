@@ -1306,6 +1306,12 @@ impl Contexts {
             forall|k: int| 0 <= k < pre.num_indices as int ==>
                 commit_cell(pre, pre.reqs@[r], snaps, c as int, k, #[trigger] final(row)@[k]),
     {
+        // The walk passes the request's chain values and block keys on to `land_cell` and the
+        // catalogue lemmas as they are: their digest preimages, whose domain tags are byte
+        // literals the solver would expand byte by byte, play no part in this proof.
+        hide(spec_chain);
+        hide(spec_chain_root);
+        hide(spec_final);
         let ghost p = pre.reqs@[r];
         let ghost h0 = g_holders@;
         proof {
