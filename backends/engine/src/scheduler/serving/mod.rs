@@ -406,8 +406,46 @@ impl Scheduler {
             }
         };
         named
+            .map(|named| self.end_at_reach(id, view, named))
             .map(|named| self.fit_images(id, view, named))
             .map(|(function, positions)| (self.function_number(&function), positions))
+    }
+
+    /// The prompt step `named` of request `id`, asked over `view`, ending at the request's reach
+    /// ([`Entry::reach`]) when it would cross it: the request's admission found the blocks of
+    /// every unbounded appended context cached up to there, but no snapshot of an overwritten
+    /// context (a recurrent state) or no blocks of a windowed context there, so it computes
+    /// those positions again for them alone. A step that ends at that block boundary commits the
+    /// snapshot and the windowed blocks there, where the cached blocks end, and every later
+    /// request whose prompt shares those positions starts from them rather than from the last
+    /// boundary a step happened to end at. The positions it computes are the same; only the step
+    /// boundary moves. A request that publishes nothing leaves nothing there, so its steps are
+    /// left as stated.
+    ///
+    /// A reach at the prompt's last block boundary inside the record is left alone: every block
+    /// of the prompt's own is cached there, so a snapshot there would serve only a later prompt
+    /// equal to this one through that boundary, and taking it would cost every such request one
+    /// more step (a prompt sent again computes at least its last position, and would compute it
+    /// in a step of its own).
+    fn end_at_reach(
+        &self,
+        id: RequestId,
+        view: hlse_core::serving::RequestView,
+        named: (String, u32),
+    ) -> (String, u32) {
+        let Some(entry) = self.cache.get(&id).filter(|entry| entry.writes) else {
+            return named;
+        };
+        let issued = view.computed.saturating_add(view.in_flight);
+        let reach = entry.reach as usize;
+        let block = self.block_size.max(1);
+        let last = view.prompt.saturating_sub(1) / block * block;
+        if issued >= view.prompt || issued >= reach || reach >= last {
+            return named;
+        }
+        let (function, positions) = named;
+        let until = u32::try_from(reach - issued).unwrap_or(u32::MAX);
+        (function, positions.min(until))
     }
 
     /// Takes back every answer of the model that has not launched, at a boundary that changed

@@ -274,6 +274,7 @@ impl Scheduler {
         let Some((owner, _)) = entry.owner else {
             return;
         };
+        entry.reach = u32::try_from(map.reach()).unwrap_or(u32::MAX);
         if map.prefix() > 0 {
             if entry.cached == 0 {
                 entry.cached = u32::try_from(map.prefix()).unwrap_or(u32::MAX);

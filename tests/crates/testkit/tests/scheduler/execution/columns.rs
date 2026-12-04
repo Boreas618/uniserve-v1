@@ -267,6 +267,58 @@ fn a_recurrent_state_is_restored_where_a_cached_prefix_ends() {
     );
 }
 
+/// A request of a model with a recurrent state whose admission found the blocks of its prompt
+/// cached deeper than any checkpoint of the state ends its first prompt chunk where those blocks
+/// end, so its commit takes the checkpoint there: a later request of the same prompt continues
+/// from that depth and computes only the positions past it, in one chunk, since its own blocks
+/// are cached through the prompt's last block boundary and a checkpoint there would serve only
+/// the same prompt sent again.
+#[test]
+fn a_recurrent_prompt_s_chunk_ends_where_its_cached_blocks_end() {
+    let mut harness = Deployment::tokens()
+        .chunk(8)
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::overwrite(), BLOCK),
+        ])
+        .build();
+    // Chunks of 8 positions checkpoint the state at 8 and 16 alone.
+    let first = harness.submit(token(1, 20, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(first, FinishReason::MaxTokens));
+
+    // A prompt that leaves the first one's after 14 positions: its blocks are cached through 12,
+    // the state only at 8. Its chunks compute 8..12, then 12..20.
+    let mut shared = prompt(1, 14);
+    shared.extend(prompt(9, 6));
+    let mut second = token(2, 20, 1);
+    second.prompt_token_ids = shared.clone();
+    let second = harness.submit(second);
+    harness.settle(100);
+    let starts: Vec<i32> = harness
+        .batches_of_function(second, "prefill")
+        .iter()
+        .map(|batch| batch.columns.rows.cache_positions[0])
+        .collect();
+    assert_eq!(starts, [8, 12]);
+
+    // A request of that prompt continues from 12, restoring the checkpoint of column 3 (three
+    // blocks; column 0 is the live page), and computes 12..20 in one chunk.
+    let mut third = token(3, 20, 1);
+    third.prompt_token_ids = shared;
+    let third = harness.submit(third);
+    harness.settle(100);
+    let mut prefills = harness.batches_of_function(third, "prefill");
+    assert_eq!(prefills.len(), 1);
+    let prefill = prefills.remove(0);
+    let slot = prefill.columns.rows.calls[0].slot;
+    assert_eq!(prefill.columns.rows.cache_positions[0], 12);
+    assert_eq!(
+        prefill.columns.state_copies,
+        [StateCopy { slot, position: 3 }]
+    );
+}
+
 /// A request's first row on a group starts its sampling state there: the tokens it generated
 /// before, which its penalties count; its logit bias, each token once with its last bias, in token
 /// order; the tokens it allows, sorted once each; the two tokens before the row. Its rows add the

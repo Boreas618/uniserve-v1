@@ -527,6 +527,7 @@ pub struct Map {
     slot: usize,
     group: GroupId,
     prefix: usize,
+    reach: usize,
     blocks: Vec<(usize, usize, Key)>,
     live: Vec<usize>,
     cloned: Vec<(usize, usize, Key)>,
@@ -844,6 +845,16 @@ impl Map {
     /// The request's committed prefix when the map is of its admission.
     pub fn prefix(&self) -> usize {
         self.prefix
+    }
+
+    /// The deepest block-aligned depth inside the request's record its group holds the blocks of
+    /// every appended context without a window below, at least the block `prefix` starts in:
+    /// deeper than `prefix` when the group holds no snapshot of an overwritten context or no
+    /// blocks of a windowed context there, so the positions from `prefix` up to it are computed
+    /// again for those alone. A step that ends there leaves the snapshot and the windowed blocks,
+    /// which a later request sharing those positions starts from.
+    pub fn reach(&self) -> usize {
+        self.reach
     }
 
     pub fn blocks(&self) -> &Vec<(usize, usize, Key)> {

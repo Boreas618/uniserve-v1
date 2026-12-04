@@ -220,11 +220,11 @@ fn digest(key: &TKey, decls: &[ContextDecl], b: usize) -> Key {
 /// sequences, of cells, digests and requests.
 fn canon(o: Output) -> Output {
     match o {
-        Output::Admitted { request, group, prefix, mut mapped, mut live, mut cloned } => {
+        Output::Admitted { request, group, prefix, reach, mut mapped, mut live, mut cloned } => {
             mapped.sort();
             live.sort();
             cloned.sort();
-            Output::Admitted { request, group, prefix, mapped, live, cloned }
+            Output::Admitted { request, group, prefix, reach, mapped, live, cloned }
         }
         Output::TailKept { request, tokens, mut published } => {
             published.sort_by_key(|(c, k, _)| (*c, *k));
@@ -656,6 +656,42 @@ impl Driver {
         (listed, out, published, window, drafts, duplicated)
     }
 
+    /// The reach of request `r` admitted at `e` in `pre`, from the group's shared keys: the
+    /// deepest block boundary inside its record below which the group holds every block of each
+    /// appended context without a window. A request that skips reading the prefix cache, or a
+    /// declaration whose appended contexts all have windows, reaches the block boundary at or
+    /// below its start.
+    fn reach(&self, pre: &TState, r: usize, e: usize) -> usize {
+        let b = self.b;
+        let start = (e / b) * b;
+        let full: Vec<usize> = (0..self.decls.len())
+            .filter(|&c| self.decls[c].kind == Kind::Append && self.decls[c].window == 0)
+            .collect();
+        if self.skips[r] || full.is_empty() {
+            return start;
+        }
+
+        let rec = &pre.rec[r];
+        let salt = &self.salts[r];
+        let held = |c: usize, k: usize| {
+            let decl = &self.decls[c];
+            let key = if decl.by_content {
+                TKey { ver: pre.ver, ctx: c, form: KeyForm::Content, toks: rec[k * b..(k + 1) * b].to_vec(), salt: salt.clone() }
+            } else {
+                TKey { ver: pre.ver, ctx: c, form: KeyForm::Prefix, toks: rec[..(k + 1) * b + decl.after].to_vec(), salt: salt.clone() }
+            };
+            pre.has(pre.grp[r], &key)
+        };
+
+        // Blocks `0..k` of every such context held: depth `k * b` is reached.
+        let deepest = (rec.len() - 1) / b;
+        let mut k = 0;
+        while k < deepest && full.iter().all(|&c| held(c, k)) {
+            k += 1;
+        }
+        k * b
+    }
+
     /// Replays one TLA step from `pre` to `post`.
     fn step(&mut self, act: &str, v: &JVal, pre: &TState, post: &TState, ctx: &str) {
         let r = v.try_get("r").map(|x| x.as_usize());
@@ -689,7 +725,8 @@ impl Driver {
                 }
                 let live = (0..self.decls.len()).filter(|&c| self.decls[c].kind == Kind::Overwrite).collect();
                 let tail_hit = !cloned.is_empty();
-                let want = Output::Admitted { request: s, group: pre.grp[r], prefix: e, mapped, live, cloned };
+                let reach = self.reach(pre, r, e);
+                let want = Output::Admitted { request: s, group: pre.grp[r], prefix: e, reach, mapped, live, cloned };
                 self.expect(Input::Admit { request: s }, vec![want], ctx);
                 self.note("hit", e > 0);
                 self.note("tailHit", tail_hit);

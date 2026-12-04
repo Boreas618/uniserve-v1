@@ -290,7 +290,8 @@ fn a_chain_hashed_beforehand_maps_only_its_own_record() {
 
 /// A request starts at the deepest block-aligned depth every context reaches: past the
 /// overwritten context's only snapshot its appended blocks reach deeper, so it starts at that
-/// snapshot, neither deeper nor at 0.
+/// snapshot, neither deeper nor at 0, and its admission states the depth the appended blocks
+/// reach.
 #[test]
 fn an_admission_starts_at_the_deepest_depth_every_context_reaches() {
     let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
@@ -308,9 +309,84 @@ fn an_admission_starts_at_the_deepest_depth_every_context_reaches() {
 
     // The appended context reaches 8, the overwritten one only 4 (and 0).
     let b = add(&mut m, 0, prompt);
-    let (prefix, mapped) = admit_request(&mut m, b);
-    assert_eq!(prefix, 4);
-    assert_eq!(mapped.len(), 3);
+    match take(&mut m, Input::Admit { request: b }).as_slice() {
+        [
+            Output::Admitted {
+                prefix,
+                reach,
+                mapped,
+                ..
+            },
+        ] => {
+            assert_eq!((*prefix, *reach), (4, 8));
+            assert_eq!(mapped.len(), 3);
+        }
+        other => panic!("expected Admitted, got {other:?}"),
+    }
+}
+
+/// A request whose step ends where the cached appended blocks end takes the overwritten
+/// context's snapshot there: a later request of the same prompt starts at that depth.
+#[test]
+fn a_step_that_ends_at_the_reach_lets_the_next_request_start_there() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![kv(), recurrent()], 1);
+    let a = add(&mut m, 0, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    admit_request(&mut m, a);
+    // Two steps of 4 positions that take no snapshot: blocks 0..4 alone.
+    step(&mut m, a, 4, Vec::new());
+    step(&mut m, a, 4, Vec::new());
+
+    // A prompt that leaves `a`'s after 4 positions finds the blocks through 4 and no snapshot
+    // past 0; its step that ends at its reach, 4, snapshots the state there.
+    let shared = vec![1, 2, 3, 4, 50, 60, 70, 80, 90];
+    let b = add(&mut m, 0, shared.clone());
+    match take(&mut m, Input::Admit { request: b }).as_slice() {
+        [Output::Admitted { prefix, reach, .. }] => assert_eq!((*prefix, *reach), (0, 4)),
+        other => panic!("expected Admitted, got {other:?}"),
+    }
+    let top = pick(&mut m, b, 4);
+    place(&mut m, b, top);
+    forward(&mut m, b, Vec::new());
+    commit(&mut m, b, vec![1]);
+
+    // The next request of that prompt starts at 4.
+    let c = add(&mut m, 0, shared);
+    match take(&mut m, Input::Admit { request: c }).as_slice() {
+        [Output::Admitted { prefix, reach, .. }] => assert_eq!((*prefix, *reach), (4, 4)),
+        other => panic!("expected Admitted, got {other:?}"),
+    }
+}
+
+/// A windowed context keeps only the blocks a step's end still reads, so a request's start stops
+/// where a step ended while the unbounded blocks reach deeper: the admission's reach is the
+/// depth the unbounded blocks reach, and a step ending there leaves the windowed blocks a later
+/// request of the prompt starts from.
+#[test]
+fn a_windowed_context_s_blocks_are_left_where_the_unbounded_blocks_end() {
+    let swa = ContextDecl::new("swa", Kind::Append, 1, false);
+    let mut m = Contexts::new(4, 32, 8, 2, vec![kv(), swa], 1);
+    let a = add(&mut m, 0, (1..=17).collect());
+    admit_request(&mut m, a);
+    // Two steps of 8 positions: every block of `kv`, and of `swa` only blocks 1 and 3, which
+    // the steps' ends read.
+    step(&mut m, a, 8, Vec::new());
+    step(&mut m, a, 8, Vec::new());
+
+    // A prompt that leaves `a`'s after 12 positions: `kv` reaches 12, `swa` only 8.
+    let shared: Vec<Token> = (1..=12).chain(50..55).collect();
+    let b = add(&mut m, 0, shared.clone());
+    match take(&mut m, Input::Admit { request: b }).as_slice() {
+        [Output::Admitted { prefix, reach, .. }] => assert_eq!((*prefix, *reach), (8, 12)),
+        other => panic!("expected Admitted, got {other:?}"),
+    }
+    step(&mut m, b, 4, Vec::new());
+
+    // The next request of that prompt starts at 12.
+    let c = add(&mut m, 0, shared);
+    match take(&mut m, Input::Admit { request: c }).as_slice() {
+        [Output::Admitted { prefix, reach, .. }] => assert_eq!((*prefix, *reach), (12, 12)),
+        other => panic!("expected Admitted, got {other:?}"),
+    }
 }
 
 /// A request that writes nothing publishes nothing: the blocks its commits fill stay its own, a
