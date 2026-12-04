@@ -117,15 +117,14 @@ KERNELS = {
             "hidden_bf16": "i64",
         },
     ),
-    "dsv41_stream_mean_cat_quant_sm100": (
+    "dsv41_stream_mean_quant_sm100": (
         4,
         {
-            "h0_ptr": "*bf16",
-            "h1_ptr": "*bf16",
-            "h2_ptr": "*bf16",
+            "h_ptr": "*bf16",
             "codes_ptr": "*fp8e4nv",
             "scales_ptr": "*u8",
             "dim": "i64",
+            "part": "i64",
         },
     ),
     "dsv41_dspark_write_context_all_sm100": (
@@ -195,7 +194,7 @@ def compile(request):
         if slot_type is not None:
             signature["slots_ptr"] = str(slot_type)
     definitions = {}
-    if name == "dsv41_stream_mean_cat_quant_sm100":
+    if name == "dsv41_stream_mean_quant_sm100":
         definitions["EVOSERVE_SWIZZLE_SCALES"] = (
             1 if bool(request.fields.get("SWIZZLE_SCALES", False)) else 0
         )
