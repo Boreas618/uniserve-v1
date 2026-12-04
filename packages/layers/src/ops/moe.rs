@@ -352,6 +352,100 @@ impl Op for SparseExperts {
     }
 }
 
+/// [`SparseExperts`] over routes a router outside the operator already chose:
+///
+/// ```text
+/// out[t] = Σ_k weights[t, k] · down_e · act(gate_e · hidden[t]) ⊙ (up_e · hidden[t])
+///        + sigmoid(router_gate[t]) · ((silu(shared_gate[t]) ⊙ shared_up[t]) · shared_downᵀ)
+/// ```
+///
+/// `ids` and `weights` are `[tokens, top]` as [`TopkSoftmax`] writes them: each route's slot
+/// (U32) and weight (FP32). The operator reads them as data: a slot outside the held slots
+/// `first .. first + held` adds nothing, whatever its value, so a router whose launch a forward
+/// skips (a collective in a rehearsal) leaves the products memory-safe. `live` bounds the rows
+/// the products route (`compute::live_rows`); the other operands are [`SparseExperts`]'.
+pub struct RoutedExperts;
+
+pub struct RoutedExpertsArgs<'a> {
+    pub hidden: &'a Tensor,
+    pub ids: &'a Tensor,
+    pub weights: &'a Tensor,
+    pub up_gate: &'a Tensor,
+    pub down: &'a Tensor,
+    pub shared_gate: &'a Tensor,
+    pub shared_up: &'a Tensor,
+    pub router_gate: &'a Tensor,
+    pub shared_down: &'a Tensor,
+    pub live: &'a Tensor,
+    pub experts: usize,
+    pub first: usize,
+    pub activation: usize,
+    pub out: &'a mut Tensor,
+}
+
+impl Op for RoutedExperts {
+    const NAME: &'static str = "routed_experts";
+    type Args<'a> = RoutedExpertsArgs<'a>;
+
+    fn key(arguments: &RoutedExpertsArgs<'_>) -> String {
+        arguments.up_gate.dtype().name().to_owned()
+    }
+
+    fn arguments<'a>(arguments: &'a mut RoutedExpertsArgs<'_>) -> Vec<Arg<'a>> {
+        vec![
+            Arg::Read(arguments.hidden),
+            Arg::Read(arguments.ids),
+            Arg::Read(arguments.weights),
+            Arg::Read(arguments.up_gate),
+            Arg::Read(arguments.down),
+            Arg::Read(arguments.shared_gate),
+            Arg::Read(arguments.shared_up),
+            Arg::Read(arguments.router_gate),
+            Arg::Read(arguments.shared_down),
+            Arg::read_bound(arguments.live),
+            Arg::from(arguments.experts),
+            Arg::from(arguments.first),
+            Arg::from(arguments.activation),
+            Arg::Write(arguments.out),
+        ]
+    }
+
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<RoutedExpertsArgs<'a>> {
+        let [
+            hidden,
+            ids,
+            weights,
+            up_gate,
+            down,
+            shared_gate,
+            shared_up,
+            router_gate,
+            shared_down,
+            live,
+            experts,
+            first,
+            activation,
+            out,
+        ] = listed(Self::NAME, arguments)?;
+        Ok(RoutedExpertsArgs {
+            hidden: hidden.read()?,
+            ids: ids.read()?,
+            weights: weights.read()?,
+            up_gate: up_gate.read()?,
+            down: down.read()?,
+            shared_gate: shared_gate.read()?,
+            shared_up: shared_up.read()?,
+            router_gate: router_gate.read()?,
+            shared_down: shared_down.read()?,
+            live: live.bound()?,
+            experts: experts.integer()?,
+            first: first.integer()?,
+            activation: activation.integer()?,
+            out: out.write()?,
+        })
+    }
+}
+
 /// `target += sigmoid(router_gate) · ((silu(gate) · up) · weightᵀ)`.
 ///
 /// Fuses a dense shared expert's gated activation, down projection, and sigmoid-gated

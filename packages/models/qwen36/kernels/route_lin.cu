@@ -28,6 +28,9 @@
 //          concurrently poll `router+sg+own_shared_gu`, 1 single `__syncthreads()`!), updates
 //          `residual`, writes normalized `out_norm [T, 2048]` and `combined [T, 520]`, clears
 //          `(seq + 2) % 3` in unicast L2, and releases `griddepcontrol.launch_dependents`.
+//          With the MoE block's routes to write, warp 8, which holds the token's 256 router
+//          logits exactly as `combined` stores them, also chooses the token's routes
+//          (`route_select.cuh`), so no router launch follows the kernel.
 //
 // Symmetric buffer layout (`qwen36/route_lin_ar_norm_t128`, `Fill::Bits32(0x8000_8000)` = `-0.0bf16`):
 //   - 3 ring slots x 4 rank lanes x 41216 uint4 (644 KiB/lane) = 7.5 MiB (8 MiB multicast alloc).
@@ -40,6 +43,7 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include "hlse_pdl.h"
+#include "route_select.cuh"
 
 namespace {
 
@@ -914,10 +918,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) hlse_oproj_rlin_publish_64_
 #endif
 }
 
-// Single-phase zero-barrier 3-ring Lamport AllReduce + AddRmsNorm + `route_lin` + `shared_gu`.
+// Single-phase zero-barrier 3-ring Lamport AllReduce + AddRmsNorm + `route_lin` + `shared_gu`,
+// and the choice of the MoE block's routes.
 // Grid: `(T, 1, 1)` (`1 <= T <= 128`), Block: `(384, 1, 1)` (12 warps: 8 warps `out_proj` + 4 warps `rlin`).
 // Produces updated `residual [T, 2048]`, normalized `out_norm [T, 2048]`, and `combined [T, 520]`
 // (`[router (256) | sg_pad (8) | own_shared_gate (128) | own_shared_up (128)]`) with ONE barrier!
+//
+// With `weights` non-null the kernel also writes the step's routes (`layers::nn::ChosenRoutes`,
+// `route_select.cuh`): each token's router warp chooses its 8 routes from the BF16 logits it
+// writes into `combined` and writes them into `weights` and `ids` as `topk_softmax` does. `map`
+// is the block's `[256]` slot of each expert (null for none), `live` the step's `[1]` live rows
+// (null: every row) and `load` its expert load (null for none). The routes are data the MoE
+// block's products bound on the rank: a forward that skips this collective (a rehearsal) leaves
+// them unwritten and the products memory-safe.
 extern "C" __global__ void __launch_bounds__(384) hlse_lamport_ar_norm_rlin_bf16(
     __nv_bfloat16* residual_ptr,
     const __nv_bfloat16* __restrict__ weight_ptr,
@@ -926,9 +939,16 @@ extern "C" __global__ void __launch_bounds__(384) hlse_lamport_ar_norm_rlin_bf16
     uint8_t* uc_buf,
     uint64_t* lstate,
     int32_t tokens,
-    float eps) {
+    float eps,
+    const int32_t* map,
+    const int32_t* live,
+    unsigned long long* load,
+    float* weights,
+    int32_t* ids) {
   // The RMSNorm gain, a model parameter no kernel of a step writes: read before the wait.
   HLSE_PDL_CONSTANT(weight_ptr);
+  // The warp whose 32 lanes hold `combined`'s 32 router `uint4`s (logits `8 · lane ..`).
+  constexpr int32_t kRouterWarp = kOutU4 / 32;
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -1048,6 +1068,18 @@ extern "C" __global__ void __launch_bounds__(384) hlse_lamport_ar_norm_rlin_bf16
     cv.w = scale_bf16x2(c[6], c[7], inv_rms);
     reinterpret_cast<uint4*>(
         combined_ptr + static_cast<int64_t>(tok) * kCombinedCols)[j] = cv;
+
+    // The router warp chooses the token's routes from the very BF16 logits it stored above,
+    // lane `l` holding logits `8 · l .. 8 · l + 7`, as `topk_sort.cu` and `topk_softmax.cu`
+    // read a row of `combined` (every lane of the warp takes this branch: tids 256..287).
+    if (warp == kRouterWarp && weights != nullptr) {
+      int32_t expert;
+      float weight;
+      hlse_route::select_top8_bf16(cv, lane, expert, weight);
+      hlse_route::write_token_routes(
+          tok, lane, expert, weight, hlse_route::live_rows(live, tokens), map, load,
+          weights, ids);
+    }
   }
 
   // Phase 3: CTA arrival counter (orders all CTAs' clear_slot + output stores before advancing seq).

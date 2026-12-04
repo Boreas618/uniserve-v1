@@ -16,15 +16,17 @@
 //! its tile ([`token_tile`]) and of the products' cluster ([`cluster`]), and the weighted
 //! combine ([`combine`]).
 
+use std::borrow::Borrow;
+
 use hlse::compute::{self, Arg, Constant, Grid, Source, Value};
 use hlse::kernel::{Kernel, call};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
 use layers::ops::{
     ActAndMul, ActAndMulArgs, ActLinear, ActLinearArgs, FusedMoe, FusedMoeArgs, Gemm, GemmArgs,
-    SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SparseExperts,
-    SparseExpertsArgs, TopkSigmoid, TopkSigmoidArgs, TopkSoftmax, TopkSoftmaxArgs, WeightOrder,
-    activation,
+    RoutedExperts, RoutedExpertsArgs, SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd,
+    SigmoidGatedAddArgs, SparseExperts, SparseExpertsArgs, TopkSigmoid, TopkSigmoidArgs,
+    TopkSoftmax, TopkSoftmaxArgs, WeightOrder, activation,
 };
 
 use crate::triton::{
@@ -188,6 +190,7 @@ const TOPK_SORT: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "moe/topk_sort_build.py"),
         hlse::kernel_file!("topk_sort.cu", "moe/topk_sort.cu"),
+        hlse::kernel_file!("route_select.cuh", "moe/route_select.cuh"),
     ],
     module: "build",
 };
@@ -881,6 +884,133 @@ impl Kernel<SharedExpertAdd> for SharedExpert {
     }
 }
 
+/// The operands of a step's routed experts and the sigmoid-gated shared expert beside them,
+/// whatever chose the step's routes (`sparse_experts`, `routed_experts`).
+struct Block<'a> {
+    hidden: &'a Tensor,
+    up_gate: &'a Tensor,
+    down: &'a Tensor,
+    shared_gate: &'a Tensor,
+    shared_up: &'a Tensor,
+    router_gate: &'a Tensor,
+    shared_down: &'a Tensor,
+    live: &'a Tensor,
+    experts: usize,
+    first: usize,
+    activation: usize,
+}
+
+/// The extents of a [`Block`]'s step writing `out`: `(tokens, held, width, hidden, shared_k)`.
+///
+/// # Errors
+///
+/// Operands of mismatched extents, or an activation other than SwiGLU, which the BF16 products
+/// alone gate with.
+fn extents(name: &str, b: &Block<'_>, out: &Tensor) -> Result<(usize, usize, usize, usize, usize)> {
+    let tokens = b.hidden.len();
+    let hidden = b.hidden.width();
+    let shared_k = b.shared_gate.width();
+    let [held, gated, contraction] = b.up_gate.shape()[..] else {
+        return Err(Error::new(format!(
+            "{name}' up_gate stack is [held, 2 · width, hidden], not {:?}",
+            b.up_gate.shape()
+        )));
+    };
+    let width = gated / 2;
+    if b.down.shape() != [held, hidden, width]
+        || contraction != hidden
+        || b.shared_up.shape() != [tokens, shared_k]
+        || b.shared_down.shape() != [hidden, shared_k]
+        || b.router_gate.len() != tokens
+        || out.shape() != [tokens, hidden]
+    {
+        return Err(Error::new(format!(
+            "{name} shape mismatch: hidden={:?} up_gate={:?} down={:?} shared_gate={:?} shared_up={:?} shared_down={:?} out={:?}",
+            b.hidden.shape(),
+            b.up_gate.shape(),
+            b.down.shape(),
+            b.shared_gate.shape(),
+            b.shared_up.shape(),
+            b.shared_down.shape(),
+            out.shape(),
+        )));
+    }
+    if b.activation != activation::SILU {
+        return Err(Error::new(format!(
+            "{name}' BF16 products gate with silu (SwiGLU) alone"
+        )));
+    }
+    Ok((tokens, held, width, hidden, shared_k))
+}
+
+/// Whether a tiled step's shared expert joins the routed products in the Tensor-Core combine
+/// ([`tiles_combine_shared`]): `moeUnpermute` fused into the shared expert's epilogue with
+/// shared-memory staging and 128-bit coalesced `uint4` loads and stores, the shared-expert MMA
+/// overlapping the second product (`down`) through Blackwell PDL.
+fn combines_shared(
+    b: &Block<'_>,
+    out: &Tensor,
+    (tokens, top): (usize, usize),
+    (hidden, shared_k): (usize, usize),
+) -> bool {
+    top <= 16
+        && tokens > 8
+        && shared_k.is_multiple_of(16)
+        && hidden.is_multiple_of(8)
+        && b.shared_gate.dtype() == DType::Bf16
+        && b.shared_up.dtype() == DType::Bf16
+        && b.router_gate.dtype() == DType::Bf16
+        && b.shared_down.dtype() == DType::Bf16
+        && out.dtype() == DType::Bf16
+}
+
+/// The products of a step over its chosen routes `ids` and `weights` (`[tokens, top]`, as
+/// `topk_softmax` writes them) where the tiled combine does not serve: on [`Tactic::Routes`],
+/// the per-route products with the shared expert fused into the second product's epilogue where
+/// its shared memory holds a token's gated rows and shared columns; otherwise `fused_moe` and
+/// `shared_expert_add`.
+fn chosen_shared(
+    b: &Block<'_>,
+    out: &mut Tensor,
+    (ids, weights): (&Tensor, &Tensor),
+    (tokens, top, held): (usize, usize, usize),
+    (width, hidden, shared_k): (usize, usize, usize),
+) -> Result<()> {
+    let down_shared_smem = ((top * width + shared_k) * 2 + top * 8 + 4 + 15) & !15;
+    if tactic(tokens, top, held, (width, hidden)) == Tactic::Routes
+        && shared_k.is_multiple_of(8)
+        && down_shared_smem <= ROUTES_SHARED
+    {
+        return routes_shared(
+            b,
+            out,
+            (ids, weights),
+            (tokens, top, held),
+            (width, hidden, shared_k),
+            down_shared_smem,
+        );
+    }
+    Experts.launch(FusedMoeArgs {
+        hidden: b.hidden,
+        up_gate: b.up_gate,
+        down: b.down,
+        ids,
+        weights,
+        live: b.live,
+        experts: b.experts,
+        first: b.first,
+        activation: b.activation,
+        out,
+    })?;
+    SharedExpert.launch(SharedExpertAddArgs {
+        gate: b.shared_gate,
+        up: b.shared_up,
+        router_gate: b.router_gate,
+        weight: b.shared_down,
+        target: out,
+    })
+}
+
 /// `sparse_experts`: fused routing, routed BF16 experts, and sigmoid-gated shared expert.
 ///
 /// - On `Tactic::Routes` (small decode/verify steps), fuses the shared expert's down projection
@@ -893,143 +1023,173 @@ struct SparseExpertsKernel;
 
 impl Kernel<SparseExperts> for SparseExpertsKernel {
     fn launch(&self, a: SparseExpertsArgs<'_>) -> Result<()> {
-        let tokens = a.hidden.len();
-        let hidden = a.hidden.width();
-        let top = a.top;
-        let shared_k = a.shared_gate.width();
-        let [held, gated, contraction] = a.up_gate.shape()[..] else {
-            return Err(Error::new(format!(
-                "sparse_experts' up_gate stack is [held, 2 · width, hidden], not {:?}",
-                a.up_gate.shape()
-            )));
+        let block = Block {
+            hidden: a.hidden,
+            up_gate: a.up_gate,
+            down: a.down,
+            shared_gate: a.shared_gate,
+            shared_up: a.shared_up,
+            router_gate: a.router_gate,
+            shared_down: a.shared_down,
+            live: a.live,
+            experts: a.experts,
+            first: a.first,
+            activation: a.activation,
         };
-        let width = gated / 2;
-        if a.down.shape() != [held, hidden, width]
-            || contraction != hidden
-            || a.shared_up.shape() != [tokens, shared_k]
-            || a.shared_down.shape() != [hidden, shared_k]
-            || a.router_gate.len() != tokens
-            || a.out.shape() != [tokens, hidden]
+        let (tokens, held, width, hidden, shared_k) = extents("sparse_experts", &block, a.out)?;
+        let top = a.top;
+        if tokens == 0 || top == 0 {
+            return Ok(());
+        }
+        let scores = Scores {
+            scores: a.scores,
+            slots: a.slots,
+            live: a.live,
+            block: a.block,
+            renormalize: a.renormalize,
+            experts: a.experts,
+            first: a.first,
+        };
+
+        if let Tactic::Tiles { tile, cluster } = tactic(tokens, top, held, (width, hidden))
+            && combines_shared(&block, a.out, (tokens, top), (hidden, shared_k))
+        {
+            // The fused 8-CTA top-k and sort where it serves the step, else `topk_softmax` and
+            // the sort.
+            let route = || -> Result<(Tensor, Sorted)> {
+                if tokens <= 256
+                    && top == 8
+                    && scores.experts == 256
+                    && held <= 256
+                    && scores.renormalize
+                    && scores.scores.dtype() == DType::Bf16
+                {
+                    return topk_sort_bf16(&scores, (tokens, top, held), tile);
+                }
+                let (ids, weights) = choose(&scores, (tokens, top))?;
+                let held_slots = (scores.experts, scores.first, held);
+                let sorted = sort(&ids, &weights, scores.live, held_slots, tile)?;
+                Ok((weights, sorted))
+            };
+            return tiles_combine_shared(
+                &block,
+                a.out,
+                route,
+                (tokens, top, held),
+                (width, hidden, shared_k),
+                (tile, cluster),
+            );
+        }
+
+        let (ids, weights) = choose(&scores, (tokens, top))?;
+        chosen_shared(
+            &block,
+            a.out,
+            (&ids, &weights),
+            (tokens, top, held),
+            (width, hidden, shared_k),
+        )
+    }
+}
+
+/// What `sparse_experts` chooses a step's routes from: the router's scores and what its router
+/// reads beside them.
+struct Scores<'a> {
+    scores: &'a Tensor,
+    slots: &'a Tensor,
+    live: &'a Tensor,
+    block: &'a str,
+    renormalize: bool,
+    experts: usize,
+    first: usize,
+}
+
+/// `topk_softmax` over a `sparse_experts` step's scores: its `[tokens, top]` slots and weights.
+fn choose(a: &Scores<'_>, (tokens, top): (usize, usize)) -> Result<(Tensor, Tensor)> {
+    let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
+    let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
+    Router.launch(TopkSoftmaxArgs {
+        scores: a.scores,
+        top,
+        renormalize: a.renormalize,
+        slots: a.slots,
+        block: a.block,
+        ids: &mut ids,
+        weights: &mut weights,
+    })?;
+    Ok((ids, weights))
+}
+
+/// `routed_experts`: `sparse_experts` over routes a router outside the operator chose
+/// (`[tokens, top]` slots and weights, as `topk_softmax` writes them), each step computed as
+/// `sparse_experts` computes it from its own router's routes: on a tiled step the shared expert
+/// started beside the sort of the routes on the rank, the routed tile products and the combine
+/// that adds the shared expert ([`tiles_combine_shared`]); otherwise [`chosen_shared`].
+///
+/// The routes are read as data: the sort and the per-route products bound every slot by the
+/// held slots, so routes of any value, such as those of a router a rehearsal skips, address
+/// nothing outside the step's tensors.
+struct RoutedExpertsKernel;
+
+impl Kernel<RoutedExperts> for RoutedExpertsKernel {
+    fn launch(&self, a: RoutedExpertsArgs<'_>) -> Result<()> {
+        let block = Block {
+            hidden: a.hidden,
+            up_gate: a.up_gate,
+            down: a.down,
+            shared_gate: a.shared_gate,
+            shared_up: a.shared_up,
+            router_gate: a.router_gate,
+            shared_down: a.shared_down,
+            live: a.live,
+            experts: a.experts,
+            first: a.first,
+            activation: a.activation,
+        };
+        let (tokens, held, width, hidden, shared_k) = extents("routed_experts", &block, a.out)?;
+        let top = a.ids.width();
+        if a.ids.shape() != [tokens, top]
+            || a.weights.shape() != [tokens, top]
+            || a.ids.dtype() != DType::U32
+            || a.weights.dtype() != DType::F32
         {
             return Err(Error::new(format!(
-                "sparse_experts shape mismatch: hidden={:?} up_gate={:?} down={:?} shared_gate={:?} shared_up={:?} shared_down={:?} out={:?}",
-                a.hidden.shape(),
-                a.up_gate.shape(),
-                a.down.shape(),
-                a.shared_gate.shape(),
-                a.shared_up.shape(),
-                a.shared_down.shape(),
-                a.out.shape(),
+                "routed_experts' routes are [{tokens}, top] U32 ids and F32 weights, not {:?} {} \
+                 and {:?} {}",
+                a.ids.shape(),
+                a.ids.dtype().name(),
+                a.weights.shape(),
+                a.weights.dtype().name(),
             )));
-        }
-        if a.activation != activation::SILU {
-            return Err(Error::new(
-                "sparse_experts' BF16 products gate with silu (SwiGLU) alone",
-            ));
         }
         if tokens == 0 || top == 0 {
             return Ok(());
         }
 
-        match tactic(tokens, top, held, (width, hidden)) {
-            Tactic::Routes => {
-                let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
-                let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
-                Router.launch(TopkSoftmaxArgs {
-                    scores: a.scores,
-                    top,
-                    renormalize: a.renormalize,
-                    slots: a.slots,
-                    block: a.block,
-                    ids: &mut ids,
-                    weights: &mut weights,
-                })?;
-
-                let down_shared_smem = ((top * width + shared_k) * 2 + top * 8 + 4 + 15) & !15;
-                if shared_k.is_multiple_of(8) && down_shared_smem <= ROUTES_SHARED {
-                    return routes_shared(
-                        a,
-                        (&ids, &weights),
-                        (tokens, top, held),
-                        (width, hidden, shared_k),
-                        down_shared_smem,
-                    );
-                }
-                Experts.launch(FusedMoeArgs {
-                    hidden: a.hidden,
-                    up_gate: a.up_gate,
-                    down: a.down,
-                    ids: &ids,
-                    weights: &weights,
-                    live: a.live,
-                    experts: a.experts,
-                    first: a.first,
-                    activation: a.activation,
-                    out: a.out,
-                })?;
-                SharedExpert.launch(SharedExpertAddArgs {
-                    gate: a.shared_gate,
-                    up: a.shared_up,
-                    router_gate: a.router_gate,
-                    weight: a.shared_down,
-                    target: a.out,
-                })
-            }
-            Tactic::Tiles { tile, cluster } => {
-                // Fuse `moeUnpermute` into the Tensor-Core `shared_expert` epilogue using shared-
-                // memory staging and 128-bit coalesced `uint4` loads/stores so the shared-expert
-                // MMA overlaps `Gemm2` (`down`) via Blackwell PDL across all tiled batch sizes.
-                if top <= 16
-                    && tokens > 8
-                    && shared_k.is_multiple_of(16)
-                    && hidden.is_multiple_of(8)
-                    && a.shared_gate.dtype() == DType::Bf16
-                    && a.shared_up.dtype() == DType::Bf16
-                    && a.router_gate.dtype() == DType::Bf16
-                    && a.shared_down.dtype() == DType::Bf16
-                    && a.out.dtype() == DType::Bf16
-                {
-                    return tiles_combine_shared(
-                        a,
-                        (tokens, top, held),
-                        (width, hidden, shared_k),
-                        (tile, cluster),
-                    );
-                }
-
-                let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
-                let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
-                Router.launch(TopkSoftmaxArgs {
-                    scores: a.scores,
-                    top,
-                    renormalize: a.renormalize,
-                    slots: a.slots,
-                    block: a.block,
-                    ids: &mut ids,
-                    weights: &mut weights,
-                })?;
-
-                Experts.launch(FusedMoeArgs {
-                    hidden: a.hidden,
-                    up_gate: a.up_gate,
-                    down: a.down,
-                    ids: &ids,
-                    weights: &weights,
-                    live: a.live,
-                    experts: a.experts,
-                    first: a.first,
-                    activation: a.activation,
-                    out: a.out,
-                })?;
-                SharedExpert.launch(SharedExpertAddArgs {
-                    gate: a.shared_gate,
-                    up: a.shared_up,
-                    router_gate: a.router_gate,
-                    weight: a.shared_down,
-                    target: a.out,
-                })
-            }
+        if let Tactic::Tiles { tile, cluster } = tactic(tokens, top, held, (width, hidden))
+            && combines_shared(&block, a.out, (tokens, top), (hidden, shared_k))
+        {
+            let (ids, weights, live) = (a.ids, a.weights, a.live);
+            let route = || -> Result<(&Tensor, Sorted)> {
+                let sorted = sort(ids, weights, live, (a.experts, a.first, held), tile)?;
+                Ok((weights, sorted))
+            };
+            return tiles_combine_shared(
+                &block,
+                a.out,
+                route,
+                (tokens, top, held),
+                (width, hidden, shared_k),
+                (tile, cluster),
+            );
         }
+        chosen_shared(
+            &block,
+            a.out,
+            (a.ids, a.weights),
+            (tokens, top, held),
+            (width, hidden, shared_k),
+        )
     }
 }
 
@@ -1038,7 +1198,7 @@ impl Kernel<SparseExperts> for SparseExpertsKernel {
 /// `(weights, sorted)` in one PDL cluster launch without materializing an intermediate `ids`
 /// tensor in HBM.
 fn topk_sort_bf16(
-    a: &SparseExpertsArgs<'_>,
+    a: &Scores<'_>,
     (tokens, top, held): (usize, usize, usize),
     tile: usize,
 ) -> Result<(Tensor, Sorted)> {
@@ -1093,18 +1253,20 @@ fn topk_sort_bf16(
     Ok((weights, sorted))
 }
 
-/// Routed BF16 tile products (`topk_sort`/`topk+sort -> gate_up -> down`) combined with the
-/// sigmoid-gated shared expert.
+/// Routed BF16 tile products over a step's routes sorted by `route` (their weights and
+/// [`Sorted`] maps), combined with the sigmoid-gated shared expert.
 ///
 /// A decode or verification step (`tokens <= 512`) starts the shared expert's Tensor-Core product
-/// beside the forward (`compute::start`) before the routing sort, so it runs on the SMs the sort
-/// leaves idle, waits for it between the two routed products (`gate_up` and `down` cannot share
-/// an SM, so the shared expert is done by then, and waiting there leaves `down` the direct PDL
-/// predecessor of the combine), and adds it in a zero-smem, 1-token-per-CTA coalesced `uint4`
-/// PDL combine. A larger prefill (`tokens > 512`) adds it in the fused
+/// beside the forward (`compute::start`) before `route` sorts the routes, so it runs on the SMs
+/// the sort leaves idle, waits for it between the two routed products (`gate_up` and `down`
+/// cannot share an SM, so the shared expert is done by then, and waiting there leaves `down` the
+/// direct PDL predecessor of the combine), and adds it in a zero-smem, 1-token-per-CTA coalesced
+/// `uint4` PDL combine. A larger prefill (`tokens > 512`) adds it in the fused
 /// `combine_shared_expert_large_bf16` kernel.
-fn tiles_combine_shared(
-    a: SparseExpertsArgs<'_>,
+fn tiles_combine_shared<W: Borrow<Tensor>>(
+    b: &Block<'_>,
+    out: &mut Tensor,
+    route: impl FnOnce() -> Result<(W, Sorted)>,
     (tokens, top, held): (usize, usize, usize),
     (width, hidden, shared_k): (usize, usize, usize),
     (tile, (cluster_rows, cluster_columns)): (usize, (usize, usize)),
@@ -1124,47 +1286,25 @@ fn tiles_combine_shared(
                 &module,
                 Grid::new([hidden.div_ceil(tile_rows), tokens.div_ceil(tile_rows), 1]),
                 vec![
-                    Arg::Read(a.shared_gate),
-                    Arg::Read(a.shared_up),
-                    Arg::Read(a.router_gate),
-                    Arg::Read(a.shared_down),
+                    Arg::Read(b.shared_gate),
+                    Arg::Read(b.shared_up),
+                    Arg::Read(b.router_gate),
+                    Arg::Read(b.shared_down),
                     Arg::Write(buf),
                     Arg::from(tokens),
                     Arg::from(shared_k),
                     Arg::from(hidden),
-                    Arg::from(row_stride(a.shared_gate)),
-                    Arg::from(row_stride(a.shared_up)),
-                    Arg::from(row_stride(a.router_gate)),
+                    Arg::from(row_stride(b.shared_gate)),
+                    Arg::from(row_stride(b.shared_up)),
+                    Arg::from(row_stride(b.router_gate)),
                 ],
             )?)
         }
         None => None,
     };
 
-    let (weights, sorted) = if tokens <= 256
-        && top == 8
-        && a.experts == 256
-        && held <= 256
-        && a.renormalize
-        && a.scores.dtype() == DType::Bf16
-    {
-        topk_sort_bf16(&a, (tokens, top, held), tile)?
-    } else {
-        let mut ids = Tensor::temporary(&[tokens, top], DType::U32);
-        let mut weights = Tensor::temporary(&[tokens, top], DType::F32);
-        Router.launch(TopkSoftmaxArgs {
-            scores: a.scores,
-            top,
-            renormalize: a.renormalize,
-            slots: a.slots,
-            block: a.block,
-            ids: &mut ids,
-            weights: &mut weights,
-        })?;
-        let sorted = sort(&ids, &weights, a.live, (a.experts, a.first, held), tile)?;
-        drop(ids);
-        (weights, sorted)
-    };
+    let (weights, sorted) = route()?;
+    let weights = weights.borrow();
     let Sorted {
         rows,
         tile_to_expert,
@@ -1175,7 +1315,6 @@ fn tiles_combine_shared(
         padded,
         working,
     } = sorted;
-
     let constants = |rows_of: usize| -> [Constant; 6] {
         [
             ("hidden", Value::from(hidden)),
@@ -1198,8 +1337,8 @@ fn tiles_combine_shared(
         &gate_up,
         Grid::linear(1),
         &mut [
-            Arg::Read(a.hidden),
-            Arg::Read(a.up_gate),
+            Arg::Read(b.hidden),
+            Arg::Read(b.up_gate),
             Arg::Read(&tile_to_expert),
             Arg::Read(&tile_to_limit),
             Arg::Read(&permuted_to_token),
@@ -1241,7 +1380,7 @@ fn tiles_combine_shared(
         Grid::linear(1),
         &mut [
             Arg::Read(&gated),
-            Arg::Read(a.down),
+            Arg::Read(b.down),
             Arg::Read(&tile_to_expert),
             Arg::Read(&tile_to_limit),
             Arg::Read(&permuted_to_expanded),
@@ -1280,9 +1419,9 @@ fn tiles_combine_shared(
             &mut [
                 Arg::Read(&products),
                 Arg::Read(&expanded_to_permuted),
-                Arg::Read(&weights),
+                Arg::Read(weights),
                 Arg::Read(buf),
-                Arg::Write(a.out),
+                Arg::Write(out),
                 Arg::from(tokens),
                 Arg::from(hidden),
                 Arg::from(top),
@@ -1314,28 +1453,29 @@ fn tiles_combine_shared(
         &module,
         grid,
         &mut [
-            Arg::Read(a.shared_gate),
-            Arg::Read(a.shared_up),
-            Arg::Read(a.router_gate),
-            Arg::Read(a.shared_down),
+            Arg::Read(b.shared_gate),
+            Arg::Read(b.shared_up),
+            Arg::Read(b.router_gate),
+            Arg::Read(b.shared_down),
             Arg::Read(&products),
             Arg::Read(&expanded_to_permuted),
-            Arg::Read(&weights),
-            Arg::Write(a.out),
+            Arg::Read(weights),
+            Arg::Write(out),
             Arg::from(tokens),
             Arg::from(shared_k),
             Arg::from(hidden),
             Arg::from(top),
-            Arg::from(row_stride(a.shared_gate)),
-            Arg::from(row_stride(a.shared_up)),
-            Arg::from(row_stride(a.router_gate)),
+            Arg::from(row_stride(b.shared_gate)),
+            Arg::from(row_stride(b.shared_up)),
+            Arg::from(row_stride(b.router_gate)),
         ],
     )
 }
 
 /// Per-route BF16 routed products with the shared expert fused into the down-projection epilogue.
 fn routes_shared(
-    a: SparseExpertsArgs<'_>,
+    b: &Block<'_>,
+    out: &mut Tensor,
     (ids, weights): (&Tensor, &Tensor),
     (tokens, top, held): (usize, usize, usize),
     (width, hidden, shared_k): (usize, usize, usize),
@@ -1361,15 +1501,15 @@ fn routes_shared(
         &up_gate,
         Grid::new([width.div_ceil(8), tokens * top, 1]),
         &mut [
-            Arg::Read(a.hidden),
-            Arg::Read(a.up_gate),
+            Arg::Read(b.hidden),
+            Arg::Read(b.up_gate),
             Arg::Read(ids),
             Arg::Write(&mut gated),
             Arg::from(tokens),
             Arg::from(top),
             Arg::from(hidden),
             Arg::from(width),
-            Arg::from(a.first),
+            Arg::from(b.first),
             Arg::from(held),
         ],
     )?;
@@ -1378,24 +1518,24 @@ fn routes_shared(
         Grid::new([hidden.div_ceil(16), tokens, 1]),
         &mut [
             Arg::Read(&gated),
-            Arg::Read(a.down),
+            Arg::Read(b.down),
             Arg::Read(ids),
             Arg::Read(weights),
-            Arg::Read(a.shared_gate),
-            Arg::Read(a.shared_up),
-            Arg::Read(a.router_gate),
-            Arg::Read(a.shared_down),
-            Arg::Write(a.out),
+            Arg::Read(b.shared_gate),
+            Arg::Read(b.shared_up),
+            Arg::Read(b.router_gate),
+            Arg::Read(b.shared_down),
+            Arg::Write(out),
             Arg::from(tokens),
             Arg::from(top),
             Arg::from(hidden),
             Arg::from(width),
             Arg::from(shared_k),
-            Arg::from(a.first),
+            Arg::from(b.first),
             Arg::from(held),
-            Arg::from(row_stride(a.shared_gate)),
-            Arg::from(row_stride(a.shared_up)),
-            Arg::from(row_stride(a.router_gate)),
+            Arg::from(row_stride(b.shared_gate)),
+            Arg::from(row_stride(b.shared_up)),
+            Arg::from(row_stride(b.router_gate)),
         ],
     )
 }
@@ -1490,6 +1630,7 @@ pub(crate) fn register() {
     register::kernel::<FusedMoe>("bf16", Experts);
     register::kernel::<FusedMoe>("f16", Experts);
     register::kernel::<SparseExperts>("bf16", SparseExpertsKernel);
+    register::kernel::<RoutedExperts>("bf16", RoutedExpertsKernel);
     register::kernel::<SigmoidGatedAdd>("", GatedAdd);
     register::kernel::<SharedExpertAdd>("", SharedExpert);
     register::kernel::<ActLinear>("", BuiltinActLinear);

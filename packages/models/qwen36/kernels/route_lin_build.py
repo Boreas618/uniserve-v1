@@ -57,6 +57,11 @@ KERNELS = {
             "lstate": "*u8",
             "tokens": "i32",
             "eps": "fp32",
+            "map": "*i32",
+            "live": "*i32",
+            "load": "*u64",
+            "weights": "*fp32",
+            "ids": "*i32",
         },
     ),
 }
