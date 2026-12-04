@@ -938,3 +938,71 @@ fn a_quota_states_the_room_of_the_other_hosts_stagings() {
         assert_eq!(quota.usage(), 600);
     }
 }
+
+/// Every quota of a GPU states the room of the Transfer Server's CUDA context there at the
+/// bytes the host's calibration states, whether or not a Transfer Server is connected: from the
+/// server's start, and while the Transfer Server it runs ends and its successor starts, so no
+/// division of the GPU in that window takes the room the successor's context needs.
+#[test]
+fn a_gpus_quota_keeps_the_transfer_context_room_while_the_transfer_server_restarts() {
+    const CONTEXT: u64 = 300;
+
+    // The stand-in Transfer Server reports no context of its own: the figure is the host's
+    // calibration's, which the server launches every Transfer Server with.
+    let mut calibration = crate::transfer::calibration(crate::transfer::Paths::HOST);
+    calibration.gpus.push(::storage::protocol::ContextBytes {
+        gpu: GPU,
+        bytes: CONTEXT,
+    });
+    let settings = ::storage::ServerSettings::default();
+    let children = storage_server::Children {
+        program: crate::server::stand_in_program(),
+        node: crate::server::NODE.to_owned(),
+        connector: None,
+        transfer: storage_server::transfer::Options::of(
+            &settings,
+            crate::server::NODE,
+            calibration,
+        ),
+    };
+    let server = Running::with_children(Some(children));
+
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    worker
+        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+        .unwrap();
+    assert_eq!(quota_of(&mut head).transfer_context, CONTEXT);
+
+    // The Transfer Server ends; the server starts its successor. Every read of the quota
+    // until the successor reported its links states the context's room.
+    let first = crate::transfer::transfer_pid(&server.socket, None);
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(first).unwrap(),
+        rustix::process::Signal::KILL,
+    )
+    .unwrap();
+    let mut operator = Client::connect(&server.socket, Role::Operator).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        assert_eq!(quota_of(&mut head).transfer_context, CONTEXT);
+        let restarted = operator
+            .list()
+            .unwrap()
+            .transfer
+            .is_some_and(|transfer| transfer.pid != first && !transfer.links.is_empty());
+        if restarted {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no successor Transfer Server reported its links"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(quota_of(&mut head).transfer_context, CONTEXT);
+}

@@ -178,6 +178,14 @@ pub(super) struct Transfers {
     task_ns: Option<u64>,
     /// Whether the connected Transfer Server's task cost was timed, or is being timed.
     timed: bool,
+    /// The device storage the Transfer Server's CUDA context takes on each GPU of the host, as
+    /// the host's calibration states it: what every quota of a GPU keeps room for while no
+    /// Transfer Server holds the context there (`Quota::transfer_context`). A figure of the
+    /// host, not of one Transfer Server process: it is known from the calibration the
+    /// supervisor launches each Transfer Server with, before the first connects, and stays
+    /// through a Transfer Server's end and restart and through the server's exec, so no
+    /// storage takes the context's room while the next Transfer Server starts. A Transfer
+    /// Server's report ([`Request::Measured`]) restates it.
     contexts: Vec<ContextBytes>,
     /// Whether the connected Transfer Server has reported its initial [`Request::Measured`].
     measured: bool,
@@ -239,6 +247,12 @@ struct Total {
 
 impl Transfers {
     pub(super) fn new(process: Process) -> Self {
+        // The host's context figures, from the calibration every Transfer Server of this
+        // supervisor is launched with; none for a server that launches no Transfer Server,
+        // whose connecting one reports its own.
+        let contexts = process
+            .calibration()
+            .map_or_else(Vec::new, |calibration| calibration.gpus.clone());
         Self {
             process,
             client: None,
@@ -252,7 +266,7 @@ impl Transfers {
             reads: Vec::new(),
             task_ns: None,
             timed: false,
-            contexts: Vec::new(),
+            contexts,
             measured: false,
             pending_pool_transfers: Vec::new(),
             exposures: Exposures::new(),
@@ -1543,7 +1557,8 @@ impl Server {
         self.transfers.reads.clear();
         self.transfers.task_ns = None;
         self.transfers.timed = false;
-        self.transfers.contexts.clear();
+        // The context figures stay: they are the host's, and its next Transfer Server takes
+        // the same context on each GPU, whose room the quotas keep meanwhile.
         self.transfers.measured = false;
         self.transfers.sessions.clear();
         // The process may still copy until it has exited: it is ended, and its tasks end
@@ -1782,9 +1797,9 @@ impl Server {
         }
     }
 
-    /// The device storage the connected Transfer Server's CUDA context takes
-    /// on each GPU while it holds one, as it measured it; it reserves the
-    /// context itself while it holds it.
+    /// The device storage the Transfer Server's CUDA context takes on each GPU of the host while
+    /// one holds it, as the host's calibration states it, whether or not a Transfer Server is
+    /// connected now ([`Transfers::contexts`]); it reserves the context itself while it holds it.
     pub(super) fn transfer_contexts(&self) -> Vec<([u8; 16], u64)> {
         self.transfers
             .contexts
