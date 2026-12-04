@@ -332,6 +332,23 @@ impl Leader {
         }
     }
 
+    /// Holds every replica's engine launches in this image once a rollback is decided
+    /// ([`Replica::hold_launches`]): the previous image the rollback executes again starts any
+    /// engine lost from now on, from its own image and environment.
+    pub(crate) fn hold_launches(&self) {
+        for replica in self.replicas() {
+            replica.hold_launches();
+        }
+    }
+
+    /// Releases the launches [`Self::hold_launches`] held when the rollback's exec did not
+    /// replace this image, and starts here the engines lost meanwhile.
+    pub(crate) fn release_launches(&self) {
+        for replica in self.replicas() {
+            replica.release_launches();
+        }
+    }
+
     /// Quiesces updates and replica recovery for an exec handoff.
     pub(crate) async fn quiesce(&self) -> Quiescence<'_> {
         self.replicas.quiesce().await

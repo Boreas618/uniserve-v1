@@ -816,6 +816,7 @@ fn hand_controls(
             asleep: replica.asleep,
             sleep_paused: replica.sleep_paused,
             unavailable: replica.unavailable.clone(),
+            relaunch: replica.relaunch,
         };
         let taken = match replica.client.as_ref() {
             Some(client) => {

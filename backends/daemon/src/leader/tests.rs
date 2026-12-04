@@ -464,3 +464,89 @@ async fn a_part_share_sends_its_share_of_new_requests_to_the_target_replicas() {
     assert_eq!(replica, 1);
     engine.shutdown().await.expect("shutdown replicas");
 }
+
+/// Polls `done` every few milliseconds until it holds, failing the test after ten seconds.
+async fn until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what} did not happen"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Once a rollback is decided, an engine lost from then on is started by no engine of this
+/// image: its end is proven, the replica's requests wait, and the exec hands the replica over
+/// with no engine and its relaunch stated. When the exec does not replace this image, which
+/// serves on, releasing its launches starts the engine here.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_engine_lost_after_a_rollback_was_decided_starts_only_in_the_image_that_serves_on() {
+    use crate::engine::client::{EngineClient, EngineProcess};
+    use crate::engine::control::EngineControl;
+
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let (daemon, link) = std::os::unix::net::UnixStream::pair().unwrap();
+    let reader = service::Connection::new(daemon).unwrap();
+    let writer = reader.writer().unwrap();
+    let client = EngineClient::new(
+        reader,
+        writer,
+        1,
+        crate::test_support::engine_info(),
+        EngineState::Serving,
+        Box::new(|_| {}),
+        EngineProcess {
+            engine: 7,
+            processes: supervision.processes.clone(),
+            control: None,
+        },
+    )
+    .unwrap();
+    let engine = leader_over("rollback-model".into(), vec![Arc::new(client)]);
+    let replica = Arc::clone(&engine.replicas()[0]);
+    let config = engine.serving_config();
+    let directory = tempfile::tempdir().unwrap();
+    replica.set_control(Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            supervision.endpoint.to_string(),
+            crate::config::leader_host(&config),
+            crate::test_support::unique_deployment(),
+        )
+        .unwrap(),
+    ));
+    replica.set_served(proto::config::EngineArgs::new(
+        crate::config::engine_config(&config).unwrap(),
+    ));
+
+    engine.hold_launches();
+    drop(link);
+    until(
+        "the lost engine's relaunch handed to the next image",
+        || {
+            replica
+                .engine_handoff()
+                .is_ok_and(|handoff| handoff.relaunch)
+        },
+    )
+    .await;
+    let handoff = replica.engine_handoff().unwrap();
+    assert_eq!(handoff.engine, 0, "the exec hands over no engine");
+    assert!(
+        supervision.spawns().is_empty(),
+        "this image started an engine after the rollback was decided: {:?}",
+        supervision.spawns()
+    );
+
+    engine.release_launches();
+    until("the engine's start in the image that serves on", || {
+        !supervision.spawns().is_empty()
+    })
+    .await;
+    assert!(
+        !replica.engine_handoff().unwrap().relaunch,
+        "the relaunch was taken here"
+    );
+}

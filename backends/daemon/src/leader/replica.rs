@@ -112,6 +112,9 @@ pub(crate) struct EngineHandoff {
     pub(crate) sleep_paused: bool,
     /// The configurations a rollback marked unavailable.
     pub(crate) unavailable: Vec<proto::admin::Unavailable>,
+    /// The replica's engine was lost, its end proven, after a rollback was decided: the image
+    /// the rollback executes again starts it ([`Replica::relaunch_lost`]).
+    pub(crate) relaunch: bool,
 }
 
 /// What one replica serves, of which the deployment's status is made.
@@ -198,6 +201,14 @@ pub(crate) struct Replica {
     standby_starting: tokio::sync::Mutex<()>,
     /// Whether an epoch update owns this replica's engines.
     following: AtomicBool,
+    /// Set once a rollback of this daemon's image is decided: this image starts no engine for
+    /// the replica, neither a relaunch nor a standby, since an engine runs from the image and
+    /// environment of the daemon that starts it and the rollback hands every engine to the
+    /// previous image ([`Self::hold_launches`]).
+    launches_held: AtomicBool,
+    /// The engine was lost, its end proven, while launches were held: the image the rollback
+    /// executes again starts it, or this one once its launches are released.
+    relaunch: AtomicBool,
 }
 
 /// How long a replica's engine may take a program: building the target's modules compiles them.
@@ -302,6 +313,8 @@ impl Replica {
             domain: std::sync::Mutex::new(None),
             standby_starting: tokio::sync::Mutex::new(()),
             following: AtomicBool::new(false),
+            launches_held: AtomicBool::new(false),
+            relaunch: AtomicBool::new(false),
         });
         match client {
             Some(client) => hold.set_target(HoldTarget::Engine(client)),
@@ -886,6 +899,10 @@ impl Replica {
         if !wanted {
             return Ok(());
         }
+        if self.launches_held.load(Ordering::SeqCst) {
+            debug!("no standby: a rollback holds this image's launches");
+            return Ok(());
+        }
         debug!(model = %self.model_name, "keeping the replica's standby");
         let Some(control) = self.control.get().cloned() else {
             debug!("no standby: the replica has no engine control");
@@ -1355,7 +1372,65 @@ impl Replica {
                 .upgrade()
                 .map(|updater| updater.unavailable_marks())
                 .unwrap_or_default(),
+            relaunch: self.relaunch.load(Ordering::SeqCst),
         })
+    }
+
+    /// Holds this image's engine launches for the replica once a rollback is decided: an engine
+    /// lost from now on is left, its end proven, for the image the rollback executes again,
+    /// which starts it from its own image and environment, and no standby starts.
+    pub(crate) fn hold_launches(&self) {
+        self.launches_held.store(true, Ordering::SeqCst);
+    }
+
+    /// Releases the launches [`Self::hold_launches`] held, when the rollback's exec did not
+    /// replace this image: an engine lost meanwhile starts here, since this image serves on.
+    pub(crate) fn release_launches(self: &Arc<Self>) {
+        self.launches_held.store(false, Ordering::SeqCst);
+        if self.relaunch.swap(false, Ordering::SeqCst) {
+            self.relaunch_lost();
+        }
+    }
+
+    /// Starts the engine of a replica whose engine was lost, its end proven, after a rollback
+    /// was decided ([`EngineHandoff::relaunch`]), and watches it as any serving engine. Requests
+    /// wait in the hold meanwhile; a launch that fails closes the hold with why, as a relaunch
+    /// of a lost engine does.
+    pub(crate) fn relaunch_lost(self: &Arc<Self>) {
+        self.hold.set_target(HoldTarget::Holding);
+        let replica = Arc::clone(self);
+        tokio::spawn(async move {
+            let _replacing = replica.replacing.lock().await;
+            tracing::info!("the engine lost after the rollback was decided starts again");
+            match replica.recover(None).await {
+                Ok(_) => replica.monitor(),
+                Err(error) => {
+                    let reason = format!(
+                        "the engine lost after the rollback was decided did not start again: \
+                         {error:#}"
+                    );
+                    tracing::error!(%reason, "no engine serves requests");
+                    replica.hold.set_target(HoldTarget::Closed(reason));
+                }
+            }
+        });
+    }
+
+    /// Leaves the replica's lost engine, whose end is proven, to the image a decided rollback
+    /// executes again, when this image's launches are held: the hold keeps requests waiting
+    /// and the exec hands the replica over with no engine and its relaunch stated. Returns
+    /// whether it did.
+    fn defer_relaunch(&self, reason: &str) -> bool {
+        if !self.launches_held.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.relaunch.store(true, Ordering::SeqCst);
+        self.hold.set_target(HoldTarget::Holding);
+        tracing::warn!(
+            %reason,
+            "the engine was lost after the rollback was decided; the previous image starts it"
+        );
+        true
     }
 
     /// Takes over the pause and sleep state of the previous image's replica.
@@ -1538,6 +1613,9 @@ impl Replica {
                 self.hold.set_target(HoldTarget::Closed(reason));
                 return;
             }
+            if self.defer_relaunch(&reason) {
+                return;
+            }
             // The failure domain's rules decide the replacement of an epoch that serves; an epoch
             // being prepared or on trial keeps no standby, and starts again at fresh numbers.
             let relaunches = if self.serves_serving_epoch() {
@@ -1554,6 +1632,24 @@ impl Replica {
             };
             tracing::error!(%reason, "the engine was lost; starting another");
             match self.recover(relaunches).await {
+                Ok(relaunched) if self.launches_held.load(Ordering::SeqCst) => {
+                    // The rollback was decided while this engine started: it runs from this
+                    // image's environment, so it ends, its end proven, and the previous image
+                    // starts the replica's engine instead.
+                    let ended = relaunched.terminate().await;
+                    drop(relaunched);
+                    if let Err(unproven) = ended {
+                        let reason = format!(
+                            "the engine relaunched as the rollback was decided did not end \
+                             provably, so nothing replaces it: {unproven}"
+                        );
+                        tracing::error!(%reason, "no engine serves requests");
+                        self.hold.set_target(HoldTarget::Closed(reason));
+                        return;
+                    }
+                    self.defer_relaunch(&reason);
+                    return;
+                }
                 Ok(relaunched) => {
                     client = Arc::downgrade(&relaunched);
                 }

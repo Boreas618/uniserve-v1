@@ -502,6 +502,7 @@ fn a_handoff_with_configuration_this_image_lacks_reads_as_what_it_hands_over() {
         asleep: true,
         sleep_paused: false,
         unavailable: Vec::new(),
+        relaunch: false,
     };
     let mut written: refusal::Raw =
         service::msgpack::decode(&service::msgpack::encode(&replica).unwrap()).unwrap();
@@ -556,6 +557,7 @@ async fn a_launch_after_an_exec_with_no_engine_takes_no_handed_over_number() {
         asleep: false,
         sleep_paused: false,
         unavailable: Vec::new(),
+        relaunch: false,
     };
 
     let adopted = adopt_replicas(
@@ -569,6 +571,78 @@ async fn a_launch_after_an_exec_with_no_engine_takes_no_handed_over_number() {
 
     assert_eq!(adopted.len(), 1);
     assert_eq!(control.launch_number(), 6);
+}
+
+/// A replica handed over with no engine and its relaunch stated (its engine was lost, its end
+/// proven, after the previous image decided a rollback) starts its engine once this image
+/// serves, at the launch number the handoff states next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replica_whose_engine_was_lost_after_a_rollback_starts_in_the_image_that_serves() {
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let directory = tempfile::tempdir().unwrap();
+    let config = Config {
+        model: Some("m".to_owned()),
+        ..Config::default()
+    };
+    let control = Arc::new(
+        EngineControl::new(
+            &directory.path().join("requests.sock"),
+            supervision.endpoint.to_string(),
+            crate::config::leader_host(&config),
+            crate::test_support::unique_deployment(),
+        )
+        .unwrap(),
+    );
+    let served = proto::config::EngineArgs::new(crate::config::engine_config(&config).unwrap());
+    let replica = ReplicaHandoff {
+        control: None,
+        peer_controls: Vec::new(),
+        engine: 0,
+        next_engine: 6,
+        processes: Vec::new(),
+        served,
+        config: "model = \"m\"\n".to_owned(),
+        paused: false,
+        asleep: false,
+        sleep_paused: false,
+        unavailable: Vec::new(),
+        relaunch: true,
+    };
+    let recorder = crate::test_support::recorder();
+    let adopted = adopt_replicas(
+        &control,
+        vec![(replica, crate::engine::control::WorldControls::default())],
+        &config,
+        &recorder,
+    )
+    .await
+    .unwrap();
+    let (updates, epochs) = crate::test_support::test_updater_with_epochs();
+
+    let _leader = build_adopted_leader(
+        &config,
+        &control,
+        adopted,
+        &std::collections::BTreeMap::new(),
+        updates,
+        &epochs,
+        &recorder,
+        Vec::new(),
+        std::collections::BTreeMap::new(),
+        false,
+        true,
+    )
+    .unwrap();
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while supervision.spawns().is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no engine started for the replica"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(supervision.spawns(), vec![6]);
 }
 
 /// The handoff a refusal gives back is the previous image's own, field for field, fields this
