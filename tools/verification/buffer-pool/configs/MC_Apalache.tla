@@ -27,6 +27,7 @@ ConstInit ==
     /\ GroupMemory = [g \in {"g1", "g2", "g3"} |-> IF g = "g2" THEN "m2" ELSE "m1"]
     /\ TrialEpochs = {"e2"}
     /\ UnitRegion = [u \in {"u1", "u2"} |-> "kv"]
+    /\ RegionMemory = [r \in {"kv"} \ {"kv"} |-> "m1"]
     /\ UnitChunk = [u \in {"u1", "u2"} |-> u]
     /\ GroupRegion = [g \in {"g1", "g2", "g3"} |-> "kv"]
     /\ InitialUnits = {"u1", "u2", "h1", "s1", "s2", "s3"}

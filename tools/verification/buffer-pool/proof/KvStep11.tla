@@ -196,7 +196,7 @@ LEMMA TakeReplicate_Effect ==
          /\ \/ /\ ~CrossingTaken(r)
                /\ handoff' = Kept(r)
                /\ UNCHANGED <<deferred, dbt>>
-            \/ /\ CrossingTaken(r) /\ Mem(r.to) \in valid[Named(r)]
+            \/ /\ CrossingTaken(r) /\ LiesIn(Named(r), r.to) \in valid[Named(r)]
                /\ UNCHANGED deferred
                /\ \/ /\ Eager
                      /\ handoff' = Kept(r)
@@ -206,7 +206,7 @@ LEMMA TakeReplicate_Effect ==
                   \/ /\ ~Eager
                      /\ handoff' = Kept(r) \cup {Answer(r)}
                      /\ dbt' = dbt
-            \/ /\ CrossingTaken(r) /\ Mem(r.to) \notin valid[Named(r)]
+            \/ /\ CrossingTaken(r) /\ LiesIn(Named(r), r.to) \notin valid[Named(r)]
                /\ deferred' = deferred \cup {ReplicateWait(r)}
                /\ handoff' = Kept(r)
                /\ UNCHANGED dbt
@@ -226,7 +226,7 @@ LEMMA TakeReplicate_Facts ==
          /\ GroupEpoch[r.to] = OwnerEpoch[r.o] /\ r.e = OwnerEpoch[r.o]
          /\ Named(r) \in Units /\ Named(r) \notin free /\ Held(Named(r))
          /\ alloc[Named(r)] = r.o \/ alloc[Named(r)] = "shared"
-         /\ Mem(ogroup[r.o]) \in valid[Named(r)]
+         /\ LiesIn(Named(r), ogroup[r.o]) \in valid[Named(r)]
          /\ alloc[Named(r)] = r.o =>
               /\ table[r.o][r.p].k = "private"
               /\ \A o \in Owners, p \in Positions : table[o][p].u = Named(r) => o = r.o /\ p = r.p
@@ -247,7 +247,7 @@ LEMMA TakeReplicate_Facts ==
   <1>2. /\ Live(r.o) /\ ogroup[r.o] \in Groups /\ OwnerEpoch[r.o] \notin lost
         /\ GroupEpoch[r.to] = OwnerEpoch[r.o] /\ r.e = OwnerEpoch[r.o]
     BY <1>1 DEF CrossingTaken, IndInv, OwnersOk, Live
-  <1>3. /\ Named(r) \in Units /\ Mem(ogroup[r.o]) \in valid[Named(r)]
+  <1>3. /\ Named(r) \in Units /\ LiesIn(Named(r), ogroup[r.o]) \in valid[Named(r)]
         /\ table[r.o][r.p].k = "private" => alloc[Named(r)] = r.o
         /\ table[r.o][r.p].k = "shared" => alloc[Named(r)] = "shared"
         /\ table[r.o][r.p].k \in {"private", "shared"}
@@ -326,7 +326,7 @@ LEMMA TakeReplicate_Refuse ==
 (* at once and the group is handed the entry, read only.                  *)
 LEMMA TakeReplicate_Answer ==
   ASSUME IndInv, NEW r \in requests, TakeReplicate(r), UNCHANGED rare,
-         CrossingTaken(r), Mem(r.to) \in valid[Named(r)], UNCHANGED deferred,
+         CrossingTaken(r), LiesIn(Named(r), r.to) \in valid[Named(r)], UNCHANGED deferred,
          \/ /\ Eager
             /\ handoff' = Kept(r)
             /\ dbt' = IF \E x \in requests' : Names(x, Answer(r))
@@ -499,7 +499,7 @@ LEMMA TakeReplicate_Answer ==
 (* write any more and which no batch in flight writes beyond the stamps.   *)
 LEMMA TakeReplicate_Wait ==
   ASSUME IndInv, NEW r \in requests, TakeReplicate(r), UNCHANGED rare,
-         CrossingTaken(r), Mem(r.to) \notin valid[Named(r)],
+         CrossingTaken(r), LiesIn(Named(r), r.to) \notin valid[Named(r)],
          deferred' = deferred \cup {ReplicateWait(r)}, handoff' = Kept(r), UNCHANGED dbt
   PROVE  IndInv'
   <1> DEFINE u == Named(r)
@@ -733,14 +733,16 @@ Reading(d) == [g |-> d.to, o |-> d.o, p |-> d.p, u |-> Crossed(d), w |-> FALSE]
 LEMMA ReplicateDue_Effect ==
   ASSUME NEW d \in deferred, ReplicateDue(d)
   PROVE  /\ d.kind = "replicate" /\ Reached(d.after)
-         /\ ~\E c \in copies : c.fill /\ c.write = Crossed(d) /\ Mem(c.g) = Mem(d.to)
+         /\ ~\E c \in copies :
+              c.fill /\ c.write = Crossed(d) /\ LiesIn(c.write, c.g) = LiesIn(Crossed(d), d.to)
          /\ ~\E t \in tasks :
-              t.kind = "replicate" /\ Mem(t.to) = Mem(d.to) /\ Crossed(d) \in t.writes
+              /\ t.kind = "replicate" /\ LiesIn(Crossed(d), t.to) = LiesIn(Crossed(d), d.to)
+              /\ Crossed(d) \in t.writes
          /\ deferred' = deferred \ {d}
-         /\ \/ /\ Holding(d) /\ Mem(d.to) \notin valid[Crossed(d)]
+         /\ \/ /\ Holding(d) /\ LiesIn(Crossed(d), d.to) \notin valid[Crossed(d)]
                /\ tasks' = tasks \cup {NewCrossing(d)}
                /\ UNCHANGED <<free, alloc, sharedKey, dbt, handoff>>
-            \/ /\ Holding(d) /\ Mem(d.to) \in valid[Crossed(d)]
+            \/ /\ Holding(d) /\ LiesIn(Crossed(d), d.to) \in valid[Crossed(d)]
                /\ Drop(d.units, table, oslot, cache, hcache, deferred', copies)
                /\ UNCHANGED tasks
                /\ Give(Reading(d))
@@ -764,7 +766,7 @@ LEMMA ReplicateDue_Facts ==
          /\ \A c \in copies : ~c.fill => c.write # Crossed(d)
          /\ \A k \in Keys : cache[k] = Crossed(d) => vis[k].d = MadeBy(OwnerEpoch[d.o])
          /\ \A b \in inflight : \A w \in b.writes : w[2] # Crossed(d)
-         /\ Holding(d) => Mem(ogroup[d.o]) \in valid[Crossed(d)]
+         /\ Holding(d) => LiesIn(Crossed(d), ogroup[d.o]) \in valid[Crossed(d)]
          /\ Live(d.o) => GroupEpoch[d.to] = OwnerEpoch[d.o]
   <1>1. d.kind = "replicate" /\ Reached(d.after)
     BY ReplicateDue_Effect
@@ -793,7 +795,7 @@ LEMMA ReplicateDue_Facts ==
       BY WorkTypes DEF WorkTyped
     <2> QED
       BY <1>1, <2>1, <2>2, NotReached
-  <1>7. Holding(d) => Mem(ogroup[d.o]) \in valid[Crossed(d)]
+  <1>7. Holding(d) => LiesIn(Crossed(d), ogroup[d.o]) \in valid[Crossed(d)]
     BY <1>3, <1>4 DEF Holding, IndInv, Tables
   <1>8. Live(d.o) => GroupEpoch[d.to] = OwnerEpoch[d.o]
     BY <1>3 DEF IndInv, OwnersOk, Live, ReadersOf
@@ -805,7 +807,7 @@ LEMMA ReplicateDue_Facts ==
 (* crossing held.                                                          *)
 LEMMA ReplicateDue_Start ==
   ASSUME IndInv, NEW d \in deferred, ReplicateDue(d), UNCHANGED rare,
-         Holding(d), Mem(d.to) \notin valid[Crossed(d)],
+         Holding(d), LiesIn(Crossed(d), d.to) \notin valid[Crossed(d)],
          tasks' = tasks \cup {NewCrossing(d)}, UNCHANGED <<free, alloc, sharedKey, dbt, handoff>>
   PROVE  IndInv'
   <1> DEFINE t0 == NewCrossing(d)
@@ -814,9 +816,9 @@ LEMMA ReplicateDue_Start ==
     BY UnitTypes, OwnerTypes, WorkTypes
   <1>1. /\ d.kind = "replicate"
         /\ deferred' = deferred \ {d}
-        /\ ~\E c \in copies : c.fill /\ c.write = u /\ Mem(c.g) = Mem(d.to)
+        /\ ~\E c \in copies : c.fill /\ c.write = u /\ LiesIn(c.write, c.g) = LiesIn(u, d.to)
         /\ ~\E t \in tasks :
-             t.kind = "replicate" /\ Mem(t.to) = Mem(d.to) /\ u \in t.writes
+             t.kind = "replicate" /\ LiesIn(u, t.to) = LiesIn(u, d.to) /\ u \in t.writes
         /\ UNCHANGED <<free, ostate, ogroup, oslot, table, cache, hcache, copies, ncopy, valid, vis,
                        trial, member, dbt, launched, inflight, handoff, requests, alloc, sharedKey,
                        remote, lost, bad>>
@@ -828,7 +830,7 @@ LEMMA ReplicateDue_Start ==
         /\ \A c \in copies : ~c.fill => c.write # u
         /\ \A k \in Keys : cache[k] = u => vis[k].d = MadeBy(OwnerEpoch[d.o])
         /\ \A b \in inflight : \A w \in b.writes : w[2] # u
-        /\ Mem(ogroup[d.o]) \in valid[u]
+        /\ LiesIn(u, ogroup[d.o]) \in valid[u]
     BY ReplicateDue_Facts
   <1>3. /\ t0.kind = "replicate" /\ t0.k = NONE /\ t0.h = NONE /\ t0.held
         /\ t0.o = d.o /\ t0.p = d.p /\ t0.to = d.to /\ t0.places = {}
@@ -913,11 +915,12 @@ LEMMA ReplicateDue_Start ==
       <3> QED
         BY <1>1, <1>5, <3>1 DEF CrossWaitOk, ReadersOf, MadeBy
     <2>2. CrossTaskOk(t0)'
-      <3>1. \A x \in tasks' :
-              (x.kind = "replicate" /\ x # t0 /\ Mem(x.to) = Mem(t0.to))
-                  => x.writes \cap t0.writes = {}
+      <3>1. \A x \in tasks' : \A v \in t0.writes :
+              (x.kind = "replicate" /\ x # t0 /\ LiesIn(v, x.to) = LiesIn(v, t0.to))
+                  => v \notin x.writes
         BY <1>1, <1>3
-      <3>2. \A c \in copies : (c.fill /\ c.kind = "load" /\ Mem(c.g) = Mem(t0.to))
+      <3>2. \A c \in copies :
+              (c.fill /\ c.kind = "load" /\ LiesIn(c.write, c.g) = LiesIn(c.write, t0.to))
                                 => c.write \notin t0.writes
         BY <1>1, <1>3
       <3> QED
@@ -927,7 +930,8 @@ LEMMA ReplicateDue_Start ==
         OBVIOUS
       <3>1. CrossTaskOk(t)
         BY CrossingsOkEach DEF IndInv
-      <3>2. (t.kind = "replicate" /\ Mem(t0.to) = Mem(t.to)) => t0.writes \cap t.writes = {}
+      <3>2. t.kind = "replicate" =>
+              \A v \in t.writes : LiesIn(v, t0.to) = LiesIn(v, t.to) => v \notin t0.writes
         BY <1>1, <1>3
       <3> QED
         BY <1>1, <1>3, <1>5, <3>1, <3>2 DEF CrossTaskOk, ReadersOf, Mem
@@ -1011,7 +1015,7 @@ LEMMA ReplicateDue_Drop ==
 (* reading group is handed the entry.                                      *)
 LEMMA ReplicateDue_Answer ==
   ASSUME IndInv, NEW d \in deferred, ReplicateDue(d), UNCHANGED rare,
-         Holding(d), Mem(d.to) \in valid[Crossed(d)],
+         Holding(d), LiesIn(Crossed(d), d.to) \in valid[Crossed(d)],
          Drop(d.units, table, oslot, cache, hcache, deferred', copies), UNCHANGED tasks,
          Give(Reading(d))
   PROVE  IndInv'
@@ -1245,7 +1249,7 @@ LEMMA ReplicateDue_Inv ==
 (* succeeded, and the entry the reading group is handed.                   *)
 Ended(t) == CHOOSE x \in t.units : TRUE
 Back(t) == ostate[t.o] = "live" /\ table[t.o][t.p].u = Ended(t)
-Grown(t) == [valid EXCEPT ![Ended(t)] = @ \cup {Mem(t.to)}]
+Grown(t) == [valid EXCEPT ![Ended(t)] = @ \cup {LiesIn(Ended(t), t.to)}]
 Handed(t) == [g |-> t.to, o |-> t.o, p |-> t.p, u |-> Ended(t), w |-> FALSE]
 
 LEMMA ReplicateEnd_Effect ==
@@ -1266,12 +1270,12 @@ LEMMA ReplicateEnd_Facts ==
          /\ t.o \in Owners /\ t.p \in Positions /\ t.to \in Groups
          /\ ostate[t.o] # "new" /\ t.to \in ReadersOf(t.o) /\ ~Lending(t.o)
          /\ t.units = {Ended(t)} /\ t.writes = {Ended(t)} /\ Ended(t) \in Units
-         /\ Mem(t.to) \notin valid[Ended(t)]
+         /\ LiesIn(Ended(t), t.to) \notin valid[Ended(t)]
          /\ alloc[Ended(t)] = t.o \/ alloc[Ended(t)] = "shared"
          /\ \A x \in tasks :
-              (x.kind = "replicate" /\ x # t /\ Mem(x.to) = Mem(t.to))
+              (x.kind = "replicate" /\ x # t /\ LiesIn(Ended(t), x.to) = LiesIn(Ended(t), t.to))
                   => Ended(t) \notin x.writes
-         /\ \A c \in copies : (c.fill /\ c.kind = "load" /\ Mem(c.g) = Mem(t.to))
+         /\ \A c \in copies : (c.fill /\ c.kind = "load" /\ LiesIn(c.write, c.g) = LiesIn(c.write, t.to))
                                 => c.write # Ended(t)
          /\ Live(t.o) => GroupEpoch[t.to] = OwnerEpoch[t.o] /\ OwnerEpoch[t.o] \notin lost
   <1>1. CrossTaskOk(t) /\ t.held
@@ -1305,12 +1309,12 @@ LEMMA ReplicateEnd_Back ==
   <1>2. /\ t.o \in Owners /\ t.p \in Positions /\ t.to \in Groups
         /\ t.to \in ReadersOf(t.o) /\ ~Lending(t.o) /\ t.h = NONE /\ t.places = {}
         /\ t.units = {u} /\ t.writes = {u} /\ u \in Units
-        /\ Mem(t.to) \notin valid[u]
+        /\ LiesIn(u, t.to) \notin valid[u]
         /\ Live(t.o) /\ table[t.o][t.p].u = u
         /\ GroupEpoch[t.to] = OwnerEpoch[t.o] /\ OwnerEpoch[t.o] \notin lost
         /\ \A x \in tasks :
-             (x.kind = "replicate" /\ x # t /\ Mem(x.to) = Mem(t.to)) => u \notin x.writes
-        /\ \A c \in copies : (c.fill /\ c.kind = "load" /\ Mem(c.g) = Mem(t.to)) => c.write # u
+             (x.kind = "replicate" /\ x # t /\ LiesIn(u, x.to) = LiesIn(u, t.to)) => u \notin x.writes
+        /\ \A c \in copies : (c.fill /\ c.kind = "load" /\ LiesIn(c.write, c.g) = LiesIn(c.write, t.to)) => c.write # u
     BY <1>1, ReplicateEnd_Facts DEF Back, Live
   (* The owner's table holds the block: nothing is reclaimed.             *)
   <1>3. UNCHANGED <<free, alloc, sharedKey>>
@@ -1324,20 +1328,20 @@ LEMMA ReplicateEnd_Back ==
       BY <1>1, <2>2, <2>3 DEF DropWith
   (* Validity grows by the reading group's memory, for the block alone.   *)
   <1>4. /\ \A v \in Units \cup HostUnits : v # u => valid'[v] = valid[v]
-        /\ valid'[u] = valid[u] \cup {Mem(t.to)}
+        /\ valid'[u] = valid[u] \cup {LiesIn(u, t.to)}
         /\ \A v \in Units \cup HostUnits : valid[v] \subseteq valid'[v]
         /\ ValidTyped'
     <2>1. /\ valid \in [Units \cup HostUnits -> SUBSET (Memories \cup HostParts)]
           /\ \A v \in Units : valid[v] \subseteq Memories
           /\ \A v \in HostUnits : valid[v] \subseteq HostParts
       BY <1>0 DEF UnitTyped
-    <2>2. Mem(t.to) \in Memories
-      BY <1>2 DEF Mem, Memories
-    <2>3. valid' = [valid EXCEPT ![u] = valid[u] \cup {Mem(t.to)}]
+    <2>2. LiesIn(u, t.to) \in Memories
+      BY <1>2, LiesInMemory
+    <2>3. valid' = [valid EXCEPT ![u] = valid[u] \cup {LiesIn(u, t.to)}]
       BY <1>1 DEF Grown, Ended
     <2>4. \A v \in Units \cup HostUnits : v # u => valid'[v] = valid[v]
       BY <2>1, <2>3
-    <2>5. valid'[u] = valid[u] \cup {Mem(t.to)}
+    <2>5. valid'[u] = valid[u] \cup {LiesIn(u, t.to)}
       BY <1>2, <2>1, <2>3
     <2>6. u \notin HostUnits
       BY <1>2
@@ -1423,10 +1427,10 @@ LEMMA ReplicateEnd_Back ==
       BY <1>1, CopiesOkEach
     <2>2. CopyOk(c) /\ c.write \in AllUnits
       BY <1>0, CopiesOkEach DEF IndInv, WorkTyped
-    <2>3. (c.fill /\ c.kind = "load") => Mem(c.g) \notin valid'[c.write]
-      <3>1. (c.fill /\ c.kind = "load") => Mem(c.g) \notin valid[c.write] /\ c.write \in Units
+    <2>3. (c.fill /\ c.kind = "load") => LiesIn(c.write, c.g) \notin valid'[c.write]
+      <3>1. (c.fill /\ c.kind = "load") => LiesIn(c.write, c.g) \notin valid[c.write] /\ c.write \in Units
         BY <1>0, <2>2 DEF CopyOk, UnitTyped, WorkTyped, AllUnits
-      <3>2. (c.fill /\ c.kind = "load" /\ c.write = u) => Mem(c.g) # Mem(t.to)
+      <3>2. (c.fill /\ c.kind = "load" /\ c.write = u) => LiesIn(c.write, c.g) # LiesIn(u, t.to)
         BY <1>2
       <3> QED
         BY <1>4, <3>1, <3>2
@@ -1453,10 +1457,10 @@ LEMMA ReplicateEnd_Back ==
         BY <1>1, CrossingsOkEach DEF IndInv
       <3>2. x.kind = "replicate" =>
               /\ x.writes \subseteq Units
-              /\ \A v \in x.writes : Mem(x.to) \notin valid'[v]
-        <4>1. x.kind = "replicate" => x.writes \subseteq Units /\ \A v \in x.writes : Mem(x.to) \notin valid[v]
+              /\ \A v \in x.writes : LiesIn(v, x.to) \notin valid'[v]
+        <4>1. x.kind = "replicate" => x.writes \subseteq Units /\ \A v \in x.writes : LiesIn(v, x.to) \notin valid[v]
           BY <3>1 DEF CrossTaskOk
-        <4>2. (x.kind = "replicate" /\ Mem(x.to) = Mem(t.to)) => u \notin x.writes
+        <4>2. (x.kind = "replicate" /\ LiesIn(u, x.to) = LiesIn(u, t.to)) => u \notin x.writes
           BY <1>2, <3>1
         <4> QED
           BY <1>4, <4>1, <4>2
@@ -1485,7 +1489,7 @@ LEMMA ReplicateEnd_Back ==
                  PROVE  /\ ostate'[q] = "live"
                         /\ \/ ogroup'[q] = x
                            \/ /\ x \in ReadersOf(q)' /\ r \in Positions /\ ~dbt'[x][q][r].w
-                              /\ Mem(x) \in valid'[dbt'[x][q][r].u]
+                              /\ LiesIn(dbt'[x][q][r].u, x) \in valid'[dbt'[x][q][r].u]
                         /\ IF r = SLOT THEN oslot'[q] = dbt'[x][q][r].u
                                        ELSE table'[q][r].u = dbt'[x][q][r].u
                         /\ (r \in Positions /\ dbt'[x][q][r].w) =>
@@ -1499,7 +1503,7 @@ LEMMA ReplicateEnd_Back ==
     <2>1. CASE Eager /\ x = h.g /\ q = h.o /\ r = h.p /\ Unnamed(h)
       <3>1. dbt'[x][q][r] = [u |-> u, w |-> FALSE] /\ x = t.to /\ q = t.o /\ r = t.p
         BY <2>1, <1>5, <1>6
-      <3>2. Mem(t.to) \in valid'[u]
+      <3>2. LiesIn(u, t.to) \in valid'[u]
         BY <1>4
       <3> QED
         BY <1>1, <1>2, <2>0, <3>1, <3>2, SLOT \notin Positions DEF Live
@@ -1509,7 +1513,7 @@ LEMMA ReplicateEnd_Back ==
       <3>2. /\ ostate[q] = "live"
             /\ \/ ogroup[q] = x
                \/ /\ x \in ReadersOf(q) /\ r \in Positions /\ ~dbt[x][q][r].w
-                  /\ Mem(x) \in valid[dbt[x][q][r].u]
+                  /\ LiesIn(dbt[x][q][r].u, x) \in valid[dbt[x][q][r].u]
             /\ IF r = SLOT THEN oslot[q] = dbt[x][q][r].u ELSE table[q][r].u = dbt[x][q][r].u
             /\ (r \in Positions /\ dbt[x][q][r].w) =>
                  /\ table[q][r].k = "private"
@@ -1665,8 +1669,8 @@ LEMMA ReplicateEnd_Away ==
         /\ t.units = {u} /\ t.writes = {u} /\ u \in Units /\ t.h = NONE /\ t.places = {}
         /\ ~Lending(t.o)
         /\ \A x \in tasks :
-             (x.kind = "replicate" /\ x # t /\ Mem(x.to) = Mem(t.to)) => u \notin x.writes
-        /\ \A c \in copies : (c.fill /\ c.kind = "load" /\ Mem(c.g) = Mem(t.to)) => c.write # u
+             (x.kind = "replicate" /\ x # t /\ LiesIn(u, x.to) = LiesIn(u, t.to)) => u \notin x.writes
+        /\ \A c \in copies : (c.fill /\ c.kind = "load" /\ LiesIn(c.write, c.g) = LiesIn(c.write, t.to)) => c.write # u
     BY <1>1, ReplicateEnd_Facts
   <1>3. /\ \A x : Held(x)' = HeldIn(x, table, oslot, cache, hcache, deferred, copies, tasks \ {t})
         /\ G = {x \in t.units : ~Held(x)'}
@@ -1699,21 +1703,21 @@ LEMMA ReplicateEnd_Away ==
   (* Validity grows by the reading group's memory at most, for the block   *)
   (* alone.                                                                *)
   <1>6. /\ \A v \in Units \cup HostUnits : v # u => valid'[v] = valid[v]
-        /\ valid'[u] \subseteq valid[u] \cup {Mem(t.to)}
+        /\ valid'[u] \subseteq valid[u] \cup {LiesIn(u, t.to)}
         /\ \A v \in Units \cup HostUnits : valid[v] \subseteq valid'[v]
         /\ ValidTyped'
     <2>1. /\ valid \in [Units \cup HostUnits -> SUBSET (Memories \cup HostParts)]
           /\ \A v \in Units : valid[v] \subseteq Memories
           /\ \A v \in HostUnits : valid[v] \subseteq HostParts
       BY <1>0 DEF UnitTyped
-    <2>2. Mem(t.to) \in Memories /\ u \notin HostUnits
-      BY <1>2 DEF Mem, Memories
+    <2>2. LiesIn(u, t.to) \in Memories /\ u \notin HostUnits
+      BY <1>2, LiesInMemory
     <2>3. CASE ok
-      <3>1. valid' = [valid EXCEPT ![u] = valid[u] \cup {Mem(t.to)}]
+      <3>1. valid' = [valid EXCEPT ![u] = valid[u] \cup {LiesIn(u, t.to)}]
         BY <1>1, <2>3 DEF Grown, Ended
       <3>2. \A v \in Units \cup HostUnits : v # u => valid'[v] = valid[v]
         BY <2>1, <3>1
-      <3>3. valid'[u] = valid[u] \cup {Mem(t.to)}
+      <3>3. valid'[u] = valid[u] \cup {LiesIn(u, t.to)}
         BY <1>2, <2>1, <3>1
       <3>4. ValidTyped'
         BY <1>2, <2>1, <2>2, <3>1, <3>2, <3>3 DEF ValidTyped
@@ -1795,10 +1799,10 @@ LEMMA ReplicateEnd_Away ==
       BY <1>1, CopiesOkEach
     <2>2. CopyOk(c) /\ c.write \in AllUnits
       BY <1>0, CopiesOkEach DEF IndInv, WorkTyped
-    <2>3. (c.fill /\ c.kind = "load") => Mem(c.g) \notin valid'[c.write]
-      <3>1. (c.fill /\ c.kind = "load") => Mem(c.g) \notin valid[c.write] /\ c.write \in Units
+    <2>3. (c.fill /\ c.kind = "load") => LiesIn(c.write, c.g) \notin valid'[c.write]
+      <3>1. (c.fill /\ c.kind = "load") => LiesIn(c.write, c.g) \notin valid[c.write] /\ c.write \in Units
         BY <1>0, <2>2 DEF CopyOk, UnitTyped, WorkTyped, AllUnits
-      <3>2. (c.fill /\ c.kind = "load" /\ c.write = u) => Mem(c.g) # Mem(t.to)
+      <3>2. (c.fill /\ c.kind = "load" /\ c.write = u) => LiesIn(c.write, c.g) # LiesIn(u, t.to)
         BY <1>2
       <3> QED
         BY <1>6, <3>1, <3>2
@@ -1841,12 +1845,12 @@ LEMMA ReplicateEnd_Away ==
         BY <1>1, CrossingsOkEach DEF IndInv
       <3>2. x.kind = "replicate" =>
               /\ \A v \in x.writes : alloc'[v] = alloc[v]
-              /\ \A v \in x.writes : Mem(x.to) \notin valid'[v]
+              /\ \A v \in x.writes : LiesIn(v, x.to) \notin valid'[v]
         <4>1. x.kind = "replicate" =>
                 /\ x.writes \subseteq x.units /\ x.writes \subseteq Units
-                /\ \A v \in x.writes : Mem(x.to) \notin valid[v]
+                /\ \A v \in x.writes : LiesIn(v, x.to) \notin valid[v]
           BY <3>1 DEF CrossTaskOk
-        <4>2. (x.kind = "replicate" /\ Mem(x.to) = Mem(t.to)) => u \notin x.writes
+        <4>2. (x.kind = "replicate" /\ LiesIn(u, x.to) = LiesIn(u, t.to)) => u \notin x.writes
           BY <1>2, <3>1
         <4> QED
           BY <1>6, <1>7, <4>1, <4>2
@@ -1874,7 +1878,7 @@ LEMMA ReplicateEnd_Away ==
                    PROVE  /\ ostate'[q] = "live"
                           /\ \/ ogroup'[q] = x
                              \/ /\ x \in ReadersOf(q)' /\ r \in Positions /\ ~dbt[x][q][r].w
-                                /\ Mem(x) \in valid'[dbt[x][q][r].u]
+                                /\ LiesIn(dbt[x][q][r].u, x) \in valid'[dbt[x][q][r].u]
                           /\ IF r = SLOT THEN oslot'[q] = dbt[x][q][r].u
                                          ELSE table'[q][r].u = dbt[x][q][r].u
                           /\ (r \in Positions /\ dbt[x][q][r].w) =>
@@ -1886,7 +1890,7 @@ LEMMA ReplicateEnd_Away ==
       <3>1. /\ ostate[q] = "live"
             /\ \/ ogroup[q] = x
                \/ /\ x \in ReadersOf(q) /\ r \in Positions /\ ~dbt[x][q][r].w
-                  /\ Mem(x) \in valid[dbt[x][q][r].u]
+                  /\ LiesIn(dbt[x][q][r].u, x) \in valid[dbt[x][q][r].u]
             /\ IF r = SLOT THEN oslot[q] = dbt[x][q][r].u ELSE table[q][r].u = dbt[x][q][r].u
             /\ (r \in Positions /\ dbt[x][q][r].w) =>
                  /\ table[q][r].k = "private"
@@ -1905,7 +1909,7 @@ LEMMA ReplicateEnd_Away ==
                                /\ ostate'[y.o] = "live"
                                /\ \/ ogroup'[y.o] = y.g
                                   \/ /\ y.g \in ReadersOf(y.o)' /\ y.p \in Positions /\ ~y.w
-                                     /\ Mem(y.g) \in valid'[y.u]
+                                     /\ LiesIn(y.u, y.g) \in valid'[y.u]
                                /\ IF y.p = SLOT THEN oslot'[y.o] = y.u ELSE table'[y.o][y.p].u = y.u
                                /\ (y.p \in Positions /\ y.w) =>
                                     /\ table'[y.o][y.p].k = "private"
@@ -1918,7 +1922,7 @@ LEMMA ReplicateEnd_Away ==
                  /\ ostate[y.o] = "live"
                  /\ \/ ogroup[y.o] = y.g
                     \/ /\ y.g \in ReadersOf(y.o) /\ y.p \in Positions /\ ~y.w
-                       /\ Mem(y.g) \in valid[y.u]
+                       /\ LiesIn(y.u, y.g) \in valid[y.u]
                  /\ IF y.p = SLOT THEN oslot[y.o] = y.u ELSE table[y.o][y.p].u = y.u
                  /\ (y.p \in Positions /\ y.w) =>
                       /\ table[y.o][y.p].k = "private"

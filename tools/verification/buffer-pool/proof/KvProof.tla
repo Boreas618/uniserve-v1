@@ -28,9 +28,16 @@ ASSUME Sizes ==
     /\ GroupParts \in [Groups -> SUBSET HostParts]
     \* A memory is not a host part.
     /\ \A g \in Groups : GroupMemory[g] \notin HostParts
+    \* The one memory of a region whose units exist once is a group's memory.
+    /\ \A r \in DOMAIN RegionMemory : \E g \in Groups : RegionMemory[r] = GroupMemory[g]
     \* A group reads the classes of owners of its own session.
     /\ Readers \in [Groups -> SUBSET Groups]
     /\ \A g \in Groups : \A x \in Readers[g] : GroupEpoch[x] = GroupEpoch[g]
+
+(* The memory a group reads a unit in is a memory, not a host part.       *)
+LEMMA LiesInMemory ==
+    \A u, g : g \in Groups => LiesIn(u, g) \in Memories /\ LiesIn(u, g) \notin HostParts
+  BY Sizes DEF LiesIn, Mem, Memories
 
 LEMMA RulesOn == \A rule \in AllRules : On(rule)
   BY Design DEF On, AllRules
@@ -225,9 +232,9 @@ THEOREM InvSafe == IndInv => Safety
     BY <2>2, <2>3
 <1>9. SharedUnwritten /\ CopiesReadShared
   <2>1. \A b \in inflight : \A u \in b.cw :
-          alloc[u] = "shared" => Mem(b.g) \notin valid[u]
+          alloc[u] = "shared" => LiesIn(u, b.g) \notin valid[u]
     <3> SUFFICES ASSUME NEW b \in inflight, NEW u \in b.cw, alloc[u] = "shared"
-                 PROVE  Mem(b.g) \notin valid[u]
+                 PROVE  LiesIn(u, b.g) \notin valid[u]
       OBVIOUS
     <3>1. PICK c \in copies : c.write = u /\ c.g = b.g /\ c.seq = b.seq
       BY DEF IndInv, BatchesOk
@@ -243,7 +250,7 @@ THEOREM InvSafe == IndInv => Safety
       <4>2. valid[u] \subseteq HostParts
         BY <4>1 DEF IndInv, TypeInv, TypeOK
       <4> QED
-        BY <4>1, <4>2 DEF Mem
+        BY <4>1, <4>2, LiesInMemory
     <3> QED
       BY <3>1, <3>2, <3>3, <3>4, <3>5 DEF IndInv, CopiesOk
   <2> QED

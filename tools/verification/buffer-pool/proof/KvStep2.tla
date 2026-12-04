@@ -31,7 +31,7 @@ LEMMA CopiesAdded ==
          \A c \in copies : alloc'[c.read] = alloc[c.read] /\ alloc'[c.write] = alloc[c.write],
          \A c \in copies : c.fill /\ c.kind = "load" =>
                              /\ cache'[c.k] = cache[c.k] /\ valid'[c.write] = valid[c.write]
-                             /\ ~(c0.write = c.write /\ Mem(c0.g) = Mem(c.g)),
+                             /\ ~(c0.write = c.write /\ LiesIn(c0.write, c0.g) = LiesIn(c.write, c.g)),
          \A c \in copies : ~c.fill => c0.write # c.write,
          \A c \in copies : c.fill /\ c.kind = "store" =>
                              hcache'[c.k] = hcache[c.k] /\ c0.write # c.write,
@@ -165,7 +165,7 @@ LEMMA CrossingsAdded ==
             /\ \A j \in Keys : cache'[j] \in d.units => cache'[j] = cache[j],
          \A t \in tasks : t.kind = "replicate" =>
             /\ \A u \in t.writes : alloc'[u] = alloc[u]
-            /\ (c0.fill /\ c0.kind = "load" /\ Mem(c0.g) = Mem(t.to)) => c0.write \notin t.writes
+            /\ (c0.fill /\ c0.kind = "load" /\ LiesIn(c0.write, c0.g) = LiesIn(c0.write, t.to)) => c0.write \notin t.writes
   PROVE  CrossingsOk'
   <1>1. \A q \in Owners : Lending(q)' = Lending(q)
     BY DEF Lending
@@ -351,10 +351,10 @@ LEMMA NewBlockInv ==
       BY WorkTypes DEF WorkTyped
     <2>4. \A c \in copies : c.fill /\ c.kind = "load" =>
             /\ cache'[c.k] = cache[c.k] /\ valid'[c.write] = valid[c.write]
-            /\ ~(c0.write = c.write /\ Mem(c0.g) = Mem(c.g))
+            /\ ~(c0.write = c.write /\ LiesIn(c0.write, c0.g) = LiesIn(c.write, c.g))
       <3> SUFFICES ASSUME NEW c \in copies, c.fill, c.kind = "load"
                    PROVE  /\ cache'[c.k] = cache[c.k] /\ valid'[c.write] = valid[c.write]
-                          /\ ~(c0.write = c.write /\ Mem(c0.g) = Mem(c.g))
+                          /\ ~(c0.write = c.write /\ LiesIn(c0.write, c0.g) = LiesIn(c.write, c.g))
         OBVIOUS
       <3>1. cache[c.k] = c.write /\ c.k \in Keys
         BY DEF IndInv, CopiesOk, TypeInv
@@ -591,7 +591,7 @@ LEMMA HostCopyInv ==
       BY WorkTypes DEF WorkTyped
     <2>4. \A c \in copies : c.fill /\ c.kind = "load" =>
             /\ cache'[c.k] = cache[c.k] /\ valid'[c.write] = valid[c.write]
-            /\ ~(c0.write = c.write /\ Mem(c0.g) = Mem(c.g))
+            /\ ~(c0.write = c.write /\ LiesIn(c0.write, c0.g) = LiesIn(c.write, c.g))
       BY <2>2 DEF HostCopyAt
     <2>5. \A c \in copies : c.kind \in {"clone", "load"} => ~(c0.o = c.o /\ c0.p = c.p)
       BY DEF HostCopyAt, IndInv, CopiesOk
@@ -677,11 +677,11 @@ FillCopyAt(o, c0) ==
   /\ c0.kind = "load" =>
        /\ c0.p \in Positions /\ table[o][c0.p] = Empty /\ ~CopyFor(o, c0.p)
        /\ c0.write = cache[c0.k] /\ c0.write \in Units /\ alloc[c0.write] = "shared"
-       /\ Mem(c0.g) \notin valid[c0.write]
+       /\ LiesIn(c0.write, c0.g) \notin valid[c0.write]
        /\ vis[c0.k].d = MadeBy(OwnerEpoch[o])
-       /\ ~\E c \in copies : c.write = c0.write /\ Mem(c.g) = Mem(c0.g)
+       /\ ~\E c \in copies : c.write = c0.write /\ LiesIn(c.write, c.g) = LiesIn(c0.write, c0.g)
        /\ ~\E t \in tasks :
-             t.kind = "replicate" /\ Mem(t.to) = Mem(c0.g) /\ c0.write \in t.writes
+             t.kind = "replicate" /\ LiesIn(c0.write, t.to) = LiesIn(c0.write, c0.g) /\ c0.write \in t.writes
   /\ c0.kind = "restore" => c0.p = NONE /\ c0.write = oslot[o]
   /\ copies' = copies \cup {c0}
   /\ ncopy' = ncopy + 1
@@ -756,9 +756,9 @@ LEMMA FillCopyInv ==
         BY <1>5, HandoffTasksSame DEF FillCopyAt, Moving
       <3> QED
         BY <1>2, <1>4, <3>1, <3>2, <3>3, <3>4 DEF FillCopyAt, CopyOk, Live, Moving
-    <2>2. \A c \in copies : c.fill /\ c.kind = "load" => ~(c0.write = c.write /\ Mem(c0.g) = Mem(c.g))
+    <2>2. \A c \in copies : c.fill /\ c.kind = "load" => ~(c0.write = c.write /\ LiesIn(c0.write, c0.g) = LiesIn(c.write, c.g))
       <3> SUFFICES ASSUME NEW c \in copies, c.fill, c.kind = "load"
-                   PROVE  ~(c0.write = c.write /\ Mem(c0.g) = Mem(c.g))
+                   PROVE  ~(c0.write = c.write /\ LiesIn(c0.write, c0.g) = LiesIn(c.write, c.g))
         OBVIOUS
       <3>1. cache[c.k] = c.write /\ c.k \in Keys
         BY DEF IndInv, CopiesOk, TypeInv
@@ -856,7 +856,7 @@ LEMMA FillCopyInv ==
       BY <2>1, <2>2 DEF FillCopyAt, IndInv, TrialVisibility, MadeBy
   <1>15. CrossingsOk'
     <2>1. \A t \in tasks : t.kind = "replicate" =>
-            ((c0.fill /\ c0.kind = "load" /\ Mem(c0.g) = Mem(t.to)) => c0.write \notin t.writes)
+            ((c0.fill /\ c0.kind = "load" /\ LiesIn(c0.write, c0.g) = LiesIn(c0.write, t.to)) => c0.write \notin t.writes)
       BY DEF FillCopyAt
     <2> QED
       BY <2>1, CrossingsAdded DEF FillCopyAt, IndInv
@@ -955,9 +955,9 @@ LEMMA StoreFillInv ==
       BY WorkTypes DEF WorkTyped
     <2>3. \A c \in copies : c.fill /\ c.kind = "load" =>
             /\ cache'[c.k] = cache[c.k] /\ valid'[c.write] = valid[c.write]
-            /\ ~(c0.write = c.write /\ Mem(c0.g) = Mem(c.g))
+            /\ ~(c0.write = c.write /\ LiesIn(c0.write, c0.g) = LiesIn(c.write, c.g))
       <3> SUFFICES ASSUME NEW c \in copies, c.fill, c.kind = "load"
-                   PROVE  ~(c0.write = c.write /\ Mem(c0.g) = Mem(c.g))
+                   PROVE  ~(c0.write = c.write /\ LiesIn(c0.write, c0.g) = LiesIn(c.write, c.g))
         BY DEF StoreFillAt
       <3>1. cache[c.k] = c.write /\ c.k \in Keys
         BY DEF IndInv, CopiesOk, TypeInv
@@ -1011,7 +1011,7 @@ LEMMA CloneInv ==
          UNCHANGED rare
   PROVE  IndInv'
   <1>1. /\ ncopy < MaxCopies /\ ostate[o] = "live" /\ cache[k] # NONE /\ VisibleDevice(k, o)
-        /\ Mem(ogroup[o]) \in valid[cache[k]]
+        /\ LiesIn(cache[k], ogroup[o]) \in valid[cache[k]]
         /\ table[o][p] = Empty /\ ~CopyFor(o, p) /\ ~Moving(o)
     BY DEF Clone
   <1>2. PICK w \in RegionUnits(o) \ {cache[k]} :
@@ -1073,13 +1073,13 @@ LEMMA LoadInv ==
     <2> QED
       BY <1>3, <2>1
   <1>6. CASE /\ cache[k] # NONE
-             /\ Mem(ogroup[o]) \notin valid[cache[k]]
+             /\ LiesIn(cache[k], ogroup[o]) \notin valid[cache[k]]
              /\ vis[k].d = MadeBy(OwnerEpoch[o])
     <2> DEFINE c0 == [Copy("load", o, p, k, ogroup[o], hcache[k], cache[k]) EXCEPT !.fill = TRUE]
-    <2>1. /\ ~\E c \in copies : c.write = cache[k] /\ Mem(c.g) = Mem(ogroup[o])
+    <2>1. /\ ~\E c \in copies : c.write = cache[k] /\ LiesIn(c.write, c.g) = LiesIn(cache[k], ogroup[o])
           /\ ~\E t \in tasks :
                 /\ t.kind = "replicate"
-                /\ Mem(t.to) = Mem(ogroup[o]) /\ cache[k] \in t.writes
+                /\ LiesIn(cache[k], t.to) = LiesIn(cache[k], ogroup[o]) /\ cache[k] \in t.writes
           /\ copies' = copies \cup {c0}
           /\ UNCHANGED <<free, cache, alloc, sharedKey>>
       BY <1>6 DEF Load
@@ -1090,7 +1090,7 @@ LEMMA LoadInv ==
     <2> QED
       BY <2>3, FillCopyInv
   <1>7. CASE ~(/\ cache[k] # NONE
-               /\ Mem(ogroup[o]) \notin valid[cache[k]]
+               /\ LiesIn(cache[k], ogroup[o]) \notin valid[cache[k]]
                /\ vis[k].d = MadeBy(OwnerEpoch[o]))
     <2>1. PICK w \in RegionUnits(o) \ {cache[k]} :
             /\ Obtain(w)
@@ -1149,7 +1149,7 @@ LEMMA StoreInv ==
   ASSUME IndInv, NEW g \in Groups, NEW k \in Keys, Store(g, k), UNCHANGED rare
   PROVE  IndInv'
   <1>1. /\ ncopy < MaxCopies /\ GroupEpoch[g] \notin lost /\ cache[k] # NONE
-        /\ Mem(g) \in valid[cache[k]]
+        /\ LiesIn(cache[k], g) \in valid[cache[k]]
         /\ vis[k].d \in {NONE, GroupEpoch[g]}
         /\ ncopy' = ncopy + 1
         /\ UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, deferred, tasks, trial, member,

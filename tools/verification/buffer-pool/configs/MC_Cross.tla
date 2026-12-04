@@ -38,6 +38,6 @@ CrossingTaskIsolation ==
     \A t \in tasks : t.kind = "replicate" =>
         \A u \in t.writes :
             /\ u \notin free
-            /\ alloc[u] = t.o \/ (alloc[u] = "shared" /\ Mem(t.to) \notin valid[u])
+            /\ alloc[u] = t.o \/ (alloc[u] = "shared" /\ LiesIn(u, t.to) \notin valid[u])
 NeverSharedAcross == ~\E k \in Keys : cache[k] # NONE /\ valid[cache[k]] = {ga, gb}
 =============================================================================

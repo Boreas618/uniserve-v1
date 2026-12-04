@@ -22,7 +22,7 @@ OneKey == \A u \in AllUnits : Cardinality(CacheKeys(u)) <= 1
 SharedUnwritten ==
     \A b \in inflight :
         /\ \A w \in b.writes : alloc[w[2]] # "shared"
-        /\ \A u \in b.cw : alloc[u] = "shared" => Mem(b.g) \notin valid[u]
+        /\ \A u \in b.cw : alloc[u] = "shared" => LiesIn(u, b.g) \notin valid[u]
 (* A block is stored, loaded, cloned or saved only as a shared block or as *)
 (* its owner's private one.                                                *)
 CopiesReadShared ==

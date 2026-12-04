@@ -339,10 +339,10 @@ LEMMA CommitDue_Share ==
                           /\ table'[o][p].k # "none" => Live(o)'
                           /\ \A q \in Positions :
                                (table'[o][p].k = "private" /\ table'[o][q].u = table'[o][p].u) => p = q
-                          /\ table'[o][p].u # NONE => Mem(ogroup'[o]) \in valid'[table'[o][p].u]
+                          /\ table'[o][p].u # NONE => LiesIn(table'[o][p].u, ogroup'[o]) \in valid'[table'[o][p].u]
         BY DEF Tables
       <3>1. CASE o = d.o /\ p = d.p /\ table[o][p] = Private(u)
-        <4>1. table'[o][p] = Shared(u) /\ Live(o) /\ Mem(ogroup[o]) \in valid[u]
+        <4>1. table'[o][p] = Shared(u) /\ Live(o) /\ LiesIn(u, ogroup[o]) \in valid[u]
           BY <1>2, <3>1 DEF IndInv, Tables, Private, Live
         <4> QED
           BY <1>2, <4>1 DEF Shared, Live, AllUnits
@@ -754,14 +754,14 @@ EndStep(d, c) ==
             [] d.ok /\ c.kind = "clone" ->
                  IF target
                  THEN /\ table' = [table EXCEPT ![c.o][c.p] = Private(c.write)]
-                      /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+                      /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
                       /\ Give([g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write, w |-> TRUE])
                       /\ Drop({c.read}, table', oslot, cache, hcache, deferred', copies')
                       /\ UNCHANGED <<cache, hcache>>
                  ELSE /\ Drop({c.read, c.write}, table, oslot, cache, hcache, deferred', copies')
                       /\ UNCHANGED <<table, cache, hcache, valid, dbt, handoff>>
             [] d.ok /\ c.kind = "load" /\ c.fill ->
-                 /\ valid' = [valid EXCEPT ![c.write] = @ \cup {Mem(c.g)}]
+                 /\ valid' = [valid EXCEPT ![c.write] = @ \cup {LiesIn(c.write, c.g)}]
                  /\ IF target
                     THEN /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
                          /\ Give([g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write, w |-> FALSE])
@@ -778,10 +778,10 @@ EndStep(d, c) ==
                          ELSE /\ Drop({c.read, c.write}, table, oslot, cache, hcache,
                                       deferred', copies')
                               /\ UNCHANGED <<table, dbt, handoff>>
-                      /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+                      /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
                       /\ UNCHANGED <<cache, hcache>>
                  ELSE /\ cache' = [cache EXCEPT ![c.k] = c.write]
-                      /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+                      /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
                       /\ IF target
                          THEN /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
                               /\ Give([g |-> c.g, o |-> c.o, p |-> c.p, u |-> c.write,
@@ -1036,7 +1036,7 @@ LEMMA EndCrossings ==
          \A d \in deferred' : d.kind = "replicate" => \A u \in d.units : alloc'[u] = alloc[u],
          \A t \in tasks : t.kind = "replicate" =>
            \A u \in t.writes :
-             alloc'[u] = alloc[u] /\ (Mem(t.to) \notin valid[u] => Mem(t.to) \notin valid'[u]),
+             alloc'[u] = alloc[u] /\ (LiesIn(u, t.to) \notin valid[u] => LiesIn(u, t.to) \notin valid'[u]),
          \A k \in Keys : ~(cache'[k] = cache[k] /\ vis'[k].d = vis[k].d) =>
            \A d \in deferred' : d.kind = "replicate" => cache'[k] \notin d.units
   PROVE  CrossingsOk'
@@ -1102,7 +1102,7 @@ LEMMA TablesEntry ==
              table'[q][r] = table[q][r] \/ (q = o /\ r = p /\ table'[q][r] = e),
          e = Private(v) => alloc'[v] = o /\ \A q \in Owners, r \in Positions : table[q][r].u # v,
          e = Shared(v) => alloc'[v] = "shared",
-         Mem(ogroup[o]) \in valid'[v],
+         LiesIn(v, ogroup[o]) \in valid'[v],
          \A q \in Owners, r \in Positions :
              (table[q][r].u # NONE /\ table[q][r].u # v) =>
                  /\ alloc'[table[q][r].u] = alloc[table[q][r].u]
@@ -1123,7 +1123,7 @@ LEMMA TablesEntry ==
                       /\ table'[q][r].k # "none" => Live(q)'
                       /\ \A s \in Positions :
                            (table'[q][r].k = "private" /\ table'[q][s].u = table'[q][r].u) => r = s
-                      /\ table'[q][r].u # NONE => Mem(ogroup'[q]) \in valid'[table'[q][r].u]
+                      /\ table'[q][r].u # NONE => LiesIn(table'[q][r].u, ogroup'[q]) \in valid'[table'[q][r].u]
     BY DEF Tables
   <1>2. Live(q)' = Live(q)
     BY DEF Live
@@ -1144,7 +1144,7 @@ LEMMA TablesEntry ==
           /\ table[q][r].k # "none" => Live(q)
           /\ \A s \in Positions :
                (table[q][r].k = "private" /\ table[q][s].u = table[q][r].u) => r = s
-          /\ table[q][r].u # NONE => Mem(ogroup[q]) \in valid[table[q][r].u]
+          /\ table[q][r].u # NONE => LiesIn(table[q][r].u, ogroup[q]) \in valid[table[q][r].u]
       BY DEF Tables
     <2>2. table[q][r].k = "private" => table[q][r].u # v
       OBVIOUS
@@ -1185,7 +1185,7 @@ LEMMA FinishDue_Drop ==
          DropWith({c.read, c.write}, table, oslot, cache, hcache, deferred', copies', tasks),
          \/ valid' = valid
          \/ /\ ~c.fill /\ c.kind \in {"clone", "load"}
-            /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}],
+            /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}],
          UNCHANGED <<ostate, ogroup, oslot, table, cache, hcache, ncopy, tasks, trial, member, vis,
                      dbt, launched, inflight, handoff, requests, remote, lost, bad>>
   PROVE  IndInv'
@@ -1201,12 +1201,12 @@ LEMMA FinishDue_Drop ==
     <2>1. (~c.fill /\ c.kind \in {"clone", "load"}) => c.write \in Units
       BY FinishDue_Facts
     <2> QED
-      BY <1>0, <1>1, <2>1 DEF UnitTyped, ValidTyped, Memories, Mem
+      BY <1>0, <1>1, <2>1, LiesInMemory DEF UnitTyped, ValidTyped, Memories, Mem
   <1>4. \A u \in Units \cup HostUnits : valid'[u] = valid[u] \/ (u \in {c.read, c.write} /\ ~Held(u)')
     <2>1. CASE valid' = valid
       BY <2>1
     <2>2. CASE /\ ~c.fill /\ c.kind \in {"clone", "load"}
-               /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+               /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
       <3>1. ~Held(c.write)'
         BY <2>2, FinishDue_Facts DEF Held, HeldIn
       <3> QED
@@ -1224,7 +1224,7 @@ LEMMA FinishDue_Private ==
          deferred' = deferred \ {d}, NEW c \in copies, c.id = d.c, copies' = copies \ {c},
          c.kind \in {"clone", "load"}, ~c.fill, Target(c), NEW wr \in BOOLEAN,
          table' = [table EXCEPT ![c.o][c.p] = Private(c.write)],
-         valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}],
+         valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}],
          Give(Entry(c, wr)),
          DropWith({c.read}, table', oslot, cache, hcache, deferred', copies', tasks),
          UNCHANGED <<ostate, ogroup, oslot, cache, hcache, ncopy, tasks, trial, member, vis,
@@ -1261,7 +1261,7 @@ LEMMA FinishDue_Private ==
       BY <1>1, <2>1, <2>2 DEF SharedCached
   <1>4. /\ \A q \in Owners, r \in Positions :
              table'[q][r] = IF q = o /\ r = p THEN Private(w) ELSE table[q][r]
-        /\ \A u \in Units : valid'[u] = IF u = w THEN {Mem(c.g)} ELSE valid[u]
+        /\ \A u \in Units : valid'[u] = IF u = w THEN {LiesIn(w, c.g)} ELSE valid[u]
         /\ \A u \in HostUnits : valid'[u] = valid[u]
     BY <1>0, <1>1 DEF OwnerTyped, UnitTyped
   <1>5. \A x \in AllUnits : Held(x)' = Held(x)
@@ -1307,7 +1307,7 @@ LEMMA FinishDue_Private ==
       BY <1>0, <2>1 DEF DropWith, Reset, UnitTyped
   <1>7. TypeInv'
     <2>1. UnitTyped'
-      BY <1>0, <1>1, <1>6 DEF UnitTyped, Memories, Mem
+      BY <1>0, <1>1, <1>6, LiesInMemory DEF UnitTyped, Memories, Mem
     <2>2. OwnerTyped'
       BY <1>0, <1>1, <1>4 DEF OwnerTyped, Private
     <2>3. PlaneTyped' /\ RequestTyped'
@@ -1340,7 +1340,7 @@ LEMMA FinishDue_Private ==
         BY <1>0, TableTypes
       <3> QED
         BY <1>4, <1>6, <3>1
-    <2>3. Mem(ogroup[o]) \in valid'[w]
+    <2>3. LiesIn(w, ogroup[o]) \in valid'[w]
       BY <1>1, <1>4
     <2>4. Tables'
       BY <1>0, <1>1, <1>6, <2>1, <2>2, <2>3, TablesEntry DEF IndInv, Private, Shared
@@ -1467,7 +1467,7 @@ LEMMA FinishDue_Private ==
       BY <1>6
     <2>2. \A t \in tasks : t.kind = "replicate" =>
             \A u \in t.writes :
-              alloc'[u] = alloc[u] /\ (Mem(t.to) \notin valid[u] => Mem(t.to) \notin valid'[u])
+              alloc'[u] = alloc[u] /\ (LiesIn(u, t.to) \notin valid[u] => LiesIn(u, t.to) \notin valid'[u])
       <3>1. \A t \in tasks : t.kind = "replicate" => t.writes \subseteq Units
         BY DEF IndInv, CrossingsOk
       <3> QED
@@ -1496,7 +1496,7 @@ LEMMA FinishDue_Fill ==
   ASSUME IndInv, NEW d \in deferred, d.kind = "finish", Reached(d.after),
          deferred' = deferred \ {d}, NEW c \in copies, c.id = d.c, copies' = copies \ {c},
          c.kind = "load", c.fill,
-         valid' = [valid EXCEPT ![c.write] = @ \cup {Mem(c.g)}],
+         valid' = [valid EXCEPT ![c.write] = @ \cup {LiesIn(c.write, c.g)}],
          \/ /\ Target(c) /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
             /\ Give(Entry(c, FALSE))
          \/ /\ ~Target(c) /\ UNCHANGED <<table, dbt, handoff>>,
@@ -1507,9 +1507,9 @@ LEMMA FinishDue_Fill ==
     BY UnitTypes, OwnerTypes, PlaneTypes, WorkTypes, RequestTypes
   <1> DEFINE o == c.o  p == c.p  w == c.write
   <1>1. /\ CopyOk(c) /\ c.g \in Groups /\ c.k \in Keys
-        /\ cache[c.k] = w /\ Mem(c.g) \notin valid[w] /\ w \in Units
+        /\ cache[c.k] = w /\ LiesIn(w, c.g) \notin valid[w] /\ w \in Units
         /\ alloc[w] = "shared" /\ sharedKey[w] = c.k
-        /\ \A x \in copies : (x.write = w /\ Mem(x.g) = Mem(c.g)) => x = c
+        /\ \A x \in copies : (x.write = w /\ LiesIn(x.write, x.g) = LiesIn(w, c.g)) => x = c
         /\ alloc[c.read] = "shared" /\ c.read \in AllUnits /\ d.units = {}
         /\ vis[c.k].d = MadeBy(GroupEpoch[c.g])
         /\ \A b \in inflight : ~(c.g = b.g /\ c.seq = b.seq)
@@ -1522,8 +1522,8 @@ LEMMA FinishDue_Fill ==
           /\ c.o \in Owners => OwnerEpoch[c.o] = GroupEpoch[c.g]
           /\ c.read \in AllUnits /\ c.write \in AllUnits /\ d.units = {}
       BY FinishDue_Facts
-    <2>2. /\ cache[c.k] = w /\ Mem(c.g) \notin valid[w]
-          /\ \A x \in copies : (x.write = w /\ Mem(x.g) = Mem(c.g)) => x = c
+    <2>2. /\ cache[c.k] = w /\ LiesIn(w, c.g) \notin valid[w]
+          /\ \A x \in copies : (x.write = w /\ LiesIn(x.write, x.g) = LiesIn(w, c.g)) => x = c
           /\ alloc[c.read] = "shared"
           /\ o \in Owners /\ p \in Positions
       BY <2>1 DEF CopyOk
@@ -1540,7 +1540,7 @@ LEMMA FinishDue_Fill ==
       BY <2>1 DEF IndInv, TrialVisibility
     <2> QED
       BY <2>1, <2>2, <2>3, <2>4
-  <1>2. /\ \A u \in Units : valid'[u] = IF u = w THEN valid[w] \cup {Mem(c.g)} ELSE valid[u]
+  <1>2. /\ \A u \in Units : valid'[u] = IF u = w THEN valid[w] \cup {LiesIn(w, c.g)} ELSE valid[u]
         /\ \A u \in HostUnits : valid'[u] = valid[u]
         /\ \A u \in Units \cup HostUnits : valid[u] \subseteq valid'[u]
     BY <1>0, <1>1 DEF UnitTyped
@@ -1606,13 +1606,13 @@ LEMMA FinishDue_Fill ==
   <1>20. CrossingsOk'
     <2>1. \A t \in tasks : t.kind = "replicate" =>
             \A u \in t.writes :
-              alloc'[u] = alloc[u] /\ (Mem(t.to) \notin valid[u] => Mem(t.to) \notin valid'[u])
+              alloc'[u] = alloc[u] /\ (LiesIn(u, t.to) \notin valid[u] => LiesIn(u, t.to) \notin valid'[u])
       <3> SUFFICES ASSUME NEW t \in tasks, t.kind = "replicate", NEW u \in t.writes
-                   PROVE  Mem(t.to) \notin valid[u] => Mem(t.to) \notin valid'[u]
+                   PROVE  LiesIn(u, t.to) \notin valid[u] => LiesIn(u, t.to) \notin valid'[u]
         OBVIOUS
       <3>1. CrossTaskOk(t)
         BY CrossingsOkEach DEF IndInv
-      <3>2. u \in Units /\ (Mem(c.g) = Mem(t.to) => w \notin t.writes)
+      <3>2. u \in Units /\ (LiesIn(w, c.g) = LiesIn(w, t.to) => w \notin t.writes)
         BY <1>1, <3>1 DEF CrossTaskOk
       <3> QED
         BY <1>2, <3>2
@@ -1642,7 +1642,7 @@ LEMMA FinishDue_Fill ==
       BY <1>0, <1>5, <2>1 DEF OwnerTyped
     <2>3. TypeInv'
       <3>1. UnitTyped'
-        BY <1>0, <1>1, <1>2 DEF UnitTyped, Memories, Mem
+        BY <1>0, <1>1, <1>2, LiesInMemory DEF UnitTyped, Memories, Mem
       <3>2. OwnerTyped'
         BY <1>0, <1>1, <2>2 DEF OwnerTyped, Shared
       <3>3. PlaneTyped' /\ RequestTyped'
@@ -1686,7 +1686,7 @@ LEMMA FinishDue_Fill ==
           BY <1>0, TableTypes
         <4> QED
           BY <1>1, <1>2, <4>1, <4>2
-      <3>4. Mem(ogroup[o]) \in valid'[w]
+      <3>4. LiesIn(w, ogroup[o]) \in valid'[w]
         BY <1>1, <1>2, <2>1
       <3>5. Tables'
         BY <1>0, <1>1, <2>1, <3>1, <3>2, <3>3, <3>4, TablesEntry DEF IndInv, Private, Shared
@@ -1714,7 +1714,7 @@ LEMMA FinishDue_Fill ==
       <3>2. /\ x \in copies /\ x # c /\ CopyOk(x)
             /\ (x.fill /\ x.kind = "load") => x.write \in Units
         BY CopyFacts
-      <3>3. (x.fill /\ x.kind = "load" /\ x.write = w) => Mem(x.g) # Mem(c.g)
+      <3>3. (x.fill /\ x.kind = "load" /\ x.write = w) => LiesIn(x.write, x.g) # LiesIn(w, c.g)
         BY <1>1, <3>2
       <3>4. ~x.fill => x.write # w
         <4>1. ~x.fill =>
@@ -1814,7 +1814,7 @@ LEMMA FinishDue_Fill ==
   <1>6. CASE ~Target(c) /\ UNCHANGED <<table, dbt, handoff>>
     <2>1. TypeInv'
       <3>1. UnitTyped'
-        BY <1>0, <1>1, <1>2 DEF UnitTyped, Memories, Mem
+        BY <1>0, <1>1, <1>2, LiesInMemory DEF UnitTyped, Memories, Mem
       <3>2. WorkTyped'
         BY <1>0 DEF WorkTyped
       <3>3. OwnerTyped' /\ PlaneTyped' /\ RequestTyped'
@@ -1856,7 +1856,7 @@ LEMMA FinishDue_Fill ==
       <3>2. /\ x \in copies /\ x # c /\ CopyOk(x)
             /\ (x.fill /\ x.kind = "load") => x.write \in Units
         BY CopyFacts
-      <3>3. x.fill /\ x.kind = "load" /\ x.write = w => Mem(x.g) # Mem(c.g)
+      <3>3. (x.fill /\ x.kind = "load" /\ x.write = w) => LiesIn(x.write, x.g) # LiesIn(w, c.g)
         BY <1>1, <3>2 DEF CopyOk
       <3> QED
         BY <1>1, <1>2, <1>4, <1>6, <3>2, <3>3 DEF CopyOk, Live, Mem
@@ -1889,7 +1889,7 @@ LEMMA FinishDue_Cache ==
          deferred' = deferred \ {d}, NEW c \in copies, c.id = d.c, copies' = copies \ {c},
          c.kind = "load", ~c.fill, cache[c.k] = NONE,
          cache' = [cache EXCEPT ![c.k] = c.write],
-         valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}],
+         valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}],
          vis' = [vis EXCEPT ![c.k].d = MadeBy(GroupEpoch[c.g])],
          \/ /\ Target(c) /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
             /\ Give(Entry(c, FALSE))
@@ -1963,7 +1963,7 @@ LEMMA FinishDue_Cache ==
   <1>2. /\ \A k \in Keys : cache'[k] = IF k = c.k THEN w ELSE cache[k]
         /\ \A v \in AllUnits : alloc'[v] = IF v = w THEN "shared" ELSE alloc[v]
         /\ \A v \in AllUnits : sharedKey'[v] = IF v = w THEN c.k ELSE sharedKey[v]
-        /\ \A v \in Units : valid'[v] = IF v = w THEN {Mem(c.g)} ELSE valid[v]
+        /\ \A v \in Units : valid'[v] = IF v = w THEN {LiesIn(w, c.g)} ELSE valid[v]
         /\ \A v \in HostUnits : valid'[v] = valid[v]
         /\ \A k \in Keys : vis'[k] = IF k = c.k THEN [d |-> MadeBy(GroupEpoch[c.g]), h |-> vis[k].h]
                                                 ELSE vis[k]
@@ -2019,7 +2019,7 @@ LEMMA FinishDue_Cache ==
     BY DEF Lending
   <1>5. TypeInv'
     <2>1. UnitTyped'
-      BY <1>0, <1>1, <1>2 DEF UnitTyped, Memories, Mem, AllUnits
+      BY <1>0, <1>1, <1>2, LiesInMemory DEF UnitTyped, Memories, Mem, AllUnits
     <2>2. OwnerTyped'
       BY <1>0, <1>1, <1>2 DEF OwnerTyped, Shared
     <2>3. PlaneTyped' /\ RequestTyped'
@@ -2084,7 +2084,7 @@ LEMMA FinishDue_Cache ==
       <3>1. \A q \in Owners, r \in Positions :
               table'[q][r] = table[q][r] \/ (q = o /\ r = p /\ table'[q][r] = Shared(w))
         BY <1>2, <2>5
-      <3>2. Mem(ogroup[o]) \in valid'[w]
+      <3>2. LiesIn(w, ogroup[o]) \in valid'[w]
         BY <1>1, <1>2, <2>1, <2>5
       <3>3. Tables'
         <4>1. /\ Live(o) /\ table[o][p] = Empty /\ o \in Owners /\ p \in Positions /\ w \in Units
@@ -2308,7 +2308,7 @@ LEMMA FinishDue_Cache ==
         BY <1>2, <3>1
     <2>2. \A t \in tasks : t.kind = "replicate" =>
             \A u \in t.writes :
-              alloc'[u] = alloc[u] /\ (Mem(t.to) \notin valid[u] => Mem(t.to) \notin valid'[u])
+              alloc'[u] = alloc[u] /\ (LiesIn(u, t.to) \notin valid[u] => LiesIn(u, t.to) \notin valid'[u])
       <3>1. \A t \in tasks : t.kind = "replicate" => t.writes = t.units /\ t.units \subseteq Units
         BY DEF IndInv, CrossingsOk
       <3> QED
@@ -2701,7 +2701,7 @@ LEMMA FinishDue_Host ==
         BY <1>7, <1>8, <3>1
     <2>2. \A t \in tasks : t.kind = "replicate" =>
             \A u \in t.writes :
-              alloc'[u] = alloc[u] /\ (Mem(t.to) \notin valid[u] => Mem(t.to) \notin valid'[u])
+              alloc'[u] = alloc[u] /\ (LiesIn(u, t.to) \notin valid[u] => LiesIn(u, t.to) \notin valid'[u])
       <3>1. \A t \in tasks : t.kind = "replicate" =>
               t.held /\ t.writes = t.units /\ t.units \subseteq Units
         BY DEF IndInv, CrossingsOk, TasksOk
@@ -2875,7 +2875,7 @@ LEMMA FinishDue_HostFill ==
   <1>15. CrossingsOk'
     <2>1. \A t \in tasks : t.kind = "replicate" =>
             \A u \in t.writes :
-              alloc'[u] = alloc[u] /\ (Mem(t.to) \notin valid[u] => Mem(t.to) \notin valid'[u])
+              alloc'[u] = alloc[u] /\ (LiesIn(u, t.to) \notin valid[u] => LiesIn(u, t.to) \notin valid'[u])
       <3>1. \A t \in tasks : t.kind = "replicate" => t.writes \subseteq Units
         BY DEF IndInv, CrossingsOk
       <3> QED
@@ -2922,7 +2922,7 @@ LEMMA FinishDue_Inv ==
       BY <1>2, <1>6 DEF EndStep
     <2>2. CASE Target(c)
       <3>1. /\ table' = [table EXCEPT ![c.o][c.p] = Private(c.write)]
-            /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+            /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
             /\ Give(Entry(c, TRUE))
             /\ DropWith({c.read}, table', oslot, cache, hcache, deferred', copies', tasks)
             /\ UNCHANGED <<cache, hcache>>
@@ -2939,7 +2939,7 @@ LEMMA FinishDue_Inv ==
       BY <2>2, <2>3
   <1>7. CASE d.ok /\ c.kind = "load" /\ c.fill
     <2>1. /\ vis' = vis
-          /\ valid' = [valid EXCEPT ![c.write] = @ \cup {Mem(c.g)}]
+          /\ valid' = [valid EXCEPT ![c.write] = @ \cup {LiesIn(c.write, c.g)}]
           /\ \/ /\ Target(c) /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
                 /\ Give(Entry(c, FALSE))
              \/ /\ ~Target(c) /\ UNCHANGED <<table, dbt, handoff>>
@@ -2950,7 +2950,7 @@ LEMMA FinishDue_Inv ==
   <1>8. CASE d.ok /\ c.kind = "load" /\ ~c.fill
     <2>1. CASE cache[c.k] # NONE
       <3>1. /\ vis' = vis
-            /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+            /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
             /\ UNCHANGED <<cache, hcache>>
         BY <1>2, <1>8, <2>1 DEF EndStep, On, AllRules
       <3>2. CASE Target(c)
@@ -2970,7 +2970,7 @@ LEMMA FinishDue_Inv ==
         BY <3>2, <3>3
     <2>2. CASE cache[c.k] = NONE
       <3>1. /\ cache' = [cache EXCEPT ![c.k] = c.write]
-            /\ valid' = [valid EXCEPT ![c.write] = {Mem(c.g)}]
+            /\ valid' = [valid EXCEPT ![c.write] = {LiesIn(c.write, c.g)}]
             /\ vis' = [vis EXCEPT ![c.k].d = MadeBy(GroupEpoch[c.g])]
             /\ \/ /\ Target(c) /\ table' = [table EXCEPT ![c.o][c.p] = Shared(c.write)]
                   /\ Give(Entry(c, FALSE))
