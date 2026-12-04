@@ -4,7 +4,10 @@ The kernels are ``packages/kernels/builtin-kernels``' ``recurrent`` sources.
 A packed step runs the chunked rule (``gdn_chunk.cu``) over every row, which
 solves a row of several new tokens in chunks and advances a row of one by the
 FP32 recurrence, so a row's outputs and state are the same numbers whatever
-else its step holds; a decode or a verification runs the recurrence
+else its step holds; a step of few rows may cut its rows into segments, which
+its transfer kernel and scan start from their own states, and a row no longer
+than a segment computes as it does unsplit; a decode or a verification runs
+the recurrence
 (``gated_delta_rule.py``, ``gdn_cuda.cu``). A request's state is a page of the
 device arena, named by its byte offset (``hlse::context::Field``): the
 kernels read and write exactly the pages a step's columns name, wherever they
@@ -63,9 +66,23 @@ KEY_HEADS, VALUE_HEADS, KEY_DIM, VALUE_DIM = 2, 4, 128, 128
 #: its CTAs owns; the norm's cluster joins a head's CTAs.
 CHUNK, BLOCK_V = 64, 32
 
-#: The chunked rule's dynamic shared memory for 16-bit activations,
-#: ``sizeof(Shared)`` of ``gdn_chunk.cu`` as ``gdn_chunk_build.py`` states it.
+#: The chunked rule's dynamic shared memory for 16-bit activations, as
+#: ``gdn_chunk_build.py`` states it: ``sizeof(OutputTiles)`` of the outputs'
+#: kernel, ``sizeof(StateTiles)`` of the transfer kernel and
+#: ``sizeof(FixupTiles)`` of the scan.
 CHUNK_SHARED = 126976
+TRANSFER_SHARED = 76288
+SCAN_SHARED = 143360
+
+#: The value columns one CTA of the scan owns, and its threads.
+SCAN_COLUMNS, SCAN_THREADS = 16, 256
+
+#: Each kernel of ``gdn_chunk.cu`` by its ``HLSE_PASS``.
+CHUNK_PASSES = {
+    "gdn_chunk_kernel": 0,
+    "gdn_chunk_transfer_kernel": 1,
+    "gdn_chunk_fixup_kernel": 2,
+}
 
 #: The alignment of every page in the arena (`hlse::context::PAGE_ALIGN`).
 PAGE_ALIGN = 256
@@ -301,13 +318,15 @@ def _step(
     dtype: torch.dtype = torch.float32,
     value_rows: bool = False,
     norm: bool = False,
+    length: int | None = None,
 ) -> Step:
     """One step over ``rows``, launched as the operator launches it.
 
     A packed step (``span`` zero) runs the chunked rule, with the gated norm
-    fused when ``norm``; a step of one stride runs the Triton recurrence,
-    which lays every row's span of ``span`` tokens out whole and, above one
-    token, keeps the state after each token (a verification).
+    fused when ``norm`` and its rows cut into segments of ``length`` tokens
+    when one is given; a step of one stride runs the Triton recurrence, which
+    lays every row's span of ``span`` tokens out whole and, above one token,
+    keeps the state after each token (a verification).
     """
     columns = _columns(rows, span)
     tokens = int(columns["offsets"][-1])
@@ -320,8 +339,10 @@ def _step(
     )
 
     if span == 0:
-        module = chunked(norm, value_rows, dtype)
-        _chunk(module, act, inputs, columns, (live, kept), arena, out, norm)
+        _chunk(
+            chunked, act, inputs, columns, (live, kept), arena, out,
+            (norm, value_rows, dtype), length,
+        )  # fmt: skip
         return Step(out, arena, before, live, kept, [])
 
     live_t, kept_t = _pages(live), _pages(kept)
@@ -546,6 +567,90 @@ def test_a_decode_computes_the_same_values_in_a_wider_stride(
     )
     # The span's token past the row's queries is no row's: a finite zero.
     assert torch.equal(strided.out[1], torch.zeros_like(strided.out[1]))
+
+
+#: A prompt resuming mid-chunk at position 70 that keeps a checkpoint at 300.
+#: Cut into segments of ``SEGMENT`` tokens counted from its first, it is four
+#: segments (70, 198, 326 and 454 .. 470), the checkpoint inside the second,
+#: none of them starting at a chunk boundary.
+LONG = Row(count=400, end=470, state=0, checkpoint=300)
+SEGMENT = 128
+
+
+def test_a_split_request_computes_the_rule_within_its_bf16_roundings(
+    kernels, chunked, inputs
+):
+    """A request cut into segments, against the rule in float64.
+
+    A segment's transfer and local state are its chunks' products from the
+    identity and from zero, rounded as the state is; the scan composes them
+    in FP32. Each segment's state therefore carries the roundings of the
+    chunks before it twice over, once through the transfers and once through
+    the local states, and the bound of the unsplit rule holds over twice the
+    request's chunks: each segment's at most two partial chunks besides its
+    whole ones, and the checkpoint's cut.
+    """
+    step = _step(kernels, chunked, inputs, [LONG], length=SEGMENT)
+    first = LONG.end - LONG.count
+    initial = inputs["states"][0]
+    state, _, magnitude, outputs = _reference(inputs, initial, first, LONG.end)
+    kept, _, _, _ = _reference(inputs, initial, first, LONG.checkpoint)
+
+    segments = -(-LONG.count // SEGMENT)
+    chunks = LONG.count // CHUNK + 2 * segments + 1
+    bound = LAMBDA * (2 * chunks * CHUNK_ROUNDINGS) ** 0.5 * BF16_UNIT
+    shape = (VALUE_HEADS, KEY_DIM, VALUE_DIM)
+    for page, expected in ((step.live[0], state), (step.kept[0], kept)):
+        held = step.page(page, torch.float32).view(torch.float32)
+        error = (held.view(shape).double() - expected).flatten(1).norm(dim=1)
+        assert (error / magnitude <= bound).all()
+
+    computed = step.out.double().transpose(0, 1).flatten(1)
+    expected = outputs.transpose(0, 1).flatten(1)
+    error = (computed - expected).norm(dim=1) / expected.norm(dim=1)
+    assert (error <= bound).all()
+    assert step.untouched(torch.float32)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "value_rows", "norm"),
+    [
+        (torch.float32, False, False),
+        (torch.bfloat16, True, False),
+        (torch.float32, False, True),
+    ],
+    ids=["f32", "bf16-value-rows", "f32-norm"],
+)
+def test_rows_within_one_segment_compute_the_same_values_in_a_split_step(
+    kernels, chunked, inputs, dtype, value_rows, norm
+):
+    """The rows a split leaves whole, bit for bit as the unsplit step.
+
+    Segments of 192 tokens cut ``LONG`` into three; the prompt beside it, of
+    150 tokens, and the decode are one segment each, which starts from and
+    writes the row's own page as the unsplit step does. A padding row's
+    outputs stay finite zeros, and no byte outside the named pages changes.
+    """
+    rows = [LONG, PROMPT, DECODE, PADDING]
+    step = (kernels, chunked, inputs, rows)
+    variant = {"dtype": dtype, "value_rows": value_rows, "norm": norm}
+    whole = _step(*step, **variant)
+    split = _step(*step, **variant, length=3 * CHUNK)
+
+    kept = slice(LONG.count, LONG.count + PROMPT.count + DECODE.count)
+    assert torch.equal(whole.out[kept], split.out[kept])
+    for role in ("live", "kept"):
+        # The pages of the prompt and the decode, the second and third rows.
+        pairs = zip(getattr(whole, role)[1:3], getattr(split, role)[1:3])
+        for ours, theirs in pairs:
+            assert (ours < 0) == (theirs < 0), role
+            if ours >= 0:
+                assert torch.equal(
+                    whole.page(ours, dtype), split.page(theirs, dtype)
+                ), role
+    padded = split.out[kept.stop :]
+    assert torch.equal(padded, torch.zeros_like(padded))
+    assert split.untouched(dtype)
 
 
 # ---- The CUDA recurrence (`gdn_cuda.cu`) ----
@@ -848,24 +953,33 @@ def _launch(
 
 @pytest.fixture(scope="module")
 def chunked(tmp_path_factory):
-    """The chunked rule's modules by norm, state layout and state type.
+    """The chunked rule's modules by kernel, norm, state layout and type.
 
-    ``chunked(norm, value_rows, dtype)`` is the module of ``gdn_chunk.cu`` for
-    BF16 activations and a state of element type ``dtype``, compiled by nvcc
-    with the definitions its build states, once on first use.
+    ``chunked(kernel, norm, value_rows, dtype, split)`` is the module of
+    ``gdn_chunk.cu`` holding ``kernel`` for BF16 activations and a state of
+    element type ``dtype``, the outputs' kernel of a split step when
+    ``split``, compiled by nvcc with the definitions its build states, once
+    on first use.
     """
     from cuda.bindings import driver
 
     directory = tmp_path_factory.mktemp("gdn_chunk")
-    modules: dict[tuple[bool, bool, torch.dtype], object] = {}
+    modules: dict[tuple, object] = {}
 
-    def module(norm: bool, value_rows: bool, dtype: torch.dtype) -> object:
-        key = (norm, value_rows, dtype)
+    def module(
+        kernel: str,
+        norm: bool,
+        value_rows: bool,
+        dtype: torch.dtype,
+        split: bool = False,
+    ) -> object:
+        key = (kernel, norm, value_rows, dtype, split)
         if key in modules:
             return modules[key]
 
         cubin = directory / f"chunk_{len(modules)}.cubin"
         definitions = {
+            "HLSE_PASS": CHUNK_PASSES[kernel],
             "HLSE_DTYPE": 1,
             "HLSE_STATE_DTYPE": CUDA_TYPES[dtype],
             "HLSE_KEY_HEADS": KEY_HEADS,
@@ -873,6 +987,7 @@ def chunked(tmp_path_factory):
             "HLSE_VALUE_DIM": VALUE_DIM,
             "HLSE_VALUE_ROWS": int(value_rows),
             "HLSE_NORM": int(norm),
+            "HLSE_SPLIT": int(split),
         }
         _nvcc(CHUNK_SOURCE, cubin, definitions)
         torch.zeros(1, device="cuda")
@@ -886,23 +1001,88 @@ def chunked(tmp_path_factory):
 
 
 def _chunk(
-    module,
+    chunked,
     act: dict[str, torch.Tensor],
     inputs: dict[str, torch.Tensor],
     columns: dict[str, torch.Tensor],
     pages: tuple[list[int], list[int]],
     arena: torch.Tensor,
     out: torch.Tensor,
-    norm: bool,
+    variant: tuple[bool, bool, torch.dtype],
+    length: int | None = None,
 ) -> None:
-    """Launches the chunked rule of ``module`` over a packed step.
+    """Launches the chunked rule over a packed step, as the operator does.
 
-    ``pages`` are each row's page and checkpoint page; with ``norm`` the
-    kernel applies the gated norm (SiLU gate, Qwen3.6's) to its outputs, a
-    head's CTAs one cluster.
+    ``pages`` are each row's page and checkpoint page; ``variant`` is the
+    norm, state layout and state type: with the norm the kernel applies the
+    gated norm (SiLU gate, Qwen3.6's) to its outputs, a head's CTAs one
+    cluster. With ``length`` the step's rows are cut into segments of
+    ``length`` tokens: the transfer kernel and the scan compute each
+    segment's initial state, in a workspace of one slot a row and one more
+    for every further ``length`` tokens, and the outputs' kernel advances
+    every segment at once.
     """
     pointer, i32, f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+    norm, value_rows, dtype = variant
     live, kept = pages
+    rows, tokens = len(live), out.shape[0]
+    live_t, kept_t = _pages(live), _pages(kept)
+
+    split = []
+    slots = rows
+    if length is not None:
+        slots = rows + (tokens - 1) // length
+        transfers = torch.empty(
+            slots, VALUE_HEADS, KEY_DIM, KEY_DIM, device="cuda"
+        )
+        states = torch.empty(
+            slots, VALUE_HEADS, KEY_DIM, VALUE_DIM, device="cuda"
+        )
+        name = "gdn_chunk_transfer_kernel"
+        _launch(
+            chunked(name, False, False, torch.float32),
+            name,
+            ((KEY_DIM + VALUE_DIM) // BLOCK_V, VALUE_HEADS, slots),
+            128,
+            [
+                (act["key"], pointer),
+                (act["value"], pointer),
+                (act["a"], pointer),
+                (act["b"], pointer),
+                (inputs["a_log"], pointer),
+                (inputs["dt_bias"], pointer),
+                (columns["offsets"], pointer),
+                (columns["queries"], pointer),
+                (columns["lengths"], pointer),
+                (live_t, pointer),
+                (transfers, pointer),
+                (states, pointer),
+                (act["qkv"].stride(0), i32),
+                (act["a"].stride(0), i32),
+                (rows, i32),
+                (length, i32),
+            ],
+            shared=TRANSFER_SHARED,
+        )
+        name = "gdn_chunk_fixup_kernel"
+        _launch(
+            chunked(name, False, value_rows, dtype),
+            name,
+            (VALUE_DIM // SCAN_COLUMNS, VALUE_HEADS, rows),
+            SCAN_THREADS,
+            [
+                (columns["queries"], pointer),
+                (columns["lengths"], pointer),
+                (live_t, pointer),
+                (arena, pointer),
+                (transfers, pointer),
+                (states, pointer),
+                (length, i32),
+            ],
+            shared=SCAN_SHARED,
+        )
+        split = [(states, pointer), (rows, i32), (length, i32)]
+
     arguments = [
         (act["query"], pointer),
         (act["key"], pointer),
@@ -914,15 +1094,16 @@ def _chunk(
         (columns["offsets"], pointer),
         (columns["queries"], pointer),
         (columns["lengths"], pointer),
-        (_pages(live), pointer),
+        (live_t, pointer),
         (columns["checkpoints"], pointer),
-        (_pages(kept), pointer),
+        (kept_t, pointer),
         (arena, pointer),
         (out, pointer),
         (act["qkv"].stride(0), i32),
         (act["a"].stride(0), i32),
         (KEY_DIM**-0.5, f32),
-        (out.shape[0], i32),
+        (tokens, i32),
+        *split,
     ]
     if norm:
         arguments += [
@@ -932,11 +1113,12 @@ def _chunk(
             (1e-6, f32),
             (0, i32),
         ]
+    name = "gdn_chunk_kernel"
     blocks = VALUE_DIM // BLOCK_V
     _launch(
-        module,
-        "gdn_chunk_kernel",
-        (blocks, VALUE_HEADS, len(live)),
+        chunked(name, norm, value_rows, dtype, length is not None),
+        name,
+        (blocks, VALUE_HEADS, slots),
         128,
         arguments,
         blocks if norm else 1,
@@ -1281,8 +1463,8 @@ def _prompt_step(
 ) -> None:
     """One prompt step of ``count`` tokens from position ``start``.
 
-    The chunked rule, as the operator launches it, continuing from and writing
-    the arena's one page.
+    The chunked rule over the step's one row, unsplit, continuing from and
+    writing the arena's one page.
     """
     keys = KEY_HEADS * KEY_DIM
     qkv = inputs["qkv"][start : start + count]
@@ -1298,8 +1480,10 @@ def _prompt_step(
     out = torch.empty(
         count, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
     )
-    module = chunked(False, False, dtype)
-    _chunk(module, act, inputs, columns, ([0], [NO_PAGE]), arena, out, False)
+    _chunk(
+        chunked, act, inputs, columns, ([0], [NO_PAGE]), arena, out,
+        (False, False, dtype),
+    )  # fmt: skip
 
 
 def _decode_step(

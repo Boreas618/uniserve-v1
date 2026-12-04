@@ -31,6 +31,20 @@ const RULE_BLOCK: usize = 64;
 /// The value columns one CTA of the chunked rule owns of a head's state.
 const CHUNK_BLOCK: usize = 32;
 
+/// The value columns one CTA of the chunked rule's segment scan owns.
+const SCAN_COLUMNS: usize = 16;
+
+/// FlashInfer's SM100 context-parallel split (`should_use_cp_host`, `choose_cp_chunk_len_host`,
+/// `gdn_kernels/delta_rule_dsl/varlen_helper.py`): a step splits when its requests times value
+/// heads, times this, is below the SM count.
+const SPLIT_WORK: usize = 4;
+
+/// The granularity of a split's segment length when one wave of segments bounds it.
+const SPLIT_GRANULE: usize = 512;
+
+/// The tokens one chunk of the chunked rule solves at once: a segment is whole chunks.
+const SPLIT_CHUNK: usize = 64;
+
 /// The most channels one Triton convolution program covers.
 const CONV_BLOCK: usize = 256;
 
@@ -670,10 +684,132 @@ fn outside_chunked_rule(operator: &str, dtype: DType, key_dim: usize, value_dim:
     ))
 }
 
+/// The segment length of FlashInfer's SM100 context-parallel split of a packed step of `rows`
+/// requests and `tokens` tokens over `value_heads` heads on `sms` SMs, or `None` when the step
+/// does not split.
+///
+/// FlashInfer splits when the requests times their heads (the CTAs of its unsplit kernel) are
+/// under a quarter of the SMs. Its segment length then balances the scan against each segment's
+/// chunks, `sqrt(longest · 64)` rounded up to whole chunks, when the step's 512-token pieces of
+/// every head are under half the SMs; otherwise it is the shortest multiple of 512 tokens whose
+/// segments of every head fit one wave. The longest request is bounded by `tokens`, the only
+/// length the launch knows. A split none of whose requests can be longer than one segment is no
+/// split.
+fn segment_tokens(rows: usize, value_heads: usize, tokens: usize, sms: usize) -> Option<usize> {
+    if rows * value_heads * SPLIT_WORK >= sms {
+        return None;
+    }
+    let length = if tokens.div_ceil(SPLIT_GRANULE) * value_heads * 2 < sms {
+        // The ceiling of the square root, in whole chunks.
+        let square = tokens * SPLIT_CHUNK;
+        let root = square.isqrt();
+        let root = if root * root < square { root + 1 } else { root };
+        root.next_multiple_of(SPLIT_CHUNK).max(SPLIT_CHUNK)
+    } else {
+        let wave = (sms / value_heads).max(1);
+        tokens.div_ceil(wave).next_multiple_of(SPLIT_GRANULE)
+    };
+    (length < tokens).then_some(length)
+}
+
+/// The initial state of every segment of a split packed step whose requests are cut into
+/// segments of `length` tokens (gdn_chunk.cu): the transfer kernel computes each segment's linear
+/// map of the state, the transfer `A` (`[key, key]` a segment and head) and the local state `B`
+/// (`[key, value]`), and the scan composes them in order into each segment's initial state, which
+/// it stores in place of `B`. Returns those states, `[slots, value_heads, key, value]` FP32, their
+/// `slots` (the launch's bound on the step's segments: one a request and one more for every
+/// further `length` tokens), and `length`.
+fn scan_segments(
+    rule: &Rule<'_>,
+    field: &Field,
+    value_rows: bool,
+    length: usize,
+) -> Result<(Tensor, usize, usize)> {
+    let [tokens, key_heads, key_dim] = rule.query.shape()[..] else {
+        unreachable!("the caller checked the query's rank");
+    };
+    let [_, value_heads, value_dim] = rule.value.shape()[..] else {
+        unreachable!("the caller checked the value's rank");
+    };
+    let rows = field.lengths.len();
+    let Some(element) = cuda_element(rule.query.dtype()) else {
+        unreachable!("chunk_fits admits 16-bit activations only");
+    };
+    let state_element = match field.arena.dtype() {
+        DType::Bf16 => "bf16",
+        _ => "fp32",
+    };
+    let slots = rows + (tokens - 1) / length;
+    let mut transfers = Tensor::temporary(&[slots, value_heads, key_dim, key_dim], DType::F32);
+    let mut states = Tensor::temporary(&[slots, value_heads, key_dim, value_dim], DType::F32);
+
+    let transfer = compute::module(
+        CHUNK_CUDA,
+        &[
+            ("KERNEL", Value::Text("gdn_chunk_transfer_kernel")),
+            ("dtype", Value::Text(element)),
+            ("KEY_HEADS", Value::from(key_heads)),
+            ("VALUE_HEADS", Value::from(value_heads)),
+            ("VALUE_DIM", Value::from(value_dim)),
+        ],
+    )?;
+    compute::launch(
+        &transfer,
+        Grid::new([(key_dim + value_dim) / CHUNK_BLOCK, value_heads, slots]),
+        &mut [
+            Arg::Read(rule.key),
+            Arg::Read(rule.value),
+            Arg::Read(rule.a),
+            Arg::Read(rule.b),
+            Arg::Read(rule.a_log),
+            Arg::Read(rule.dt_bias),
+            Arg::Read(&field.offsets),
+            Arg::Read(&field.queries),
+            Arg::Read(&field.lengths),
+            Arg::Read(&field.pages),
+            Arg::Write(&mut transfers),
+            Arg::Write(&mut states),
+            Arg::from(rule.query.strides()[0]),
+            Arg::from(rule.a.strides()[0]),
+            Arg::from(rows),
+            Arg::from(length),
+        ],
+    )?;
+
+    let scan = compute::module(
+        CHUNK_CUDA,
+        &[
+            ("KERNEL", Value::Text("gdn_chunk_fixup_kernel")),
+            ("state_dtype", Value::Text(state_element)),
+            ("VALUE_HEADS", Value::from(value_heads)),
+            ("VALUE_DIM", Value::from(value_dim)),
+            ("VALUE_ROWS", Value::from(value_rows)),
+        ],
+    )?;
+    compute::launch(
+        &scan,
+        Grid::new([value_dim / SCAN_COLUMNS, value_heads, rows]),
+        &mut [
+            Arg::Read(&field.queries),
+            Arg::Read(&field.lengths),
+            Arg::Read(&field.pages),
+            Arg::Read(&field.arena),
+            Arg::Read(&transfers),
+            Arg::Write(&mut states),
+            Arg::from(length),
+        ],
+    )?;
+    Ok((states, slots, length))
+}
+
 /// Launches the chunked rule of a packed step (gdn_chunk.cu) over views [`chunk_fits`] admits,
 /// whose shapes and strides the caller has checked: one CTA a 32-column block of one value head
 /// of one request, carrying the block's state across the request's chunks; with `norm` the
 /// head's blocks form one cluster that applies the gated output norm before writing `out`.
+///
+/// A step of few requests is split ([`segment_tokens`]): each request's tokens are cut into
+/// segments, whose initial states [`scan_segments`] computes, and the output kernel then advances
+/// every segment at once, one CTA a block of one head of one segment.
 fn chunked_rule(
     rule: Rule<'_>,
     field: &mut Field,
@@ -701,9 +837,18 @@ fn chunked_rule(
     // The query is scaled by the inverse square root of its width before it reads the state.
     let scale = (key_dim as f32).sqrt().recip();
 
+    let sms = usize::try_from(compute::properties()?.multiprocessors)
+        .unwrap_or(1)
+        .max(1);
+    let workspace = match segment_tokens(rows, value_heads, tokens, sms) {
+        Some(length) => Some(scan_segments(&rule, field, value_rows, length)?),
+        None => None,
+    };
+
     let module = compute::module(
         CHUNK_CUDA,
         &[
+            ("KERNEL", Value::Text("gdn_chunk_kernel")),
             ("dtype", Value::Text(element)),
             ("state_dtype", Value::Text(state_element)),
             ("KEY_HEADS", Value::from(key_heads)),
@@ -711,9 +856,12 @@ fn chunked_rule(
             ("VALUE_DIM", Value::from(value_dim)),
             ("VALUE_ROWS", Value::from(value_rows)),
             ("NORM", Value::from(norm.is_some())),
+            ("SPLIT", Value::from(workspace.is_some())),
         ],
     )?;
-    let grid = Grid::new([value_dim / CHUNK_BLOCK, value_heads, rows]);
+    // One CTA a block of a head of a row, or of a segment when the step splits.
+    let slots = workspace.as_ref().map_or(rows, |&(_, slots, _)| slots);
+    let grid = Grid::new([value_dim / CHUNK_BLOCK, value_heads, slots]);
     let mut args = vec![
         Arg::Read(rule.query),
         Arg::Read(rule.key),
@@ -735,6 +883,9 @@ fn chunked_rule(
         Arg::from(scale),
         Arg::from(tokens),
     ];
+    if let Some((states, _, length)) = &workspace {
+        args.extend([Arg::Read(states), Arg::from(rows), Arg::from(*length)]);
+    }
     if let Some(norm) = norm {
         args.extend([
             Arg::Read(norm.gate),
@@ -749,7 +900,8 @@ fn chunked_rule(
 
 /// Causal depthwise 1-D convolution + gated delta rule + gated output RMS norm. A packed step
 /// (`span` zero) runs the convolution and then the chunked rule with the norm fused, two launches
-/// for every token count; a packed step of views the chunked rule does not compute is an error. A decode or verification of `KeyValue`
+/// for every token count, four when the chunked rule splits a step of few requests; a packed step
+/// of views the chunked rule does not compute is an error. A decode or verification of `KeyValue`
 /// steps with `K = V = 128` runs one fused convolution, recurrence and norm kernel, or the
 /// convolution followed by the 8-warp `gdn_recurrent_norm_kernel` (one 256-thread CTA covering
 /// all `V = 128` columns per `(head, request)`); any other decode or verification delegates to
