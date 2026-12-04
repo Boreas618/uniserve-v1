@@ -517,11 +517,26 @@ fn capture_info(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle)>
 
 /// The stream's capture status, the graph being captured and the nodes the next operation
 /// captured on the stream depends on (`cuStreamGetCaptureInfo_v3`).
-///
-/// The edge-data array is asked for, though unread: the driver refuses a query that asks for a
-/// capture's dependencies without their edge data when one of them carries non-default data
-/// (`CUDA_ERROR_LOSSY_QUERY`), as a programmatic dependent launch's does.
 fn capture_state(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle, Vec<Handle>)> {
+    let (status, graph, nodes, _) = capture_edges(stream)?;
+    Ok((status, graph, nodes))
+}
+
+/// As [`capture_state`], with the edge data each dependency gives the edge into the next
+/// operation, one per node; empty when every one is the default.
+///
+/// The driver refuses a query that asks for a capture's dependencies without their edge data
+/// when one of them carries non-default data (`CUDA_ERROR_LOSSY_QUERY`), as a programmatic
+/// dependent launch's does, so the edge data is always asked for.
+#[allow(clippy::type_complexity)]
+fn capture_edges(
+    stream: &Stream,
+) -> Result<(
+    sys::CUstreamCaptureStatus,
+    Handle,
+    Vec<Handle>,
+    Vec<sys::CUgraphEdgeData>,
+)> {
     let driver = driver::driver()?;
     let mut status = 0;
     let mut id = 0u64;
@@ -554,7 +569,15 @@ fn capture_state(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle,
         // next capture call on the stream, and they are copied here before any.
         unsafe { std::slice::from_raw_parts(dependencies, count) }.to_vec()
     };
-    Ok((status, graph, nodes))
+    // A null edge-data array states default data for every dependency.
+    let edges = if edge_data.is_null() || nodes.is_empty() {
+        Vec::new()
+    } else {
+        // SAFETY: with a non-null array the driver states one edge datum per dependency, valid
+        // as the dependency array is, and they are copied here before the next capture call.
+        unsafe { std::slice::from_raw_parts(edge_data, nodes.len()) }.to_vec()
+    };
+    Ok((status, graph, nodes, edges))
 }
 
 /// `CU_STREAM_SET_CAPTURE_DEPENDENCIES`: a capture dependency update that replaces the stream's
@@ -562,12 +585,13 @@ fn capture_state(stream: &Stream) -> Result<(sys::CUstreamCaptureStatus, Handle,
 const SET_CAPTURE_DEPENDENCIES: u32 = 1;
 
 /// A node of a graph that streams are being captured into: a point of the capture that work
-/// captured later, on any stream of the same capture, is ordered after ([`fence`]), or that an
-/// earlier point is ordered before ([`CaptureNode::precede`]).
+/// captured later, on any stream of the same capture, is ordered after ([`fence`], [`join`]),
+/// or that an earlier point is ordered before ([`CaptureNode::precede`]).
 ///
-/// It names an empty node, which orders its dependencies and does no work. The handle is valid
-/// while the capture is in progress and in the template the capture ends with; it is used only
-/// during the capture, on the capturing thread.
+/// A fence names an empty node, which orders its dependencies and does no work; a stream's
+/// [`frontier`] names the nodes it captured last, kernels among them. The handle is valid while
+/// the capture is in progress and in the template the capture ends with; it is used only during
+/// the capture, on the capturing thread.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CaptureNode {
     graph: Handle,
@@ -676,6 +700,101 @@ pub fn resume(stream: &Stream, nodes: &[CaptureNode]) -> Result<()> {
                 handles.as_mut_ptr(),
                 std::ptr::null(),
                 handles.len(),
+                SET_CAPTURE_DEPENDENCIES,
+            )
+        },
+        "cuStreamUpdateCaptureDependencies_v2",
+    )
+}
+
+/// The nodes the next operation captured on `stream` would depend on: where the stream's captured
+/// work stands, for a [`join`] of another stream of the capture to it
+/// (`cuStreamGetCaptureInfo_v3`). Empty for a stream that is not being captured.
+///
+/// # Errors
+///
+/// The driver's refusal of the query.
+pub fn frontier(stream: &Stream) -> Result<Vec<CaptureNode>> {
+    let (status, graph, nodes) = capture_state(stream)?;
+    if status != sys::CU_STREAM_CAPTURE_STATUS_ACTIVE {
+        return Ok(Vec::new());
+    }
+    Ok(nodes
+        .into_iter()
+        .map(|node| CaptureNode { graph, node })
+        .collect())
+}
+
+/// Orders the next operation captured on `stream` after `branch`, the [`frontier`] of another
+/// stream of the capture that `stream` already waited for (`Stream::wait_event`), through one
+/// empty node added now: among the stream's dependencies the empty node takes the place of the
+/// branch's nodes, and every other dependency keeps its edge data
+/// (`cuGraphAddEmptyNode`, `cuStreamUpdateCaptureDependencies`).
+///
+/// The kernel captured next then depends on the stream's own predecessor through the edge its
+/// launch makes (programmatic for a programmatic dependent launch) and on the branch through the
+/// empty node's full edge, instead of through a programmatic edge to the branch's kernel as well.
+/// The order of execution is the same either way: the empty node ends once the branch's nodes
+/// ended. In the decode graphs' kernel records, no kernel node with programmatic edges from two
+/// or more kernels ever started before the last of them ended, while kernels with one such edge
+/// mostly started ahead of their predecessor's end; the empty node, created after the stream's
+/// own predecessor, leaves the joining kernel one programmatic edge.
+///
+/// Nothing changes when none of the branch's nodes is among the stream's dependencies (an
+/// earlier join or a fence ordered them already) or when the stream is not being captured.
+///
+/// # Errors
+///
+/// [`Error::InvalidArgument`] for a node of `branch` of another capture's graph; the driver's
+/// refusal.
+pub fn join(stream: &Stream, branch: &[CaptureNode]) -> Result<()> {
+    let (status, graph, dependencies, edges) = capture_edges(stream)?;
+    if status != sys::CU_STREAM_CAPTURE_STATUS_ACTIVE || branch.is_empty() {
+        return Ok(());
+    }
+    if branch.iter().any(|node| node.graph != graph) {
+        return Err(Error::invalid(
+            "a join of a branch of another capture's graph",
+        ));
+    }
+
+    // The stream's dependencies apart from the branch's nodes, with their edge data.
+    let joined = |node: &Handle| branch.iter().any(|ended| ended.node == *node);
+    if !dependencies.iter().any(joined) {
+        return Ok(());
+    }
+    let mut kept: Vec<Handle> = Vec::with_capacity(dependencies.len());
+    let mut kept_edges: Vec<sys::CUgraphEdgeData> = Vec::with_capacity(dependencies.len());
+    for (index, node) in dependencies.iter().enumerate() {
+        if !joined(node) {
+            kept.push(*node);
+            kept_edges.push(edges.get(index).copied().unwrap_or_default());
+        }
+    }
+
+    let driver = driver::driver()?;
+    let ends: Vec<Handle> = branch.iter().map(|node| node.node).collect();
+    let mut empty: Handle = std::ptr::null_mut();
+    driver.check(
+        // SAFETY: the graph is the one being captured, to which the driver allows adding nodes
+        // during the capture; the dependency array holds `len` nodes of it, and the driver
+        // writes the new node's handle to the local `empty`.
+        unsafe { (driver.graph_add_empty_node)(&mut empty, graph, ends.as_ptr(), ends.len()) },
+        "cuGraphAddEmptyNode",
+    )?;
+
+    // The empty node's edge into the next operation takes default data: a full dependency.
+    kept.push(empty);
+    kept_edges.push(sys::CUgraphEdgeData::default());
+    driver.check(
+        // SAFETY: the stream is being captured into `graph`, of which every handle is a node;
+        // the edge-data array holds one datum per handle.
+        unsafe {
+            (driver.stream_update_capture_dependencies)(
+                stream.handle(),
+                kept.as_mut_ptr(),
+                kept_edges.as_ptr(),
+                kept.len(),
                 SET_CAPTURE_DEPENDENCIES,
             )
         },
