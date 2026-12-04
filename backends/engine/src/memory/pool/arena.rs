@@ -741,9 +741,12 @@ impl Arena {
         Ok(())
     }
 
-    /// The given-back segments to create again (up to `limit`, or all), for the caller to create
-    /// outside the cache's lock and the worker thread, then [`Self::commit_restore`].
-    pub(crate) fn prepare_restore(&self, limit: Option<u32>) -> Result<Option<SplitRestore>> {
+    /// The given-back segments to create again, those before segment `to` (every one for
+    /// `None`), for the caller to create outside the cache's lock and the worker thread, then
+    /// [`Self::commit_restore`]. `to` counts segments from the arena's first, not from those
+    /// held, so every rank of a region asked for the same `to` ends holding the same segments
+    /// whatever each held before; none when the arena holds segment `to` already.
+    pub(crate) fn prepare_restore(&self, to: Option<u32>) -> Result<Option<SplitRestore>> {
         let device = self.device()?;
         let Some(segments) = device.segments.as_ref() else {
             return Err(Error::Invalid(format!(
@@ -754,10 +757,8 @@ impl Arena {
         };
 
         let from = segments.released_from;
-        let count = limit.map_or(segments.count(), |limit| {
-            from.saturating_add(limit).min(segments.count())
-        });
-        if from == count {
+        let count = to.map_or(segments.count(), |to| to.min(segments.count()));
+        if count <= from {
             return Ok(None);
         }
         let first = u64::from(segments.first_unit(from)) * self.unit_bytes;

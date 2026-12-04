@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use storage::runtime::{Completion, GroupId, Open, Opened, Request, RequestId, Segments};
 
 use crate::batch::{Batch, BatchOutput, Capacity, ErrorCode};
-use crate::memory::pool::info::CacheTable;
+use crate::memory::pool::info::{CacheTable, SegmentReach};
 use crate::memory::room::{DeviceRoom, ProcessUse, Room, UpdateRoom, WeightsUpdated};
 use crate::worker::capture::Key;
 
@@ -215,12 +215,13 @@ pub enum DataOperation {
         region: u8,
         from: u32,
     },
-    /// Creates again the first `count` segments of device region `region` the ranks of `groups`
-    /// gave back, or all of them. Responds to each such rank's segment table of the region.
+    /// Creates again the segments of device region `region` the ranks of `groups` gave back that
+    /// lie before segment `to`, counted from each arena's first, or all of them. Responds to each
+    /// such rank's segment table of the region.
     CreateSegments {
         groups: Vec<GroupId>,
         region: u8,
-        count: Option<u32>,
+        to: Option<u32>,
     },
     /// Responds to the segment table of device region `region` of every rank of `groups`.
     SegmentTables { groups: Vec<GroupId>, region: u8 },
@@ -230,8 +231,8 @@ pub enum DataOperation {
     /// (`PlaceRemote`) after the ranks released or created segments, so the run index that
     /// resolves a lend follows them.
     Places { groups: Option<Vec<GroupId>> },
-    /// Responds how many of the segments of device region `region` the ranks of `groups` gave
-    /// back every such rank has room for; none when no such rank splits its memory of it.
+    /// Responds what the ranks of `groups` hold of device region `region` and how many segments
+    /// they have room to hold ([`SegmentReach`]); none when no such rank splits its memory of it.
     FittingSegments { groups: Vec<GroupId>, region: u8 },
     /// Responds to the room of the device of every rank of `groups` whose memory of device region
     /// `region` is split.
@@ -401,8 +402,10 @@ pub(crate) enum OperatedReply {
     /// Per rank whose units the scheduler node states, its host's Storage Server endpoint and
     /// where it keeps its part of its arena's units (`Places`).
     Places(Vec<(String, Place)>),
-    /// Segment count bound (`FittingSegments`, `WarmSegments`).
+    /// Segment count bound (`WarmSegments`).
     Count(Option<u32>),
+    /// What a region's ranks hold and have room for (`FittingSegments`).
+    Reach(Option<SegmentReach>),
     /// Per-rank GPU UUID, room, and unit bytes (`DeviceRooms`).
     DeviceRooms(Vec<([u8; 16], Room, u64)>),
     /// Per-GPU required room for warm startup (`WarmRooms`).
@@ -431,6 +434,7 @@ impl OperatedReply {
             Self::Tables(_) => "tables",
             Self::Places(_) => "places",
             Self::Count(_) => "count",
+            Self::Reach(_) => "reach",
             Self::DeviceRooms(_) => "device_rooms",
             Self::WarmRooms(_) => "warm_rooms",
             Self::UpdateRooms(_) => "update_rooms",
@@ -854,12 +858,12 @@ mod link_tests {
             DataOperation::CreateSegments {
                 groups: groups.clone(),
                 region: 4,
-                count: Some(2),
+                to: Some(2),
             },
             DataOperation::CreateSegments {
                 groups: groups.clone(),
                 region: 5,
-                count: None,
+                to: None,
             },
             DataOperation::SegmentTables {
                 groups: groups.clone(),

@@ -47,11 +47,13 @@
 //!    ends its retention, and the GPU's quota usage drops with the last rank. A start whose ranks
 //!    are warm releases so the tail segments its quotas no longer hold beside the warm processes,
 //!    as many as [`WeightBinding::warm_segments`] leaves, before its regions hold any unit.
-//! 2. **Create given-back segments**, for a region to grow past the space's free ranges, as many
-//!    as [`WeightBinding::fitting_segments`] finds room for: [`WeightBinding::create_segments`]:
-//!    every rank of the region creates them again at their addresses and resets their units; the
-//!    head sends `Grant` for each segment the ranks hold now beyond those the space held; then
-//!    the schedulers `Resize` their regions into them.
+//! 2. **Create given-back segments**, for a region to grow past the space's free ranges, up to
+//!    one count of segments from the arena's first that every rank has room for
+//!    ([`WeightBinding::fitting_segments`]): [`WeightBinding::grow_segments`]: every rank of the
+//!    region creates the given-back segments before it again at their addresses and resets their
+//!    units, and a rank a partly failed create left holding more gives back those past it, so
+//!    every rank holds the same segments; the head sends `Grant` for each segment the ranks hold
+//!    now beyond those the space held; then the schedulers `Resize` their regions into them.
 //! 3. **Sleep**: the schedulers detach every owner and `Resize` every device region to nothing,
 //!    having stored what the write policy keeps; the head withdraws every segment;
 //!    [`WeightBinding::sleep`] releases them all and suspends the graph pools.
@@ -1799,11 +1801,9 @@ impl WeightBinding {
                     .collect();
                 service::msgpack::encode(&devices)
             }
-            Op::CreateSegments {
-                groups,
-                region,
-                count,
-            } => service::msgpack::encode(&self.create_segments(&groups, region, count)?),
+            Op::CreateSegments { groups, region, to } => {
+                service::msgpack::encode(&self.create_segments(&groups, region, to)?)
+            }
             Op::SegmentTables { groups, region } => {
                 service::msgpack::encode(&self.segment_tables(&groups, region)?)
             }
