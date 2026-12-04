@@ -91,9 +91,16 @@ fn no_room() -> Arc<dyn crate::memory::room::RoomAsk> {
 
 /// Opens admission on `engine` as its process does when the engine is promoted: once its start
 /// ends unparked, and at each `Promote` that finds it parked, a rollback's included
-/// (`MainProcess::open_admission`).
+/// (`MainProcess::open_admission`). A target settles first; on the meta device its ranks hold no
+/// GPU its predecessor could hold, so it settles at once.
 fn open_admission(engine: &Engine) {
-    promote(&engine.inboxes(), engine.head.as_deref(), &engine.binding).unwrap();
+    promote(
+        &engine.inboxes(),
+        engine.head.as_deref(),
+        &engine.binding,
+        engine.settle.as_deref(),
+    )
+    .unwrap();
 }
 
 /// Drains `engine` beside an epoch of the same layout, which keeps the regions the two share
@@ -168,6 +175,7 @@ fn update(server: &StorageServer) -> (Engine, EngineArgs, Open) {
     target.engine = 2;
     target.predecessor = Some(proto::request::wire::Predecessor {
         epoch: serving.epoch,
+        lent: 0.0,
     });
     target.engine_config.kv_cache.arena_bytes = NonZeroU64::new(TARGET_ARENA_BYTES);
 
@@ -413,6 +421,7 @@ fn a_standby_of_the_serving_epoch_opens_a_session_of_its_own_and_maps_its_region
     parked.engine = launch.engine + 1;
     parked.predecessor = Some(proto::request::wire::Predecessor {
         epoch: launch.epoch,
+        lent: 0.0,
     });
     let liveness = Liveness::new(Arc::new(|| {}));
     let standby = start(&parked, &storage, built_in_schedule(), liveness, no_room()).unwrap();

@@ -1012,6 +1012,7 @@ impl Replica {
 
         args.predecessor = Some(wire::Predecessor {
             epoch: serving.epoch(),
+            lent: 0.0,
         });
         args.standby_storage = match storage {
             Storage::Resident => crate::config::StandbyStorage::Resident,

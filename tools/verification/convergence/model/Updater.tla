@@ -752,10 +752,10 @@ RecoveryRoom(w, e) ==
 
 \* Hazard `UntaggedReports`: a report of another update is taken as this update's.
 \* An engine that loads the generation it prepares asks for the room its quota lacks where it
-\* cannot make it itself (one with no session with its host's Storage Server): the leader has the
-\* serving engines give back their KV caches' tails for it, as for an epoch update's target
-\* (`RoomMade`). A program update prepares nothing, and an update past its preparation no longer
-\* loads: either refuses.
+\* cannot decide it itself (one with no session with its host's Storage Server): the leader
+\* decides it, as for an epoch update's target (`RoomMade`), and refuses it, since no serving
+\* engine gives back its KV cache for an update. A program update prepares nothing, and an update
+\* past its preparation no longer loads: either refuses.
 GenerationReport(w, i, r) ==
     LET u == U(w)
     \* A program update commands its engines nothing: no report answers what it awaits. A report
@@ -815,7 +815,7 @@ ReportArrived(w, host, launch, r) ==
     LET u == U(w)
         at == NodeOf(u, host, launch)
     IN IF at.i = 0 THEN RefuseRoom(w, launch, r)
-       \* An epoch update's serving engines make room for its targets; none asks room of its own.
+       \* An epoch update's serving engines ask no room of their own.
        ELSE IF u.form = "epoch" /\ ~at.target /\ r.k = "room_wanted" THEN RefuseRoom(w, launch, r)
        ELSE IF u.form # "epoch" THEN GenerationReport(w, at.i, r)
        ELSE IF at.target THEN TargetReport(w, at.i, r)

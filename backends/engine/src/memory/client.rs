@@ -1032,16 +1032,6 @@ impl StorageClient {
         Ok(())
     }
 
-    /// Truncates this head's cached segment table for `region`'s memory space to `kept` segments
-    /// without issuing a `Withdraw` RPC: used when another epoch sharing the same buffer-pool
-    /// region already withdrew those tail segments during `MakeRoom` and this epoch is only
-    /// dropping its own local retention of them.
-    pub(crate) fn truncate_table(&mut self, region: &str, kept: usize) {
-        self.change_table(region, |table| {
-            table.truncate(kept);
-        });
-    }
-
     /// Applies `change` to the segment table of the memory space of the region named `region`,
     /// as the session's response states it for every region of that space: the Storage Server keeps
     /// one table per space. Nothing changes before the session is open, or for a region it does

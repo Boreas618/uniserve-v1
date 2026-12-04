@@ -218,7 +218,6 @@ impl Bench {
             client: Arc::clone(&client),
             weights: Arc::clone(&weights),
             cache: None,
-            min_cache_units: 0,
             graphs: Arc::clone(&graphs),
             stream: Stream::new(device).unwrap(),
             unattributed: 0,

@@ -266,12 +266,22 @@ impl Local {
                     Err(error) => reply.error = format!("{error:#}"),
                 }
             }
-            Some(request::Kind::Usage(query)) => match self
-                .claims
-                .usage(&query.deployment)
-                .and_then(|usage| Ok(storage::protocol::encode(&usage)?))
-            {
-                Ok(usage) => reply.kind = Some(reply::Kind::Usage(UsageReport { usage })),
+            Some(request::Kind::Usage(query)) => match self.claims.usage(&query.deployment) {
+                Ok(usage) => {
+                    // The GPUs' memory is read after the quotas, so what it shows free outside
+                    // them is no older than they are.
+                    let devices = if query.devices {
+                        gpu_memory(&usage.quotas)
+                    } else {
+                        Vec::new()
+                    };
+                    match storage::protocol::encode(&usage) {
+                        Ok(usage) => {
+                            reply.kind = Some(reply::Kind::Usage(UsageReport { usage, devices }));
+                        }
+                        Err(error) => reply.error = format!("{error:#}"),
+                    }
+                }
                 Err(error) => reply.error = format!("{error:#}"),
             },
             Some(request::Kind::ThrottleTransfers(throttle)) => {
@@ -1702,4 +1712,36 @@ fn downstream_exit(exit: proto::process::Exit) -> Downstream {
             kind: Some(event::Kind::Exit(exit)),
         })),
     }
+}
+
+/// The memory of every GPU `quotas` name, as NVML reads it now: what an epoch update lends the
+/// deployment's quota beside the serving epoch is bounded by what the devices hold free outside
+/// the quotas. A GPU NVML cannot read is left out, and none is stated when NVML cannot start (a
+/// host of no driver), so the update lends nothing there.
+fn gpu_memory(quotas: &[storage::protocol::Quota]) -> Vec<proto::process::GpuMemory> {
+    let nvml = match platform::Nvml::init() {
+        Ok(nvml) => nvml,
+        Err(error) => {
+            tracing::warn!(%error, "NVML cannot read the GPUs' memory: no memory is stated");
+            return Vec::new();
+        }
+    };
+    let gpus: std::collections::BTreeSet<[u8; 16]> = quotas.iter().map(|quota| quota.gpu).collect();
+    gpus.into_iter()
+        .filter_map(|gpu| match nvml.storage_of(platform::DeviceUuid(gpu)) {
+            Ok(memory) => Some(proto::process::GpuMemory {
+                gpu: gpu.to_vec(),
+                total: memory.total,
+                free: memory.free,
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    gpu = %platform::DeviceUuid(gpu),
+                    %error,
+                    "NVML cannot read the GPU's memory"
+                );
+                None
+            }
+        })
+        .collect()
 }

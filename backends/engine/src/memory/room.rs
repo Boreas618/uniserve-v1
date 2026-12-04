@@ -1,12 +1,17 @@
-//! Room in a GPU's quota that a starting rank asks the epoch that serves beside it to give.
+//! Room in a GPU's quota: what a starting rank lacks and asks for, and what a generation update
+//! takes.
 //!
 //! An epoch update's target starts beside the serving epoch, and both divide one quota per GPU
-//! (`docs/admin.md`, "The KV cache's storage and the weights"). Where the target's start takes
-//! quota it measured exactly what it lacks: a weight publication the quota refuses, the
-//! division's fewest bytes ([`fewest`]), and the warm process its own segments do not cover. There
-//! it asks through [`RoomAsk`]: the daemon has the serving engines give back the tail of their KV
-//! caches until each named GPU's quota holds the stated bytes beside everything it reserves,
-//! and the ask returns once they did, or with why they could not.
+//! (`docs/admin.md`, "The KV cache's storage and the weights"). For the update the leader raises
+//! the deployment's limit of each GPU by what the device holds outside the quota, so the target
+//! loads and warms up beside the serving epoch, whose KV cache fills its own share; the target
+//! instantiates its graphs and creates its KV cache only once its predecessor exited, in its own
+//! share again (`crate::process::epoch::settle`). Where a start takes quota it measures exactly
+//! what it lacks: a weight publication the quota refuses, the division's fewest bytes
+//! ([`fewest`]), and the warm process its segments do not cover. There it asks through
+//! [`RoomAsk`], which the leader decides: a recovery's start is given the room from the closed
+//! epochs it retained, and every other ask is refused, since no serving epoch gives back its KV
+//! cache for an update.
 //!
 //! The bytes of an ask are absolute, as `ResizeCache { MakeRoom }` states them: what the quota
 //! must have room for, not what it lacks. A rank turns what it lacks into that figure with
@@ -162,25 +167,32 @@ pub(crate) struct WeightsUpdated {
 }
 
 /// The asks of a start for room in its GPUs' quotas.
+///
+/// The leader decides each ask (`crate::process::room::Relay`): a recovery's start is given the
+/// room from the storage of the closed epochs the recovery retained, and every other ask is
+/// refused. No serving epoch gives back any of its KV cache for a start or a generation: an
+/// update's target loads beside the serving epoch in the device memory the leader lends the
+/// deployment's quota for the update, so a target that lacks room fails with the refusal, naming
+/// the GPUs and bytes it lacked, and the update is abandoned while the serving epoch serves on.
 pub(crate) trait RoomAsk: Send + Sync {
     /// Asks for `devices`'s room and waits until it is made.
     ///
     /// # Errors
     ///
-    /// Why the room was not made: the serving engines could not give it back, or the process ends
-    /// first. The start fails with it, as it fails for want of room otherwise.
+    /// Why the room was not made: the leader refused it, or the process ends first. The start
+    /// fails with it, as it fails for want of room otherwise.
     fn ask(&self, devices: &[DeviceRoom]) -> Result<(), String>;
 }
 
-/// No room is asked of anyone: a start of a test with no serving epoch beside it to give any,
-/// whose want of room fails it.
+/// No room is asked of anyone: a start of a test with no leader to decide its asks, whose want
+/// of room fails it.
 #[cfg(test)]
 pub(crate) struct NoRoom;
 
 #[cfg(test)]
 impl RoomAsk for NoRoom {
     fn ask(&self, _: &[DeviceRoom]) -> Result<(), String> {
-        Err("no serving epoch is asked to make room for this start".to_owned())
+        Err("no leader is asked to make room for this start".to_owned())
     }
 }
 
@@ -216,13 +228,6 @@ pub(crate) fn fewest(
     fixed.saturating_add(first.max(least))
 }
 
-/// The bytes by which a rank's warm process passes what its GPU's quota holds once its own
-/// segments past its fewest are given back: `excess` (`division::excess`) less `own`, those
-/// segments' bytes. Zero when they cover it.
-pub(crate) fn warm_lacking(excess: u64, own: u64) -> u64 {
-    excess.saturating_sub(own)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,7 +254,5 @@ mod tests {
     #[test]
     fn a_start_asks_for_the_room_it_has_and_the_room_it_lacks() {
         assert_eq!(wanted(1_000, 4_000), 5_000);
-        assert_eq!(warm_lacking(5_000, 3_000), 2_000);
-        assert_eq!(warm_lacking(2_000, 3_000), 0);
     }
 }

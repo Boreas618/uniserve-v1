@@ -35,7 +35,7 @@ enum ReplyKind {
     Devices,
     Tables,
     Places,
-    Count,
+    Gpus,
     Reach,
     DeviceRooms,
     WarmRooms,
@@ -56,7 +56,7 @@ impl ReplyKind {
             | DataOperation::Sleep => Self::Tables,
             DataOperation::Places { .. } => Self::Places,
             DataOperation::FittingSegments { .. } => Self::Reach,
-            DataOperation::WarmSegments { .. } => Self::Count,
+            DataOperation::PredecessorGpus { .. } => Self::Gpus,
             DataOperation::DeviceRooms { .. } => Self::DeviceRooms,
             DataOperation::WarmRooms { .. } => Self::WarmRooms,
             DataOperation::UpdateRoom { .. } => Self::UpdateRooms,
@@ -96,8 +96,8 @@ impl ReplyKind {
             Self::Places => service::msgpack::decode(bytes)
                 .map(OperatedReply::Places)
                 .map_err(decode_err),
-            Self::Count => service::msgpack::decode(bytes)
-                .map(OperatedReply::Count)
+            Self::Gpus => service::msgpack::decode(bytes)
+                .map(OperatedReply::Gpus)
                 .map_err(decode_err),
             Self::Reach => service::msgpack::decode(bytes)
                 .map(OperatedReply::Reach)
@@ -1039,8 +1039,8 @@ mod tests {
             let operate: Operate = Box::new(move |operation| {
                 lock(&log).push(operation.clone());
                 match operation {
-                    DataOperation::WarmSegments { region, .. } => {
-                        service::msgpack::encode(&Some(u32::from(region)))
+                    DataOperation::PredecessorGpus { epoch } => {
+                        service::msgpack::encode(&vec![[u8::try_from(epoch).unwrap_or(0); 16]])
                             .map_err(|error| error.to_string())
                     }
                     _ => Err("this peer refuses the operation".to_owned()),
@@ -1062,19 +1062,10 @@ mod tests {
         });
 
         let sent = [
-            DataOperation::WarmSegments {
-                groups: Vec::new(),
-                region: 3,
-            },
+            DataOperation::PredecessorGpus { epoch: 3 },
             DataOperation::Sleep,
-            DataOperation::WarmSegments {
-                groups: Vec::new(),
-                region: 1,
-            },
-            DataOperation::WarmSegments {
-                groups: Vec::new(),
-                region: 2,
-            },
+            DataOperation::PredecessorGpus { epoch: 1 },
+            DataOperation::PredecessorGpus { epoch: 2 },
         ];
         let responses: Vec<PendingResponse> = sent
             .iter()
@@ -1090,7 +1081,7 @@ mod tests {
             .iter()
             .map(|response| operated(1, response).map_err(|error| error.to_string()))
             .collect();
-        assert_eq!(replies[0], Ok(OperatedReply::Count(Some(3))));
+        assert_eq!(replies[0], Ok(OperatedReply::Gpus(vec![[3; 16]])));
         assert!(
             replies[1]
                 .as_ref()
@@ -1098,8 +1089,8 @@ mod tests {
             "{:?}",
             replies[1]
         );
-        assert_eq!(replies[2], Ok(OperatedReply::Count(Some(1))));
-        assert_eq!(replies[3], Ok(OperatedReply::Count(Some(2))));
+        assert_eq!(replies[2], Ok(OperatedReply::Gpus(vec![[1; 16]])));
+        assert_eq!(replies[3], Ok(OperatedReply::Gpus(vec![[2; 16]])));
         assert_eq!(*lock(&operated_log), sent);
 
         remote.close();

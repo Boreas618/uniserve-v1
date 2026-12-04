@@ -249,7 +249,10 @@ fn a_targets_launch_states_its_generation_and_whether_it_parks() {
     assert_eq!(launch.world_size, 1);
     assert!(!launch.parked());
 
-    args.predecessor = Some(wire::Predecessor { epoch: 3 });
+    args.predecessor = Some(wire::Predecessor {
+        epoch: 3,
+        lent: 0.0,
+    });
     let parked = control.target_world(&args, &[10]).unwrap();
     assert!(parked[0].0.parked());
     assert_eq!(parked[0].0.epoch, 3);

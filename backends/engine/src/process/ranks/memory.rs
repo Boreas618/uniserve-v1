@@ -573,11 +573,19 @@ impl ModelRunner {
             );
         }
 
-        // Every rank of a region creates the same segments of it before its warm-up: every whole
-        // segment the quota holds now beside the process measured before the warm-up. The
-        // warm-up then grows the process outside the quota, and once warm the rank gives back the
-        // tail segments that no longer fit beside it (`epoch::keep_warm_segments`).
-        let first = first_units(units, (unit, cost), granularity, remainder);
+        // Every rank of a region creates the same segments of it before its warm-up: the fewest
+        // whole segments that hold the cache's fewest units and every slot's state, as far as the
+        // quota holds them now beside the process measured before the warm-up. The warm-up and
+        // the instantiation of its graphs grow the process in the quota the cache has not taken,
+        // and the rest of the cache is created once the graphs are instantiated
+        // (`epoch::create_fitting`), so no segment is given back for the graphs.
+        let fewest = fewest_segments(
+            units,
+            u64::from(least).saturating_add(states),
+            unit,
+            granularity,
+        );
+        let first = first_units(units, (unit, cost), granularity, remainder).min(fewest);
         let agreed = host
             .all_reduce_min(&[i64::from(first)])
             .context("agreeing the units the ranks create at their start")?;
@@ -588,7 +596,8 @@ impl ModelRunner {
     /// This rank's share of its GPU's storage, and the fraction of the GPU its epoch's quota of
     /// the GPU is limited to (`WorkerGroupConfig::fraction`, `WorkerGroupConfig::device_fraction`):
     /// its worker group's `mem_fraction_static`, or the deployment's, and the shares of every
-    /// rank the deployment places on the GPU.
+    /// rank the deployment places on the GPU, with the fraction the leader lends an epoch
+    /// update's target beside its predecessor ([`super::model::lent`]).
     ///
     /// # Errors
     ///
@@ -602,10 +611,12 @@ impl ModelRunner {
         let group = &groups[group];
 
         let deployment = config.mem_fraction_static;
-        Ok((
-            group.fraction(deployment),
-            WorkerGroupConfig::device_fraction(groups, &group.ranks[position], deployment),
-        ))
+        // A target beside its predecessor states the limit the leader raised for the update by
+        // the device memory outside the quota, which both epochs then divide; its own share, which
+        // its division numbers its cache from, stays the deployment's.
+        let device = WorkerGroupConfig::device_fraction(groups, &group.ranks[position], deployment)
+            + super::model::lent(&self.launch);
+        Ok((group.fraction(deployment), device.min(1.0)))
     }
 }
 
@@ -646,6 +657,21 @@ fn startup_segment_bytes(units: u32, start_units: u32, unit: u64, granularity: u
             .saturating_mul(u64::from(per_segment))
             .saturating_mul(unit)
     })
+}
+
+/// The units of the fewest whole segments of an arena of `units` units of `unit` bytes, split into
+/// segments of whole `granularity`-byte multiples of the allocation granularity, that hold
+/// `needed` units: what a start creates before its warm-up. Zero when the arena does not split.
+fn fewest_segments(units: u32, needed: u64, unit: u64, granularity: u64) -> u32 {
+    let Some((count, per_segment)) = segments::segment_layout(units, unit, granularity) else {
+        return 0;
+    };
+    let segments = needed
+        .div_ceil(u64::from(per_segment).max(1))
+        .clamp(1, u64::from(count.max(1)));
+    u32::try_from(segments)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(per_segment)
 }
 
 /// The units of an arena of `units` units of `unit` bytes costing `cost` each, split into

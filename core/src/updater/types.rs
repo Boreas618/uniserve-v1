@@ -538,10 +538,11 @@ pub struct Program {
     pub(super) restore: bool,
 }
 
-/// Make room in the serving engines' GPU quotas for the target of update `update`, launch
-/// `launch` on `host`, which asked for it with ask `id`, naming each GPU's identity and the bytes
-/// its quota must hold. Only [`Updater`] constructs one; its result is [`Room::made`] or
-/// [`Room::refused`].
+/// Decide the room engine `launch` on `host`, started or prepared by update `update`, asked for
+/// in its GPUs' quotas with ask `id`, naming each GPU's identity and the bytes its quota must
+/// hold: the leader makes a recovery's from the closed epochs it retained and refuses every other,
+/// since no serving engine gives back its KV cache for an update. Only [`Updater`] constructs
+/// one; its result is [`Room::made`] or [`Room::refused`].
 #[cfg_attr(any(test, feature = "verification"), derive(Clone))]
 #[derive(Debug, PartialEq, Eq)]
 #[must_use = "an effect of the updater is carried out and its end reported by consuming it"]

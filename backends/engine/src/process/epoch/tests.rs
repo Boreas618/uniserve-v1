@@ -118,19 +118,31 @@ fn an_epoch_of_the_same_layout_resizes_the_shared_region_to_its_own_capacity() {
         kv,
         "an epoch of the same layout names the node's region"
     );
-    promote(&target.schedulers, Some(&target.head), &target.binding).unwrap();
+    promote(
+        &target.schedulers,
+        Some(&target.head),
+        &target.binding,
+        None,
+    )
+    .unwrap();
     assert_eq!(node.units_seen(READER), half);
 
     // The rollback: the node serves again, at its own size, and the target goes.
-    promote(&node.schedulers, Some(&node.head), &node.binding).unwrap();
+    promote(&node.schedulers, Some(&node.head), &node.binding, None).unwrap();
     assert_eq!(node.units_seen(READER), whole);
     drop(target);
 
     let shrunk = node.successor(3, KV_UNITS / 2);
-    promote(&shrunk.schedulers, Some(&shrunk.head), &shrunk.binding).unwrap();
+    promote(
+        &shrunk.schedulers,
+        Some(&shrunk.head),
+        &shrunk.binding,
+        None,
+    )
+    .unwrap();
     assert_eq!(node.units_seen(READER), half);
     let grown = node.successor(4, KV_UNITS);
-    promote(&grown.schedulers, Some(&grown.head), &grown.binding).unwrap();
+    promote(&grown.schedulers, Some(&grown.head), &grown.binding, None).unwrap();
     assert_eq!(node.units_seen(READER), whole);
 }
 
@@ -160,11 +172,17 @@ fn a_rollback_promotion_shrinks_the_region_off_the_targets_own_segments() {
     lock(&target.head)
         .grant("kv", created, 2 * SEGMENT_UNITS, SEGMENT_UNITS)
         .unwrap();
-    promote(&target.schedulers, Some(&target.head), &target.binding).unwrap();
+    promote(
+        &target.schedulers,
+        Some(&target.head),
+        &target.binding,
+        None,
+    )
+    .unwrap();
     assert_eq!(node.units_seen(READER), 3 * SEGMENT_UNITS - 1);
 
     // The rollback: the node serves again over its own segments only.
-    promote(&node.schedulers, Some(&node.head), &node.binding).unwrap();
+    promote(&node.schedulers, Some(&node.head), &node.binding, None).unwrap();
     assert_eq!(node.units_seen(READER), 2 * SEGMENT_UNITS - 1);
 
     // The target ends without withdrawing what it granted. Its segment holds no unit of a

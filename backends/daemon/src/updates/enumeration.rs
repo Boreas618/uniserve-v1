@@ -399,8 +399,10 @@ impl Deployment {
                         args.host = engine.host.to_owned();
                         args.rank = engine.rank;
                         args.engine = engine.launch;
-                        args.predecessor =
-                            Some(proto::request::wire::Predecessor { epoch: SERVING });
+                        args.predecessor = Some(proto::request::wire::Predecessor {
+                            epoch: SERVING,
+                            lent: 0.0,
+                        });
                         if engine.head != engine.launch {
                             args.world = Some(proto::config::World {
                                 scheduler: engine.head,

@@ -102,7 +102,7 @@ use self::update::{
     Cuda, Prepared, State, backend, bracket, check_prepared_copies, first_uses,
     needs_generation_capture, same_launches, shadowed, split_region,
 };
-pub use self::update::{Graph, Launches, Probed};
+pub use self::update::{Graph, Launches};
 pub(crate) use self::update::{RetargetPlan, Retargeted};
 
 use std::borrow::Cow;
@@ -242,25 +242,6 @@ fn computing<T>(
 /// values of a closure that computes over a few index ranges and constants, such as the settle of
 /// the request slots' state rings, so no eager computation runs without an input buffer.
 pub const EAGER_STAGING: usize = 1 << 20;
-
-/// The device bytes a probe of the warm-up's instantiation measures at least before it stops
-/// ([`Graphs::probe`]): many times the 2 MiB chunks the driver's memory grows by, so that the
-/// cost per kernel node read from it is not the rounding of a few chunks.
-pub const PROBE_BYTES: u64 = 256 << 20;
-
-/// The order in which a probe instantiates `count` graphs sorted by size ([`Graphs::probe`]):
-/// their positions in the bit-reversed order of their binary numbers, so that every prefix of the
-/// order is spread evenly over the sizes (the first half of any prefix of a power of two's length
-/// takes one position from each half of the sorted graphs, a quarter from each quarter, and so
-/// on). However few graphs the probe instantiates, they are a cross-section of all of them.
-pub(crate) fn spread(count: usize) -> Vec<usize> {
-    let bits = usize::BITS - count.saturating_sub(1).leading_zeros();
-    let mut order: Vec<usize> = (0..count).collect();
-    if bits > 0 {
-        order.sort_by_key(|&position| position.reverse_bits() >> (usize::BITS - bits));
-    }
-    order
-}
 
 /// What one capture cost, as the capture thread measured it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]

@@ -1937,4 +1937,10 @@ message Predecessor {
   // The epoch the predecessor executes.
   uint64 epoch = 1;
   reserved 2;
+  // The fraction of each GPU the leader lends the deployment's quota while an
+  // epoch update's target starts beside a predecessor of another epoch: what
+  // the devices held outside the quota as the update began. The target states
+  // its limit raised by it until its predecessor exited, then the deployment's
+  // own share again. Zero for a standby, and when nothing was lent.
+  double lent = 3;
 }

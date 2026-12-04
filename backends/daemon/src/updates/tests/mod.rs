@@ -411,7 +411,10 @@ fn target_launch(host: &str, rank: u32, launch: u64) -> proto::config::EngineArg
     args.host = host.to_owned();
     args.rank = rank;
     args.engine = launch;
-    args.predecessor = Some(proto::request::wire::Predecessor { epoch: SERVING });
+    args.predecessor = Some(proto::request::wire::Predecessor {
+        epoch: SERVING,
+        lent: 0.0,
+    });
     args
 }
 

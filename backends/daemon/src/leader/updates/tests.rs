@@ -642,6 +642,7 @@ fn transfer_deficit_devices_flags_only_peer_host_gpus_with_transfer_headroom_def
             ],
             host_storage: storage::protocol::HostStorage::default(),
             tasks: Vec::new(),
+            devices: Vec::new(),
         },
         proto::admin::NodeUsage {
             host: "host-b".to_owned(),
@@ -656,6 +657,7 @@ fn transfer_deficit_devices_flags_only_peer_host_gpus_with_transfer_headroom_def
             )],
             host_storage: storage::protocol::HostStorage::default(),
             tasks: Vec::new(),
+            devices: Vec::new(),
         },
     ];
 
@@ -754,4 +756,107 @@ async fn an_abandoned_program_update_restores_a_build_that_landed_after_it() {
     assert!(ended.is_ok(), "the update ends once the restore was taken");
     assert_eq!(updates.phase_of(number), Some(Phase::Abandoned));
     leader.shutdown().await.unwrap();
+}
+
+/// One node's report of a GPU of 100 GiB whose deployment's quota is limited to `limit` GiB and
+/// holds `held` GiB of cache, whose Transfer Server's context of one GiB is not held now, and
+/// whose device NVML read with `free` GiB free; no memory is stated when `free` is `None`.
+fn memory_report(
+    gpu: [u8; 16],
+    limit: u64,
+    held: u64,
+    free: Option<u64>,
+) -> proto::admin::NodeUsage {
+    const GIB: u64 = 1 << 30;
+    proto::admin::NodeUsage {
+        host: "host-a".to_owned(),
+        quotas: vec![storage::protocol::Quota {
+            gpu,
+            deployment: Some("dep".to_owned()),
+            total: 100 * GIB,
+            limit: Some(limit * GIB),
+            reservations: vec![storage::protocol::Reservation {
+                item: storage::Item::CacheSegment,
+                scope: None,
+                epochs: vec![1],
+                segment: None,
+                bytes: held * GIB,
+            }],
+            host_link_bytes_per_second: None,
+            transfer_context: GIB,
+            transfer_staging: 0,
+        }],
+        host_storage: Default::default(),
+        tasks: Vec::new(),
+        devices: free
+            .map(|free| proto::admin::GpuMemory {
+                gpu,
+                total: 100 * GIB,
+                free: free * GIB,
+            })
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// An update lends the quota what every GPU of the deployment holds free outside its quotas:
+/// NVML's free bytes less what each quota may still take of its limit (the Transfer Server's
+/// context counted though not held), the least over the GPUs, and less what a target of a larger
+/// fraction raises the limit by first. A GPU of no stated memory lends nothing.
+#[test]
+fn an_update_lends_only_the_memory_free_outside_every_quota() {
+    // A limit of 90 GiB, 80 of them held and one kept for the Transfer Server's context: 9 GiB of
+    // the limit are still the quota's, so of 15 GiB free 6 lie outside it.
+    let first = memory_report([1; 16], 90, 80, Some(15));
+    assert_eq!(lendable(std::slice::from_ref(&first), "dep", 0.9), 0.06);
+
+    // The least over the GPUs: a second GPU of 4 GiB outside its quota bounds both.
+    let second = memory_report([2; 16], 90, 80, Some(13));
+    assert_eq!(lendable(&[first.clone(), second], "dep", 0.9), 0.04);
+
+    // A target that states 92 % of the GPU raises the limit by 2 GiB of those outside it first,
+    // and the lend is rounded down to the thousandth below what is left.
+    let raised = lendable(std::slice::from_ref(&first), "dep", 0.92);
+    assert!((0.039..0.04).contains(&raised), "{raised}");
+
+    // A device whose free memory the quota's room covers lends nothing, nor does one NVML did not
+    // read, nor another deployment's quota.
+    assert_eq!(
+        lendable(&[memory_report([3; 16], 90, 80, Some(9))], "dep", 0.9),
+        0.0
+    );
+    assert_eq!(
+        lendable(
+            &[first.clone(), memory_report([4; 16], 90, 80, None)],
+            "dep",
+            0.9
+        ),
+        0.0
+    );
+    assert_eq!(lendable(&[first], "other", 0.9), 0.0);
+}
+
+/// An epoch update's targets settle once their predecessors exited, so the update refuses, by
+/// the option's name, a previous epoch that keeps its processes (`parked`) or serves on beside
+/// the targets (a share below one).
+#[test]
+fn an_epoch_update_refuses_a_previous_epoch_that_never_exits() {
+    let mut options = crate::config::UpdateConfig {
+        previous_epoch: proto::admin::PreviousEpoch::Weights,
+        share: 1.0,
+        ..crate::config::UpdateConfig::default()
+    };
+    assert_eq!(beside_refusal(&options), None);
+
+    options.previous_epoch = proto::admin::PreviousEpoch::Parked;
+    let parked = beside_refusal(&options).unwrap();
+    assert!(
+        parked.contains("update_config.previous_epoch = \"parked\""),
+        "{parked}"
+    );
+
+    options.previous_epoch = proto::admin::PreviousEpoch::Host;
+    options.share = 0.5;
+    let part = beside_refusal(&options).unwrap();
+    assert!(part.contains("update_config.share = 0.5"), "{part}");
 }

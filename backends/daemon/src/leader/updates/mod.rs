@@ -333,6 +333,89 @@ pub(crate) fn transfer_deficit_devices(
     devices
 }
 
+/// The fraction of every GPU of `deployment` an epoch update lends its quota for the time its
+/// targets load beside the serving epoch: the least, over the GPUs `reports` name, of what the
+/// device holds free outside every quota on it, less what a target that states `target` of the
+/// GPU raises the quota's limit by first. Each GPU's free memory is NVML's at the reports
+/// (`NodeUsage::devices`); what each quota of the GPU leaves of its limit is memory it may still
+/// take, and the Transfer Server's context and stagings are counted whether it holds them or not
+/// (`division::transfer_headroom`'s rule). Zero when a GPU states no memory or no limit: the
+/// update then lends nothing, and its targets load in the quota alone. Rounded down to a
+/// thousandth, so a rank's stated fraction never passes what was measured.
+pub(crate) fn lendable(reports: &[proto::admin::NodeUsage], deployment: &str, target: f64) -> f64 {
+    let mut lent: Option<f64> = None;
+    for report in reports {
+        for quota in report
+            .quotas
+            .iter()
+            .filter(|quota| quota.deployment.as_deref() == Some(deployment))
+        {
+            let (Some(limit), Some(memory)) = (
+                quota.limit,
+                report.devices.iter().find(|device| device.gpu == quota.gpu),
+            ) else {
+                return 0.0;
+            };
+            if memory.total == 0 {
+                return 0.0;
+            }
+            // What every quota of the GPU may still take of its limit lies inside the quotas.
+            let inside: u64 = report
+                .quotas
+                .iter()
+                .filter(|other| other.gpu == quota.gpu)
+                .map(|other| {
+                    let held_context = other
+                        .reservations
+                        .iter()
+                        .any(|reservation| reservation.item == storage::Item::TransferContext);
+                    let headroom = if held_context {
+                        0
+                    } else {
+                        other.transfer_context
+                    }
+                    .saturating_add(other.transfer_staging);
+                    other.limit.map_or(0, |limit| {
+                        limit.saturating_sub(other.usage().saturating_add(headroom))
+                    })
+                })
+                .sum();
+            let total = memory.total as f64;
+            let outside = memory.free.saturating_sub(inside) as f64 / total;
+            // A target that states more of the GPU than the limit raises it by that first.
+            let raised = (target - limit as f64 / total).max(0.0);
+            let gpu = (outside - raised).max(0.0);
+            lent = Some(lent.map_or(gpu, |lent| lent.min(gpu)));
+        }
+    }
+    lent.map_or(0.0, |lent| (lent * 1000.0).floor() / 1000.0)
+}
+
+/// Why an epoch update cannot take `options`, by the option's name: its targets instantiate
+/// their graphs and create their KV cache only once their predecessors exited
+/// (`docs/admin.md`, "The KV cache's storage and the weights"), so a previous epoch that never
+/// exits would hold them unsettled. A parked previous epoch keeps its processes until the commit,
+/// and a share below one has the previous epoch serve on beside the targets into the trial.
+/// `None` when the update takes them.
+pub(crate) fn beside_refusal(options: &crate::config::UpdateConfig) -> Option<String> {
+    if options.previous_epoch == proto::admin::PreviousEpoch::Parked {
+        return Some(
+            "update_config.previous_epoch = \"parked\" keeps the previous epoch's processes \
+             until the commit, and an epoch update's targets settle only once those processes \
+             exited: state \"weights\" or \"host\""
+                .to_owned(),
+        );
+    }
+    if options.share < 1.0 {
+        return Some(format!(
+            "update_config.share = {} has the previous epoch serve on beside the targets, and an \
+             epoch update's targets settle only once its processes exited: state 1",
+            options.share
+        ));
+    }
+    None
+}
+
 /// Each of `replicas` as an epoch change sides it ([`Sides::of`]): the launch its engine serves
 /// with and the nodes of that engine ([`serving_nodes_of`]).
 fn serving_of(replicas: &[Arc<Replica>]) -> Result<Vec<Serving>, UpdateError> {
@@ -1047,6 +1130,9 @@ impl Leader {
         revision: u64,
     ) -> Result<Convergence, UpdateError> {
         let refused = |error: anyhow::Error| UpdateError::Refused(format!("{error:#}"));
+        if let Some(reason) = beside_refusal(options) {
+            return Err(UpdateError::Refused(reason));
+        }
         let replicas = self.replicas();
         let control = replicas[0].control().ok_or(UpdateError::NoEngine)?;
         let nodes = self.serving_nodes()?;
@@ -1173,6 +1259,54 @@ impl Leader {
             BTreeMap::new()
         };
         let target_layouts: Vec<_> = configs.iter().map(EngineConfig::layout).collect();
+
+        // The targets load, divide and warm up beside the serving epoch in the device memory
+        // outside the quota, which the update lends the quota until each target's predecessor
+        // exited: each target states its own fraction with the lent one, and the serving engines
+        // are raised to it below. A target settles in its own fraction once its predecessor
+        // exited (`Predecessor::lent`); a rollback lowers the serving engines again.
+        let target_fraction = engine
+            .parallel
+            .worker_groups
+            .iter()
+            .filter_map(|group| group.mem_fraction_static)
+            .fold(engine.mem_fraction_static, f64::max);
+        let measuring = Arc::clone(&control);
+        let lent =
+            match tokio::task::spawn_blocking(move || measuring.node_op(NodeOp::MemoryReports))
+                .await
+            {
+                Ok(Ok(crate::engine::control::NodeReply::StorageReports(reports))) => {
+                    lendable(&reports, control.deployment(), target_fraction)
+                        .min(1.0 - target_fraction)
+                        .max(0.0)
+                }
+                Ok(Ok(other)) => {
+                    warn!(
+                        ?other,
+                        "the GPUs' memory came back as another reply: nothing is lent"
+                    );
+                    0.0
+                }
+                Ok(Err(error)) => {
+                    warn!(
+                        error = format!("{error:#}"),
+                        "the GPUs' memory could not be read: nothing is lent"
+                    );
+                    0.0
+                }
+                Err(error) => {
+                    warn!(%error, "reading the GPUs' memory did not complete: nothing is lent");
+                    0.0
+                }
+            };
+        info!(
+            epoch = target_epoch,
+            lent,
+            "the update lends the quota this fraction of each GPU, which its devices hold free \
+             outside every quota, until each target's predecessor exited"
+        );
+
         let mut launches = Vec::new();
         let mut targets = Vec::with_capacity(worlds.len());
         let mut weight_peer_hosts = BTreeSet::new();
@@ -1180,6 +1314,7 @@ impl Leader {
             let mut parked = args.clone();
             parked.predecessor = Some(proto::request::wire::Predecessor {
                 epoch: *predecessor,
+                lent,
             });
             let (placing, numbering) = (Arc::clone(&control), numbers.clone());
             let mut world =
@@ -1229,10 +1364,12 @@ impl Leader {
         record.previous = None;
         record.generation = None;
 
-        // If the target raises `mem_fraction_static` above a moved serving replica's current limit,
-        // raise the serving replica's quota limit first so the Storage Server's quota bound
-        // (`QuotaBound`), whose limit is the minimum across epochs, does not trap the
-        // starting target epoch under the predecessor's lower fraction.
+        // Each moved serving replica states the target's fraction with the lent one, as its
+        // targets do, so the Storage Server's quota bound (`QuotaBound`), whose limit is the
+        // least any epoch states, holds the targets beside the serving epoch. Every path out of
+        // the update but its commit states the serving fractions again (`follow_epoch`); a
+        // commit retires the serving epoch's statement, and each target stated its own once its
+        // predecessor exited.
         let mut raised_fractions = Vec::new();
         for &index in &moved {
             let Some(replica) = replicas.get(index) else {
@@ -1249,7 +1386,7 @@ impl Leader {
                 .iter()
                 .filter_map(|group| Some((group.id.0.clone(), group.mem_fraction_static?)))
                 .collect();
-            let raised_dep = prev_dep.max(engine.mem_fraction_static);
+            let raised_dep = prev_dep.max((engine.mem_fraction_static + lent).min(1.0));
             let mut raised_groups = prev_groups.clone();
             let mut any_raised = raised_dep > prev_dep;
             for (group_id, frac) in &mut raised_groups {
@@ -1260,6 +1397,7 @@ impl Leader {
                     .find(|g| g.id.0 == *group_id)
                     .and_then(|g| g.mem_fraction_static)
                     .unwrap_or(engine.mem_fraction_static);
+                let target_group_frac = (target_group_frac + lent).min(1.0);
                 if target_group_frac > *frac {
                     *frac = target_group_frac;
                     any_raised = true;
@@ -1446,12 +1584,11 @@ impl Leader {
         Ok(())
     }
 
-    /// Spawns the background task that makes room in serving engines' KV caches whenever an
-    /// epoch update's target requests GPU quota room, until `stop` is cancelled.
+    /// Spawns the background task that decides the room an engine's start asks for in its GPUs'
+    /// quotas ([`Self::make_room`]), until `stop` is cancelled.
     ///
-    /// Asks for disjoint GPUs run concurrently so multi-host and multi-replica reshapes reclaim
-    /// KV cache segments in parallel, while asks that touch the same GPU serialize on per-GPU
-    /// locks acquired in sorted UUID order to prevent deadlock.
+    /// Asks for disjoint GPUs run concurrently, while asks that touch the same GPU serialize on
+    /// per-GPU locks acquired in sorted UUID order to prevent deadlock.
     pub(crate) fn spawn_room_maker(self: &Arc<Self>, stop: &tokio_util::sync::CancellationToken) {
         let Some(mut asks) = self.updates.room_asks() else {
             return;
@@ -1514,14 +1651,14 @@ impl Leader {
                             update = wanted.update(),
                             host = %wanted.host(),
                             launch = wanted.launch(),
-                            "the serving engines made the room an update's load asked for"
+                            "the leader made the room an update's load asked for"
                         ),
                         Err(reason) => warn!(
                             update = wanted.update(),
                             host = %wanted.host(),
                             launch = wanted.launch(),
                             %reason,
-                            "the serving engines could not make the room an update's load asked for"
+                            "the leader refused the room an update's load asked for"
                         ),
                     }
                     let devices = wanted
@@ -1541,12 +1678,17 @@ impl Leader {
         });
     }
 
-    /// Makes the room `wanted` asks for. A recovery's start, which no serving epoch stands
-    /// beside, takes it from the storage of the closed epochs the recovery retained
-    /// ([`RecoveryRoom::make`]); an epoch update's target, or an engine of a generation update's
-    /// worlds that holds no session head of its own, has every serving engine give back the tail
-    /// of its KV cache until each GPU `wanted` names holds the stated bytes beside everything its
-    /// quota reserves (an engine preparing the generation holds that room until the update ends).
+    /// Makes the room `wanted` asks for, or refuses it. A recovery's start, which no serving
+    /// epoch stands beside, takes it from the storage of the closed epochs the recovery retained
+    /// ([`RecoveryRoom::make`]).
+    ///
+    /// Every other ask is refused: no serving engine gives back any of its KV cache for an update.
+    /// An epoch update's target loads beside the serving epoch in the device memory the update
+    /// lends the quota ([`lendable`]) and settles only once its predecessor exited, and a
+    /// generation takes the standing update room its ranks hold from their start
+    /// (`docs/architecture.md`, "Memory across an update"), so a graph is never instantiated over
+    /// memory a KV cache gave back and serving never pauses to give it back. The refusal abandons
+    /// the update, which states it with the GPUs and bytes asked for.
     async fn make_room(&self, wanted: &core::Room) -> Result<(), String> {
         if let Some(recovery) = self.recovery_room.of(wanted.update()) {
             let control = self
@@ -1556,9 +1698,12 @@ impl Leader {
                 .ok_or_else(|| "this leader starts no engine of its own".to_owned())?;
             return recovery.make(control, wanted.host()).await;
         }
-        let devices: BTreeMap<storage::manifest::Gpu, u64> =
-            wanted.devices().iter().copied().collect();
-        self.reserve_storage_on_serving(devices).await
+        Err(
+            "the update's load does not fit beside the serving epoch in the quota and the device \
+             memory the update lent it, and no serving engine gives back its KV cache for an \
+             update"
+                .to_owned(),
+        )
     }
 
     /// Fans out `EngineOp::ReserveStorage(devices)` across every distinct serving engine client.

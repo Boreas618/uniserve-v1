@@ -532,12 +532,12 @@ impl Room {
         Done::of(self.ticket, effect, outcome, now_ns)
     }
 
-    /// The serving engines made the room.
+    /// The leader made the room: a recovery's, from the closed epochs it retained.
     pub fn made(self, now_ns: u64) -> Input {
         self.done(Outcome::Done, now_ns)
     }
 
-    /// The serving engines could not make the room, for `reason`.
+    /// The leader refused the room, or could not make it, for `reason`.
     pub fn refused(self, reason: String, now_ns: u64) -> Input {
         self.done(Outcome::Failed(reason), now_ns)
     }

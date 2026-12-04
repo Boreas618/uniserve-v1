@@ -53,8 +53,9 @@
 //!
 //! The server creates every allocation a weight is published in, and refuses one that would take
 //! its GPU's quota past the limit. A store of a starting rank beside a serving epoch holds that
-//! start's [`RoomAsk`]: a refused allocation asks for room, which the serving epoch gives back
-//! from its KV cache, and is asked for again ([`WeightStore::with_room`]).
+//! start's [`RoomAsk`]: a refused allocation asks the leader for room, which a recovery's start is
+//! given from the closed epochs it retained and every other start is refused, and is asked for
+//! again once made ([`WeightStore::with_room`]).
 //!
 //! ## A replacement in place
 //!
@@ -214,7 +215,7 @@ pub struct WeightStore {
     /// The stream the store's copies run on, beside the streams the rank serves on.
     stream: Stream,
     /// Whom a publication the GPU's quota refuses asks for room: a starting rank's start, which
-    /// the epoch serving beside it responds. `None` for a store whose refused publication fails.
+    /// the leader responds. `None` for a store whose refused publication fails.
     room: Option<Arc<dyn RoomAsk>>,
     /// Upper bound on device bytes still to be published by the active load, initialized in
     /// [`Self::ask_room`] and decremented on each successful [`Self::allocate`]. Used when a

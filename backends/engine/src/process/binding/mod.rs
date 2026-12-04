@@ -44,9 +44,9 @@
 //!    the schedulers `Resize` their regions below the first unit of segment `k`; the head sends
 //!    `Withdraw` for each segment from `k` on, which takes its units out of the space's free
 //!    ranges; then [`WeightBinding::release_segments`]: every rank of the region unmaps them and
-//!    ends its retention, and the GPU's quota usage drops with the last rank. A start whose ranks
-//!    are warm releases so the tail segments its quotas no longer hold beside the warm processes,
-//!    as many as [`WeightBinding::warm_segments`] leaves, before its regions hold any unit.
+//!    ends its retention, and the GPU's quota usage drops with the last rank. No start releases
+//!    a segment: it creates only its regions' fewest before its warm-up and the rest once its
+//!    graphs are instantiated.
 //! 2. **Create given-back segments**, for a region to grow past the space's free ranges, up to
 //!    one count of segments from the arena's first that every rank has room for
 //!    ([`WeightBinding::fitting_segments`]): [`WeightBinding::grow_segments`]: every rank of the
@@ -244,12 +244,6 @@ pub(crate) struct Rank {
     pub weights: Arc<WeightStore>,
     /// The rank's KV cache, on a rank that keeps one.
     pub cache: Option<Arc<Mutex<KvCacheMemory>>>,
-    /// The fewest units of the rank's cache needed to admit one running request beside the
-    /// padding unit and one page per group (`fewest_units + slot_state_units`); zero for a rank
-    /// without a KV cache. `own_tail_bytes` protects the leading segments covering this floor so
-    /// a warm start asks the serving epoch for room rather than shrinking below one runnable
-    /// request before `Grow` completes.
-    pub min_cache_units: u32,
     /// The device's graph and resident pools.
     pub graphs: Arc<Mutex<GraphPool>>,
     /// A stream of the device that only the weight binding's control operations issue on: the
@@ -622,65 +616,6 @@ pub(crate) fn measure(
 ) -> Result<u64> {
     let mapped = pools.iter().map(|pool| lock(pool).mapped()).sum();
     process_bytes(nvml, device, mapped, unattributed)
-}
-
-/// The segments of `table` a warm rank keeps: those it holds from the first, less the fewest at
-/// the tail whose bytes (`unit_bytes` a unit) cover `excess`, the bytes by which its GPU's quota
-/// would pass its limit once the rank reserves its warm process (`division::excess`). Only the
-/// segments epoch `epoch` created are given back: a segment another epoch created and the rank
-/// maps stays that epoch's storage, and giving it back would free nothing of the quota.
-/// The fewest leading segments of `table` needed to hold at least `min_units` pool units (always
-/// at least 1 when `table` holds any segment, capped at `table.held`): keeps segment 0 (padding)
-/// and one active request's working state blocks so a warm start beside a serving epoch can admit
-/// traffic immediately upon promotion before `Grow` runs.
-fn floor_segments(table: &CacheTable, min_units: u32) -> usize {
-    let held = (table.held as usize).min(table.segments.len());
-    if held == 0 {
-        return 0;
-    }
-    let mut covered = 0_u32;
-    let mut count = 0_usize;
-    for segment in &table.segments[..held] {
-        covered = covered.saturating_add(segment.units);
-        count += 1;
-        if covered >= min_units {
-            break;
-        }
-    }
-    count.max(1)
-}
-
-/// The bytes of the segments of `table` past its startup floor (`floor_segments(table, min_units)`)
-/// that epoch `epoch` created, counted from its tail to the first segment another epoch created:
-/// what a warm rank of `epoch` can give back of its own ([`kept_beside`]) while keeping enough
-/// segments to serve at least one request upon promotion. A unit takes `unit_bytes`.
-fn own_tail_bytes(table: &CacheTable, unit_bytes: u64, epoch: u64, min_units: u32) -> u64 {
-    let held = (table.held as usize).min(table.segments.len());
-    let floor = floor_segments(table, min_units);
-    table.segments[..held]
-        .iter()
-        .skip(floor)
-        .rev()
-        .take_while(|segment| segment.epoch == epoch)
-        .fold(0_u64, |bytes, segment| {
-            bytes.saturating_add(u64::from(segment.units).saturating_mul(unit_bytes))
-        })
-}
-
-fn kept_beside(table: &CacheTable, unit_bytes: u64, epoch: u64, excess: u64) -> u32 {
-    let mut kept = table.held;
-    let mut freed: u64 = 0;
-    while freed < excess && kept > 0 {
-        let Some(segment) = table.segments.get(kept as usize - 1) else {
-            break;
-        };
-        if segment.epoch != epoch {
-            break;
-        }
-        freed = freed.saturating_add(u64::from(segment.units).saturating_mul(unit_bytes));
-        kept -= 1;
-    }
-    kept
 }
 
 /// What `cache`'s memory of the device region `region` is made of and how many of its segments
@@ -1657,10 +1592,10 @@ impl WeightBinding {
         Ok(())
     }
 
-    /// Instantiates every graph of the warm-up the probe left, on every rank, the peers' included
-    /// ([`Self::instantiate_here`]), once the start made room for them: the cache segments the
-    /// projected instantiation leaves no room for were given back first
-    /// (`crate::process::epoch::keep_warm_segments`).
+    /// Instantiates every graph of the warm-up, on every rank, the peers' included
+    /// ([`Self::instantiate_here`]), before the KV cache takes the quota past its fewest segments
+    /// (`crate::process::epoch::settle_warm`): an epoch update's target only once its predecessor
+    /// exited (`crate::process::epoch::settle`).
     ///
     /// # Errors
     ///
@@ -1677,43 +1612,21 @@ impl WeightBinding {
     /// the bytes its graphs' instantiations took ([`Rank::update_reserve`]) and, in its growth
     /// part, the storage of its runners' serving shapes ([`Rank::growth_reserve`]).
     ///
-    /// A rank whose device has less free memory than the instantiation is projected to take
-    /// ([`crate::runner::graphs::Graphs::instantiation_ahead`]) instantiates nothing: the start
-    /// fails naming the graphs, their kernel nodes, the measured cost of a node and the device's
-    /// free memory, rather than the driver failing partway.
+    /// The cost of the instantiation is measured, not projected: what the device's free memory
+    /// fell by across it, both executables of each graph and the copies whose memory the driver
+    /// keeps, which the rank logs as `took`. A start instantiates before its KV cache takes the
+    /// quota past its fewest segments, and a successor epoch only once its predecessor exited
+    /// (`crate::process::epoch::settle`), so no cache segment is given back while any graph of the
+    /// device is instantiated.
     ///
     /// # Errors
     ///
-    /// A rank whose device cannot hold its graphs, or whose instantiation the driver refuses.
+    /// A rank whose instantiation the driver refuses, or whose device cannot be read.
     fn instantiate_here(&self) -> Result<()> {
         let reserves = self.each("instantiating the warm-up's graphs", |_, rank| {
             let (number, device) = (rank.rank, rank.device);
             Box::new(move |runners: &mut [Box<dyn Runner>]| {
-                let ahead: u64 = runners
-                    .iter()
-                    .map(|runner| runner.graphs().instantiation_ahead())
-                    .sum();
                 let free = device.memory_info()?.free;
-                if ahead > free {
-                    let (graphs, nodes) = runners
-                        .iter()
-                        .map(|runner| runner.graphs().instantiation_left())
-                        .fold((0, 0), |(graphs, nodes), (more, of)| {
-                            (graphs + more, nodes + of)
-                        });
-                    let probed = runners.iter().find_map(|runner| runner.graphs().probed());
-                    let (measured, over) = probed.map_or((0, 0), |probed| (probed.bytes, probed.nodes));
-                    return Err(Error::Invalid(format!(
-                        "rank {number} cannot instantiate its warm-up's graphs on device {}: {graphs} \
-                         graphs of {nodes} kernel nodes are left, which take {ahead} bytes at the \
-                         {} bytes a kernel node measured ({measured} bytes over {over} nodes, both \
-                         executables of each graph), and the device has {free} bytes free beside \
-                         the cache the start kept",
-                        device.0,
-                        measured.checked_div(over).unwrap_or(0),
-                    )));
-                }
-
                 // The driver's host memory of the warm-up's graphs lies in the capture arena with
                 // that of every later generation's, so the boundary that replaces them returns it
                 // (`crate::heap`); the worker allocates in its own arena again once they are done.
@@ -1722,13 +1635,11 @@ impl WeightBinding {
                         .iter()
                         .try_for_each(|runner| runner.graphs().instantiate())
                 })?;
-                // What the instantiation took of the device, both executables of each graph,
-                // beside what the probe projected it to take.
+                // What the instantiation took of the device, both executables of each graph.
                 let took = free.saturating_sub(device.memory_info()?.free);
                 tracing::info!(
                     rank = number,
                     device = device.0,
-                    projected = ahead,
                     took,
                     "the warm-up instantiated its graphs"
                 );
@@ -1879,8 +1790,8 @@ impl WeightBinding {
             Op::DeviceRooms { groups, region } => {
                 service::msgpack::encode(&self.device_rooms(&groups, region)?)
             }
-            Op::WarmSegments { groups, region } => {
-                service::msgpack::encode(&self.warm_here(&groups, region)?)
+            Op::PredecessorGpus { epoch } => {
+                service::msgpack::encode(&self.predecessor_gpus_here(epoch)?)
             }
             Op::WarmRooms { regions } => service::msgpack::encode(&self.warm_rooms_here(&regions)?),
             Op::LoweredLimits { fractions } => {

@@ -304,12 +304,11 @@ pub(crate) fn state_growth(
 /// The ranks' side of a grow ([`grow`]) and of a warm start: the ranks of each device region of
 /// the KV planes create as many of the segments they gave back as their quotas and devices have
 /// room for, every rank up to the same segment ([`WeightBinding::grow_segments`]), and the head
-/// grants them. A start creates its regions' segments before its warm-up, as
-/// far as its quotas held them then, and gives back once warm what no longer fits beside the warm
-/// processes ([`keep_warm_segments`]), so what it creates here is what a predecessor's drain
-/// freed meanwhile; a
-/// relaunch, which created none past the memory its lost predecessor left, creates here what its
-/// quota holds past it once its warm process has taken that predecessor's reservation over.
+/// grants them. A start creates only its regions' fewest segments before its warm-up, so what it
+/// creates here, once its graphs are instantiated and its warm processes reserved
+/// ([`settle`]), is the rest of its cache; a relaunch, which created none past the memory its
+/// lost predecessor left, creates here what its quota holds past it once its warm process has
+/// taken that predecessor's reservation over.
 ///
 /// `arena` is the bytes a deployment states each rank's device arena takes
 /// (`kv_cache_config.arena_bytes`) when a start creates its regions: such a region is created
@@ -353,22 +352,147 @@ pub(crate) fn create_fitting(
     Ok(created)
 }
 
-/// Asks `room` for room in the quota of every GPU whose warm process passes what the quota holds
-/// by more than the start's own segments past each region's first give back
-/// ([`WeightBinding::warm_rooms`]), on this process's ranks and every peer's, in one ask: a target
-/// starting beside a serving epoch that holds the quota has the serving epoch give back from its
-/// KV cache what keeping its warm segments ([`keep_warm_segments`]) could not. Returns `Ok(true)`
-/// when room was asked of the serving epoch and `Ok(false)` when every GPU's own segments already
-/// covered its warm process.
+/// What an epoch update's target settles once its predecessor exited ([`settle`]): the
+/// target loads, divides its GPUs and warms up beside the serving epoch, in the device memory the
+/// leader lends the deployment's quota for the update (`Predecessor::lent`), and defers to its
+/// promotion everything a GPU's quota would otherwise have to make room for.
+///
+/// The target serves from its promotion with its schedulers held ([`hold`]): the update drains
+/// and stops the predecessor only once every target serves, so the target waits for that exit
+/// on its operations thread, after it reported that it serves.
+pub(crate) struct Settle {
+    /// The epoch of the engine the target succeeds.
+    pub(crate) predecessor: u64,
+    /// Each rank's fraction of its GPU in the deployment's own share, by the rank's number: the
+    /// limit the target states once its predecessor exited, the lent fraction returned.
+    pub(crate) fractions: std::collections::BTreeMap<u32, f64>,
+    /// The bytes a stated arena takes on each rank (`kv_cache_config.arena_bytes`).
+    pub(crate) arena: Option<u64>,
+    /// Where the warm processes ask for room their quotas lack ([`ask_warm_room`]).
+    pub(crate) room: std::sync::Arc<dyn RoomAsk>,
+    /// Set once the target drains or ends before its predecessor exited (a rollback, a stop):
+    /// the wait ends, and the target settles nothing.
+    pub(crate) abandoned: std::sync::atomic::AtomicBool,
+}
+
+impl Settle {
+    /// Ends the wait for the predecessor's exit: the target drains or ends unsettled.
+    pub(crate) fn abandon(&self) {
+        self.abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    fn abandoned(&self) -> bool {
+        self.abandoned.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+/// How often a target polls its GPUs' quotas for the exit of its predecessor: the switch pause
+/// is that exit to the first admission, so the poll bounds what it adds to the pause.
+const PREDECESSOR_POLL: Duration = Duration::from_millis(20);
+
+/// Settles a start's memory once its ranks are warm, here and on every peer: the ranks
+/// instantiate their graphs, the warm processes are reserved in their GPUs' quotas, and only then
+/// does the KV cache take the quota past the fewest segments the start created before its
+/// warm-up (`ModelRunner::divide`). A warm process its quota does not hold beside those segments
+/// asks `room` for the rest ([`ask_warm_room`]), which only a recovery is given. No segment is
+/// given back here: none is ever given back while a graph of the start is instantiated.
+///
+/// A start of no predecessor settles at its start; an epoch update's target settles at its
+/// promotion ([`settle`]), once its predecessor exited.
+///
+/// # Errors
+///
+/// A driver that refuses an instantiation, the room that was not made, a quota that refuses the
+/// reservation, or a stated arena the quota cannot hold.
+pub(crate) fn settle_warm(
+    head: &mut StorageClient,
+    binding: &WeightBinding,
+    room: &dyn RoomAsk,
+    arena: Option<u64>,
+) -> Result<()> {
+    binding
+        .instantiate_graphs()
+        .context("instantiating the warm-up's graphs")?;
+    ask_warm_room(head, binding, room)?;
+    binding
+        .reserve_serving()
+        .context("reserving the warm processes in their GPUs' quotas")?;
+    create_fitting(head, binding, arena, None)?;
+    Ok(())
+}
+
+/// Settles an epoch update's target at its promotion (`Promote`), before it admits: waits until
+/// its predecessor's processes exited on every GPU of the target, here and on every peer
+/// (`WeightBinding::predecessor_gpus`), returns the fraction the leader lent the deployment's
+/// quota by stating the deployment's own share again (`settle.fractions`), and settles the
+/// target's memory ([`settle_warm`]): its graphs are instantiated, its warm processes reserved
+/// and its KV cache created in what the predecessor left, and it grows further as the
+/// predecessor's epoch is retired (`Grow`). Returns when the predecessor's exit was seen.
+///
+/// So no graph of the target is instantiated while its predecessor's memory is given back: the
+/// predecessor's KV segments, its graph pools and its graphs' executables were all released
+/// before the first instantiation. `None` when the target was abandoned first
+/// ([`Settle::abandon`]): nothing is settled then.
+///
+/// # Errors
+///
+/// A quota that cannot be read, here or on a peer, or a failure of [`settle_warm`].
+pub(crate) fn settle(
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    settle: &Settle,
+) -> Result<Option<Instant>> {
+    let began = Instant::now();
+    let mut told = None::<Instant>;
+    loop {
+        if settle.abandoned() {
+            tracing::info!(
+                predecessor = settle.predecessor,
+                waited_ms = began.elapsed().as_millis() as u64,
+                "the target ends before its predecessor exited and settles nothing"
+            );
+            return Ok(None);
+        }
+        let held = binding
+            .predecessor_gpus(settle.predecessor)
+            .context("reading the predecessor's reservations in the target's GPUs' quotas")?;
+        if held.is_empty() {
+            break;
+        }
+        // One line as the wait begins and one a minute after: the predecessor exits once it
+        // drained and the update stopped it, which may take the drain's deadline.
+        if told.is_none_or(|told| told.elapsed() >= Duration::from_secs(60)) {
+            let gpus: Vec<String> = held.iter().map(storage::protocol::gpu_name).collect();
+            tracing::info!(
+                predecessor = settle.predecessor,
+                waited_ms = began.elapsed().as_millis() as u64,
+                gpus = %gpus.join(", "),
+                "the target waits for its predecessor's exit before it instantiates its graphs"
+            );
+            told = Some(Instant::now());
+        }
+        std::thread::sleep(PREDECESSOR_POLL);
+    }
+    let exited = Instant::now();
+
+    binding
+        .set_fractions(&settle.fractions)
+        .context("stating the deployment's own share once the predecessor exited")?;
+    settle_warm(&mut lock(head), binding, settle.room.as_ref(), settle.arena)?;
+    Ok(Some(exited))
+}
+
+/// Asks `room` for room in the quota of every GPU whose warm process, its graphs instantiated,
+/// passes what the quota holds beside the start's segments ([`WeightBinding::warm_rooms`]), on
+/// this process's ranks and every peer's, in one ask. The leader makes a recovery's room from the
+/// closed epochs it retained, and refuses every other ask: no serving epoch gives back its KV
+/// cache for a start, and the start gives back none of its own once its graphs are instantiated.
 ///
 /// # Errors
 ///
 /// A rank's failure to measure its process or read its quota, or the room that was not made.
-pub(crate) fn ask_warm_room(
-    head: &StorageClient,
-    binding: &WeightBinding,
-    room: &dyn RoomAsk,
-) -> Result<bool> {
+fn ask_warm_room(head: &StorageClient, binding: &WeightBinding, room: &dyn RoomAsk) -> Result<()> {
     let regions: Vec<(Vec<GroupId>, u8)> = device_regions(head)?
         .into_iter()
         .map(|(_, number, _, groups)| (groups, number))
@@ -377,108 +501,23 @@ pub(crate) fn ask_warm_room(
         .warm_rooms(&regions)
         .context("measuring the warm processes beside the KV planes")?;
     if rooms.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
+
+    let wanted: Vec<String> = rooms
+        .iter()
+        .map(|(gpu, bytes)| {
+            let gpu: String = gpu.iter().map(|byte| format!("{byte:02x}")).collect();
+            format!("GPU {gpu}'s quota must hold {bytes} bytes")
+        })
+        .collect();
     room.ask(&rooms).map_err(|reason| {
         anyhow::anyhow!(
-            "the warm processes pass their GPUs' quotas by more than the start's own segments give \
-             back, and no room was made: {reason}"
+            "the warm processes pass their GPUs' quotas beside the start's segments ({}), and no \
+             room was made: {reason}",
+            wanted.join("; ")
         )
-    })?;
-    Ok(true)
-}
-
-/// Drops this epoch's retention and device mappings for any tail segments of shared KV regions
-/// that the serving predecessor withdrew during [`ask_warm_room`].
-///
-/// Because both epochs retained the shared segments, the Storage Server keeps each segment's
-/// physical VMM storage and quota reservation alive until both drop it. The predecessor already
-/// withdrew those tail segments from the buffer pool, so this epoch truncates its local cached
-/// segment table and releases the segments on its ranks without issuing a duplicate `Withdraw`.
-pub(crate) fn release_withdrawn_shared(
-    head: &mut StorageClient,
-    binding: &WeightBinding,
-) -> Result<()> {
-    let regions = device_regions(head)?;
-
-    for (index, number, name, groups) in regions {
-        let table = session(head)?
-            .1
-            .segments
-            .get(index)
-            .cloned()
-            .unwrap_or_default();
-        if table.len() <= 1 {
-            continue;
-        }
-        let Some(kept) = binding.shared_tail_kept(&groups, &table)? else {
-            continue;
-        };
-        if kept >= table.len() {
-            continue;
-        }
-
-        head.truncate_table(&name, kept);
-        binding.release_segments(&groups, number, u32::try_from(kept).unwrap_or(u32::MAX))?;
-        tracing::info!(
-            region = %name,
-            kept,
-            released = table.len() - kept,
-            "dropped retention of shared tail segments withdrawn by the serving predecessor"
-        );
-    }
-    Ok(())
-}
-
-/// Gives back, once a start's ranks are warm, the tail segments of each device region that
-/// their GPUs' quotas no longer hold beside their warm processes: each region's ranks measure
-/// their quotas after the region before gave back (the architecture documentation, "The process
-/// a division counts"). The start created, before
-/// its warm-up, every whole segment its quotas held then beside the processes measured before it;
-/// the warm-up's instantiated graphs and library state lay outside the quotas meanwhile. Each
-/// region keeps the segments from the first that every rank of it, the peers' included, holds
-/// beside its warm process (`WeightBinding::warm_segments`); the head withdraws the rest from the
-/// region's space, the last first, and the ranks give them back, so each rank's warm process then
-/// fits its quota and is reserved (`WeightBinding::reserve_serving`). A stated arena that gave
-/// a segment back here is refused by name when the ranks create what fits ([`create_fitting`]).
-///
-/// The session's regions hold no unit yet (the schedulers resize them once the engine is
-/// promoted), so no withdrawal is refused for a held block.
-///
-/// # Errors
-///
-/// A rank's failure to measure its process or to give segments back, or the Storage Server's
-/// refusal of a withdrawal.
-pub(crate) fn keep_warm_segments(head: &mut StorageClient, binding: &WeightBinding) -> Result<()> {
-    let regions = device_regions(head)?;
-
-    for (index, number, name, groups) in regions {
-        let Some(kept) = binding.warm_segments(&groups, number)? else {
-            continue;
-        };
-        let granted = session(head)?.1.segments.get(index).map_or(0, Vec::len);
-        let kept = usize::try_from(kept).unwrap_or(usize::MAX);
-        if kept >= granted {
-            continue;
-        }
-
-        let (from, withdrawn) = withdraw_from(head, index, kept);
-        withdrawn.with_context(|| {
-            format!(
-                "withdrawing the segments of region {name} the quotas no longer hold beside the \
-                 warm processes"
-            )
-        })?;
-        binding.release_segments(&groups, number, u32::try_from(from).unwrap_or(u32::MAX))?;
-        binding.place_peers(head, Some(&groups))?;
-        tracing::info!(
-            region = %name,
-            kept = from,
-            given_back = granted - from,
-            "the warm ranks gave back the segments their quotas no longer hold beside them"
-        );
-    }
-    Ok(())
+    })
 }
 
 /// Refuses a device region `name` (numbered `number`) of a deployment that states an arena of
@@ -532,8 +571,8 @@ fn whole(
         bail!(
             "kv_cache_config.arena_bytes = {stated} does not fit beside the warm process: \
              region {name} needs {needed} more bytes on GPU {gpu}, whose quota leaves {} and \
-             whose device has {} free, with {} that other epochs hold; the warm processes of this \
-             process's ranks hold {}",
+             whose device has {} free, with {} that other epochs hold; the warm processes of \
+             this process's ranks hold {}",
             room.quota,
             room.free,
             room.elsewhere,
@@ -548,8 +587,10 @@ fn whole(
 }
 
 /// Opens admission on an engine a drain or its start parked (`docs/architecture.md`, `Promote`):
-/// the graph pools a parked engine gave back are restored at the addresses the graphs hold, what
-/// the ranks' processes hold beside their pools is reserved in their GPUs' quotas once, the
+/// an epoch update's target first settles its memory once its predecessor exited (`settling`,
+/// [`settle`]), the graph pools a parked engine gave back are restored at the addresses the
+/// graphs hold, what the ranks' processes hold beside their pools is reserved in their GPUs'
+/// quotas once, the
 /// session's head (`head`, none on a peer, whose regions the scheduler node's head states) has
 /// every scheduler resize its regions to the units the session states of them
 /// ([`grow_regions`]), and every scheduler admits again. The regions a drain shrank grow by
@@ -557,11 +598,8 @@ fn whole(
 ///
 /// A peer's opening (no `head`) restores and reserves nothing itself: the scheduler node's
 /// opening does both on every peer's ranks over their links ([`WeightBinding::restore_graphs`],
-/// [`WeightBinding::reserve_serving`]), and at a start only after its ranks, the peers' included,
-/// gave back the segments their quotas no longer hold beside their warm processes
-/// (`keep_warm_segments`). A peer that reserved its warm process as its own start ended would
-/// measure it beside every segment the scheduler node is about to have it give back, and so
-/// exceed its quota.
+/// [`WeightBinding::reserve_serving`]), and a target's settle instantiates and reserves every
+/// peer's warm process the same way.
 ///
 /// The resize is where the epoch's sizes take effect: the start resizes no region, and a parked
 /// engine grows none ([`crate::process::lifecycle::grow`]), so the regions a target of the same
@@ -582,10 +620,23 @@ pub(crate) fn promote(
     schedulers: &[Sender<Message>],
     head: Option<&Mutex<StorageClient>>,
     binding: &WeightBinding,
+    settling: Option<&Settle>,
 ) -> Result<()> {
     let Some(head) = head else {
         resume(schedulers);
         return Ok(());
+    };
+
+    // An epoch update's target settles first, once its predecessor exited: its schedulers hold
+    // the requests routed to it from its promotion (`began`) until the admission below.
+    let began = Instant::now();
+    let exited = match settling {
+        Some(settling) => match settle(head, binding, settling)? {
+            Some(exited) => Some(exited),
+            // Abandoned: the drain or the end that abandoned it owns the schedulers now.
+            None => return Ok(()),
+        },
+        None => None,
     };
 
     binding
@@ -602,6 +653,15 @@ pub(crate) fn promote(
     state_growth(schedulers, head, binding, false)
         .context("stating the promoted engine's growth outstanding")?;
     resume(schedulers);
+    if let (Some(exited), Some(settling)) = (exited, settling) {
+        tracing::info!(
+            predecessor = settling.predecessor,
+            admission_pause_ms = began.elapsed().as_millis() as u64,
+            settle_ms = exited.elapsed().as_millis() as u64,
+            "the target admits: its requests waited from its promotion through the \
+             predecessor's drain and exit, and its settle from that exit"
+        );
+    }
     Ok(())
 }
 
@@ -959,6 +1019,14 @@ pub(super) fn every(replies: Vec<Result<(), scheduler::Error>>, what: &str) -> R
         reply.map_err(|error| anyhow!("scheduler {index} refused {what}: {error}"))?;
     }
     Ok(())
+}
+
+/// Sends `Hold` to every scheduler: each admits its arrivals, whose imports start, and forms no
+/// batch until its `Resume` ([`promote`]).
+pub(crate) fn hold(schedulers: &[Sender<Message>]) {
+    for inbox in schedulers {
+        let _ = inbox.send(Message::Hold);
+    }
 }
 
 /// Sends `Resume` to every scheduler: each forms batches again from its next step, and one a

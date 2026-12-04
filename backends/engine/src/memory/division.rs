@@ -276,6 +276,19 @@ pub(crate) fn held_elsewhere(quota: &Quota, epoch: u64) -> u64 {
         .bytes(|reservation| !reservation.epochs.is_empty() && !reservation.epochs.contains(&epoch))
 }
 
+/// The bytes the processes of `epoch` alone still hold of the quota: their `Item::Process` and
+/// `Item::GraphPool` reservations, which the Storage Server keeps until each process exited and
+/// no GPU lists it (`docs/admin.md`, "The KV cache's storage and the weights").
+///
+/// Zero once every process of the epoch released its memory: the point from which a successor
+/// that loaded beside the epoch may instantiate its graphs and create its KV cache in the quota
+/// the epoch held (`crate::process::epoch::settle`).
+pub(crate) fn held_by_processes_of(quota: &Quota, epoch: u64) -> u64 {
+    quota.bytes(|reservation| {
+        reservation.epochs == [epoch] && matches!(reservation.item, Item::Process | Item::GraphPool)
+    })
+}
+
 /// The bytes the graph pool of a device maps for its runners.
 ///
 /// `regions` are the runners' profile-run peaks, each mapped as a region of its own, in
@@ -642,6 +655,35 @@ mod tests {
 
         // The first epoch holds nothing elsewhere of the second.
         assert_eq!(held_elsewhere(&quota, 1), 0);
+    }
+
+    /// A predecessor holds its processes' memory until each of them exited: its pools and its
+    /// process, but neither the weights a successor maps too nor its cache segments, which it
+    /// gives back while it drains, nor any other epoch's.
+    #[test]
+    fn a_predecessor_holds_its_processes_until_they_exited() {
+        let first = scope(0);
+        let mut quota = quota(
+            70 * GIB,
+            vec![
+                reservation(Item::Weights, None, &[1, 2], 20 * GIB),
+                reservation(Item::Weights, None, &[1], 2 * GIB),
+                reservation(Item::CacheSegment, Some(first.clone()), &[1], 30 * GIB),
+                reservation(Item::GraphPool, Some(first.clone()), &[1], 4 * GIB),
+                reservation(Item::Process, Some(first), &[1], GIB),
+                reservation(Item::Process, Some(scope(1)), &[2], 3 * GIB),
+            ],
+        );
+
+        assert_eq!(held_by_processes_of(&quota, 1), 5 * GIB);
+        assert_eq!(held_by_processes_of(&quota, 2), 3 * GIB);
+
+        // The processes exited: the Storage Server dropped their reservations.
+        quota.reservations.retain(|reservation| {
+            !matches!(reservation.item, Item::Process | Item::GraphPool)
+                || reservation.epochs != [1]
+        });
+        assert_eq!(held_by_processes_of(&quota, 1), 0);
     }
 
     #[test]

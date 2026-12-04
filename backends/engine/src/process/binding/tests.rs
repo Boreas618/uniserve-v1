@@ -172,80 +172,6 @@ fn a_device_s_room_leaves_the_transfer_server_s_context_held_or_not() {
     assert!(over_room.holds(8 * GIB, 9 * GIB));
 }
 
-/// A warm rank keeps the segments its quota holds beside its warm process: it gives back the
-/// fewest of its own at the tail whose bytes cover the excess, and never a segment another
-/// epoch created, whose storage stays that epoch's and frees nothing of the quota.
-#[test]
-fn a_warm_rank_gives_back_the_fewest_tail_segments_that_cover_its_excess() {
-    const UNIT: u64 = 1 << 20;
-    let segment = 16 * UNIT;
-
-    // Nothing past the limit: every held segment stays.
-    assert_eq!(kept_beside(&table(3), UNIT, 1, 0), 3);
-    // A byte past the limit takes a whole segment back, and a segment's bytes exactly one.
-    assert_eq!(kept_beside(&table(3), UNIT, 1, 1), 2);
-    assert_eq!(kept_beside(&table(3), UNIT, 1, segment), 2);
-    assert_eq!(kept_beside(&table(3), UNIT, 1, segment + 1), 1);
-    // A segment given back already is not given back again.
-    assert_eq!(kept_beside(&table(2), UNIT, 1, segment + 1), 0);
-    // Segments another epoch created stay, whatever the excess.
-    assert_eq!(kept_beside(&table(3), UNIT, 2, 3 * segment), 3);
-}
-
-/// What a warm rank can give back of its own before it asks the serving epoch for room: the
-/// segments it created past the first it serves from, from the tail to the first another
-/// epoch created, and none it gave back already.
-#[test]
-fn a_warm_rank_counts_its_own_tail_segments_past_the_first() {
-    const UNIT: u64 = 1 << 20;
-    let segment = 16 * UNIT;
-
-    assert_eq!(own_tail_bytes(&table(3), UNIT, 1, 0), 2 * segment);
-    assert_eq!(own_tail_bytes(&table(1), UNIT, 1, 0), 0);
-    assert_eq!(own_tail_bytes(&table(0), UNIT, 1, 0), 0);
-    // Another epoch's segments stay that epoch's storage.
-    assert_eq!(own_tail_bytes(&table(3), UNIT, 2, 0), 0);
-    let mut mixed = table(3);
-    mixed.segments[1].epoch = 2;
-    assert_eq!(own_tail_bytes(&mixed, UNIT, 1, 0), segment);
-
-    // Hybrid stateful models whose single-request working state spans multiple segments protect
-    // those leading segments so `ask_warm_room` asks the serving epoch instead of shrinking below
-    // one runnable request.
-    assert_eq!(own_tail_bytes(&table(3), UNIT, 1, 17), segment);
-    assert_eq!(own_tail_bytes(&table(3), UNIT, 1, 33), 0);
-}
-
-/// The ranks of a region keep, once warm, the fewest segments any of them, a peer's included,
-/// holds beside its warm process; a peer whose ranks split no plane states none.
-#[test]
-fn a_warm_region_keeps_the_fewest_segments_any_rank_holds_beside_its_process() {
-    const PREFILL: GroupId = GroupId(0);
-    const DECODE: GroupId = GroupId(1);
-    let kept = |kept: Option<u32>| {
-        move |operation: &DataOperation| match operation {
-            DataOperation::WarmSegments { .. } => OperatedReply::Count(kept),
-            other => panic!("the peer was sent {other:?}"),
-        }
-    };
-
-    let operated = over(
-        vec![
-            peer(1, vec![PREFILL], kept(None)),
-            peer(2, vec![PREFILL, DECODE], kept(Some(40))),
-            peer(3, vec![DECODE], kept(Some(38))),
-        ],
-        |binding| {
-            assert_eq!(binding.warm_segments(&[PREFILL], 0).unwrap(), Some(40));
-            assert_eq!(binding.warm_segments(&[DECODE], 0).unwrap(), Some(38));
-        },
-    );
-
-    // Each region asked only the peers that hold its ranks.
-    let asked: Vec<usize> = operated.iter().map(Vec::len).collect();
-    assert_eq!(asked, [1, 2, 1]);
-}
-
 #[test]
 fn the_segments_that_fit_are_the_fewest_any_rank_a_peer_s_included_has_room_for() {
     const PREFILL: GroupId = GroupId(0);
@@ -424,75 +350,9 @@ fn one_set_of_weights_has_one_identity_whatever_loads_it() {
     assert_ne!(first, identity_of(["a", "c"]));
 }
 
-/// Tail segments of a shared region that the serving predecessor withdrew during `ask_warm_room`
-/// are retained solely by the new epoch in `quota` and are truncated cleanly while segment 0,
-/// still-shared segments, and the new epoch's own segments remain intact.
-#[test]
-fn shared_tail_kept_in_quota_drops_only_withdrawn_shared_tail_segments() {
-    use storage::{Item, Quota, Reservation, Segment};
-
-    let seg = |epoch, ordinal| Segment { epoch, ordinal };
-    let res = |segment, epochs: Vec<u64>| Reservation {
-        item: Item::CacheSegment,
-        segment: Some(segment),
-        scope: None,
-        epochs,
-        bytes: 1024,
-    };
-    let quota_with = |reservations| Quota {
-        gpu: [0; 16],
-        deployment: Some("dep".into()),
-        total: 10_000,
-        limit: Some(9_000),
-        reservations,
-        host_link_bytes_per_second: None,
-        transfer_context: 0,
-        transfer_staging: 0,
-    };
-
-    // Grandparent epoch 0 + predecessor epoch 1 segments; epoch 1 withdrew segments 2 and 3.
-    let table = [
-        (seg(0, 0), 0, 64),
-        (seg(1, 1), 64, 64),
-        (seg(1, 2), 128, 64),
-        (seg(0, 3), 192, 64),
-    ];
-    let quota = quota_with(vec![
-        res(seg(0, 0), vec![1, 2]),
-        res(seg(1, 1), vec![1, 2]),
-        res(seg(1, 2), vec![2]),
-        res(seg(0, 3), vec![2]),
-    ]);
-    assert_eq!(segments::shared_tail_kept_in_quota(&table, &quota, 2), 2);
-
-    // Segment 0 is always preserved even if no other epoch retains it.
-    let only_epoch_2 = quota_with(vec![res(seg(0, 0), vec![2]), res(seg(1, 1), vec![2])]);
-    assert_eq!(
-        segments::shared_tail_kept_in_quota(&table[..2], &only_epoch_2, 2),
-        1
-    );
-
-    // A tail segment created by epoch 2 itself is never truncated as a withdrawn shared segment.
-    let with_own = [
-        (seg(1, 0), 0, 64),
-        (seg(1, 1), 64, 64),
-        (seg(2, 2), 128, 64),
-    ];
-    let quota_own = quota_with(vec![
-        res(seg(1, 0), vec![1, 2]),
-        res(seg(1, 1), vec![2]),
-        res(seg(2, 2), vec![2]),
-    ]);
-    assert_eq!(
-        segments::shared_tail_kept_in_quota(&with_own, &quota_own, 2),
-        3
-    );
-}
-
 /// A peer's opening of admission, which holds no session head, restores and reserves nothing:
-/// the scheduler node's opening restores and reserves every peer's ranks over their links once
-/// they gave back the segments their warm processes leave no room for, and an opening of the
-/// peer's own that reserved first would measure its warm process beside those segments.
+/// the scheduler node's opening restores and reserves every peer's ranks over their links, and a
+/// target's settle reserves every peer's warm process the same way.
 #[test]
 fn an_opening_without_the_session_head_restores_and_reserves_nothing() {
     const GROUP: GroupId = GroupId(0);
@@ -502,8 +362,149 @@ fn an_opening_without_the_session_head_restores_and_reserves_nothing() {
             other => panic!("the peer was sent {other:?}"),
         })],
         |binding| {
-            crate::process::epoch::promote(&[], None, binding).unwrap();
+            crate::process::epoch::promote(&[], None, binding, None).unwrap();
         },
     );
     assert_eq!(operated, [Vec::<DataOperation>::new()]);
+}
+
+/// The head of an epoch update's target of epoch 2 at `server`, its session open over the
+/// fixture's layout on the meta device: what its settle sizes the KV regions from.
+fn target_head(server: &testkit::serving::StorageServer) -> Mutex<StorageClient> {
+    let mut launch = testkit::serving::launch();
+    launch.engine_config.device.device = proto::config::DeviceKind::Meta;
+    launch.epoch = 2;
+    launch.engine = 2;
+    let open =
+        crate::process::ranks::layout(&launch, &crate::process::ranks::tests::loaded(&launch))
+            .unwrap();
+    let mut head = StorageClient::connect_head(
+        &server.socket,
+        testkit::serving::DEPLOYMENT,
+        launch.epoch,
+        launch.engine,
+        server.claim(launch.epoch),
+    )
+    .unwrap();
+    let _pairs = head.open(open).unwrap();
+    Mutex::new(head)
+}
+
+/// What an epoch update's target of epoch 2 settles once its predecessor of epoch 1 exited.
+fn settling() -> Arc<crate::process::epoch::Settle> {
+    Arc::new(crate::process::epoch::Settle {
+        predecessor: 1,
+        fractions: [(1, 0.5)].into(),
+        arena: None,
+        room: Arc::new(crate::memory::room::NoRoom),
+        abandoned: std::sync::atomic::AtomicBool::new(false),
+    })
+}
+
+/// A peer of an epoch update's target whose GPU its predecessor's processes hold for the first
+/// `polls` reads (`PredecessorGpus`), calling `polled` at each of them, and whose ranks then
+/// settle: they state their fraction, instantiate their graphs, need no room, reserve their warm
+/// process and hold every segment they have room for.
+fn successor_peer(
+    polls: usize,
+    polled: impl Fn(usize) + Send + 'static,
+) -> impl Fn(&DataOperation) -> OperatedReply + Send + 'static {
+    let read = Mutex::new(0_usize);
+    move |operation: &DataOperation| match operation {
+        DataOperation::PredecessorGpus { epoch: 1 } => {
+            let mut read = read.lock().unwrap();
+            *read += 1;
+            polled(*read);
+            if *read <= polls {
+                OperatedReply::Gpus(vec![[7; 16]])
+            } else {
+                OperatedReply::Gpus(Vec::new())
+            }
+        }
+        DataOperation::SetFractions { .. }
+        | DataOperation::InstantiateGraphs
+        | DataOperation::ReserveServing => OperatedReply::Unit,
+        DataOperation::WarmRooms { .. } => OperatedReply::WarmRooms(Vec::new()),
+        DataOperation::FittingSegments { .. } => OperatedReply::Reach(Some(SegmentReach::of(1, 0))),
+        other => panic!("the peer was sent {other:?}"),
+    }
+}
+
+/// An epoch update's target instantiates no graph, states no fraction and reserves nothing while
+/// any process of its predecessor holds memory on any of its GPUs, a peer's included: its first
+/// operation past the predecessor's reads is the return of the lent fraction, then the
+/// instantiation, then the warm processes' room and reservation, and the KV cache past its
+/// fewest segments last.
+#[test]
+fn a_target_instantiates_its_graphs_only_once_its_predecessor_exited() {
+    const GROUP: GroupId = GroupId(0);
+    let server = testkit::serving::StorageServer::start();
+    let head = target_head(&server);
+    let settle = settling();
+
+    let operated = over(
+        vec![peer(1, vec![GROUP], successor_peer(3, |_| {}))],
+        |binding| {
+            let exited = crate::process::epoch::settle(&head, binding, &settle).unwrap();
+            assert!(exited.is_some());
+        },
+    );
+
+    let operated = &operated[0];
+    let reads = operated
+        .iter()
+        .take_while(|operation| matches!(operation, DataOperation::PredecessorGpus { .. }))
+        .count();
+    // Three reads found the predecessor's processes; the fourth found none.
+    assert_eq!(reads, 4, "{operated:?}");
+    assert_eq!(
+        operated[reads..reads + 2],
+        [
+            DataOperation::SetFractions {
+                fractions: [(1, 0.5)].into()
+            },
+            DataOperation::InstantiateGraphs,
+        ],
+        "{operated:?}"
+    );
+    assert!(
+        matches!(operated[reads + 2], DataOperation::WarmRooms { .. })
+            && operated[reads + 3] == DataOperation::ReserveServing,
+        "{operated:?}"
+    );
+}
+
+/// A target drained or ended while its predecessor still holds its GPUs (a rollback, a stop)
+/// settles nothing: its wait ends, and no graph is instantiated.
+#[test]
+fn an_abandoned_target_settles_nothing() {
+    const GROUP: GroupId = GroupId(0);
+    let server = testkit::serving::StorageServer::start();
+    let head = target_head(&server);
+    let settle = settling();
+
+    // The predecessor never exits; the target is abandoned as its second read is answered.
+    let abandoning = Arc::clone(&settle);
+    let operated = over(
+        vec![peer(
+            1,
+            vec![GROUP],
+            successor_peer(usize::MAX, move |read| {
+                if read == 2 {
+                    abandoning.abandon();
+                }
+            }),
+        )],
+        |binding| {
+            let exited = crate::process::epoch::settle(&head, binding, &settle).unwrap();
+            assert!(exited.is_none());
+        },
+    );
+    assert!(
+        operated[0]
+            .iter()
+            .all(|operation| matches!(operation, DataOperation::PredecessorGpus { epoch: 1 })),
+        "{:?}",
+        operated[0]
+    );
 }

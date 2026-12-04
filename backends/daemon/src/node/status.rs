@@ -559,6 +559,7 @@ mod tests {
                 unallocated: 50,
             },
             tasks: Vec::new(),
+            devices: Vec::new(),
         };
         let written = std::sync::Mutex::new(Vec::new());
         storage(&node, &|name: &str, labels: &Labels, value: f64| {

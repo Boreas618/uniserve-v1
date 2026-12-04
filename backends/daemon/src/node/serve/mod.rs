@@ -1568,6 +1568,11 @@ impl Node {
         let Some(options) = steer::steering(&updating, package) else {
             return Ok(None);
         };
+        if let Some(reason) = crate::leader::updates::beside_refusal(&options) {
+            return Err(ChangeError::new(format!(
+                "update {number} is in flight and is not steered: {reason}"
+            )));
+        }
         if leader.steer_update(&options) != Some(number) {
             return Err(ChangeError::new(format!(
                 "update {number} is in flight and takes no step options: only an epoch update \
