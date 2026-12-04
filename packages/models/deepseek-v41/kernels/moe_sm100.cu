@@ -5142,6 +5142,12 @@ __global__ void __launch_bounds__(192, 3) shared_up_small_kernel(
     float limit,
     int64_t splits,
     int64_t chunk_k) {
+  // The weights' scales are a model parameter, which no kernel of a step writes, read through
+  // the read-only path; the extents that address them are the module's shape.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(inter);
+  EVOSERVE_PDL_CONSTANT(depth);
+  EVOSERVE_PDL_CONSTANT(chunk_k);
   shared_up_impl<BM, STAGES, SPLIT_K>(
       &w_tmap,
       nullptr,
@@ -5174,6 +5180,12 @@ __global__ void __launch_bounds__(192, 3) shared_up_tma_kernel(
     float limit,
     int64_t splits,
     int64_t chunk_k) {
+  // The weights' scales are a model parameter, which no kernel of a step writes, read through
+  // the read-only path; the extents that address them are the module's shape.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(inter);
+  EVOSERVE_PDL_CONSTANT(depth);
+  EVOSERVE_PDL_CONSTANT(chunk_k);
   shared_up_impl<BM, STAGES, SPLIT_K>(
       &w_tmap,
       &a_tmap,
