@@ -26,7 +26,7 @@
 //
 // DeepSeek-V4.1 low-batch routed-expert GEMM2, reference-pipeline build with the
 // prelude: the same rows = h W2^T (BF16) per routed expert, 128 x 8 tiles, 5-stage
-// weight ring streamed before the grid wait, as gemm2.cu, bit for bit. gemm2_pipe.cu
+// weight ring, as gemm2.cu, bit for bit. gemm2_pipe.cu
 // is a source maintained by hand in this repository, derived from muLLM v0.4.1
 // (NVIDIA Corporation, Apache-2.0; see NOTICE): muLLM's GEMM2 build (pipe, prelude,
 // stages 5) with its symbols renamed.
@@ -34,9 +34,9 @@
 //   (a TMA tensor map, H) and its scales (cp.async), both on one full barrier per
 //   stage; the MMA warp copies the scales to tensor memory itself (tcgen05.cp), so the
 //   four scale-copy roles and their barriers of gemm2.cu go (27 barriers, not 45).
-// - prelude: before the mbarrier init every CTA prefetches the tensor-map descriptors
-//   and reads the route words of its first tile (count, expert, row limit); like
-//   gemm2.cu's weight loader these route reads precede the grid-dependency wait.
+// - prelude: before the mbarrier init every CTA prefetches the tensor-map descriptors;
+//   each role reads the route words of its first tile (count, expert, row limit) after
+//   its grid-dependency wait, since the route kernel writes them in the same step.
 // Launch contract: ../routed_expert_gemm.py (gemm2_pipe) and launch.json.
 
 typedef signed char        int8_t;
@@ -492,6 +492,25 @@ __device__ __forceinline__ unsigned int __as_u32(int v) {
     return u;
 }
 
+// The route words of a CTA's first tile: the CTA count, the tile's expert and its row
+// limit. The route kernel writes them in the same step, so a role reads them only after
+// its own griddepcontrol.wait.
+struct RoutePrelude {
+    int ctas;
+    unsigned int token;
+    int expert;
+    int limit;
+};
+
+__device__ __forceinline__ RoutePrelude read_prelude(const int* route, int cta_words) {
+    RoutePrelude prelude;
+    prelude.ctas = route[1];
+    prelude.token = blockIdx.y;
+    prelude.expert = route[4 + prelude.token];
+    prelude.limit = route[(unsigned int)(4 + cta_words) + prelude.token];
+    return prelude;
+}
+
 extern "C" {
 
 __global__ __maxnreg__(96) void
@@ -541,10 +560,6 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     if (warp == 11) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A))) : "memory"); }
     if (warp == 12) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&A_tail))) : "memory"); }
     if (warp == 8) { asm volatile("prefetch.tensormap [%0];" :: "l"((uint64_t)((&H))) : "memory"); }
-    int prelude_ctas = route[1];
-    unsigned int prelude_token = blockIdx.y;
-    int prelude_expert = route[4 + prelude_token];
-    int prelude_limit = route[(unsigned int)(4 + cta_words) + prelude_token];
 
     // Mbarrier init (9 pipeline groups, 0 ordered-sequence groups, 27 barriers)
     // Mbarriers at smem_raw[0..216)
@@ -631,6 +646,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
         asm volatile("setmaxnreg.inc.sync.aligned.u32 192;");
         { // epilogue_main
             asm volatile("griddepcontrol.wait;" ::: "memory");
+            const RoutePrelude prelude = read_prelude(route, cta_words);
             const int warp_0 = warp;
             const int lane_1 = lane;
             unsigned int acc_stage = 0;
@@ -645,11 +661,11 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             unsigned int _phase_work_full = 0;
             #pragma unroll 1
             for (unsigned int _unit = 0; _unit < 11520; _unit++) {
-                if (n_tile >= (unsigned int)prelude_ctas) {
+                if (n_tile >= (unsigned int)prelude.ctas) {
                     break;
                 }
-                int got = prelude_limit;
-                if (n_tile != prelude_token) {
+                int got = prelude.limit;
+                if (n_tile != prelude.token) {
                     got = route[(unsigned int)(4 + cta_words) + n_tile];
                 }
                 int valid_rows = (unsigned int)got - n_tile * 8;
@@ -679,7 +695,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
                 int row = token0;
                 if (row < valid_rows) {
                     int slot = route[(unsigned int)(4 + 2 * cta_words) + n_tile * 8 + (unsigned int)row];
-                    float weight = __int_as_float(routes[(slot / top_k) * (2 * top_k) + top_k + slot % top_k]);
+                    float weight = __int_as_float(__ldcg(&routes[(slot / top_k) * (2 * top_k) + top_k + slot % top_k]));
                     float* out = Y + (size_t)slot * 5120 + m_tile * 128 + (unsigned int)hidden0;
                     __nv_bfloat162 _bf16x2_0 = __float22bfloat162_rn(make_float2(_tmem_load_0[0], _tmem_load_0[2]));
                     __nv_bfloat162 _bf16x2_1 = __float22bfloat162_rn(make_float2(_tmem_load_1[0], _tmem_load_1[2]));
@@ -691,7 +707,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
                 int row_0 = token0 + 1;
                 if (row_0 < valid_rows) {
                     int slot_1 = route[(unsigned int)(4 + 2 * cta_words) + n_tile * 8 + (unsigned int)row_0];
-                    float weight_1 = __int_as_float(routes[(slot_1 / top_k) * (2 * top_k) + top_k + slot_1 % top_k]);
+                    float weight_1 = __int_as_float(__ldcg(&routes[(slot_1 / top_k) * (2 * top_k) + top_k + slot_1 % top_k]));
                     float* out_1 = Y + (size_t)slot_1 * 5120 + m_tile * 128 + (unsigned int)hidden0;
                     __nv_bfloat162 _bf16x2_2 = __float22bfloat162_rn(make_float2(_tmem_load_0[1], _tmem_load_0[3]));
                     __nv_bfloat162 _bf16x2_3 = __float22bfloat162_rn(make_float2(_tmem_load_1[1], _tmem_load_1[3]));
@@ -764,9 +780,11 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     // (128-K chunk c) holds its bytes 4c..4c+3 as one word at line r % 32, word r / 32. A stage's
     // atoms are written after its k_done (the MMA that last read them retired) and published to
     // the async proxy before the warp's arrival on the stage's full barrier. Like the A loader
-    // it reads only weights and the record's expert words, so it runs ahead of the grid wait.
+    // it reads the record's expert words, so it starts after its grid-dependency wait.
     if (warp == 12) {
         { // scale_main
+            asm volatile("griddepcontrol.wait;" ::: "memory");
+            const RoutePrelude prelude = read_prelude(route, cta_words);
             unsigned int stage_s = 0;
             unsigned int work_stage_s = 0;
             unsigned int m_tile_s = blockIdx.x;
@@ -775,11 +793,11 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             unsigned int _phase_work_full_s = 0;
             #pragma unroll 1
             for (unsigned int _unit_s = 0; _unit_s < 11520; _unit_s++) {
-                if (n_tile_s >= (unsigned int)prelude_ctas) {
+                if (n_tile_s >= (unsigned int)prelude.ctas) {
                     break;
                 }
-                int expert_s = prelude_expert;
-                if (n_tile_s != prelude_token) {
+                int expert_s = prelude.expert;
+                if (n_tile_s != prelude.token) {
                     expert_s = route[4 + n_tile_s];
                 }
                 const uint8_t* rows_s = SFA + ((size_t)expert_s * 5120 + m_tile_s * 128 + (unsigned int)lane) * 18;
@@ -887,6 +905,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
                 "r"(smem_sfb_addr + 2048 + (unsigned int)(lane_0 * 16)), "r"(*reinterpret_cast<uint32_t*>(&zero[0])), "r"(*reinterpret_cast<uint32_t*>(&zero[(0) + 1])), "r"(*reinterpret_cast<uint32_t*>(&zero[(0) + 2])), "r"(*reinterpret_cast<uint32_t*>(&zero[(0) + 3])));
             __syncwarp();
             asm volatile("griddepcontrol.wait;" ::: "memory");
+            const RoutePrelude prelude = read_prelude(route, cta_words);
             unsigned int stage = 0;
             unsigned int work_stage_1 = 0;
             unsigned int m_tile_1 = blockIdx.x;
@@ -895,11 +914,11 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             unsigned int _phase_work_full_1 = 0;
             #pragma unroll 1
             for (unsigned int _unit_1 = 0; _unit_1 < 11520; _unit_1++) {
-                if (n_tile_1 >= (unsigned int)prelude_ctas) {
+                if (n_tile_1 >= (unsigned int)prelude.ctas) {
                     break;
                 }
-                int got_1 = prelude_limit;
-                if (n_tile_1 != prelude_token) {
+                int got_1 = prelude.limit;
+                if (n_tile_1 != prelude.token) {
                     got_1 = route[(unsigned int)(4 + cta_words) + n_tile_1];
                 }
                 int valid_rows_1 = (unsigned int)got_1 - n_tile_1 * 8;
@@ -1028,6 +1047,8 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     // ---- Role: load_a ----
     if (warp == 11) {
         { // load_a_main
+            asm volatile("griddepcontrol.wait;" ::: "memory");
+            const RoutePrelude prelude = read_prelude(route, cta_words);
             unsigned int stage_1 = 0;
             unsigned int work_stage_2 = 0;
             unsigned int throttle_stage = 0;
@@ -1039,11 +1060,11 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             unsigned int _phase_last_full = 0;
             #pragma unroll 1
             for (unsigned int _unit_2 = 0; _unit_2 < 11520; _unit_2++) {
-                if (n_tile_2 >= (unsigned int)prelude_ctas) {
+                if (n_tile_2 >= (unsigned int)prelude.ctas) {
                     break;
                 }
-                int got_2 = prelude_expert;
-                if (n_tile_2 != prelude_token) {
+                int got_2 = prelude.expert;
+                if (n_tile_2 != prelude.token) {
                     got_2 = route[4 + n_tile_2];
                 }
                 int expert = got_2;
@@ -1152,6 +1173,8 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     // ---- Role: mma ----
     if (warp == 14) {
         { // mma_main
+            asm volatile("griddepcontrol.wait;" ::: "memory");
+            const RoutePrelude prelude = read_prelude(route, cta_words);
             unsigned int stage_2 = 0;
             unsigned int acc_stage_1 = 0;
             unsigned int work_stage_3 = 0;
@@ -1162,7 +1185,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             unsigned int _phase_work_full_3 = 0;
             #pragma unroll 1
             for (unsigned int _unit_3 = 0; _unit_3 < 11520; _unit_3++) {
-                if (n_tile_3 >= (unsigned int)prelude_ctas) {
+                if (n_tile_3 >= (unsigned int)prelude.ctas) {
                     break;
                 }
                 mbarrier_wait(mma_free_addr + (acc_stage_1) * 8, _phase_mma_free);
@@ -1419,6 +1442,8 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
     // ---- Role: work_id ----
     if (warp == 15) {
         { // work_id_main
+            asm volatile("griddepcontrol.wait;" ::: "memory");
+            const RoutePrelude prelude = read_prelude(route, cta_words);
             unsigned int work_stage_4 = 0;
             unsigned int throttle_stage_1 = 0;
             unsigned int m_tile_4 = blockIdx.x;
@@ -1429,7 +1454,7 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
             unsigned int _phase_work_full_4 = 0;
             #pragma unroll 1
             for (unsigned int _unit_4 = 0; _unit_4 < 11520; _unit_4++) {
-                if (n_tile_4 >= (unsigned int)prelude_ctas) {
+                if (n_tile_4 >= (unsigned int)prelude.ctas) {
                     {
                         int rounds = (gridDim.x * gridDim.y + 4 - 1) / 4 + 1;
                         unsigned int drain_stage = 0;
