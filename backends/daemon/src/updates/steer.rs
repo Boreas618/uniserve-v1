@@ -96,7 +96,7 @@ mod tests {
         let updating = package(Config::default(), &["model"]);
         let mut config = Config::default();
         config.update_config.share = 0.25;
-        config.update_config.previous_epoch = PreviousEpoch::Weights;
+        config.update_config.previous_epoch = PreviousEpoch::Host;
         let submitted = package(
             config,
             &[
@@ -108,7 +108,7 @@ mod tests {
 
         let steered = steering(&updating, &submitted).expect("the package steers the update");
         assert_eq!(steered.share, 0.25);
-        assert_eq!(steered.previous_epoch, PreviousEpoch::Weights);
+        assert_eq!(steered.previous_epoch, PreviousEpoch::Host);
     }
 
     /// The update's own package steers nothing, and a package that changes any other option,
