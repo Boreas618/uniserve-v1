@@ -40,11 +40,11 @@ use prost::Message as _;
 use proto::process::refusal::Reason;
 use proto::process::{
     self, Downstream, Event, Exited, Forwarded, FromMember, HandoverDone, HandoverPart,
-    HandoverReply, HandoverStatus, Heartbeat, Hello, Interface, MemberExec, MemberExecCommit,
-    MemberExecReply, MemberExecRollback, Node, NodeSpans, NodesKnown, Redirect, Refusal, Released,
-    Renewal, Replied, Reply, Request, SourceCopied, Spawned, Stopped, StorageConfigured, ToMember,
-    TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport, Welcome, downstream, event,
-    from_member, hello, reply, request, to_member, upstream,
+    HandoverReply, HandoverStatus, Heartbeat, Hello, Interface, LeaderExec, MemberExec,
+    MemberExecCommit, MemberExecReply, MemberExecRollback, Node, NodeSpans, NodesKnown, Redirect,
+    Refusal, Released, Renewal, Replied, Reply, Request, SourceCopied, Spawned, Stopped,
+    StorageConfigured, ToMember, TransfersThrottled, Unnumbered, Unserved, Upstream, UsageReport,
+    Welcome, downstream, event, from_member, hello, reply, request, to_member, upstream,
 };
 use service::{Connection, Listener, SocketHandoff, Waker};
 
@@ -382,6 +382,10 @@ pub(crate) struct Membership {
     /// When the leader last heard the member's heartbeat, or its join (`CLOCK_MONOTONIC`, in
     /// nanoseconds): its lease's expiry runs from here once it is lost.
     pub(crate) heard: u64,
+    /// The leader's floor for the member's expiry from the last exec it stated to it
+    /// ([`super::lease::exec_floor`], `CLOCK_MONOTONIC` in nanoseconds), 0 for none: the member
+    /// holds its lease through that exec, so its launches count as ended no earlier.
+    pub(crate) held: u64,
     /// Handover outcome reported in the member's `Join` hello (`(revision, taken, refused)`),
     /// if the member restarted after answering a handover (`Leadership.tla::Resume`).
     pub(crate) rejoin_handover: Option<(u64, bool, String)>,
@@ -600,6 +604,7 @@ impl Joins {
                     started: Vec::new(),
                     lease,
                     heard: super::lease::monotonic_ns(),
+                    held: 0,
                     rejoin_handover,
                     supports_exec: member.supports_exec,
                 });
@@ -1318,6 +1323,24 @@ pub(crate) fn serve_member(
                 })) => {
                     if let Some(lease) = &mut lease {
                         lease.renewed(sequence);
+                    }
+                }
+                // The leader executes its next image, which renews nothing until it serves: the
+                // lease holds through the exec's deadline, and the lease's check below ends this
+                // node's processes once that passes with no renewal.
+                Ok(Some(ToMember {
+                    kind: Some(to_member::Kind::LeaderExec(LeaderExec { deadline_ms })),
+                })) => {
+                    if let Some(lease) = &mut lease {
+                        lease.hold(
+                            super::lease::monotonic_ns(),
+                            std::time::Duration::from_millis(deadline_ms),
+                        );
+                        tracing::info!(
+                            deadline_ms,
+                            "the leader executes its next image; this node holds its lease \
+                             through the exec"
+                        );
                     }
                 }
                 Ok(Some(ToMember {

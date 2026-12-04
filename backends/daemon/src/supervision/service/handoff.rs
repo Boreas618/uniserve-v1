@@ -5,10 +5,6 @@ use super::*;
 /// What a daemon's service hands its next image across an exec: its state,
 /// beside the descriptors that travel with it in the order the fields name
 /// them.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "constructed once per exec handoff; keeping inline fields preserves the serde wire format"
-)]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ServiceHandoff {
     Leader {
@@ -175,6 +171,10 @@ pub(crate) struct MemberHandoff {
     lease: Option<std::time::Duration>,
     #[serde(default)]
     heard: u64,
+    /// The leader's floor for the member's expiry from the exec it stated before this handoff
+    /// ([`Membership::held`]).
+    #[serde(default)]
+    held: u64,
     #[serde(default)]
     supports_exec: bool,
 }
@@ -279,8 +279,35 @@ impl LeaderService {
             });
             descriptors.push(connection.descriptor);
         }
+        // From here until the next image's service goes on, no heartbeat is renewed. Each member
+        // that holds a lease and speaks `proto::LEADER_EXEC` is stated the exec first, and holds
+        // its lease through the exec's deadline; this leader takes it as lost no earlier than the
+        // exec's floor from now. The floor stands whether the statement reaches the member or
+        // not: a later floor only waits longer, and a member whose connection failed is lost by
+        // the next image.
+        let stated = super::super::lease::monotonic_ns();
+        let deadline_ms =
+            u64::try_from(super::super::lease::EXEC_DEADLINE.as_millis()).unwrap_or(u64::MAX);
         let mut member_handoffs = Vec::with_capacity(members.len());
-        for member in members {
+        for mut member in members {
+            if let Some(lease) = member.lease
+                && member.version >= proto::LEADER_EXEC
+            {
+                member.held = member
+                    .held
+                    .max(super::super::lease::exec_floor(stated, lease));
+                let statement = ToMember {
+                    kind: Some(to_member::Kind::LeaderExec(LeaderExec { deadline_ms })),
+                };
+                if let Err(error) = member.connection.deliver(&statement) {
+                    tracing::warn!(
+                        node_rank = member.node_rank,
+                        host = %member.host,
+                        %error,
+                        "the exec could not be stated to a member whose connection failed"
+                    );
+                }
+            }
             let connection = member.connection.hand_over()?;
             member_handoffs.push(MemberHandoff {
                 node_rank: member.node_rank,
@@ -291,6 +318,7 @@ impl LeaderService {
                 started: member.started,
                 lease: member.lease,
                 heard: member.heard,
+                held: member.held,
                 supports_exec: member.supports_exec,
             });
             descriptors.push(connection.descriptor);
@@ -463,6 +491,7 @@ pub(crate) fn resume(
                     started: member.started,
                     lease: member.lease,
                     heard: member.heard,
+                    held: member.held,
                     rejoin_handover: None,
                     supports_exec: member.supports_exec,
                 });
