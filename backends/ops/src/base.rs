@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use platform::nccl::Communicator;
 use platform::{
-    Capture, CaptureMode, CaptureStatus, Event, EventFlags, Graph, Keeper, Lease, Stream,
+    Capture, CaptureMode, CaptureNode, CaptureStatus, Event, EventFlags, Graph, Keeper, Lease,
+    Stream,
 };
 use tensor::{DType, DeviceLocation, Tensor};
 
@@ -1533,9 +1534,10 @@ pub const BRANCH_STREAMS: usize = 4;
 /// that are outstanding together are independent: each goes to the stream with the fewest
 /// outstanding launches, and they run at once beside the forward rather than one after another.
 /// Under a capture the events make each launch a branch of the captured graph that joins it again
-/// where it is finished; outside one they order the streams on the device. The branch is the
-/// context's alone: a context beside it or a rehearsal of it makes its own, so two forwards
-/// computing at once never share one.
+/// where it is finished, through an empty node ([`platform::join`]) so that the kernel the stream
+/// captures next keeps its programmatic dependent launch on the stream's own predecessor; outside
+/// one they order the streams on the device. The branch is the context's alone: a context beside
+/// it or a rehearsal of it makes its own, so two forwards computing at once never share one.
 pub(crate) struct Branch {
     sides: Vec<Stream>,
     fork: Event,
@@ -1548,6 +1550,9 @@ pub(crate) struct Branch {
 struct Held {
     /// For each end event, the side of the outstanding launch that took it.
     ends: Vec<Option<usize>>,
+    /// For each end event under a capture, the nodes the outstanding launch ended its side with,
+    /// which its finish joins the stream to; empty outside a capture.
+    nodes: Vec<Vec<CaptureNode>>,
     /// For each side, its outstanding launches.
     sides: Vec<usize>,
 }
@@ -1566,6 +1571,7 @@ impl Branch {
                 .collect(),
             held: Mutex::new(Held {
                 ends: vec![None; ENDS],
+                nodes: vec![Vec::new(); ENDS],
                 sides: vec![0; BRANCH_STREAMS],
             }),
         })
@@ -1605,6 +1611,7 @@ impl Branch {
         issue(&self.sides[side])?;
         self.ends[end].record(&self.sides[side])?;
 
+        held.nodes[end] = platform::frontier(&self.sides[side])?;
         held.ends[end] = Some(side);
         held.sides[side] += 1;
         Ok(end)
@@ -1623,7 +1630,12 @@ impl Branch {
             return Ok(());
         };
         held.sides[side] -= 1;
-        Ok(stream.wait_event(event)?)
+        let nodes = std::mem::take(&mut held.nodes[started]);
+
+        // The wait joins the side's capture to the stream's (or orders the device outside one);
+        // under a capture the join then stands behind one empty node.
+        stream.wait_event(event)?;
+        Ok(platform::join(stream, &nodes)?)
     }
 
     /// Whether a started launch is not finished yet.

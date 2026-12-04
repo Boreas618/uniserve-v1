@@ -74,7 +74,7 @@ pub use device::{DeviceAttribute, DeviceId, DevicePtr, DeviceRange, DeviceUuid, 
 pub use error::{Error, Result};
 pub use graph::{
     Capture, CaptureMode, CaptureNode, Graph, GraphExec, GraphNode, GraphNodeKind, Retarget, fence,
-    resume,
+    frontier, join, resume,
 };
 pub use kernel::launch::{Cluster, ClusterScheduling, FunctionAttribute, LaunchConfig};
 pub use kernel::library::{Function, Library, ParamInfo};
