@@ -472,8 +472,8 @@ mod tests {
             "request-probes must attach to Handler::respond"
         );
         assert!(
-            rt.probes().attached("Schedule::pick"),
-            "step-probes must attach to Schedule::pick"
+            rt.probes().attached("Runner::run"),
+            "step-probes must attach to Runner::run"
         );
         assert!(
             points(&rt).is_empty(),
