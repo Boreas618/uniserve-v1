@@ -969,8 +969,9 @@ mod tests {
             0x0f, 0x10,
         ];
         // Each tensor is named by its format type's spelling.
-        let stored: [(&str, FormatDtype, DType, usize); 11] = [
+        let stored: [(&str, FormatDtype, DType, usize); 13] = [
             ("U8", FormatDtype::U8, DType::U8, 16),
+            ("I8", FormatDtype::I8, DType::I8, 16),
             ("U32", FormatDtype::U32, DType::U32, 4),
             ("I16", FormatDtype::I16, DType::I16, 8),
             ("I32", FormatDtype::I32, DType::I32, 4),
@@ -981,6 +982,7 @@ mod tests {
             ("F64", FormatDtype::F64, DType::F64, 2),
             ("F8_E4M3", FormatDtype::F8_E4M3, DType::F8E4M3, 16),
             ("F4", FormatDtype::F4, DType::F4, 32),
+            ("F8_E8M0", FormatDtype::F8_E8M0, DType::F8E8M0, 16),
         ];
         let shapes: Vec<[usize; 1]> = stored.iter().map(|(.., count)| [*count]).collect();
         let tensors: Vec<(&str, FormatDtype, &[usize], &[u8])> = stored

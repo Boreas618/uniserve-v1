@@ -31,7 +31,7 @@ impl Scalar {
     ///
     /// # Errors
     ///
-    /// For `F4`, which no scalar holds.
+    /// For `F4`, `I8` and `F8E8M0`, which no scalar holds.
     pub fn zero(dtype: DType) -> Result<Self> {
         Ok(match dtype {
             DType::U8 => Scalar::U8(0),
@@ -44,8 +44,10 @@ impl Scalar {
             DType::F32 => Scalar::F32(0.0),
             DType::F64 => Scalar::F64(0.0),
             DType::F8E4M3 => Scalar::F8E4M3(f8e4m3::ZERO),
-            // No scalar holds an F4 element.
-            DType::F4 => return Err(Error::UnsupportedDTypeForOp(dtype, "scalar").bt()),
+            // No scalar holds an F4, I8 or E8M0 element.
+            DType::F4 | DType::I8 | DType::F8E8M0 => {
+                return Err(Error::UnsupportedDTypeForOp(dtype, "scalar").bt());
+            }
         })
     }
 
@@ -53,7 +55,7 @@ impl Scalar {
     ///
     /// # Errors
     ///
-    /// For `F4`, which no scalar holds.
+    /// For `F4`, `I8` and `F8E8M0`, which no scalar holds.
     pub fn one(dtype: DType) -> Result<Self> {
         Ok(match dtype {
             DType::U8 => Scalar::U8(1),
@@ -66,8 +68,10 @@ impl Scalar {
             DType::F32 => Scalar::F32(1.0),
             DType::F64 => Scalar::F64(1.0),
             DType::F8E4M3 => Scalar::F8E4M3(f8e4m3::ONE),
-            // No scalar holds an F4 element.
-            DType::F4 => return Err(Error::UnsupportedDTypeForOp(dtype, "scalar").bt()),
+            // No scalar holds an F4, I8 or E8M0 element.
+            DType::F4 | DType::I8 | DType::F8E8M0 => {
+                return Err(Error::UnsupportedDTypeForOp(dtype, "scalar").bt());
+            }
         })
     }
 

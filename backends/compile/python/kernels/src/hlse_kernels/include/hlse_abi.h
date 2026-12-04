@@ -37,4 +37,9 @@ enum hlse_dtype : int32_t {
   HLSE_DTYPE_I16 = 8,
   HLSE_DTYPE_U32 = 9,
   HLSE_DTYPE_F64 = 10,
+  /// A signed byte; DeepSeek-V4.1's checkpoint stores its FP4 expert weights in it, two E2M1
+  /// values to a byte.
+  HLSE_DTYPE_I8 = 11,
+  /// An MX block scale: eight exponent bits of bias 127.
+  HLSE_DTYPE_F8E8M0 = 12,
 };

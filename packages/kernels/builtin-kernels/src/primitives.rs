@@ -431,7 +431,7 @@ fn is_float(dtype: DType) -> bool {
 /// that only moves is addressed as its byte, and no strided operand's pointer is stated aligned.
 fn pointer(dtype: DType) -> Value {
     let name = match dtype {
-        DType::Fp8 | DType::U8 => "*u8",
+        DType::Fp8 | DType::U8 | DType::I8 | DType::E8m0 => "*u8",
         DType::U32 => "*u32",
         DType::I16 => "*i16",
         DType::I32 => "*i32",

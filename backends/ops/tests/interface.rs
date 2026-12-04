@@ -139,6 +139,12 @@ fn element_types_keep_their_abi_numbering() {
     // Appended for the tensor primitives' indices and for double precision.
     assert_eq!(abi::code(DType::U32).unwrap(), 9);
     assert_eq!(abi::code(DType::F64).unwrap(), 10);
+    // Appended for checkpoints that store signed bytes and MX block scales as such.
+    assert_eq!(abi::code(DType::I8).unwrap(), 11);
+    assert_eq!(abi::code(DType::F8E8M0).unwrap(), 12);
+    assert_eq!(abi::bytes(DType::I8), Some(1));
+    assert_eq!(abi::bytes(DType::F8E8M0), Some(1));
+    assert_eq!(abi::name(DType::F8E8M0), "f8e8m0");
     assert_eq!(abi::bytes(DType::I16), Some(2));
     assert!(!DType::I16.is_float());
 

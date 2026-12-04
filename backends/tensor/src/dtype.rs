@@ -7,6 +7,10 @@
 pub enum DType {
     // Unsigned 8 bits integer.
     U8,
+    /// Signed 8-bit integer. A checkpoint states packed values in it (DeepSeek-V4.1's FP4 expert
+    /// weights, two E2M1 values to a byte, as `quantization_config.expert_dtype` declares); the
+    /// CPU backend holds its bytes and computes nothing on it.
+    I8,
     // Unsigned 32 bits integer.
     U32,
     // Signed 16 bits integer.
@@ -32,6 +36,10 @@ pub enum DType {
     /// and moves them between devices whole. No host element type holds one element, so the CPU
     /// backend computes nothing on it and addresses no single element.
     F4,
+    /// 8-bit unsigned power-of-two scale (OCP MX E8M0: eight exponent bits of bias 127, no sign
+    /// or mantissa; `0xff` is NaN), one to a block of an MX-quantized tensor. The CPU backend
+    /// holds its bytes and computes nothing on it.
+    F8E8M0,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,6 +58,7 @@ impl std::str::FromStr for DType {
     fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
         match s {
             "u8" => Ok(Self::U8),
+            "i8" => Ok(Self::I8),
             "u32" => Ok(Self::U32),
             "i16" => Ok(Self::I16),
             "i32" => Ok(Self::I32),
@@ -60,6 +69,7 @@ impl std::str::FromStr for DType {
             "f64" => Ok(Self::F64),
             "f8e4m3" => Ok(Self::F8E4M3),
             "f4" => Ok(Self::F4),
+            "f8e8m0" => Ok(Self::F8E8M0),
             _ => Err(DTypeParseError(s.to_string())),
         }
     }
@@ -70,6 +80,7 @@ impl DType {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::U8 => "u8",
+            Self::I8 => "i8",
             Self::U32 => "u32",
             Self::I16 => "i16",
             Self::I32 => "i32",
@@ -80,6 +91,7 @@ impl DType {
             Self::F64 => "f64",
             Self::F8E4M3 => "f8e4m3",
             Self::F4 => "f4",
+            Self::F8E8M0 => "f8e8m0",
         }
     }
 
@@ -87,7 +99,7 @@ impl DType {
     /// elements share a byte ([`DType::storage_bytes`]).
     pub fn size_in_bytes(&self) -> Option<usize> {
         match self {
-            Self::U8 => Some(1),
+            Self::U8 | Self::I8 | Self::F8E8M0 => Some(1),
             Self::U32 => Some(4),
             Self::I16 => Some(2),
             Self::I32 => Some(4),
@@ -113,15 +125,27 @@ impl DType {
 
     pub fn is_int(&self) -> bool {
         match self {
-            Self::U8 | Self::U32 | Self::I16 | Self::I32 | Self::I64 => true,
-            Self::BF16 | Self::F16 | Self::F32 | Self::F64 | Self::F8E4M3 | Self::F4 => false,
+            Self::U8 | Self::I8 | Self::U32 | Self::I16 | Self::I32 | Self::I64 => true,
+            Self::BF16
+            | Self::F16
+            | Self::F32
+            | Self::F64
+            | Self::F8E4M3
+            | Self::F4
+            | Self::F8E8M0 => false,
         }
     }
 
     pub fn is_float(&self) -> bool {
         match self {
-            Self::U8 | Self::U32 | Self::I16 | Self::I32 | Self::I64 => false,
-            Self::BF16 | Self::F16 | Self::F32 | Self::F64 | Self::F8E4M3 | Self::F4 => true,
+            Self::U8 | Self::I8 | Self::U32 | Self::I16 | Self::I32 | Self::I64 => false,
+            Self::BF16
+            | Self::F16
+            | Self::F32
+            | Self::F64
+            | Self::F8E4M3
+            | Self::F4
+            | Self::F8E8M0 => true,
         }
     }
 }

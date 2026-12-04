@@ -34,6 +34,7 @@ impl CpuDevice {
             DType::F8E4M3 => CpuStorage::F8E4M3(vec![F8E4M3::ZERO; elem_count]),
             // All bits clear is an F4 zero.
             DType::F4 => CpuStorage::F4(vec![0u8; CpuStorage::packed_bytes(elem_count)?]),
+            DType::I8 | DType::F8E8M0 => CpuStorage::bytes_of(dtype, vec![0u8; elem_count]),
         };
         Ok(storage)
     }
@@ -101,6 +102,16 @@ pub(crate) fn from_raw_bytes(data: &[u8], dtype: DType, shape: &Shape) -> Result
             }
             Ok(CpuStorage::F4(data.to_vec()))
         }
+        DType::I8 | DType::F8E8M0 => {
+            if data.len() != shape.elem_count() {
+                return Err(Error::ShapeMismatch {
+                    buffer_size: data.len(),
+                    shape: shape.clone(),
+                }
+                .bt());
+            }
+            Ok(CpuStorage::bytes_of(dtype, data.to_vec()))
+        }
     }
 }
 
@@ -162,7 +173,7 @@ pub(crate) fn write_bytes<W: std::io::Write>(
                 f.write_i64::<LittleEndian>(v)?;
             }
         }
-        CpuStorage::U8(s) => {
+        CpuStorage::U8(s) | CpuStorage::I8(s) | CpuStorage::F8E8M0(s) => {
             let vs = collect(s, layout);
             f.write_all(&vs)?;
         }

@@ -256,7 +256,9 @@ fn pointer(tensor: &Tensor) -> Value {
         DType::I32 => "*i32",
         DType::I64 => "*i64",
         DType::U32 => "*u32",
-        DType::U8 => "*u8",
+        // Triton has no E8M0 element: a block scale is addressed as its byte.
+        DType::U8 | DType::E8m0 => "*u8",
+        DType::I8 => "*i8",
         DType::I16 => "*i16",
         DType::F64 => "*fp64",
     };
