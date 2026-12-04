@@ -602,11 +602,15 @@ pub(super) struct Entry {
     /// do not hold the blocks they map yet, so no batch of it reaches the executor until they
     /// are read ([`super::Scheduler::submit_queued`]).
     pub(super) unanswered: u32,
-    /// The checkpoints a `Grow` placed for it that no commit of the machine snapshotted yet,
-    /// as `(class, position)`: a step whose drafts were taken back before the block's end its
-    /// checkpoint names leaves one the machine has no cell for. A later commit that crosses that
-    /// end snapshots into it; a preemption releases it ([`super::Scheduler::release`]).
-    pub(super) checkpoints: std::collections::BTreeSet<(u8, u32)>,
+    /// The positions of its overwritten contexts the pool placed for its current owner of which
+    /// the machine has no cell, as `(class, position)`: each live page (position 0) a `Grow` or
+    /// an import placed, and each checkpoint a `Grow` placed that no commit snapshotted yet (a
+    /// step whose drafts were taken back before the block's end its checkpoint names leaves one).
+    /// A later commit that crosses that end snapshots into the checkpoint, making it the
+    /// machine's cell; a preemption releases every position left here
+    /// ([`super::Scheduler::release`]). Only a placement the pool answered enters it, so a
+    /// release never names a position the owner was not granted.
+    pub(super) strays: std::collections::BTreeSet<(u8, u32)>,
     /// The checkpoint block its decode published last, past its prompt: the one its next
     /// decode checkpoint supersedes (`Blocks::supersede`).
     pub(super) decode_checkpoint: Option<usize>,
@@ -672,7 +676,7 @@ impl Entry {
             loaded: Vec::new(),
             hosted: 0,
             unanswered: 0,
-            checkpoints: std::collections::BTreeSet::new(),
+            strays: std::collections::BTreeSet::new(),
             decode_checkpoint: None,
             media: None,
         }
