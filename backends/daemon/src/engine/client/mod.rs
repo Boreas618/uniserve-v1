@@ -6,9 +6,13 @@
 //! sends: a request's acceptance and events go to the request's
 //! [`EventStream`], the events of one frame as one unit (a step's tokens
 //! with their scores and the terminal after them), an artifact's descriptor
-//! is mapped into its event, each
-//! scheduler's statistics go to the client's statistics sink, and the
-//! engine's state changes to the client's state.
+//! is mapped into its event, and the engine's state changes to the
+//! client's state. The engine's reports of itself (each scheduler's
+//! statistics, its memory and weights) go to the link's statistics thread,
+//! which records them through the client's statistics sink: recording a
+//! report writes thousands of series (a mixture-of-experts model's per-expert
+//! token counts), and the reader, which every request's events pass, never
+//! waits on it.
 //!
 //! The link ending proves nothing of the engine: an engine whose link closed, failed or broke
 //! the request interface may still run, computing its requests. Its client then stops the
@@ -324,11 +328,22 @@ impl EngineClient {
             detached: std::sync::atomic::AtomicBool::new(false),
             ended: watch::channel(None).0,
         });
+        let (reports, reported) = std::sync::mpsc::channel();
+        let recorder = std::thread::Builder::new()
+            .name("engine-stats".into())
+            .spawn(move || record_reports(&reported, &stats, epoch))?;
         let thread = {
             let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("engine-reader".into())
-                .spawn(move || read_frames(reader, &shared, &stats, &processes, engine))?
+                .spawn(move || {
+                    read_frames(reader, &shared, &reports, &processes, engine);
+                    // The link's last report is filed: the statistics thread records what it
+                    // holds, then the link's end, and the reader ends after it, so joining the
+                    // reader joins both.
+                    drop(reports);
+                    let _ = recorder.join();
+                })?
         };
         Ok(Self {
             shared,
@@ -370,7 +385,8 @@ impl EngineClient {
     /// the handling it selects leave when the window's oldest version passes
     /// [`proto::STEP_EVENTS`].
     fn writes_steps(&self) -> bool {
-        self.interface.is_none_or(|version| version >= proto::STEP_EVENTS)
+        self.interface
+            .is_none_or(|version| version >= proto::STEP_EVENTS)
     }
 
     /// The client of an engine whose hello stated that it runs build `build`.
@@ -1066,16 +1082,44 @@ pub(super) fn unexpected(command: &str, reports: Response) -> String {
     format!("the engine responded {command} with {reports:?}")
 }
 
+/// A report of the engine of itself, which the reader hands the link's statistics thread
+/// ([`record_reports`]) as it arrived.
+enum Report {
+    /// One scheduler's statistics of the last interval.
+    Scheduler(Box<wire::Stats>),
+    /// The main process's allocators, weights and refused routing answers.
+    Process(wire::Metrics),
+}
+
+/// Records the engine's reports through `stats` in the order the reader filed them, until the
+/// reader ends (`reports` closes), then the link's end ([`Stats::Ended`]), the last report the
+/// sink receives. `epoch` is the epoch the engine serves.
+fn record_reports(reports: &std::sync::mpsc::Receiver<Report>, stats: &StatsSink, epoch: u64) {
+    for report in reports {
+        match report {
+            Report::Scheduler(report) => forward_scheduler_stats(epoch, stats, *report),
+            Report::Process(metrics) => {
+                stats(Stats::Memory(metrics.memory));
+                stats(Stats::Weights(metrics.weights));
+                if metrics.schedule_refusals > 0 {
+                    stats(Stats::RoutingRefusals(metrics.schedule_refusals));
+                }
+            }
+        }
+    }
+    stats(Stats::Ended);
+}
+
 /// Files the engine's frames until its request link ends, then ends what the link carried
 /// ([`end_link`]): `processes` stops the engine's process `engine` when the link ended without
-/// the engine's report that it stopped.
+/// the engine's report that it stopped. The engine's reports of itself go to `reports`.
 ///
 /// The read blocks: it ends with the link, when the engine closes it, when it breaks the request
 /// interface, or when the client shuts its socket down ([`EngineClient::detach`]).
 fn read_frames(
     mut reader: Connection,
     shared: &Shared,
-    stats: &StatsSink,
+    reports: &std::sync::mpsc::Sender<Report>,
     processes: &ProcessSocket,
     engine: u64,
 ) {
@@ -1096,7 +1140,7 @@ fn read_frames(
             &mut artifact_transfer,
             &mut response_parts,
             shared,
-            stats,
+            reports,
         ) {
             break format!("the engine broke the request interface: {refused}");
         }
@@ -1106,7 +1150,6 @@ fn read_frames(
     // nobody reads, and a write of this client's that waits on a full socket returns.
     reader.shutdown();
     end_link(shared, &ended, processes, engine);
-    stats(Stats::Ended);
 }
 
 /// Processes one frame from the engine.
@@ -1121,7 +1164,7 @@ fn handle_frame(
     artifact_transfer: &mut Option<MediaReceiver>,
     response_parts: &mut HashMap<u64, Vec<u8>>,
     shared: &Shared,
-    stats: &StatsSink,
+    reports: &std::sync::mpsc::Sender<Report>,
 ) -> Result<(), String> {
     match kind {
         Some(from_engine::Kind::ResponsePart(part)) => {
@@ -1144,16 +1187,14 @@ fn handle_frame(
             file_accepted(shared, accepted);
             Ok(())
         }
+        // The statistics thread runs until the reader ends, so a send fails only when it
+        // panicked, and the report then goes unrecorded.
         Some(from_engine::Kind::Metrics(metrics)) => {
-            stats(Stats::Memory(metrics.memory));
-            stats(Stats::Weights(metrics.weights));
-            if metrics.schedule_refusals > 0 {
-                stats(Stats::RoutingRefusals(metrics.schedule_refusals));
-            }
+            let _ = reports.send(Report::Process(metrics));
             Ok(())
         }
         Some(from_engine::Kind::Stats(report)) => {
-            forward_scheduler_stats(shared, stats, report);
+            let _ = reports.send(Report::Scheduler(Box::new(report)));
             Ok(())
         }
         Some(from_engine::Kind::State(state)) => apply_announced_state(shared, state),
@@ -1275,10 +1316,10 @@ fn file_accepted(shared: &Shared, accepted: wire::Accepted) {
 }
 
 /// Forwards a scheduler's interval statistics snapshot to `stats`.
-fn forward_scheduler_stats(shared: &Shared, stats: &StatsSink, report: wire::Stats) {
+fn forward_scheduler_stats(epoch: u64, stats: &StatsSink, report: wire::Stats) {
     match report.snapshot {
         Some(snapshot) => stats(Stats::Scheduler {
-            epoch: shared.epoch,
+            epoch,
             scheduler: report.scheduler,
             stats: Box::new(SchedulerStats::from(snapshot)),
         }),
