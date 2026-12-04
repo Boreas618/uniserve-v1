@@ -1011,23 +1011,28 @@ __device__ __forceinline__ Source request_source(const States& st, int b) {
   return Source{reinterpret_cast<const uint8_t*>(st.window) + wp, reinterpret_cast<const uint8_t*>(st.matrices) + mp};
 }
 
-// Where request b's states after its positions go, as byte offsets into a field's arena view: tok[t] the page
-// after position t (or -1), check the checkpoint page and the position it follows (or -1), live the live page
-// (or -1: written already as the last position's token page, or a request of no page).
-struct Dests { int64_t tok[SPAN_MAX]; int64_t check; int check_t; int64_t live; };
+// Where request b's states after its positions go, as byte offsets into a field's arena view: n the request's
+// own positions of the step, tok[t] the page after position t (or -1), check the checkpoint page and the position
+// it follows (or -1), live the live page (or -1: written already as the last position's token page, or a request
+// of no page). A request of fewer queries than the span leaves the rest of its span as padding (the step's strided
+// layout), whose positions are no request's: the live state is the state after its last own position n - 1, the
+// position the step's token pages alias to the live page (`alias_last_token_pages`), and no state after a padding
+// position is kept anywhere.
+struct Dests { int64_t tok[SPAN_MAX]; int64_t check; int check_t; int64_t live; int n; };
 __device__ __forceinline__ Dests request_dests(const States& st, const int64_t* pages, const int64_t* check_pages, const int64_t* token_pages,
                                                int b, int span) {
   Dests d;
   const int64_t live = pages[b];
+  d.n = min((int)st.queries[b], span);
 #pragma unroll
-  for (int t = 0; t < SPAN_MAX; t++) d.tok[t] = st.per_token && t < span ? token_pages[(size_t)b * span + t] : -1;
+  for (int t = 0; t < SPAN_MAX; t++) d.tok[t] = st.per_token && t < d.n ? token_pages[(size_t)b * span + t] : -1;
   // a checkpoint at position c keeps the state after the position c - start - 1 of the step
   const int start = (int)(st.lengths[b] - st.queries[b]), c = (int)st.checkpoints[b];
-  d.check_t = c > start && c <= start + span ? c - start - 1 : -1;
+  d.check_t = c > start && c <= start + d.n ? c - start - 1 : -1;
   d.check = d.check_t >= 0 ? check_pages[b] : -1;
   if (d.check < 0) d.check_t = -1;
-  const int64_t last_tok = span == 1 ? d.tok[0] : span == 2 ? d.tok[1] : span == 3 ? d.tok[2] : d.tok[3];
-  d.live = live >= 0 && last_tok != live ? live : -1;
+  const int64_t last_tok = d.n == 1 ? d.tok[0] : d.n == 2 ? d.tok[1] : d.n == 3 ? d.tok[2] : d.tok[3];
+  d.live = live >= 0 && d.n > 0 && last_tok != live ? live : -1;
   return d;
 }
 
@@ -1425,6 +1430,7 @@ struct SnapWarpMeta {
   float* dlive;
   float dec[SPAN_MAX];
   int check_t;
+  int n;                         // the request's own positions of the step (`Dests::n`)
   int fast4;
   int skip;
 };
@@ -1483,10 +1489,11 @@ __global__ void __maxnreg__(96) k_snap(const __grid_constant__ SnapP p) {
         if (d.tok[3] >= 0) put3(d.tok[3], w4, w5, w6);
         if (d.check_t == 3) put3(d.check, w4, w5, w6);
       }
+      // the live window is the one after the request's last own position, never one a padding position entered
       if (d.live >= 0) {
-        if (span == 1) put3(d.live, w1, w2, w3);
-        else if (span == 2) put3(d.live, w2, w3, w4);
-        else if (span == 3) put3(d.live, w3, w4, w5);
+        if (d.n == 1) put3(d.live, w1, w2, w3);
+        else if (d.n == 2) put3(d.live, w2, w3, w4);
+        else if (d.n == 3) put3(d.live, w3, w4, w5);
         else put3(d.live, w4, w5, w6);
       }
     }
@@ -1530,9 +1537,10 @@ __global__ void __maxnreg__(96) k_snap(const __grid_constant__ SnapP p) {
 #pragma unroll
             for (int t = 0; t < SPAN_MAX; t++) wm.dtok[t] = d.tok[t] >= 0 ? reinterpret_cast<float*>(mbase + d.tok[t] + head_off) : nullptr;
             wm.check_t = d.check_t;
+            wm.n = d.n;
             wm.dcheck = d.check >= 0 ? reinterpret_cast<float*>(mbase + d.check + head_off) : nullptr;
             wm.dlive = d.live >= 0 ? reinterpret_cast<float*>(mbase + d.live + head_off) : nullptr;
-            wm.fast4 = (span == 4 && wm.dtok[0] && wm.dtok[1] && wm.dtok[2] && wm.dtok[3] && !wm.dcheck && !wm.dlive) ? 1 : 0;
+            wm.fast4 = (span == 4 && wm.n == 4 && wm.dtok[0] && wm.dtok[1] && wm.dtok[2] && wm.dtok[3] && !wm.dcheck && !wm.dlive) ? 1 : 0;
           }
         }
         __syncwarp();
@@ -1583,9 +1591,11 @@ __global__ void __maxnreg__(96) k_snap(const __grid_constant__ SnapP p) {
 #pragma unroll
           for (int j = 0; j < SNAP_RB; j++)
             st[j] = src_l ? *reinterpret_cast<const float4*>(src_l + (size_t)(r0 + j0 + j) * HD) : make_float4(0.f, 0.f, 0.f, 0.f);
+          // advance through the request's own positions only, so `st` ends as the state after position n - 1,
+          // the live state
 #pragma unroll
           for (int t = 0; t < SPAN_MAX; t++) {
-            if (t < span) {
+            if (t < wm.n) {
               const float dec_t = wm.dec[t];
               float* const dtok_t = wm.dtok[t] ? wm.dtok[t] + 4 * lane : nullptr;
               float* const dchk_t = (t == wm.check_t && wm.dcheck) ? wm.dcheck + 4 * lane : nullptr;
