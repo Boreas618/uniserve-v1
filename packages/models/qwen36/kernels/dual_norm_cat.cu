@@ -16,6 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -157,6 +158,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_c
     int32_t width,
     float eps,
     int32_t centred) {
+  // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(left_weight);
+  EVOSERVE_PDL_CONSTANT(right_weight);
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t half = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -211,6 +215,9 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_dual_rms_norm_cat_bf1
     int32_t width,
     float eps,
     int32_t centred) {
+  // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(left_weight);
+  EVOSERVE_PDL_CONSTANT(right_weight);
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t half = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);

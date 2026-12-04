@@ -780,6 +780,7 @@ def _build(build: str, directory: Path):
     sys.path.insert(0, str(COMPILE))
     try:
         from evoserve_compile import cuda  # noqa: F401
+        from evoserve_compile.request import Target
 
         spec = importlib.util.spec_from_file_location(
             f"fused_layers_{build}", KERNELS / f"{build}.py"
@@ -800,7 +801,7 @@ def _build(build: str, directory: Path):
         request = types.SimpleNamespace(
             package=KERNELS,
             output=output,
-            target="sm_100a",
+            target=Target.named("sm_100a"),
             jobs=8,
             toolchain=toolchain,
         )

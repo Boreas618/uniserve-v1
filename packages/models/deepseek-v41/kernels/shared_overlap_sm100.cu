@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
+#include "evoserve_pdl.h"
 
 // Call ABI matching `shared_overlap_build.py` `metadata.json`.
 typedef struct evoserve_shared_overlap_call {
@@ -921,6 +922,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) shared_up_swiglu_quant_m16_
     int32_t inter,
     int32_t hidden,
     float limit) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(up_weight);
+  EVOSERVE_PDL_CONSTANT(up_scale);
   shared_up_swiglu_quant_impl<16>(
       x_codes, x_scales, up_weight, up_scale, sh_codes, sh_scales, rows, inter, hidden, limit);
 }
@@ -934,6 +938,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) shared_down_f32_m16_sm100(
     int32_t rows,
     int32_t hidden,
     int32_t inter) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(down_weight);
+  EVOSERVE_PDL_CONSTANT(down_scale);
   shared_down_f32_impl<16>(
       sh_codes, sh_scales, down_weight, down_scale, shared_out, rows, hidden, inter);
 }
@@ -947,6 +954,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) shared_down_f32_m32_sm100(
     int32_t rows,
     int32_t hidden,
     int32_t inter) {
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(down_weight);
+  EVOSERVE_PDL_CONSTANT(down_scale);
   shared_down_f32_impl<32>(
       sh_codes, sh_scales, down_weight, down_scale, shared_out, rows, hidden, inter);
 }
@@ -1194,6 +1204,8 @@ extern "C" __global__ void __launch_bounds__(224, 3) shared_up_swiglu_quant_tcge
     int32_t hidden,
     float limit) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
   static constexpr int kStages = kTcgen05Stages;
   static constexpr int kBM = kTcgen05BM;
   static constexpr int kAccCols = 64;
@@ -1536,6 +1548,8 @@ extern "C" __global__ void __launch_bounds__(224, 3) shared_down_f32_tcgen05_m64
     int32_t hidden,
     int32_t inter) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // Model parameters, read before the dependency wait: no kernel of a step writes them.
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
   static constexpr int kStages = kTcgen05Stages;
   static constexpr int kBM = kTcgen05BM;
   static constexpr int kAccCols = 64;

@@ -66,6 +66,7 @@ static_assert(sizeof(CUtensorMap) == 128, "CUtensorMap CUDA ABI must be 128 byte
 static_assert(alignof(kxTensorMap) >= alignof(CUtensorMap), "kxTensorMap alignment must cover the CUtensorMap CUDA ABI");
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include "evoserve_pdl.h"
 
 #define kx_INF CUDART_INF_F
 #define TMEM_NCOLS 76
@@ -500,6 +501,17 @@ dsv41_routed_expert_gemm2(const __grid_constant__ CUtensorMap A, const __grid_co
   // nvcc's sm_100a build also emits compute_100 PTX, which has no tcgen05: the body is the
   // architecture-specific target's alone.
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+    // Model parameters, which no kernel of a step writes: the A loader and the scale role
+    // read them through the non-coherent path.
+    EVOSERVE_PDL_CONSTANT(A_weights);
+    EVOSERVE_PDL_CONSTANT(SFA);
+    // The route record (the route kernel's) and the router's routes are complete before this
+    // kernel starts: GEMM1, launched directly before it, releases its dependents only after its
+    // own wait, which the route kernel's completion satisfies. The prelude reads the record's
+    // first tile before the wait, and the epilogue reads the route weights through the
+    // non-coherent path.
+    EVOSERVE_PDL_UPSTREAM(dsv41_routed_expert_gemm1, route);
+    EVOSERVE_PDL_UPSTREAM(dsv41_routed_expert_gemm1, routes);
     const int tid = threadIdx.x;
     const int warp = make_warp_uniform(tid / 32);
     const int lane = tid % 32;

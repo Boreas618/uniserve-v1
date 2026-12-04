@@ -39,6 +39,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -290,6 +291,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) evoserve_oproj_rlin_publish
     int64_t region_bytes,
     int32_t tokens,
     int32_t my_rank) {
+  // The projection weights, model parameters no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(w_out);
+  EVOSERVE_PDL_CONSTANT(w_rlin);
   constexpr int32_t kWarps = 8;
   __shared__ float red[kWarps][16][8];
 
@@ -533,6 +537,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
     int64_t region_bytes,
     int32_t tokens,
     int32_t my_rank) {
+  // The projection weights, model parameters no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(w_out);
+  EVOSERVE_PDL_CONSTANT(w_rlin);
   constexpr int32_t kWarps = 8;
   __shared__ float red[kWarps][32][8];
 
@@ -719,6 +726,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) evoserve_oproj_rlin_publish
     int32_t tokens,
     int32_t my_rank,
     int32_t first_token) {
+  // The projection weights, model parameters no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(w_out);
+  EVOSERVE_PDL_CONSTANT(w_rlin);
   constexpr int32_t kWarpsK = 4;
   __shared__ float red[kWarpsK][64][8];
 
@@ -917,6 +927,8 @@ extern "C" __global__ void __launch_bounds__(384) evoserve_lamport_ar_norm_rlin_
     uint64_t* lstate,
     int32_t tokens,
     float eps) {
+  // The RMSNorm gain, a model parameter no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(weight_ptr);
   const int32_t tok = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;

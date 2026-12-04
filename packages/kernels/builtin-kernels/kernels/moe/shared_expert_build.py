@@ -122,62 +122,54 @@ SORT_MXFP8_SIGNATURE = {
 }
 
 KERNELS = {
-    "evoserve_shared_expert_small_bf16": (8, ADD_SIGNATURE, ("weight",)),
-    "evoserve_shared_expert_narrow_bf16": (4, ADD_SIGNATURE, ("weight",)),
-    "evoserve_shared_expert_med_bf16": (4, ADD_SIGNATURE, ("weight",)),
-    "evoserve_shared_expert_large_bf16": (4, ADD_SIGNATURE, ("weight",)),
+    "evoserve_shared_expert_small_bf16": (8, ADD_SIGNATURE),
+    "evoserve_shared_expert_narrow_bf16": (4, ADD_SIGNATURE),
+    "evoserve_shared_expert_med_bf16": (4, ADD_SIGNATURE),
+    "evoserve_shared_expert_large_bf16": (4, ADD_SIGNATURE),
     "evoserve_combine_shared_expert_narrow_bf16": (
         4,
         COMBINE_SIGNATURE,
-        ("weight",),
     ),
     "evoserve_combine_shared_expert_med_bf16": (
         4,
         COMBINE_SIGNATURE,
-        ("weight",),
     ),
     "evoserve_combine_shared_expert_large_bf16": (
         4,
         COMBINE_SIGNATURE,
-        ("weight",),
     ),
-    "evoserve_combine_normed_w8_bf16": (8, COMBINE_NORMED_SIGNATURE, ("norm",)),
+    "evoserve_combine_normed_w8_bf16": (8, COMBINE_NORMED_SIGNATURE),
     "evoserve_combine_normed_w16_bf16": (
         16,
         COMBINE_NORMED_SIGNATURE,
-        ("norm",),
     ),
     "evoserve_combine_normed_w16c2_bf16": (
         16,
         COMBINE_NORMED_SIGNATURE,
-        ("norm",),
     ),
     "evoserve_combine_normed_bt_w8_bf16": (
         8,
         COMBINE_NORMED_PUBLISH_SIGNATURE,
-        ("norm",),
     ),
     "evoserve_combine_normed_bt_w16_bf16": (
         16,
         COMBINE_NORMED_PUBLISH_SIGNATURE,
-        ("norm",),
     ),
     "evoserve_combine_normed_bt_w16c2_bf16": (
         16,
         COMBINE_NORMED_PUBLISH_SIGNATURE,
-        ("norm",),
     ),
-    "evoserve_mxfp8_rows_bf16": (8, MXFP8_ROWS_SIGNATURE, ()),
-    "evoserve_relu2_bf16": (8, RELU2_SIGNATURE, ()),
-    "evoserve_silu_mul_bf16": (8, SILU_MUL_SIGNATURE, ()),
-    "evoserve_sort_mxfp8_bf16": (32, SORT_MXFP8_SIGNATURE, ()),
+    "evoserve_mxfp8_rows_bf16": (8, MXFP8_ROWS_SIGNATURE),
+    "evoserve_relu2_bf16": (8, RELU2_SIGNATURE),
+    "evoserve_silu_mul_bf16": (8, SILU_MUL_SIGNATURE),
+    "evoserve_sort_mxfp8_bf16": (32, SORT_MXFP8_SIGNATURE),
 }
 
 
 def compile(request):
     name = str(request.field("KERNEL"))
     shared = int(request.field("SHARED"))
-    warps, signature, constant = KERNELS[name]
+    warps, signature = KERNELS[name]
     unit = cuda.Unit(
         source=request.package / "shared_expert.cu",
         standard="c++20",
@@ -191,6 +183,5 @@ def compile(request):
             signature=signature,
             shared=shared,
             pdl=True,
-            constant=constant,
         ),
     )

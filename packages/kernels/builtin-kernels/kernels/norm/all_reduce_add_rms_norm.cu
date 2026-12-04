@@ -47,6 +47,7 @@
 #include <exception>
 
 #include "all_reduce_add_rms_norm.h"
+#include "evoserve_pdl.h"
 
 // GPU-wide + NVSwitch single-packet barrier.
 // Every CTA calls once its prior writes are complete; the final arriving CTA on
@@ -335,6 +336,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_narrow_b
     int32_t centred,
     int32_t arrival_stride,
     int32_t skip_publish) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -618,6 +621,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     int32_t centred,
     int32_t arrival_stride,
     int32_t skip_publish) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -1012,6 +1017,8 @@ __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_lamport_multirow
     int32_t centred,
     int32_t arrival_stride,
     int32_t skip_publish) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -1333,6 +1340,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
     float eps,
     int32_t centred,
     int32_t arrival_stride) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1549,6 +1558,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_onesh
     float eps,
     int32_t centred,
     int32_t arrival_stride) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1685,6 +1696,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     int64_t hidden,
     float eps,
     int32_t centred) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -1835,6 +1848,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_ar_add_rms_norm_twosh
     int64_t hidden,
     float eps,
     int32_t centred) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int bid = blockIdx.x;
     const int tid = threadIdx.x;
     const int stride = gridDim.x * 256;
@@ -2096,6 +2111,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_lamp
     int32_t centred,
     int32_t arrival_stride,
     int32_t skip_publish) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int64_t kSlotBytes = 8LL * 1024LL * 1024LL;
     constexpr int64_t kLaneU4 = (kSlotBytes / NRanks) >> 4;
 
@@ -2274,52 +2291,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_lamp
 #endif
 }
 
-__device__ __forceinline__ void gpu_mc_barrier_cta0_w32(
-    uint64_t* local_arrive,
-    uint64_t* gpu_done,
-    uint64_t* mc_flag,
-    uint64_t* local_flag,
-    uint64_t target_arrive,
-    uint64_t target_flag) {
-    if (threadIdx.x == 0) {
-        if (blockIdx.x == 0) {
-            asm volatile("st.relaxed.gpu.global.u64 [%0], %1;"
-                         :: "l"(local_arrive), "l"(target_arrive)
-                         : "memory");
-            asm volatile("multimem.red.release.sys.global.add.u64 [%0], 1;"
-                         :: "l"(mc_flag)
-                         : "memory");
-            uint64_t v = 0;
-            do {
-                asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
-                             : "=l"(v)
-                             : "l"(local_flag)
-                             : "memory");
-            } while (v < target_flag);
-            asm volatile("st.release.gpu.global.u64 [%0], %1;"
-                         :: "l"(gpu_done), "l"(target_flag)
-                         : "memory");
-        } else {
-            uint64_t d = 0;
-            do {
-                asm volatile("ld.acquire.gpu.global.u64 %0, [%1];"
-                             : "=l"(d)
-                             : "l"(gpu_done)
-                             : "memory");
-            } while (d < target_flag);
-            uint64_t v = 0;
-            asm volatile("ld.acquire.sys.global.u64 %0, [%1];"
-                         : "=l"(v)
-                         : "l"(local_flag)
-                         : "memory");
-            if (v == 0xffffffffffffffffULL) {
-                *gpu_done = v;
-            }
-        }
-    }
-    __syncthreads();
-}
-
 __device__ __forceinline__ void gpu_mc_barrier_subset_w32(
     uint64_t* local_arrive,
     uint64_t* gpu_done,
@@ -2379,7 +2350,7 @@ __device__ __forceinline__ void twoshot_reduce_broadcast_w32(
 
 // Wide (`2048 < hidden <= 8192`) 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm.
 // Uses 1024 threads/CTA (1 uint4/thread, 0 dynamic SMEM -> full PDL co-residency, 0 spills),
-// zero-copy CTA-0 Barrier 1 when `src_ptr == uc_buf`, wave-balanced coalesced Step 2 over
+// Step 1 staging of `src_ptr` into `uc_buf` + Barrier 1, wave-balanced coalesced Step 2 over
 // `act <= 48` active CTAs, `act`-subset Barrier 2, and single-barrier 32-warp shuffle RMSNorm.
 // Preserves `gridDim.x = ctas()` (`arrival_stride = 128`) compatibility with persisted `state2`
 // across zero-restart `effect generation` hot-updates.
@@ -2401,6 +2372,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
     float eps,
     int32_t centred,
     int32_t act) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     const int32_t bid = static_cast<int32_t>(blockIdx.x);
     const int32_t tid = static_cast<int32_t>(threadIdx.x);
     const int32_t row_u4 = static_cast<int32_t>(hidden >> 3);
@@ -2418,65 +2391,58 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_add_rms_norm_twos
 
     const uint64_t seq = state_ptr[0] + 1ULL;
 
-    // Step 1 + Barrier 1: zero-copy CTA-0 immediate Barrier 1 when `src_ptr == uc_buf`.
+    // Step 1 + Barrier 1: stage `src_ptr` into this rank's unicast window `uc_buf`.
     const uint4* s4 = reinterpret_cast<const uint4*>(src_ptr);
     uint4* u4 = reinterpret_cast<uint4*>(uc_buf);
     const uint64_t target_arr1 = (seq * 2ULL - 1ULL) * static_cast<uint64_t>(gridDim.x);
     const uint64_t target_flag1 = (seq * 2ULL - 1ULL) * static_cast<uint64_t>(nranks);
-    if (s4 == u4) {
-        if (bid < act) {
-            gpu_mc_barrier_cta0_w32(
-                state_ptr + 16, state_ptr + 8, mc_flag, local_flag, target_arr1, target_flag1);
-        }
-    } else {
-        const int64_t stride = static_cast<int64_t>(gridDim.x) * kWideThreads;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * kWideThreads;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
-        if ((((reinterpret_cast<uintptr_t>(s4) | reinterpret_cast<uintptr_t>(u4)) & 31u) == 0u) &&
-            ((n_u4 & 1LL) == 0LL)) {
-            const int64_t n_u8 = n_u4 >> 1;
-            int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
-            for (; v + stride < n_u8; v += 2 * stride) {
-                uint64_t a0, b0, c0, d0, a1, b1, c1, d1;
-                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
-                             : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
-                             : "l"(s4 + (v << 1)));
-                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
-                             : "=l"(a1), "=l"(b1), "=l"(c1), "=l"(d1)
-                             : "l"(s4 + ((v + stride) << 1)));
-                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
-                             :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
-                             : "memory");
-                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
-                             :: "l"(u4 + ((v + stride) << 1)), "l"(a1), "l"(b1), "l"(c1), "l"(d1)
-                             : "memory");
-            }
-            for (; v < n_u8; v += stride) {
-                uint64_t a0, b0, c0, d0;
-                asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
-                             : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
-                             : "l"(s4 + (v << 1)));
-                asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
-                             :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
-                             : "memory");
-            }
-        } else
-#endif
-        {
-            int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
-            for (; v + stride < n_u4; v += 2 * stride) {
-                uint4 x0 = s4[v];
-                uint4 x1 = s4[v + stride];
-                u4[v] = x0;
-                u4[v + stride] = x1;
-            }
-            for (; v < n_u4; v += stride) {
-                u4[v] = s4[v];
-            }
+    if ((((reinterpret_cast<uintptr_t>(s4) | reinterpret_cast<uintptr_t>(u4)) & 31u) == 0u) &&
+        ((n_u4 & 1LL) == 0LL)) {
+        const int64_t n_u8 = n_u4 >> 1;
+        int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
+        for (; v + stride < n_u8; v += 2 * stride) {
+            uint64_t a0, b0, c0, d0, a1, b1, c1, d1;
+            asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                         : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
+                         : "l"(s4 + (v << 1)));
+            asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                         : "=l"(a1), "=l"(b1), "=l"(c1), "=l"(d1)
+                         : "l"(s4 + ((v + stride) << 1)));
+            asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                         :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
+                         : "memory");
+            asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                         :: "l"(u4 + ((v + stride) << 1)), "l"(a1), "l"(b1), "l"(c1), "l"(d1)
+                         : "memory");
         }
-        gpu_mc_barrier(
-            state_ptr + 16, state_ptr + 8, mc_flag, local_flag, nullptr, 0ULL,
-            1ULL, target_arr1, target_flag1);
+        for (; v < n_u8; v += stride) {
+            uint64_t a0, b0, c0, d0;
+            asm volatile("ld.global.v4.u64 {%0,%1,%2,%3}, [%4];"
+                         : "=l"(a0), "=l"(b0), "=l"(c0), "=l"(d0)
+                         : "l"(s4 + (v << 1)));
+            asm volatile("st.global.v4.u64 [%0], {%1,%2,%3,%4};"
+                         :: "l"(u4 + (v << 1)), "l"(a0), "l"(b0), "l"(c0), "l"(d0)
+                         : "memory");
+        }
+    } else
+#endif
+    {
+        int64_t v = static_cast<int64_t>(bid) * kWideThreads + tid;
+        for (; v + stride < n_u4; v += 2 * stride) {
+            uint4 x0 = s4[v];
+            uint4 x1 = s4[v + stride];
+            u4[v] = x0;
+            u4[v + stride] = x1;
+        }
+        for (; v < n_u4; v += stride) {
+            u4[v] = s4[v];
+        }
     }
+    gpu_mc_barrier(
+        state_ptr + 16, state_ptr + 8, mc_flag, local_flag, nullptr, 0ULL,
+        1ULL, target_arr1, target_flag1);
 
     // Step 2: Wave-balanced coalesced NVSwitch scatter-reduce + broadcast over `[r_base, r_end)`.
     twoshot_reduce_broadcast_w32(reinterpret_cast<uint32_t*>(mc_buf), r_base, r_end, bid, tid, act);
@@ -2757,6 +2723,8 @@ __global__ void __launch_bounds__(kBlockThreads, 1) evoserve_ar_add_rms_norm_bt_
     int32_t centred,
     int32_t split_shift,
     int32_t chunk_shift) {
+    // The norm weight, a model parameter: read before the dependency wait.
+    EVOSERVE_PDL_CONSTANT(weight_ptr);
     constexpr int kRankShift = (NRanks == 2) ? 1 : (NRanks == 4) ? 2 : 3;
     constexpr int64_t kBtInLaneU4 = (kArnBtInBytes / NRanks) >> 4;
     constexpr int kWarps = kBlockThreads / 32;

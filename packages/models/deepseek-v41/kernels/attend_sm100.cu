@@ -39,6 +39,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include "evoserve_pdl.h"
 
 #ifndef DSV41_HEADS
 #define DSV41_HEADS 32
@@ -636,6 +637,12 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
     float high
 #endif
 ) {
+  // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
+  // writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(sink_ptr);
+#if DSV41_FUSE_QUANT || DSV41_ROPE_Q
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
+#endif
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
   const int64_t token = blockIdx.x;
   const int head_grp = blockIdx.y;
@@ -1161,6 +1168,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
     float high
 #endif
 ) {
+  // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
+  // writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(sink_ptr);
+#if DSV41_FUSE_QUANT || DSV41_ROPE_Q
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
+#endif
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
 #if DSV41_CLUSTER_REDUCE
   static_assert(
@@ -2199,6 +2212,12 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h16_lean_cuda(
     float high
 #endif
 ) {
+  // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
+  // writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(sink_ptr);
+#if DSV41_FUSE_QUANT || DSV41_ROPE_Q
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
+#endif
   static_assert(DSV41_HEADS == 16, "dsv41_attend_h16_lean_cuda requires HEADS=16");
   static_assert(DSV41_DIM == 512, "dsv41_attend_h16_lean_cuda requires DIM=512");
   static_assert(!DSV41_FUSE_QUANT, "dsv41_attend_h16_lean_cuda emits split-K partials only");
@@ -3312,6 +3331,12 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
     float high
 #endif
 ) {
+  // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
+  // writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(sink_ptr);
+#if DSV41_FUSE_QUANT || DSV41_ROPE_Q
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
+#endif
   static_assert(
       DSV41_HEADS == 16 && DSV41_DIM == 512 && (DSV41_TOPK == 0 || DSV41_TOPK == 512),
       "dsv41_attend_g4_k64_cuda requires HEADS=16, DIM=512, TOPK in {0, 512}");
@@ -5356,6 +5381,8 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attend_reduce_cuda(
     const float* __restrict__ partial_ptr,
     const float* __restrict__ sink_ptr,
     __nv_bfloat16* __restrict__ out_ptr) {
+  // The attention sinks, model parameters no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(sink_ptr);
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
   static_assert(DSV41_PARTS <= 32, "DSV41_PARTS must be <= 32");
   const int64_t token = blockIdx.x;
@@ -5436,6 +5463,10 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_attend_reduce_inv_quant_
     float factor,
     float low,
     float high) {
+  // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
+  // writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(sink_ptr);
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
   static_assert(DSV41_PARTS <= 32, "DSV41_PARTS must be <= 32");
   const int64_t token = blockIdx.x;
@@ -5555,6 +5586,10 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_reduce_inv_qua
     float factor,
     float low,
     float high) {
+  // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
+  // writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(sink_ptr);
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
   static_assert(DSV41_HEADS == 16, "dsv41_attend_reduce_inv_quant_tok_cuda requires HEADS=16");
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
   static_assert(DSV41_PARTS <= 32, "DSV41_PARTS must be <= 32");
@@ -5713,6 +5748,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) dspark_attend_inv_quant_sm1
     int64_t window,
     int64_t drafts,
     float scale) {
+  // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
+  // writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(sink_ptr);
+  EVOSERVE_PDL_CONSTANT(freq_ptr);
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* s_k = smem_raw;                                          // 65,536 B
   uint8_t* s_q = s_k + 65536;                                       // 16,384 B

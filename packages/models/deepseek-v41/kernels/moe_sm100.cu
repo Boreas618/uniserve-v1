@@ -35,6 +35,7 @@
 #include <cmath>
 #include <cstdint>
 #endif
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -859,6 +860,9 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(ws_ptr);
+  EVOSERVE_PDL_CONSTANT(inter);
+  EVOSERVE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -1544,6 +1548,9 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_up_direct_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(ws_ptr);
+  EVOSERVE_PDL_CONSTANT(inter);
+  EVOSERVE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -3616,6 +3623,10 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(w_ptr);
+  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
+  EVOSERVE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -4118,6 +4129,9 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_accum_v3_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(w_ptr);
+  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
   static constexpr int BLOCK_M = 16;
   static constexpr int K_SLABS = 5;
   static constexpr uint32_t TMEM_COLS = 128u;
@@ -5791,6 +5805,9 @@ __global__ void __launch_bounds__(192, 3) shared_dn_small_kernel(
     int64_t rows,
     int64_t width,
     int64_t depth) {
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
+  EVOSERVE_PDL_CONSTANT(depth);
   shared_dn_impl<BM, STAGES, TOP>(
       &w_tmap, nullptr, a_ptr, a_sc_ptr, w_sc_ptr, prod_ptr, out_ptr, rows, width, depth);
 }
@@ -5806,6 +5823,9 @@ __global__ void __launch_bounds__(192, 3) shared_dn_tma_kernel(
     int64_t rows,
     int64_t width,
     int64_t depth) {
+  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
+  EVOSERVE_PDL_CONSTANT(depth);
   shared_dn_impl<BM, STAGES, TOP>(
       &w_tmap, &a_tmap, nullptr, a_sc_ptr, w_sc_ptr, prod_ptr, out_ptr, rows, width, depth);
 }

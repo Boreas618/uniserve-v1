@@ -73,6 +73,7 @@ static_assert(alignof(kxTensorMap) >= alignof(CUtensorMap),
               "kxTensorMap alignment must cover the CUtensorMap CUDA ABI");
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
+#include "evoserve_pdl.h"
 
 #define kx_INF CUDART_INF_F
 #define TMEM_NCOLS 88
@@ -494,6 +495,10 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
   // nvcc's sm_100a build also emits compute_100 PTX, which has no tcgen05: the body is the
   // architecture-specific target's alone.
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  // Every role waits on the route kernel before its work, and warp 11's weight loader releases
+  // GEMM2 only after its wait, so the route record is complete when GEMM2 starts: GEMM2 reads
+  // it before its own wait (routed_gemm2_pipe.cu).
+  EVOSERVE_PDL_TRIGGER_AFTER_WAIT();
   const int tid = threadIdx.x;
   const int warp = make_warp_uniform(tid / 32);
   const int lane = tid % 32;

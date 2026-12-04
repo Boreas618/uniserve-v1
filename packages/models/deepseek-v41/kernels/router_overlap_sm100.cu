@@ -40,6 +40,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
+#include "evoserve_pdl.h"
 
 #include "routed_route.cuh"
 
@@ -766,6 +767,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m32n32_f32(
     int32_t m,
     int32_t n,
     int32_t k) {
+  EVOSERVE_PDL_CONSTANT(weight);
   constexpr int kBM = 32;
   constexpr int kBN = 32;
   constexpr int kBK = 64;
@@ -3769,6 +3771,7 @@ __device__ __forceinline__ void router_route_align_redux_1w_e128_coop_impl(
       int32_t m,                                                              \
       int32_t n,                                                              \
       int32_t k) {                                                            \
+    EVOSERVE_PDL_CONSTANT(weight);                                            \
     router_gate_gemv_impl<KM, KROWS>(input, weight, logits, m, n, k);         \
   }
 
@@ -3799,6 +3802,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m16n8_f32(
     int32_t m,
     int32_t n,
     int32_t k) {
+  EVOSERVE_PDL_CONSTANT(weight);
   router_gate_mma_splitk_impl<16, 8>(input, weight, logits, m, n, k);
 }
 
@@ -3809,6 +3813,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m16n16_f32(
     int32_t m,
     int32_t n,
     int32_t k) {
+  EVOSERVE_PDL_CONSTANT(weight);
   router_gate_mma_splitk_impl<16, 16>(input, weight, logits, m, n, k);
 }
 
@@ -3825,6 +3830,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m16n16_f32(
       int32_t capacity,                                                        \
       int32_t block_count,                                                     \
       float scale) {                                                           \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                           \
     router_route_align_impl<KTOP, KBM, KPL, KTH, KMW>(                         \
         logits_ptr, bias_ptr, routes_ptr, aligned_ptr, tokens, experts, first, \
         held, capacity, block_count, scale);                                   \
@@ -3849,6 +3855,7 @@ DEFINE_ROUTE_ALIGN(router_route_align_t3_e128_w1, 3, 16, 4, 512, 1)
       int32_t capacity,                                                        \
       int32_t block_count,                                                     \
       float scale) {                                                           \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                           \
     router_route_align_4warp_impl<KTOP, KBM, KPT>(                             \
         logits_ptr, bias_ptr, routes_ptr, aligned_ptr, tokens, experts, first, \
         held, capacity, block_count, scale);                                   \
@@ -3868,6 +3875,7 @@ DEFINE_ROUTE_ALIGN_4W(router_route_align_4w_t3_e512, 3, 16, 4)
       int32_t tokens,                                               \
       int32_t experts,                                              \
       float scale) {                                                \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                \
     router_route_impl<KTOP, KPL>(                                   \
         logits_ptr, bias_ptr, routes_ptr, tokens, experts, scale);  \
   }
@@ -3884,6 +3892,7 @@ DEFINE_ROUTE(router_route_t3_e128, 3, 4)
       int32_t tokens,                                               \
       int32_t experts,                                              \
       float scale) {                                                \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                \
     router_route_4warp_impl<KTOP, KPT>(                             \
         logits_ptr, bias_ptr, routes_ptr, tokens, experts, scale);  \
   }
@@ -3936,6 +3945,8 @@ extern "C" __global__ void __launch_bounds__(512, 1) router_align_t3_bm16(
       int32_t slabs_per_split,                                                                    \
       int32_t splits,                                                                             \
       float scale) {                                                                              \
+    EVOSERVE_PDL_CONSTANT(weight);                                                                \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                                              \
     router_gate_route_align_m16n64_impl<KTOP, KMAXVECS>(                                          \
         input, weight, bias_ptr, partials, done_cnt, routes_ptr, aligned_ptr, m, experts, k,      \
         first, held, capacity, block_count, n_pad, slabs_per_split, splits, scale);               \
@@ -3959,6 +3970,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m16n32_sk_f
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
+  EVOSERVE_PDL_CONSTANT(weight);
   router_gate_mma_sk_impl<16, 32>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
 }
 
@@ -3972,6 +3984,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_gate_mma_m32n32_sk_f
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
+  EVOSERVE_PDL_CONSTANT(weight);
   router_gate_mma_sk_impl<32, 32>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
 }
 
@@ -3985,6 +3998,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) router_gate_mma_m64n32_sk_f
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
+  EVOSERVE_PDL_CONSTANT(weight);
   router_gate_mma_sk_impl<64, 32>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
 }
 
@@ -3998,6 +4012,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) router_gate_mma_m64n64_sk_f
     int32_t k,
     int32_t n_pad,
     int32_t slabs_per_split) {
+  EVOSERVE_PDL_CONSTANT(weight);
   router_gate_mma_sk_impl<64, 64>(input, weight, partials, counters, m, n, k, n_pad, slabs_per_split);
 }
 
@@ -4017,6 +4032,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) router_gate_mma_m64n64_sk_f
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                                              \
     router_route_align_multi_sk_4w_impl<KTOP, KPT, KMW>(                                          \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
@@ -4044,6 +4060,7 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_4W(router_route_align_sk_4w_t3_e512_mw2, 3, 4, 2)
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                                              \
     router_route_align_multi_sk_1w_impl<KTOP, KMW>(                                               \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
@@ -4069,6 +4086,7 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_1W(router_route_align_sk_1w_t3_e128_mw2, 3, 2)
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                                              \
     router_route_align_multi_sk_16w_4w_impl<KTOP, KPT, 8>(                                        \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
@@ -4096,6 +4114,7 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_16W_4W(router_route_align_sk_16w_t3_e512_mw8, 3, 4)
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                                              \
     router_route_align_multi_sk_16w_1w_impl<KTOP, 8>(                                             \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
@@ -4121,6 +4140,7 @@ DEFINE_ROUTE_ALIGN_MULTI_SK_16W_1W(router_route_align_sk_16w_t3_e128_mw8, 3)
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                                              \
     router_route_align_redux_1cta_m8_impl<KTOP, KE384>(                                           \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
@@ -4148,6 +4168,7 @@ DEFINE_ROUTE_ALIGN_REDUX_1CTA_M8(router_route_align_sk_redux_1cta_t3_e512, 3, fa
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                                              \
     router_route_align_redux_4w_coop_impl<KTOP, KTPC, KMW, KE384>(                                \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
@@ -4183,6 +4204,7 @@ DEFINE_ROUTE_ALIGN_REDUX_4W_COOP(router_route_align_sk_redux_4w_4t_t3_e512_mw8, 
       int32_t capacity,                                                                           \
       int32_t block_count,                                                                        \
       float scale) {                                                                              \
+    EVOSERVE_PDL_CONSTANT(bias_ptr);                                                              \
     router_route_align_redux_1w_e128_coop_impl<KTOP, KTPC, KMW>(                                  \
         data_ptr, bias_ptr, done_cnt, routes_ptr, aligned_ptr, tokens, experts, stride_n, splits, \
         first, held, capacity, block_count, scale);                                               \
@@ -4710,6 +4732,7 @@ extern "C" __global__ void __launch_bounds__(64, 4) router_mma_cluster_e384_k512
     float* __restrict__ logits,
     uint32_t* __restrict__ counters,
     int32_t num_tokens) {
+  EVOSERVE_PDL_CONSTANT(weight);
   router_mma_cluster_early_impl<384, 5120, 2, 5, 4, true>(
       input, weight, logits, counters, num_tokens);
 }
@@ -4720,6 +4743,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_mma_cluster_e128_k51
     float* __restrict__ logits,
     uint32_t* __restrict__ counters,
     int32_t num_tokens) {
+  EVOSERVE_PDL_CONSTANT(weight);
   router_mma_cluster_early_impl<128, 5120, 4, 5, 4, false>(
       input, weight, logits, counters, num_tokens);
 }
@@ -4737,6 +4761,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) router_mma_cluster_e128_k51
       int32_t block_count,                                                               \
       float scale,                                                                       \
       int32_t record) {                                                                  \
+    EVOSERVE_PDL_CONSTANT(bias);                                                         \
     router_gate_route_cluster_impl<KEXP, KTOP>(                                          \
         logits, bias, routes, aligned, tokens, first, held, capacity, block_count, scale, \
         record);                                                                         \

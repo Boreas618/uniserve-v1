@@ -18,6 +18,7 @@
 #include <exception>
 
 #include "all_gather_rms_norm.h"
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -265,6 +266,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_all_gather_rms_norm_
     int64_t block,
     float eps,
     int32_t centred) {
+  // The norm's gain is a model parameter, which no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(weight_ptr);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t block_u4 = static_cast<int32_t>(block >> 3);
@@ -411,6 +414,8 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_all_gather_rms_norm_
     int64_t block,
     float eps,
     int32_t centred) {
+  // The norm's gain is a model parameter, which no kernel of a step writes: read before the wait.
+  EVOSERVE_PDL_CONSTANT(weight_ptr);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t block_u4 = static_cast<int32_t>(block >> 3);

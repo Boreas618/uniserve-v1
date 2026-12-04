@@ -49,7 +49,5 @@ def compile(request):
             warps,
             signature,
             pdl=True,
-            # The selection bias, a model parameter no kernel of a step writes.
-            constant=("bias",),
         ),
     )

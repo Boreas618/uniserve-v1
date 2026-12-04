@@ -29,25 +29,21 @@ KERNELS = {
             "w_rlin": "*bf16",
             "h0_slice_offset": "i32",
         },
-        (),
     ),
     "evoserve_oproj_rlin_publish_bf16": (
         8,
         True,
         _PUBLISH_SIG,
-        ("w_out", "w_rlin"),
     ),
     "evoserve_oproj_rlin_publish_32_bf16": (
         8,
         True,
         _PUBLISH_SIG,
-        ("w_out", "w_rlin"),
     ),
     "evoserve_oproj_rlin_publish_64_bf16": (
         8,
         True,
         _PUBLISH_64_SIG,
-        ("w_out", "w_rlin"),
     ),
     "evoserve_lamport_ar_norm_rlin_bf16": (
         12,
@@ -62,7 +58,6 @@ KERNELS = {
             "tokens": "i32",
             "eps": "fp32",
         },
-        ("weight_ptr",),
     ),
 }
 
@@ -71,7 +66,7 @@ def compile(request):
     name = str(request.field("KERNEL"))
     if name not in KERNELS:
         raise SystemExit(f"unsupported route_lin kernel {name!r}")
-    warps, pdl, signature, constant = KERNELS[name]
+    warps, pdl, signature = KERNELS[name]
     unit = cuda.Unit(
         source=request.package / "route_lin.cu",
         standard="c++20",
@@ -84,6 +79,5 @@ def compile(request):
             warps=warps,
             signature=signature,
             pdl=pdl,
-            constant=constant,
         ),
     )

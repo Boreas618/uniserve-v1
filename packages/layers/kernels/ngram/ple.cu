@@ -20,6 +20,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include "evoserve_pdl.h"
 
 namespace {
 
@@ -80,6 +81,14 @@ __device__ __forceinline__ void ngram_embed_impl(
     int64_t rows,
     int64_t eos,
     int32_t sharded) {
+  // The n-gram tables and their scale, model parameters no kernel of a step writes:
+  // read before the wait.
+  EVOSERVE_PDL_CONSTANT(multipliers);
+  EVOSERVE_PDL_CONSTANT(vocab_sizes);
+  EVOSERVE_PDL_CONSTANT(offsets);
+  EVOSERVE_PDL_CONSTANT(table);
+  EVOSERVE_PDL_CONSTANT(lut);
+  EVOSERVE_PDL_CONSTANT(weight_scale);
   const int32_t t = static_cast<int32_t>(blockIdx.x);
   const int32_t h = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -160,6 +169,10 @@ __device__ __forceinline__ void ple_gate_pre_conv_impl(
     int32_t count,
     int32_t hidden,
     float eps) {
+  // The RMSNorm gains, model parameters no kernel of a step writes.
+  EVOSERVE_PDL_CONSTANT(norm_key);
+  EVOSERVE_PDL_CONSTANT(norm_query);
+  EVOSERVE_PDL_CONSTANT(norm_conv);
   const int32_t b = static_cast<int32_t>(blockIdx.x);
   const int32_t total_blocks = tokens * count;
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
