@@ -25,23 +25,23 @@ struct hlse_gdn_pack_call {
   const void *mlp_down;
   const void *mlp_up;
   const void *mlp_norm;
-  /// The rank's in-projection rows (q, k, v ‖ z ‖ b ‖ a) `[4120][2560]` bf16, convolution taps
-  /// `[2560][4]` f32, A_log, dt_bias `[12]` f32, the gated norm's gain `[128]` f32 and the out
-  /// projection's columns `[2560][1536]` bf16.
+  /// The rank's in-projection rows (q, k, v ‖ z ‖ b ‖ a) `[INPROJ_ROWS][2560]` bf16, convolution
+  /// taps `[CONV_DIM][4]` f32, A_log, dt_bias `[VH]` f32, the gated norm's gain `[128]` f32 and the
+  /// out projection's columns `[2560][Z_DIM]` bf16 (the module's rank shape, `weights.cuh`).
   const void *in_proj;
   const void *conv;
   const void *a_log;
   const void *dt_bias;
   const void *norm;
   const void *out_proj;
-  /// Router, shared expert's gate rows, up rows and the shared expert's gate `[833][2560]` bf16,
-  /// and the shared expert's down projection columns `[2560][160]` bf16.
+  /// Router, shared expert's gate rows, up rows and the shared expert's gate `[ROUTER_ROWS][2560]`
+  /// bf16, and the shared expert's down projection columns `[2560][ED]` bf16.
   const void *router;
   const void *shared_down;
-  /// The routed experts' NVFP4 shares: gate rows then up rows `[512][320][1280]` E2M1 pairs with
-  /// `[512][320][160]` E4M3 block scales, down `[512][2560][80]` with `[512][2560][10]`; their
-  /// tensor scales, gate and up `[2][512]` and down `[512]` f32; the activation scales of the two
-  /// products `[1]` f32 each.
+  /// The routed experts' NVFP4 shares in Nvfp4FusedMoe's stacks: gate and up rows `[512][2 ED
+  /// padded to 128][1280]` E2M1 pairs with `[512][same][160]` E4M3 block scales, down `[512][2560]
+  /// [ED / 2 padded to 32]` with `[512][2560][ED / 16 padded to 4]`; their tensor scales, gate and
+  /// up `[2][512]` and down `[512]` f32; the activation scales of the two products `[1]` f32 each.
   const void *up_gate;
   const void *up_gate_scales;
   const void *down;

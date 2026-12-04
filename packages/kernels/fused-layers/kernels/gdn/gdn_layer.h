@@ -12,8 +12,8 @@
 // `span` 1 for a decode, 1 + drafts for a verification). A request's recurrent state is two fields
 // of the layer's overwritten context, each lent as a view of the device arena and byte offsets of
 // the request's pages in it (`hlse::context::Field`): the convolution window (the last 3
-// inputs of the 2560 channels, bf16) and the rule's matrices (12 heads of [value 128][key 128],
-// f32). A request reads its live page (`*_pages`, or a zero state when it starts at position 0 or
+// inputs of the rank's CONV_DIM channels, bf16) and the rule's matrices (the rank's VH heads of
+// [value 128][key 128], f32; `weights.cuh`). A request reads its live page (`*_pages`, or a zero state when it starts at position 0 or
 // names no page), writes the state after each token to its token page when the step keeps one
 // (`per_token`, a verification), the state at position `checkpoints[r]` to its checkpoint page,
 // and the state after its last token to its live page.
@@ -53,8 +53,9 @@ struct hlse_gdn_layer_call {
   const void *lengths;
   const void *queries;
   const void *checkpoints;
-  /// The layer's symmetric buffer on the tensor axis: this rank's memory, the multicast range,
-  /// every rank's memory (rank r's at r * region_bytes), and this rank's own memory.
+  /// The layer's symmetric buffer on the tensor axis of `ranks` ranks (the module's RANKS): this
+  /// rank's memory, the multicast range, every rank's memory (rank r's at r * region_bytes), and
+  /// this rank's own memory.
   void *unicast;
   void *multicast;
   void *peers;

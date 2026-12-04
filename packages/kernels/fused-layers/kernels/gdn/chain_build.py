@@ -2,7 +2,11 @@
 
 One unit, the chain's kernels and their C entry (``chain.cu``), compiled into
 a native module whose entry launches the chain on the stream it is given. The
-module takes no constant: one object serves every layer and step shape.
+module is compiled once per rank shape of the layer's tensor split
+(``layers::ops::DeltaShape``): its constants ``ranks``, ``key_heads``,
+``value_heads`` and ``columns`` become ``GDN_RANKS``, ``GDN_KEY_HEADS``,
+``GDN_VALUE_HEADS`` and ``GDN_EXPERT_COLUMNS`` (``weights.cuh``), and one object
+of a shape serves every layer and step shape.
 """
 
 import json
@@ -54,8 +58,18 @@ SIGNATURE = {
 def compile(request):
     # nvcc also emits portable compute_100 PTX, whose pass compiles the kernel
     # bodies away (`tc.cuh`) and leaves their constants unused (#177).
+    # The rank shape (`weights.cuh`), one value of each for the whole unit.
+    definitions = {
+        "GDN_RANKS": int(request.field("ranks")),
+        "GDN_KEY_HEADS": int(request.field("key_heads")),
+        "GDN_VALUE_HEADS": int(request.field("value_heads")),
+        "GDN_EXPERT_COLUMNS": int(request.field("columns")),
+    }
     unit = cuda.Unit(
-        source=request.package / "chain.cu", standard="c++17", suppressed=[177]
+        source=request.package / "chain.cu",
+        standard="c++17",
+        suppressed=[177],
+        definitions=definitions,
     )
     cuda.native(request, [unit])
     metadata = {

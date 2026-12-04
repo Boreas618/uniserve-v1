@@ -301,7 +301,7 @@ fn fused(
     Ok(match kind {
         LayerType::LinearAttention => {
             let delta = config.gated_delta(weights.dtype());
-            match GatedDeltaMoeLayer::serves(&delta, streams, experts, mesh)? {
+            match GatedDeltaMoeLayer::serves(&delta, streams, experts, mesh) {
                 true => Some(Fused::GatedDelta(Box::new(GatedDeltaMoeLayer::new(
                     weights, &delta, streams, experts, routed, mesh,
                 )?))),

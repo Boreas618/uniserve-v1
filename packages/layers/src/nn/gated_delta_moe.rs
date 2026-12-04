@@ -1,6 +1,7 @@
 //! A gated delta + routed experts layer over hyper-connected streams as one operator
 //! ([`crate::ops::GatedDeltaMoe`]), on one rank of a tensor split whose ranks each hold a block
-//! of every expert's intermediate columns.
+//! of every expert's intermediate columns, at every rank shape the operator's modules are built
+//! for ([`crate::ops::DeltaShape`]).
 
 use std::ops::Range;
 
@@ -12,10 +13,11 @@ use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result};
 
 use super::experts::Nvfp4Stacks;
+use super::fused::serves_placement;
 use super::gated_delta::GatedDeltaConfig;
 use crate::ops::{
-    GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs, NVFP4_BLOCK,
-    TensorExt,
+    DeltaShape, GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs,
+    NVFP4_BLOCK, TensorExt,
 };
 
 /// The routed block's shape: its experts, those a token routes to, the width of each, and the
@@ -34,32 +36,6 @@ pub struct ExpertShape {
 pub const FUSED_STEP_TOKENS: usize = 256;
 pub const FUSED_SPAN: usize = 4;
 
-/// Whether the device and the rank's place in `mesh` serve the fused decoder layers: compute
-/// capability 10.0 (their modules are built for `sm_100a`), a tensor axis of four ranks, and each
-/// rank a block of every routed expert's columns. Whether a forward's axis has the symmetric
-/// buffers the operators reduce through (multicast memory of one host's ranks) is the forward's
-/// to ask (`collective::symmetric_ranks`).
-pub(super) fn fused_device(mesh: &DeviceMesh) -> Result<bool> {
-    let expert_tensor = mesh.expert_tensor();
-    // A process that serves no GPU states no device properties (a CPU-only profile run): it
-    // serves no fused layer.
-    let sm100 =
-        hlse::compute::properties().is_ok_and(|properties| properties.capability == (10, 0));
-    Ok(sm100
-        && mesh.tensor.parts == 4
-        && mesh.experts.parts == 1
-        && (expert_tensor.parts, expert_tensor.index) == (mesh.tensor.parts, mesh.tensor.index))
-}
-
-/// Whether `experts` and `streams` are the shapes the fused layers' kernels are written for, at
-/// four ranks: four streams of 2560 with a stream gate of rank 320, 512 experts of which ten are
-/// routed a token, 160 of each expert's and of the shared expert's columns a rank.
-pub(super) fn fused_blocks(streams: StreamShape, experts: ExpertShape) -> bool {
-    (streams.streams, streams.hidden, streams.rank) == (4, 2560, 320)
-        && (experts.experts, experts.top) == (512, 10)
-        && (experts.width, experts.shared) == (4 * 160, 4 * 160)
-}
-
 /// The streams' shape: their count, the width of each and the stream gate's rank.
 #[derive(Clone, Copy, Debug)]
 pub struct StreamShape {
@@ -76,33 +52,38 @@ pub struct GatedDeltaMoeLayer {
 }
 
 impl GatedDeltaMoeLayer {
-    /// Whether the operator's kernels serve this layer on this device and rank
-    /// (`fused_device`): the shapes they are written for (`fused_blocks`), 16 key heads and
-    /// 48 value heads of 128 with a convolution of width 4, a sigmoid output gate, its matrices
-    /// stored `[value, key]` and norms of ε 10⁻⁶.
-    ///
-    /// # Errors
-    ///
-    /// The device's properties unread.
+    /// Whether the operator's kernels serve this layer on this device and rank: the device and
+    /// placement of a fused layer (each rank of the tensor axis a block of every expert's
+    /// columns), four streams of 2560 with a stream gate of rank 320, 512 experts of which ten
+    /// are routed a token, and the key heads, value heads and routed and shared experts'
+    /// intermediate columns of the axis's [`DeltaShape`] (each rank the shape's share of each);
+    /// heads of 128 with a convolution of width 4, a sigmoid output gate, its matrices stored
+    /// `[value, key]` and norms of ε 10⁻⁶.
+    #[must_use]
     pub fn serves(
         config: &GatedDeltaConfig,
         streams: StreamShape,
         experts: ExpertShape,
         mesh: &DeviceMesh,
-    ) -> Result<bool> {
-        let delta = (
-            config.key_heads,
-            config.value_heads,
-            config.key_dim,
-            config.value_dim,
-        );
-        Ok(fused_device(mesh)?
-            && fused_blocks(streams, experts)
-            && delta == (16, 48, 128, 128)
+    ) -> bool {
+        let shape = DeltaShape::of_ranks(mesh.tensor.parts as usize).is_some_and(|shape| {
+            let width = shape.columns * shape.ranks;
+            (config.key_heads, config.value_heads)
+                == (
+                    shape.key_heads * shape.ranks,
+                    shape.value_heads * shape.ranks,
+                )
+                && (experts.width, experts.shared) == (width, width)
+        });
+        serves_placement(mesh)
+            && shape
+            && (streams.streams, streams.hidden, streams.rank) == (4, 2560, 320)
+            && (experts.experts, experts.top) == (512, 10)
+            && (config.key_dim, config.value_dim) == (128, 128)
             && config.width == 4
             && config.sigmoid_gate
             && config.axes == crate::ops::axes::VALUE_KEY
-            && config.eps.to_bits() == 1e-6_f32.to_bits())
+            && config.eps.to_bits() == 1e-6_f32.to_bits()
     }
 
     /// The layer at `weights` (`<stack>.layers.<index>`: its `attn_hyper_connection`,
@@ -117,8 +98,8 @@ impl GatedDeltaMoeLayer {
     /// # Errors
     ///
     /// A mesh whose ranks do not each hold every expert's block of columns (`experts` whole on
-    /// the rank, its intermediate width split as the tensor axis is), a load's, or the packing
-    /// kernel's refusal of a shape it does not serve.
+    /// the rank, its intermediate width split as the tensor axis is) or whose tensor axis is of no
+    /// [`DeltaShape`], a load's, or the packing kernel's refusal of a shape it does not serve.
     pub fn new(
         weights: Weights<'_>,
         config: &GatedDeltaConfig,
@@ -136,6 +117,13 @@ impl GatedDeltaMoeLayer {
                 "a gated delta + routed experts layer holds a block of every expert's columns on \
                  each rank of its tensor axis, not {} expert ranks of {} column blocks",
                 mesh.experts.parts, expert_tensor.parts
+            )));
+        }
+        let ranks = tensor.parts as usize;
+        if DeltaShape::of_ranks(ranks).is_none() {
+            return Err(Error::new(format!(
+                "a gated delta + routed experts layer runs at {:?} ranks, not {ranks}",
+                DeltaShape::SUPPORTED.map(|shape| shape.ranks)
             )));
         }
         let width = streams.streams * streams.hidden;
@@ -271,6 +259,7 @@ impl GatedDeltaMoeLayer {
             down_scale: &routed.down.scale,
             hidden_scale: routed.hidden_scale,
             gated_scale: routed.gated_scale,
+            ranks,
             packed: &mut packed,
         })?;
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// One gated delta + routed experts layer of a four-way tensor split as a chain of small kernels
+// One gated delta + routed experts layer on one rank of a tensor split (`weights.cuh`'s rank shape) as a chain of small kernels
 // linked by programmatic dependent launch: each kernel stages its weights before it waits for its
 // predecessor. The module's entry (`hlse_launch`) launches the chain on the stream it is given;
 // its call structure is `gdn_layer.h`'s, the packed weights `weights.cuh`'s.
@@ -987,8 +987,8 @@ __device__ __forceinline__ float warp_sum(float x) {
 // The requests' recurrent states: the window and matrices fields of the layer's overwritten context, each a view
 // of the device arena with the byte offsets of every request's pages (`gdn_layer.h`).
 struct States {
-  const void* window;            // bf16 view: a page is [3 rows][2560 channels], the oldest row first
-  const void* matrices;          // f32 view: a page is [12 heads][128 value rows][128 key columns]
+  const void* window;            // bf16 view: a page is [3 rows][CONV_DIM channels], the oldest row first
+  const void* matrices;          // f32 view: a page is [VH heads][128 value rows][128 key columns]
   const int64_t* window_pages;   // [B] live pages
   const int64_t* window_checkpoint_pages;   // [B]
   const int64_t* window_token_pages;        // [T] when per_token
@@ -1036,14 +1036,14 @@ struct GdnP {
   const float* part_buf;         // in-projection split-K partials when split_nsm > 0
   uint16_t* snap_conv;           // out: [T][CONV_DIM] bf16 conv inputs for k_snap (when split_nsm > 0)
   States st;                     // the requests' states
-  const float* conv1d;           // [2560][4]
-  const float* A;                // exp(A_log) [12]
-  const float* dt_bias;          // [12]
+  const float* conv1d;           // [CONV_DIM][4]
+  const float* A;                // exp(A_log) [VH]
+  const float* dt_bias;          // [VH]
   const float* gnorm;            // [128]
-  float* dscal;                  // out: [B * 12][8]: decay[4], beta[4]
-  float* ddl;                    // out: the update of every row and position, [B * 12 units][128 rows][4]
-  float* snk;                    // out: the normalized keys, [B * 12 units][4 positions][128]
-  uint8_t* oop;                  // out: the out-projection's operand [window][192][NWo][16 B]
+  float* dscal;                  // out: [B * VH][8]: decay[4], beta[4]
+  float* ddl;                    // out: the update of every row and position, [B * VH units][128 rows][4]
+  float* snk;                    // out: the normalized keys, [B * VH units][4 positions][128]
+  uint8_t* oop;                  // out: the out-projection's operand [window][Z_DIM / 8][NWo][16 B]
   uint32_t* snap_next;           // k_snap's claim counter, cleared here
   Zero z;                        // accumulator slice of a later kernel to clear
   int NWo, acc_stride, B, span;
@@ -1070,7 +1070,7 @@ __device__ __forceinline__ void mma_tf32(float (&d)[4], float a0, float a1, floa
         "r"(__float_as_uint(b0)), "r"(__float_as_uint(b1)));
 }
 
-// Exact 4-way split-K reduction for one 128-row inproj group `g` (0..32) matching k_gemm_reduce_v4.
+// Exact 4-way split-K reduction for one 128-row inproj group `g` (0..G_BA) matching k_gemm_reduce_v4.
 __device__ __forceinline__ float4 gdn_reduce_f4(const GdnP& p, int tok, int g, int lane) {
   if (p.split_nsm <= 0) {
     return *reinterpret_cast<const float4*>(p.acc + (size_t)tok * p.acc_stride + g * 128 + lane * 4);
@@ -1147,8 +1147,8 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
   trace_start(p.tr);
   pdl_launch();
   const int nunit = p.B * VH;
-  // channel segment s (0 q, 1 k, 2 v) of unit u starts at channel
-  auto seg0 = [&](int u, int s) { const int hv = u % VH; return s == 0 ? (hv / 3) * HD : s == 1 ? KH * HD + (hv / 3) * HD : 2 * KH * HD + hv * HD; };
+  // channel segment s (0 q, 1 k, 2 v) of unit u starts at channel: value head hv reads key head hv / GQA
+  auto seg0 = [&](int u, int s) { const int hv = u % VH; return s == 0 ? (hv / GQA) * HD : s == 1 ? KH * HD + (hv / GQA) * HD : 2 * KH * HD + hv * HD; };
   // warp 0, a copy per lane: 64 KB source state bulk TMA, conv window (3 rows x 3 segments), taps (3 segments).
   auto issue_a = [&](int u) {
     const int b = u / VH, hv = u - b * VH;
@@ -1197,12 +1197,12 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
     // Fused S_RED_INPROJ: runs completely hidden inside the 64 KB TMA state transfer shadow!
     {
       const int ntiles = 4 * p.span;
-      const int hk = hv / 3;
-      const bool write_qk = (hv - 3 * hk) == 0;
+      const int hk = hv / GQA;
+      const bool write_qk = (hv - GQA * hk) == 0;   // the first value head of its key head writes q and k
 #pragma unroll 1
       for (int ti = warp; ti < ntiles; ti += 8) {
         const int t = ti >> 2, kind = ti & 3;
-        const int gr = kind == 0 ? hk : kind == 1 ? (4 + hk) : kind == 2 ? (8 + hv) : (20 + hv);
+        const int gr = kind == 0 ? (G_Q + hk) : kind == 1 ? (G_K + hk) : kind == 2 ? (G_V + hv) : (G_Z + hv);
         const int tok = b * p.span + t;
         const float4 v = gdn_reduce_f4(p, tok, gr, lane);
         const uint2 vb = make_uint2(pack_bf2(v.x, v.y), pack_bf2(v.z, v.w));
@@ -1216,13 +1216,13 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
         }
       }
     }
-    // Decays & betas directly from group 32 of inproj (no SMEM buffer needed).
+    // Decays & betas directly from inproj's group G_BA, b then a of each value head (no SMEM buffer needed).
     if (tid < 4) {
       float dec = 1.f, beta = 0.f;
       if (tid < p.span) {
         const int tok = b * p.span + tid;
-        const float rb = gdn_reduce_f1(p, tok, 32, hv);
-        const float ra = gdn_reduce_f1(p, tok, 32, VH + hv);
+        const float rb = gdn_reduce_f1(p, tok, G_BA, hv);
+        const float ra = gdn_reduce_f1(p, tok, G_BA, VH + hv);
         dec = __expf(-p.A[hv] * softplusf_(bfr(ra) + p.dt_bias[hv]));
         beta = sigmoidf_(bfr(rb));
       }
@@ -1400,9 +1400,9 @@ __global__ void __launch_bounds__(GD_THREADS, WriteMatrices ? 1 : 2) k_gdn(const
 struct SnapP {
   const float* acc;              // in-projection sums (fp32 when !inproj_bf16; bf16 [T][CONV_DIM] when inproj_bf16)
   States st;                     // the requests' states
-  const float* snk;              // normalized keys, [B * 12 units][4 positions][128]
-  const float* dscal;            // [B * 12][8]: decay[4]
-  const float* ddl;              // [B * 12 units][128 rows][4 positions]
+  const float* snk;              // normalized keys, [B * VH units][4 positions][128]
+  const float* dscal;            // [B * VH][8]: decay[4]
+  const float* ddl;              // [B * VH units][128 rows][4 positions]
   uint32_t* next;                // the next unclaimed 16-row chunk (cleared by k_gdn)
   int B, span, acc_stride;
   int matrices;                  // write the matrices too (else k_gdn wrote them)
@@ -1618,16 +1618,17 @@ __global__ void __maxnreg__(96) k_snap(const __grid_constant__ SnapP p) {
 
 // =============================================================================================
 // All-reduce over the GPUs: this rank's partial (fp32 sums) is rounded to bf16 and stored through the
-// multicast address into slot[rank] of every GPU; each thread then waits for its item in all four
-// slots, sums them and re-arms the slots (-0.0 means "not arrived").
+// multicast address into slot[rank] of every GPU; each thread then waits for its item in all RANKS
+// slots, sums them in rank order (the same order, and so the same bits, on every rank) and re-arms
+// the slots (-0.0 means "not arrived").
 // An item is (token, 8 consecutive elements); a thread sends and receives the same items.
 // =============================================================================================
 struct ArP {
   const float* acc;        // acc[token * acc_stride + d] (attention output if !split_nsm, or shared expert output)
   const float* routed;     // routed_k > 0: FP32 [T][routed_k][HIDDEN]; split_nsm > 0: FP32 outproj split-K partials
-  int routed_k;            // 0 for attention; 30 (split parts) or 10 (whole experts) for MoE
+  int routed_k;            // 0 for attention; NPART * 10 (split parts) or 10 (whole experts) for MoE
   int split_nsm, split_nw, split_nwin;   // > 0: reduce outproj split-K partials directly in k_allreduce(0)
-  uint8_t* mc;             // multicast base of this all-reduce's area: [4 ranks][T_MAX][2560] bf16
+  uint8_t* mc;             // multicast base of this all-reduce's area: [RANKS][T_MAX][2560] bf16
   uint8_t* uc;             // this rank's copy of the area
   uint16_t* out;           // [T][2560] bf16
   int acc_stride, T, rank, live;
@@ -1666,9 +1667,11 @@ __device__ __forceinline__ void st_gpu_v4(void* p, uint4 v) {
                :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
-__device__ __forceinline__ uint32_t sum4_bf16x2(uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
-  const float lo = ((bf_lo(w0) + bf_lo(w1)) + bf_lo(w2)) + bf_lo(w3);
-  const float hi = ((bf_hi(w0) + bf_hi(w1)) + bf_hi(w2)) + bf_hi(w3);
+// The ranks' shares of one bf16 pair summed in rank order, ((w[0] + w[1]) + w[2]) + ..., in fp32.
+__device__ __forceinline__ uint32_t sum_bf16x2(const uint32_t (&w)[RANKS]) {
+  float lo = bf_lo(w[0]), hi = bf_hi(w[0]);
+#pragma unroll
+  for (int r = 1; r < RANKS; r++) { lo += bf_lo(w[r]); hi += bf_hi(w[r]); }
   return pack_bf2(lo, hi);
 }
 
@@ -1757,28 +1760,27 @@ __device__ __forceinline__ void allreduce_body(const ArP& p) {
     if (p.live) {
       mc_st_v4(p.mc + (size_t)p.rank * AR_SLOT + (size_t)i * 16, mine);
       uint8_t* const ubase = p.uc + (size_t)i * 16;
-      uint4 w0 = ld_sys_v4(ubase + 0 * AR_SLOT);
-      uint4 w1 = ld_sys_v4(ubase + 1 * AR_SLOT);
-      uint4 w2 = ld_sys_v4(ubase + 2 * AR_SLOT);
-      uint4 w3 = ld_sys_v4(ubase + 3 * AR_SLOT);
-      uint32_t pend = (has_sentinel(w0) ? 1u : 0u) | (has_sentinel(w1) ? 2u : 0u) |
-                      (has_sentinel(w2) ? 4u : 0u) | (has_sentinel(w3) ? 8u : 0u);
-      while (pend != 0u) {
-        if (pend & 1u) { w0 = ld_sys_v4(ubase + 0 * AR_SLOT); if (!has_sentinel(w0)) pend &= ~1u; }
-        if (pend & 2u) { w1 = ld_sys_v4(ubase + 1 * AR_SLOT); if (!has_sentinel(w1)) pend &= ~2u; }
-        if (pend & 4u) { w2 = ld_sys_v4(ubase + 2 * AR_SLOT); if (!has_sentinel(w2)) pend &= ~4u; }
-        if (pend & 8u) { w3 = ld_sys_v4(ubase + 3 * AR_SLOT); if (!has_sentinel(w3)) pend &= ~8u; }
+      // Every slot read once, then only the slots still armed (bit r of `pend`) until each arrived.
+      uint4 w[RANKS];
+      uint32_t pend = 0u;
+#pragma unroll
+      for (int r = 0; r < RANKS; r++) {
+        w[r] = ld_sys_v4(ubase + r * AR_SLOT);
+        pend |= has_sentinel(w[r]) ? 1u << r : 0u;
       }
-      const uint4 res = make_uint4(
-          sum4_bf16x2(w0.x, w1.x, w2.x, w3.x),
-          sum4_bf16x2(w0.y, w1.y, w2.y, w3.y),
-          sum4_bf16x2(w0.z, w1.z, w2.z, w3.z),
-          sum4_bf16x2(w0.w, w1.w, w2.w, w3.w));
+      while (pend != 0u) {
+#pragma unroll
+        for (int r = 0; r < RANKS; r++) {
+          if (pend & (1u << r)) { w[r] = ld_sys_v4(ubase + r * AR_SLOT); if (!has_sentinel(w[r])) pend &= ~(1u << r); }
+        }
+      }
+      uint32_t x[RANKS], y[RANKS], z[RANKS], v[RANKS];
+#pragma unroll
+      for (int r = 0; r < RANKS; r++) { x[r] = w[r].x; y[r] = w[r].y; z[r] = w[r].z; v[r] = w[r].w; }
+      const uint4 res = make_uint4(sum_bf16x2(x), sum_bf16x2(y), sum_bf16x2(z), sum_bf16x2(v));
       *reinterpret_cast<uint4*>(p.out + (size_t)i * 8) = res;
-      st_gpu_v4(ubase + 0 * AR_SLOT, arm);
-      st_gpu_v4(ubase + 1 * AR_SLOT, arm);
-      st_gpu_v4(ubase + 2 * AR_SLOT, arm);
-      st_gpu_v4(ubase + 3 * AR_SLOT, arm);
+#pragma unroll
+      for (int r = 0; r < RANKS; r++) st_gpu_v4(ubase + r * AR_SLOT, arm);
     } else {
       *reinterpret_cast<uint4*>(p.out + (size_t)i * 8) = mine;
     }
@@ -1794,8 +1796,8 @@ __global__ void __maxnreg__(64) k_allreduce_wide(const __grid_constant__ ArP p) 
 // =============================================================================================
 // Routing: top 10 of 512 router logits, softmax, the per-expert token lists, the MoE input quantized
 // to NVFP4 (one compact row per token), and the shared expert's intermediate.
-// Two tokens per CTA pass: a warp routes each, 160 threads quantize a 16-element block each, 160 threads
-// take a shared-expert channel each.
+// Two tokens per CTA pass: a warp routes each, 160 threads quantize a 16-element block each, and threads take
+// the shared expert's ED channels.
 // =============================================================================================
 struct RouteP {
   const float* acc;          // router sums when split_nsm == 0: acc[token * acc_stride + row]
@@ -1811,23 +1813,23 @@ struct RouteP {
   const float* alpha2;       // [512] per expert: GEMM2 output scale
   const float* scales;       // the experts' activation scales: [0] their input's, [1] their intermediate's
   uint8_t* xq;               // out: [T][XQ_ROW] quantized MoE input
-  uint8_t* shop;             // out: shared intermediate, operand layout [window][20][NWs][16 B]
+  uint8_t* shop;             // out: shared intermediate, operand layout [window][ED / 8][NWs][16 B]
   float* gsh;                // out: sigmoid(shared-expert gate) per token
   Zero z;                    // accumulator slice of the kernels after this one to clear
   int acc_stride, T, N, NWs;
   int split_nsm, split_nw, split_nw_log2, split_nwin, split_base, split_extra;
   // Up to 4 tokens (`fsh`) the shared expert's down projection is done here, without tensor cores, and there is no
   // kernel for it: every CTA takes its share of the 2560 output rows for all tokens, a warp per token whose lanes
-  // hold the token's 160 intermediate values (8 a lane), and adds the gated result to the experts' accumulators.
+  // hold the token's ED intermediate values (8 a lane), and adds the gated result to the experts' accumulators.
   int fsh;
-  const uint16_t* shrows;    // shared down projection, [2560][160] bf16
+  const uint16_t* shrows;    // shared down projection, [2560][ED] bf16
   float* accx;               // the experts' accumulators: accx[token * acc_stride + row]
   Sync sy;
   Trace tr;
 };
 constexpr int R_THREADS = 256;
 
-// One warp (32 lanes) reduces one 128-row group `g` (0..6) of token `t` across router's split-K
+// One warp (32 lanes) reduces one 128-row group `g` (0..ROUTER_GROUPS - 1) of token `t` across router's split-K
 // partials into 4 consecutive floats per lane (exact 2-way order, #pragma unroll 1 keeps SASS tiny).
 __device__ __forceinline__ float4 route_reduce_group(const RouteP& p, int t, int g, int lane) {
   if (p.split_nsm <= 0) {
@@ -1904,7 +1906,7 @@ template <bool FuseSh>
 __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __grid_constant__ RouteP p) {
 #if GDN_TARGET
   HLSE_PDL_CONSTANT(p, scales);  // a weight, read before the wait
-  __shared__ float rbuf[7 * 128];
+  __shared__ float rbuf[ROUTER_GROUPS * 128];
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   trace_start(p.tr);
   pdl_launch();
@@ -2035,11 +2037,12 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
       }
     }
   } else {
-  // Per-token loop (!FuseSh, T > 4): all 7 warps cooperatively reduce router split-K partials into SMEM rbuf[0..832],
-  // then warp 0 routes top-10, warps 1..5 quantize xq, and warps 6..7 write the shared-expert intermediate in parallel.
+  // Per-token loop (!FuseSh, T > 4): a warp a 128-row group cooperatively reduces router split-K partials into SMEM
+  // rbuf[0, ROUTER_ROWS), then warp 0 routes top-10, warps 1..5 quantize xq, and warps 6..7 write the shared-expert
+  // intermediate in parallel.
 #pragma unroll 1
   for (int t = (int)blockIdx.x; t < p.T; t += (int)gridDim.x) {
-    if (warp < 7) {
+    if (warp < ROUTER_GROUPS) {
       *reinterpret_cast<float4*>(rbuf + warp * 128 + lane * 4) = route_reduce_group(p, t, warp, lane);
     }
     __syncthreads();
@@ -2123,7 +2126,7 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
       const uint4 v1 = *reinterpret_cast<const uint4*>(p.binop + (((size_t)wb * (HIDDEN / 8) + 2 * blk + 1) * p.NWb + nb) * 16);
       route_quant_block(v0, v1, a13, p.xq + (size_t)t * XQ_ROW, blk);
     } else if constexpr (!FuseSh) {
-      // Warps 6..7 (64 threads): shared-expert gate/up straight from SMEM rbuf[512..832].
+      // Warps 6..7 (64 threads): shared-expert gate/up straight from SMEM rbuf[NE, ROUTER_ROWS).
       const int w = t / p.NWs, n = t - w * p.NWs;
       const size_t shop_base = (size_t)w * (ED / 8);
       for (int ch = tid - 192; ch < ED; ch += 64) {
@@ -2141,12 +2144,17 @@ __global__ void __launch_bounds__(R_THREADS, FuseSh ? 1 : 2) k_route(const __gri
 }
 
 // =============================================================================================
-// Routed experts. A group is one expert on a chunk of up to 16 of its tokens; its work is three parts
-// (intermediate channels 0..63, 64..127, 128..159), each
+// Routed experts. A group is one expert on a chunk of up to 16 of its tokens; its work is NPART parts
+// (`weights.cuh`: NFULL of 64 intermediate channels, then a tail of 32 when ED is no multiple of 64; at four
+// ranks channels 0..63, 64..127, 128..159), each
 //   GEMM1 (NVFP4 x NVFP4): the part's gate + up rows x K = 2560 on the chunk's tokens;
 //   epilogue 1: silu(gate) * up quantized to NVFP4: the part's operand of GEMM2;
 //   GEMM2: 2560 output rows (20 tiles) x the part's channels, accumulated over the parts in tensor memory;
 // and one epilogue 2 for the group: scaled by the routing weight and added to the token's accumulator.
+// The tail part holds 32 channels: GEMM1 runs its 64 gate and up rows (an M of 128 whose other half epilogue 1
+// ignores), GEMM2 its one K column of 32 channels beside a column of zeros, and its channels past ED (none at
+// four ranks, 16 at eight) are zero rows, columns and scales (`pack.cu`) whose quantized intermediate epilogue 1
+// writes as zero codes under zero scales, so they add exactly zero.
 // The (group, part) pairs are spread evenly over the CTAs in order, so a CTA holds a run of parts and adds
 // each of its experts once.
 // Roles: one thread streams the weights of every stage, in order, through a ring of shared-memory slots,
@@ -2173,10 +2181,10 @@ struct ExpertP {
   const float* selw;         // [T][10] their routing weights times the experts' output scales
   const float2* sela;        // [T][10] the experts' GEMM1 output scales
   const uint8_t* xq;         // [T][XQ_ROW]
-  float* routed;             // out: deterministic FP32 routed slots [T * (split_parts ? 30 : 10)][HIDDEN]
+  float* routed;             // out: deterministic FP32 routed slots [T * (split_parts ? NPART * 10 : 10)][HIDDEN]
   int T;
   int pairs;                 // a group per (token, choice, part) triple (T <= 16) instead of per expert chunk
-  int split_parts;           // 1: each (expert, chunk) splits into 3 parts (T <= 64); 0: whole experts
+  int split_parts;           // 1: each (expert, chunk) splits into its NPART parts (T <= 16); 0: whole experts
   int touch;                 // prefetch expert blockIdx.x's w13 before pdl_wait and stream wave-0 directly (T >= 128)
   const float* scales;       // the experts' activation scales: [1] their intermediate's
   Sync sy;
@@ -2187,20 +2195,20 @@ constexpr int X_COMPUTE = 256, X_ISSUER = 256, X_PRODUCER = 320, X_THREADS = 352
 constexpr int X_OPC = 40 * 512, X_OPS = 40 * 256 + 256;        // a group's token operand: codes [40][2][16 rows][16 B], scales [40][16 rows][16 B]
 constexpr int X_STG = EXP_N * XQ_ROW;                            // the group's tokens' quantized rows as copied
 constexpr int X_B2 = 1024;                                       // a part's GEMM2 operand: [2 K columns][16 tokens][16 B], then [16 tokens][16 B] scales
-constexpr int X_DYN = X_NS * X_SLOT + X_OPC + X_OPS + X_STG + 3 * X_B2 + 2048;
+constexpr int X_DYN = X_NS * X_SLOT + X_OPC + X_OPS + X_STG + NPART * X_B2 + 2048;
 struct XGroup { int e, c, n, pa, pb; float2 alpha1; int tok[EXP_N]; int slot[EXP_N]; float sc[EXP_N]; };
 struct XSmem {
-  uint64_t full[X_NS], empty[X_NS], d1bar[3], b2bar[3], d2bar, d2free, opbar, stgbar, job_ready[X_Q];
+  uint64_t full[X_NS], empty[X_NS], d1bar[NPART], b2bar[NPART], d2bar, d2free, opbar, stgbar, job_ready[X_Q];
   uint32_t tmem;
   XGroup grp[X_Q];
   uint16_t cnt_s[NE], pre_h[NE], rem_h[NE], pre_l[NE], rem_l[NE];
   int gsum_h[16], gsum_l[16];
 };
 __device__ __forceinline__ void compute_sync() { asm volatile("bar.sync 1, 256;" ::: "memory"); }
-__host__ __device__ constexpr int x_kg(int j) { return j < 2 ? 10 : 14; }     // K-steps per GEMM1 chunk (<= 14 -> 56 TMEM cols/issuer)
-__host__ __device__ constexpr int x_n1(int j) { return j < 2 ? 4 : 3; }       // GEMM1 chunks
-__host__ __device__ constexpr int x_tg(int j) { return j < 2 ? 10 : 14; }     // row tiles per GEMM2 chunk
-__host__ __device__ constexpr int x_n2(int j) { return j < 2 ? 2 : 2; }       // GEMM2 chunks
+__host__ __device__ constexpr int x_kg(int j) { return j < NFULL ? 10 : 14; }     // K-steps per GEMM1 chunk (<= 14 -> 56 TMEM cols/issuer)
+__host__ __device__ constexpr int x_n1(int j) { return j < NFULL ? 4 : 3; }       // GEMM1 chunks
+__host__ __device__ constexpr int x_tg(int j) { return j < NFULL ? 10 : 14; }     // row tiles per GEMM2 chunk
+__host__ __device__ constexpr int x_n2(int j) { return j < NFULL ? 2 : 2; }       // GEMM2 chunks
 
 __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__ ExpertP p) {
 #if GDN_TARGET
@@ -2211,13 +2219,13 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
   uint8_t* ops = opc + X_OPC;                 // and block scales
   uint8_t* stg = ops + X_OPS;                 // the tokens' rows as they arrive
   uint8_t* b2 = stg + X_STG;                  // GEMM2's operands, one per part
-  uint8_t* zero = b2 + 3 * X_B2;              // a K column of zeros
+  uint8_t* zero = b2 + NPART * X_B2;          // a K column of zeros
   const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
   trace_start(p.tr);
   if (!p.late_launch) pdl_launch();
   if (tid == 0) {
     for (int i = 0; i < X_NS; i++) { mbar_init(&sm.full[i], 1); mbar_init(&sm.empty[i], 2); }
-    for (int i = 0; i < 3; i++) { mbar_init(&sm.d1bar[i], 2); mbar_init(&sm.b2bar[i], 1); }
+    for (int i = 0; i < NPART; i++) { mbar_init(&sm.d1bar[i], 2); mbar_init(&sm.b2bar[i], 1); }
     for (int i = 0; i < X_Q; i++) mbar_init(&sm.job_ready[i], 1);
     mbar_init(&sm.d2bar, 2); mbar_init(&sm.d2free, 1); mbar_init(&sm.opbar, 1); mbar_init(&sm.stgbar, 1);
     fence_mbar_init();
@@ -2272,14 +2280,14 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         const int gn = min(EXP_N, (int)p.cnt[ge]);
         if (lane == 0) {
           g.e = ge; g.c = 0; g.n = gn;
-          g.pa = 0; g.pb = p.split_parts ? 0 : 2;
+          g.pa = 0; g.pb = p.split_parts ? 0 : NPART - 1;
           g.alpha1 = p.alpha1[ge];
         }
         if (lane < EXP_N) {
           const bool v = lane < gn;
           const uint2 lp = v ? p.list_pack[(size_t)ge * T_MAX + lane] : make_uint2(0, 0);
           g.tok[lane] = (int)(lp.x & 0xFFFFu);
-          g.slot[lane] = p.split_parts ? ((int)(lp.x >> 16) * 3) : (int)(lp.x >> 16);
+          g.slot[lane] = p.split_parts ? ((int)(lp.x >> 16) * NPART) : (int)(lp.x >> 16);
           g.sc[lane] = v ? __uint_as_float(lp.y) * p.alpha2[ge] : 0.f;
         }
         __syncwarp();
@@ -2295,7 +2303,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
 
     int total_h = 0, total_l = 0, total = 0;
     if (p.pairs) {
-      total = 3 * p.T * TOPK;
+      total = NPART * p.T * TOPK;
     } else {
       // Load all 512 counts once into SMEM and build two-bucket LPT prefix sums:
       // Bucket 1 (rem_h) = heavy experts (cnt >= 6, drained first); Bucket 2 (rem_l) = light experts (cnt < 6, drained last).
@@ -2307,7 +2315,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         sm.cnt_s[idx] = (uint16_t)c;
         const int nch = (c + EXP_N - 1) / EXP_N;
         const int skip0 = (p.touch && idx < (int)gridDim.x && nch > 0) ? 1 : 0;
-        const int rem = (p.split_parts ? (3 * nch) : nch) - skip0;
+        const int rem = (p.split_parts ? (NPART * nch) : nch) - skip0;
         const int hthr = max(2, (p.T * TOPK + NE - 1) / NE);
         const bool heavy = (c >= hthr);
         const int rh = heavy ? rem : 0;
@@ -2360,7 +2368,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
       XGroup& g = sm.grp[slot];
       if (p.pairs) {
         if (lane == 0) {
-          const int pair = m / 3, j = m - 3 * pair;
+          const int pair = m / NPART, j = m - NPART * pair;
           g.e = p.sel[pair];
           g.c = 0; g.n = 1; g.pa = j; g.pb = j;
           g.alpha1 = p.sela[pair];
@@ -2380,15 +2388,15 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
           ge = lo;
           const int local_id = target - (int)pre_arr[lo] + ((p.touch && lo < (int)gridDim.x) ? 1 : 0);
           if (p.split_parts) {
-            gc = local_id / 3;
-            gpa = local_id - 3 * gc;
+            gc = local_id / NPART;
+            gpa = local_id - NPART * gc;
           } else {
             gc = local_id;
             gpa = 0;
           }
           gn = min(EXP_N, (int)sm.cnt_s[lo] - EXP_N * gc);
           g.e = ge; g.c = gc; g.n = gn;
-          g.pa = gpa; g.pb = p.split_parts ? gpa : 2;
+          g.pa = gpa; g.pb = p.split_parts ? gpa : NPART - 1;
           g.alpha1 = p.alpha1[ge];
         }
         ge = __shfl_sync(0xffffffffu, ge, 0);
@@ -2399,7 +2407,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
           const bool v = lane < gn;
           const uint2 lp = v ? p.list_pack[(size_t)ge * T_MAX + gc * EXP_N + lane] : make_uint2(0, 0);
           g.tok[lane] = (int)(lp.x & 0xFFFFu);
-          g.slot[lane] = p.split_parts ? ((int)(lp.x >> 16) * 3 + gpa) : (int)(lp.x >> 16);
+          g.slot[lane] = p.split_parts ? ((int)(lp.x >> 16) * NPART + gpa) : (int)(lp.x >> 16);
           g.sc[lane] = v ? __uint_as_float(lp.y) * p.alpha2[ge] : 0.f;
         }
       }
@@ -2435,7 +2443,8 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         if (tid == 0 && has_next) issue_rows(nslot);   // the staging rows are free again
 #pragma unroll 1
         for (int j = gr.pa; j <= gr.pb; j++) {
-          // ---- epilogue 1: lanes 0..15 of a quadrant hold gate rows, 16..31 the matching up rows
+          // ---- epilogue 1: lanes 0..15 of a quadrant hold gate rows, 16..31 the matching up rows; a quadrant is 16
+          // channels, and the tail part's quadrants past its TAIL_Q of them hold no channel (zero codes and scales)
           mbar_wait(&sm.d1bar[j], (pc_mask >> j) & 1u);
           pc_mask ^= 1u << j;
           fence_after();
@@ -2446,7 +2455,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
             tmem_ld8u(tm + ((j & 1) * 2) * 16 + grp8 * 8 + lane_base, u);
             tmem_ld8u(tm + ((j & 1) * 2 + 1) * 16 + grp8 * 8 + lane_base, u2);
             tmem_wait_ld();
-            const bool gvalid = q < (j < 2 ? 4 : 2);
+            const bool gvalid = q < (j < NFULL ? 4 : TAIL_Q);
             const int nv = min(8, n - grp8 * 8);
             for (int i = 0; i < nv; i++) {
               const float x = (__uint_as_float(u[i]) + __uint_as_float(u2[i])) * alpha1;
@@ -2531,10 +2540,10 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
         }
     };
     if (p.pairs) {
-      const int total = 3 * p.T * TOPK;
+      const int total = NPART * p.T * TOPK;
 #pragma unroll 1
       for (int m = (int)blockIdx.x; m < total; m += (int)gridDim.x) {
-        const int pair = m / 3, j = m - 3 * pair;
+        const int pair = m / NPART, j = m - NPART * pair;
         stream_job(p.sel[pair], j, j);
       }
     } else {
@@ -2542,7 +2551,7 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
       for (int gi = 0; ; gi++) {
         int e, pa, pb;
         if (gi == 0 && wave0_direct) {
-          e = (int)blockIdx.x; pa = 0; pb = p.split_parts ? 0 : 2;
+          e = (int)blockIdx.x; pa = 0; pb = p.split_parts ? 0 : NPART - 1;
         } else {
           const int slot = gi & (X_Q - 1);
           mbar_wait(&sm.job_ready[slot], (gi / X_Q) & 1);
@@ -2570,9 +2579,9 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
 #pragma unroll 1
       for (int j = pa; j <= pb; j++) {
         const int n1 = x_n1(j), kg = x_kg(j);
-        const uint32_t pbj = PB(j), rg = j < 2 ? 16 : 8;
+        const uint32_t pbj = PB(j), rg = j < NFULL ? 16 : 8;
         const uint32_t d1 = tm + ((j & 1) * 2 + me) * 16;
-        // part 2 reuses part 0's accumulators: epilogue 1 has read them
+        // part 2 (there is one when NPART is 3) reuses part 0's accumulators: epilogue 1 has read them
         if (j == 2 && pa == 0) { mbar_wait(&sm.b2bar[0], pc_mask & 1u); fence_after(); }
 #pragma unroll 1
         for (int ms = 0; ms < n1; ms++, G++) {
@@ -2610,8 +2619,9 @@ __global__ void __launch_bounds__(X_THREADS, 1) k_expert(const __grid_constant__
           const int first = ms * tg, nt = min(tg, 20 - first);
           const int tt0 = (first ^ me) & 1;
           const uint32_t a00 = st + tt0 * pbj;
-          uint32_t alo = dlo(a00, j < 2 ? 2048 : smem_u32(zero) - a00), slo = (a00 + (j < 2 ? 4096 : 2048)) >> 4;
-          const uint32_t ainc = j < 2 ? (pbj >> 3) : (pbj >> 3) - ((pbj >> 3) << 16);
+          // the tail part's second K column is the zero column: its leading byte offset shrinks as its start advances
+          uint32_t alo = dlo(a00, j < NFULL ? 2048 : smem_u32(zero) - a00), slo = (a00 + (j < NFULL ? 4096 : 2048)) >> 4;
+          const uint32_t ainc = j < NFULL ? (pbj >> 3) : (pbj >> 3) - ((pbj >> 3) << 16);
           uint32_t sf = sfa, d2 = D2 + (first + tt0) * EXP_N;
           const uint32_t blo2 = dlo(smem_u32(b2 + j * X_B2), EXP_N * 16), sfb2 = SFB2 + 4 * j, accum = j != pa;
           for (int tt = tt0; tt < nt; tt += 2) {
@@ -2652,8 +2662,8 @@ enum { S_COMBINE1, S_DOWN1, S_LOW1, S_UP1, S_INPROJ, S_DELTA, S_OUTPROJ, S_AR1, 
 // Consecutive kernels share an SM, 224 KB between them: inproj/router use 92 KB beside k_up (132 KB),
 // outproj uses 128 KB beside k_gdn (92.6 KB), and down1/2 use up to 192 KB beside k_combine (<= 21 KB).
 constexpr int CHAIN_SMEM_MAX = 192 * 1024, CHAIN_SMEM_DEF = 92 * 1024, UP_SMEM_MAX = 132 * 1024;
-// The chain's two all-reduces each take [4 ranks][T_MAX][2560] bf16 of the symmetric buffer.
-constexpr int64_t AR_BYTES = 2 * 4 * (int64_t)AR_SLOT;
+// The chain's two all-reduces each take [RANKS][T_MAX][2560] bf16 of the symmetric buffer.
+constexpr int64_t AR_BYTES = 2 * RANKS * (int64_t)AR_SLOT;
 
 // A refusal: the message into the call's error buffer, a nonzero status.
 int32_t refuse(hlse_gdn_layer_call* call, const char* message) {
@@ -3003,7 +3013,7 @@ struct Runner {
   bool use_pairs() const { return T <= 16; }
   bool use_split_parts() const { return T <= 16; }
   int shared() {
-    // K = 160 (10 K-steps): 1 CTA per cell (split_k=false) writing A_EXP (disjoint from k_expert's
+    // K = ED (ED / 16 K-steps): 1 CTA per cell (split_k=false) writing A_EXP (disjoint from k_expert's
     // kL.part). k_expert only calls pdl_launch after S_ROUTE finishes AND all k_expert CTAs are
     // resident, so S_SHARED backfills k_expert's idle tail without waiting for k_expert to drain.
     return gemm(w<uint8_t>(kW.shdown), scr + kL.shop, acc(A_EXP), ACC_STRIDE, HIDDEN, 1, ED / 16, NWs, N / NWs, S_SHARED,
@@ -3042,13 +3052,13 @@ struct Runner {
     p.acc = acc(which ? A_EXP : A_OUT);
     const bool out_split = !which && (HIDDEN / 128) * (N / NW2) * 2 <= nsm;
     p.routed = (which || out_split) ? reinterpret_cast<const float*>(scr + kL.part) : nullptr;
-    p.routed_k = which ? (use_split_parts() ? 3 * TOPK : TOPK) : 0;
+    p.routed_k = which ? (use_split_parts() ? NPART * TOPK : TOPK) : 0;
     p.split_nsm = out_split ? nsm : 0;
     p.split_nw = NW2;
     p.split_nwin = N / NW2;
     p.acc_stride = ACC_STRIDE;
-    p.mc = static_cast<uint8_t*>(call->multicast) + (size_t)which * 4 * AR_SLOT;
-    p.uc = static_cast<uint8_t*>(call->unicast) + (size_t)which * 4 * AR_SLOT;
+    p.mc = static_cast<uint8_t*>(call->multicast) + (size_t)which * RANKS * AR_SLOT;
+    p.uc = static_cast<uint8_t*>(call->unicast) + (size_t)which * RANKS * AR_SLOT;
     p.out = reinterpret_cast<uint16_t*>(which ? static_cast<uint8_t*>(call->output_out) : scr + kL.attn);
     p.T = T; p.rank = (int)call->rank; p.live = 1;
     if (which && !fuse_sh) {
@@ -3082,7 +3092,7 @@ int32_t run(hlse_gdn_layer_call* call, cudaStream_t stream) {
   if (call->tokens < 1 || call->tokens > T_MAX) return refuse(call, "the layer chain takes 1 to 256 tokens a step");
   if (call->span < 1 || call->span > SPAN_MAX || call->requests * call->span != call->tokens)
     return refuse(call, "the layer chain takes requests of 1 to 4 positions each, every request the same");
-  if (call->ranks != 4 || call->rank < 0 || call->rank >= 4) return refuse(call, "the layer chain meets exactly four ranks");
+  if (call->ranks != RANKS || call->rank < 0 || call->rank >= RANKS) return refuse(call, "the axis's ranks are not the rank shape the module is built for");
   if (call->weight_bytes != (int64_t)kW.total) return refuse(call, "the packed weights are not the layout this module reads");
   if (call->part != 2 && call->scratch_bytes < (int64_t)kL.total) return refuse(call, "the scratch is smaller than the layer chain lays out");
   if (call->part != 3 && call->snap_scratch_bytes < (int64_t)kS.total) return refuse(call, "the snap scratch is smaller than the layer chain lays out");
@@ -3108,7 +3118,7 @@ int32_t run(hlse_gdn_layer_call* call, cudaStream_t stream) {
   // Window of inproj, outproj, and router token operands (keep 128 at T=256 for full N=128 MMA utilization).
   r.NW2 = min(r.N, 128);
   r.Mu = r.N <= 64 ? 64 : 128;   // token tile of the up projections (the tensor cores' M)
-  // The shared expert's down projection has K = 160 only: token windows small enough that its 20 row tiles times
+  // The shared expert's down projection has K = ED only: token windows small enough that its 20 row tiles times
   // the windows cover the CTAs, so no unit splits K and every accumulator is added once.
   r.NWs = r.N;
   while (r.NWs > 16 && 20 * (r.N / r.NWs) * 2 <= r.nsm) r.NWs /= 2;

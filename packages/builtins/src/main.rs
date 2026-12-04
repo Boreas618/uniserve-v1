@@ -9,8 +9,9 @@
 
 fn main() {
     builtin_kernels::register();
-    // Whole decoder-layer steps of Qwen3.8 Flash Next at four tensor-parallel ranks, which its
-    // model takes on the devices and shapes they serve.
+    // Whole decoder-layer steps of Qwen3.8 Flash Next at the tensor-parallel rank shapes their
+    // modules are built for (four and eight ranks), which its model takes on the devices and
+    // shapes they serve.
     fused_layers::register();
     // Speculative decoding's acceptance, the kernel package a deployment may replace.
     accept::register();
