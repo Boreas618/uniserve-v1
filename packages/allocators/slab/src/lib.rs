@@ -524,6 +524,41 @@ impl Class {
     }
 }
 
+/// The places of one arena that the sizes a `room` call already answered counted: the call's
+/// answers hold together, so a place counted for one size is not counted again for another.
+/// Pages of every size take whole cells, and a vacant slot a compaction fills with a moved page
+/// is not also a slot for a new page of its size.
+#[derive(Default)]
+struct Promised {
+    /// Free cells counted as runs of a size.
+    free: u64,
+    /// Cells of closed runs counted as runs of a size.
+    closing: u64,
+    /// Vacant slots counted, by slot size and page bytes: taken by new pages of the size, or by
+    /// the live pages a compaction counted for another size moves in.
+    vacant: Vec<((u64, u64), u64)>,
+}
+
+impl Promised {
+    fn vacant(&self, size: u64, bytes: u64) -> u64 {
+        self.vacant
+            .iter()
+            .find(|(class, _)| *class == (size, bytes))
+            .map_or(0, |&(_, slots)| slots)
+    }
+
+    fn take_vacant(&mut self, size: u64, bytes: u64, slots: u64) {
+        match self
+            .vacant
+            .iter_mut()
+            .find(|(class, _)| *class == (size, bytes))
+        {
+            Some((_, taken)) => *taken = taken.saturating_add(slots),
+            None => self.vacant.push(((size, bytes), slots)),
+        }
+    }
+}
+
 /// One arena as the allocator records it.
 #[derive(Debug)]
 struct Mirror {
@@ -724,6 +759,77 @@ impl Mirror {
             now,
             after_moves: now.saturating_add(cells.saturating_mul(slots)).min(enough),
         }
+    }
+
+    /// The room of `size`-byte slots holding `bytes` beside the places the sizes answered before
+    /// it in the same call counted (`promised`), which it extends by its own: its vacant slots
+    /// first, then runs over free cells, then (for a size of one-cell runs) the cells of closed
+    /// runs and the runs of other sizes a compaction can empty, each emptied run taking a run's
+    /// worth of its size's vacant slots. Never more than [`Self::room`] answers for the size
+    /// alone. Also returns the cells a compaction must empty for the size, beyond closed runs.
+    fn room_beside(
+        &self,
+        size: u64,
+        bytes: u64,
+        enough: u64,
+        promised: &mut Promised,
+    ) -> (Fit, u64) {
+        let alone = self.room(size, bytes, enough);
+        let span = span_of(size, self.unit).max(1) as u64;
+        let slots = (span * self.unit / size).max(1);
+
+        let vacant = self
+            .class_of(size, bytes)
+            .map_or(0, |class| class.vacant)
+            .saturating_sub(promised.vacant(size, bytes));
+        let from_vacant = vacant.min(enough).min(alone.now);
+        let free = (self.unused as u64).saturating_sub(promised.free);
+        let runs = (enough - from_vacant).div_ceil(slots).min(free / span);
+        let now = from_vacant
+            .saturating_add(runs.saturating_mul(slots))
+            .min(alone.now);
+        promised.take_vacant(size, bytes, from_vacant);
+        promised.free = promised.free.saturating_add(runs * span);
+        if span != 1 || now >= enough {
+            return (
+                Fit {
+                    now,
+                    after_moves: now,
+                },
+                0,
+            );
+        }
+
+        // Cells a compaction makes: those of closed runs, then runs of other one-cell sizes
+        // whose live pages the vacant slots of their size no answer counted yet take.
+        let mut lacking = (enough - now).div_ceil(slots);
+        let closing = (self.closing as u64)
+            .saturating_sub(promised.closing)
+            .min(lacking);
+        promised.closing += closing;
+        lacking -= closing;
+        let mut compacted = 0;
+        for class in &self.classes {
+            if lacking == 0 {
+                break;
+            }
+            if (class.size, class.bytes) == (size, bytes) || class.span != 1 {
+                continue;
+            }
+            let run = u64::from(class.slots.max(1));
+            let left = class
+                .vacant
+                .saturating_sub(promised.vacant(class.size, class.bytes));
+            let cells = (left / run).min(lacking);
+            promised.take_vacant(class.size, class.bytes, cells * run);
+            compacted += cells;
+            lacking -= cells;
+        }
+        let after_moves = now
+            .saturating_add((closing + compacted).saturating_mul(slots))
+            .min(alone.after_moves);
+
+        (Fit { now, after_moves }, compacted)
     }
 
     /// The pages of `size`-byte slots holding `bytes` that [`Self::slot`] would place now, at
@@ -1606,6 +1712,9 @@ impl Allocator for Slabs {
         self.begin(sizes.iter().map(|size| size.arena));
         self.short.clear();
 
+        // The answers hold together: each size is counted beside the places the sizes asked
+        // before it in the same arena counted, so the base may take every answer at once.
+        let mut promised: Vec<(u32, Promised)> = Vec::new();
         let mut fits = Vec::with_capacity(sizes.len());
         for asked in sizes {
             let size = size_of(asked.bytes, asked.align);
@@ -1616,19 +1725,18 @@ impl Allocator for Slabs {
                 });
                 continue;
             }
+            let at = match promised.iter().position(|(arena, _)| *arena == asked.arena) {
+                Some(at) => at,
+                None => {
+                    promised.push((asked.arena, Promised::default()));
+                    promised.len() - 1
+                }
+            };
             let mirror = self.mirror(asked.arena);
-            let fit = mirror.room(size, asked.bytes, asked.enough);
+            let (fit, cells) =
+                mirror.room_beside(size, asked.bytes, asked.enough, &mut promised[at].1);
 
-            // The cells to empty for the size: what a compaction makes of its lack beyond the
-            // cells already emptying, a run's slots a cell.
-            let slots = mirror.unit / size;
-            let coming = fit
-                .now
-                .saturating_add((mirror.closing as u64).saturating_mul(slots));
-            let cells = fit
-                .after_moves
-                .saturating_sub(coming)
-                .div_ceil(slots.max(1));
+            // The cells a compaction empties for the size, beyond the closed runs it counted.
             if fit.now < asked.enough && cells > 0 {
                 let cells = usize::try_from(cells).unwrap_or(usize::MAX);
                 self.short.push((asked.arena, size, asked.bytes, cells));
