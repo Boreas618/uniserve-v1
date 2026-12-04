@@ -297,6 +297,8 @@ pub(crate) struct State {
     pub(crate) aligns: Tensor,
     /// `[fields]` I64: the bytes of one page of each layer field.
     pub(crate) bytes: Tensor,
+    /// The bytes of the largest page of any layer field: the most of `bytes`.
+    pub(crate) page: u64,
     /// `[fields, slots, ring − 1]` I64: each request slot's spare pages of each layer field, the
     /// pages of its state ring past its live block (`hlse::progress::PrepareArgs::spares`);
     /// `None` for a runner of no strided bucket, whose rings are the live blocks alone.

@@ -1164,16 +1164,19 @@ impl Graphs {
         ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + self.profile.peak().max(adopted)
     }
 
-    /// The bytes of the shadow region a per-operator comparison of the profiled buckets needs
-    /// ([`Graphs::run_shadow_diagnostic`]): the most one launch of any profiled forward carves
-    /// from it, its outputs and the operands it writes in place (`ops::call`). The comparison
-    /// compares each call as soon as both kernels ran it, so the region holds one call's shadow
-    /// outputs at a time.
-    pub fn shadow_peak(&self) -> u64 {
-        self.state
-            .borrow()
-            .shadows
-            .values()
+    /// The bytes of the shadow region a per-operator comparison of the forwards of `buckets`
+    /// needs ([`Graphs::run_shadow_diagnostic`]): the most one launch of the profiled forward of
+    /// any of them carves from it, its outputs and the operands it writes in place (`ops::call`).
+    /// The comparison compares each call as soon as both kernels ran it, so the region holds one
+    /// call's shadow outputs at a time. The buckets are those a diagnostic forward computes: a
+    /// bucket the runner computes for another purpose (the settle of its state rings) is never
+    /// compared, and what its calls would carve takes no part of the region. A bucket of no
+    /// profile takes none.
+    pub fn shadow_peak(&self, buckets: &[Bucket]) -> u64 {
+        let state = self.state.borrow();
+        buckets
+            .iter()
+            .filter_map(|bucket| state.shadows.get(bucket))
             .copied()
             .max()
             .unwrap_or(0)

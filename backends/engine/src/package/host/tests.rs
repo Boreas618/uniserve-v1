@@ -57,8 +57,7 @@ fn a_reference_call_keeps_the_identity_of_a_tensor_it_wrote_in_place() {
     use hlse::abi::Argument;
     use hlse_core::Access;
 
-    let mut host =
-        TensorHost::reopened(Files::at(PathBuf::from("/nonexistent")), Read::default());
+    let mut host = TensorHost::reopened(Files::at(PathBuf::from("/nonexistent")), Read::default());
     let (mut caller, mut callee) = (Handles::new(), Handles::new());
     // A tensor the reference writes in place, as a step's present half is.
     let in_place = Tensor::zeros((0,), DType::U8, &Device::Cpu).unwrap();
@@ -429,8 +428,7 @@ fn a_view_as_another_element_type_reaches_only_the_bytes_of_its_source() {
     assert!(wide.is_err(), "{wide:?}");
 
     objects.end_call();
-    let ended: Result<Result<Vec<u64>, String>, _> =
-        call(&mut objects, (words, TENSOR), 0, &());
+    let ended: Result<Result<Vec<u64>, String>, _> = call(&mut objects, (words, TENSOR), 0, &());
     assert_eq!(ended.unwrap_err(), registry::Fault::Stale(words));
 }
 
@@ -499,8 +497,7 @@ fn a_copy_into_a_declared_tensor_writes_storage_of_its_own_of_the_declared_shape
         .unwrap()
         .unwrap();
 
-    let copied: Result<(), String> =
-        call(&mut objects, (declared, TENSOR), 5, &(source,)).unwrap();
+    let copied: Result<(), String> = call(&mut objects, (declared, TENSOR), 5, &(source,)).unwrap();
     copied.unwrap();
     let address = |handle| {
         let host = service::lock(&host);
@@ -715,8 +712,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         "layer.weight".to_owned(),
         TensorView::new(SafeDtype::F32, vec![2, 2], &w_bytes).unwrap(),
     )]);
-    safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors"))
-        .unwrap();
+    safetensors::serialize_to_file(&tensors, None, &dir.path().join("model.safetensors")).unwrap();
     let checkpoint = Checkpoint::open(dir.path()).unwrap();
 
     let run_open = |store: &dyn RetainedWeights, toolchain: &str, pack_src: &str| {
@@ -763,21 +759,20 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
             package: "test-pkg",
             file: "pack.cu",
         }];
-        let compile_src = |objects: &mut registry::Objects,
-                           files: &'static [hlse::compute::File]|
-         -> u32 {
-            let payload = hlse::abi::encode(&(
-                hlse::compute::Source::Cuda {
-                    files,
-                    module: "build",
-                },
-                Vec::<(&str, hlse::compute::Value)>::new(),
-            ))
-            .unwrap();
-            call::<u32>(objects, (device, "Device"), 3, &(payload,))
-                .unwrap()
-                .unwrap()
-        };
+        let compile_src =
+            |objects: &mut registry::Objects, files: &'static [hlse::compute::File]| -> u32 {
+                let payload = hlse::abi::encode(&(
+                    hlse::compute::Source::Cuda {
+                        files,
+                        module: "build",
+                    },
+                    Vec::<(&str, hlse::compute::Value)>::new(),
+                ))
+                .unwrap();
+                call::<u32>(objects, (device, "Device"), 3, &(payload,))
+                    .unwrap()
+                    .unwrap()
+            };
         ops::begin_call("test_pack").unwrap();
         let m_tmp = compile_src(&mut objects, TMP_FILES);
         let m_pack = compile_src(&mut objects, PACK_FILES);
@@ -798,10 +793,9 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         )
         .unwrap()
         .unwrap();
-        let single_out: u32 =
-            call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
-                .unwrap()
-                .unwrap();
+        let single_out: u32 = call(&mut objects, (device, "Device"), 1, &(vec![4u64], f32_code))
+            .unwrap()
+            .unwrap();
         let _: () = call(
             &mut objects,
             (m_pack, "Module"),
@@ -902,7 +896,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
         .unwrap()
         .unwrap();
         let _: () = call(&mut objects, (top, TENSOR), 4, &()).unwrap().unwrap();
-        ops::end_call("test_pack", ops::PACKAGE).unwrap();
+        ops::end_call("test_pack", ops::PACKAGE, 0).unwrap();
 
         service::lock(&host).finalize_open().unwrap();
         let open_launches = ctx.take_launches();

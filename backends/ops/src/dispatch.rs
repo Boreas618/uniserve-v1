@@ -647,14 +647,28 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     })?;
 
     // What a compared call's shadow outputs take, the tensors it writes each from an alignment
-    // boundary, is counted only when the table will hold it.
+    // boundary (only the bound of what it writes of a tensor it writes part of), is counted only
+    // when the table will hold it.
     let shadow = recording.then(|| {
+        let bounds = arguments.extents().map(|extents| extents.bounds());
         let mut arguments = arguments.clone();
         let written = arguments.written();
         for operand in &written {
             context::note_written(operand.dtype, operand.dims(), operand.strides());
         }
-        crate::kernel::shadow_bytes(written.into_iter().map(|written| &*written))
+        let bounds = (0..written.len()).map(|index| {
+            bounds
+                .as_ref()
+                .map(|bounds| bounds.get(index).copied().unwrap_or(0))
+        });
+        let whole = written
+            .into_iter()
+            .map(|written| crate::kernel::whole_bytes(written).ok());
+        crate::kernel::shadow_bytes(
+            whole
+                .zip(bounds)
+                .filter_map(|(whole, bound)| Some((whole?, bound))),
+        )
     });
 
     // The call's key and the innermost range's path name the probe around its launches. Ranges
@@ -679,7 +693,7 @@ pub fn call<'t, O: Op>(arguments: O::Args<'t>) -> Result<()> {
     }
     let launched = match arguments.list() {
         Some(listed) => packages
-            .launch(&key, &listed)
+            .launch(&key, &listed, arguments.extents())
             .map(|path| (path, PACKAGE.to_owned())),
         None => Err(Error::Unsupported {
             operation: "a call",
@@ -764,15 +778,22 @@ pub fn begin_call(key: &str) -> Result<()> {
     }
 }
 
+/// Whether the context installed on this thread records a launch table: the calls made now
+/// state what their comparison's shadow outputs take ([`end_call`]).
+pub fn recording() -> bool {
+    context::installed().is_some_and(|context| context.state().launches.is_some())
+}
+
 /// Ends the call [`begin_call`] began, which resolved to the kernel `identity` registered at
 /// `path`: while the context records a launch table, the call adds the entry [`call`] adds for
-/// its own calls, under the operator its path names, and the probe its beginning placed gets its
-/// stamp behind the call's launches.
+/// its own calls, under the operator its path names, with `shadow`, the bytes its comparison's
+/// shadow outputs take ([`crate::comparison::bytes`]), and the probe its beginning placed gets
+/// its stamp behind the call's launches.
 ///
 /// # Errors
 ///
 /// [`Error::Launch`] when the probe's stamp cannot be launched.
-pub fn end_call(path: &str, identity: &str) -> Result<()> {
+pub fn end_call(path: &str, identity: &str, shadow: u64) -> Result<()> {
     let Some(context) = context::installed() else {
         return Ok(());
     };
@@ -782,7 +803,7 @@ pub fn end_call(path: &str, identity: &str) -> Result<()> {
             &context,
             Cow::Owned(operator.to_owned()),
             (path, identity),
-            0,
+            shadow,
         );
     }
 
@@ -884,7 +905,12 @@ pub(crate) mod dispatch_tests {
     }
 
     impl Packages for TestPackages {
-        fn launch(&self, key: &str, arguments: &[Argument<'_>]) -> Result<String> {
+        fn launch(
+            &self,
+            key: &str,
+            arguments: &[Argument<'_>],
+            _: Option<&dyn crate::Extents>,
+        ) -> Result<String> {
             let mut path = key;
             loop {
                 if let Some((_, handler)) = self.handlers.get(path) {
@@ -1071,7 +1097,7 @@ pub(crate) mod dispatch_tests {
 
         let path = format!("custom_op_{}/decode", 42);
         begin_call(&path).unwrap();
-        end_call(&path, "package").unwrap();
+        end_call(&path, "package", 0).unwrap();
 
         let table = context.take_launches();
         assert_eq!(table.len(), 1);

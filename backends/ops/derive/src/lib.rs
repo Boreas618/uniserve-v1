@@ -101,7 +101,10 @@ fn expand(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
 /// The arguments of an operator a package's kernel computes are marked `#[listed]`: `list` states
 /// every field in declaration order as the kernel takes it (`ops::Listed`), the tensors marked
 /// `#[written]` as tensors the call writes.
-#[proc_macro_derive(Args, attributes(written, listed))]
+///
+/// Arguments marked `#[extents]` state what their call writes of its written tensors themselves
+/// (`ops::Extents`), and `extents` returns them.
+#[proc_macro_derive(Args, attributes(written, listed, extents))]
 pub fn args(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     match expand_args(&input) {
@@ -129,6 +132,10 @@ fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         .attrs
         .iter()
         .any(|attribute| attribute.path().is_ident("listed"));
+    let extents = input
+        .attrs
+        .iter()
+        .any(|attribute| attribute.path().is_ident("extents"));
     let mut lists = Vec::new();
     let mut lends = Vec::new();
     for field in &fields.named {
@@ -174,6 +181,16 @@ fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
         }
     });
 
+    // Arguments that state what their call writes of its written tensors implement
+    // `ops::Extents` themselves.
+    let extents = extents.then(|| {
+        quote! {
+            fn extents(&self) -> ::core::option::Option<&dyn ::ops::Extents> {
+                ::core::option::Option::Some(self)
+            }
+        }
+    });
+
     let (implementation, types, clause) = input.generics.split_for_impl();
     Ok(quote! {
         impl #implementation ::ops::Args for #name #types #clause {
@@ -184,6 +201,8 @@ fn expand_args(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
             }
 
             #list
+
+            #extents
         }
     })
 }

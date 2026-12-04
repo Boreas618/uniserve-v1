@@ -207,6 +207,7 @@ impl Forward for Preparation {
                 Argument::Read(&planes_operand),
                 Argument::Write(&resized_operand),
             ],
+            None,
         )?;
 
         let width = CHANNELS * TEMPORAL * PATCH * PATCH;
@@ -224,6 +225,7 @@ impl Forward for Preparation {
                 Argument::Integer(TEMPORAL as i128),
                 Argument::Write(written),
             ],
+            None,
         )?;
         Ok(vec![out])
     }

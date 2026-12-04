@@ -108,7 +108,12 @@ impl Kernels {
 }
 
 impl ops::Packages for Kernels {
-    fn launch(&self, key: &str, arguments: &[ops::Argument<'_>]) -> ops::Result<String> {
+    fn launch(
+        &self,
+        key: &str,
+        arguments: &[ops::Argument<'_>],
+        extents: Option<&dyn ops::Extents>,
+    ) -> ops::Result<String> {
         let refused = |reason: String| ops::Error::Unsupported {
             operation: "a package's kernel the base calls",
             reason,
@@ -123,7 +128,7 @@ impl ops::Packages for Kernels {
         CALLING.with(|calling| calling.borrow_mut().push(instance));
         let launched = {
             let mut loaded = lock(&self.0.0);
-            launch(&mut loaded, key, arguments)
+            launch(&mut loaded, key, arguments, extents)
         };
         CALLING.with(|calling| calling.borrow_mut().pop());
         let (path, deferred) = launched.map_err(refused)?;
@@ -135,12 +140,13 @@ impl ops::Packages for Kernels {
 }
 
 /// Launches the kernel at `key` of `loaded`'s registry over `arguments`, each operand lent as a
-/// tensor over the caller's memory for the call alone; returns the path the kernel is registered
-/// at.
+/// tensor over the caller's memory for the call alone, `extents` stating what the call writes of
+/// its written tensors when it writes part of them; returns the path the kernel is registered at.
 fn launch(
     loaded: &mut LoadedState,
     key: &str,
     arguments: &[ops::Argument<'_>],
+    extents: Option<&dyn ops::Extents>,
 ) -> Result<(String, Option<host::DeferredCompare>), String> {
     let path = loaded
         .registry
@@ -184,7 +190,7 @@ fn launch(
             listed
         };
 
-        compute(loaded, key, &listed, &written)
+        compute(loaded, key, &listed, (&written, extents))
     });
 
     // A deployment module that trapped is instantiated again, so the next call finds it whole.
@@ -199,20 +205,22 @@ fn launch(
 
 /// Computes the kernel at `key` over the lent `arguments`, whose tensors `written` the call
 /// writes: by the kernel alone, or, in a diagnostic forward that compares the call, by the candidate
-/// over shadow outputs and then by the reference over the tensors themselves.
+/// over shadow outputs and then by the reference over the tensors themselves. A call whose
+/// `extents` state that it writes part of its tensors is compared on those parts alone, which
+/// its arguments' values name before the candidate runs.
 pub(super) fn compute(
     loaded: &mut LoadedState,
     key: &str,
     arguments: &[Argument],
-    written: &[u32],
+    (written, extents): (&[u32], Option<&dyn ops::Extents>),
 ) -> Result<Option<host::DeferredCompare>, String> {
     let compares = lock(&loaded.host).compares(key);
     let lent = match compares {
-        true => {
+        true => TensorHost::parts(written, extents).and_then(|parts| {
             let mut host = lock(&loaded.host);
             let handles = loaded.registry.objects_mut().handles_mut();
-            host.lend_compare(handles, (written, &[]))
-        }
+            host.lend_compare(handles, (written, &[]), &parts)
+        }),
         false => Ok(()),
     };
 

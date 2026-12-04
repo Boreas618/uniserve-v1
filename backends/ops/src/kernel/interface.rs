@@ -484,6 +484,74 @@ pub trait Args: Clone {
     fn list(&self) -> Option<Vec<Argument<'_>>> {
         None
     }
+
+    /// What the call writes of its written tensors, when it writes part of them
+    /// ([`Extents`]); `None` for a call that may write every element of each.
+    ///
+    /// Derived as the arguments themselves for arguments marked `#[extents]`, which implement
+    /// [`Extents`].
+    fn extents(&self) -> Option<&dyn Extents> {
+        None
+    }
+}
+
+/// A part of a written tensor a call writes: `bytes` bytes from byte `at` past the tensor's first
+/// element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Span {
+    pub at: u64,
+    pub bytes: u64,
+}
+
+impl Span {
+    /// `spans` as disjoint spans in ascending order covering the same bytes: spans that overlap
+    /// or touch are joined.
+    pub fn merged(mut spans: Vec<Span>) -> Vec<Span> {
+        spans.retain(|span| span.bytes > 0);
+        spans.sort_unstable();
+        let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+        for span in spans {
+            match merged.last_mut() {
+                Some(last) if span.at <= last.at + last.bytes => {
+                    last.bytes = last.bytes.max(span.at + span.bytes - last.at);
+                }
+                _ => merged.push(span),
+            }
+        }
+        merged
+    }
+}
+
+/// The elements of an operand an [`Extents::spans`] reads, from the bytes its reader gives:
+/// `N`-byte native-endian elements.
+pub fn elements<const N: usize>(bytes: &[u8]) -> impl Iterator<Item = [u8; N]> + '_ {
+    bytes.as_chunks::<N>().0.iter().copied()
+}
+
+/// The parts of its written tensors a call writes, stated by the call's own arguments: a call
+/// that moves a few entries of a cache, or copies a few pages of an arena, writes those alone,
+/// and an update's comparison keeps, gathers and compares those alone
+/// ([`crate::comparison::Comparison::lend`]) rather than copies of whole tensors.
+///
+/// Both methods state one item per written tensor, in the order [`Args::written`] states them.
+pub trait Extents {
+    /// The most bytes of each written tensor the call writes, from its arguments' shapes and the
+    /// values it states on the host: what a profile counts of the call's comparison, which sizes
+    /// the comparison's region ([`crate::comparison::bytes`]).
+    fn bounds(&self) -> Vec<u64>;
+
+    /// The spans of each written tensor the call writes, from the values of its arguments, each
+    /// tensor's spans disjoint and in ascending order; `read` gives an operand's elements as
+    /// bytes.
+    ///
+    /// # Errors
+    ///
+    /// What `read` fails with, or a call whose arguments state spans outside a written tensor
+    /// or past its bound.
+    fn spans(
+        &self,
+        read: &mut dyn FnMut(&crate::Operand) -> Result<Vec<u8>>,
+    ) -> Result<Vec<Vec<Span>>>;
 }
 
 // ---------------------------------------------------------------------------
@@ -648,12 +716,19 @@ macro_rules! listed_enumerations {
 pub trait Packages: Send + Sync {
     /// Launches the kernel registered at the most specific path that covers `key` over
     /// `arguments`, the tensors lent to the kernel for the call alone, and returns the path the
-    /// kernel is registered at.
+    /// kernel is registered at. `extents` states what the call writes of its written tensors
+    /// when it writes part of them ([`Args::extents`]), which a comparison of the call keeps and
+    /// compares alone.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] when no kernel covers `key`, or the kernel's refusal.
-    fn launch(&self, key: &str, arguments: &[Argument<'_>]) -> Result<String>;
+    fn launch(
+        &self,
+        key: &str,
+        arguments: &[Argument<'_>],
+        extents: Option<&dyn Extents>,
+    ) -> Result<String>;
 }
 
 thread_local! {

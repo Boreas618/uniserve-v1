@@ -548,6 +548,7 @@ impl StepRunner {
             from: ops::operand(&from)?,
             pick: ops::operand(&pick)?,
             bytes: ops::operand(&state.bytes)?,
+            page: state.page,
         })?;
 
         // Behind the copies on the stream: every settled ring stands at its live block.

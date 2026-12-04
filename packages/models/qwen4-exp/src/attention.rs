@@ -691,10 +691,11 @@ impl Attention {
         // A field's page is one request's ring of one layer: `capacity` rows.
         let page_bytes =
             |view: &Tensor| (self.capacity * view.width() * view.dtype().size()) as i64;
+        let (key_page, position_page) = (page_bytes(ring_keys), page_bytes(ring_positions));
         let bytes = concat(
             &[
-                &into.full(&[1], DType::I64, page_bytes(ring_keys))?,
-                &into.full(&[1], DType::I64, page_bytes(ring_positions))?,
+                &into.full(&[1], DType::I64, key_page)?,
+                &into.full(&[1], DType::I64, position_page)?,
             ],
             0,
         )?;
@@ -708,6 +709,7 @@ impl Attention {
             from: &from,
             pick: &pick,
             bytes: &bytes,
+            page: key_page.max(position_page) as u64,
         })?;
         drop(arena);
 

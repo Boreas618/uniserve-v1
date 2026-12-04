@@ -97,7 +97,12 @@ pub fn record<T>(
 struct MetaPackages;
 
 impl ops::Packages for MetaPackages {
-    fn launch(&self, key: &str, _arguments: &[ops::Argument<'_>]) -> ops::Result<String> {
+    fn launch(
+        &self,
+        key: &str,
+        _arguments: &[ops::Argument<'_>],
+        _extents: Option<&dyn ops::Extents>,
+    ) -> ops::Result<String> {
         Ok(key.split('/').next().unwrap_or(key).to_owned())
     }
 }

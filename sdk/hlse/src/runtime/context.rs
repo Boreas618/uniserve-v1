@@ -794,6 +794,11 @@ pub struct CopyPagesArgs<'a> {
     pub pick: &'a Tensor,
     /// `[fields]` I64: the bytes of one page of each field.
     pub bytes: &'a Tensor,
+    /// The bytes of the largest page of any field: no entry of `bytes` exceeds it, so a call
+    /// writes at most `fields · rows · page` bytes of the arena, which its shapes and this value
+    /// state before any column is read (the per-operator comparison of an update carves that
+    /// much, and refuses a call whose page sizes exceed it).
+    pub page: u64,
 }
 
 impl crate::kernel::Op for CopyPages {
@@ -809,17 +814,19 @@ impl crate::kernel::Op for CopyPages {
             Arg::Read(arguments.from),
             Arg::Read(arguments.pick),
             Arg::Read(arguments.bytes),
+            Arg::Integer(i128::from(arguments.page)),
         ]
     }
 
     fn from_arguments<'a>(arguments: Vec<crate::kernel::Arg<'a>>) -> Result<CopyPagesArgs<'a>> {
-        let [arena, into, from, pick, bytes] = crate::kernel::listed(Self::NAME, arguments)?;
+        let [arena, into, from, pick, bytes, page] = crate::kernel::listed(Self::NAME, arguments)?;
         Ok(CopyPagesArgs {
             arena: arena.write()?,
             into: into.read()?,
             from: from.read()?,
             pick: pick.read()?,
             bytes: bytes.read()?,
+            page: page.integer()?,
         })
     }
 }

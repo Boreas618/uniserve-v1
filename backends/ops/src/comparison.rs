@@ -35,12 +35,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use platform::{DevicePtr, Lease, PinnedBuffer, Stream};
 use tensor::DType;
 
-use crate::Operand;
 use crate::allocator::ALIGNMENT;
 pub(crate) use crate::kernel::DIFFERENCES_AREA;
 pub use crate::kernel::shadow_bytes as bytes;
 use crate::kernel::{DIFFERENCE_BYTES, PENDING_PAIRS, Packages, whole_bytes};
 use crate::{Error, Result, context};
+use crate::{Extents, Operand, Span};
 
 /// What a diagnostic forward compared: its compared calls, the largest difference among them,
 /// and the function whose call differed most (`NaN` and that function when a call's output was
@@ -179,10 +179,9 @@ pub struct Comparison {
     region: Lease,
     /// The first byte of the region not carved for the call in progress.
     cursor: u64,
-    /// Each tensor the call in progress writes, the shadow output the candidate writes in its
-    /// place, and whether the tensor is part of the call's result (not scratch it may clobber),
-    /// in the call's order.
-    outputs: Vec<(Operand, Operand, bool)>,
+    /// Each tensor the call in progress writes, as it was lent to the candidate, in the call's
+    /// order.
+    outputs: Vec<Shadow>,
     /// The page-locked copy of the pending differences, [`DIFFERENCE_BYTES`] a pair; grown to
     /// the most pairs read at once so far.
     host: Option<Arc<PinnedBuffer>>,
@@ -277,20 +276,31 @@ impl Comparison {
         self.tally.compares(key)
     }
 
-    /// The shadow outputs of `written`, the tensors one call of a compared function writes, each
-    /// holding its tensor's bytes once `stream` reaches the copies, so a tensor the call updates
-    /// in place is read alike by both sides: what the candidate writes instead. `results` states,
-    /// for each, whether it is part of the call's result: a tensor the call may overwrite as
-    /// scratch is shadowed alike, so the reference reads it as the call found it, and compared as
-    /// none.
+    /// What the candidate of a call of a compared function writes in place of `written`, the
+    /// tensors the call writes, each holding its tensor's bytes once `stream` reaches the copies,
+    /// so a tensor the call updates in place is read alike by both sides.
+    ///
+    /// A tensor the call writes whole is lent as a shadow output carved from the region, which
+    /// the candidate writes instead of it. A tensor the call writes part of, the `spans` of
+    /// [`Extents::spans`] given for it, is lent as itself: its spans are kept in an area of the
+    /// region before the candidate writes them in place, and [`Comparison::candidate`] gathers
+    /// what the candidate wrote there into a second area and writes the kept spans back, so the
+    /// reference finds the tensor as the call found it. Only the spans are copied and compared,
+    /// whatever the tensor's size.
+    ///
+    /// `results` states, for each tensor, whether it is part of the call's result: a tensor the
+    /// call may overwrite as scratch is shadowed alike, so the reference reads it as the call
+    /// found it, and compared as none.
     ///
     /// # Errors
     ///
     /// [`Error::Shadow`] when the region cannot hold the outputs, a tensor of elements of no
-    /// whole-byte size, or a copy the driver refuses.
+    /// whole-byte size, spans outside their tensor's memory or of no whole elements, or a copy
+    /// the driver refuses.
     pub fn lend(
         &mut self,
         written: &[Operand],
+        spans: &[Option<Vec<Span>>],
         results: &[bool],
         stream: &Stream,
     ) -> Result<Vec<Operand>> {
@@ -300,11 +310,33 @@ impl Comparison {
 
         let mut copies = Vec::with_capacity(written.len());
         for (index, real) in written.iter().enumerate() {
-            let (start, bytes) = self.carve(real)?;
-            let shadow = self.region.slice(start, bytes)?;
-            copies.push((shadow.clone(), real.clone(), bytes));
             let result = results.get(index).copied().unwrap_or(true);
-            self.outputs.push((real.clone(), real.at(&shadow)?, result));
+            let shadow = match spans.get(index).cloned().flatten() {
+                None => {
+                    let (start, bytes) = self.carve(whole_bytes(real)?)?;
+                    let shadow = self.region.slice(start, bytes)?;
+                    copies.push((shadow.clone(), real.clone(), bytes));
+                    Shadow {
+                        real: real.clone(),
+                        output: real.at(&shadow)?,
+                        result,
+                        parts: None,
+                    }
+                }
+                Some(spans) => {
+                    let parts = self.parts(real, spans)?;
+                    // The spans as the tensor holds them before the call, behind every launch
+                    // before on `stream`.
+                    part_copies(real, &parts.spans, &parts.kept, true, stream)?;
+                    Shadow {
+                        real: real.clone(),
+                        output: real.clone(),
+                        result,
+                        parts: Some(parts),
+                    }
+                }
+            };
+            self.outputs.push(shadow);
         }
         // Each copy's leases return behind a point on the stream once it is dropped here: a
         // diagnostic forward copies a handful of outputs a call.
@@ -316,7 +348,7 @@ impl Comparison {
         Ok(self
             .outputs
             .iter()
-            .map(|(_, output, _)| output.clone())
+            .map(|shadow| shadow.output.clone())
             .collect())
     }
 
@@ -325,11 +357,14 @@ impl Comparison {
     /// a kernel that binds a tensor of its own to a handle rather than writing the shadow output
     /// lent there (a kernel of the base computes its outputs as new tensors) has that tensor's
     /// bytes copied into the shadow output, so the comparison reads what the candidate computed.
+    /// The spans of a tensor the call writes part of are gathered from where the candidate wrote
+    /// them, and the spans kept before the call are written back in their place.
     ///
     /// # Errors
     ///
-    /// A copy the driver refuses. Mismatched tensor count, layout, size, or dtype are recorded as
-    /// a deferred refusal surfaced by [`Comparison::finish`].
+    /// A copy the driver refuses. Mismatched tensor count, layout, size, or dtype, and a tensor
+    /// written in part that the candidate did not write in place, are recorded as a deferred
+    /// refusal surfaced by [`Comparison::finish`].
     pub fn candidate(&mut self, written: &[Operand], stream: &Stream) -> Result<()> {
         // A call whose lend did not complete lent the candidate nothing, and its failure is the
         // refusal (`Comparison::refuse`).
@@ -346,7 +381,23 @@ impl Comparison {
             self.tally.record_refusal(refused(reason));
             return Ok(());
         }
-        for (left, (_, output, _)) in written.iter().zip(&self.outputs) {
+        for (left, shadow) in written.iter().zip(&self.outputs) {
+            if let Some(parts) = &shadow.parts {
+                if left.ptr() != shadow.real.ptr() {
+                    let reason = "the candidate of a call that writes part of a tensor bound a \
+                         tensor of its own in its place"
+                        .to_owned();
+                    tracing::warn!(%reason, "a diagnostic forward's candidate output mismatched; deferring refusal");
+                    self.tally.record_refusal(refused(reason));
+                    return Ok(());
+                }
+                // What the candidate wrote, and then the tensor as the call found it, in stream
+                // order: the gather reads the spans before the second batch writes them.
+                part_copies(left, &parts.spans, &parts.candidate, true, stream)?;
+                part_copies(left, &parts.spans, &parts.kept, false, stream)?;
+                continue;
+            }
+            let output = &shadow.output;
             if left.ptr() == output.ptr() {
                 continue;
             }
@@ -386,10 +437,9 @@ impl Comparison {
         )));
     }
 
-    /// Where in the region a shadow output of `real` lies, from an [`ALIGNMENT`] boundary, and its
+    /// Where in the region an area of `bytes` lies, from an [`ALIGNMENT`] boundary, and its
     /// bytes.
-    fn carve(&mut self, real: &Operand) -> Result<(u64, u64)> {
-        let bytes = whole_bytes(real)?;
+    fn carve(&mut self, bytes: u64) -> Result<(u64, u64)> {
         let start = self.cursor.next_multiple_of(ALIGNMENT);
         let end = start.saturating_add(bytes);
         if end > self.capacity() {
@@ -400,6 +450,41 @@ impl Comparison {
         }
         self.cursor = end;
         Ok((start, bytes))
+    }
+
+    /// The two areas of the region the `spans` of `real` are kept and gathered in, each the
+    /// spans' elements one after another, of `real`'s element type.
+    fn parts(&mut self, real: &Operand, spans: Vec<Span>) -> Result<Parts> {
+        let width = crate::abi::bytes(real.dtype).ok_or_else(|| {
+            Error::Shape(format!(
+                "{} elements have no whole-byte size; a comparison cannot gather them",
+                crate::abi::name(real.dtype)
+            ))
+        })?;
+        let bytes = spans.iter().map(|span| span.bytes).sum::<u64>();
+        if spans
+            .iter()
+            .any(|span| span.at % width != 0 || span.bytes % width != 0)
+        {
+            return Err(refused(format!(
+                "a call states spans of no whole {} elements",
+                crate::abi::name(real.dtype)
+            )));
+        }
+        let mut area = || -> Result<Operand> {
+            let (start, bytes) = self.carve(bytes)?;
+            Operand::leased(
+                &self.region.slice(start, bytes)?,
+                real.dtype,
+                &[bytes / width],
+            )
+        };
+        let (kept, candidate) = (area()?, area()?);
+        Ok(Parts {
+            spans,
+            kept,
+            candidate,
+        })
     }
 
     /// The pairs of the call in progress, each a tensor the reference left in place of a lent
@@ -423,6 +508,13 @@ impl Comparison {
             self.tally.exit_call();
             self.tally.record_refusal(refused(reason));
             return Ok(None);
+        }
+        // The spans of a tensor written in part as the reference wrote them, into the area that
+        // held them before the call, which the candidate's restore no longer needs.
+        for (reference, shadow) in written.iter().zip(&self.outputs) {
+            if let Some(parts) = shadow.parts.as_ref().filter(|_| shadow.result) {
+                part_copies(reference, &parts.spans, &parts.kept, true, stream)?;
+            }
         }
         let pairs = result_pairs(written, &self.outputs);
 
@@ -696,16 +788,95 @@ pub fn compare(
 
 /// The pairs a compared call is measured by: each tensor of `written`, what the reference wrote,
 /// with the shadow output the candidate wrote in its place, for every tensor of the call's result
-/// among `lent` (`Comparison::lend`). A tensor the call may overwrite as scratch (an input it
-/// consumes) is no part of its result: two correct kernels may leave it differently, so it is
-/// not compared.
-fn result_pairs(written: &[Operand], lent: &[(Operand, Operand, bool)]) -> Vec<(Operand, Operand)> {
+/// among `lent` (`Comparison::lend`); for a tensor the call writes part of, the spans the
+/// reference wrote with those the candidate wrote, each gathered into an area of their own. A
+/// tensor the call may overwrite as scratch (an input it consumes) is no part of its result: two
+/// correct kernels may leave it differently, so it is not compared.
+fn result_pairs(written: &[Operand], lent: &[Shadow]) -> Vec<(Operand, Operand)> {
     written
         .iter()
         .zip(lent)
-        .filter(|(_, (_, _, result))| *result)
-        .map(|(real, (_, output, _))| (real.clone(), output.clone()))
+        .filter(|(_, shadow)| shadow.result)
+        .map(|(real, shadow)| match &shadow.parts {
+            Some(parts) => (parts.kept.clone(), parts.candidate.clone()),
+            None => (real.clone(), shadow.output.clone()),
+        })
         .collect()
+}
+
+/// One tensor a compared call writes, as [`Comparison::lend`] lent it to the candidate.
+struct Shadow {
+    /// The tensor the call writes.
+    real: Operand,
+    /// What the candidate writes in its place: a shadow output carved from the region for a
+    /// tensor the call writes whole, the tensor itself for one it writes part of.
+    output: Operand,
+    /// Whether the tensor is part of the call's result, not scratch the call may clobber.
+    result: bool,
+    /// The parts of a tensor the call writes part of.
+    parts: Option<Parts>,
+}
+
+/// The spans of a tensor a compared call writes part of, and the two areas of the comparison's
+/// region they are gathered into, each `[elements]` of the tensor's element type.
+struct Parts {
+    spans: Vec<Span>,
+    /// The spans as the tensor held them before the call, and, once the reference ran, as the
+    /// reference wrote them.
+    kept: Operand,
+    /// The spans as the candidate wrote them.
+    candidate: Operand,
+}
+
+/// The copies between the `spans` of `tensor` and `packed`, which holds them one after another,
+/// submitted on `stream` as one batch: into `packed` when `gather`, back into `tensor` otherwise.
+/// The spans of one tensor are disjoint, so no copy of the batch writes what another reads.
+fn part_copies(
+    tensor: &Operand,
+    spans: &[Span],
+    packed: &Operand,
+    gather: bool,
+    stream: &Stream,
+) -> Result<()> {
+    let (address, at) = (tensor.ptr().address(), packed.ptr().address());
+    let lease = tensor.lease().ok_or(Error::Unleased { address })?;
+    let area = packed.lease().ok_or(Error::Unleased { address: at })?;
+    let mut copies = platform::CopyBatch::new();
+    let mut offset = 0;
+    for part in spans {
+        let held = lease.narrow(address + part.at, part.bytes)?;
+        let kept = area.narrow(at + offset, part.bytes)?;
+        offset += part.bytes;
+        match gather {
+            true => copies.push(kept, held)?,
+            false => copies.push(held, kept)?,
+        }
+    }
+    drop(copies.submit(stream)?);
+    Ok(())
+}
+
+/// The spans a call writes of each of its written tensors, from the values of its arguments
+/// ([`Extents::spans`]), each operand read to the host behind the launches before on `stream`.
+/// A diagnostic forward reads them before the call's candidate runs, so both sides are compared
+/// on the spans the call's arguments name.
+///
+/// # Errors
+///
+/// An operand that is not row-major or not leased, a copy the driver refuses, or what the
+/// arguments' spans refuse.
+pub fn spans(extents: &dyn Extents, stream: &Stream) -> Result<Vec<Vec<Span>>> {
+    extents.spans(&mut |operand: &Operand| {
+        if !operand.is_row_major() {
+            return Err(Error::Shape(
+                "an argument a call's spans are read from is not row-major".to_owned(),
+            ));
+        }
+        let bytes = operand.byte_len()?;
+        let mut host = vec![0_u8; bytes as usize];
+        platform::copy_to_host(&mut host, &span(operand, bytes)?, stream)?;
+        Ok(host)
+    })
 }
 
 /// Profiles `difference` (and its inner `fill`) under a meta context for every `(dtype, rank)`
@@ -850,15 +1021,24 @@ mod tests {
     /// takes nothing.
     #[test]
     fn a_calls_outputs_take_each_tensor_from_an_alignment_boundary() {
-        let output = Operand::meta(DevicePtr::from_address(0x1000), DType::BF16, &[3, 50]);
-        let state = Operand::meta(DevicePtr::from_address(0x8000), DType::I32, &[129]);
-
-        assert_eq!(bytes([&output]), DIFFERENCES_AREA + 300);
+        // A BF16 [3, 50] output of 300 bytes and an I32 [129] state of 516.
+        assert_eq!(bytes([(300, None)]), DIFFERENCES_AREA + 300);
         assert_eq!(
-            bytes([&output, &state]),
+            bytes([(300, None), (129 * 4, None)]),
             DIFFERENCES_AREA + 300_u64.next_multiple_of(ALIGNMENT) + 129 * 4
         );
         assert_eq!(bytes(std::iter::empty()), 0);
+
+        // A tensor the call writes part of takes its bound twice, the kept parts and the
+        // candidate's, each from an alignment boundary, and never more than its bytes.
+        assert_eq!(
+            bytes([(129 * 4, Some(100)), (300, None)]),
+            DIFFERENCES_AREA + 100_u64.next_multiple_of(ALIGNMENT) * 2 + 300
+        );
+        assert_eq!(
+            bytes([(129 * 4, Some(1 << 20))]),
+            DIFFERENCES_AREA + (129_u64 * 4).next_multiple_of(ALIGNMENT) + 129 * 4
+        );
     }
 
     /// A call's clobbered input, shadowed for the candidate as every written tensor is, is left
@@ -868,10 +1048,16 @@ mod tests {
         let at =
             |address: u64| Operand::meta(DevicePtr::from_address(address), DType::BF16, &[4, 8]);
         let (x, residual, out) = (at(0x1000), at(0x2000), at(0x3000));
+        let shadow = |real: &Operand, output, result| super::Shadow {
+            real: real.clone(),
+            output: at(output),
+            result,
+            parts: None,
+        };
         let lent = [
-            (x.clone(), at(0x10_000), false),
-            (residual.clone(), at(0x11_000), true),
-            (out.clone(), at(0x12_000), true),
+            shadow(&x, 0x10_000, false),
+            shadow(&residual, 0x11_000, true),
+            shadow(&out, 0x12_000, true),
         ];
 
         let pairs = super::result_pairs(&[x, residual.clone(), out.clone()], &lent);

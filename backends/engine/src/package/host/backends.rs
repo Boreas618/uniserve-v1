@@ -18,15 +18,12 @@ use registry::{
 use service::lock;
 use tensor::DType;
 
-use super::{Record, TensorHost, dtype, record_field};
 use super::launch::axis_of;
+use super::{Record, TensorHost, dtype, record_field};
 
 /// Looks up the receiver access right for `method` on `I`, falling back to `default` for
 /// out-of-range method ids (which [`InterfaceBackend::call`] rejects as unknown).
-pub(super) fn interface_access<I: Interface + ?Sized>(
-    method: u32,
-    default: Access,
-) -> Access {
+pub(super) fn interface_access<I: Interface + ?Sized>(method: u32, default: Access) -> Access {
     I::ACCESS.get(method as usize).copied().unwrap_or(default)
 }
 
@@ -629,8 +626,22 @@ impl OperatorBackend for TensorOperators {
         ops::begin_call(key).map_err(|error| error.to_string())
     }
 
-    fn end_call(&mut self, _key: &str, path: &str) -> Result<(), String> {
-        ops::end_call(path, ops::PACKAGE).map_err(|error| error.to_string())
+    fn end_call(&mut self, _key: &str, path: &str, shadow: u64) -> Result<(), String> {
+        ops::end_call(path, ops::PACKAGE, shadow).map_err(|error| error.to_string())
+    }
+
+    fn records(&mut self) -> bool {
+        ops::recording()
+    }
+
+    fn shadow_bytes(
+        &mut self,
+        handles: &Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+        written: &[u32],
+    ) -> u64 {
+        lock(&self.0).shadow_bytes(handles, (key, arguments), written)
     }
 
     fn compares(&mut self, key: &str) -> bool {
@@ -640,9 +651,10 @@ impl OperatorBackend for TensorOperators {
     fn lend(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
+        call: (&str, &[Argument]),
         (written, clobbered): (&[u32], &[u32]),
     ) -> Result<(), String> {
-        lock(&self.0).lend_compare(handles, (written, clobbered))
+        lock(&self.0).lend_module(handles, call, (written, clobbered))
     }
 
     fn restore(

@@ -33,7 +33,9 @@ mod interface;
 #[cfg(test)]
 mod tests;
 
-pub use interface::{Args, Argument, Entered, Listed, Op, Operand, PACKAGE, Packages, enter};
+pub use interface::{
+    Args, Argument, Entered, Extents, Listed, Op, Operand, PACKAGE, Packages, Span, elements, enter,
+};
 pub(crate) use interface::{current_packages, join};
 
 use std::borrow::Cow;
@@ -1460,22 +1462,51 @@ pub(crate) fn whole_bytes(real: &Operand) -> Result<u64> {
     Ok(real.numel() * width)
 }
 
-/// The bytes a comparison's region takes for one call that writes `written`: the differences area
-/// its pending differences take ([`PENDING_PAIRS`]), then the shadow outputs of the tensors,
-/// each from an [`crate::base::ALIGNMENT`] boundary: what a profile run records of every call, which sizes
-/// the region. A tensor of elements of no whole-byte size is never lent and takes none.
-pub fn shadow_bytes<'o>(written: impl IntoIterator<Item = &'o Operand>) -> u64 {
-    let (end, pairs) = written
-        .into_iter()
-        .filter_map(|real| whole_bytes(real).ok())
-        .fold((0_u64, 0_u64), |(end, pairs), bytes| {
-            (
-                end.next_multiple_of(crate::base::ALIGNMENT) + bytes,
-                pairs + 1,
-            )
-        });
-    match pairs {
+/// The bytes a comparison's region takes for one call that writes `written`, each tensor's bytes
+/// and the bound of what the call writes of it: the differences area its pending differences
+/// take ([`PENDING_PAIRS`]), then the shadow outputs of the tensors, each from an
+/// [`crate::base::ALIGNMENT`] boundary: what a profile run records of every call, which sizes the
+/// region. A tensor the call writes whole (no bound) takes its bytes once, the shadow output its
+/// candidate writes; a tensor the call writes part of, at most the bytes its bound states
+/// ([`crate::Extents::bounds`]), takes that bound twice, the parts it kept before the call (and
+/// the reference's after it) and the candidate's ([`crate::Comparison::lend`]). A tensor of
+/// elements of no whole-byte size is never lent, and its caller states none.
+pub fn shadow_bytes(written: impl IntoIterator<Item = (u64, Option<u64>)>) -> u64 {
+    let areas = written.into_iter().flat_map(|(whole, bound)| match bound {
+        None => [Some(whole), None],
+        Some(bound) => [Some(whole.min(bound)); 2],
+    });
+    let areas = areas.flatten();
+    let (end, areas) = areas.fold((0_u64, 0_u64), |(end, areas), bytes| {
+        (
+            end.next_multiple_of(crate::base::ALIGNMENT) + bytes,
+            areas + 1,
+        )
+    });
+    match areas {
         0 => 0,
         _ => DIFFERENCES_AREA + end,
+    }
+}
+
+/// How a call a package's module makes itself of an operator the base knows the arguments of
+/// states what it writes of its tensors, for the operator at `key`: the call's [`Extents`] made
+/// from its arguments as the operator's kernel takes them ([`Args::list`](crate::Args::list)),
+/// for an operator whose call writes part of its tensors (`copy_pages`, and the shared layers'
+/// `index_put`); `None` for every other, whose call may write every element of each. The made
+/// extents fail for a call of other arguments than the operator's.
+pub type ModuleExtents = fn(&[Argument<'_>]) -> Result<Box<dyn Extents>>;
+
+/// The [`ModuleExtents`] of the operator at `key`.
+#[must_use]
+pub fn module_extents(key: &str) -> Option<ModuleExtents> {
+    match key.split('/').next() {
+        Some(crate::rows::CopyPages::NAME) => Some(|arguments| {
+            crate::rows::PagesArgs::listed(arguments).map(|args| Box::new(args) as Box<dyn Extents>)
+        }),
+        Some(crate::rows::INDEX_PUT) => Some(|arguments| {
+            crate::rows::PutArgs::listed(arguments).map(|args| Box::new(args) as Box<dyn Extents>)
+        }),
+        _ => None,
     }
 }
