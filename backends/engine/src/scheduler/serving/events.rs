@@ -25,6 +25,8 @@ impl Scheduler {
         if let Some(index) = self.group_index(batch.group) {
             let group = &mut self.groups[index];
             group.in_flight = group.in_flight.saturating_sub(1);
+            // The batch may be the stamp a detached owner's slot row waited for.
+            self.retire(index);
             self.submit_queued(index);
         }
         // A batch that completed may be the stamp a kept block's release waited for.

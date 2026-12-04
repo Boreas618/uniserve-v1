@@ -323,11 +323,17 @@ pub struct Scheduler {
     /// The runs of shared blocks maps named that wait for their keys' commits at the pool.
     pinning: Vec<Pinning>,
     /// The owners whose slot row is on its way back to the pool, each with the index of its home
-    /// group: a forgotten owner's, given back once the pool takes its `Detach` (which waits for
-    /// the stamps of the owner's last batches), and a moved request's old owner's, given back
-    /// once the pool takes the import it lent to. The group counts the owner held until then
-    /// ([`Scheduler::admit`] attaches no new owner to that row before).
+    /// group: a forgotten owner's, until the pool answers its `Detach` ([`Scheduler::retiring`]
+    /// then holds the row), and a moved request's old owner's, given back once the pool takes the
+    /// import it lent to. The group counts the owner held until then ([`Scheduler::admit`]
+    /// attaches no new owner to that row before).
     detaching: HashMap<OwnerId, usize>,
+    /// The slot rows of detached owners the pool still holds, each with the index of its home
+    /// group and the stamps, by group index, of the batches it waits for. The pool takes a
+    /// `Detach` at once and frees the owner's row once each group's `completed` word passed the
+    /// stamp the `Detach` carries: an `Attach` before then finds the row taken. The home group
+    /// counts the row held until each of those batches returned ([`Scheduler::retire`]).
+    retiring: Vec<(usize, Vec<(usize, u64)>)>,
     /// Each tail's clone the pool is copying, by the number of its `Clone`: the owner it fills,
     /// the class and position of the tail and its key. The copy's `Finish` names that number
     /// ([`Scheduler::copied`]).
@@ -810,6 +816,7 @@ impl Scheduler {
             kv_events,
             pinning: Vec::new(),
             detaching: HashMap::new(),
+            retiring: Vec::new(),
             cloning: HashMap::new(),
             listing: std::collections::VecDeque::new(),
             layout_regions: layout.regions.iter().map(|region| region.tier).collect(),
