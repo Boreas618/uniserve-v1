@@ -102,7 +102,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 shared_hazards.Mutation(
                     rel_path="core/src/buffer_pool/mod.rs",
                     old="""        self.orphan(queue.0, owner);
-        let found = match self.owners_remove(queue.0, owner) {""",
+        let ghost pre_rem_gh = self.ghost_held@;""",
                     new="""        self.orphan(queue.0, owner);
         let mut drop_tasks: Vec<(QueueId, RequestId)> = Vec::new();
         for (&task, list) in self.copies.iter() {
@@ -119,7 +119,7 @@ BUFFER_POOL_MODEL = shared_hazards.ModelSpec(
                 }
             }
         }
-        let found = match self.owners_remove(queue.0, owner) {""",
+        let ghost pre_rem_gh = self.ghost_held@;""",
                 ),
             ),
         ),
