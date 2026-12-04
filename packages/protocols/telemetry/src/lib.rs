@@ -1,5 +1,5 @@
-//! Prometheus text exposition (`/metrics` [`Handler`](evoserve::handler::Handler)) and
-//! OTLP/HTTP Protobuf push ([`Probe`](evoserve::probe::Probe)) packaged for `wasm32-unknown-unknown`.
+//! Prometheus text exposition (`/metrics` [`Handler`](hlse::handler::Handler)) and
+//! OTLP/HTTP Protobuf push ([`Probe`](hlse::probe::Probe)) packaged for `wasm32-unknown-unknown`.
 //!
 //! Encodes Prometheus 0.0.4 text and OTLP Protobuf wire messages in pure Rust without linking
 //! `reqwest`, `opentelemetry-proto`, or `axum` into the daemon.
@@ -7,15 +7,15 @@
 pub mod otlp;
 pub mod prometheus;
 
-use evoserve::handler::{Handler, Output, http};
-use evoserve::probe::{Function, Probe, Span};
-use evoserve::request::{Action, Request};
+use hlse::handler::{Handler, Output, http};
+use hlse::probe::{Function, Probe, Span};
+use hlse::request::{Action, Request};
 
 pub use otlp::{ExportCursor, OtlpConfig, encode_logs_request, encode_metrics_request};
 pub use prometheus::exposition;
 
 /// The observation store's rows this package reads, as the base lends them.
-pub use evoserve::observation::{Bucket, EventRow, Histogram, Instrument, StatRow};
+pub use hlse::observation::{Bucket, EventRow, Histogram, Instrument, StatRow};
 
 /// The `/metrics` Prometheus exposition handler.
 pub struct Prometheus;
@@ -56,14 +56,14 @@ fn not_served(req: &http::Request) -> http::Response {
 }
 
 impl Handler for Prometheus {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
         let resp = if req.method() != "GET" {
             not_served(&req)
         } else {
-            match evoserve::base::observation_stats(&[]) {
+            match hlse::base::observation_stats(&[]) {
                 Ok(raw) => self.handle_http_raw(&req, &raw),
                 Err(error) => http::Response::new(500)
                     .header("content-type", "text/plain; charset=utf-8")
@@ -73,10 +73,10 @@ impl Handler for Prometheus {
         Ok(Some((consumed, Request::reply(resp.to_http1_bytes()))))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> hlse::handler::Response {
         match request.action() {
-            Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
-            _ => evoserve::handler::Response::finished(Vec::new()),
+            Some(Action::Reply(bytes)) => hlse::handler::Response::finished(bytes.clone()),
+            _ => hlse::handler::Response::finished(Vec::new()),
         }
     }
 }
@@ -126,8 +126,8 @@ impl OtlpProbe {
                 continue;
             }
             if let Err(error) = self.post(path, body) {
-                evoserve::base::log(
-                    evoserve::abi::Level::Warn,
+                hlse::base::log(
+                    hlse::abi::Level::Warn,
                     &format!("telemetry.otlp: pushing {path}: {error}"),
                 );
                 return;
@@ -137,7 +137,7 @@ impl OtlpProbe {
     }
 
     /// Posts the OTLP message `body` at `path` and checks the collector accepted it.
-    fn post(&self, path: &str, body: Vec<u8>) -> evoserve::Result<()> {
+    fn post(&self, path: &str, body: Vec<u8>) -> hlse::Result<()> {
         let request = http::Request::new(
             "POST",
             path,
@@ -154,7 +154,7 @@ impl OtlpProbe {
         let response = http::call(&self.config.address, &request, self.config.timeout)?;
         match response.status() {
             200..=299 => Ok(()),
-            status => Err(evoserve::Error::new(format!(
+            status => Err(hlse::Error::new(format!(
                 "the collector answered {status}: {}",
                 String::from_utf8_lossy(response.bytes())
             ))),
@@ -168,10 +168,10 @@ impl Probe for OtlpProbe {
     }
 
     fn on_close(&mut self, span: &Span) {
-        let Some(points) = rows::<StatRow>(evoserve::base::observation_stats(&[]), "stats") else {
+        let Some(points) = rows::<StatRow>(hlse::base::observation_stats(&[]), "stats") else {
             return;
         };
-        let read = evoserve::base::observation_events(&[], self.cursor.after_event_id, 65_536);
+        let read = hlse::base::observation_events(&[], self.cursor.after_event_id, 65_536);
         let Some(events) = rows::<EventRow>(read, "events") else {
             return;
         };
@@ -183,12 +183,12 @@ impl Probe for OtlpProbe {
 /// lends them; a failed read or a decode error is logged and states no rows, so the push waits
 /// for the next pass.
 fn rows<T: serde::de::DeserializeOwned>(
-    read: evoserve::Result<Vec<u8>>,
+    read: hlse::Result<Vec<u8>>,
     what: &str,
 ) -> Option<Vec<T>> {
     let failed = |verb: &str, error: &dyn std::fmt::Display| {
-        evoserve::base::log(
-            evoserve::abi::Level::Warn,
+        hlse::base::log(
+            hlse::abi::Level::Warn,
             &format!("telemetry.otlp failed to {verb} observation {what}: {error}"),
         );
     };
@@ -209,14 +209,14 @@ fn rows<T: serde::de::DeserializeOwned>(
 
 /// Registers the Prometheus `/metrics` handler.
 pub fn register() {
-    evoserve::register::handler("/metrics", Prometheus);
+    hlse::register::handler("/metrics", Prometheus);
 }
 
 /// Registers the Prometheus `/metrics` handler and the push of the deployment's series and
 /// events to the OTLP collector `config` states (`telemetry.otlp`), from a deployment's `main`.
 pub fn register_with(config: OtlpConfig) {
     register();
-    evoserve::register::probe("telemetry.otlp", OtlpProbe::new(config));
+    hlse::register::probe("telemetry.otlp", OtlpProbe::new(config));
 }
 
 #[cfg(test)]
@@ -319,7 +319,7 @@ mod tests {
         let points = vec![StatRow {
             time: 1_000_000_000,
             end_ns: 2_000_000_000,
-            name: "evoserve_requests_total".to_owned(),
+            name: "hlse_requests_total".to_owned(),
             instrument: Instrument::Counter,
             labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
             value: 3.0,
@@ -338,8 +338,8 @@ mod tests {
         let metrics_pb = encode_metrics_request("sim", &points);
         assert!(
             metrics_pb
-                .windows(b"evoserve_requests_total".len())
-                .any(|w| w == b"evoserve_requests_total")
+                .windows(b"hlse_requests_total".len())
+                .any(|w| w == b"hlse_requests_total")
         );
         assert!(metrics_pb.windows(b"sim".len()).any(|w| w == b"sim"));
 
@@ -446,7 +446,7 @@ mod tests {
 
         let received: Arc<Mutex<Vec<(String, u16)>>> = Arc::default();
         let status = Arc::new(Mutex::new(503_u16));
-        let mut base = evoserve_testing::Base::default();
+        let mut base = hlse_testing::Base::default();
         let (log, answer) = (Arc::clone(&received), Arc::clone(&status));
         base.serve("collector:4318", move |written| {
             let (_, request) = http::parse_request(written).unwrap()?;

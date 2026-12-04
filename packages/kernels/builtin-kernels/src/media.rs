@@ -1,12 +1,12 @@
-//! The packing of a decoded clip into the bytes the base muxes (`evoserve::primitives`): a
+//! The packing of a decoded clip into the bytes the base muxes (`hlse::primitives`): a
 //! raster's frames into 8-bit RGB (`rgb_bytes`) and its two audio channels into interleaved 16-bit
 //! PCM (`pcm_interleave`).
 
-use evoserve::compute::{self, Arg, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::primitives::{PcmInterleave, PcmInterleaveArgs, RGB_CHANNELS, RgbBytes, RgbBytesArgs};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, kernel_file, register};
+use hlse::compute::{self, Arg, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::primitives::{PcmInterleave, PcmInterleaveArgs, RGB_CHANNELS, RgbBytes, RgbBytesArgs};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, kernel_file, register};
 
 const RGB_BYTES: Source = Source::Triton {
     files: &[kernel_file!("rgb_bytes.py", "media/rgb/rgb_bytes.py")],

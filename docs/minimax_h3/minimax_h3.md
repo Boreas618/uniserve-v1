@@ -1,16 +1,16 @@
 # FastH3 and MiniMax-H3 guide
 
-EvoServe serves the MiniMax-H3 video-and-audio models: the base MiniMax-H3 checkpoint for text-to-video (`t2va`), keyframe-conditioned video (`fl2va`) and reference-conditioned video (`ref2va`), and FastH3, its fast variant: a distilled student of one of the base checkpoint's DiT partitions that serves that partition's tasks: the FastH3 DMD students serve `t2va` and `fl2va`, the FastH3 OmniRef students `ref2va`. FastVideo distilled the DMD students on text-to-video alone; their keyframe requests run the student network with the partition's keyframe conditioning. Every response is an H.264/AAC MP4 at 24 fps with stereo 32-kHz audio.
+HLSE serves the MiniMax-H3 video-and-audio models: the base MiniMax-H3 checkpoint for text-to-video (`t2va`), keyframe-conditioned video (`fl2va`) and reference-conditioned video (`ref2va`), and FastH3, its fast variant: a distilled student of one of the base checkpoint's DiT partitions that serves that partition's tasks: the FastH3 DMD students serve `t2va` and `fl2va`, the FastH3 OmniRef students `ref2va`. FastVideo distilled the DMD students on text-to-video alone; their keyframe requests run the student network with the partition's keyframe conditioning. Every response is an H.264/AAC MP4 at 24 fps with stereo 32-kHz audio.
 
 ## Requirements
 
 - Linux, CUDA 13, Python 3.12, a stable Rust toolchain, and NVIDIA Hopper or Blackwell GPUs. Four local GPUs are the standard setup. FastH3 is validated on H200, GB200 and RTX PRO 6000 Blackwell Server Edition; the base checkpoint and OmniRef on four GB200. OmniRef's 128-row sparse-attention tiles have kernels on data-center Blackwell (SM100), Hopper (SM90) and SM120 GPUs, and the server refuses OmniRef on any other GPU at startup.
-- The media component, `evoserve-media`, on every host of the deployment: the engines encode and mux every response's video and audio in it, and probe and decode condition audio and reference videos there (condition images are read in the engine's own process). It is a separate, optional component under the GPL-3.0-or-later, which links the FFmpeg 8.1.2 and libx264 its build compiles from source; without it, a video deployment's start is refused with an error naming it ([Media component](../configuration.md#media-component)).
+- The media component, `hlse-media`, on every host of the deployment: the engines encode and mux every response's video and audio in it, and probe and decode condition audio and reference videos there (condition images are read in the engine's own process). It is a separate, optional component under the GPL-3.0-or-later, which links the FFmpeg 8.1.2 and libx264 its build compiles from source; without it, a video deployment's start is refused with an error naming it ([Media component](../configuration.md#media-component)).
 - Shared memory and page-locked host storage for the deployment's processes: no locked-memory limit (`ulimit -l unlimited`), and in a container a shared-memory size that holds them, such as Docker's `--shm-size=4g --ulimit memlock=-1` for a four-GPU deployment.
 
 ## Install
 
-With uv and rustup installed from the host's packages or their releases, run from the EvoServe repository root:
+With uv and rustup installed from the host's packages or their releases, run from the HLSE repository root:
 
 ```bash
 apt-get update
@@ -20,7 +20,7 @@ rustup toolchain install
 uv sync --locked --python /usr/bin/python3.12 --extra media
 ```
 
-`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv sync --extra media` installs `evoserve` and the media component (`backends/media/package`, whose build compiles FFmpeg and libx264 from their pinned sources and needs `nasm` on x86-64) into the repository's environment, where `evoserve` finds `evoserve-media` beside itself; on a host with another installation of `evoserve`, install the component into the same environment (`uv pip install ./backends/media/package`) or name it with `EVOSERVE_MEDIA_BIN`. `uv run evoserve serve PACKAGE` from the repository root builds the `evoserve` executable the first time and serves the package. Every kernel an engine's profile runs name compiles through the compile cache while the engine prepares, before its first serving step, for the host's GPU model, unless a root of the cache already holds it (`compile_config`, [Configuration](../configuration.md#compile_config)): the compile environment of the repository, which the engine's start creates with uv, locks its compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../backends/compile/python/README.md)), and the CUDA toolkit is the one NVIDIA's packages register with pkg-config.
+`rustup toolchain install` installs the Rust release `rust-toolchain.toml` pins. `uv sync --extra media` installs `hlse` and the media component (`backends/media/package`, whose build compiles FFmpeg and libx264 from their pinned sources and needs `nasm` on x86-64) into the repository's environment, where `hlse` finds `hlse-media` beside itself; on a host with another installation of `hlse`, install the component into the same environment (`uv pip install ./backends/media/package`) or name it with `HLSE_MEDIA_BIN`. `uv run hlse serve PACKAGE` from the repository root builds the `hlse` executable the first time and serves the package. Every kernel an engine's profile runs name compiles through the compile cache while the engine prepares, before its first serving step, for the host's GPU model, unless a root of the cache already holds it (`compile_config`, [Configuration](../configuration.md#compile_config)): the compile environment of the repository, which the engine's start creates with uv, locks its compilers (Triton, the CuTe DSL, FlashInfer and FlashAttention-4, [its README](../../backends/compile/python/README.md)), and the CUDA toolkit is the one NVIDIA's packages register with pkg-config.
 
 ## Checkpoints
 
@@ -58,10 +58,10 @@ sed -i -e 's/^name = .*/name = "fasth3-vsa"/' \
 lora_dir = "fasth3-adapter/vsa-datafree"\
 max_running_requests = 2\
 admin_config = { host = "0.0.0.0", port = 8000 }' fasth3-vsa/Cargo.toml
-evoserve serve fasth3-vsa
+hlse serve fasth3-vsa
 ```
 
-The adapter is fused into the partition its contract names once, as each rank loads its weights: every element of an edited parameter is `(lora_B @ lora_A + diff) + base`, evaluated in FP32 and rounded once to the base tensor's element type, the container's own reconstruction with no `alpha` (a scale of one), and a parameter the adapter does not edit is read unchanged. The deployment then serves that student for every request, as its full export would: the contract's tasks from the partition it names, on the contract's schedule at the base schedulers' shifts, with the contract's attention. A request cannot select or drop the adapter; another adapter is another deployment, and running `evoserve serve` again with another `lora` or `lora_dir` starts a new epoch ([admin](../admin.md#updates)). An adapter is refused at startup when its directory holds no `adapter_model.safetensors` or no contract, when its metadata states another container or other tensor counts or another rank than it carries, when it edits a tensor the partition does not hold, with other extents, or assigns one it does, or when the checkpoint is a FastH3 export rather than the base release.
+The adapter is fused into the partition its contract names once, as each rank loads its weights: every element of an edited parameter is `(lora_B @ lora_A + diff) + base`, evaluated in FP32 and rounded once to the base tensor's element type, the container's own reconstruction with no `alpha` (a scale of one), and a parameter the adapter does not edit is read unchanged. The deployment then serves that student for every request, as its full export would: the contract's tasks from the partition it names, on the contract's schedule at the base schedulers' shifts, with the contract's attention. A request cannot select or drop the adapter; another adapter is another deployment, and running `hlse serve` again with another `lora` or `lora_dir` starts a new epoch ([admin](../admin.md#updates)). An adapter is refused at startup when its directory holds no `adapter_model.safetensors` or no contract, when its metadata states another container or other tensor counts or another rank than it carries, when it edits a tensor the partition does not hold, with other extents, or assigns one it does, or when the checkpoint is a FastH3 export rather than the base release.
 
 A server names its checkpoint by Hugging Face repository, `<owner>/<name>[@<revision>][/<folder>]` (a revision pins a branch, tag or commit; the default branch otherwise), and reads it from the standard Hugging Face cache, downloading the files its pipeline index declares that the cache lacks; an OmniRef export's server resolves the base revision its contract pins the same way. A host without network access fills the cache beforehand and sets `HF_HUB_OFFLINE`:
 
@@ -79,7 +79,7 @@ hf download MiniMaxAI/MiniMax-H3 --revision <base_model_revision> \
 
 ## Start the server
 
-A server serves a deployment package ([Configuration](../configuration.md#package)): a crate whose `Cargo.toml` names the deployment, depends on the packages it is composed of and states the checkpoint, the server's options and the layout in `[package.metadata.evoserve]`. Every MiniMax-H3 deployment is composed of the interface crate `sdk/evoserve` and the model package `packages/models/minimax-h3`, whose module serves the whole pipeline ([The MiniMax-H3 package](#the-minimax-h3-package)). The crates of `configs/minimax_h3` state both dependencies by their paths in the repository, a checkpoint and a layout each; a deployment copies one into a directory of its own, gives it the deployment's name, states its dependencies' paths from there and adds its options beside the checkpoint. FastH3 text-to-video and keyframe requests:
+A server serves a deployment package ([Configuration](../configuration.md#package)): a crate whose `Cargo.toml` names the deployment, depends on the packages it is composed of and states the checkpoint, the server's options and the layout in `[package.metadata.hlse]`. Every MiniMax-H3 deployment is composed of the interface crate `sdk/hlse` and the model package `packages/models/minimax-h3`, whose module serves the whole pipeline ([The MiniMax-H3 package](#the-minimax-h3-package)). The crates of `configs/minimax_h3` state both dependencies by their paths in the repository, a checkpoint and a layout each; a deployment copies one into a directory of its own, gives it the deployment's name, states its dependencies' paths from there and adds its options beside the checkpoint. FastH3 text-to-video and keyframe requests:
 
 ```bash
 cp -r configs/minimax_h3/ulysses4 fasth3
@@ -87,13 +87,13 @@ sed -i -e 's/^name = .*/name = "fasth3"/' -e "s|\.\./\.\./\.\./|$PWD/|" -e '/^se
 max_running_requests = 2\
 max_model_len = 2048\
 admin_config = { host = "0.0.0.0", port = 8000 }' fasth3/Cargo.toml
-evoserve serve fasth3
+hlse serve fasth3
 ```
 
 Base text-to-video and keyframe requests, with the `ulysses4` layout:
 
 ```toml
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "MiniMaxAI/MiniMax-H3"
 served_model_name = "MiniMax-H3"
 max_model_len = 2048
@@ -104,7 +104,7 @@ video_config = { max_seconds = 8, text_capacities = [2048] }
 Reference requests, with the base reference denoiser or an OmniRef export, and the `ulysses4-reference` layout:
 
 ```toml
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "MiniMaxAI/MiniMax-H3"
 served_model_name = "MiniMax-H3"
 max_model_len = 8192
@@ -114,7 +114,7 @@ media_config = { directory = "/srv/media" }
 ```
 
 ```toml
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "FastVideo/FastVideo-FastH3-Omni-8-Step-V1"
 served_model_name = "MiniMax-H3-OmniRef"
 max_model_len = 8192
@@ -123,7 +123,7 @@ video_config = { max_seconds = 5, text_capacities = [8192], max_condition_rows =
 media_config = { directory = "/srv/media" }
 ```
 
-A package's `[[package.metadata.evoserve.worker_groups]]` tables place each block on devices ([Configuration](../configuration.md#deployment-layout)). These four-GPU packages run four-way Ulysses denoising, TP4 text encoding and one video and audio decoding unit per rank in a `model` worker. A group states the blocks MiniMax-H3 declares (`Model::blocks`): `text_encoder` (a tensor split), a denoiser named after each network the checkpoint presents (`transformer`, and `transformer_ref` for a release that holds the reference network; Ulysses, all-gather, tensor and pipeline splits), of which a deployment places one, whose ranks also encode the request's visual and audio conditions, and `video_decoder` and `audio_decoder`, which deal units over their ranks (`distribution = "temporal_units"`); startup refuses any other block and any split a block does not admit. The media blocks run on the host inside the main process, which serves CUDA devices only, so a deployment places them on CUDA ranks; a rank on `cpu` is refused when the node is launched. The media reader runs on a GPU rank: its decoded pixels lie in that GPU's storage, which the condition encoders of the same host read there and those of another host read once the hosts' Storage Servers copied them to it ([Two hosts](#two-hosts)). Check a running server with:
+A package's `[[package.metadata.hlse.worker_groups]]` tables place each block on devices ([Configuration](../configuration.md#deployment-layout)). These four-GPU packages run four-way Ulysses denoising, TP4 text encoding and one video and audio decoding unit per rank in a `model` worker. A group states the blocks MiniMax-H3 declares (`Model::blocks`): `text_encoder` (a tensor split), a denoiser named after each network the checkpoint presents (`transformer`, and `transformer_ref` for a release that holds the reference network; Ulysses, all-gather, tensor and pipeline splits), of which a deployment places one, whose ranks also encode the request's visual and audio conditions, and `video_decoder` and `audio_decoder`, which deal units over their ranks (`distribution = "temporal_units"`); startup refuses any other block and any split a block does not admit. The media blocks run on the host inside the main process, which serves CUDA devices only, so a deployment places them on CUDA ranks; a rank on `cpu` is refused when the node is launched. The media reader runs on a GPU rank: its decoded pixels lie in that GPU's storage, which the condition encoders of the same host read there and those of another host read once the hosts' Storage Servers copied them to it ([Two hosts](#two-hosts)). Check a running server with:
 
 ```bash
 curl --fail-with-body http://127.0.0.1:8000/health
@@ -134,7 +134,7 @@ curl --fail-with-body http://127.0.0.1:8000/v1/capabilities | python -m json.too
 
 ### Deployments
 
-The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` that depends on `sdk/evoserve` and `packages/models/minimax-h3`, a `src/main.rs` that registers the package (`minimax_h3::register()`), and a `[package.metadata.evoserve]` that states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.evoserve.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `host-1/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
+The layouts are the crates of `configs/minimax_h3/`, each a `Cargo.toml` that depends on `sdk/hlse` and `packages/models/minimax-h3`, a `src/main.rs` that registers the package (`minimax_h3::register()`), and a `[package.metadata.hlse]` that states the checkpoint it serves (FastH3, or the OmniRef export for the `reference` layouts) and its layout in the TOML format [Configuration](../configuration.md#deployment-layout) describes: each `[[package.metadata.hlse.worker_groups]]` group lists its ranks, such as `cuda:0-3` or `host-1/cuda:0-3`, and the blocks placed on them, and `copies` copies a group over equal blocks of its ranks. Each package places the condition encoders and the media reader that keyframe and reference requests use; the `fasth3-` packages split each GPU's storage between workers by FastH3's sizes.
 
 | Package | GPUs | Denoiser | Text encoder |
 | --- | --- | --- | --- |
@@ -178,7 +178,7 @@ A deployment of several ranks needs NCCL 2.30.4 or later on the loader's default
 
 ### Two hosts
 
-The two-host packages list their hosts in `hosts`, the leader first, as the placeholders `host-0` and `host-1`, and place the second host's ranks as `host-1/cuda:0-3` (a rank entry without a host runs on the leader's). A deployment states its hosts' addresses (DNS names both hosts resolve, or IPs) in place of the placeholders, in `hosts` and in its ranks ([Nodes](../configuration.md#nodes)). Start `evoserve serve` with the same package on both hosts: the leader binds the join port (`admin_config.join`, 29700 unless stated) on every interface and logs `awaiting the deployment's other nodes`; the second host's daemon finds itself as the entry of `hosts` that resolves to its own address and joins the leader at the first entry and that port, and the leader starts its workers on the second host once its own start completes. A worker compiled from other sources than the leader is refused at registration, naming both builds:
+The two-host packages list their hosts in `hosts`, the leader first, as the placeholders `host-0` and `host-1`, and place the second host's ranks as `host-1/cuda:0-3` (a rank entry without a host runs on the leader's). A deployment states its hosts' addresses (DNS names both hosts resolve, or IPs) in place of the placeholders, in `hosts` and in its ranks ([Nodes](../configuration.md#nodes)). Start `hlse serve` with the same package on both hosts: the leader binds the join port (`admin_config.join`, 29700 unless stated) on every interface and logs `awaiting the deployment's other nodes`; the second host's daemon finds itself as the entry of `hosts` that resolves to its own address and joins the leader at the first entry and that port, and the leader starts its workers on the second host once its own start completes. A worker compiled from other sources than the leader is refused at registration, naming both builds:
 
 ```bash
 # on the leader, then on the second host, from the repository root of each: the deployment's crate
@@ -188,7 +188,7 @@ sed -i -e 's/^name = .*/name = "fasth3-two-host"/' -e "s|\.\./\.\./\.\./|$PWD/|"
   -e "s/\"host-0/\"$LEADER/g" -e "s/\"host-1/\"$SECOND/g" -e '/^served_model_name/a\
 max_running_requests = 2\
 admin_config = { host = "0.0.0.0", port = 8000 }' fasth3-two-host/Cargo.toml
-evoserve serve fasth3-two-host
+hlse serve fasth3-two-host
 ```
 
 A block whose ranks lie on both hosts forms its groups across the two main processes: every rank of the deployment forms every block's groups over the epoch's host group in one order, and NCCL joins each group's members wherever they run.
@@ -279,7 +279,7 @@ Every request generates one video.
 
 ## The MiniMax-H3 package
 
-MiniMax-H3 and its FastH3 students are the model package `packages/models/minimax-h3`, a library crate whose `register` registers, for the pipeline class `MiniMaxH3ModularPipeline`, its model and the rules of its pipeline (`evoserve::register::video`). Every deployment of `configs/minimax_h3` composes it, and the engine serves the class with what the module states; the engine holds no MiniMax-H3 code ([Model packages](../architecture.md#model-packages)). A deployment of it on one GPU:
+MiniMax-H3 and its FastH3 students are the model package `packages/models/minimax-h3`, a library crate whose `register` registers, for the pipeline class `MiniMaxH3ModularPipeline`, its model and the rules of its pipeline (`hlse::register::video`). Every deployment of `configs/minimax_h3` composes it, and the engine serves the class with what the module states; the engine holds no MiniMax-H3 code ([Model packages](../architecture.md#model-packages)). A deployment of it on one GPU:
 
 ```toml
 # fasth3/Cargo.toml
@@ -289,24 +289,24 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-minimax-h3 = { path = "/srv/evoserve/packages/models/minimax-h3" }
-evoserve = { path = "/srv/evoserve/sdk/evoserve" }
+minimax-h3 = { path = "/srv/hlse/packages/models/minimax-h3" }
+hlse = { path = "/srv/hlse/sdk/hlse" }
 
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "FastVideo/FastVideo-FastH3-8-Step-V2"
 served_model_name = "FastH3"
 max_model_len = 2048
 video_config = { max_seconds = 5, text_capacities = [2048], sizes = ["1344x768"] }
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "flow"
 ranks = ["cuda:0"]
 queue_depth = 6
-[package.metadata.evoserve.worker_groups.blocks.text_encoder]
-[package.metadata.evoserve.worker_groups.blocks.transformer]
-[package.metadata.evoserve.worker_groups.blocks.video_decoder]
+[package.metadata.hlse.worker_groups.blocks.text_encoder]
+[package.metadata.hlse.worker_groups.blocks.transformer]
+[package.metadata.hlse.worker_groups.blocks.video_decoder]
 distribution = "temporal_units"
-[package.metadata.evoserve.worker_groups.blocks.audio_decoder]
+[package.metadata.hlse.worker_groups.blocks.audio_decoder]
 distribution = "temporal_units"
 ```
 
@@ -363,7 +363,7 @@ Frames of the NVFP4 export are expected to differ from the dense checkpoint's: t
 
 | Symptom | Remedy |
 | --- | --- |
-| A kernel's compile error in an engine's log | Check what `backends/compile/python/.venv/bin/evoserve-compile toolchain` reports (the CUDA 13 toolkit through `pkg-config cudart-13.0`, and the C++ compiler). |
+| A kernel's compile error in an engine's log | Check what `backends/compile/python/.venv/bin/hlse-compile toolchain` reports (the CUDA 13 toolkit through `pkg-config cudart-13.0`, and the C++ compiler). |
 | `unsupported FastH3 checkpoint` | Use a checkpoint from the table above; the message names the `fastvideo_inference.json` field it cannot serve. |
 | `nvfp4_gemm: … are not whole 256-element tiles` with the NVFP4 export | Serve a layout whose shares of the calibrated projections are whole tiles. |
 | `NVML reports no device storage for process` | Run the container in the host's process ID namespace (`--pid=host`). |

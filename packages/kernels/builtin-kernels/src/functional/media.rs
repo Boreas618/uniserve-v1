@@ -1,10 +1,10 @@
 //! Convolution, audio/video VAE processing, tile stitching, padding, and Philox noise kernels.
 
-use evoserve::compute::{Arg, Constant, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::primitives::{Conv, ConvArgs, ProductPrecision};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, base, compute, register};
+use hlse::compute::{Arg, Constant, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::primitives::{Conv, ConvArgs, ProductPrecision};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, base, compute, register};
 use layers::ops::{
     Activation1d, Activation1dArgs, AdaptiveAvgPool, AdaptiveAvgPoolArgs, Blend, BlendArgs,
     CausalPad, CausalPadArgs, FrameNormPad, FrameNormPadArgs, GridPositions, GridPositionsArgs,
@@ -19,45 +19,45 @@ use crate::triton::{
 
 const CONV_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "conv/build.py"),
-        evoserve::kernel_file!("conv.cu", "conv/conv.cu"),
-        evoserve::kernel_file!("conv.h", "conv/conv.h"),
+        hlse::kernel_file!("build.py", "conv/build.py"),
+        hlse::kernel_file!("conv.cu", "conv/conv.cu"),
+        hlse::kernel_file!("conv.h", "conv/conv.h"),
     ],
     module: "build",
 };
 
 const FRAME_PAD_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("frame_pad.py", "frame/frame_pad.py")],
+    files: &[hlse::kernel_file!("frame_pad.py", "frame/frame_pad.py")],
     module: "frame_pad",
     kernel: "_frame_pad_kernel",
 };
 
 const FRAME_MOMENTS_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "frame/moments/build.py"),
-        evoserve::kernel_file!("moments.cu", "frame/moments/moments.cu"),
-        evoserve::kernel_file!("moments.h", "frame/moments/moments.h"),
+        hlse::kernel_file!("build.py", "frame/moments/build.py"),
+        hlse::kernel_file!("moments.cu", "frame/moments/moments.cu"),
+        hlse::kernel_file!("moments.h", "frame/moments/moments.h"),
     ],
     module: "build",
 };
 
 const FRAME_NORM_PAD_SOURCE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "frame/norm_pad/build.py"),
-        evoserve::kernel_file!("norm_pad.cu", "frame/norm_pad/norm_pad.cu"),
-        evoserve::kernel_file!("norm_pad.h", "frame/norm_pad/norm_pad.h"),
+        hlse::kernel_file!("build.py", "frame/norm_pad/build.py"),
+        hlse::kernel_file!("norm_pad.cu", "frame/norm_pad/norm_pad.cu"),
+        hlse::kernel_file!("norm_pad.h", "frame/norm_pad/norm_pad.h"),
     ],
     module: "build",
 };
 
 const SNAKE_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("snake.py", "element/snake/snake.py")],
+    files: &[hlse::kernel_file!("snake.py", "element/snake/snake.py")],
     module: "snake",
     kernel: "_snake_kernel",
 };
 
 const ACTIVATION1D_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "activation1d.py",
         "element/activation1d/activation1d.py"
     )],
@@ -66,7 +66,7 @@ const ACTIVATION1D_SOURCE: Source = Source::Triton {
 };
 
 const ADAPTIVE_POOL_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "adaptive_pool.py",
         "media/adaptive_pool/adaptive_pool.py"
     )],
@@ -75,7 +75,7 @@ const ADAPTIVE_POOL_SOURCE: Source = Source::Triton {
 };
 
 const CROSS_FADE_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "cross_fade.py",
         "media/cross_fade/cross_fade.py"
     )],
@@ -84,7 +84,7 @@ const CROSS_FADE_SOURCE: Source = Source::Triton {
 };
 
 const TILE_STITCH_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "tile_stitch.py",
         "media/tile_stitch/tile_stitch.py"
     )],
@@ -93,7 +93,7 @@ const TILE_STITCH_SOURCE: Source = Source::Triton {
 };
 
 const PHILOX_NOISE_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "philox_noise.py",
         "media/noise/philox_noise.py"
     )],
@@ -149,7 +149,7 @@ pub(crate) fn axis_stitch_table(ranges: &[(usize, usize)], total: usize) -> Vec<
     table
 }
 
-/// Launches the cuDNN convolution (`evoserve_conv_call`, 35 positional fields) of a 1-D or 3-D
+/// Launches the cuDNN convolution (`hlse_conv_call`, 35 positional fields) of a 1-D or 3-D
 /// input.
 #[allow(clippy::too_many_arguments)]
 fn launch_conv(
@@ -187,15 +187,15 @@ fn launch_conv(
     let channels_last = is_channels_last(&in_shape, &input.strides());
     let constants: [Constant; 3] = [
         (
-            "EVOSERVE_CONV_INPUT",
+            "HLSE_CONV_INPUT",
             Value::Text(cudnn_data_type(input.dtype())?),
         ),
         (
-            "EVOSERVE_CONV_WEIGHT",
+            "HLSE_CONV_WEIGHT",
             Value::Text(cudnn_data_type(weight.dtype())?),
         ),
         (
-            "EVOSERVE_CONV_OUTPUT",
+            "HLSE_CONV_OUTPUT",
             Value::Text(cudnn_data_type(out.dtype())?),
         ),
     ];
@@ -368,7 +368,7 @@ impl Kernel<StitchTiles> for BuiltinStitchTiles {
     }
 }
 
-/// The tensor library's convolution (`evoserve::primitives::Conv`) on its cuDNN module, into the
+/// The tensor library's convolution (`hlse::primitives::Conv`) on its cuDNN module, into the
 /// output the caller allocated.
 struct BuiltinConv;
 impl Kernel<Conv> for BuiltinConv {

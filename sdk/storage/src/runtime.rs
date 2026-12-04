@@ -2,12 +2,12 @@
 //! queue and the completions the buffer pool writes into the completion queue ([`crate::queue`]).
 //!
 //! Pure wire types and hand-written little-endian `encode` / `decode` functions live in
-//! [`evoserve_core::storage`]; this module re-exports them and supplies the OS monotonic clock,
+//! [`hlse_core::storage`]; this module re-exports them and supplies the OS monotonic clock,
 //! MessagePack class-layout digesting, and transport code conversion.
 
 use crate::{Error, Result};
 
-pub use evoserve_core::storage::{
+pub use hlse_core::storage::{
     Cause, Class, Completion, Context, Demand, GROUPS, Group, GroupId, Groups, Lender, Location,
     Medium, Open, Opened, OwnerId, Page, Region, Registers, Request, RequestId, Segments, Stamps,
     TransportCode, VERSIONS, Versions, WireError, number,
@@ -19,19 +19,19 @@ impl From<WireError> for Error {
     }
 }
 
-/// Maps a KV policy [`evoserve::kv::Transport`] into its wire [`TransportCode`].
-pub const fn transport_code(transport: evoserve::kv::Transport) -> TransportCode {
+/// Maps a KV policy [`hlse::kv::Transport`] into its wire [`TransportCode`].
+pub const fn transport_code(transport: hlse::kv::Transport) -> TransportCode {
     match transport {
-        evoserve::kv::Transport::Nixl => TransportCode(0),
-        evoserve::kv::Transport::Mooncake => TransportCode(1),
+        hlse::kv::Transport::Nixl => TransportCode(0),
+        hlse::kv::Transport::Mooncake => TransportCode(1),
     }
 }
 
-/// Maps a wire [`TransportCode`] back to its [`evoserve::kv::Transport`].
-pub const fn transport_from_code(code: TransportCode) -> evoserve::kv::Transport {
+/// Maps a wire [`TransportCode`] back to its [`hlse::kv::Transport`].
+pub const fn transport_from_code(code: TransportCode) -> hlse::kv::Transport {
     match code.0 {
-        0 => evoserve::kv::Transport::Nixl,
-        _ => evoserve::kv::Transport::Mooncake,
+        0 => hlse::kv::Transport::Nixl,
+        _ => hlse::kv::Transport::Mooncake,
     }
 }
 
@@ -61,7 +61,7 @@ pub fn encoding(ranks: &[crate::manifest::StorageLayout]) -> Result<([u8; 32], [
     tensors.sort_unstable();
     tensors.dedup();
 
-    let mut named = crate::key::Digest::new(b"evoserve-class-tensors");
+    let mut named = crate::key::Digest::new(b"hlse-class-tensors");
     for (tensor, dtype, element, dims) in tensors {
         named.text(tensor);
         named.text(dtype);
@@ -74,7 +74,7 @@ pub fn encoding(ranks: &[crate::manifest::StorageLayout]) -> Result<([u8; 32], [
 
     let encoded = rmp_serde::to_vec(ranks)
         .map_err(|error| Error::Protocol(format!("encoding a class's layout: {error}")))?;
-    let mut laid = crate::key::Digest::new(b"evoserve-class-encoding");
+    let mut laid = crate::key::Digest::new(b"hlse-class-encoding");
     laid.bytes(&encoded);
 
     Ok((named.finish(), laid.finish()))
@@ -214,7 +214,7 @@ mod tests {
                     owner: OwnerId(7),
                 },
                 push: true,
-                transport: transport_code(evoserve::kv::Transport::Mooncake),
+                transport: transport_code(hlse::kv::Transport::Mooncake),
                 trace: 1 << 40,
             },
             Request::Import {
@@ -226,7 +226,7 @@ mod tests {
                     owner: OwnerId(3),
                 },
                 push: false,
-                transport: transport_code(evoserve::kv::Transport::Nixl),
+                transport: transport_code(hlse::kv::Transport::Nixl),
                 trace: 0,
             },
             Request::Evict { keys: vec![] },

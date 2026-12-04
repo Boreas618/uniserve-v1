@@ -1,6 +1,6 @@
 r"""Build every CUDA kernel module that deployments request, from a source tree.
 
-A deployment's compile cache (``<cache>/evoserve/deployments/<name>/modules``)
+A deployment's compile cache (``<cache>/hlse/deployments/<name>/modules``)
 holds one directory per module the deployment's server compiled, whose
 ``.committed`` record states the build module (``"source": "cuda <module>"``),
 the compile constants and the target. Those records are the configurations a
@@ -277,8 +277,8 @@ def one(stated: str, jobs: int) -> None:
     ]
     import importlib
 
-    from evoserve_compile import request as request_module
-    from evoserve_compile import toolchain
+    from hlse_compile import request as request_module
+    from hlse_compile import toolchain
 
     output = pathlib.Path(item["output"])
     request = request_module.Request(

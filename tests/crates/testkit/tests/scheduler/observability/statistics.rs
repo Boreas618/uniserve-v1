@@ -316,7 +316,7 @@ fn a_request_of_a_warm_up_request_s_id_waits_for_its_end() {
 /// part of them its admission's hit did not find, which it computes again, as recomputed. Its
 /// previous life's blocks flushed from the device, the continuation finds none and computes them
 /// all again; a continuation that finds its prefix cached computes again only what lies past its
-/// hit (`evoserve_request_resumed_tokens_total`, `evoserve_request_recomputed_tokens_total`).
+/// hit (`hlse_request_resumed_tokens_total`, `hlse_request_recomputed_tokens_total`).
 #[test]
 fn a_continuation_counts_the_positions_it_resumed_and_those_it_computes_again() {
     for flushed in [true, false] {

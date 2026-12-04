@@ -12,7 +12,7 @@ clips and stills, Pillow for the square crops) and kept only when its SHA-256
 matches, since another encoder build may write other bytes. It prints one
 line per file and exits non-zero when any file is missing or does not match.
 The end-to-end suites read the directory through ``MINIMAX_H3_INPUTS``
-(``evoserve_testing.assets``).
+(``hlse_testing.assets``).
 """
 
 from __future__ import annotations

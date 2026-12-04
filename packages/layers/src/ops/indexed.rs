@@ -2,10 +2,10 @@
 //!
 //! An attention layer keeps its keys and values in fields of an appended context, which the
 //! model declares by the names here ([`KEYS`], [`VALUES`], [`INDEX_KEYS`]) and the kernels lend
-//! by them (`evoserve::context::pages`).
+//! by them (`hlse::context::pages`).
 
-use evoserve::kernel::{Arg, Op, listed};
-use evoserve::tensor::Tensor;
+use hlse::kernel::{Arg, Op, listed};
+use hlse::tensor::Tensor;
 
 /// The field of an attention layer's appended context that keeps each position's keys,
 /// `[kv_heads, head_dim]`.
@@ -63,7 +63,7 @@ impl Op for KvWrite {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<KvWriteArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<KvWriteArgs<'a>> {
         let [
             key,
             value,
@@ -119,7 +119,7 @@ impl Op for IndexScores {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<IndexScoresArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<IndexScoresArgs<'a>> {
         let [query, past, present, layer, entry, visible, out] = listed(Self::NAME, arguments)?;
         Ok(IndexScoresArgs {
             query: query.read()?,
@@ -165,7 +165,7 @@ impl Op for IndexedAttention {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<IndexedAttentionArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<IndexedAttentionArgs<'a>> {
         let [query, past, present, layer, entry, selection, scale, out] =
             listed(Self::NAME, arguments)?;
         Ok(IndexedAttentionArgs {
@@ -213,7 +213,7 @@ impl Op for TopK {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<TopKArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<TopKArgs<'a>> {
         let [scores, k, values, ids] = listed(Self::NAME, arguments)?;
         Ok(TopKArgs {
             scores: scores.read()?,
@@ -229,7 +229,7 @@ impl Op for TopK {
 /// `source` is `[count, columns]`. `into` is `[rows, columns]` or `[outer, inner, columns]`, its
 /// last axis contiguous and its leading axes at any strides: row `r` of a three-axis `into` is
 /// `into[r / inner, r % inner]`. A field of an appended context is such a view of the device
-/// arena (`evoserve::context::Pages::blocks`): its blocks lie at the stride of their alignment
+/// arena (`hlse::context::Pages::blocks`): its blocks lie at the stride of their alignment
 /// beside the layer's other fields, so its rows flatten to no single stride.
 pub struct IndexPut;
 
@@ -251,7 +251,7 @@ impl Op for IndexPut {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<IndexPutArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<IndexPutArgs<'a>> {
         let [into, at, source] = listed(Self::NAME, arguments)?;
         Ok(IndexPutArgs {
             into: into.write()?,

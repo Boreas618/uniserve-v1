@@ -29,7 +29,7 @@ use storage::runtime::{
 use super::replay::{Held, SessionNames, apply, copies_asked, stated_input};
 use super::trace::Input;
 use super::{BufferPool, Class, Memories};
-use evoserve_core::{Machine, harness};
+use hlse_core::{Machine, harness};
 
 const KV: u8 = 0;
 /// The bytes of a KV unit: a page of the KV arena.
@@ -1229,7 +1229,7 @@ impl Driver {
     /// Every request sequence of one configuration ([`enumerate`]): the distinct states reached
     /// and the distinct transitions between two of them.
     /// Every request sequence of one configuration, driven through the shared
-    /// [`evoserve_core::harness::enumerate`] harness.
+    /// [`hlse_core::harness::enumerate`] harness.
     fn enumerate_shape(shape: Shape, directory: Option<&Path>) -> Result<(usize, usize), String> {
         struct StepMachine {
             driver: Driver,

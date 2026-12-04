@@ -1,4 +1,4 @@
-//! NVTX ranges of the `evoserve.worker` domain, switched at run time.
+//! NVTX ranges of the `hlse.worker` domain, switched at run time.
 //!
 //! An external profiler's timeline (Nsight Systems, `docs/profiling.md`) shows each host phase of
 //! a batch and each storage job beside the kernels they issue, and when the scheduler applies a
@@ -46,7 +46,7 @@ pub(crate) fn range(name: &'static CStr, batch: Option<u64>) -> Option<LocalRang
     if !enabled() {
         return None;
     }
-    let domain = DOMAIN.get_or_init(|| Domain::new(c"evoserve.worker"));
+    let domain = DOMAIN.get_or_init(|| Domain::new(c"hlse.worker"));
     let mut attributes = domain.event_attributes_builder().message(name);
     if let Some(batch) = batch {
         attributes = attributes.payload(batch);

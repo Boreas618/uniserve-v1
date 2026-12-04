@@ -6,9 +6,9 @@
 //!   (`openai::ChatCompletions`), with every request decoded greedily whatever its sampling
 //!   fields state.
 
-use evoserve::handler::{Failure, Handler, Output, http};
-use evoserve::processor::Messages;
-use evoserve::request::{Generate, Prompt, Request, SamplingParams, TokenBound};
+use hlse::handler::{Failure, Handler, Output, http};
+use hlse::processor::Messages;
+use hlse::request::{Generate, Prompt, Request, SamplingParams, TokenBound};
 use openai::ChatCompletions;
 
 /// The tokens a completion generates at most.
@@ -25,7 +25,7 @@ fn refused(status: u16, message: &str) -> http::Response {
 }
 
 impl Handler for Echo {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         let Some((consumed, http)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -67,13 +67,13 @@ impl Handler for Echo {
         Ok(Some((consumed, Request::generate(generate).streamed())))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
-        if let Some(evoserve::request::Action::Reply(bytes)) = request.action() {
-            return evoserve::handler::Response::finished(bytes.clone());
+    fn respond(&self, request: &Request, outputs: &[Output]) -> hlse::handler::Response {
+        if let Some(hlse::request::Action::Reply(bytes)) = request.action() {
+            return hlse::handler::Response::finished(bytes.clone());
         }
         // The head, before any output.
         if outputs.is_empty() {
-            return evoserve::handler::Response::more(
+            return hlse::handler::Response::more(
                 http::Response::new(200)
                     .header("content-type", "text/plain")
                     .to_http1_stream_head(),
@@ -101,9 +101,9 @@ impl Handler for Echo {
             wire.extend_from_slice(http::FINAL_CHUNK);
         }
         if done {
-            evoserve::handler::Response::finished(wire)
+            hlse::handler::Response::finished(wire)
         } else {
-            evoserve::handler::Response::more(wire)
+            hlse::handler::Response::more(wire)
         }
     }
 }
@@ -112,7 +112,7 @@ impl Handler for Echo {
 struct Greedy;
 
 impl Handler for Greedy {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         let Some((consumed, http)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -143,14 +143,14 @@ impl Handler for Greedy {
         Ok(Some((consumed, request)))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> hlse::handler::Response {
         ChatCompletions.respond(request, outputs)
     }
 }
 
 fn main() {
     qwen3::register();
-    evoserve::register::handler("/v1/echo", Echo);
+    hlse::register::handler("/v1/echo", Echo);
     // At the built-in chat endpoint's own path: the deployment's registration covers it.
-    evoserve::register::handler("/v1/chat/completions", Greedy);
+    hlse::register::handler("/v1/chat/completions", Greedy);
 }

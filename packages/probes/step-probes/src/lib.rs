@@ -12,7 +12,7 @@
 //! A deployment's package registered at `queue_length` or `steps` covers the built-in one, as at
 //! every key.
 
-use evoserve::prelude::*;
+use hlse::prelude::*;
 
 /// The running and waiting requests of every step.
 pub struct QueueLength;

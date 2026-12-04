@@ -2,7 +2,7 @@
 
 # Compile environment
 
-The compile environment (`backends/compile/python`), which an engine creates with `uv sync --locked` from the installed sysroot the first time it compiles a kernel: the compilers and the libraries kernel sources import, installed from the package index on the host that compiles. EvoServe does not redistribute them.
+The compile environment (`backends/compile/python`), which an engine creates with `uv sync --locked` from the installed sysroot the first time it compiles a kernel: the compilers and the libraries kernel sources import, installed from the package index on the host that compiles. HLSE does not redistribute them.
 
 60 distributions.
 

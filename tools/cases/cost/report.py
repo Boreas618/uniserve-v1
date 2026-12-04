@@ -9,7 +9,7 @@
   tokens by the server's usage), and per point the median of the valid
   repetitions `r1`..`r3` with their minimum and maximum; the slices are
   reported on their own;
-- for EvoServe, the cost counters' increase over each point's window
+- for HLSE, the cost counters' increase over each point's window
   (`server_metrics.json`) as the per-step figures of protocol section 6, the
   buffer pool's logged ledger over the window, and the step time and
   throughput derived without the checks (section 7).
@@ -26,7 +26,7 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
-SYSTEMS = ("evoserve", "vllm", "sglang")
+SYSTEMS = ("hlse", "vllm", "sglang")
 POINTS = ("c1", "c16", "c64", "c256")
 RUNS = ("r1", "r2", "r3")
 PROMPT_TOKENS = 1024
@@ -50,7 +50,7 @@ METRICS = (
     ("itl_p99_ms", ("itl_ms", "p99")),
 )
 
-#: EvoServe's per-step figures aggregated over the repetitions: paths in a
+#: HLSE's per-step figures aggregated over the repetitions: paths in a
 #: point's `costs`.
 COSTS = (
     ("step_ms",),
@@ -284,7 +284,7 @@ def ratio(numerators: dict, denominators: dict, scale: float = 1.0) -> dict:
 
 
 def costs(bundle: Path, edges: tuple, rate: float, pool) -> dict | None:
-    """Compute EvoServe's check costs over one point's window.
+    """Compute HLSE's check costs over one point's window.
 
     Protocol sections 6 and 7: per step of the window, the ledger's
     operations, machine inputs and host time, the boundary's calls, time and
@@ -296,26 +296,20 @@ def costs(bundle: Path, edges: tuple, rate: float, pool) -> dict | None:
     counters, length = increases(bundle, *edges)
     if length <= 0:
         return None
-    steps = total(
-        counters, "evoserve_ledger_operations_total", operation="step"
-    )
+    steps = total(counters, "hlse_ledger_operations_total", operation="step")
     if steps <= 0:
         return None
-    operations = by_label(
-        counters, "evoserve_ledger_operations_total", "operation"
-    )
-    inputs = by_label(counters, "evoserve_ledger_inputs_total", "operation")
-    ledger_s = by_label(counters, "evoserve_ledger_seconds_total", "operation")
-    calls = by_label(counters, "evoserve_boundary_calls_total", "call")
-    fuel = by_label(counters, "evoserve_boundary_fuel_total", "call")
-    boundary_s = by_label(counters, "evoserve_boundary_seconds_total", "call")
-    stream = by_label(counters, "evoserve_stream_seconds_total", "state")
-    phases = by_label(
-        counters, "evoserve_scheduler_domain_seconds_total", "phase"
-    )
-    batches = total(counters, "evoserve_batches_total")
+    operations = by_label(counters, "hlse_ledger_operations_total", "operation")
+    inputs = by_label(counters, "hlse_ledger_inputs_total", "operation")
+    ledger_s = by_label(counters, "hlse_ledger_seconds_total", "operation")
+    calls = by_label(counters, "hlse_boundary_calls_total", "call")
+    fuel = by_label(counters, "hlse_boundary_fuel_total", "call")
+    boundary_s = by_label(counters, "hlse_boundary_seconds_total", "call")
+    stream = by_label(counters, "hlse_stream_seconds_total", "state")
+    phases = by_label(counters, "hlse_scheduler_domain_seconds_total", "phase")
+    batches = total(counters, "hlse_batches_total")
     launched = total(
-        counters, "evoserve_scheduler_domain_calls_total", status="launched"
+        counters, "hlse_scheduler_domain_calls_total", status="launched"
     )
 
     step_s = length / steps
@@ -401,7 +395,7 @@ def costs(bundle: Path, edges: tuple, rate: float, pool) -> dict | None:
 
 
 def point(system: str, run_dir: Path, name: str) -> dict:
-    """Read one point of one run: metrics, validity and EvoServe's costs."""
+    """Read one point of one run: metrics, validity and HLSE's costs."""
     bundle = run_dir / f"{system}-{name}"
     if not (bundle / "summary.json").exists():
         return {"valid": False, "why": "no bundle"}
@@ -419,7 +413,7 @@ def point(system: str, run_dir: Path, name: str) -> dict:
     }
     length, start, end = window(bundle, summary)
     record["window_s"] = length
-    if system == "evoserve":
+    if system == "hlse":
         year = datetime.fromtimestamp(start, UTC).year
         pool = pool_over(pool_lines(run_dir, year), start, end)
         rate = record["metrics"]["output_tok_s"] or 0.0
@@ -446,7 +440,7 @@ def aggregate(system: str, valid: list[dict]) -> dict:
         key: spread([record["metrics"][key] for record in valid])
         for key, _ in METRICS
     }
-    if system == "evoserve":
+    if system == "hlse":
         for path in COSTS:
             values = [dig(record.get("costs"), path) for record in valid]
             out[".".join(path)] = spread(values)
@@ -533,23 +527,23 @@ BOUNDARY_NOTE = (
 
 #: The mismatches between the systems that protocol.md section 9 discloses.
 PARITY = (
-    "Kernels are each system's own defaults on SM100: EvoServe its built-in "
+    "Kernels are each system's own defaults on SM100: HLSE its built-in "
     "kernel package; vLLM FlashInfer attention (trtllm-gen decode), the "
     "FlashInfer GDN prefill kernel and FlashInfer TRT-LLM MoE; SGLang "
     "trtllm_mha attention and Triton linear attention. Differences between "
     "systems mix kernels, batch formation and host overhead; the check cost "
-    "is measured within EvoServe and does not depend on them.",
+    "is measured within HLSE and does not depend on them.",
     "Batch formation is each system's default: vLLM mixes prompt chunks and "
     "decodes in one forward; SGLang runs prefill and decode batches apart; "
-    "EvoServe forms a batch per function in the same step.",
+    "HLSE forms a batch per function in the same step.",
     "Graphs: vLLM captures breakable graphs at token counts to 8192, "
     "which hold its decode batches of up to 256 sequences; SGLang decode "
-    "graphs to 256 rows and breakable prefill graphs; EvoServe decode to "
+    "graphs to 256 rows and breakable prefill graphs; HLSE decode to "
     "256 rows (stated; its default stops at 128) and its default prefill "
     "buckets, to 8192 tokens and 256 rows.",
-    "vLLM skips its vision tower (no image input in the workload); EvoServe "
+    "vLLM skips its vision tower (no image input in the workload); HLSE "
     "and SGLang load it.",
-    "EvoServe's counts come from a once-a-second scrape of /metrics, so a "
+    "HLSE's counts come from a once-a-second scrape of /metrics, so a "
     "point's counted span differs from its window by up to about a second "
     "at each edge; per-step ratios are unaffected.",
     "The checks' times include one clock read each (the `bias` column).",
@@ -613,7 +607,7 @@ def summary_md(results: dict) -> str:
     lines += ["", "## Slices (64 requests at c = 64; setup probes)", ""]
     lines += [SLICE_NOTE, ""] + table(header, rows)
 
-    evo = results["systems"].get("evoserve", {})
+    evo = results["systems"].get("hlse", {})
     rows = []
     for name, data in evo.items():
         a = data["aggregate"]
@@ -642,7 +636,7 @@ def summary_md(results: dict) -> str:
     header += ["checks share", "bias µs/step", "device busy"]
     header += ["formation ms/batch", "worker wait ms/batch"]
     header += ["device ms/batch"]
-    lines += ["", "## EvoServe: the checks per step", "", COST_NOTE, ""]
+    lines += ["", "## HLSE: the checks per step", "", COST_NOTE, ""]
     lines += table(header, rows)
 
     rows = []
@@ -660,7 +654,7 @@ def summary_md(results: dict) -> str:
     header += ["pick µs", "pick fuel", "route µs", "route fuel"]
     header += ["views µs/step"]
     header += ["pool µs/step", "pool inputs/step"]
-    lines += ["", "## EvoServe: the WebAssembly boundary", "", BOUNDARY_NOTE]
+    lines += ["", "## HLSE: the WebAssembly boundary", "", BOUNDARY_NOTE]
     lines += [""] + table(header, rows)
 
     rows = []
@@ -677,7 +671,7 @@ def summary_md(results: dict) -> str:
         )
     header = ["c", "measured step ms", "derived step ms"]
     header += ["measured output tok/s", "derived output tok/s (bound)"]
-    lines += ["", "## EvoServe with checks disabled", "", DERIVED_NOTE, ""]
+    lines += ["", "## HLSE with checks disabled", "", DERIVED_NOTE, ""]
     lines += table(header, rows)
 
     excluded = [

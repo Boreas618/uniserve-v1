@@ -1,4 +1,4 @@
-# The serving-cost comparison's points for `evoserve-eval` (protocol: tools/cases/cost/protocol.md).
+# The serving-cost comparison's points for `hlse-eval` (protocol: tools/cases/cost/protocol.md).
 # Every point serves Qwen3.6-35B-A3B in BF16 on one GB200 and drives a closed loop of
 # `max_concurrency` streams over the first `num_prompts` rows of the fixed-length rows
 # (1024 prompt tokens rendered, 1024 generated, greedy, `ignore_eos`), after eight warm-up
@@ -7,15 +7,15 @@
 # (`<system>-sweep`) on one server start with `--reuse-deployment`.
 root = "../../.."
 
-# EvoServe at the build of this tree (`cargo build --release -p evoserve-cli -p eval`), serving
-# packages/evoserve: the base's built-in packages and the comparison's shared options.
-[servers.evoserve]
+# HLSE at the build of this tree (`cargo build --release -p hlse-cli -p eval`), serving
+# packages/hlse: the base's built-in packages and the comparison's shared options.
+[servers.hlse]
 host = "127.0.0.1"
 port = 18831
 ready_fd = true
-command = ["target/release/evoserve", "serve", "tools/cases/cost/packages/evoserve"]
+command = ["target/release/hlse", "serve", "tools/cases/cost/packages/hlse"]
 
-[servers.evoserve.environment]
+[servers.hlse.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
 HF_HUB_CACHE = "${HF_HUB_CACHE}"
@@ -23,9 +23,9 @@ HF_HUB_OFFLINE = "1"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
 PATH = "${PATH}"
-XDG_STATE_HOME = "${EVOSERVE_COST_WORK}/evoserve/state"
-XDG_CACHE_HOME = "${EVOSERVE_COST_WORK}/cache"
-TMPDIR = "${EVOSERVE_COST_WORK}/evoserve/tmp"
+XDG_STATE_HOME = "${HLSE_COST_WORK}/hlse/state"
+XDG_CACHE_HOME = "${HLSE_COST_WORK}/cache"
+TMPDIR = "${HLSE_COST_WORK}/hlse/tmp"
 
 # vLLM 0.34.0 (envs/vllm-0.34.0) through vllm-serve.sh, which adds the served name, the context
 # length (MAX_MODEL_LEN), --gpu-memory-utilization 0.85, --max-logprobs 20, vision inputs off
@@ -45,8 +45,8 @@ command = [
 [servers.vllm.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
-EVOSERVE_CASES_ENV = "tools/cases/cost/env.sh"
-EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK}"
+HLSE_CASES_ENV = "tools/cases/cost/env.sh"
+HLSE_CASES_WORK = "${HLSE_CASES_WORK}"
 MAX_MODEL_LEN = "8192"
 
 # SGLang at 505120f0c3 (envs/sglang-ref) through sglang-serve.sh, which adds the
@@ -68,19 +68,19 @@ command = [
 [servers.sglang.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0}"
-EVOSERVE_CASES_ENV = "tools/cases/cost/env.sh"
-EVOSERVE_CASES_WORK = "${EVOSERVE_CASES_WORK}"
+HLSE_CASES_ENV = "tools/cases/cost/env.sh"
+HLSE_CASES_WORK = "${HLSE_CASES_WORK}"
 MAX_MODEL_LEN = "8192"
 
-# EvoServe.
-[benchmarks.evoserve-slice]
-server = "evoserve"
+# HLSE.
+[benchmarks.hlse-slice]
+server = "hlse"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
-[benchmarks.evoserve-slice.load]
+[benchmarks.hlse-slice.load]
 num_prompts = 64
 request_rate = inf
 max_concurrency = 64
@@ -88,28 +88,28 @@ warmup_requests = 8
 seed = 42
 request_timeout_s = 1800.0
 
-[benchmarks.evoserve-slice.sampling]
+[benchmarks.hlse-slice.sampling]
 temperature = 0.0
 top_p = 1.0
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-slice.metrics]
+[benchmarks.hlse-slice.metrics]
 output_throughput = "higher"
 "tpot_ms.p50" = "lower"
 
-[benchmarks.evoserve-slice.provenance]
-system = "EvoServe"
+[benchmarks.hlse-slice.provenance]
+system = "HLSE"
 concurrency = "64"
 
-[benchmarks.evoserve-c1]
-server = "evoserve"
+[benchmarks.hlse-c1]
+server = "hlse"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
-[benchmarks.evoserve-c1.load]
+[benchmarks.hlse-c1.load]
 num_prompts = 16
 request_rate = inf
 max_concurrency = 1
@@ -117,28 +117,28 @@ warmup_requests = 8
 seed = 42
 request_timeout_s = 1800.0
 
-[benchmarks.evoserve-c1.sampling]
+[benchmarks.hlse-c1.sampling]
 temperature = 0.0
 top_p = 1.0
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-c1.metrics]
+[benchmarks.hlse-c1.metrics]
 output_throughput = "higher"
 "tpot_ms.p50" = "lower"
 
-[benchmarks.evoserve-c1.provenance]
-system = "EvoServe"
+[benchmarks.hlse-c1.provenance]
+system = "HLSE"
 concurrency = "1"
 
-[benchmarks.evoserve-c16]
-server = "evoserve"
+[benchmarks.hlse-c16]
+server = "hlse"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
-[benchmarks.evoserve-c16.load]
+[benchmarks.hlse-c16.load]
 num_prompts = 64
 request_rate = inf
 max_concurrency = 16
@@ -146,28 +146,28 @@ warmup_requests = 8
 seed = 42
 request_timeout_s = 1800.0
 
-[benchmarks.evoserve-c16.sampling]
+[benchmarks.hlse-c16.sampling]
 temperature = 0.0
 top_p = 1.0
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-c16.metrics]
+[benchmarks.hlse-c16.metrics]
 output_throughput = "higher"
 "tpot_ms.p50" = "lower"
 
-[benchmarks.evoserve-c16.provenance]
-system = "EvoServe"
+[benchmarks.hlse-c16.provenance]
+system = "HLSE"
 concurrency = "16"
 
-[benchmarks.evoserve-c64]
-server = "evoserve"
+[benchmarks.hlse-c64]
+server = "hlse"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
-[benchmarks.evoserve-c64.load]
+[benchmarks.hlse-c64.load]
 num_prompts = 256
 request_rate = inf
 max_concurrency = 64
@@ -175,28 +175,28 @@ warmup_requests = 8
 seed = 42
 request_timeout_s = 1800.0
 
-[benchmarks.evoserve-c64.sampling]
+[benchmarks.hlse-c64.sampling]
 temperature = 0.0
 top_p = 1.0
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-c64.metrics]
+[benchmarks.hlse-c64.metrics]
 output_throughput = "higher"
 "tpot_ms.p50" = "lower"
 
-[benchmarks.evoserve-c64.provenance]
-system = "EvoServe"
+[benchmarks.hlse-c64.provenance]
+system = "HLSE"
 concurrency = "64"
 
-[benchmarks.evoserve-c256]
-server = "evoserve"
+[benchmarks.hlse-c256]
+server = "hlse"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
-[benchmarks.evoserve-c256.load]
+[benchmarks.hlse-c256.load]
 num_prompts = 1024
 request_rate = inf
 max_concurrency = 256
@@ -204,18 +204,18 @@ warmup_requests = 8
 seed = 42
 request_timeout_s = 1800.0
 
-[benchmarks.evoserve-c256.sampling]
+[benchmarks.hlse-c256.sampling]
 temperature = 0.0
 top_p = 1.0
 ignore_eos = true
 stream = true
 
-[benchmarks.evoserve-c256.metrics]
+[benchmarks.hlse-c256.metrics]
 output_throughput = "higher"
 "tpot_ms.p50" = "lower"
 
-[benchmarks.evoserve-c256.provenance]
-system = "EvoServe"
+[benchmarks.hlse-c256.provenance]
+system = "HLSE"
 concurrency = "256"
 
 # vLLM 0.34.0.
@@ -224,7 +224,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-slice.load]
 num_prompts = 64
@@ -253,7 +253,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-c1.load]
 num_prompts = 16
@@ -282,7 +282,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-c16.load]
 num_prompts = 64
@@ -311,7 +311,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-c64.load]
 num_prompts = 256
@@ -340,7 +340,7 @@ server = "vllm"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.vllm-c256.load]
 num_prompts = 1024
@@ -370,7 +370,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-slice.load]
 num_prompts = 64
@@ -399,7 +399,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-c1.load]
 num_prompts = 16
@@ -428,7 +428,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-c16.load]
 num_prompts = 64
@@ -457,7 +457,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-c64.load]
 num_prompts = 256
@@ -486,7 +486,7 @@ server = "sglang"
 task = "text"
 model = "Qwen3.6-35B-A3B"
 dataset = "jsonl"
-dataset_path = "${EVOSERVE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
+dataset_path = "${HLSE_ARTIFACTS_DIR:-artifacts}/ownership/cost/prompts/fixed-1024-1024.jsonl"
 
 [benchmarks.sglang-c256.load]
 num_prompts = 1024
@@ -512,6 +512,6 @@ concurrency = "256"
 
 # Each system's sweep: its points in order of concurrency, on one server start.
 [suites]
-evoserve-sweep = { points = ["evoserve-c1", "evoserve-c16", "evoserve-c64", "evoserve-c256"] }
+hlse-sweep = { points = ["hlse-c1", "hlse-c16", "hlse-c64", "hlse-c256"] }
 vllm-sweep = { points = ["vllm-c1", "vllm-c16", "vllm-c64", "vllm-c256"] }
 sglang-sweep = { points = ["sglang-c1", "sglang-c16", "sglang-c64", "sglang-c256"] }

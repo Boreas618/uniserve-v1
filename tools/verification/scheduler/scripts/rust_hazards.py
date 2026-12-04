@@ -278,7 +278,7 @@ def run_verus_law_case(
                 )
 
         # Confirm the copy compiles cleanly with rustc.
-        core_rlib = tmp_path / "libevoserve_core.rlib"
+        core_rlib = tmp_path / "libhlse_core.rlib"
         res_lib = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
         if res_lib.returncode != 0:
             return (

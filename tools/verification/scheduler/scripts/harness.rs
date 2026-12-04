@@ -1,4 +1,4 @@
-use evoserve_core::scheduler::{BatchSeq, Executor, ExecutorInput, ExecutorOutput, Position, Unit};
+use hlse_core::scheduler::{BatchSeq, Executor, ExecutorInput, ExecutorOutput, Position, Unit};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");

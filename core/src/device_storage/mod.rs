@@ -26,21 +26,21 @@
 //! size of an allocation it was not asked for, or report one twice:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::device_storage::{Allocated, Input};
+//! use hlse_core::device_storage::{Allocated, Input};
 //! let forged = Input::Allocated(Allocated { storage: 1, bytes: Some(1) });
 //! ```
 //!
 //! Nor can it end a fence it did not start:
 //!
 //! ```compile_fail,E0451
-//! use evoserve_core::device_storage::{Fenced, Input};
+//! use hlse_core::device_storage::{Fenced, Input};
 //! let forged = Input::Fenced(Fenced { proc_id: 1, exited: true });
 //! ```
 //!
 //! Nor answer one allocation twice:
 //!
 //! ```compile_fail,E0382
-//! use evoserve_core::device_storage::Allocate;
+//! use hlse_core::device_storage::Allocate;
 //! fn answer(allocate: Allocate) {
 //!     let _ = allocate.done(4096);
 //!     let _ = allocate.done(4096);
@@ -56,8 +56,8 @@
 //! ```
 //! use std::collections::VecDeque;
 //!
-//! use evoserve_core::device_storage::{DeviceStorage, Input, Output, ProcIdentity};
-//! use evoserve_core::machine::{self, Backend};
+//! use hlse_core::device_storage::{DeviceStorage, Input, Output, ProcIdentity};
+//! use hlse_core::machine::{self, Backend};
 //!
 //! struct Allocator {
 //!     inputs: VecDeque<Input>,

@@ -3,14 +3,14 @@
 //! request's tokens of the step, as tensor expressions over the step's offsets and lengths, so a
 //! captured graph reads no host value for them.
 
-use evoserve::compute::{self, Arg, Grid, Source};
+use hlse::compute::{self, Arg, Grid, Source};
 
 use crate::prelude::*;
 
 const COLUMNS_CUDA: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("columns_build.py", "columns/columns_build.py"),
-        evoserve::kernel_file!("columns.cu", "columns/columns.cu"),
+        hlse::kernel_file!("columns_build.py", "columns/columns_build.py"),
+        hlse::kernel_file!("columns.cu", "columns/columns.cu"),
     ],
     module: "columns_build",
 };
@@ -35,7 +35,7 @@ pub struct Columns {
     /// `[tokens]` I32: the token's position in its request's token order.
     pub position: Tensor,
     /// `[tokens]` U32: the entry of the token's request in an overwritten context's columns
-    /// (`evoserve::context::Field::pages`), clamped to the last entry for a token past them.
+    /// (`hlse::context::Field::pages`), clamped to the last entry for a token past them.
     pub state_entry: Tensor,
     /// `[tokens]` U8 mask, as a comparison yields it: one for a token of a request entry, zero
     /// for a token past the last one, whose request keeps no state.

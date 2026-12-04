@@ -606,7 +606,7 @@ mod tests {
         let mut optioned = files.clone();
         optioned.insert(
             "/repo/d/Cargo.toml".to_owned(),
-            b"[package]\nname = \"d\"\n[package.metadata.evoserve]\nmodel = \"m\"\n".to_vec(),
+            b"[package]\nname = \"d\"\n[package.metadata.hlse]\nmodel = \"m\"\n".to_vec(),
         );
         assert_eq!(digest("/repo/d", &optioned), named);
         store.write(&named, Path::new("/repo/d"), &files).unwrap();

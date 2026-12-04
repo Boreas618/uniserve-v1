@@ -1,11 +1,11 @@
-//! A thread's registry: the precompiled `evoserve-builtins` module and the deployment's module,
-//! executing through one unified wasm path over one `evoserve_core::Registry`, each module's
-//! instance naming base objects only by the handles of its own `evoserve_core::Handles` table.
+//! A thread's registry: the precompiled `hlse-builtins` module and the deployment's module,
+//! executing through one unified wasm path over one `hlse_core::Registry`, each module's
+//! instance naming base objects only by the handles of its own `hlse_core::Handles` table.
 
 use std::time::Instant as Clock;
 
-use evoserve::abi;
-use evoserve_core::Registry as CoreRegistry;
+use hlse::abi;
+use hlse_core::Registry as CoreRegistry;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasmtime::Store;
@@ -18,18 +18,18 @@ use crate::mount_table::MountTable;
 use crate::objects::Objects;
 use crate::{Error, Result};
 
-/// The unified package registry of one host thread: `evoserve-builtins` layered underneath an
+/// The unified package registry of one host thread: `hlse-builtins` layered underneath an
 /// optional deployment module in a single wasmtime `Store`.
 ///
 /// - Each module's instance has a handle table of its own in [`Objects`]
-///   (`evoserve_core::Handles`): it reaches only what the base lent it (the services, lent when it
+///   (`hlse_core::Handles`): it reaches only what the base lent it (the services, lent when it
 ///   started, until it ends; what a call lends it, for the call), what it made, and the
 ///   arguments another instance's call lends on to it for that call; a number means nothing
 ///   outside the table of the instance that holds it.
-/// - Both modules register into one `evoserve_core::Registry<Entry>`, sealed immediately after
+/// - Both modules register into one `hlse_core::Registry<Entry>`, sealed immediately after
 ///   their `main` functions return (`Fault::Sealed`).
 /// - On a post-commit fault, [`Self::unregister`] removes the faulted registration so the key
-///   immediately resolves to what it covered (typically `evoserve-builtins`). A kernel of the
+///   immediately resolves to what it covered (typically `hlse-builtins`). A kernel of the
 ///   deployment's module that faults is taken down by the registry itself ([`Self::take_down`]),
 ///   whichever registration's call it faulted in: the base's own kernel call, or a built-in
 ///   model's, which no caller of the model can attribute. The deployment's instance that trapped
@@ -53,7 +53,7 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// Creates a registry of the built-in packages' module `builtins` (`evoserve-builtins`, built
+    /// Creates a registry of the built-in packages' module `builtins` (`hlse-builtins`, built
     /// from its source like a deployment's) and an optional `deployment` module, backed by
     /// `objects` and bounded by `budget`.
     ///
@@ -186,7 +186,7 @@ impl Registry {
     }
 
     /// Whether the currently resolving entry for `(interface, key)` belongs to the deployment
-    /// module (as opposed to `evoserve-builtins`).
+    /// module (as opposed to `hlse-builtins`).
     pub fn resolves_in_deployment(&self, interface: &str, key: &str) -> bool {
         self.store
             .data()
@@ -215,7 +215,7 @@ impl Registry {
     /// ([`MountTable`]); a refused unmount removes nothing.
     ///
     /// Returns `true` if another implementation underneath now covers `(interface, key)` (for
-    /// example, `evoserve-builtins`), or `false` if the key is now uncovered.
+    /// example, `hlse-builtins`), or `false` if the key is now uncovered.
     pub fn unregister(&mut self, interface: &str, key: &str) -> bool {
         if let Some(path) = self.covering(interface, key) {
             let state = self.store.data_mut();

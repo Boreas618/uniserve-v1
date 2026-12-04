@@ -5,18 +5,18 @@
 // rank per token, with optional F32 <-> BF16 conversion on the fly), reusing `all_reduce`'s
 // 24 MiB two-shot symmetric window and barrier state (zero extra GPU memory).
 
-#ifndef EVOSERVE_COLLECTIVE_VOCAB_EMBEDDING_H
-#define EVOSERVE_COLLECTIVE_VOCAB_EMBEDDING_H
+#ifndef HLSE_COLLECTIVE_VOCAB_EMBEDDING_H
+#define HLSE_COLLECTIVE_VOCAB_EMBEDDING_H
 
 #include <stdint.h>
 
-#include <evoserve_abi.h>
+#include <hlse_abi.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-typedef struct evoserve_vocab_embedding_call {
+typedef struct hlse_vocab_embedding_call {
   const void* ids;
   const void* table;
   void* out;
@@ -41,9 +41,9 @@ typedef struct evoserve_vocab_embedding_call {
   int64_t lamport_region_bytes;
   int64_t lamport_local_bytes;
   char error[512];
-} evoserve_vocab_embedding_call;
+} hlse_vocab_embedding_call;
 
-int32_t evoserve_launch(evoserve_vocab_embedding_call* call, void* stream);
+int32_t hlse_launch(hlse_vocab_embedding_call* call, void* stream);
 
 #ifdef __cplusplus
 }

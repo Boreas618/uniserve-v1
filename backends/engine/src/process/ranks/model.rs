@@ -54,10 +54,10 @@ pub(crate) struct ModelRunner {
     /// The members of the expert union of this node's ranks, on a deployment whose experts are
     /// split; `None` outside a union.
     pub(super) union: Option<u32>,
-    /// The blocks the model declares (`evoserve::model::Model::blocks`) when it is placed by
+    /// The blocks the model declares (`hlse::model::Model::blocks`) when it is placed by
     /// blocks of its own, which [`Member::blocks`] places this rank in; `None` for a model that
     /// is one whole block, placed along its group's one axis.
-    pub(super) declared: Option<Arc<Vec<evoserve::model::Block>>>,
+    pub(super) declared: Option<Arc<Vec<hlse::model::Block>>>,
 }
 
 /// Loads the built-in and optional deployment Wasm modules for runner bucket planning.
@@ -146,7 +146,7 @@ pub(crate) fn graph_buckets_with_modules(
             (&owned.0, owned.1.as_ref())
         }
     };
-    let options = evoserve::runner::RunnerOptions {
+    let options = hlse::runner::RunnerOptions {
         decode_batch_sizes: rows,
         prefill_token_sizes: tokens,
         drafts,
@@ -487,13 +487,13 @@ impl ModelRunner {
     /// zero rows), so its forward launches other kernels than another member's.
     /// The blocks of its model's declaration this rank holds, by name, each at its place: empty
     /// for a model that is one whole block.
-    pub(crate) fn placed_blocks(&self) -> &BTreeMap<String, evoserve::mesh::DeviceMesh> {
+    pub(crate) fn placed_blocks(&self) -> &BTreeMap<String, hlse::mesh::DeviceMesh> {
         &self.member.blocks
     }
 
     pub(crate) fn sequence_parallel(&self) -> bool {
         let splits =
-            |mesh: &evoserve::mesh::DeviceMesh| mesh.sequence.parts > 1 || mesh.gather.parts > 1;
+            |mesh: &hlse::mesh::DeviceMesh| mesh.sequence.parts > 1 || mesh.gather.parts > 1;
         self.member.sequence.split.size() > 1 || self.member.blocks.values().any(splits)
     }
 
@@ -552,7 +552,7 @@ impl ModelRunner {
         // axis.
         let (mesh, unread) = match &self.declared {
             Some(declared) => (
-                evoserve::mesh::DeviceMesh::WHOLE,
+                hlse::mesh::DeviceMesh::WHOLE,
                 super::blocks::unread(declared, &self.engine_config().parallel.worker_groups)?,
             ),
             None => (
@@ -899,7 +899,7 @@ pub(crate) struct Member {
     /// This rank's place in each block of its worker group that holds it, by the block's name,
     /// for a model placed by its blocks (`super::blocks::place`); empty for a model that is one
     /// whole block.
-    pub(super) blocks: BTreeMap<String, evoserve::mesh::DeviceMesh>,
+    pub(super) blocks: BTreeMap<String, hlse::mesh::DeviceMesh>,
 }
 
 impl Member {

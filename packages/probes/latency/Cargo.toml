@@ -7,7 +7,7 @@ publish = false
 description = "Three probes of the request path: time to first token and inter-token latency, the queue's length each step, and the device time of every kernel."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 request-probes.workspace = true
 step-probes.workspace = true
 

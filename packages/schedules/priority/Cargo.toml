@@ -7,11 +7,11 @@ publish = false
 description = "Fairness and priority as a schedule package: requests served by stated priority, then least service, then arrival."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the schedule's calls from.
-evoserve-testing.workspace = true
+hlse-testing.workspace = true
 
 [lints]
 workspace = true

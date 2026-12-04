@@ -10,7 +10,7 @@
 #include <cstdint>
 
 // Grid: `(ceil(tokens / 128), 1, 1)`, Block: `(128, 1, 1)` (4 warps).
-extern "C" __global__ void __launch_bounds__(128) evoserve_columns_build(
+extern "C" __global__ void __launch_bounds__(128) hlse_columns_build(
     const uint32_t* offsets,
     const uint32_t* lengths,
     const uint32_t* queries,

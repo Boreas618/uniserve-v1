@@ -12,9 +12,9 @@
 # included: at the limit the harness is stopped and the run is invalid. A bundle that exists is
 # never overwritten: earlier evidence is moved out of the canonical path by hand. Whatever the
 # outcome, every process of the run's deployment is stopped before the script returns. The run
-# holds the host's measurement lock, the file EVOSERVE_MEASURE_LOCK names, for its whole run
+# holds the host's measurement lock, the file HLSE_MEASURE_LOCK names, for its whole run
 # (tools/cases/scripts/measure_lock.sh):
-#   EVOSERVE_MEASURE_LOCK=<the host's measurement lock> \
+#   HLSE_MEASURE_LOCK=<the host's measurement lock> \
 #     tools/cases/composition/run_point.sh single-rates r1 3600
 set -uo pipefail
 
@@ -28,13 +28,13 @@ main() {
 
   # The cases' configuration (../scripts/env.sh); the profile reads these variables.
   source "$REPO/tools/cases/scripts/env.sh"
-  export PATH EVOSERVE_CASES_STATE
-  export COMPOSITION_WORK=${COMPOSITION_WORK:-$EVOSERVE_CASES_WORK/composition}
-  export COMPOSITION_ROWS=${COMPOSITION_ROWS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/composition}
-  export COMPOSITION_BIN=${COMPOSITION_BIN:-$EVOSERVE_CASES_WORK/ownership-binaries/release}
+  export PATH HLSE_CASES_STATE
+  export COMPOSITION_WORK=${COMPOSITION_WORK:-$HLSE_CASES_WORK/composition}
+  export COMPOSITION_ROWS=${COMPOSITION_ROWS:-$HLSE_ARTIFACTS_DIR/cases/prompts/composition}
+  export COMPOSITION_BIN=${COMPOSITION_BIN:-$HLSE_CASES_WORK/ownership-binaries/release}
   export MAX_JOBS=8 CARGO_BUILD_JOBS=16
   export CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-0,1}
-  out=$EVOSERVE_ARTIFACTS_DIR/ownership/composition/$run
+  out=$HLSE_ARTIFACTS_DIR/ownership/composition/$run
 
   # The points the selection runs: a suite's, or the point itself.
   points=$(python3 - "$HERE/profiles.toml" "$selection" <<'EOF'
@@ -65,7 +65,7 @@ EOF
     return 1
   fi
 
-  # The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends; a caller
+  # The host's measurement lock (HLSE_MEASURE_LOCK), held until the script ends; a caller
   # that holds it already (`flock -x LOCK run_point.sh ...`) passes its descriptor, and the
   # evaluator takes it through the descriptor it inherits.
   source "$REPO/tools/cases/scripts/measure_lock.sh"
@@ -80,10 +80,10 @@ EOF
   fi
   # The deployment's caches lie on this host's own disk (profiles.py, CACHE): its compile
   # environment and modules take tens of GB.
-  mkdir -p "$EVOSERVE_CASES_STATE/compile-venv"
-  free_gb=$(df -BG --output=avail "$EVOSERVE_CASES_STATE" | tail -1 | tr -dc 0-9)
+  mkdir -p "$HLSE_CASES_STATE/compile-venv"
+  free_gb=$(df -BG --output=avail "$HLSE_CASES_STATE" | tail -1 | tr -dc 0-9)
   if [ "$free_gb" -lt 60 ]; then
-    echo "run_point.sh: ${free_gb} GB free under $EVOSERVE_CASES_STATE, below 60 GB" >&2
+    echo "run_point.sh: ${free_gb} GB free under $HLSE_CASES_STATE, below 60 GB" >&2
     return 1
   fi
   for gpu in ${CUDA_VISIBLE_DEVICES//,/ }; do
@@ -99,7 +99,7 @@ EOF
 
   # The transfer calibration the packages name, measured on this run's GPUs: the Transfer Server
   # copies a handoff's pages by it.
-  if ! "$COMPOSITION_BIN/evoserve" storage-server calibrate --output "$EVOSERVE_CASES_STATE/calibration-composition.json" \
+  if ! "$COMPOSITION_BIN/hlse" storage-server calibrate --output "$HLSE_CASES_STATE/calibration-composition.json" \
       > "$out/calibration-$selection.log" 2>&1; then
     echo "run_point.sh: the transfer calibration failed: $out/calibration-$selection.log" >&2
     return 1
@@ -116,13 +116,13 @@ EOF
     date -u +%FT%TZ
     uname -n
     echo "commit $(git -C "$REPO" rev-parse HEAD) $(git -C "$REPO" status --short | wc -l) modified"
-    sha256sum "$COMPOSITION_BIN/evoserve" "$COMPOSITION_BIN/evoserve-eval"
+    sha256sum "$COMPOSITION_BIN/hlse" "$COMPOSITION_BIN/hlse-eval"
     echo "GPUs $CUDA_VISIBLE_DEVICES, state $COMPOSITION_STATE"
     uptime
     free -g
     nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
     nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
-    ps -eo pid,etimes,cmd | grep -E 'evoserve|sglang|vllm' | grep -v grep
+    ps -eo pid,etimes,cmd | grep -E 'hlse|sglang|vllm' | grep -v grep
   }
   host_state > "$out/host-start-$selection.txt" 2>&1
 
@@ -132,7 +132,7 @@ EOF
 
   cd "$REPO" || return 1
   timeout --signal=TERM --kill-after=120 "$limit" \
-    "$COMPOSITION_BIN/evoserve-eval" run --config "$HERE/profiles.toml" "$selection" \
+    "$COMPOSITION_BIN/hlse-eval" run --config "$HERE/profiles.toml" "$selection" \
     --output-root "$out" --launch-timeout-s 1800 "${reuse[@]}" > "$out/harness-$selection.log" 2>&1
   status=$?
   echo "exit status $status" >> "$out/harness-$selection.log"

@@ -52,7 +52,7 @@ use std::path::{Path, PathBuf};
 
 /// The node's registration file: one for the deployments of every user of the node, in the
 /// system's temporary directory, which every user writes.
-pub(crate) const NODE: &str = "evoserve-gpus";
+pub(crate) const NODE: &str = "hlse-gpus";
 
 /// The bytes of one GPU's slot: the holder's description, padded with NULs.
 const SLOT: u64 = 256;

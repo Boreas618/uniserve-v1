@@ -10,10 +10,10 @@
 
 mod support;
 
-use evoserve_core::Machine;
-use evoserve_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
-use evoserve_core::serving::{Input as ServingInput, Output as ServingOutput};
-use evoserve_core::storage::{Cause, Completion, Medium, OwnerId, Request};
+use hlse_core::Machine;
+use hlse_core::contexts::{ContextDecl, Contexts, Input as ContextInput, Kind, Output};
+use hlse_core::serving::{Input as ServingInput, Output as ServingOutput};
+use hlse_core::storage::{Cause, Completion, Medium, OwnerId, Request};
 use support::{
     Answering, BLOCK, KV, Pool, answer_next, arrive, context_state, decide, finish, key, launches,
     mapped_prefix, place, publish, serving, settled, step,

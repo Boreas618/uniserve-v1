@@ -13,8 +13,8 @@
 use chat::conversation::{Content, ContentPart, Conversation, Message};
 use chat::{Formats, output::THINK as REASONING};
 use serde_json::Value;
-use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{Completion, Messages, Piece, Processor, Prompt, Refusal};
+use hlse::checkpoint::Checkpoint;
+use hlse::processor::{Completion, Messages, Piece, Processor, Prompt, Refusal};
 
 const BOS: &str = "<｜begin▁of▁sentence｜>";
 const EOS: &str = "<｜end▁of▁sentence｜>";
@@ -38,7 +38,7 @@ const FORMATS: Formats = Formats {
 pub struct Encoding;
 
 impl Processor for Encoding {
-    fn open(_checkpoint: &Checkpoint) -> evoserve::Result<Self> {
+    fn open(_checkpoint: &Checkpoint) -> hlse::Result<Self> {
         Ok(Self)
     }
 
@@ -112,7 +112,7 @@ impl Processor for Encoding {
 
     /// The completion's reasoning up to the `</think>` the model writes, when the prompt opened
     /// it, and its content after it, without the end-of-sentence token.
-    fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
+    fn parse(&self, completion: &Completion) -> hlse::Result<Vec<u8>> {
         let text = completion.text().trim_end_matches(EOS);
         let trimmed = Completion::new(text, completion.finished(), completion.reasoning());
 

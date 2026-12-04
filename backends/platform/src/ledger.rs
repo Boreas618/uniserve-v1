@@ -12,20 +12,20 @@
 //! stream covers an overwritten event record ([`DeviceLedger::retire_point`]), keeping live state
 //! bounded by in-flight work.
 //!
-//! Set `EVOSERVE_DEVICE_LEDGER=1` to activate the process-wide ledger on its own; full
-//! `EVOSERVE_MEMORY_TRACE` runs (without a `EVOSERVE_MEMORY_TRACE_RECORDS` filter) also run the
-//! ledger unless `EVOSERVE_DEVICE_LEDGER=0` is set explicitly.
+//! Set `HLSE_DEVICE_LEDGER=1` to activate the process-wide ledger on its own; full
+//! `HLSE_MEMORY_TRACE` runs (without a `HLSE_MEMORY_TRACE_RECORDS` filter) also run the
+//! ledger unless `HLSE_DEVICE_LEDGER=0` is set explicitly.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use evoserve_core::device::{DeviceInput, DeviceModel, DeviceOutput, Item};
-use evoserve_core::machine::Machine;
+use hlse_core::device::{DeviceInput, DeviceModel, DeviceOutput, Item};
+use hlse_core::machine::Machine;
 
 use crate::trace::{EntryWrite, IssueOp, Range, Rank};
 
-pub use evoserve_core::device::Rule;
+pub use hlse_core::device::Rule;
 
 /// Fast non-cryptographic hasher for trusted internal ledger keys (handles, addresses, offsets).
 #[derive(Default)]
@@ -111,11 +111,11 @@ const FLAG_UNOBSERVED_WRITE: u8 = 1 << 3;
 const UNSET_ENTRY: usize = usize::MAX;
 
 /// Environment variable controlling the process-wide device ledger:
-/// - `1` / `true` / `on` / `strict`: enable the ledger even without `EVOSERVE_MEMORY_TRACE`;
-/// - `0` / `false` / `off`: disable the ledger even when `EVOSERVE_MEMORY_TRACE` is set;
-/// - unset: enabled when full `EVOSERVE_MEMORY_TRACE` is active (no `EVOSERVE_MEMORY_TRACE_RECORDS`
+/// - `1` / `true` / `on` / `strict`: enable the ledger even without `HLSE_MEMORY_TRACE`;
+/// - `0` / `false` / `off`: disable the ledger even when `HLSE_MEMORY_TRACE` is set;
+/// - unset: enabled when full `HLSE_MEMORY_TRACE` is active (no `HLSE_MEMORY_TRACE_RECORDS`
 ///   filter), disabled otherwise.
-pub const ENV: &str = "EVOSERVE_DEVICE_LEDGER";
+pub const ENV: &str = "HLSE_DEVICE_LEDGER";
 
 /// Dedicated model stream used to synthesize an initial observed fill for a read of memory whose
 /// contents predate the ledger (never mapped or placed through the ledger).

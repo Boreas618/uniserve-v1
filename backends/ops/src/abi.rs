@@ -13,12 +13,12 @@
 //! A native package's entry receives one `#[repr(C)]` call structure, defined once in its
 //! operator's module and deriving [`Layout`]. The C declarations a package compiles against are
 //! generated from those definitions by cbindgen: one header per operator interface,
-//! `evoserve_<operator>.h`, and `evoserve_abi.h` for what they share, the element-type numbering
-//! ([`ElementType`], rendered as `evoserve_dtype`) and the error buffer ([`MESSAGE`], rendered as
-//! `EVOSERVE_MESSAGE`). Each header ends with the size and every field offset of each of its
+//! `hlse_<operator>.h`, and `hlse_abi.h` for what they share, the element-type numbering
+//! ([`ElementType`], rendered as `hlse_dtype`) and the error buffer ([`MESSAGE`], rendered as
+//! `HLSE_MESSAGE`). Each header ends with the size and every field offset of each of its
 //! structures as Rust lays it out, asserted, so a declaration the C compiler lays out otherwise
 //! fails the package's build. The headers are files of the kernel-source library
-//! `evoserve_kernels` (`backends/compile/python/kernels/src/evoserve_kernels/include/`), which the
+//! `hlse_kernels` (`backends/compile/python/kernels/src/hlse_kernels/include/`), which the
 //! compile environment (`backends/compile/python`) installs, digests into every module's key and
 //! passes as the include directory of every native compilation. `cargo test -p ops --test headers`
 //! regenerates them and compares them with the committed files; `UPDATE_EXPECT=1` writes the new
@@ -26,8 +26,8 @@
 //!
 //! An enumeration a package reads, in a call field or in a definition its build compiles in, is
 //! rendered with its enumerators named `<ENUMERATION>_<VARIANT>` in capitals: the element type a
-//! key spells `bf16` is `EVOSERVE_DTYPE_BF16`, the weight order `nxk` is
-//! `EVOSERVE_WEIGHT_ORDER_NXK`. A variant's name is its spelling in a kernel key, so a build module
+//! key spells `bf16` is `HLSE_DTYPE_BF16`, the weight order `nxk` is
+//! `HLSE_WEIGHT_ORDER_NXK`. A variant's name is its spelling in a kernel key, so a build module
 //! spells the enumerator a constant names by that one rule.
 
 use std::ffi::{CStr, c_char};

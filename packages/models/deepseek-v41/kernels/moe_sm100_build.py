@@ -12,13 +12,13 @@ prefetches in the shared-expert kernels.
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def _write_native_metadata(request, signature: dict[str, str]) -> None:
-    """Write `metadata.json` for a `cuda.native` `evoserve_launch` module."""
+    """Write `metadata.json` for a `cuda.native` `hlse_launch` module."""
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": signature,
         "error_bytes": 512,
     }
@@ -45,9 +45,9 @@ def compile(request):
             source=source,
             standard="c++17",
             definitions={
-                "EVOSERVE_KERNEL_ALIGN": 1,
-                "EVOSERVE_TOP": top,
-                "EVOSERVE_BLOCK_M": block_m,
+                "HLSE_KERNEL_ALIGN": 1,
+                "HLSE_TOP": top,
+                "HLSE_BLOCK_M": block_m,
             },
         )
         signature = {
@@ -71,9 +71,9 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_NATIVE_EXPERT_UP": 1,
-                "EVOSERVE_TOP": top,
-                "EVOSERVE_UP_PACKED_SCALES": 1 if packed_scales else 0,
+                "HLSE_NATIVE_EXPERT_UP": 1,
+                "HLSE_TOP": top,
+                "HLSE_UP_PACKED_SCALES": 1 if packed_scales else 0,
             },
         )
         cuda.native(request, [unit], libraries=["cuda"])
@@ -108,7 +108,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"EVOSERVE_NATIVE_EXPERT_DN": 1},
+            definitions={"HLSE_NATIVE_EXPERT_DN": 1},
         )
         cuda.native(request, [unit], libraries=["cuda"])
         _write_native_metadata(
@@ -139,7 +139,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={"EVOSERVE_NATIVE_SHARED_UP": 1},
+            definitions={"HLSE_NATIVE_SHARED_UP": 1},
         )
         cuda.native(request, [unit], libraries=["cuda"])
         _write_native_metadata(
@@ -170,8 +170,8 @@ def compile(request):
             source=source,
             standard="c++20",
             definitions={
-                "EVOSERVE_NATIVE_SHARED_DN": 1,
-                "EVOSERVE_TOP": top,
+                "HLSE_NATIVE_SHARED_DN": 1,
+                "HLSE_TOP": top,
             },
         )
         cuda.native(request, [unit], libraries=["cuda"])

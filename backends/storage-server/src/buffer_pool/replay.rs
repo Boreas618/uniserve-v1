@@ -23,8 +23,8 @@ use super::trace::{
     RETIRE_REGION, REVOKED, ROLL_BACK, START, TICK, Task, WITHDRAW,
 };
 use super::{BufferPool, ClientId, QueueId, Revoke};
-use evoserve_core::Machine;
-pub(crate) use evoserve_core::buffer_pool::model::{SessionNames, joined, stated_request};
+use hlse_core::Machine;
+pub(crate) use hlse_core::buffer_pool::model::{SessionNames, joined, stated_request};
 
 /// What the buffer pool's thread holds for a pool between its inputs, as a replay holds it:
 /// the revocations the pool asked and no input answered yet, the tokens of what it asked its

@@ -1,6 +1,6 @@
 """Build module for the fused `greedy_sample` CUDA cubin."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 DTYPE_CODES = {
     "fp32": (0, "*fp32"),
@@ -25,10 +25,10 @@ def compile(request):
         source=request.package / "greedy_sample.cu",
         standard="c++20",
         definitions={
-            "EVOSERVE_LOGITS_DTYPE": dtype_code,
-            "EVOSERVE_EXTRAS": extras,
-            "EVOSERVE_HISTORY": history,
-            "EVOSERVE_WARPS": warps,
+            "HLSE_LOGITS_DTYPE": dtype_code,
+            "HLSE_EXTRAS": extras,
+            "HLSE_HISTORY": history,
+            "HLSE_WARPS": warps,
         },
     )
     signature = {
@@ -50,7 +50,7 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name="evoserve_greedy_sample",
+            name="hlse_greedy_sample",
             warps=warps,
             signature=signature,
         ),

@@ -1,4 +1,4 @@
-//! What every EvoServe process shares: its runtime files, the endpoints it binds and the
+//! What every HLSE process shares: its runtime files, the endpoints it binds and the
 //! readiness record that reports them, a deployment's servers on a node, the one connection every
 //! process interface runs on, logging and the stop signals.
 //!
@@ -29,7 +29,7 @@
 //! A process finds a program it starts that is installed apart from it, such as the media
 //! component, by one rule ([`program`]).
 //!
-//! A supervisor resolves and downloads checkpoints through the `evoserve-download` helper
+//! A supervisor resolves and downloads checkpoints through the `hlse-download` helper
 //! process, whose interface and client are [`download`].
 //!
 //! A process maps the files it reads in place, such as a checkpoint's shards, read-only

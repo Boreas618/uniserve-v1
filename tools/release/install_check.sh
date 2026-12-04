@@ -5,15 +5,15 @@
 # unpacks it apart from the checkout, installs it into a fresh Python environment with
 # `uv pip install` (a release build of the executables through setuptools-rust), removes the
 # unpacked source, and then requires:
-#   - the installed executables `evoserve` (`--help`) and `evoserve-download` to run;
-#   - `evoserve sysroot` to name the sysroot installed beside the executable,
-#     `<environment>/share/evoserve`, which holds the built-in packages (docs/configuration.md,
+#   - the installed executables `hlse` (`--help`) and `hlse-download` to run;
+#   - `hlse sysroot` to name the sysroot installed beside the executable,
+#     `<environment>/share/hlse`, which holds the built-in packages (docs/configuration.md,
 #     Sysroot);
 #   - the README's video quickstart package, which names the interface crate and the MiniMax-H3
 #     package by their paths in that sysroot, to resolve to the sysroot's packages;
 #   - the installed distribution to state `License-Expression: Apache-2.0` and to carry LICENSE
 #     and NOTICE;
-#   - the installed distribution to hold no GPL component: no media component (`evoserve-media`),
+#   - the installed distribution to hold no GPL component: no media component (`hlse-media`),
 #     no FFmpeg or libx264 library, and no installed executable that links one;
 #   - with no media component installed, the preparation of a text deployment (the quickstart's
 #     package, over the repository's tiny Qwen3-MoE checkpoint) to succeed and reach its engine's
@@ -48,10 +48,10 @@ cp -r "$source_dir/tests/crates/testkit/data/qwen3/qwen3_moe/bf16" "$work/checkp
 # What the installation runs must not come from the unpacked source.
 rm -rf "$source_dir"
 
-"$environment/bin/evoserve" --help > /dev/null
-echo "ok    evoserve runs from the installation"
+"$environment/bin/hlse" --help > /dev/null
+echo "ok    hlse runs from the installation"
 
-# The helper executables are spawned by `evoserve` with an inherited channel descriptor; started
+# The helper executables are spawned by `hlse` with an inherited channel descriptor; started
 # without one, a helper that loads and runs refuses its arguments by naming `--channel`.
 helper() {
     local program=$1 output
@@ -66,17 +66,17 @@ helper() {
     fi
     echo "ok    $program runs from the installation"
 }
-helper evoserve-download
+helper hlse-download
 
 # The installed executable serves the sysroot beside it, never the source it was built from,
 # which is gone.
-sysroot=$("$environment/bin/evoserve" sysroot)
-if [[ $sysroot != "$(cd "$environment/share/evoserve" && pwd -P)" ]] \
+sysroot=$("$environment/bin/hlse" sysroot)
+if [[ $sysroot != "$(cd "$environment/share/hlse" && pwd -P)" ]] \
     || [[ ! -f $sysroot/packages/builtins/Cargo.toml ]]; then
-    echo "FAIL: the installed evoserve serves the sysroot $sysroot" >&2
+    echo "FAIL: the installed hlse serves the sysroot $sysroot" >&2
     exit 1
 fi
-echo "ok    evoserve serves the sysroot installed beside it"
+echo "ok    hlse serves the sysroot installed beside it"
 
 # The README's video quickstart: a package of its own, outside every Cargo workspace, composed of
 # the interface crate and the MiniMax-H3 package by their paths in the sysroot.
@@ -84,7 +84,7 @@ quickstart=$(mktemp -d)
 trap 'rm -rf "$quickstart"' EXIT
 (cd "$quickstart" && cargo new --quiet --vcs none fasth3)
 cat >> "$quickstart/fasth3/Cargo.toml" <<TOML
-evoserve = { path = "$sysroot/sdk/evoserve" }
+hlse = { path = "$sysroot/sdk/hlse" }
 minimax-h3 = { path = "$sysroot/packages/models/minimax-h3" }
 TOML
 echo 'fn main() { minimax_h3::register(); }' > "$quickstart/fasth3/src/main.rs"
@@ -98,7 +98,7 @@ manifests = {
     package["name"]: Path(package["manifest_path"])
     for package in json.load(sys.stdin)["packages"]
 }
-for name in ("evoserve", "minimax-h3"):
+for name in ("hlse", "minimax-h3"):
     if not manifests[name].is_relative_to(sysroot):
         raise SystemExit(f"FAIL: {name} resolves to {manifests[name]}")
 ' "$sysroot"
@@ -111,7 +111,7 @@ import re
 import subprocess
 from importlib import metadata
 
-distribution = metadata.distribution("evoserve")
+distribution = metadata.distribution("hlse")
 expression = distribution.metadata["License-Expression"]
 if expression != "Apache-2.0":
     raise SystemExit(f"FAIL: License-Expression is {expression!r}")
@@ -124,7 +124,7 @@ print("ok    the distribution states Apache-2.0 and carries LICENSE and NOTICE")
 
 # The GPL components: the media component, and FFmpeg's and libx264's libraries, by file and by
 # what an installed executable links.
-gpl = re.compile(r"^(evoserve-media|lib(av\w+|sw\w+|postproc|x264)\.so(\.\d+)*)$")
+gpl = re.compile(r"^(hlse-media|lib(av\w+|sw\w+|postproc|x264)\.so(\.\d+)*)$")
 held = [str(path) for path in distribution.files or [] if gpl.match(path.name)]
 if held:
     raise SystemExit(f"FAIL: the distribution holds GPL components {held}")
@@ -156,7 +156,7 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
-[package.metadata.evoserve]
+[package.metadata.hlse]
 model = "$model"
 admin_config = { host = "127.0.0.1", port = 0 }
 
@@ -164,28 +164,28 @@ admin_config = { host = "127.0.0.1", port = 0 }
 TOML
 }
 
-# `evoserve serve` of the package `$1` with no device visible and no media component reachable:
+# `hlse serve` of the package `$1` with no device visible and no media component reachable:
 # PATH holds the installation, the toolchain cargo reads the package with, and the system's
 # programs. Prints what it wrote; the start ends with an error, so the status is not checked.
 serve() {
     local cargo
     cargo=$(dirname "$(command -v cargo)")
-    env -u EVOSERVE_MEDIA_BIN \
+    env -u HLSE_MEDIA_BIN \
         PATH="$environment/bin:$cargo:/usr/bin:/bin" \
         CUDA_VISIBLE_DEVICES= \
         XDG_RUNTIME_DIR="$runtime" XDG_STATE_HOME="$runtime" \
-        timeout 300 "$environment/bin/evoserve" serve "$work/$1" 2>&1 || true
+        timeout 300 "$environment/bin/hlse" serve "$work/$1" 2>&1 || true
 }
 # The deployments' runtime directory, on a short path as a user's runtime directory is: the
 # sockets in it are bound by their paths, which a Unix socket address bounds to 107 bytes.
-runtime=$(mktemp -d /tmp/evoserve-install-check.XXXXXX)
+runtime=$(mktemp -d /tmp/hlse-install-check.XXXXXX)
 trap 'rm -rf "$runtime"' EXIT
 
 # The text quickstart: its preparation needs no media component, and its start goes on to the
 # engine's, which a host with no visible device refuses.
 package text "$work/checkpoint"
 output=$(serve text)
-if [[ $output != *"failed to start the EvoServe engine"* || $output == *evoserve-media* ]]; then
+if [[ $output != *"failed to start the HLSE engine"* || $output == *hlse-media* ]]; then
     printf '%s\n' "$output" >&2
     echo "FAIL: the text deployment's preparation did not reach its engine's start" >&2
     exit 1
@@ -200,8 +200,8 @@ mkdir -p "$work/pipeline"
 echo '{"_class_name": "MiniMaxH3ModularPipeline"}' > "$work/pipeline/modular_model_index.json"
 package video "$work/pipeline"
 output=$(serve video)
-for stated in "this host cannot serve a video deployment" "\`evoserve-media\` is not installed" \
-    "GPL-3.0-or-later" "--features vendored" "EVOSERVE_MEDIA_BIN"; do
+for stated in "this host cannot serve a video deployment" "\`hlse-media\` is not installed" \
+    "GPL-3.0-or-later" "--features vendored" "HLSE_MEDIA_BIN"; do
     if [[ $output != *"$stated"* ]]; then
         printf '%s\n' "$output" >&2
         echo "FAIL: a video deployment without the media component was not refused naming it" >&2

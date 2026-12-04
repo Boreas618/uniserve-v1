@@ -7,7 +7,7 @@ publish = false
 description = "An update's judge: how often the code on trial chooses another token than the code that serves, on the same inputs."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

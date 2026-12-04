@@ -13,15 +13,15 @@
 //! is.
 
 use layers::ops::{Gemm, GemmArgs, TensorExt, WeightOrder};
-use evoserve::checkpoint::{Load, LoadArgs};
-use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::DType;
-use evoserve::{Error, Result, register};
+use hlse::checkpoint::{Load, LoadArgs};
+use hlse::compute::{self, Arg, Constant, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::tensor::DType;
+use hlse::{Error, Result, register};
 
 /// The product's source: the Triton function `_gemm_f16_kernel` of the module `gemm_f16`.
 const SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("gemm_f16.py", "gemm_f16.py")],
+    files: &[hlse::kernel_file!("gemm_f16.py", "gemm_f16.py")],
     module: "gemm_f16",
     kernel: "_gemm_f16_kernel",
 };

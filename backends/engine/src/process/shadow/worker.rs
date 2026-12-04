@@ -377,7 +377,7 @@ impl Failure {
     }
 }
 
-/// The sandbox's process (`evoserve engine --shadow-worker SPEC --shadow-ipc IPC`): reads its
+/// The sandbox's process (`hlse engine --shadow-worker SPEC --shadow-ipc IPC`): reads its
 /// specification, sets up ([`Session::load`], then `Loaded`), computes its baseline under the
 /// engine's grant ([`Session::compute_baseline`], then `Ready`) and serves the engine's requests
 /// until the engine shuts it down or is gone.

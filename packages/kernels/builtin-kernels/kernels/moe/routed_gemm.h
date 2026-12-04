@@ -14,9 +14,9 @@
 // and the operands the runner takes. An entry unit includes its call structure's header, then
 // this one, states those differences as a `Product` (`using Runner`, `kOutput`, `runner()`,
 // `rows(call)`, `counts(call)`, `run(...)`) and defines its C entry as
-// `evoserve::trtllm::routed::entry<Product>(call, stream)`.
+// `hlse::trtllm::routed::entry<Product>(call, stream)`.
 //
-// The build states the shape as definitions (`evoserve_compile.trtllm.shape_definitions`).
+// The build states the shape as definitions (`hlse_compile.trtllm.shape_definitions`).
 
 #pragma once
 
@@ -34,47 +34,47 @@
 #include "flashinfer/trtllm/batched_gemm/trtllmGen_bmm_export/BatchedGemmInterface.h"
 #include "flashinfer/trtllm/fused_moe/runner.h"
 
-#include <evoserve_trtllm/cubins.h>
+#include <hlse_trtllm/cubins.h>
 
-#ifndef EVOSERVE_HIDDEN
-#error "EVOSERVE_HIDDEN is not defined; the build states the module's shape"
+#ifndef HLSE_HIDDEN
+#error "HLSE_HIDDEN is not defined; the build states the module's shape"
 #endif
-#ifndef EVOSERVE_INTERMEDIATE
-#error "EVOSERVE_INTERMEDIATE is not defined"
+#ifndef HLSE_INTERMEDIATE
+#error "HLSE_INTERMEDIATE is not defined"
 #endif
-#ifndef EVOSERVE_EXPERTS
-#error "EVOSERVE_EXPERTS is not defined"
+#ifndef HLSE_EXPERTS
+#error "HLSE_EXPERTS is not defined"
 #endif
-#ifndef EVOSERVE_TOP
-#error "EVOSERVE_TOP is not defined"
+#ifndef HLSE_TOP
+#error "HLSE_TOP is not defined"
 #endif
-#ifndef EVOSERVE_TILE_TOKENS
-#error "EVOSERVE_TILE_TOKENS is not defined"
+#ifndef HLSE_TILE_TOKENS
+#error "HLSE_TILE_TOKENS is not defined"
 #endif
-#ifndef EVOSERVE_TILE_COLUMNS
-#error "EVOSERVE_TILE_COLUMNS is not defined"
+#ifndef HLSE_TILE_COLUMNS
+#error "HLSE_TILE_COLUMNS is not defined"
 #endif
-#ifndef EVOSERVE_CLUSTER_ROWS
-#error "EVOSERVE_CLUSTER_ROWS is not defined"
+#ifndef HLSE_CLUSTER_ROWS
+#error "HLSE_CLUSTER_ROWS is not defined"
 #endif
-#ifndef EVOSERVE_CLUSTER_COLUMNS
-#error "EVOSERVE_CLUSTER_COLUMNS is not defined"
+#ifndef HLSE_CLUSTER_COLUMNS
+#error "HLSE_CLUSTER_COLUMNS is not defined"
 #endif
 
-namespace evoserve::trtllm::routed {
+namespace hlse::trtllm::routed {
 namespace {
 
 namespace btg = batchedGemm::trtllm::gen;
 
-constexpr int32_t kHidden = EVOSERVE_HIDDEN;
-constexpr int32_t kIntermediate = EVOSERVE_INTERMEDIATE;
-constexpr int32_t kExperts = EVOSERVE_EXPERTS;
-constexpr int32_t kTop = EVOSERVE_TOP;
+constexpr int32_t kHidden = HLSE_HIDDEN;
+constexpr int32_t kIntermediate = HLSE_INTERMEDIATE;
+constexpr int32_t kExperts = HLSE_EXPERTS;
+constexpr int32_t kTop = HLSE_TOP;
 // The MMA tactic the module's cubins were selected for: the module's constant tile and cluster.
-constexpr int32_t kTileTokens = EVOSERVE_TILE_TOKENS;
-constexpr int32_t kTileColumns = EVOSERVE_TILE_COLUMNS;
-constexpr int32_t kClusterRows = EVOSERVE_CLUSTER_ROWS;
-constexpr int32_t kClusterColumns = EVOSERVE_CLUSTER_COLUMNS;
+constexpr int32_t kTileTokens = HLSE_TILE_TOKENS;
+constexpr int32_t kTileColumns = HLSE_TILE_COLUMNS;
+constexpr int32_t kClusterRows = HLSE_CLUSTER_ROWS;
+constexpr int32_t kClusterColumns = HLSE_CLUSTER_COLUMNS;
 
 // The weights' block scales: the module serves the library's variants whose *weight* scales are
 // the plain `[experts, rows, columns/16]` table. The 8x4-tiled variants are a different shard
@@ -186,7 +186,7 @@ int launch(Call* call, void* stream) {
   //
   // 1. Single-K-tile routed GEMM (`contraction_k <= mTileK`, e.g. FC2 at `K = 128`): MMA duration
   //    already hides TMA latency with 4 stages, while deeper pipelines consume 218-230 KB of SMEM
-  //    and impede downstream PDL co-residency (`evoserve_combine_add_f32_bf16`). Selecting the
+  //    and impede downstream PDL co-residency (`hlse_combine_add_f32_bf16`). Selecting the
   //    minimum-SMEM valid config unlocks PDL overlap across all token tile sizes (`mTileN >= 8`).
   // 2. Narrow memory-bound multi-K-tile GEMM (`mTileN <= 8`, `contraction_k > mTileK`, e.g. FC1
   //    at `K = 2048`): 8-row MMA tiles are weight-bandwidth bound, so disabling 2x MMA loop
@@ -306,4 +306,4 @@ int entry(Call* call, void* stream) {
 }
 
 }  // namespace
-}  // namespace evoserve::trtllm::routed
+}  // namespace hlse::trtllm::routed

@@ -269,7 +269,7 @@ pub(crate) struct Sessions {
     /// The transports this host's Transfer Server crosses hosts by in a handoff, the first
     /// preferred (`storage_config.handoff_transports`): what every session is told it opens with,
     /// and the only ones an import crosses hosts by.
-    transports: Vec<evoserve::kv::Transport>,
+    transports: Vec<hlse::kv::Transport>,
     /// The deployments' peer secrets, which the server's admission checks, and which every
     /// helper that talks to another host proves there ([`super::peers`]).
     secrets: Secrets,

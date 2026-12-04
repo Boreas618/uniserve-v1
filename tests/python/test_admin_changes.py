@@ -1,6 +1,6 @@
-"""A change applied beside a case (:func:`evoserve_testing.admin.changing`).
+"""A change applied beside a case (:func:`hlse_testing.admin.changing`).
 
-The ``evoserve serve`` command is the external boundary here: a stand-in
+The ``hlse serve`` command is the external boundary here: a stand-in
 executable prints what the command prints, rolling the change back on
 ``SIGINT`` as the command does (``docs/admin.md``, Updates).
 """
@@ -13,8 +13,8 @@ import time
 from pathlib import Path
 
 import pytest
-from evoserve_testing import admin, packages
-from evoserve_testing.servers import Server
+from hlse_testing import admin, packages
+from hlse_testing.servers import Server
 
 pytestmark = pytest.mark.unit
 
@@ -22,20 +22,20 @@ pytestmark = pytest.mark.unit
 #: interrupted, in seconds: far longer than an interrupted change takes.
 TRIAL_S = 600
 
-#: The stand-in for ``evoserve serve``: on trial until `TRIAL_S` passed or
+#: The stand-in for ``hlse serve``: on trial until `TRIAL_S` passed or
 #: ``SIGINT`` arrived, then the revision's record line of the outcome.
 COMMAND = f"""#!{sys.executable}
 import signal, sys, time
 
 def rolled_back(*_):
-    print("evoserve: revision 2 rolled back", flush=True)
+    print("hlse: revision 2 rolled back", flush=True)
     sys.exit(1)
 
 signal.signal(signal.SIGINT, rolled_back)
-print("evoserve: update 2: trial", flush=True)
+print("hlse: update 2: trial", flush=True)
 # The package directory's name ends with the trial's seconds.
 time.sleep(float(sys.argv[-1].rsplit("-", 1)[-1]))
-print("evoserve: revision 2 converged", flush=True)
+print("hlse: revision 2 converged", flush=True)
 """
 
 
@@ -47,12 +47,12 @@ def _server(tmp_path: Path, trial_s: float) -> Server:
     """A deployment whose command is the stand-in, at revision 1, its
     package's directory name stating the stand-in's trial `trial_s`.
     """  # noqa: D205
-    command = tmp_path / "evoserve"
+    command = tmp_path / "hlse"
     command.write_text(COMMAND)
     command.chmod(0o755)
 
     package = tmp_path / f"trial-{trial_s}"
-    state = tmp_path / "state" / "evoserve" / "deployments" / package.name
+    state = tmp_path / "state" / "hlse" / "deployments" / package.name
     packages.write(state / "revisions" / "1" / "source", {"model": "m"})
     (state / "current").symlink_to(state / "revisions" / "1")
     # The record of the revision the change writes, which the command's
@@ -88,7 +88,7 @@ def test_a_failed_block_rolls_the_change_back_at_once(tmp_path: Path):
     assert time.monotonic() - began < TRIAL_S / 10
     result = applied.result()
     assert result.code == 1
-    assert "evoserve: revision 2 rolled back" in result.output
+    assert "hlse: revision 2 rolled back" in result.output
 
 
 def test_a_block_that_ends_leaves_the_change_to_end_by_itself(
@@ -101,4 +101,4 @@ def test_a_block_that_ends_leaves_the_change_to_end_by_itself(
 
     result = applied.result()
     assert result.code == 0
-    assert "evoserve: revision 2 converged" in result.output
+    assert "hlse: revision 2 converged" in result.output

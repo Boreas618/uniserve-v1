@@ -1,7 +1,7 @@
 // The process interface: how daemons and engine processes start, stop and
 // supervise the processes of a deployment.
 //
-// Every node runs one daemon (`evoserve serve`). The leader (node rank 0)
+// Every node runs one daemon (`hlse serve`). The leader (node rank 0)
 // accepts two kinds of peers on its process socket: the other nodes'
 // daemons, which join it, and the engine processes, which ask it to start
 // their workers on any node. The leader serves an engine's requests for its
@@ -20,7 +20,7 @@
 
 syntax = "proto3";
 
-package evoserve.process;
+package hlse.process;
 
 import "common.proto";
 
@@ -137,7 +137,7 @@ message HandoverStatus {
 message Refusal {
   oneof reason {
     // The peer speaks no version of the engine interface the daemon speaks.
-    evoserve.common.VersionRefusal version = 1;
+    hlse.common.VersionRefusal version = 1;
     // The peer is not one the socket it reached serves: an engine on the
     // members' address, a joining node on a process socket, or no peer at all.
     Unserved unserved = 2;
@@ -629,7 +629,7 @@ message Prepare {
   // The options the generation's graphs are captured for; the serving
   // generation's when absent. A generation of other options captures every
   // bucket of the shapes they give the runners.
-  optional evoserve.common.GraphOptions graphs = 5;
+  optional hlse.common.GraphOptions graphs = 5;
   // The number of the update that sends it (`proto::UPDATE_TAGS`), which the
   // reports it causes echo; 0 on a connection of an earlier version.
   uint64 update = 6;
@@ -880,7 +880,7 @@ message Report {
     Shrunk shrunk = 14;
     // A target's start lacks room in its GPUs' quotas and waits for `Room`.
     RoomWanted room_wanted = 15;
-    // A package's outbound connection asks (`evoserve::base::connect`,
+    // A package's outbound connection asks (`hlse::base::connect`,
     // `connection_write`, `connection_read`, `connection_close`), which the
     // leader daemon carries out over its connections (`server_config.egress`)
     // and answers with the command of the same `id`. Sent on a link whose
@@ -889,7 +889,7 @@ message Report {
     Send send = 17;
     Receive receive = 18;
     Hangup hangup = 19;
-    // A package's listener asks (`evoserve::base::listen`,
+    // A package's listener asks (`hlse::base::listen`,
     // `listener_accept`, `listener_close`), carried out by the leader daemon
     // and answered with the command of the same `id`. Sent on a link whose
     // agreed version is `proto::LISTENERS` or later.
@@ -1151,7 +1151,7 @@ message MemberExec {
   string image = 2;
   // Expected SHA-256 hex digest of `image` (empty skips digest verification).
   string digest = 3;
-  // When true, sets `EVOSERVE_SYSROOT` to `sysroot` (or unsets it when `sysroot` is empty);
+  // When true, sets `HLSE_SYSROOT` to `sysroot` (or unsets it when `sysroot` is empty);
   // when false, preserves the member's current environment.
   bool has_sysroot = 4;
   string sysroot = 5;

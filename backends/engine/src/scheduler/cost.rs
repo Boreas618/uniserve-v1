@@ -10,10 +10,10 @@
 //! (the routing account, which no scheduler owns, leaves with the first scheduler's report after
 //! it, as the probes' metrics do):
 //!
-//! - `evoserve_ledger_operations_total{operation}`, `evoserve_ledger_inputs_total{operation}` and
-//!   `evoserve_ledger_seconds_total{operation}`;
-//! - `evoserve_boundary_calls_total{call}`, `evoserve_boundary_fuel_total{call}` and
-//!   `evoserve_boundary_seconds_total{call}`.
+//! - `hlse_ledger_operations_total{operation}`, `hlse_ledger_inputs_total{operation}` and
+//!   `hlse_ledger_seconds_total{operation}`;
+//! - `hlse_boundary_calls_total{call}`, `hlse_boundary_fuel_total{call}` and
+//!   `hlse_boundary_seconds_total{call}`.
 //!
 //! The account only observes: nothing on the serving path reads it back. An entry's time is the
 //! wall time between two reads of the monotonic clock on the calling thread around it. The
@@ -32,7 +32,7 @@ use std::time::Instant;
 use proto::report::Sample;
 
 /// The ledger operations the scheduler performs on the verified core: the inputs of the serving
-/// machine (`evoserve_core::serving::Input`) and its decision.
+/// machine (`hlse_core::serving::Input`) and its decision.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Operation {
     /// A request arrived: registered, admitted and mounted in the three machines.
@@ -212,9 +212,9 @@ impl Ledger {
             let (calls, inputs, nanos) = self.tallies[operation as usize].take();
             let labels = [("operation", operation.name())];
             samples.extend([
-                counter("evoserve_ledger_operations_total", &labels, calls as f64),
-                counter("evoserve_ledger_inputs_total", &labels, inputs as f64),
-                counter("evoserve_ledger_seconds_total", &labels, seconds(nanos)),
+                counter("hlse_ledger_operations_total", &labels, calls as f64),
+                counter("hlse_ledger_inputs_total", &labels, inputs as f64),
+                counter("hlse_ledger_seconds_total", &labels, seconds(nanos)),
             ]);
         }
         samples
@@ -240,9 +240,9 @@ impl Boundary {
             let (calls, fuel, nanos) = self.tallies[decision as usize].take();
             let labels = [("call", decision.name())];
             samples.extend([
-                counter("evoserve_boundary_calls_total", &labels, calls as f64),
-                counter("evoserve_boundary_fuel_total", &labels, fuel as f64),
-                counter("evoserve_boundary_seconds_total", &labels, seconds(nanos)),
+                counter("hlse_boundary_calls_total", &labels, calls as f64),
+                counter("hlse_boundary_fuel_total", &labels, fuel as f64),
+                counter("hlse_boundary_seconds_total", &labels, seconds(nanos)),
             ]);
         }
         samples
@@ -276,23 +276,19 @@ impl Routes {
     }
 
     /// The samples of what accumulated since the last take, leaving the account empty
-    /// (`evoserve_boundary_*_total{call="route"}`).
+    /// (`hlse_boundary_*_total{call="route"}`).
     pub(super) fn samples(&self) -> Vec<Sample> {
         let labels = [("call", "route")];
         let take = |value: &AtomicU64| value.swap(0, Ordering::Relaxed);
         vec![
             counter(
-                "evoserve_boundary_calls_total",
+                "hlse_boundary_calls_total",
                 &labels,
                 take(&self.calls) as f64,
             ),
+            counter("hlse_boundary_fuel_total", &labels, take(&self.fuel) as f64),
             counter(
-                "evoserve_boundary_fuel_total",
-                &labels,
-                take(&self.fuel) as f64,
-            ),
-            counter(
-                "evoserve_boundary_seconds_total",
+                "hlse_boundary_seconds_total",
                 &labels,
                 seconds(take(&self.nanos)),
             ),
@@ -342,13 +338,10 @@ mod tests {
                 .find(|sample| sample.name == name && sample.labels["operation"] == operation)
                 .map(|sample| sample.value)
         };
-        assert_eq!(
-            value("evoserve_ledger_operations_total", "arrive"),
-            Some(2.0)
-        );
-        assert_eq!(value("evoserve_ledger_inputs_total", "arrive"), Some(3.0));
-        assert_eq!(value("evoserve_ledger_operations_total", "tick"), Some(1.0));
-        assert_eq!(value("evoserve_ledger_inputs_total", "tick"), Some(0.0));
+        assert_eq!(value("hlse_ledger_operations_total", "arrive"), Some(2.0));
+        assert_eq!(value("hlse_ledger_inputs_total", "arrive"), Some(3.0));
+        assert_eq!(value("hlse_ledger_operations_total", "tick"), Some(1.0));
+        assert_eq!(value("hlse_ledger_inputs_total", "tick"), Some(0.0));
         assert!(ledger.samples().iter().all(|sample| sample.value == 0.0));
     }
 }

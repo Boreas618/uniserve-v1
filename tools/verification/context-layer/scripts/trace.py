@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check `evoserve-core` `Contexts` runs against `Contexts.tla` with TLC.
+"""Check `hlse-core` `Contexts` runs against `Contexts.tla` with TLC.
 
 `core/tests/trace_alignment.rs` (`export_contexts_traces`) records runs of the
 implementation as JSONL: the configuration and initial state, then per input
@@ -18,7 +18,7 @@ WORK/exported. Environment:
     TLC_WORKERS       TLC worker threads per run (default 1)
     TLC_HEAP          Java heap per run (default 4g)
     CARGO_TARGET_DIR  the export's target directory (target/trace-align)
-    EVOSERVE_TOOLS_DIR, TLA_TOOLS  where `tlc.sh` finds the TLA+ tools
+    HLSE_TOOLS_DIR, TLA_TOOLS  where `tlc.sh` finds the TLA+ tools
 """
 
 import sys

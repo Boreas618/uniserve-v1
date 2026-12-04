@@ -7,7 +7,7 @@
 //! divide the running requests into ranges.
 //!
 //! Every period it reads the median of the running requests over the last `window`
-//! (`evoserve_scheduler_running_requests`) and the output token rate over the last period
+//! (`hlse_scheduler_running_requests`) and the output token rate over the last period
 //! (`generation_tokens_total`, vLLM's counter, which every scheduler advances by the tokens its
 //! steps commit, so the rate is the tokens generated within the period, running requests'
 //! included). The layout that serves is the one whose sizes the options state; once it has
@@ -24,14 +24,14 @@
 
 use std::collections::BTreeMap;
 
-use evoserve::controller::Controller;
-use evoserve::options::Options;
-use evoserve::register;
-use evoserve::stats::stats;
-use evoserve::time::{Duration, secs};
+use hlse::controller::Controller;
+use hlse::options::Options;
+use hlse::register;
+use hlse::stats::stats;
+use hlse::time::{Duration, secs};
 
 /// The series of the deployment's running requests.
-pub const RUNNING: &str = "evoserve_scheduler_running_requests";
+pub const RUNNING: &str = "hlse_scheduler_running_requests";
 
 /// The counter of the deployment's generated tokens, advanced as the schedulers commit them.
 pub const TOKENS: &str = "generation_tokens_total";
@@ -174,7 +174,7 @@ pub fn register(bounds: Bounds) {
 
 #[cfg(test)]
 mod tests {
-    use evoserve_testing::Base;
+    use hlse_testing::Base;
 
     use super::*;
 

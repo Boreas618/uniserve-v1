@@ -29,7 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from evoserve_testing.devices import check_cuda as checked
+from hlse_testing.devices import check_cuda as checked
 
 torch = pytest.importorskip("torch")
 
@@ -59,7 +59,7 @@ SOURCE = (
 WARPS = 32
 
 #: The parameter columns of a row and the filters' offsets
-#: (``evoserve::sampling::parameters``).
+#: (``hlse::sampling::parameters``).
 COLUMNS = 8
 TOP_K = 1
 TOP_P = 2
@@ -86,9 +86,9 @@ RELATIVE = 5e-6
 ABSOLUTE = 2.0**-40
 
 ENTRIES = (
-    "evoserve_sampling_from_logits",
-    "evoserve_sampling_distribution",
-    "evoserve_sampling_one_hot",
+    "hlse_sampling_from_logits",
+    "hlse_sampling_distribution",
+    "hlse_sampling_one_hot",
 )
 
 
@@ -110,7 +110,7 @@ class Sampler:
                 "-cubin",
                 f"-arch=sm_{major}{minor}",
                 "-std=c++20",
-                f"-DEVOSERVE_WARPS={WARPS}",
+                f"-DHLSE_WARPS={WARPS}",
                 str(SOURCE),
                 "-o",
                 str(cubin),
@@ -167,7 +167,7 @@ class Sampler:
         out = torch.full_like(logits, float("nan"))
         valid = torch.full((rows,), -1, dtype=torch.int32, device="cuda")
         self.launch(
-            "evoserve_sampling_distribution",
+            "hlse_sampling_distribution",
             rows,
             (
                 (logits.data_ptr(), ctypes.c_void_p),
@@ -196,7 +196,7 @@ class Sampler:
         tokens = torch.full((count,), -1, dtype=torch.int32, device="cuda")
         valid = torch.full((count,), -1, dtype=torch.int32, device="cuda")
         self.launch(
-            "evoserve_sampling_from_logits",
+            "hlse_sampling_from_logits",
             count,
             (
                 (row.data_ptr(), ctypes.c_void_p),
@@ -220,7 +220,7 @@ class Sampler:
             (rows, vocabulary), float("nan"), dtype=torch.float32
         ).cuda()
         self.launch(
-            "evoserve_sampling_one_hot",
+            "hlse_sampling_one_hot",
             rows,
             (
                 (chosen.data_ptr(), ctypes.c_void_p),

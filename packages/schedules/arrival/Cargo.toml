@@ -7,13 +7,13 @@ publish = false
 description = "The built-in schedule: first come first served, running requests first, prompts in chunks; in a shortage the least recently read free blocks, then the lowest-priority latest request."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 # The encoding of the soft state it hands to the schedule that replaces it.
 serde.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the schedule's calls from.
-evoserve-testing.workspace = true
+hlse-testing.workspace = true
 
 [lints]
 workspace = true

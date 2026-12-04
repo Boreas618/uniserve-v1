@@ -6,13 +6,13 @@ root = "../../.."
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${COMPOSITION_BIN}/evoserve", "serve", "${COMPOSITION_WORK}/packages/single"]
+command = ["${COMPOSITION_BIN}/hlse", "serve", "${COMPOSITION_WORK}/packages/single"]
 
 [servers.single.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
-XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
+XDG_CACHE_HOME = "${HLSE_CASES_STATE}/cache"
 XDG_STATE_HOME = "${COMPOSITION_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
@@ -21,13 +21,13 @@ CARGO_BUILD_JOBS = "16"
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${COMPOSITION_BIN}/evoserve", "serve", "${COMPOSITION_WORK}/packages/role"]
+command = ["${COMPOSITION_BIN}/hlse", "serve", "${COMPOSITION_WORK}/packages/role"]
 
 [servers.role.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
-XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
+XDG_CACHE_HOME = "${HLSE_CASES_STATE}/cache"
 XDG_STATE_HOME = "${COMPOSITION_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"
@@ -36,13 +36,13 @@ CARGO_BUILD_JOBS = "16"
 host = "127.0.0.1"
 port = 18811
 ready_path = "/health"
-command = ["${COMPOSITION_BIN}/evoserve", "serve", "${COMPOSITION_WORK}/packages/tenant"]
+command = ["${COMPOSITION_BIN}/hlse", "serve", "${COMPOSITION_WORK}/packages/tenant"]
 
 [servers.tenant.environment]
 CUDA_DEVICE_ORDER = "PCI_BUS_ID"
 CUDA_VISIBLE_DEVICES = "${CUDA_VISIBLE_DEVICES:-0,1}"
 HF_HUB_OFFLINE = "1"
-XDG_CACHE_HOME = "${EVOSERVE_CASES_STATE}/cache"
+XDG_CACHE_HOME = "${HLSE_CASES_STATE}/cache"
 XDG_STATE_HOME = "${COMPOSITION_STATE}"
 MAX_JOBS = "8"
 CARGO_BUILD_JOBS = "16"

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Self-authored Blackwell sm_100a CUDA C++ / inline PTX `tcgen05.mma.kind::mxf8f6f4.block_scale`
-// 128K Indexer Suite for DeepSeek-V4.1-Flash (compiled via `evoserve_compile.cuda.cubin`).
+// 128K Indexer Suite for DeepSeek-V4.1-Flash (compiled via `hlse_compile.cuda.cubin`).
 //
-// Kernels (selected via -DEVOSERVE_KERNEL_<NAME>):
+// Kernels (selected via -DHLSE_KERNEL_<NAME>):
 //   1. `index_score_full_sm100` (Level-1 full-context 64K/128K indexer):
 //      Persistent wave-exact `grid = min(requests * splits, 304)` (2 CTAs/SM), 7-warp (224 thr),
 //      STAGES=4 (85 KB dyn SMEM) hardware 2D-TMA (`16U4_ALIGN16B`, `SWIZZLE_128B`,
@@ -46,8 +46,8 @@
 #define DSV41_TOPK_BLOCKS 2048
 #endif
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL) || defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC) || \
-    defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4)
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) || \
+    defined(HLSE_KERNEL_INDEX_SCORE_CAND_G4)
 // Streaming 128K index keys exceed L2 capacity (134 MB > 126 MB L2); evict first so page tables,
 // output scores, and subsequent attention KV cache lines stay hot in L2.
 static constexpr uint64_t L2_EVICT_FIRST = 0x12F0000000000000ULL;
@@ -67,7 +67,7 @@ __device__ __forceinline__ uint32_t ld_global_u32(const void* ptr) {
   return v;
 }
 
-#ifndef EVOSERVE_KERNEL_SLICE_SWIZZLED_SCALES
+#ifndef HLSE_KERNEL_SLICE_SWIZZLED_SCALES
 __device__ __forceinline__ uint4 ld_global_u4(const void* ptr) {
   uint4 v;
   asm volatile("ld.global.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -115,8 +115,8 @@ __device__ __forceinline__ void mbar_arrive(uint32_t addr) {
   asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" : : "r"(addr));
 }
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL) || defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC) || \
-    defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4)
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) || \
+    defined(HLSE_KERNEL_INDEX_SCORE_CAND_G4)
 __device__ __forceinline__ void mbar_expect_tx(uint32_t addr, uint32_t tx_bytes) {
   asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;"
                :
@@ -172,8 +172,8 @@ __device__ __forceinline__ void tcgen05_commit(uint32_t mbar) {
                : "r"(mbar));
 }
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL) || defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC) || \
-    defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4)
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) || \
+    defined(HLSE_KERNEL_INDEX_SCORE_CAND_G4)
 // A rank-3 tile map `[pages, page_rows, dim0]` of a plane, built in shared memory: `dim0`
 // elements of a row, `page_rows` rows of a page `row_stride_bytes` apart, and `pages` pages
 // `page_stride_bytes` apart (a field of the context's pages in the device arena, whose pages lie
@@ -304,10 +304,10 @@ __device__ __forceinline__ uint32_t float_to_ordered_u32(float v) {
   uint32_t bits = __float_as_uint(v);
   return (bits >> 31) ? ~bits : (bits | 0x80000000u);
 }
-#endif  // !EVOSERVE_KERNEL_SLICE_SWIZZLED_SCALES
+#endif  // !HLSE_KERNEL_SLICE_SWIZZLED_SCALES
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL) || defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC) || \
-    defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4)
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) || \
+    defined(HLSE_KERNEL_INDEX_SCORE_CAND_G4)
 __device__ __forceinline__ void st_global_cs_u32(uint32_t* ptr, uint32_t v) {
   asm volatile("st.global.cs.u32 [%0], %1;" : : "l"(ptr), "r"(v) : "memory");
 }
@@ -332,7 +332,7 @@ __device__ __forceinline__ bool same_req_table_4pt(
 }
 #endif
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL) || defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND)
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_CAND)
 __device__ __forceinline__ int32_t find_request(
     const int32_t* __restrict__ offsets, int32_t requests, int32_t token) {
   int32_t lo = 0, hi = requests - 1;
@@ -345,8 +345,8 @@ __device__ __forceinline__ int32_t find_request(
 }
 #endif
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL) || defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC) || \
-    defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND)
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) || \
+    defined(HLSE_KERNEL_INDEX_SCORE_CAND)
 __device__ __forceinline__ void store_k_16u4(
     uint8_t* sk, int r, uint4 k0, uint4 k1, uint4 k2, uint4 k3) {
   int sw = r & 7;
@@ -361,8 +361,8 @@ __device__ __forceinline__ void store_k_16u4(
 }
 #endif
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL) || defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND) || \
-    (defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC) && (EVOSERVE_CONS_WARPS == 8))
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL) || defined(HLSE_KERNEL_INDEX_SCORE_CAND) || \
+    (defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) && (HLSE_CONS_WARPS == 8))
 __device__ __forceinline__ float reduce32_relu_weighted(const float v[32], const float* s_w) {
   const float4* w4 = reinterpret_cast<const float4*>(s_w);
   float4 w0 = w4[0];
@@ -382,7 +382,7 @@ __device__ __forceinline__ float reduce32_relu_weighted(const float v[32], const
 }
 #endif
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC) && (EVOSERVE_CONS_WARPS == 16)
+#if defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) && (HLSE_CONS_WARPS == 16)
 // Scalarized 8-float TMEM load + sequential-float4 bit-exact even/odd FMA accumulator matching
 // `reduce32_relu_weighted` to 0 ULP while keeping peak live regs minimal.
 __device__ __forceinline__ void tcgen05_ld_x8_regs(
@@ -454,8 +454,8 @@ __device__ __forceinline__ void reduce8_accum_add(
 }
 #endif
 
-#if defined(EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4) || \
-    (defined(EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC) && (EVOSERVE_CONS_WARPS == 8))
+#if defined(HLSE_KERNEL_INDEX_SCORE_CAND_G4) || \
+    (defined(HLSE_KERNEL_INDEX_SCORE_FULL_MC) && (HLSE_CONS_WARPS == 8))
 // 16-float TMEM load + bit-exact even/odd FMA accumulator matching `reduce32_relu_weighted` to
 // 0 ULP while halving peak live float registers (<= 64 regs, 0 spills -> true 2 CTAs/SM on sm_100a).
 __device__ __forceinline__ void tcgen05_ld_x16_regs(float v[16], uint32_t addr) {
@@ -524,17 +524,17 @@ __device__ __forceinline__ float reduce16_accum_finish(
 
 }  // namespace
 
-#ifdef EVOSERVE_KERNEL_INDEX_SCORE_FULL
+#ifdef HLSE_KERNEL_INDEX_SCORE_FULL
 // Persistent Wave-Exact 2D-TMA Level-1 Indexer:
 // Grid: [min(requests * splits, 304), 1, 1], Block: 224 threads (7 warps), 2 CTAs/SM.
 // Dynamic SMEM: 86,016 B (STAGES = 4 -> 2 CTAs/SM with 256 TMEM cols).
 // Warp 4 issues 4-deep hardware 2D-TMA loads (`L2_EVICT_LAST`), warp 6 independently loads
 // UE8M0 scales, warp 5 issues `tcgen05` MXFP4xE4M3 MMA, and warps 0..3 drain TMEM via x32
 // loads and emit streaming `st.global.cs.u32` scores.
-// When `EVOSERVE_EMIT_BLKMAX` is defined, also emits 8-key block-maxima `blk_max[q, b]` via
+// When `HLSE_EMIT_BLKMAX` is defined, also emits 8-key block-maxima `blk_max[q, b]` via
 // 3 warp-shuffle reductions and a single coalesced `uint4` store per warp for exact block-max
 // superset top-k selection (`SelectTopkFullBlkmax` & `SelectCandidateBlocksBlkmax`).
-#ifdef EVOSERVE_EMIT_BLKMAX
+#ifdef HLSE_EMIT_BLKMAX
 extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_blkmax_sm100(
     const uint8_t* __restrict__ q_codes_ptr,
     const uint8_t* __restrict__ q_scales_ptr,
@@ -987,7 +987,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
         uint32_t* out1 = scores_ptr + (local_t0 + 1) * capacity;
         uint32_t* out2 = scores_ptr + (local_t0 + 2) * capacity;
         uint32_t* out3 = scores_ptr + (local_t0 + 3) * capacity;
-#ifdef EVOSERVE_EMIT_BLKMAX
+#ifdef HLSE_EMIT_BLKMAX
         uint32_t* bm0 = blk_max_ptr + (local_t0 + 0) * max_blocks;
         uint32_t* bm1 = blk_max_ptr + (local_t0 + 1) * max_blocks;
         uint32_t* bm2 = blk_max_ptr + (local_t0 + 2) * max_blocks;
@@ -1027,7 +1027,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
             }
             sums[g] = reduce32_relu_weighted(v, s_w[g]);
           }
-#ifdef EVOSERVE_EMIT_BLKMAX
+#ifdef HLSE_EMIT_BLKMAX
           const bool in_range = (at < s_end);
           const int32_t blk0 = (s_start + bi * 128 + warp * 32) >> 3;
           const bool can_vec4 = ((max_blocks & 3) == 0) && (blk0 + 4 <= max_blocks);
@@ -1092,7 +1092,7 @@ extern "C" __global__ void __launch_bounds__(224, 2) dsv41_index_score_full_sm10
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_INDEX_SCORE_CAND
+#ifdef HLSE_KERNEL_INDEX_SCORE_CAND
 // Level-2 candidate-block indexer (low-BS `tokens < 48`):
 //   - Persistent `grid = min(tokens * splits, 608)` (TRUE 4 CTAs/SM = 608 slots).
 //   - STAGES = 2 (~39 KB static SMEM), ACC_BUFS = 2 (double-buffered TMEM acc[0..1] = 64 cols),
@@ -1411,7 +1411,7 @@ extern "C" __global__ void __launch_bounds__(288, 4) dsv41_index_score_cand_sm10
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_INDEX_SCORE_CAND_G4
+#ifdef HLSE_KERNEL_INDEX_SCORE_CAND_G4
 // 14-Warp 2-CTA/SM 2D-TMA Page-Strided Multi-Consumer Level-2 Candidate Indexer
 // (`dsv41_index_score_cand_g4_sm100`):
 //   - 14 warps (448 threads = 8 consumer warps + 1 TMA warp + 1 MMA warp + 4 scale warps),
@@ -2057,9 +2057,9 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_index_score_cand_g4_s
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC
-#ifndef EVOSERVE_CONS_WARPS
-#define EVOSERVE_CONS_WARPS 8
+#ifdef HLSE_KERNEL_INDEX_SCORE_FULL_MC
+#ifndef HLSE_CONS_WARPS
+#define HLSE_CONS_WARPS 8
 #endif
 
 namespace {
@@ -2103,13 +2103,13 @@ __device__ __forceinline__ void emit_blkmax_tok(
 
 // Multi-consumer Blackwell `sm_100a` Level-1 Indexer + Block-Max (full PDL + coherent loads,
 // `L2_EVICT_FIRST` streaming TMA, `4` dedicated `L1::evict_first` scale warps, 0-ULP bit-exact):
-//   - `EVOSERVE_CONS_WARPS == 8`  (14 warps = 448 thr, `__launch_bounds__(512, 2)` -> <= 64 regs,
+//   - `HLSE_CONS_WARPS == 8`  (14 warps = 448 thr, `__launch_bounds__(512, 2)` -> <= 64 regs,
 //     0 spills, true hardware 2 CTAs/SM, `STAGES=3`, `69,632 B` SMEM leaving ~89 KiB L1/SM, 256
 //     TMEM cols, `2x tcgen05.ld.x16` + early `acc_empty` release): optimal across BS=1..64.
-//   - `EVOSERVE_CONS_WARPS == 16` (22 warps = 704 thr, 1 CTA/SM, STAGES=8, 153.6 KB SMEM, 512 TMEM,
+//   - `HLSE_CONS_WARPS == 16` (22 warps = 704 thr, 1 CTA/SM, STAGES=8, 153.6 KB SMEM, 512 TMEM,
 //     double-buffered TMEM `acc[0..1]`).
 extern "C" __global__ void __launch_bounds__(
-    (EVOSERVE_CONS_WARPS == 16) ? 704 : 512, (EVOSERVE_CONS_WARPS == 16) ? 1 : 2)
+    (HLSE_CONS_WARPS == 16) ? 704 : 512, (HLSE_CONS_WARPS == 16) ? 1 : 2)
 dsv41_index_score_full_blkmax_mc_sm100(
     const uint8_t* __restrict__ q_codes_ptr,
     const uint8_t* __restrict__ q_scales_ptr,
@@ -2137,9 +2137,9 @@ dsv41_index_score_full_blkmax_mc_sm100(
     float scale,
     int64_t splits) {
   static_assert(DSV41_HEADS == 32 && DSV41_INDEX == 128, "requires 32 heads x 128 index_dim");
-  static_assert(EVOSERVE_CONS_WARPS == 8 || EVOSERVE_CONS_WARPS == 16,
-                "EVOSERVE_CONS_WARPS must be 8 or 16");
-  static constexpr int CONS_WARPS = EVOSERVE_CONS_WARPS;
+  static_assert(HLSE_CONS_WARPS == 8 || HLSE_CONS_WARPS == 16,
+                "HLSE_CONS_WARPS must be 8 or 16");
+  static constexpr int CONS_WARPS = HLSE_CONS_WARPS;
   static constexpr int SCALE_WARPS = 4;
   static constexpr int TOTAL_THREADS = (CONS_WARPS + 2 + SCALE_WARPS) * 32;
   static constexpr int TMA_WARP = CONS_WARPS;
@@ -2564,7 +2564,7 @@ dsv41_index_score_full_blkmax_mc_sm100(
         const uint32_t acc_full0 = smem_u32(&s_mbars[2 * STAGES]);
         const uint32_t acc_empty0 = smem_u32(&s_mbars[2 * STAGES + ACC_BUFS]);
         const uint32_t tmem_base = s_tmem_addr;
-#if EVOSERVE_CONS_WARPS == 16
+#if HLSE_CONS_WARPS == 16
         const int g = warp >> 2;
         const int w4 = warp & 3;
         const int32_t vis = s_vis[g];
@@ -2705,9 +2705,9 @@ dsv41_index_score_full_blkmax_mc_sm100(
   __syncthreads();
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_INDEX_SCORE_FULL_MC
+#endif  // HLSE_KERNEL_INDEX_SCORE_FULL_MC
 
-#ifdef EVOSERVE_KERNEL_SLICE_SWIZZLED_SCALES
+#ifdef HLSE_KERNEL_SLICE_SWIZZLED_SCALES
 namespace {
 
 // Matches NVIDIA sm_100a VEC32_UE8M0 128x4 swizzle index divided by 4 bytes (`c_tile = c >> 2`),
@@ -2781,4 +2781,4 @@ extern "C" __global__ void __launch_bounds__(256, 4) dsv41_slice_swizzled_scales
   }
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_SLICE_SWIZZLED_SCALES
+#endif  // HLSE_KERNEL_SLICE_SWIZZLED_SCALES

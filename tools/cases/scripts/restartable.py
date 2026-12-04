@@ -8,7 +8,7 @@ it; it exits when the server exits on its own. `change STATE EDIT apply|revert`
 applies or reverts one edit by restart: it stops the server, edits the source
 file or the arguments, waits for the new server's `/health` and a probe
 request's first token, and appends the marked window `{"name", "start", "end",
-...}` (wall-clock seconds) to STATE/windows.jsonl, which `evoserve-eval check-
+...}` (wall-clock seconds) to STATE/windows.jsonl, which `hlse-eval check-
 case --windows` reads.
 """
 

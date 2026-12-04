@@ -147,12 +147,12 @@ pub const PROCESSOR_FILES: [(&str, &str); 2] = [
 ///
 /// A file the checkpoint lacks, or one that is not UTF-8, named by its path.
 pub(crate) fn processor_texts(
-    checkpoint: &evoserve::checkpoint::Checkpoint,
-) -> evoserve::Result<[String; 2]> {
+    checkpoint: &hlse::checkpoint::Checkpoint,
+) -> hlse::Result<[String; 2]> {
     let text = |(stage, file): (&str, &str)| {
         let path = format!("{stage}/{file}");
         String::from_utf8(checkpoint.file(&path)?)
-            .map_err(|error| evoserve::Error::new(format!("{path}: {error}")))
+            .map_err(|error| hlse::Error::new(format!("{path}: {error}")))
     };
     Ok([text(PROCESSOR_FILES[0])?, text(PROCESSOR_FILES[1])?])
 }

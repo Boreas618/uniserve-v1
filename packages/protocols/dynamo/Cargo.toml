@@ -12,12 +12,12 @@ rmp-serde.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true
 serde_json.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 kv-events.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]
-evoserve-testing.workspace = true
+hlse-testing.workspace = true
 
 [lints]
 workspace = true

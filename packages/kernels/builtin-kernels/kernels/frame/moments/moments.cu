@@ -13,7 +13,7 @@
 // of the torch distribution the compile environment locks
 // (`ATen/native/SharedReduceOps.h`, `ATen/native/cuda/block_reduce.cuh`). They are templates
 // defined in their headers, so the module compiles them and links nothing of torch: the
-// serving process loads it without one. The entry, `evoserve_launch`, launches the kernel on the
+// serving process loads it without one. The entry, `hlse_launch`, launches the kernel on the
 // call's stream.
 
 #include <ATen/native/SharedReduceOps.h>
@@ -110,15 +110,15 @@ __global__ void frame_moments_kernel(const float* values, int64_t stride_batch,
 }
 
 // The message an entry writes before it returns a nonzero status.
-int32_t refuse(const evoserve_frame_moments_call* call, const char* message) {
-  std::snprintf(const_cast<evoserve_frame_moments_call*>(call)->error, sizeof(call->error), "%s",
+int32_t refuse(const hlse_frame_moments_call* call, const char* message) {
+  std::snprintf(const_cast<hlse_frame_moments_call*>(call)->error, sizeof(call->error), "%s",
                 message);
   return 1;
 }
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(const evoserve_frame_moments_call* call, void* stream) {
+extern "C" int32_t hlse_launch(const hlse_frame_moments_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

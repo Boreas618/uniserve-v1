@@ -31,14 +31,14 @@ use ::storage::protocol::{
     Claimant, ErrorKind, Item, Key, Location, Mode, Scope, Segment, Sharing, StorageRecord,
     TensorRecord,
 };
-use evoserve_core::device_storage::{
+use hlse_core::device_storage::{
     Allocate, ClaimantId, Close, DeploymentId, GetMode, ItemId, Kill, LocationId, Output, ProcId,
     Refusal, ScopeId, StorageHolder, StorageId, StorageState, TensorAccess,
 };
-use evoserve_core::machine::{self, Machine as _};
+use hlse_core::machine::{self, Machine as _};
 use serde::{Deserialize, Serialize};
 
-pub(super) use evoserve_core::device_storage::{DeviceStorage, Input};
+pub(super) use hlse_core::device_storage::{DeviceStorage, Input};
 
 use super::Server;
 use super::sessions::SegmentHolders;
@@ -307,7 +307,7 @@ pub(super) fn random_token() -> std::io::Result<u128> {
 }
 
 /// What a tensor's DLPack record states beside the ledger's facts, which the ledger carries as
-/// bytes and never reads ([`evoserve_core::device_storage::TensorRecord::meta`]).
+/// bytes and never reads ([`hlse_core::device_storage::TensorRecord::meta`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Meta {
     pub(super) name: String,
@@ -450,16 +450,16 @@ pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
 
 /// What one input of a request came to.
 pub(super) enum Answer {
-    Done(evoserve_core::device_storage::Done),
+    Done(hlse_core::device_storage::Done),
     Refused(Refusal),
     /// The request waits for the fences it started, or that run already, to end.
     Wait,
-    Grant(evoserve_core::device_storage::Grant),
-    Granting(evoserve_core::device_storage::Granting),
-    Open(evoserve_core::device_storage::Open),
-    Allocate(evoserve_core::device_storage::Allocate),
-    Moves(Vec<evoserve_core::device_storage::Move>),
-    Derive(evoserve_core::device_storage::Derive),
+    Grant(hlse_core::device_storage::Grant),
+    Granting(hlse_core::device_storage::Granting),
+    Open(hlse_core::device_storage::Open),
+    Allocate(hlse_core::device_storage::Allocate),
+    Moves(Vec<hlse_core::device_storage::Move>),
+    Derive(hlse_core::device_storage::Derive),
     /// The input changed what it names and answered nothing (a session's close).
     Taken,
 }

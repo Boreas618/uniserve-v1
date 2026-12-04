@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;
 
-use evoserve_core::contexts::{ContextDecl, Kind};
+use hlse_core::contexts::{ContextDecl, Kind};
 use proto::config::{SchedulerConfig, WorkerGroupConfig, WorkerGroupRole};
 use proto::request::GenerationFeatures;
 use storage::runtime::{self, GroupId};

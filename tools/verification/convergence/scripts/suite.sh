@@ -15,7 +15,7 @@ export TLC_LOGS=${TLC_LOGS:-$ROOT/artifacts/verification/convergence/suite}
 parts=${*:-design hazards validation witnesses verus trace bidirectional rust-hazards}
 threads=${TLC_THREADS:-16}
 # The Rust drivers compile the shipped core against the Verus libraries a build of
-# `evoserve-core` left under `$CARGO_TARGET_DIR` (or the repository's `target/`).
+# `hlse-core` left under `$CARGO_TARGET_DIR` (or the repository's `target/`).
 deps=()
 [ -n "${CARGO_TARGET_DIR:-}" ] && deps=(--deps-dir "$CARGO_TARGET_DIR/debug/deps")
 mkdir -p "$TLC_LOGS"

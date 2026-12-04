@@ -10,7 +10,7 @@ description = "The hybrid Qwen3.6 model (`Qwen3_5MoeForConditionalGeneration`) a
 layers.workspace = true
 qwen3-vl = { path = "../qwen3-vl" }
 serde.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

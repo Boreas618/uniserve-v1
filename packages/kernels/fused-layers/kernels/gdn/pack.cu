@@ -212,12 +212,12 @@ __global__ void pack_w2(const uint8_t* __restrict__ values, const uint8_t* __res
   }
 }
 
-int32_t refuse(evoserve_gdn_pack_call* call, const char* message) {
+int32_t refuse(hlse_gdn_pack_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
 
-int32_t run(evoserve_gdn_pack_call* call, cudaStream_t stream) {
+int32_t run(hlse_gdn_pack_call* call, cudaStream_t stream) {
   if (call->packed_bytes != (int64_t)kW.total) return refuse(call, "the packed buffer is not the size of one layer's packed weights");
   uint8_t* packed = static_cast<uint8_t*>(call->packed);
   const int grid = 1024;
@@ -259,7 +259,7 @@ int32_t run(evoserve_gdn_pack_call* call, cudaStream_t stream) {
 }  // namespace
 }  // namespace gdn
 
-extern "C" int32_t evoserve_launch(evoserve_gdn_pack_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_gdn_pack_call* call, void* stream) {
   if (call == nullptr) return 1;
   try {
     return gdn::run(call, static_cast<cudaStream_t>(stream));

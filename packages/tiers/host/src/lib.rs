@@ -5,9 +5,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use evoserve::tensor::Tensor;
-use evoserve::tier::{Key, Tier};
-use evoserve::{Error, Result, base, register};
+use hlse::tensor::Tensor;
+use hlse::tier::{Key, Tier};
+use hlse::{Error, Result, base, register};
 
 /// The blocks the tier holds, by key. A module's instance runs one call at a time, so the map
 /// is borrowed by one call at a time.

@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use evoserve_core::contexts::{
+use hlse_core::contexts::{
     BlockKey, Cell, ContextDecl, Contexts, Input, KeyForm, Kind, Output, Request, RequestState, Token,
 };
-use evoserve_core::key::{Digest, Key, page_key};
-use evoserve_core::machine::{Machine, drain};
+use hlse_core::key::{Digest, Key, page_key};
+use hlse_core::machine::{Machine, drain};
 
 const A: Token = 1;
 const B: Token = 2;
@@ -191,7 +191,7 @@ fn state_violations(m: &Contexts, salts: &BTreeMap<usize, Vec<u8>>, pubs: &BTree
     v
 }
 
-fn ran(steps: &[evoserve_core::contexts::Step]) -> usize {
+fn ran(steps: &[hlse_core::contexts::Step]) -> usize {
     steps.iter().take_while(|s| s.forwarded).count()
 }
 

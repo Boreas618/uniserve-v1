@@ -1,5 +1,5 @@
 //! Speculation: a deployment whose token groups verify in place of decoding. The proposals stay on
-//! the device (`evoserve::progress::Commit`): the host learns only what each call committed.
+//! the device (`hlse::progress::Commit`): the host learns only what each call committed.
 //!
 //! How many drafts a verification carries is the model's `next` to state; a deployment that
 //! registers no model progresses one position a call with its group's progress function, here a

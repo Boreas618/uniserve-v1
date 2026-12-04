@@ -1,4 +1,4 @@
-//! Child-side request dispatcher (`Service`) running inside the `evoserve-media` subprocess.
+//! Child-side request dispatcher (`Service`) running inside the `hlse-media` subprocess.
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -23,7 +23,7 @@ use crate::subprocess::{
 use crate::types::{AudioTransform, Rgb24Frames, VideoClip};
 use crate::{Error, Result};
 
-/// Stateful dispatcher executing [`Request`]s inside the long-lived `evoserve-media` process.
+/// Stateful dispatcher executing [`Request`]s inside the long-lived `hlse-media` process.
 #[derive(Default)]
 pub struct Service {
     runner: MediaRunner,
@@ -41,7 +41,7 @@ impl Service {
     /// Before each request, limits this process's CPU time (`RLIMIT_CPU`) to what earlier
     /// requests used plus `limit`, so one request that runs away is killed by the kernel
     /// (`SIGXCPU`) however its deadline fares. For the process the service owns: the
-    /// `evoserve-media` binary arms [`CALL_CPU`].
+    /// `hlse-media` binary arms [`CALL_CPU`].
     #[must_use]
     pub fn cpu_per_call(mut self, limit: Duration) -> Self {
         self.cpu_per_call = Some(limit);

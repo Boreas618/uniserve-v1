@@ -13,7 +13,7 @@ The model of how a deployment moves to its next package while it serves ([Update
 | `scripts/` | `tlc.sh`, one configuration; `suite.sh`, every TLC, Verus, enumeration, replay and hazard run with the verdict expected of it; `prove.sh`, the TLAPS proof modules (`z3-capped.sh` bounds each Z3 call); `prove-capped.sh`, one proof module under a memory watchdog; `verus.sh`, the Verus proof of `core/src/updater/` in place; `steps.py`, the implementation's transitions checked as steps of `Updater.tla`; `tlc_drive.py`, the shipped machine driven through TLC behaviours of every configuration (`replay.rs` takes each behaviour's inputs and ends each effect by consuming it, `revisions.rs` replays `MC_Revisions` on a state directory on disk); `rust_hazards.py` and `harness.rs`, each hazard's guard mutated in the shipped code and the property it protects broken on the Rust side |
 | `log.md` | Every run with the prediction written before it and its outcome |
 
-The tools are TLC (`tla2tools.jar`, the build `TLA_TOOLS` holds, resolved via `$TLA_TOOLS` or `${EVOSERVE_TOOLS_DIR:-../tools}/tla`) under a JDK 21. A configuration runs from `configs/` with `model/` and `properties/` as TLC's library. TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/convergence/` under the repository, and the states are removed when a run ends.
+The tools are TLC (`tla2tools.jar`, the build `TLA_TOOLS` holds, resolved via `$TLA_TOOLS` or `${HLSE_TOOLS_DIR:-../tools}/tla`) under a JDK 21. A configuration runs from `configs/` with `model/` and `properties/` as TLC's library. TLC's states and logs go to `$TLC_LOGS`, by default `artifacts/verification/convergence/` under the repository, and the states are removed when a run ends.
 
 | Configuration | What it searches |
 | --- | --- |
@@ -61,7 +61,7 @@ THREADS=16 STRETCH=4 tools/verification/convergence/scripts/prove-capped.sh Rout
 VERUS_THREADS=16 tools/verification/convergence/scripts/verus.sh
 
 # The shipped machine through TLC behaviours, and the Rust-side hazards. Both compile the core
-# against the Verus libraries a build of `evoserve-core` left in `$CARGO_TARGET_DIR/debug/deps`.
+# against the Verus libraries a build of `hlse-core` left in `$CARGO_TARGET_DIR/debug/deps`.
 tools/verification/convergence/scripts/suite.sh bidirectional rust-hazards
 
 # The implementation against the model.

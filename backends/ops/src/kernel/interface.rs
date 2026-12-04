@@ -494,7 +494,7 @@ pub trait Args: Clone {
 ///
 /// A call's arguments are listed in the order its operator's arguments declare them
 /// ([`Args::list`]), the order the package's declaration of the operator reads them in
-/// (`evoserve::kernel::Op::from_arguments`).
+/// (`hlse::kernel::Op::from_arguments`).
 #[derive(Clone, Debug)]
 pub enum Argument<'a> {
     /// A tensor the call reads.
@@ -603,7 +603,7 @@ macro_rules! listed_arrays {
 
 listed_arrays!(u32, u64, f32, f64);
 
-/// A set of axes crosses as one word, bit `k` set for axis `k` (`evoserve::primitives`).
+/// A set of axes crosses as one word, bit `k` set for axis `k` (`hlse::primitives`).
 impl Listed for &[usize] {
     fn list<'a>(&'a self, _: bool, into: &mut Vec<Argument<'a>>) {
         let word = self

@@ -691,7 +691,7 @@ impl Client {
         &mut self,
         deployment: String,
         ranges: Vec<Extent>,
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
         write: bool,
     ) -> Result<(u64, Vec<u8>, Vec<Registration>)> {
         let request = Request::Expose {

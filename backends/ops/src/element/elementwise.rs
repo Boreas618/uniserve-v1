@@ -24,7 +24,7 @@
 //! left operand unless the right one is strictly beyond it, and a comparison with a NaN is false
 //! (`ne` alone is true), as IEEE 754 orders them.
 //!
-//! Six binary functions exist on the integer element types alone (`evoserve::primitives::Binary::integral`),
+//! Six binary functions exist on the integer element types alone (`hlse::primitives::Binary::integral`),
 //! named as PyTorch names them and exact as all integer arithmetic is:
 //!
 //! ```text
@@ -56,11 +56,11 @@
 //! `gelu_erf` is the exact GELU `x·Φ(x)` through the complementary error function, which keeps its
 //! relative accuracy where `1 + erf(x/√2)` cancels (to exactly zero in FP32 below `x ≈ −5.5`). `a`
 //! and `b` are the scalars of the call, converted to the type the function evaluates in. On an
-//! integer element only the functions closed over the integers exist (`evoserve::primitives::Unary::integral`).
+//! integer element only the functions closed over the integers exist (`hlse::primitives::Unary::integral`).
 
 use tensor::DType;
 
-use evoserve::primitives::{Binary, Unary};
+use hlse::primitives::{Binary, Unary};
 
 use crate::Op;
 use crate::Operand;

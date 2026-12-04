@@ -20,9 +20,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use evoserve::handler::{Echo, Failure, Output};
-use evoserve::processor::{Messages, Piece, Prompt};
-use evoserve::request::{Generate, Prompt as RequestPrompt, TokenBound, Truncation};
+use hlse::handler::{Echo, Failure, Output};
+use hlse::processor::{Messages, Piece, Prompt};
+use hlse::request::{Generate, Prompt as RequestPrompt, TokenBound, Truncation};
 use proto::request::{
     CachePolicy, FinishReason, GenerationLimits, GenerationRequest, ImageEncoder,
     ImageEncoderInput, ImageInput, MultimodalInputs, PositionLogprobs, RequestId, SamplingParams,
@@ -173,7 +173,7 @@ impl ChatEngine {
         video: bool,
         configured_max_model_len: u32,
         _configured_eos: &[u32],
-        chat: &evoserve::processor::ChatOptions,
+        chat: &hlse::processor::ChatOptions,
     ) -> Self {
         let config_text = read_optional(checkpoint_dir, CONFIG);
         let tokenizer_config_text = read_optional(checkpoint_dir, TOKENIZER_CONFIG);
@@ -553,7 +553,7 @@ impl ChatEngine {
         }
     }
 
-    /// Builds the ordered `evoserve::handler::Output` list for a completed generation request:
+    /// Builds the ordered `hlse::handler::Output` list for a completed generation request:
     /// `Prompt`, optional `Reasoning` / `Text` / `ToolCall` / `Arguments`, `Tokens`, and
     /// `Finished`.
     pub(super) fn build_outputs(
@@ -703,7 +703,7 @@ impl ChatEngine {
     /// tokenized.
     fn lower_sampling(
         &self,
-        params: &evoserve::request::SamplingParams,
+        params: &hlse::request::SamplingParams,
         max_logprobs: u32,
     ) -> Result<SamplingParams, Failure> {
         // A count above the candidates the workers compute is refused; `u32::MAX` asks for
@@ -1097,7 +1097,7 @@ fn cache_policy(generate: &Generate, sampling: &SamplingParams) -> CachePolicy {
 fn truncate_prompt(
     mut ids: Vec<u32>,
     truncation: Option<Truncation>,
-    side: Option<evoserve::request::TruncationSide>,
+    side: Option<hlse::request::TruncationSide>,
     tokenizer_side: Option<TruncationSide>,
     max_model_len: u32,
 ) -> Result<Vec<u32>, Failure> {
@@ -1119,7 +1119,7 @@ fn truncate_prompt(
         return Ok(ids);
     }
     let left = match side {
-        Some(side) => side == evoserve::request::TruncationSide::Left,
+        Some(side) => side == hlse::request::TruncationSide::Left,
         None => tokenizer_side == Some(TruncationSide::Left),
     };
     if left {

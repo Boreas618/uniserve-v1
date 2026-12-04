@@ -1,4 +1,4 @@
-//! The connections every host lends its packages (`evoserve::base::connect`,
+//! The connections every host lends its packages (`hlse::base::connect`,
 //! `connection_write`, `connection_read`, `connection_close`, `listen`, `listener_accept`,
 //! `listener_close`): a `Connection` service whose `connect` lends the calling instance a handle
 //! of the connection it dialed, and whose `listen` lends a handle of a listener whose `accept`
@@ -15,9 +15,9 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::time::Duration;
 
-use evoserve::interface::Interface;
-use evoserve::objects::ConnectionObject;
-use evoserve_core::{Access, Extent, Handle, Handles, Term};
+use hlse::interface::Interface;
+use hlse::objects::ConnectionObject;
+use hlse_core::{Access, Extent, Handle, Handles, Term};
 
 use crate::objects::{InterfaceBackend, ObjectEntry, decode_borrowed, ok_reply, reply};
 
@@ -32,7 +32,7 @@ thread_local! {
 }
 
 /// States what the running call's deadline leaves, before the base dispatches a call of the
-/// instance (`instance.rs`'s `evoserve_call` import).
+/// instance (`instance.rs`'s `hlse_call` import).
 pub(crate) fn set_remaining(remaining: Option<Duration>) {
     REMAINING.set(remaining);
 }
@@ -149,7 +149,7 @@ impl Drop for Listening {
 
 /// Lends the calling instance `entry` under a handle of the `Connection` interface, until the
 /// instance ends.
-fn lend(handles: &mut Handles<ObjectEntry>, entry: ObjectEntry) -> evoserve::Result<Vec<u8>> {
+fn lend(handles: &mut Handles<ObjectEntry>, entry: ObjectEntry) -> hlse::Result<Vec<u8>> {
     let lent = handles
         .lend(
             <dyn ConnectionObject as Interface>::NAME,
@@ -158,7 +158,7 @@ fn lend(handles: &mut Handles<ObjectEntry>, entry: ObjectEntry) -> evoserve::Res
             Access::Write,
             Term::Mount,
         )
-        .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+        .map_err(|fault| hlse::Error::new(fault.to_string()))?;
     ok_reply(&lent)
 }
 
@@ -167,8 +167,8 @@ fn lend(handles: &mut Handles<ObjectEntry>, entry: ObjectEntry) -> evoserve::Res
 pub(crate) struct ConnectionBackend(pub(crate) Arc<dyn Egress>);
 
 /// The error a package's call returns.
-fn refused(reason: String) -> evoserve::Error {
-    evoserve::Error::new(reason)
+fn refused(reason: String) -> hlse::Error {
+    hlse::Error::new(reason)
 }
 
 impl InterfaceBackend for ConnectionBackend {
@@ -193,7 +193,7 @@ impl InterfaceBackend for ConnectionBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         // connect(&mut self, address: &str) -> Result<u32>, on the service's handle.
         if method == 0 {
             let (address,): (&str,) = decode_borrowed(input)?;
@@ -246,7 +246,7 @@ impl InterfaceBackend for ConnectionBackend {
                             Access::Write,
                             Term::Mount,
                         )
-                        .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+                        .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                     ok_reply(&Some(lent))
                 }
                 // close(&mut self) -> Result<()>
@@ -254,7 +254,7 @@ impl InterfaceBackend for ConnectionBackend {
                     listening.open = false;
                     reply(self.0.unlisten(listener, remaining()))
                 }
-                other => Err(evoserve::Error::new(format!(
+                other => Err(hlse::Error::new(format!(
                     "handle {handle} names a listener, which method {other} does not take"
                 ))),
             };
@@ -264,7 +264,7 @@ impl InterfaceBackend for ConnectionBackend {
             .check_mut(handle, self.interface(), Access::Write)
             .ok()
             .and_then(ObjectEntry::downcast_mut::<Dialed>)
-            .ok_or_else(|| evoserve::Error::new(format!("handle {handle} names no connection")))?;
+            .ok_or_else(|| hlse::Error::new(format!("handle {handle} names no connection")))?;
         let connection = dialed.connection;
         // A refusal is the package's error, as the method's `Result` states it.
         match method {
@@ -283,7 +283,7 @@ impl InterfaceBackend for ConnectionBackend {
                 dialed.open = false;
                 reply(self.0.hangup(connection, remaining()))
             }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }

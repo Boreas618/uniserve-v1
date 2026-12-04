@@ -395,7 +395,7 @@ __device__ __forceinline__ void topk_sort_cluster_bf16_impl(
   }
 
 // Grid: `(8, 1, 1)`, Cluster: `(8, 1, 1)`, `pdl = True`.
-DEFINE_TOPK_SORT_CLUSTER(evoserve_topk_sort_32_bf16, 8, 4)
-DEFINE_TOPK_SORT_CLUSTER(evoserve_topk_sort_64_bf16, 8, 8)
-DEFINE_TOPK_SORT_CLUSTER(evoserve_topk_sort_128_bf16, 16, 16)
-DEFINE_TOPK_SORT_CLUSTER(evoserve_topk_sort_256_bf16, 32, 32)
+DEFINE_TOPK_SORT_CLUSTER(hlse_topk_sort_32_bf16, 8, 4)
+DEFINE_TOPK_SORT_CLUSTER(hlse_topk_sort_64_bf16, 8, 8)
+DEFINE_TOPK_SORT_CLUSTER(hlse_topk_sort_128_bf16, 16, 16)
+DEFINE_TOPK_SORT_CLUSTER(hlse_topk_sort_256_bf16, 32, 32)

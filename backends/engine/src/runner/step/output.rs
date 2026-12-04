@@ -15,8 +15,8 @@
 //! | whether each logits row's candidates formed a distribution | I32 `[logits]` | in a bucket that draws |
 //! | each token's target's log-probability, then its rank | F32 and I32 `[tokens]` | in a bucket that scores its prompt |
 //! | each token's most likely tokens' log-probabilities, then their ids | F32 and U32 `[tokens, candidates]` | in a bucket that scores its prompt, when the runner reports candidates |
-//! | the positions each row committed, `u32::MAX` for a row error (`evoserve::progress::Commit`) | U32 `[rows]` | always |
-//! | whether each logits row's position stands (`evoserve::model::Outputs::commit`, every one where the function states none) | U32 `[logits]` | always |
+//! | the positions each row committed, `u32::MAX` for a row error (`hlse::progress::Commit`) | U32 `[rows]` | always |
+//! | whether each logits row's position stands (`hlse::model::Outputs::commit`, every one where the function states none) | U32 `[logits]` | always |
 //! | each row's write refusal (`prepare_inputs`) | U32 `[rows]` | always |
 //!
 //! The join bucket of an expert union returns no output.
@@ -56,7 +56,7 @@ use crate::runner::buckets::Bucket;
 use crate::runner::performed;
 use tensor::DType;
 
-/// The positions a row committed when the commit refused it (`evoserve::progress::Commit`).
+/// The positions a row committed when the commit refused it (`hlse::progress::Commit`).
 const ROW_ERROR: u32 = u32::MAX;
 
 /// A position the device holds as I32, which is never negative.
@@ -350,7 +350,7 @@ pub(crate) fn calls_output(
     Ok(output)
 }
 
-/// The bit of a `prepare_inputs` row's refusals (`evoserve::progress::PrepareArgs::refused`)
+/// The bit of a `prepare_inputs` row's refusals (`hlse::progress::PrepareArgs::refused`)
 /// for a token the device placed that names an entry it may not write.
 pub(crate) const DENIED: u32 = 1;
 

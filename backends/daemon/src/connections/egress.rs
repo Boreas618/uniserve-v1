@@ -1,4 +1,4 @@
-//! Outbound connections a package dials (`evoserve::base::connect`), carried by the same
+//! Outbound connections a package dials (`hlse::base::connect`), carried by the same
 //! [`Connections`] machine and OS backend as the connections the listeners accept.
 //!
 //! A package's dial reaches the daemon as an address; the daemon dials it only when the
@@ -6,7 +6,7 @@
 //! machine's [`Dial`] permit, which the dial settles by the connection it established
 //! (`Establish`) or by its failure (`DialFailed`): a refused, unreachable or timed-out dial is a
 //! stated outcome of the machine, and an exec's handover starts only once no dial is outstanding
-//! (no connection is dialed outside the handover, `evoserve_core::connections`). A dialed
+//! (no connection is dialed outside the handover, `hlse_core::connections`). A dialed
 //! connection is served as an accepted one (its bytes buffered by the machine, its writes
 //! ordered, carried across an exec), except that the bytes its peer sends are the package's to
 //! read ([`ConnectionManager::receive`]) and never reach a handler, and its peer's close leaves
@@ -15,7 +15,7 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use evoserve_core::connections::{ConnId, Dial, Input, Output};
+use hlse_core::connections::{ConnId, Dial, Input, Output};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::watch;
 use tokio_util::either::Either;

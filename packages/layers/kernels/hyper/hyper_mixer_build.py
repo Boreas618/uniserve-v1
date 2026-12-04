@@ -7,7 +7,7 @@ One unit compiled into a native module whose C entry dispatches `small<1>`
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -16,10 +16,10 @@ def compile(request):
         standard="c++20",
     )
     cuda.native(request, [unit])
-    # Fields of `evoserve_hyper_mixer_call` in declaration order; the compile
+    # Fields of `hlse_hyper_mixer_call` in declaration order; the compile
     # base packs arguments by this signature and appends the error buffer.
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "streams": "*u8",
             "norm_w": "*u8",

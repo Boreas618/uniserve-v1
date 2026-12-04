@@ -20,7 +20,7 @@
 //!   and every token is a logits row, the token chosen after it. A row of fewer tokens than the
 //!   stride leaves the rest of its span as padding.
 //!
-//! After the forward the step's commit (`evoserve::progress::Commit`) advances each row's slot by
+//! After the forward the step's commit (`hlse::progress::Commit`) advances each row's slot by
 //! what the function stated, reading the rows' `prepare_inputs` fields ([`Column::Progress`])
 //! and their logits rows ([`Column::Sampled`]).
 //!
@@ -48,8 +48,8 @@
 //! | [`Column::Progress`] | U32 `[R, 6]` | each row's `prepare_inputs` row: its slot row, first token, tokens, extent, and a staged row's draw and cache positions ([`progress_row`]) | the padding row, no token |
 //! | [`Column::Seeds`] | U32 `[R, 2]` | each row's random stream, its key's low and high words | `0` |
 //! | [`Column::StagedIds`] | U32 `[T]` | the ids the host stages, a prompt's; [`NOT_STAGED`] for a token its slot's progress supplies | [`NOT_STAGED`] |
-//! | [`Column::StagedFollowing`] | U32 `[R]` | the prompt token after each staged row's last token (`evoserve::progress::PrepareArgs::staged_following`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
-//! | [`Column::Bound`] | I64 `[3]` | the bytes of the arena's region it held when the step was staged, which a table entry may name, then the first byte and the end of the mapped step pages the runner's token pages lie in (`evoserve::progress::PrepareArgs::bound`) | |
+//! | [`Column::StagedFollowing`] | U32 `[R]` | the prompt token after each staged row's last token (`hlse::progress::PrepareArgs::staged_following`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
+//! | [`Column::Bound`] | I64 `[3]` | the bytes of the arena's region it held when the step was staged, which a table entry may name, then the first byte and the end of the mapped step pages the runner's token pages lie in (`hlse::progress::PrepareArgs::bound`) | |
 //!
 //! ## Token ids
 //!
@@ -57,7 +57,7 @@
 //! ids before each row's first token its history declares (`nn::TokenBatch::token_history`),
 //! which the request slots keep on the device (`slots`): the forward gathers each row's by its
 //! slot row ([`Column::SlotRows`]), and the step's commit appends the ids of the positions the
-//! row commits (`evoserve::progress::Commit`), as many as stand of a strided row, so no column
+//! row commits (`hlse::progress::Commit`), as many as stand of a strided row, so no column
 //! states them and the host never learns them.
 //!
 //! ## Recurrent state
@@ -122,7 +122,7 @@
 //! the token axis.
 
 use crate::batch::{Columns, Row, Rows};
-use evoserve::sampling::parameters::PARAMETER_COLUMNS;
+use hlse::sampling::parameters::PARAMETER_COLUMNS;
 use nn::NO_SLOT;
 use tensor::DType;
 
@@ -161,7 +161,7 @@ pub(crate) enum Column {
 /// the mapped step pages.
 pub(crate) const BOUNDS: usize = 3;
 
-/// The fields of a row of [`Column::Sampled`], as `evoserve::progress::CommitArgs::sampled`
+/// The fields of a row of [`Column::Sampled`], as `hlse::progress::CommitArgs::sampled`
 /// states them.
 pub(crate) const SAMPLED_FIELDS: usize = 3;
 
@@ -365,7 +365,7 @@ const fn index(value: i32, none: u32) -> u32 {
     if value < 0 { none } else { value as u32 }
 }
 
-/// The fields of a row of [`Column::Progress`], as `evoserve::progress::PrepareArgs::rows`
+/// The fields of a row of [`Column::Progress`], as `hlse::progress::PrepareArgs::rows`
 /// states them.
 pub(crate) const PROGRESS_FIELDS: usize = 6;
 

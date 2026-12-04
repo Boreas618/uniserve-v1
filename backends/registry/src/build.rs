@@ -15,8 +15,8 @@
 //!
 //! Beside the module the same build makes its device slice ([`Module::slice`]): the program
 //! slice of the module whose criterion is its device-side registrations, built from the same
-//! sources with `--cfg evoserve_slice="device"`, under which the interface crate constructs every
-//! host-side implementation without registering it (`evoserve::register`), so the linker leaves
+//! sources with `--cfg hlse_slice="device"`, under which the interface crate constructs every
+//! host-side implementation without registering it (`hlse::register`), so the linker leaves
 //! out every function only host code reaches. Two modules of equal slices compute alike on the
 //! devices: an edit of host code alone changes the module and keeps its slice.
 
@@ -57,7 +57,7 @@ fn build_memory() -> Result<u64> {
 }
 
 /// POSIX shell `build.rustc-wrapper` script that remaps each compiled wasm32 crate's own
-/// `CARGO_MANIFEST_DIR` to `/evoserve-pkg/<CARGO_PKG_NAME>` without embedding path-dependent
+/// `CARGO_MANIFEST_DIR` to `/hlse-pkg/<CARGO_PKG_NAME>` without embedding path-dependent
 /// prefixes in global `rustflags`.
 ///
 /// Passing per-dependency `--remap-path-prefix` flags through Cargo's global `rustflags` changes
@@ -74,9 +74,9 @@ if [ -n \"${CARGO_MANIFEST_DIR:-}\" ] && [ -n \"${CARGO_PKG_NAME:-}\" ]; then
         if [ \"$arg\" = \"wasm32-unknown-unknown\" ]; then
             phys=\"$(cd \"${CARGO_MANIFEST_DIR}\" 2>/dev/null && pwd -P)\"
             if [ -n \"$phys\" ] && [ \"$phys\" != \"${CARGO_MANIFEST_DIR}\" ]; then
-                exec \"$rustc\" \"$@\" \"--remap-path-prefix=${phys}=/evoserve-pkg/${CARGO_PKG_NAME}\" \"--remap-path-prefix=${CARGO_MANIFEST_DIR}=/evoserve-pkg/${CARGO_PKG_NAME}\"
+                exec \"$rustc\" \"$@\" \"--remap-path-prefix=${phys}=/hlse-pkg/${CARGO_PKG_NAME}\" \"--remap-path-prefix=${CARGO_MANIFEST_DIR}=/hlse-pkg/${CARGO_PKG_NAME}\"
             fi
-            exec \"$rustc\" \"$@\" \"--remap-path-prefix=${CARGO_MANIFEST_DIR}=/evoserve-pkg/${CARGO_PKG_NAME}\"
+            exec \"$rustc\" \"$@\" \"--remap-path-prefix=${CARGO_MANIFEST_DIR}=/hlse-pkg/${CARGO_PKG_NAME}\"
         fi
     done
 fi
@@ -86,10 +86,10 @@ exec \"$rustc\" \"$@\"
 /// Ensures the constant [`RUSTC_REMAP_WRAPPER`] script exists in `target` without rewriting its
 /// mtime when already up to date, and returns the `--config build.rustc-wrapper=...` argument.
 fn rustc_wrapper_config(target: &Path) -> Result<String> {
-    let path = target.join(".evoserve-rustc-remap.sh");
+    let path = target.join(".hlse-rustc-remap.sh");
     let up_to_date = std::fs::read_to_string(&path).is_ok_and(|cur| cur == RUSTC_REMAP_WRAPPER);
     if !up_to_date {
-        let tmp = target.join(format!(".evoserve-rustc-remap.{}.tmp", std::process::id()));
+        let tmp = target.join(format!(".hlse-rustc-remap.{}.tmp", std::process::id()));
         std::fs::write(&tmp, RUSTC_REMAP_WRAPPER)
             .map_err(|error| Error::Load(format!("writing {}: {error}", tmp.display())))?;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
@@ -103,7 +103,7 @@ fn rustc_wrapper_config(target: &Path) -> Result<String> {
 }
 
 /// Builds the constant Cargo `--config` `target.wasm32-unknown-unknown.rustflags=[...]` argument
-/// selecting `getrandom`'s custom backend (plus `evoserve_slice="device"` for [`Image::Slice`])
+/// selecting `getrandom`'s custom backend (plus `hlse_slice="device"` for [`Image::Slice`])
 /// and remapping `CARGO_HOME` without introducing any dependency-path-sensitive global flags.
 fn rustflags_config(image: Image) -> String {
     let mut flags: Vec<String> = vec![
@@ -112,7 +112,7 @@ fn rustflags_config(image: Image) -> String {
     ];
     if matches!(image, Image::Slice) {
         flags.push("--cfg".to_owned());
-        flags.push("evoserve_slice=\"device\"".to_owned());
+        flags.push("hlse_slice=\"device\"".to_owned());
     }
     if let Some(cargo_home) = std::env::var_os("CARGO_HOME")
         .map(PathBuf::from)
@@ -120,7 +120,7 @@ fn rustflags_config(image: Image) -> String {
     {
         let canonical = cargo_home.canonicalize().unwrap_or(cargo_home);
         flags.push(format!(
-            "--remap-path-prefix={}=/evoserve-cargo",
+            "--remap-path-prefix={}=/hlse-cargo",
             canonical.display()
         ));
     }
@@ -305,7 +305,7 @@ pub(crate) fn sections_digest(bytes: &[u8]) -> Result<String> {
         .collect())
 }
 
-/// The built-in packages' module (`evoserve-builtins`) of the source tree this crate was compiled
+/// The built-in packages' module (`hlse-builtins`) of the source tree this crate was compiled
 /// in, built once per process from `packages/builtins` into the tree's `target/builtins`, its
 /// compiled code kept in the tree's `target/packages`: what a test or a tool instantiates when it
 /// serves the tree's built-in packages with no deployment's configuration to name them. A serving
@@ -623,7 +623,7 @@ fn read_no_kernel_source(binary: &Path, packages: &[PathBuf]) -> Result<()> {
         Some(file) => Err(Error::Load(format!(
             "the module's build reads {}, a kernel source: a kernel source is a file its package's \
              `kernels` directory holds, which the base compiles and a kernel names by path \
-             (`evoserve::kernel_file!`), never a part of the module",
+             (`hlse::kernel_file!`), never a part of the module",
             file.display()
         ))),
         None => Ok(()),

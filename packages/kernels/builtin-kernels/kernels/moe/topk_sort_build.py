@@ -1,13 +1,13 @@
 """Build module for fused 8-CTA cluster BF16 MoE topk_softmax + sort."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 #: Kernel name -> warps per CTA (all run as an 8-CTA hardware cluster).
 KERNELS = {
-    "evoserve_topk_sort_32_bf16": 8,
-    "evoserve_topk_sort_64_bf16": 8,
-    "evoserve_topk_sort_128_bf16": 16,
-    "evoserve_topk_sort_256_bf16": 32,
+    "hlse_topk_sort_32_bf16": 8,
+    "hlse_topk_sort_64_bf16": 8,
+    "hlse_topk_sort_128_bf16": 16,
+    "hlse_topk_sort_256_bf16": 32,
 }
 
 SIGNATURE = {
@@ -32,7 +32,7 @@ SIGNATURE = {
 
 
 def compile(request):
-    name = str(request.fields.get("KERNEL", "evoserve_topk_sort_64_bf16"))
+    name = str(request.fields.get("KERNEL", "hlse_topk_sort_64_bf16"))
     if name not in KERNELS:
         raise ValueError(f"unknown topk_sort kernel: {name}")
     unit = cuda.Unit(

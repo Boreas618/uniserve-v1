@@ -1,4 +1,4 @@
-//! The launch an engine process is started with (`evoserve engine --launch <fd>`): one
+//! The launch an engine process is started with (`hlse engine --launch <fd>`): one
 //! inherited descriptor of a sealed anonymous file holding the process's [`EngineArgs`]. The
 //! daemon starts every engine from its own image, so a launch is read by the build that wrote it.
 //!
@@ -26,7 +26,7 @@ use proto::config::EngineArgs;
 pub(crate) fn memfd(launch: &EngineArgs) -> io::Result<OwnedFd> {
     let bytes = serde_json::to_vec(launch)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    ::service::sealed_memfd(c"evoserve-launch", &bytes)
+    ::service::sealed_memfd(c"hlse-launch", &bytes)
 }
 
 /// Has the process `command` starts inherit `launch` at its descriptor number, named by the

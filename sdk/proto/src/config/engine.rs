@@ -485,12 +485,12 @@ pub struct EngineConfig {
     #[reload(epoch)]
     pub processor_options: serde_json::Map<String, serde_json::Value>,
     /// How the model's processors render and parse chat requests (`chat_config`), as they read
-    /// it (`evoserve::checkpoint::Checkpoint::chat`): the template as its text, which the leader
+    /// it (`hlse::checkpoint::Checkpoint::chat`): the template as its text, which the leader
     /// reads from a template file as the configuration resolves. Each processor reads it as it
     /// opens, so a change builds a new epoch.
     #[serde(default)]
     #[reload(epoch)]
-    pub chat: evoserve::processor::ChatOptions,
+    pub chat: hlse::processor::ChatOptions,
     #[reload(fields)]
     pub profiling: ProfilingConfig,
     /// The KV events the schedulers publish, a step value ([`Tuning::kv_events`]).
@@ -503,9 +503,9 @@ pub struct EngineConfig {
     #[serde(default)]
     #[reload(generation)]
     pub package: Option<Package>,
-    /// The built-in packages (`evoserve-builtins`: the model families, layers, kernels,
+    /// The built-in packages (`hlse-builtins`: the model families, layers, kernels,
     /// protocols, schedules, runner and probes every deployment is served with), as the engines
-    /// build them from the EvoServe source tree the executable was built from. Its digest covers
+    /// build them from the HLSE source tree the executable was built from. Its digest covers
     /// every path package it depends on, so an edit of a built-in kernel or model is a change of
     /// a module, which a kernel generation takes like a change of the deployment's package. A
     /// record an executable that compiled its built-in packages in wrote names none (the empty
@@ -757,7 +757,7 @@ pub struct BuildPart<'a> {
     pub host_queue_depth: NonZeroUsize,
     pub video: &'a VideoConfig,
     pub processor_options: &'a serde_json::Map<String, serde_json::Value>,
-    pub chat: &'a evoserve::processor::ChatOptions,
+    pub chat: &'a hlse::processor::ChatOptions,
 }
 
 /// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,
@@ -849,7 +849,7 @@ impl Layout {
     }
 }
 
-/// Everything one engine process starts with (`evoserve engine --launch <path>`): the epoch's
+/// Everything one engine process starts with (`hlse engine --launch <path>`): the epoch's
 /// engine configuration, which every engine process of the epoch shares; the epoch's number and
 /// what the process takes over from the one it succeeds; where this process sits in the epoch; and the
 /// interfaces it reaches.

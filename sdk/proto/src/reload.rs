@@ -38,7 +38,7 @@ pub enum Effect {
     /// The daemon, the node's state-holding process, executes its image again in place
     /// (`exec`), keeping its process id, every connection, the request records and every
     /// block's descriptor, and applies the rest of the change: its own options, the storage
-    /// settings its storage server takes only at a start, and a new `evoserve` executable.
+    /// settings its storage server takes only at a start, and a new `hlse` executable.
     Daemon,
 }
 
@@ -115,7 +115,7 @@ pub fn changes<T: Reload>(previous: Option<&T>, next: &T) -> Vec<Change> {
 /// The change takes one of two paths. On the fast path the serving engine process takes every
 /// effect in place (`step`, `order`, `program`, `generation`). On the slow path the daemon
 /// executes its image again (`daemon`) and a new engine process starts beside the serving one
-/// (`epoch`); a new `evoserve` executable takes both. The engines of a replica execute every
+/// (`epoch`); a new `hlse` executable takes both. The engines of a replica execute every
 /// effect the change has, but one rule merges them: an epoch includes
 /// every other effect an engine has, since its new processes are built from the new values.
 /// A kernel generation switches bucket by bucket and so includes no step, and the experts'

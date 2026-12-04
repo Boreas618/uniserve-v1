@@ -4,7 +4,7 @@
 //! serving one over the same weights and switches to at a step boundary.
 
 use qwen3::Qwen3;
-use evoserve::prelude::*;
+use hlse::prelude::*;
 
 fn main() {
     register::model::<Qwen3>(qwen3::ARCHITECTURE);

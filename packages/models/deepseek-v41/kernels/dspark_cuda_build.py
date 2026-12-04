@@ -1,6 +1,6 @@
 """Build module for DeepSeek-V4.1 sm_100a PDL CUDA DSpark drafter kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 KERNELS = {
     "dsv41_local_argmax_f32": (
@@ -182,7 +182,7 @@ def compile(request):
             signature["slots_ptr"] = str(slot_type)
     definitions = {}
     if name == "dsv41_stream_mean_quant_sm100":
-        definitions["EVOSERVE_SWIZZLE_SCALES"] = (
+        definitions["HLSE_SWIZZLE_SCALES"] = (
             1 if bool(request.fields.get("SWIZZLE_SCALES", False)) else 0
         )
     unit = cuda.Unit(

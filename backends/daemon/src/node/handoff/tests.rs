@@ -190,7 +190,7 @@ fn an_adopted_epoch_records_the_build_it_serves_and_the_generation_it_runs_at() 
 }
 
 /// The next image runs in this image's environment but for the sysroot the exec states: a
-/// named directory replaces `EVOSERVE_SYSROOT`, an unset one removes it so the image serves
+/// named directory replaces `HLSE_SYSROOT`, an unset one removes it so the image serves
 /// its own sysroot, and none keeps it; the exec's time stamp is the exec's own.
 #[test]
 fn the_next_image_runs_with_the_sysroot_the_exec_states() {

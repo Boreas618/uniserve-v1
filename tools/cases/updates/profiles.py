@@ -1,4 +1,4 @@
-"""Writes profiles.toml: the hot-update experiment's points for `evoserve-eval`.
+"""Writes profiles.toml: the hot-update experiment's points for `hlse-eval`.
 
 `python3 profiles.py` writes `profiles.toml` beside this script (protocol.md):
 
@@ -23,7 +23,7 @@ HERE = Path(__file__).resolve().parent
 
 WORK = "${UPDATES_WORK}"
 PROMPTS = "${UPDATES_PROMPTS}"
-EVOSERVE = "target/release/evoserve"
+HLSE = "target/release/hlse"
 PORT = 18797
 
 #: The first cycle's start after the load's, and the steady serving between
@@ -55,7 +55,7 @@ def server(name: str, package: str) -> list[str]:
         # second, which reads every span ring each time (protocol.md,
         # section 3); cycle.py reads the store itself.
         'ready_path = "/health"',
-        f"command = {toml([EVOSERVE, 'serve', f'{WORK}/packages/{package}'])}",
+        f"command = {toml([HLSE, 'serve', f'{WORK}/packages/{package}'])}",
         "",
         f"[servers.{name}.environment]",
         'CUDA_DEVICE_ORDER = "PCI_BUS_ID"',
@@ -132,8 +132,8 @@ def command_of(kind: str) -> list[str]:
         "tools/cases/updates/cycle.py",
         "--kind",
         kind,
-        "--evoserve",
-        EVOSERVE,
+        "--hlse",
+        HLSE,
         "--hold-s",
         str(HOLD_S),
     ]

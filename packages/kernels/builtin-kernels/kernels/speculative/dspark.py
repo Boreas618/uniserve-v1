@@ -32,7 +32,7 @@ vanilla Markov head adds a BF16 base and a BF16 bias in), none for FP32 steps.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 # The id of no token, the slot of no entry and the table entry of no page.
 NONE = tl.constexpr(0xFFFFFFFF)
@@ -42,7 +42,7 @@ NONE = tl.constexpr(0xFFFFFFFF)
 LEAST_TEMPERATURE = tl.constexpr(1e-5)
 
 # The parameter columns a row's temperature and top-k width sit at
-# (`evoserve::sampling::parameters`).
+# (`hlse::sampling::parameters`).
 TEMPERATURE = tl.constexpr(0)
 TOP_K = tl.constexpr(1)
 

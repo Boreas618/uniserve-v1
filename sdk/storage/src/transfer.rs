@@ -58,7 +58,7 @@ pub enum Region {
     Remote {
         endpoint: String,
         region: Box<Region>,
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
     },
 }
 
@@ -262,7 +262,7 @@ pub enum Allocation {
         endpoint: String,
         deployment: String,
         region: Box<Region>,
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
     },
 }
 
@@ -643,7 +643,7 @@ pub struct ChildListing {
     pub restart_in_ms: Option<u64>,
 }
 
-pub use evoserve_core::storage::{
+pub use hlse_core::storage::{
     BlockCount, BlockState, BufferPoolListing, CopyListing, GroupListing, Waiting,
 };
 

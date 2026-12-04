@@ -1,4 +1,4 @@
-//! A deployment's admin API as `evoserve-profile` reads it: SQL statements
+//! A deployment's admin API as `hlse-profile` reads it: SQL statements
 //! over the observation store's tables through `/admin/query` (`docs/admin.md`).
 
 use anyhow::{Context, Result, anyhow};

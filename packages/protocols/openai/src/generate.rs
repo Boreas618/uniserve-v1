@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
-use evoserve::handler::Failure;
-use evoserve::processor::Messages;
-use evoserve::request::{Generate, Prompt, SamplingParams, TokenBound, Truncation, TruncationSide};
+use hlse::handler::Failure;
+use hlse::processor::Messages;
+use hlse::request::{Generate, Prompt, SamplingParams, TokenBound, Truncation, TruncationSide};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 

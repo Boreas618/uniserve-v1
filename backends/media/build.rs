@@ -3,13 +3,13 @@
 //!
 //! Without the `ffmpeg` feature (the default for library consumers such as `engine` and `eval`),
 //! this build script performs no pkg-config probing, compiles no C code, and links no FFmpeg
-//! libraries; FFmpeg-requiring operations delegate to the standalone `evoserve-media` helper
+//! libraries; FFmpeg-requiring operations delegate to the standalone `hlse-media` helper
 //! binary built with `--features ffmpeg`.
 //!
 //! With the `ffmpeg` feature enabled, the shim is compiled for FFmpeg 8.1 ([`LIBRARIES`]), found
 //! through pkg-config or built from pinned release sources with the `vendored` feature (which
 //! implies `ffmpeg`). The library directories are recorded directly in the run path of this
-//! package's targets (`evoserve-media` and FFmpeg tests), so no downstream crate needs a run-path
+//! package's targets (`hlse-media` and FFmpeg tests), so no downstream crate needs a run-path
 //! build script.
 
 /// A build step's failure, which Cargo reports as the build script's error.
@@ -54,9 +54,9 @@ mod native {
 
     /// The variable naming the run path the build embeds in place of the FFmpeg library
     /// directories: an installation of the media component, whose libraries lie at a fixed place
-    /// relative to its executable, links it with `$ORIGIN/../lib/evoserve-media`
+    /// relative to its executable, links it with `$ORIGIN/../lib/hlse-media`
     /// (`backends/media/package/setup.py`).
-    const RUN_PATH_VARIABLE: &str = "EVOSERVE_MEDIA_RUNPATH";
+    const RUN_PATH_VARIABLE: &str = "HLSE_MEDIA_RUNPATH";
 
     /// What pkg-config reports of the FFmpeg installation the build links.
     struct Installation {
@@ -104,7 +104,7 @@ mod native {
             .file("src/ffi/shim.c")
             .includes(&installation.include_paths)
             .warnings(true)
-            .compile("evoserve_media_shim");
+            .compile("hlse_media_shim");
 
         for path in &installation.link_paths {
             println!("cargo::rustc-link-search=native={}", path.display());
@@ -113,7 +113,7 @@ mod native {
             println!("cargo::rustc-link-lib=dylib={library}");
         }
 
-        // Embed the FFmpeg library directories into the run path of `evoserve-media` and this
+        // Embed the FFmpeg library directories into the run path of `hlse-media` and this
         // crate's own FFmpeg tests so they run without external `LD_LIBRARY_PATH`, unless the
         // build names the run path of an installation instead.
         match std::env::var(RUN_PATH_VARIABLE) {

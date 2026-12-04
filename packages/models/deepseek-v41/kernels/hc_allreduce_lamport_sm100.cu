@@ -57,9 +57,9 @@
 #include <mutex>
 
 #include "lamport_rings.cuh"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-typedef struct evoserve_dsv41_lamport_call {
+typedef struct hlse_dsv41_lamport_call {
   const void* f;          // op0/3/4: BF16 or F32 (kFlagInputF32) [rows, 5120]; op1: unused; op2: I32 [rows, 2]
   const void* residual;   // op0/3/4: BF16 [rows, 4, 5120]
   const void* weights;    // op0/3/4: F32 [rows, 24]
@@ -94,30 +94,30 @@ typedef struct evoserve_dsv41_lamport_call {
   const void* routes;
   int64_t top;
   char error[512];
-} evoserve_dsv41_lamport_call;
+} hlse_dsv41_lamport_call;
 
-static_assert(offsetof(evoserve_dsv41_lamport_call, f) == 0,
-              "evoserve_dsv41_lamport_call::f offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, unicast) == 64,
-              "evoserve_dsv41_lamport_call::unicast offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, peers) == 80,
-              "evoserve_dsv41_lamport_call::peers offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, local) == 88,
-              "evoserve_dsv41_lamport_call::local offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, two_shot_unicast) == 112,
-              "evoserve_dsv41_lamport_call::two_shot_unicast offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, eps) == 184,
-              "evoserve_dsv41_lamport_call::eps offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, op) == 192,
-              "evoserve_dsv41_lamport_call::op offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, routes) == 200,
-              "evoserve_dsv41_lamport_call::routes offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, top) == 208,
-              "evoserve_dsv41_lamport_call::top offset must match hc_allreduce_lamport_build.py");
-static_assert(offsetof(evoserve_dsv41_lamport_call, error) == 216,
-              "evoserve_dsv41_lamport_call::error offset must match hc_allreduce_lamport_build.py");
-static_assert(sizeof(evoserve_dsv41_lamport_call) == 728,
-              "evoserve_dsv41_lamport_call size must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, f) == 0,
+              "hlse_dsv41_lamport_call::f offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, unicast) == 64,
+              "hlse_dsv41_lamport_call::unicast offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, peers) == 80,
+              "hlse_dsv41_lamport_call::peers offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, local) == 88,
+              "hlse_dsv41_lamport_call::local offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, two_shot_unicast) == 112,
+              "hlse_dsv41_lamport_call::two_shot_unicast offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, eps) == 184,
+              "hlse_dsv41_lamport_call::eps offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, op) == 192,
+              "hlse_dsv41_lamport_call::op offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, routes) == 200,
+              "hlse_dsv41_lamport_call::routes offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, top) == 208,
+              "hlse_dsv41_lamport_call::top offset must match hc_allreduce_lamport_build.py");
+static_assert(offsetof(hlse_dsv41_lamport_call, error) == 216,
+              "hlse_dsv41_lamport_call::error offset must match hc_allreduce_lamport_build.py");
+static_assert(sizeof(hlse_dsv41_lamport_call) == 728,
+              "hlse_dsv41_lamport_call size must match hc_allreduce_lamport_build.py");
 
 namespace {
 
@@ -1290,7 +1290,7 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_lamport_1k(
     float eps,
     int32_t flags) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(gamma_ptr);
+  HLSE_PDL_CONSTANT(gamma_ptr);
   constexpr int64_t kLlLaneU4 = (kBtInBytes / NRanks) >> 4;
   constexpr int kRowU4 = 5120 / 8;  // 640
 
@@ -1775,7 +1775,7 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_consumer_320(
     float eps,
     int32_t flags) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(gamma_ptr);
+  HLSE_PDL_CONSTANT(gamma_ptr);
   constexpr int kRowU4 = 5120 / 8;  // 640
 
   const int64_t tok = static_cast<int64_t>(blockIdx.x);
@@ -2070,7 +2070,7 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_fused_320(
     float eps,
     int32_t flags) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(gamma_ptr);
+  HLSE_PDL_CONSTANT(gamma_ptr);
   static_assert(NRanks <= 4, "dsv41_bt_fused_320 targets NRanks in {2, 4} for <=96 regs / 2 CTA/SM");
   constexpr int kRankShift = (NRanks == 2) ? 1 : 2;
   constexpr int64_t kBtInLaneU4 = (kBtInBytes / NRanks) >> 4;
@@ -2316,7 +2316,7 @@ dsv41_lamport_mhc_consumer(
     float eps,
     int32_t flags) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(gamma_ptr);
+  HLSE_PDL_CONSTANT(gamma_ptr);
   static_assert(!(ReducedInput && SelfPublish), "ReducedInput cannot self-publish");
   static_assert(!(HasRoutes && !SelfPublish), "HasRoutes requires SelfPublish");
   static_assert(ClusterY == 10 || ClusterY == 5 || ClusterY == 4 || ClusterY == 2,
@@ -2944,7 +2944,7 @@ __global__ void __launch_bounds__(640, 1) dsv41_ar_hc_twoshot(
     int32_t arrival_stride,
     int32_t flags) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(gamma_ptr);
+  HLSE_PDL_CONSTANT(gamma_ptr);
   constexpr int kThreads = 640;
   constexpr int kRowU4 = 5120 / 8;  // 640
 
@@ -3677,7 +3677,7 @@ cudaError_t launch_pdl_cluster(
 
 template <int NRanks, bool WriteHOut, bool DoNorm, bool DoQuant, bool HasRoutes>
 cudaError_t dispatch_hc_mode(
-    const evoserve_dsv41_lamport_call* call,
+    const hlse_dsv41_lamport_call* call,
     int sms,
     int32_t flags,
     cudaStream_t stream) {
@@ -4010,7 +4010,7 @@ cudaError_t dispatch_hc_mode(
 
 template <bool WriteHOut, bool DoNorm, bool DoQuant>
 cudaError_t dispatch_hc_ranks(
-    const evoserve_dsv41_lamport_call* call,
+    const hlse_dsv41_lamport_call* call,
     int sms,
     int32_t flags,
     cudaStream_t stream) {
@@ -4034,7 +4034,7 @@ cudaError_t dispatch_hc_ranks(
 
 template <int NRanks>
 cudaError_t dispatch_ar_chunk(
-    const evoserve_dsv41_lamport_call* call,
+    const hlse_dsv41_lamport_call* call,
     int64_t u4_off,
     int64_t chunk_u4,
     int max_grid,
@@ -4057,7 +4057,7 @@ cudaError_t dispatch_ar_chunk(
 
 template <int NRanks>
 cudaError_t dispatch_argmax(
-    const evoserve_dsv41_lamport_call* call,
+    const hlse_dsv41_lamport_call* call,
     int max_grid,
     void* uc_base,
     void* mc_base,
@@ -4079,7 +4079,7 @@ cudaError_t dispatch_argmax(
 
 template <int NRanks>
 cudaError_t dispatch_allgather_i32(
-    const evoserve_dsv41_lamport_call* call,
+    const hlse_dsv41_lamport_call* call,
     int64_t n_u4,
     int sms,
     void* uc_base,
@@ -4101,7 +4101,7 @@ cudaError_t dispatch_allgather_i32(
       call->rank, n_u4, kArrivalStride);
 }
 
-int32_t launch_impl(evoserve_dsv41_lamport_call* call, cudaStream_t stream) {
+int32_t launch_impl(hlse_dsv41_lamport_call* call, cudaStream_t stream) {
   call->error[0] = '\0';
 
   if (call->ranks != 2 && call->ranks != 4 && call->ranks != 8) {
@@ -4318,7 +4318,7 @@ int32_t launch_impl(evoserve_dsv41_lamport_call* call, cudaStream_t stream) {
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_dsv41_lamport_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_dsv41_lamport_call* call, void* raw_stream) {
   if (call == nullptr) return 1;
   try {
     return launch_impl(call, static_cast<cudaStream_t>(raw_stream));

@@ -1,6 +1,6 @@
 //! The loop that hands every engine of the deployment its time series: the buckets of each
 //! metric the leader's observation store holds, which the engine keeps and lends its packages
-//! (`evoserve::stats`: a schedule's, a controller's, a probe's readings).
+//! (`hlse::stats`: a schedule's, a controller's, a probe's readings).
 //!
 //! Once a [`PERIOD`] the loop reads each metric's buckets that began within the last [`RESENT`]
 //! (every label set and revision combined, as `Series::window` combines them) and sends them to

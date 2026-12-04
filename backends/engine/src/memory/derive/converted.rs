@@ -713,7 +713,7 @@ mod tests {
                         key: held,
                         at: Some(Location::Device { gpu: gpu(0) }),
                     }),
-                    transport: evoserve::kv::Transport::Nixl,
+                    transport: hlse::kv::Transport::Nixl,
                 }
             );
         }

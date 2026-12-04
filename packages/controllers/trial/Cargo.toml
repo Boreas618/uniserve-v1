@@ -7,10 +7,10 @@ publish = false
 description = "Built-in update trial controller judging preparation comparisons and serving trials."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [dev-dependencies]
-evoserve-testing.workspace = true
+hlse-testing.workspace = true
 
 [lints]
 workspace = true

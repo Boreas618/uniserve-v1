@@ -1,7 +1,7 @@
 //! The scheduler of one data-parallel rank: the backend of the serving machine.
 //!
 //! One [`Scheduler`] runs on its own thread. The verified serving machine
-//! (`evoserve_core::serving::Serving`) decides every request's life: its admission, the positions
+//! (`hlse_core::serving::Serving`) decides every request's life: its admission, the positions
 //! of each step, the pages each step reserves, what each step's end commits, publishes, maps and
 //! releases, the tokens its client is told, and its end. The scheduler performs the machine's
 //! outputs and returns every completion as an input ([`serving`]); it keeps no table that decides
@@ -49,9 +49,9 @@ use std::time::Instant;
 
 use arc_swap::ArcSwap;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use evoserve_core::Machine as _;
-use evoserve_core::scheduler::Budget as CoreBudget;
-use evoserve_core::serving::{Grow, Input, Serving};
+use hlse_core::Machine as _;
+use hlse_core::scheduler::Budget as CoreBudget;
+use hlse_core::serving::{Grow, Input, Serving};
 use proto::config::{SchedulerConfig, Tuning, WorkerGroupConfig};
 use proto::report::SchedulerStats;
 use proto::request::{Event, FinishReason, GenerationLimits, MigrationCause, RequestId};
@@ -293,10 +293,10 @@ pub struct Scheduler {
     /// next as soon as it reads the terminal, and that admission looks up the blocks committed.
     migrations: HashMap<RequestId, (OwnerId, Event)>,
     /// The machine's `Lend` of each owner whose lend the pool has not answered: P/D's lender.
-    lending: HashMap<OwnerId, evoserve_core::serving::Lend>,
+    lending: HashMap<OwnerId, hlse_core::serving::Lend>,
     /// The machine's `Import` of each owner whose import the pool has not answered: P/D's
     /// borrower.
-    importing: HashMap<OwnerId, evoserve_core::serving::Import>,
+    importing: HashMap<OwnerId, hlse_core::serving::Import>,
     /// The request of each import in `importing`, by owner, with its group's index, the
     /// positions `top` it fills, when the import began, and when the pool took it, if it did:
     /// one not submitted waits for its group's arenas to hold its pages (an arena's growth
@@ -340,7 +340,7 @@ pub struct Scheduler {
     cloning: HashMap<u64, (OwnerId, u8, u32, storage::Key)>,
     /// The `List`s the machine asked, in the order submitted: the pool answers each with the
     /// blocks it holds, in that order ([`Scheduler::listed`]).
-    listing: std::collections::VecDeque<evoserve_core::serving::List>,
+    listing: std::collections::VecDeque<hlse_core::serving::List>,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -399,7 +399,7 @@ pub struct Scheduler {
     /// The keys the write policy offered to the host tier, each once ([`Scheduler::offer`]).
     offered: HashSet<storage::Key>,
     /// The machine's `Store`s not yet answered by the pool, by the digest key they copy.
-    storing: HashMap<storage::Key, evoserve_core::serving::Store>,
+    storing: HashMap<storage::Key, hlse_core::serving::Store>,
     /// Queued host-tier store keys waiting to be submitted in `copy_budget`-paced waves, grouped
     /// by `(group, class)` so each `Request::Store` names one context class.
     pending_stores: BTreeMap<(runtime::GroupId, u8), VecDeque<storage::Key>>,
@@ -428,7 +428,7 @@ pub struct Scheduler {
     loading: Vec<serving::Loading>,
     /// The machine's `Load`s not yet asked of the pool, in the order the machine gave them:
     /// each starts once its group has room for its request ([`Scheduler::start_loads`]).
-    loads_waiting: VecDeque<evoserve_core::serving::Load>,
+    loads_waiting: VecDeque<hlse_core::serving::Load>,
     /// The owner and position each host-tier load's copy fills, by the number of its `Load`:
     /// the copy's `Finish` names that number.
     load_copies: HashMap<u64, (OwnerId, u8, u32)>,
@@ -1130,7 +1130,7 @@ impl Scheduler {
         if self.stopped {
             return false;
         }
-        let _range = crate::profiling::ranges::range(c"evoserve.scheduler.step", None);
+        let _range = crate::profiling::ranges::range(c"hlse.scheduler.step", None);
         let tuning = self.tuning.load_full();
         self.budget = Budget::of(&tuning, &self.ceilings, &self.config);
         self.retune(&tuning);

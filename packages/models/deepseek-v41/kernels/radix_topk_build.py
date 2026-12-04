@@ -1,6 +1,6 @@
 """Build module for DeepSeek-V4.1 sm_100a CUDA 128K radix top-k kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 SIGNATURES = {
     "dsv41_select_topk_full": {
@@ -97,11 +97,11 @@ def compile(request):
     }
     warps = WARPS[name]
     if name == "dsv41_select_topk_full_blkmax":
-        definitions["EVOSERVE_KERNEL_BLKMAX"] = 1
-        definitions["EVOSERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX"] = 1
+        definitions["HLSE_KERNEL_BLKMAX"] = 1
+        definitions["HLSE_KERNEL_SELECT_TOPK_FULL_BLKMAX"] = 1
     elif name == "dsv41_select_candidate_blocks_blkmax":
-        definitions["EVOSERVE_KERNEL_BLKMAX"] = 1
-        definitions["EVOSERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX"] = 1
+        definitions["HLSE_KERNEL_BLKMAX"] = 1
+        definitions["HLSE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX"] = 1
     elif name == "dsv41_select_topk_candidates":
         if (
             definitions["DSV41_TOPK"] <= 512
@@ -109,8 +109,8 @@ def compile(request):
             and definitions["DSV41_TOPK_BLOCKS"] * definitions["DSV41_CBLOCK"]
             <= 16384
         ):
-            definitions["EVOSERVE_KERNEL_BLKMAX"] = 1
-            definitions["EVOSERVE_KERNEL_SELECT_TOPK_CANDIDATES_REG512"] = 1
+            definitions["HLSE_KERNEL_BLKMAX"] = 1
+            definitions["HLSE_KERNEL_SELECT_TOPK_CANDIDATES_REG512"] = 1
             warps = 16
     shared = 77824 if name == "dsv41_select_topk_and_blocks" else 0
     unit = cuda.Unit(

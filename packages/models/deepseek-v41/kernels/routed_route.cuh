@@ -4,7 +4,7 @@
 // All rights reserved.
 //
 // Adapted from sgl-nvidia-mega deepseek_v41/sm103/moe/src/route.cuh@c77ff2e.
-// EvoServe's ABI: the top-k ids are read from EvoServe's routes ([rows,
+// HLSE's ABI: the top-k ids are read from HLSE's routes ([rows,
 // ids_stride] I32, the ids in the first top_k words of a row), and a padded
 // row's record word holds the slot (row * top_k + k) instead of the row, so
 // GEMM2 can store each slot's product as that route's row; GEMM1 derives the

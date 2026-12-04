@@ -1,6 +1,6 @@
 """Kills one process of the deployment on another host: a remote point's fault.
 
-`evoserve-eval` runs this script as a `command` change of a timeline load on
+`hlse-eval` runs this script as a `command` change of a timeline load on
 the deployment's leader (protocol.md section 5): `python3 kill.py --host HOST
 --marker MARKER --pattern PATTERN` finds, on `HOST` over ssh, the one process
 whose environment holds `MARKER` (the deployment's runtime directory there,

@@ -5,7 +5,7 @@ launched with programmatic dependent launch, a native module's kernel stating
 a ``griddepcontrol.wait``) is refused when the kernel reads step data before
 its wait, writes global memory before it, or reads step data through the
 read-only path after it; step data is every pointer the kernel does not
-declare constant with ``EVOSERVE_PDL_CONSTANT`` (:mod:`evoserve_compile.pdl`).
+declare constant with ``HLSE_PDL_CONSTANT`` (:mod:`hlse_compile.pdl`).
 These tests compile the built-in kernels' fused rope/KV stage through its
 build module, and small native modules through ``cuda.native``, as a compile
 job runs them, with the host's CUDA toolkit; no GPU is needed.
@@ -20,9 +20,9 @@ import re
 import shutil
 
 import pytest
-from evoserve_compile import cuda
-from evoserve_compile import request as request_module
-from evoserve_compile import toolchain as toolchain_module
+from hlse_compile import cuda
+from hlse_compile import request as request_module
+from hlse_compile import toolchain as toolchain_module
 
 #: The toolchain description a compile job is given.
 TOOLCHAIN = toolchain_module.describe()
@@ -90,12 +90,12 @@ def test_a_stage_reading_its_slots_before_the_wait_is_refused(tmp_path):
     shutil.copy(EARLY_READS, package / "fused_attention.cu")
 
     with pytest.raises(SystemExit) as refusal:
-        compile_stage(tmp_path, package, "evoserve_rope_kv_stage_256_bf16")
+        compile_stage(tmp_path, package, "hlse_rope_kv_stage_256_bf16")
 
     # The refusal names the kernel, then each offending instruction with its
     # PTX line and the parameter its address points into.
     message = str(refusal.value)
-    assert message.startswith("evoserve_rope_kv_stage_256_bf16 ")
+    assert message.startswith("hlse_rope_kv_stage_256_bf16 ")
     for parameter in ("slots", "queries"):
         early = (
             rf"line \d+: `ld\.global[^`]*` reads step data before "
@@ -108,9 +108,9 @@ def test_a_stage_reading_its_slots_before_the_wait_is_refused(tmp_path):
 @pytest.mark.parametrize(
     "kernel",
     [
-        "evoserve_rope_kv_stage_bf16",
-        "evoserve_rope_kv_stage_256_bf16",
-        "evoserve_rope_kv_stage_256_w4_bf16",
+        "hlse_rope_kv_stage_bf16",
+        "hlse_rope_kv_stage_256_bf16",
+        "hlse_rope_kv_stage_256_w4_bf16",
     ],
 )
 def test_the_stage_reading_only_its_gains_before_the_wait_is_built(
@@ -130,7 +130,7 @@ def test_the_stage_reading_only_its_gains_before_the_wait_is_built(
 NATIVE = """
 #include <cstdint>
 
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 struct Scale {{
   const float* weight;
@@ -196,7 +196,7 @@ def compile_native(
 def test_a_native_kernel_declaring_its_weight_is_built(tmp_path, late):
     output = compile_native(
         tmp_path,
-        declare="EVOSERVE_PDL_CONSTANT(p, weight);",
+        declare="HLSE_PDL_CONSTANT(p, weight);",
         early="",
         late=late,
     )
@@ -217,7 +217,7 @@ def test_a_native_kernel_declaring_its_weight_is_built(tmp_path, late):
         ),
         # The step's input, read before the wait: field 8 of `p`.
         (
-            "EVOSERVE_PDL_CONSTANT(p, weight);",
+            "HLSE_PDL_CONSTANT(p, weight);",
             "gain += p.input[index];",
             "p.input[index]",
             "reads step data before griddepcontrol.wait",
@@ -225,7 +225,7 @@ def test_a_native_kernel_declaring_its_weight_is_built(tmp_path, late):
         ),
         # The step's input, read through the read-only path after the wait.
         (
-            "EVOSERVE_PDL_CONSTANT(p, weight);",
+            "HLSE_PDL_CONSTANT(p, weight);",
             "",
             "__ldg(p.input + index)",
             "reads step data through the non-coherent read-only path",
@@ -234,7 +234,7 @@ def test_a_native_kernel_declaring_its_weight_is_built(tmp_path, late):
         # The same, in a function the kernel calls after the wait, whose
         # first parameter (#0) receives the field.
         (
-            "EVOSERVE_PDL_CONSTANT(p, weight);",
+            "HLSE_PDL_CONSTANT(p, weight);",
             "",
             "read_only(p.input, index)",
             "reads step data through the non-coherent read-only path, in "
@@ -243,7 +243,7 @@ def test_a_native_kernel_declaring_its_weight_is_built(tmp_path, late):
         ),
         # A declaration of the structure itself, which is no pointer.
         (
-            "EVOSERVE_PDL_CONSTANT(p, weight); EVOSERVE_PDL_CONSTANT(p);",
+            "HLSE_PDL_CONSTANT(p, weight); HLSE_PDL_CONSTANT(p);",
             "",
             "p.input[index]",
             "declares constant what is no pointer parameter",
@@ -271,7 +271,7 @@ def test_a_native_kernel_breaking_the_contract_is_refused(
 #: launched directly before it; `produce` states `{trigger}`, waits as
 #: `{wait}` and releases its dependents at `{before}` or `{after}` its wait.
 CHAIN = """
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 extern "C" __global__ void produce(const float* input, float* middle) {{
   {trigger}
@@ -283,7 +283,7 @@ extern "C" __global__ void produce(const float* input, float* middle) {{
 
 extern "C" __global__ void consume(
     const float* __restrict__ record, const float* middle, float* output) {{
-  EVOSERVE_PDL_UPSTREAM({predecessor}, record);
+  HLSE_PDL_UPSTREAM({predecessor}, record);
   const float first = __ldg(record + threadIdx.x);
   asm volatile("griddepcontrol.wait;" ::: "memory");
   output[threadIdx.x] = first + middle[threadIdx.x];
@@ -300,7 +300,7 @@ def test_a_read_ordered_by_a_predecessor_releasing_after_its_wait_is_built(
     output = compile_native(
         tmp_path,
         CHAIN,
-        trigger="EVOSERVE_PDL_TRIGGER_AFTER_WAIT();",
+        trigger="HLSE_PDL_TRIGGER_AFTER_WAIT();",
         before="",
         wait=WAIT,
         after=RELEASE,
@@ -315,7 +315,7 @@ def test_a_read_ordered_by_a_predecessor_releasing_after_its_wait_is_built(
     [
         # The predecessor releases before its wait.
         (
-            "EVOSERVE_PDL_TRIGGER_AFTER_WAIT();",
+            "HLSE_PDL_TRIGGER_AFTER_WAIT();",
             RELEASE,
             WAIT,
             "",
@@ -325,7 +325,7 @@ def test_a_read_ordered_by_a_predecessor_releasing_after_its_wait_is_built(
         ),
         # The predecessor waits on one path only, and releases after it.
         (
-            "EVOSERVE_PDL_TRIGGER_AFTER_WAIT();",
+            "HLSE_PDL_TRIGGER_AFTER_WAIT();",
             "",
             f"if (threadIdx.x == 0) {{ {WAIT} }}",
             RELEASE,
@@ -345,7 +345,7 @@ def test_a_read_ordered_by_a_predecessor_releasing_after_its_wait_is_built(
         ),
         # The named predecessor is not a kernel of the module.
         (
-            "EVOSERVE_PDL_TRIGGER_AFTER_WAIT();",
+            "HLSE_PDL_TRIGGER_AFTER_WAIT();",
             "",
             WAIT,
             RELEASE,

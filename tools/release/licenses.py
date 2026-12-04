@@ -1,4 +1,4 @@
-"""Writes or checks the third-party license inventory of EvoServe's release.
+"""Writes or checks the third-party license inventory of HLSE's release.
 
 Usage: licenses.py [--write]
 
@@ -115,39 +115,39 @@ def _sysroot_packages() -> tuple[str, ...]:
 
 PROGRAMS = (
     Program(
-        name="rust-evoserve",
-        title="evoserve",
+        name="rust-hlse",
+        title="hlse",
         description=(
-            "The `evoserve` executable of the `evoserve` distribution "
+            "The `hlse` executable of the `hlse` distribution "
             "(Apache-2.0), built as an installation builds it: without its "
             "default `live-source` feature."
         ),
-        packages=("evoserve-cli",),
+        packages=("hlse-cli",),
         features=("--no-default-features",),
     ),
     Program(
-        name="rust-evoserve-download",
-        title="evoserve-download",
+        name="rust-hlse-download",
+        title="hlse-download",
         description=(
-            "The `evoserve-download` executable of the `evoserve` "
+            "The `hlse-download` executable of the `hlse` "
             "distribution (Apache-2.0)."
         ),
         packages=("download",),
     ),
     Program(
-        name="rust-evoserve-eval",
-        title="evoserve-eval",
+        name="rust-hlse-eval",
+        title="hlse-eval",
         description=(
-            "The `evoserve-eval` measurement tool (Apache-2.0), built from "
+            "The `hlse-eval` measurement tool (Apache-2.0), built from "
             "the source release."
         ),
         packages=("eval",),
     ),
     Program(
-        name="rust-evoserve-media",
-        title="evoserve-media",
+        name="rust-hlse-media",
+        title="hlse-media",
         description=(
-            "The `evoserve-media` executable of the `evoserve-media` "
+            "The `hlse-media` executable of the `hlse-media` "
             "distribution, built with the `vendored` feature that links the "
             "FFmpeg and libx264 it builds; the component as a whole is "
             "GPL-3.0-or-later (`backends/media/package/NOTICE`). FFmpeg and "
@@ -162,7 +162,7 @@ PROGRAMS = (
         title="Sysroot packages",
         description=(
             "The crates the packages of the installed sysroot "
-            "(`<prefix>/share/evoserve/packages`) build into a deployment's "
+            "(`<prefix>/share/hlse/packages`) build into a deployment's "
             "WebAssembly module. The sysroot holds these packages' sources "
             "and the lockfile; a deployment's build fetches the crates.io "
             "crates below on the host that builds it."
@@ -174,13 +174,13 @@ PROGRAMS = (
 
 ENVIRONMENTS = (
     Environment(
-        name="python-evoserve",
-        title="evoserve (Python distribution)",
+        name="python-hlse",
+        title="hlse (Python distribution)",
         description=(
-            "The runtime dependencies of the `evoserve` distribution, which "
+            "The runtime dependencies of the `hlse` distribution, which "
             "installs executables and their sysroot and requires no Python "
             "distribution. Its extras are the repository's development, test "
-            "and GPU tools, and `media`, the `evoserve-media` distribution, "
+            "and GPU tools, and `media`, the `hlse-media` distribution, "
             "which requires none either."
         ),
         project=".",
@@ -194,7 +194,7 @@ ENVIRONMENTS = (
             "engine creates with `uv sync --locked` from the installed "
             "sysroot the first time it compiles a kernel: the compilers and "
             "the libraries kernel sources import, installed from the package "
-            "index on the host that compiles. EvoServe does not redistribute "
+            "index on the host that compiles. HLSE does not redistribute "
             "them."
         ),
         project="backends/compile/python",
@@ -415,7 +415,7 @@ def _wheel(lock: dict, distribution: Distribution) -> str:
 def _metadata(url: str) -> email.message.Message:
     """The core metadata of the wheel at ``url`` (PEP 658)."""
     request = urllib.request.Request(
-        url + ".metadata", headers={"User-Agent": "evoserve-licenses"}
+        url + ".metadata", headers={"User-Agent": "hlse-licenses"}
     )
     for attempt in range(3):
         try:

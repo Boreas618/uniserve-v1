@@ -3,10 +3,10 @@
 //! step and on the request path alike. The base's starvation bound makes that the schedule's
 //! fault, which reveals the schedule it covered.
 
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
 
 /// The schedule that decides nothing.
 struct Starvation;

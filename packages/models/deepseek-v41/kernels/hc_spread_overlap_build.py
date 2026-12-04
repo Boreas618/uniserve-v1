@@ -8,7 +8,7 @@ before the block that reads the weights (`hc_spread_overlap_sm100.cu`).
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -18,7 +18,7 @@ def compile(request):
     )
     cuda.native(request, [unit])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "x": "*bf16",
             "weight": "*fp32",

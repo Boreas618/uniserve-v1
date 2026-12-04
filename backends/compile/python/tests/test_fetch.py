@@ -19,10 +19,10 @@ import platform
 import sys
 
 import pytest
-from evoserve_compile import fetch
+from hlse_compile import fetch
 
 #: The prefix of the packages these tests stage, which no other module uses.
-PREFIX = "evoserve_staged_"
+PREFIX = "hlse_staged_"
 
 
 @pytest.fixture
@@ -118,7 +118,7 @@ def test_a_locked_distribution_is_used_where_it_installs_a_path():
     with pytest.raises(fetch.FetchError, match="installs no"):
         fetch.installed("urllib3", "urllib3/absent")
     with pytest.raises(fetch.FetchError, match="has no"):
-        fetch.installed("evoserve-absent-distribution", "include")
+        fetch.installed("hlse-absent-distribution", "include")
 
 
 @pytest.fixture

@@ -7,7 +7,7 @@ publish = false
 description = "Hierarchical scheduling: a schedule that divides each decision between the schedules mounted at its child paths, by the role of the groups (prefill and decode) or by tenant, and answers with the union of their picks."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 serde.workspace = true
 
 [lints]

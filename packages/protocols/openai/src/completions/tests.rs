@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use evoserve::request::TokenBound;
+use hlse::request::TokenBound;
 
 use super::*;
 
@@ -573,7 +573,7 @@ fn stop_strings_across_steps_end_each_choice_before_them() {
 fn an_unstated_max_tokens_is_openais_default() {
     let max_tokens = |body: &Value| {
         let request = accept(body);
-        let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+        let Some(hlse::request::Action::Generate(generate)) = request.action() else {
             panic!("a generation");
         };
         generate.params.max_tokens

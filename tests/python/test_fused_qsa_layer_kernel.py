@@ -3,7 +3,7 @@
 The module (`packages/kernels/fused-layers/kernels/qsa`) runs one step of a
 decoder layer of indexed sparse attention and a sparse MoE over four hyper-
 connected streams at four tensor-parallel ranks (`layers::ops::SparseLayer`).
-These checks build it as its build module states it (the `evoserve_compile.cuda`
+These checks build it as its build module states it (the `hlse_compile.cuda`
 calls are recorded and compiled here by nvcc against the compile environment's
 CUTLASS), launch its stages in the order the package's kernel sequences them
 (`src/qsa.rs`), with PyTorch's GEMM where the package calls the runtime's and
@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
+from hlse_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 F = pytest.importorskip("torch.nn.functional")
@@ -63,13 +63,13 @@ ABI = (
     / "python"
     / "kernels"
     / "src"
-    / "evoserve_kernels"
+    / "hlse_kernels"
     / "include"
 )
 #: The compile environment, whose `flashinfer-python` installs CUTLASS.
 COMPILE_ENVIRONMENT = Path(
     os.environ.get(
-        "EVOSERVE_COMPILE_ENVIRONMENT",
+        "HLSE_COMPILE_ENVIRONMENT",
         ROOT / "backends" / "compile" / "python" / ".venv",
     )
 )
@@ -143,15 +143,15 @@ def _recorded_build() -> tuple[list, list, dict]:
     fetch = types.SimpleNamespace(
         installed=lambda distribution, path: _cutlass()
     )
-    package = types.ModuleType("evoserve_compile")
+    package = types.ModuleType("hlse_compile")
     package.cuda, package.fetch = cuda, fetch
     output = (
         Path(os.environ.get("TMPDIR", "/tmp")) / f"qsa-metadata-{os.getpid()}"
     )
     output.mkdir(parents=True, exist_ok=True)
     request = types.SimpleNamespace(package=KERNELS, output=output)
-    saved = sys.modules.get("evoserve_compile")
-    sys.modules["evoserve_compile"] = package
+    saved = sys.modules.get("hlse_compile")
+    sys.modules["hlse_compile"] = package
     try:
         spec = importlib.util.spec_from_file_location(
             "sparse_layer_build", KERNELS / "sparse_layer_build.py"
@@ -161,9 +161,9 @@ def _recorded_build() -> tuple[list, list, dict]:
         module.compile(request)
     finally:
         if saved is None:
-            del sys.modules["evoserve_compile"]
+            del sys.modules["hlse_compile"]
         else:
-            sys.modules["evoserve_compile"] = saved
+            sys.modules["hlse_compile"] = saved
     import json
 
     metadata = json.loads((output / "metadata.json").read_text())
@@ -217,7 +217,7 @@ class Module:
                 assert job.returncode == 0, out.decode()[-4000:]
             exports = directory / "exports.map"
             exports.write_text(
-                "{\n  global:\n    evoserve_*;\n  local:\n    *;\n};\n"
+                "{\n  global:\n    hlse_*;\n  local:\n    *;\n};\n"
             )
             subprocess.run(
                 [
@@ -239,8 +239,8 @@ class Module:
                 check=True,
             )
         self.library = ctypes.CDLL(str(library))
-        self.library.evoserve_launch.restype = ctypes.c_int32
-        self.library.evoserve_launch.argtypes = [
+        self.library.hlse_launch.restype = ctypes.c_int32
+        self.library.hlse_launch.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
         ]
@@ -261,7 +261,7 @@ class Module:
             if isinstance(value, torch.Tensor):
                 value = value.data_ptr()
             setattr(call, name, int(value or 0))
-        status = self.library.evoserve_launch(
+        status = self.library.hlse_launch(
             ctypes.byref(call), ctypes.c_void_p(stream.cuda_stream)
         )
         assert status == 0, call.error.decode()
@@ -271,7 +271,7 @@ class Module:
 def module(tmp_path_factory) -> Module:
     _cutlass()
     cache = Path(
-        os.environ.get("EVOSERVE_QSA_BUILD", tmp_path_factory.mktemp("qsa"))
+        os.environ.get("HLSE_QSA_BUILD", tmp_path_factory.mktemp("qsa"))
     )
     cache.mkdir(parents=True, exist_ok=True)
     return Module(cache)

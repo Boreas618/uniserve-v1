@@ -1,7 +1,7 @@
 //! Workspace layer boundary enforcement via `cargo metadata`.
 //!
 //! Guards the three-layer architecture invariants continuously in CI:
-//! - Layer 1 (`core` / `evoserve-core`): depends only on Verus runtime crates (`vstd`,
+//! - Layer 1 (`core` / `hlse-core`): depends only on Verus runtime crates (`vstd`,
 //!   `verus_builtin`, `verus_builtin_macros`), zero workspace crates, zero default `serde`.
 //! - Cross-layer SDK (`sdk/*`): never depends on `backends/*`, `cli`, or `packages/*`
 //!   (prevents `daemon -> proto -> processing` transitive pollution).
@@ -220,11 +220,11 @@ fn three_layer_architecture_dependency_boundaries_hold() {
         .map(|m| m.package.id.as_str())
         .collect();
 
-    // 1. Layer 1 (`core` / `evoserve-core`): only Verus runtime crates as unconditional normal
+    // 1. Layer 1 (`core` / `hlse-core`): only Verus runtime crates as unconditional normal
     //    deps, plus default-off optional `serde` for host wire adapters. The rule reads the
     //    manifest's declarations, which state whether a dependency is optional.
-    let core = graph.member("evoserve-core");
-    assert_eq!(core.dir, "core", "evoserve-core must live in core/");
+    let core = graph.member("hlse-core");
+    assert_eq!(core.dir, "core", "hlse-core must live in core/");
     let allowed_core: BTreeSet<&str> = ["vstd", "verus_builtin", "verus_builtin_macros"]
         .into_iter()
         .collect();
@@ -237,13 +237,13 @@ fn three_layer_architecture_dependency_boundaries_hold() {
         if dep.optional {
             assert_eq!(
                 dep.name, "serde",
-                "evoserve-core optional dependency `{}` violates Layer 1 purity",
+                "hlse-core optional dependency `{}` violates Layer 1 purity",
                 dep.name
             );
         } else {
             assert!(
                 allowed_core.contains(dep.name.as_str()),
-                "evoserve-core normal dependency `{}` violates Layer 1 purity",
+                "hlse-core normal dependency `{}` violates Layer 1 purity",
                 dep.name
             );
         }
@@ -251,7 +251,7 @@ fn three_layer_architecture_dependency_boundaries_hold() {
     for dep in graph.normal_deps(&core.package.id) {
         assert!(
             !graph.members.contains_key(dep),
-            "evoserve-core must depend on no workspace crate, but depends on `{}`",
+            "hlse-core must depend on no workspace crate, but depends on `{}`",
             graph.package(dep).name
         );
     }
@@ -260,18 +260,18 @@ fn three_layer_architecture_dependency_boundaries_hold() {
             !default_features
                 .iter()
                 .any(|f| f == "serde" || f == "dep:serde"),
-            "evoserve-core default features must never enable serde"
+            "hlse-core default features must never enable serde"
         );
     }
 
-    // 1b. `cli/` (`evoserve-cli`): decoupled from FFmpeg (`media`) and Hub downloads (`download`).
-    let cli = graph.member("evoserve-cli");
-    assert_eq!(cli.dir, "cli", "evoserve-cli must live in cli/");
+    // 1b. `cli/` (`hlse-cli`): decoupled from FFmpeg (`media`) and Hub downloads (`download`).
+    let cli = graph.member("hlse-cli");
+    assert_eq!(cli.dir, "cli", "hlse-cli must live in cli/");
     let cli_normal = graph.normal_deps(&cli.package.id);
     for forbidden in ["media", "download"] {
         assert!(
             !cli_normal.contains(graph.member(forbidden).package.id.as_str()),
-            "evoserve-cli normal dependency `{forbidden}` violates CLI isolation"
+            "hlse-cli normal dependency `{forbidden}` violates CLI isolation"
         );
     }
     for forbidden in ["hf-hub", "reqwest"] {
@@ -279,7 +279,7 @@ fn three_layer_architecture_dependency_boundaries_hold() {
             !cli_normal
                 .iter()
                 .any(|dep| graph.is_external(dep, forbidden)),
-            "evoserve-cli normal dependency `{forbidden}` violates CLI isolation"
+            "hlse-cli normal dependency `{forbidden}` violates CLI isolation"
         );
     }
 
@@ -343,7 +343,7 @@ fn three_layer_architecture_dependency_boundaries_hold() {
 
     // 5. Layer 3 (`packages/*`): never depends on native runtime/device backends or cli.
     let forbidden_for_packages: BTreeSet<&str> = [
-        "evoserve-cli",
+        "hlse-cli",
         "daemon",
         "engine",
         "registry",

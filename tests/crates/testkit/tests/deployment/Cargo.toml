@@ -7,7 +7,7 @@ publish = false
 description = "A deployment the scheduler's suite builds into a module: a schedule that serves by priority, and faults on the requests of the priorities its cases name; and a model that plans media requests' calls."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

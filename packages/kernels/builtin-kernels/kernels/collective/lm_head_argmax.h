@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `lm_head_argmax`'s module entry (`evoserve_launch`).
+// The call structure of `lm_head_argmax`'s module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`core.rs`): the compile base packs the launch's
 // arguments into this structure by the signature the module's `metadata.json` states
@@ -12,9 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_lm_head_argmax_call {
+struct hlse_lm_head_argmax_call {
   /// Input hidden states `[rows, hidden]` BF16 (contiguous rows).
   const void* hidden;
   /// Local vocabulary-shard projection weight `[shard_rows, hidden]` BF16.
@@ -46,18 +46,18 @@ struct evoserve_lm_head_argmax_call {
   /// Total vocabulary size (global clamp upper bound).
   int64_t vocab;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(offsetof(evoserve_lm_head_argmax_call, hidden) == 0,
-              "the package's packing of evoserve_lm_head_argmax_call");
-static_assert(offsetof(evoserve_lm_head_argmax_call, local) == 48,
-              "the package's packing of evoserve_lm_head_argmax_call");
-static_assert(offsetof(evoserve_lm_head_argmax_call, rows) == 88,
-              "the package's packing of evoserve_lm_head_argmax_call");
-static_assert(offsetof(evoserve_lm_head_argmax_call, vocab) == 120,
-              "the package's packing of evoserve_lm_head_argmax_call");
-static_assert(offsetof(evoserve_lm_head_argmax_call, error) == 128,
-              "the package's packing of evoserve_lm_head_argmax_call");
-static_assert(sizeof(evoserve_lm_head_argmax_call) == 640,
-              "the package's packing of evoserve_lm_head_argmax_call");
+static_assert(offsetof(hlse_lm_head_argmax_call, hidden) == 0,
+              "the package's packing of hlse_lm_head_argmax_call");
+static_assert(offsetof(hlse_lm_head_argmax_call, local) == 48,
+              "the package's packing of hlse_lm_head_argmax_call");
+static_assert(offsetof(hlse_lm_head_argmax_call, rows) == 88,
+              "the package's packing of hlse_lm_head_argmax_call");
+static_assert(offsetof(hlse_lm_head_argmax_call, vocab) == 120,
+              "the package's packing of hlse_lm_head_argmax_call");
+static_assert(offsetof(hlse_lm_head_argmax_call, error) == 128,
+              "the package's packing of hlse_lm_head_argmax_call");
+static_assert(sizeof(hlse_lm_head_argmax_call) == 640,
+              "the package's packing of hlse_lm_head_argmax_call");

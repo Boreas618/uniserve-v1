@@ -1,6 +1,6 @@
 """Build module for native sm_100a CUDA causal_conv1d kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 DTYPE_INFO = {
     "fp32": (0, "*fp32"),
@@ -27,10 +27,10 @@ def compile(request):
         source=request.package / "causal_conv1d_cuda.cu",
         standard="c++20",
         definitions={
-            "EVOSERVE_DTYPE": dtype_code,
-            "EVOSERVE_WIDTH": width,
-            "EVOSERVE_DILATION": dilation,
-            "EVOSERVE_ACTIVATION": activation,
+            "HLSE_DTYPE": dtype_code,
+            "HLSE_WIDTH": width,
+            "HLSE_DILATION": dilation,
+            "HLSE_ACTIVATION": activation,
         },
     )
 

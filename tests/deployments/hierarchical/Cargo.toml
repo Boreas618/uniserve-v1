@@ -10,7 +10,7 @@ description = "A deployment whose schedule is the package `hierarchical` by role
 arrival = { path = "../../../packages/schedules/arrival" }
 hierarchical = { path = "../../../packages/schedules/hierarchical" }
 shortest-first = { path = "../../../packages/schedules/shortest-first" }
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

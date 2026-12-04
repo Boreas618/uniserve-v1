@@ -9,7 +9,7 @@ requests in flight, equally loaded replicas in turn
 (``docs/configuration.md``, Replicas;
 ``docs/architecture.md``, The request interface). Each replica's scheduler
 reports its admissions under its own ``scheduler`` label
-(``evoserve_scheduler_admitted_requests_total``).
+(``hlse_scheduler_admitted_requests_total``).
 
 Requests sent one at a time find both replicas idle, so the leader alternates
 between them and each admits half. While one replica holds a long request,
@@ -29,10 +29,10 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
-from evoserve_testing import admin, chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -48,8 +48,8 @@ SCHEDULERS = (0, 1)
 SEQUENTIAL = 6
 # Requests sent while a long one runs on one replica.
 BESIDE = 4
-ADMITTED = "evoserve_scheduler_admitted_requests_total"
-RUNNING = "evoserve_scheduler_running_requests"
+ADMITTED = "hlse_scheduler_admitted_requests_total"
+RUNNING = "hlse_scheduler_running_requests"
 # The successive reports, a report period apart, that must state the same
 # admissions with nothing running before a phase starts: the serving path's
 # own requests at start are counted by then.

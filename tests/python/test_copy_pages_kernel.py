@@ -2,7 +2,7 @@
 
 A verification keeps the state after each token in a page of its own, and the
 base copies the state after each row's last standing token into the row's
-live pages, every layer field in one launch (``evoserve::context::CopyPages``).
+live pages, every layer field in one launch (``hlse::context::CopyPages``).
 The pages lie at byte offsets of one arena, each field's of its own size.
 """
 
@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
+from hlse_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 

@@ -8,7 +8,7 @@ description = "Another representation of the weights: a model's BF16 weights loa
 
 [dependencies]
 layers.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

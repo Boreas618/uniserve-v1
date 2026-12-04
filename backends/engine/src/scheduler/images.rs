@@ -40,8 +40,8 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use evoserve_core::contexts::Placeholder;
-use evoserve_core::serving::RequestView;
+use hlse_core::contexts::Placeholder;
+use hlse_core::serving::RequestView;
 use proto::request::{GenerationFeatures, GenerationRequest, ImageEncoder, RequestId};
 use storage::Key;
 use storage::key::{Digest, encoder_output};

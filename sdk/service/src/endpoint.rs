@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn an_endpoint_reads_back_from_its_text() {
         for endpoint in [
-            Endpoint::unix("/run/user/1000/evoserve/daemon.x/admin.sock"),
+            Endpoint::unix("/run/user/1000/hlse/daemon.x/admin.sock"),
             Endpoint::tcp("127.0.0.1:8000".parse().unwrap()),
             Endpoint::tcp("[::1]:0".parse().unwrap()),
             Endpoint::Tcp {

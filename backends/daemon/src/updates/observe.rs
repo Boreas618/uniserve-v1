@@ -254,20 +254,20 @@ struct Reading {
 /// trial's readings themselves reach them as the deployment's series ([`Trial::sample`]).
 pub(crate) struct TrialSample {
     /// The options the controllers read: the target's, which `options` encodes.
-    pub(crate) read: evoserve::options::Options,
+    pub(crate) read: hlse::options::Options,
     pub(crate) options: Vec<u8>,
     pub(crate) trial: Vec<u8>,
     pub(crate) kept: Vec<u8>,
     pub(crate) now_ns: u64,
 }
 
-/// Builds the deployment [`evoserve::options::Options`] passed to controllers from `config`, with
+/// Builds the deployment [`hlse::options::Options`] passed to controllers from `config`, with
 /// the update's step options and, when the call judges one side of a trial, that `side` as
 /// extra options.
 pub(crate) fn controller_options(
     config: &crate::config::Config,
     side: Option<&str>,
-) -> evoserve::options::Options {
+) -> hlse::options::Options {
     let count = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
     let mut extra = BTreeMap::new();
     // The step options of an update, which a controller's answer during an epoch update's trial
@@ -291,7 +291,7 @@ pub(crate) fn controller_options(
     if let Some(side) = side {
         extra.insert("trial.side".to_owned(), side.to_owned());
     }
-    evoserve::options::Options {
+    hlse::options::Options {
         model: config.model.clone().unwrap_or_default(),
         max_model_len: config.max_model_len.map_or(0, std::num::NonZeroU32::get),
         max_num_batched_tokens: config.max_num_batched_tokens.map_or(0, |t| count(t.get())),
@@ -323,8 +323,8 @@ pub(crate) fn controller_options(
 /// `in_flight`, `drain_s`), such as the trial's side.
 pub(crate) fn tuned_config(
     config: &crate::config::Config,
-    read: &evoserve::options::Options,
-    proposed: &evoserve::options::Options,
+    read: &hlse::options::Options,
+    proposed: &hlse::options::Options,
 ) -> Result<crate::config::Config, String> {
     use std::num::{NonZeroU32, NonZeroUsize};
 
@@ -399,7 +399,7 @@ pub(crate) fn tuned_config(
 
 /// The measurement of an active update trial: the kept side's baselines, and the trial's
 /// readings, which it publishes as the deployment's series for the controllers that judge the
-/// trial (`evoserve::controller::TRIAL_*`) and states in the update's status ([`TrialReport`]).
+/// trial (`hlse::controller::TRIAL_*`) and states in the update's status ([`TrialReport`]).
 /// It decides nothing: the thresholds are the judging controller's own.
 pub(crate) struct Trial {
     baselines: Vec<Baseline>,
@@ -414,8 +414,8 @@ pub(crate) struct Trial {
     /// the requests counted by [`Self::published_counts`].
     published: Instant,
     published_counts: (u64, u64),
-    target_options: evoserve::options::Options,
-    kept_options: evoserve::options::Options,
+    target_options: hlse::options::Options,
+    kept_options: hlse::options::Options,
     reading: Option<Reading>,
 }
 
@@ -425,8 +425,8 @@ impl Trial {
     pub(crate) fn begin(
         baselines: Vec<Baseline>,
         counts: (u64, u64),
-        target_options: evoserve::options::Options,
-        kept_options: evoserve::options::Options,
+        target_options: hlse::options::Options,
+        kept_options: hlse::options::Options,
     ) -> Self {
         let began = Instant::now();
         Self {
@@ -503,14 +503,14 @@ impl Trial {
         );
         self.reading = Some(Reading { requests, rates });
 
-        let options = evoserve::abi::encode(&self.target_options).ok()?;
-        let kept = evoserve::abi::encode(&self.kept_options).ok()?;
-        let trial_state = evoserve::controller::Trial {
+        let options = hlse::abi::encode(&self.target_options).ok()?;
+        let kept = hlse::abi::encode(&self.kept_options).ok()?;
+        let trial_state = hlse::controller::Trial {
             kept: self.kept_options.clone(),
-            since: evoserve::time::Instant::from_nanos(self.began_ns),
-            phase: evoserve::controller::TrialPhase::Trial,
+            since: hlse::time::Instant::from_nanos(self.began_ns),
+            phase: hlse::controller::TrialPhase::Trial,
         };
-        let trial = evoserve::abi::encode(&trial_state).ok()?;
+        let trial = hlse::abi::encode(&trial_state).ok()?;
         Some(TrialSample {
             read: self.target_options.clone(),
             options,
@@ -655,7 +655,7 @@ mod tests {
     /// report made before the trial began, or of another epoch, is not the trial's.
     #[test]
     fn a_trial_publishes_its_targets_reports_beside_the_kept_baseline() {
-        use evoserve::controller::{
+        use hlse::controller::{
             TRIAL_KEPT_STEP_SECONDS, TRIAL_KEPT_TOKENS_PER_SECOND, TRIAL_REQUESTS_ENDED,
             TRIAL_REQUESTS_FAILED, TRIAL_STEP_SECONDS, TRIAL_TOKENS_PER_SECOND,
         };

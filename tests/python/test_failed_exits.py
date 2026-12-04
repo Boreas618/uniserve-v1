@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from evoserve_testing.deployments import failed_exits
+from hlse_testing.deployments import failed_exits
 
 pytestmark = pytest.mark.unit
 

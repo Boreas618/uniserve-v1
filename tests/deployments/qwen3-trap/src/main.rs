@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use qwen3::{Qwen3, Qwen3State};
-use evoserve::prelude::*;
+use hlse::prelude::*;
 
 /// The rows of the decode batch whose forward traps.
 const ROWS: usize = 8;

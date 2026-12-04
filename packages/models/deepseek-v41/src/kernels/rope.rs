@@ -1,9 +1,9 @@
 //! Rotary head transforms and Q/KV normalization and quantization.
 
-use evoserve::compute::{self, Arg, Constant, Grid, Value};
-use evoserve::kernel::{Kernel, Op, listed};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Constant, Grid, Value};
+use hlse::kernel::{Kernel, Op, listed};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 
 use super::{HC_ROPE_QUANT_SM100, Param, is_sm100, launch, warps};
 

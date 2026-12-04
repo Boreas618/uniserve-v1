@@ -1,4 +1,4 @@
-"""Writes profiles.toml: the fault experiment's points for `evoserve-eval`.
+"""Writes profiles.toml: the fault experiment's points for `hlse-eval`.
 
 `python3 profiles.py` writes `profiles.toml` beside this script (protocol.md):
 
@@ -31,13 +31,13 @@ HERE = Path(__file__).resolve().parent
 
 WORK = "${FAULTS_WORK}"
 PROMPTS = "${FAULTS_PROMPTS}"
-EVOSERVE = "${FAULTS_BIN}/evoserve"
+HLSE = "${FAULTS_BIN}/hlse"
 PORT = 18812
 
 #: The deployment's caches (its compile environment and modules, the module
-#: builds), on the serving host's own disk (`EVOSERVE_CASES_STATE`): a shared
+#: builds), on the serving host's own disk (`HLSE_CASES_STATE`): a shared
 #: file system may refuse the compile environment's large files.
-CACHE = "${EVOSERVE_CASES_STATE}"
+CACHE = "${HLSE_CASES_STATE}"
 
 #: The first cycle's start after the load's, and the steady serving between
 #: two cycles, in seconds.
@@ -80,7 +80,7 @@ KILL_AT_S = 60.0
 TARGETS = {
     "engine": r"engine --launch",
     "transfer": r"storage-server child",
-    "daemon": r"evoserve serve ",
+    "daemon": r"hlse serve ",
 }
 
 
@@ -97,7 +97,7 @@ def server(name: str, package: str) -> list[str]:
         'host = "127.0.0.1"',
         f"port = {PORT}",
         'ready_path = "/health"',
-        f"command = {toml([EVOSERVE, 'serve', f'{WORK}/packages/{package}'])}",
+        f"command = {toml([HLSE, 'serve', f'{WORK}/packages/{package}'])}",
         "",
         f"[servers.{name}.environment]",
         'CUDA_DEVICE_ORDER = "PCI_BUS_ID"',
@@ -187,8 +187,8 @@ def cycles(packages: str, kinds: list[str]) -> list[list[str]]:
         command = [
             "python3",
             "tools/cases/faults/cycle.py",
-            "--evoserve",
-            EVOSERVE,
+            "--hlse",
+            HLSE,
             "--package",
             f"{WORK}/packages/{packages}/{kind}-{variant}",
             "--hold-s",

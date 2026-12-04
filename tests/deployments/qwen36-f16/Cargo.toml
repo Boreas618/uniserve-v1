@@ -9,7 +9,7 @@ description = "The hybrid Qwen3.6 model package with its BF16 weights loaded and
 [dependencies]
 f16-weights = { path = "../../../tests/packages/f16-weights" }
 qwen36 = { path = "../../../packages/models/qwen36" }
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

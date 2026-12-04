@@ -1,4 +1,4 @@
-"""Samples an EvoServe deployment's cost counters once a second.
+"""Samples an HLSE deployment's cost counters once a second.
 
 `python3 sample_metrics.py URL OUT` appends one JSON line per scrape of `URL`
 (the deployment's `/metrics`) to `OUT`: `{"t": <Unix seconds at the scrape's
@@ -23,13 +23,13 @@ INTERVAL_S = 1.0
 
 #: The metric names kept, by prefix.
 PREFIXES = (
-    "evoserve_ledger_",
-    "evoserve_boundary_",
-    "evoserve_stream_seconds_total",
-    "evoserve_scheduler_domain_seconds_total",
-    "evoserve_scheduler_domain_completed_batches_total",
-    "evoserve_scheduler_domain_calls_total",
-    "evoserve_batches_total",
+    "hlse_ledger_",
+    "hlse_boundary_",
+    "hlse_stream_seconds_total",
+    "hlse_scheduler_domain_seconds_total",
+    "hlse_scheduler_domain_completed_batches_total",
+    "hlse_scheduler_domain_calls_total",
+    "hlse_batches_total",
 )
 
 

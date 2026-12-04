@@ -4,8 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use evoserve::handler::{Failure, Output, Response, Stop, Usage, http};
-use evoserve::request::Request;
+use hlse::handler::{Failure, Output, Response, Stop, Usage, http};
+use hlse::request::Request;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -63,7 +63,7 @@ fn format_http<F: GenerationFields>(
     http::Response::new(200).body(fields.render_sse(outputs))
 }
 
-/// Dispatches one generation [`evoserve::handler::Handler::respond`] step: immediate
+/// Dispatches one generation [`hlse::handler::Handler::respond`] step: immediate
 /// [`Action::Reply`] passthrough, protocol-side stop filtering when active, or standard HTTP/SSE
 /// wire framing.
 pub(crate) fn respond<F: GenerationFields>(request: &Request, outputs: &[Output]) -> Response {
@@ -119,7 +119,7 @@ pub(crate) struct StopCriteria {
 impl StopCriteria {
     /// Parses and validates `stop`, `stop_token_ids`, `include_stop_str_in_output`, and
     /// `min_tokens` from `body`.
-    pub(crate) fn parse(body: &Value) -> Result<Self, evoserve::handler::http::Response> {
+    pub(crate) fn parse(body: &Value) -> Result<Self, hlse::handler::http::Response> {
         let strings = match body.get("stop") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::String(s)) => vec![s.clone()],
@@ -647,7 +647,7 @@ impl StopState {
 /// default the room the context leaves caps ([`TokenBound::Room`]), unlike a bound the client
 /// states, which the base refuses when the context cannot hold it.
 ///
-/// [`TokenBound::Room`]: evoserve::request::TokenBound::Room
+/// [`TokenBound::Room`]: hlse::request::TokenBound::Room
 pub(crate) fn merge_generation_defaults(
     body: &mut Value,
     generation_config: &[u8],

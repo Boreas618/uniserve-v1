@@ -10,7 +10,7 @@
 //!
 //! The model is the engine's own family for the checkpoint the deployment serves.
 
-use evoserve::time::{Duration, secs};
+use hlse::time::{Duration, secs};
 
 fn main() {
     pd_schedule::register(

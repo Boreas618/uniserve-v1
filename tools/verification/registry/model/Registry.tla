@@ -1,6 +1,6 @@
 ------------------------------ MODULE Registry ------------------------------
 (***************************************************************************)
-(* The design model of EvoServe's Registry machine                         *)
+(* The design model of HLSE's Registry machine                         *)
 (* (docs/architecture.md, Model packages).                                 *)
 (*                                                                         *)
 (* Models three coupled responsibilities under an arbitrary environment:   *)

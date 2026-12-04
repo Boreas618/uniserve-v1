@@ -1,5 +1,5 @@
 //! The driver of the serving machine: the scheduler as the backend of
-//! [`evoserve_core::serving::Serving`].
+//! [`hlse_core::serving::Serving`].
 //!
 //! The machine decides; the driver performs. Every output of the machine becomes its effect here,
 //! and every completion of an effect goes back to the machine as an input:
@@ -54,8 +54,8 @@ mod tier;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use evoserve_core::Machine as _;
-use evoserve_core::serving::{
+use hlse_core::Machine as _;
+use hlse_core::serving::{
     Event as Emitted, Forget, Grow, Input, Launch, LaunchRow, Load, Output, RowOutcome,
 };
 use proto::request::{Event, FinishReason, RequestId};
@@ -78,9 +78,9 @@ pub(super) use reserve::Reserve;
 
 /// The serving schedule's fault for a value the serving machine refused, stated as the
 /// router states the same value of a request it routes.
-fn illegal(fault: &evoserve_core::fault::Fault) -> Fault {
+fn illegal(fault: &hlse_core::fault::Fault) -> Fault {
     match fault {
-        evoserve_core::fault::Fault::BeyondPending {
+        hlse_core::fault::Fault::BeyondPending {
             request,
             tokens,
             pending,
@@ -201,7 +201,7 @@ impl Scheduler {
     /// `Next`: the model's answer over the request's view, the function interned in the function
     /// table; held while the consumer's window lacks room for the events of the steps in flight
     /// and the next one ([`Entry::has_room`]).
-    fn ask(&mut self, next: evoserve_core::serving::Next) {
+    fn ask(&mut self, next: hlse_core::serving::Next) {
         let id = RequestId(next.request());
         let view = next.view();
         let forward = self.forward(id, view);
@@ -260,7 +260,7 @@ impl Scheduler {
     fn holds(
         &self,
         id: RequestId,
-        view: evoserve_core::serving::RequestView,
+        view: hlse_core::serving::RequestView,
         forward: Option<(u32, u32)>,
     ) -> bool {
         let Some(entry) = self.cache.get(&id) else {
@@ -323,7 +323,7 @@ impl Scheduler {
     fn forward(
         &mut self,
         id: RequestId,
-        view: evoserve_core::serving::RequestView,
+        view: hlse_core::serving::RequestView,
     ) -> Option<(u32, u32)> {
         if let Some(answer) = self.media_forward(id, view) {
             return answer;
@@ -474,7 +474,7 @@ impl Scheduler {
 
     /// Whether request `id` transfers (P/D's prefill side): it was submitted to transfer, its
     /// prompt is computed and a token sampled after it, and the pool did not refuse its lend.
-    fn transfers(&self, id: RequestId, view: evoserve_core::serving::RequestView) -> bool {
+    fn transfers(&self, id: RequestId, view: hlse_core::serving::RequestView) -> bool {
         self.cache.get(&id).is_some_and(|entry| {
             entry.input.transfer
                 && !entry.keeps
@@ -487,7 +487,7 @@ impl Scheduler {
     /// Lends request `id`'s committed positions to the replica that continues it once it
     /// transfers with nothing in flight ([`Input::Lend`]): its open question is answered by
     /// nothing. Returns whether it did.
-    fn hands_off(&mut self, id: RequestId, view: evoserve_core::serving::RequestView) -> bool {
+    fn hands_off(&mut self, id: RequestId, view: hlse_core::serving::RequestView) -> bool {
         if view.in_flight > 0 || !self.transfers(id, view) {
             return false;
         }

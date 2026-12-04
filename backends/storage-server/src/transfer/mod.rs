@@ -160,7 +160,7 @@ impl Options {
             transports: settings.nixl_transports,
             mooncake: settings
                 .handoff_transports
-                .contains(&evoserve::kv::Transport::Mooncake),
+                .contains(&hlse::kv::Transport::Mooncake),
             node: node.to_owned(),
             calibration,
         }
@@ -429,7 +429,7 @@ impl Helpers {
         let sender = self.sender.clone();
         let wake = Arc::clone(&self.wake);
         let spawned = std::thread::Builder::new()
-            .name("evoserve-transfer-helper".into())
+            .name("hlse-transfer-helper".into())
             .spawn(move || {
                 if let Some(done) = work() {
                     // The main thread ends only with the process, so its
@@ -510,7 +510,7 @@ struct TransferServer {
     exposures: HashMap<u64, Exposure>,
     /// The staging of each peer connection the server named, on each end, for each transport,
     /// until its connection ends ([`Event::PeerEnded`]); its exposures hold it until they end.
-    stagings: HashMap<(u64, LinkEnd, evoserve::kv::Transport), Arc<Staging>>,
+    stagings: HashMap<(u64, LinkEnd, hlse::kv::Transport), Arc<Staging>>,
     /// Explicit operation scopes keep contexts between successive tasks.
     sessions: HashMap<u64, Vec<Hold>>,
     /// The exposures of other hosts each running task READs from and WRITEs into, which end
@@ -908,7 +908,7 @@ impl TransferServer {
         request: u64,
         peer: u64,
         ranges: &[::storage::protocol::Exposed],
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
         write: bool,
     ) {
         let mut holds = TaskHolds::new();
@@ -952,7 +952,7 @@ impl TransferServer {
         peer: u64,
         mapped: &Mapping,
         hold: Option<&Hold>,
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
     ) -> Result<Arc<Staging>, String> {
         let end = mapped.link_end();
         if let Some(staging) = self.stagings.get(&(peer, end.clone(), transport)) {

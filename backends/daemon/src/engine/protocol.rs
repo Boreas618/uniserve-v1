@@ -230,7 +230,7 @@ pub enum EngineReply {
     /// ([`EngineOp::ReadTargetLost`]).
     TargetLostStated(wire::TargetLost),
     /// What the controllers a [`EngineOp::TuneControllers`] asked answered: each one's key and
-    /// the postcard-encoded `evoserve::options::Options` it returned (`None` changes nothing), in
+    /// the postcard-encoded `hlse::options::Options` it returned (`None` changes nothing), in
     /// key order, and when the next controller is due on the clock of the call's `now_ns`.
     ControllerDecision {
         answers: Vec<(String, Option<Vec<u8>>)>,

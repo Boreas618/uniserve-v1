@@ -16,9 +16,9 @@
 
 #include "dense_attention.h"
 
-#include <evoserve_cute_dsl.h>
+#include <hlse_cute_dsl.h>
 
-extern "C" int32_t evoserve_launch(const evoserve_dense_attention_call* call, void* stream) {
+extern "C" int32_t hlse_launch(const hlse_dense_attention_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -26,7 +26,7 @@ extern "C" int32_t evoserve_launch(const evoserve_dense_attention_call* call, vo
     return cute_dsl_refuse(
         call, "the fa4 module serves one element type for query, key, value and output");
   }
-  if (call->dtype_query != EVOSERVE_DTYPE_BF16 && call->dtype_query != EVOSERVE_DTYPE_F16) {
+  if (call->dtype_query != HLSE_DTYPE_BF16 && call->dtype_query != HLSE_DTYPE_F16) {
     return cute_dsl_refuse(call, "the fa4 module serves bf16 and f16");
   }
   if (call->query == nullptr || call->key == nullptr || call->value == nullptr ||

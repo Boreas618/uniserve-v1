@@ -8,14 +8,14 @@
 //! aligns up to the `17n + 5` frame rule, and a frame count must already be one of it. Every
 //! refusal names the public request parameter at fault.
 
-use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{
+use hlse::checkpoint::Checkpoint;
+use hlse::processor::{
     Completion, Decoded, Messages, Muxing, Processor, Prompt as SdkPrompt, Refusal, Served, Video,
 };
-use evoserve::request::{
+use hlse::request::{
     AudioDecode, Capacity, Condition as RecordCondition, Decode, Media, Role, Span, Vision as Seen,
 };
-use evoserve::{Error as SdkError, Result as SdkResult};
+use hlse::{Error as SdkError, Result as SdkResult};
 use qwen3_vl::ProcessorConfig;
 use serde_json::{Map, Value, json};
 
@@ -655,9 +655,9 @@ fn spec_of(video: &Video) -> VideoSpec {
             .iter()
             .map(|reference_| Reference {
                 kind: match reference_.kind {
-                    evoserve::processor::ReferenceKind::Image => ReferenceKind::Image,
-                    evoserve::processor::ReferenceKind::Video => ReferenceKind::Video,
-                    evoserve::processor::ReferenceKind::Audio => ReferenceKind::Audio,
+                    hlse::processor::ReferenceKind::Image => ReferenceKind::Image,
+                    hlse::processor::ReferenceKind::Video => ReferenceKind::Video,
+                    hlse::processor::ReferenceKind::Audio => ReferenceKind::Audio,
                 },
                 frame_index: reference_.frame_index,
                 start_time_seconds: reference_.start_time_seconds,
@@ -668,20 +668,20 @@ fn spec_of(video: &Video) -> VideoSpec {
 }
 
 /// The facts of reference `index`, which the base's media object probes from its container
-/// (`evoserve::media::probe`): an image's displayed size, a video's raster, frame rate, frames
+/// (`hlse::media::probe`): an image's displayed size, a video's raster, frame rate, frames
 /// and soundtrack, an audio track's rate and samples.
 fn probed(
     index: usize,
-    reference_: &evoserve::processor::Reference,
+    reference_: &hlse::processor::Reference,
 ) -> Result<MediaMetadata, InputError> {
     let kind = match reference_.kind {
-        evoserve::processor::ReferenceKind::Image => "image",
-        evoserve::processor::ReferenceKind::Video => "video",
-        evoserve::processor::ReferenceKind::Audio => "audio",
+        hlse::processor::ReferenceKind::Image => "image",
+        hlse::processor::ReferenceKind::Video => "video",
+        hlse::processor::ReferenceKind::Audio => "audio",
     };
     let unreadable =
         |error: String| reference(index, format!("the {kind} cannot be read: {error}"));
-    let bytes = evoserve::media::probe(kind, &reference_.bytes)
+    let bytes = hlse::media::probe(kind, &reference_.bytes)
         .map_err(|error| unreadable(error.to_string()))?;
     let facts: Value =
         serde_json::from_slice(&bytes).map_err(|error| unreadable(error.to_string()))?;
@@ -750,16 +750,16 @@ fn refusal(error: InputError) -> Refusal {
 }
 
 /// The checkpoint tokenizer's vocabulary, which the base lends the processor as a service
-/// (`evoserve::base::vocabulary_encode`).
+/// (`hlse::base::vocabulary_encode`).
 struct BaseVocabulary;
 
 impl Vocabulary for BaseVocabulary {
     fn token_id(&self, token: &str) -> Option<u32> {
-        evoserve::base::vocabulary_token_id(token)
+        hlse::base::vocabulary_token_id(token)
     }
 
     fn encode(&self, text: &str) -> Result<Vec<u32>, VocabularyError> {
-        evoserve::base::vocabulary_encode(text).map_err(|error| VocabularyError(error.to_string()))
+        hlse::base::vocabulary_encode(text).map_err(|error| VocabularyError(error.to_string()))
     }
 }
 

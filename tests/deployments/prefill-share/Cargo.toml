@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `prefill-share`, which
 
 [dependencies]
 prefill-share = { path = "../../../packages/schedules/prefill-share" }
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

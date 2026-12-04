@@ -10,13 +10,13 @@ One native module (`shared_overlap_sm100.cu`):
   (BS=64), using `128` TMEM cols and `59,392 B` SMEM -> strict `<= 3 CTAs/SM`
   and `<= 384/512` TMEM cols = zero TMEM deadlock;
 - Zero-SMEM PDL `Combine` summing routed BF16 `products` into FP32 `shared_out`;
-- `evoserve_launch` C entry managing an isolated per-(device, main_stream)
+- `hlse_launch` C entry managing an isolated per-(device, main_stream)
   auxiliary stream overlapped with `Router + ExpertUp`.
 """
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -31,7 +31,7 @@ def compile(request):
     )
     cuda.native(request, [unit], libraries=["cuda"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "x_codes": "*fp8e4nv",
             "x_scales": "*u8",

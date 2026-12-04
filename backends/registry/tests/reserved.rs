@@ -1,4 +1,4 @@
-//! The paths of the base's own accounts (`evoserve::kernel::RESERVED`): the kernels the base
+//! The paths of the base's own accounts (`hlse::kernel::RESERVED`): the kernels the base
 //! lends every request slot's progress and the whole arena writable are the built-in packages'
 //! alone. A deployment's module that registers a kernel at such a path, or below it, does not
 //! load; neither does a built-in module that registers one twice.
@@ -34,21 +34,21 @@ fn module(paths: &[&str]) -> Module {
         .collect();
     let text = format!(
         r#"(module
-            (@custom "evoserve_abi" "{identity}")
-            (import "evoserve" "register"
+            (@custom "hlse_abi" "{identity}")
+            (import "hlse" "register"
                 (func $register (param i32 i32 i32 i32 i32 i32) (result i32)))
             (memory (export "memory") 1)
             (data (i32.const 0) "Kernel")
             {data}
-            (func (export "evoserve_alloc") (param i32) (result i32) i32.const 1024)
-            (func (export "evoserve_free") (param i32 i32))
-            (func (export "evoserve_invoke")
+            (func (export "hlse_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "hlse_free") (param i32 i32))
+            (func (export "hlse_invoke")
                 (param i32 i32 i32 i32 i32) (result i64)
                 unreachable)
             (func (export "main") (param i32 i32) (result i32)
                 {main}
                 i32.const 0))"#,
-        identity = evoserve::abi::IDENTITY
+        identity = hlse::abi::IDENTITY
     );
     Module::new(&wat::parse_str(text).expect("the module parses")).expect("the module compiles")
 }

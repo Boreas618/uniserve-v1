@@ -135,12 +135,12 @@ impl MainProcess {
     /// device time the workers spent in forwards and the kernels their serving forwards
     /// launched (`Worker::counters`); and what each device maps now, against the limit of its
     /// GPU's quota: each pool of its allocators and its KV regions' planes
-    /// (`WeightBinding::memory`), which the daemon records as `evoserve_memory_budget_bytes` and
-    /// `evoserve_memory_mapped_bytes`; where each rank's loads took its weights from
+    /// (`WeightBinding::memory`), which the daemon records as `hlse_memory_budget_bytes` and
+    /// `hlse_memory_mapped_bytes`; where each rank's loads took its weights from
     /// (`WeightBinding::weights`), which the daemon records as
-    /// `evoserve_weights_checkpoint_bytes` and `evoserve_weights_derived_bytes`; and the routing
+    /// `hlse_weights_checkpoint_bytes` and `hlse_weights_derived_bytes`; and the routing
     /// answers of the deployment's schedule the interface refused since the previous metrics,
-    /// which the daemon counts into `evoserve_schedule_refusals_total`.
+    /// which the daemon counts into `hlse_schedule_refusals_total`.
     pub(super) fn metrics(&mut self) {
         let Some(engine) = self.engine.as_ref() else {
             return;

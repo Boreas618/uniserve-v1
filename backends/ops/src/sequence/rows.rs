@@ -1,5 +1,5 @@
 //! `copy_pages`: the copies of an overwritten context's pages inside the device arena, every
-//! layer field in one call (`evoserve::context::CopyPages`, whose kernel a package registers).
+//! layer field in one call (`hlse::context::CopyPages`, whose kernel a package registers).
 //!
 //! ```text
 //! arena[into[f, r] ..][.. bytes[f]] = arena[from[f, pick[r]] ..][.. bytes[f]]
@@ -11,7 +11,7 @@
 use crate::Op;
 use crate::Operand;
 
-/// The arguments of `copy_pages`, in the order of `evoserve::context::CopyPagesArgs`.
+/// The arguments of `copy_pages`, in the order of `hlse::context::CopyPagesArgs`.
 #[derive(Clone, crate::Args)]
 #[listed]
 pub struct PagesArgs {

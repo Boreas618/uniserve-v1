@@ -57,10 +57,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen4_exp")]
 
@@ -151,7 +151,7 @@ def _dependencies(repository: Path) -> dict[str, Any]:
     Qwen3.8 Flash Next package.
     """  # noqa: D205
     return {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+        "hlse": {"path": str(repository / "sdk" / "hlse")},
         "qwen4-exp": {
             "path": str(repository / "packages" / "models" / "qwen4-exp")
         },
@@ -300,8 +300,8 @@ def test_the_qwen4_exp_tensor_split_of_four_responds_as_fewer_ranks(
 DRAFTS = 3
 
 #: The verifications that carried drafts, and the drafts they accepted.
-VERIFICATIONS = "evoserve_spec_verify_rows_total"
-ACCEPTED = "evoserve_spec_verify_accepted_tokens_total"
+VERIFICATIONS = "hlse_spec_verify_rows_total"
+ACCEPTED = "hlse_spec_verify_accepted_tokens_total"
 
 #: Seconds to wait for the first report that counts a verification.
 REPORTED_S = 120.0

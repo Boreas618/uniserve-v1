@@ -18,7 +18,7 @@ along with one unit of the sine's own last place.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 #: The reciprocal's offset, as the formula states it, instantiated so a kernel may read it.
 _EPSILON = tl.constexpr(1e-9)

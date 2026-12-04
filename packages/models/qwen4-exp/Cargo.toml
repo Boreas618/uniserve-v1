@@ -10,7 +10,7 @@ description = "Qwen3.8 Flash Next (`Qwen4ExpForConditionalGeneration`, its langu
 qwen3-vl = { path = "../qwen3-vl" }
 layers.workspace = true
 serde.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

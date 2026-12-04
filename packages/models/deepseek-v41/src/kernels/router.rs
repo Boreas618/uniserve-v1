@@ -2,19 +2,19 @@
 //! `route_align` / split `route` + deterministic bitmask `align`), on the forward's stream or
 //! started beside it ([`start_router`]) concurrently with `SharedUpSwigluQuant`.
 
-use evoserve::compute::{self, Arg, Grid, Source, Started};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Result, register};
+use hlse::compute::{self, Arg, Grid, Source, Started};
+use hlse::kernel::Kernel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Result, register};
 
 use super::{Grouping, is_sm100};
 
 /// Native Blackwell `sm_100a` non-TMEM PDL MoE router module.
 const ROUTER_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("router_overlap_build.py", "router_overlap_build.py"),
-        evoserve::kernel_file!("router_overlap_sm100.cu", "router_overlap_sm100.cu"),
-        evoserve::kernel_file!("routed_route.cuh", "routed_route.cuh"),
+        hlse::kernel_file!("router_overlap_build.py", "router_overlap_build.py"),
+        hlse::kernel_file!("router_overlap_sm100.cu", "router_overlap_sm100.cu"),
+        hlse::kernel_file!("routed_route.cuh", "routed_route.cuh"),
     ],
     module: "router_overlap_build",
 };

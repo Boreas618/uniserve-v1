@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use evoserve_core::contexts::{
+use hlse_core::contexts::{
     BlockKey, Cell, ContextDecl, Contexts, Input, KeyForm, Kind, Output, RequestState, Token,
 };
-use evoserve_core::key::{Digest, Key, page_key};
-use evoserve_core::machine::{Machine, drain};
+use hlse_core::key::{Digest, Key, page_key};
+use hlse_core::machine::{Machine, drain};
 
 // ---------------------------------------------------------------------------
 // The TLA state in the driver's numbering (requests, groups, contexts and

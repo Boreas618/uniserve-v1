@@ -204,7 +204,7 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_four_kernel(
     int* slot_experts, int* slot_indices, bf16* shared_mid,
     uint8_t* packed, fp8* sf, const float* first_scales) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     auto grid = cooperative_groups::this_grid();
     int index = blockIdx.x * 256 + threadIdx.x;
     dense_four_body<2560, true, true>(x, weight, logits, GATE_ROWS);
@@ -230,7 +230,7 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_thirtytwo_kernel(
     uint8_t* packed, fp8* sf, const float* first_scales, const float* second_scales,
     float* route_scales) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     auto grid = cooperative_groups::this_grid();
     int linear = blockIdx.y * gridDim.x + blockIdx.x;
     int index = linear * 256 + threadIdx.x;
@@ -261,7 +261,7 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective
     const float* route_scales, uint4* output, int rows, int gate_stride,
     uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride, int rank) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(shared_weight);
+    HLSE_PDL_CONSTANT(shared_weight);
     constexpr int W_STRIDE_U32 = 84;
     __shared__ __align__(128) uint32_t w_smem[16][W_STRIDE_U32];
     __shared__ __align__(128) float sh_tile[4][8][17];
@@ -463,7 +463,7 @@ __global__ __launch_bounds__(32, 8) void expert_reduce_shared_four_kernel(const 
     int gate_stride, uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride,
     int rank, int rows) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(shared_weight);
+    HLSE_PDL_CONSTANT(shared_weight);
     int lane = threadIdx.x, channel = blockIdx.x * 4 + lane / 8;
     // Preload immutable `shared_weight` while routed experts finish.
     uint4 w_loaded[3];

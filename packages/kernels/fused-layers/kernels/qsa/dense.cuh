@@ -118,7 +118,7 @@ __global__ __launch_bounds__(256, 2) void dense_four_collective_kernel(const bf1
     const uint4* weight, bf16* out, uint8_t* multicast, uint8_t* unicast,
     uint32_t* state, uint64_t stride, int rank, int rows) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     LamportFour collective;
     __shared__ __align__(16) bf16 tile[4 * 16];
     // The Lamport state is read after the dependency wait: the previous exchange's last block
@@ -158,7 +158,7 @@ __device__ __forceinline__ uint4 load_weight(const uint4* ptr) {
 __global__ __launch_bounds__(256, 2) void projection_four_kernel(const bf16* x, const uint4* weight,
     bf16* out) {
     // Model parameters read before the dependency wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     constexpr int TokenRows = 4;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32, m = lane / 4;
     cudaTriggerProgrammaticLaunchCompletion();

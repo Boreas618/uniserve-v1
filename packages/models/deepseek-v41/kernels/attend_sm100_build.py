@@ -1,6 +1,6 @@
 """Build module for Blackwell sm_100a tcgen05 NVFP4/MXFP8 Attention cubins."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def _attend_signature(
@@ -80,7 +80,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND": 1},
+            definitions={**base_defs, "HLSE_KERNEL_ATTEND": 1},
         )
         signature = _attend_signature(fuse_quant, rope_q)
         cuda.cubin(
@@ -116,7 +116,7 @@ def compile(request):
             definitions={
                 **base_defs,
                 "DSV41_CLUSTER_REDUCE": 1 if cluster_reduce else 0,
-                "EVOSERVE_KERNEL_ATTEND_H16_8W": 1,
+                "HLSE_KERNEL_ATTEND_H16_8W": 1,
             },
         )
         signature = _attend_signature(fuse_quant, rope_q)
@@ -143,7 +143,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND_H32": 1},
+            definitions={**base_defs, "HLSE_KERNEL_ATTEND_H32": 1},
         )
         cuda.cubin(
             request,
@@ -179,7 +179,7 @@ def compile(request):
                 **base_defs,
                 "DSV41_PREDEDUP": 1 if prededup else 0,
                 "DSV41_CLUSTER_REDUCE": 1 if cluster_reduce else 0,
-                "EVOSERVE_KERNEL_ATTEND_G4_K64": 1,
+                "HLSE_KERNEL_ATTEND_G4_K64": 1,
             },
         )
         signature = _attend_signature(fuse_quant, rope_q, prededup)
@@ -203,7 +203,7 @@ def compile(request):
             standard="c++20",
             definitions={
                 **base_defs,
-                "EVOSERVE_KERNEL_ATTEND_H16_LEAN": 1,
+                "HLSE_KERNEL_ATTEND_H16_LEAN": 1,
             },
         )
         signature = _attend_signature(fuse_quant, rope_q, False)
@@ -224,7 +224,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "EVOSERVE_KERNEL_DEDUP_G4": 1},
+            definitions={**base_defs, "HLSE_KERNEL_DEDUP_G4": 1},
         )
         signature = {
             "list_ptr": "*i32",
@@ -255,7 +255,7 @@ def compile(request):
         unit = cuda.Unit(
             source=source,
             standard="c++20",
-            definitions={**base_defs, "EVOSERVE_KERNEL_ATTEND_REDUCE": 1},
+            definitions={**base_defs, "HLSE_KERNEL_ATTEND_REDUCE": 1},
         )
         signature = {
             "partial_ptr": "*fp32",
@@ -286,9 +286,9 @@ def compile(request):
             definitions={
                 **base_defs,
                 (
-                    "EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT_TOK"
+                    "HLSE_KERNEL_ATTEND_REDUCE_INV_QUANT_TOK"
                     if is_tok
-                    else "EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT"
+                    else "HLSE_KERNEL_ATTEND_REDUCE_INV_QUANT"
                 ): 1,
             },
         )
@@ -331,7 +331,7 @@ def compile(request):
             standard="c++20",
             definitions={
                 **base_defs,
-                "EVOSERVE_KERNEL_DSPARK_ATTEND_INV_QUANT": 1,
+                "HLSE_KERNEL_DSPARK_ATTEND_INV_QUANT": 1,
             },
         )
         signature = {

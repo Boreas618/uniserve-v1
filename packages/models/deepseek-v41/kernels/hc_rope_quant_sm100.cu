@@ -25,13 +25,13 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <stdint.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-#ifndef EVOSERVE_SWIZZLE_SCALES
-#define EVOSERVE_SWIZZLE_SCALES 0
+#ifndef HLSE_SWIZZLE_SCALES
+#define HLSE_SWIZZLE_SCALES 0
 #endif
-#ifndef EVOSERVE_SKIP_X_OUT
-#define EVOSERVE_SKIP_X_OUT 0
+#ifndef HLSE_SKIP_X_OUT
+#define HLSE_SKIP_X_OUT 0
 #endif
 
 // Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
@@ -286,7 +286,7 @@ __device__ __forceinline__ uint2 dsv41_ld_nc_u2(const void* p) {
 
 }  // namespace
 
-#ifdef EVOSERVE_KERNEL_HC_MIX_TCGEN05
+#ifdef HLSE_KERNEL_HC_MIX_TCGEN05
 // Blackwell sm_100a `tcgen05` BF16 2-split (`hi + lo` exact-FP32) `hc_mix` + fused `sq_sum`.
 // K_SLAB = 128 BF16 (2 x 64-BF16 SW128 tiles per stage), BM = 64, STAGES = 2, 3 CTAs/SM.
 // Writes `partial[runs, tokens, 33]` FP32 with mixes in `0..23` and `sq_sum` in `32`
@@ -352,7 +352,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
     int64_t chunk) {
   // The hyper-connection mixing weights: model parameters, which no kernel of a step writes, read
   // before the wait.
-  EVOSERVE_PDL_CONSTANT(fn_ptr);
+  HLSE_PDL_CONSTANT(fn_ptr);
   static constexpr int BM = 64;
   static constexpr int STAGES = 2;
   static constexpr int XT_BYTES = BM * 128;
@@ -580,7 +580,7 @@ extern "C" __global__ void __launch_bounds__(256, 3) hc_mix_tcgen05_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_HC_REDUCE_NORM_QUANT
+#ifdef HLSE_KERNEL_HC_REDUCE_NORM_QUANT
 // 320 threads (10 warps, MIN_CTAS=4) for `dim = 5120`, `hc = 4`:
 // Each thread processes 2 contiguous 8-ch halves (`c = tid * 16 + p * 8`, `p = 0, 1`), so
 // 2 adjacent threads form one 32-ch MXFP8 block (1 warp-shuffle) and emit a single coalesced
@@ -596,7 +596,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
     int64_t first,
     float eps) {
     // The RMSNorm gain: a model parameter, which no kernel of a step writes, read before the wait.
-    EVOSERVE_PDL_CONSTANT(gamma_ptr);
+    HLSE_PDL_CONSTANT(gamma_ptr);
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;  // 0..319
     const int warp = tid >> 5;    // 0..9
@@ -700,7 +700,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
             amax = fmaxf(amax, fmaxf(fabsf(fy.x), fabsf(fy.y)));
         }
         y_bf16[p] = *reinterpret_cast<const uint4*>(x2);
-        if constexpr (EVOSERVE_SKIP_X_OUT == 0) {
+        if constexpr (HLSE_SKIP_X_OUT == 0) {
             *reinterpret_cast<uint4*>(x_out_ptr + tok * 5120 + c8) = y_bf16[p];
         }
     }
@@ -723,7 +723,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
         *reinterpret_cast<const uint4*>(packed);
     if ((tid & 1) == 0) {
         const int c = tid >> 1;
-        if constexpr (EVOSERVE_SWIZZLE_SCALES != 0) {
+        if constexpr (HLSE_SWIZZLE_SCALES != 0) {
             dsv41_store_sf_swizzled(
                 scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), 160, exp_code);
         } else {
@@ -734,7 +734,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_reduce_rmsnorm_quant_sm1
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_HC_POST_F32
+#ifdef HLSE_KERNEL_HC_POST_F32
 // Fused `cast(F32 -> BF16) + hc_post` directly consuming FP32 `all_reduce` outputs.
 // Grid: [tokens, dim / 1024, 1], Block: 256 threads (4 cols/thread -> 1024 cols/block).
 extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
@@ -808,7 +808,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_post_from_f32_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_ROPE_HEADS
+#ifdef HLSE_KERNEL_ROPE_HEADS
 extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
     __nv_bfloat16* __restrict__ x_ptr,
     const int32_t* __restrict__ positions_ptr,
@@ -819,13 +819,13 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
     float high) {
     // The RoPE inverse frequencies: model parameters, which no kernel of a step writes, read before
     // the wait.
-    EVOSERVE_PDL_CONSTANT(freq_ptr);
-    static constexpr int DIM = EVOSERVE_DIM;
-    static constexpr int ROPE = EVOSERVE_ROPE;
+    HLSE_PDL_CONSTANT(freq_ptr);
+    static constexpr int DIM = HLSE_DIM;
+    static constexpr int ROPE = HLSE_ROPE;
     static constexpr int PAIRS = ROPE / 2;  // 32
     static constexpr int FIRST_CH = DIM - ROPE;
-    static constexpr bool INVERSE = (EVOSERVE_INVERSE != 0);
-    static constexpr bool YARN = (EVOSERVE_YARN != 0);
+    static constexpr bool INVERSE = (HLSE_INVERSE != 0);
+    static constexpr bool YARN = (HLSE_YARN != 0);
 
     const int tok = blockIdx.x;
     const int tid = threadIdx.x;
@@ -904,7 +904,7 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_HC_POST_BF16
+#ifdef HLSE_KERNEL_HC_POST_BF16
 // Vectorized BF16 `hc_post`: 8 BF16s/thread (`uint4` coalesced loads/stores).
 // Grid: [tokens, dim / 2048? -> dim / 1024 with 128 threads, or dim / 512 with 64 threads]
 // Using Grid: [tokens, dim / 1024, 1], Block: 128 threads (8 cols/thread -> 1024 cols/block).
@@ -981,7 +981,7 @@ extern "C" __global__ void __launch_bounds__(128) hc_post_bf16_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT
+#ifdef HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT
 // Mega-fused `hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`.
 // Grid: [tokens, 1, 1], Block: 320 threads (10 warps, MIN_CTAS=4, 16 cols/thread, 2 threads = 32-ch
 // quant with 1 warp-shuffle and coalesced 128-bit `uint4` FP8 stores).
@@ -997,7 +997,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
     uint8_t* __restrict__ scales_ptr,
     float eps) {
     // The RMSNorm gain: a model parameter, which no kernel of a step writes, read before the wait.
-    EVOSERVE_PDL_CONSTANT(gamma_ptr);
+    HLSE_PDL_CONSTANT(gamma_ptr);
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;  // 0..319
     const int warp = tid >> 5;    // 0..9
@@ -1127,7 +1127,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
             amax = fmaxf(amax, fmaxf(fabsf(fy.x), fabsf(fy.y)));
         }
         y_bf16[p] = *reinterpret_cast<const uint4*>(x2);
-        if constexpr (EVOSERVE_SKIP_X_OUT == 0) {
+        if constexpr (HLSE_SKIP_X_OUT == 0) {
             *reinterpret_cast<uint4*>(x_out_ptr + tok * 5120 + c8) = y_bf16[p];
         }
     }
@@ -1150,7 +1150,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
         *reinterpret_cast<const uint4*>(packed);
     if ((tid & 1) == 0) {
         const int c = tid >> 1;
-        if constexpr (EVOSERVE_SWIZZLE_SCALES != 0) {
+        if constexpr (HLSE_SWIZZLE_SCALES != 0) {
             dsv41_store_sf_swizzled(
                 scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), 160, exp_code);
         } else {
@@ -1161,7 +1161,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) hc_post_reduce_norm_quant_s
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM
+#ifdef HLSE_KERNEL_HC_POST_REDUCE_NORM_QUANT_STREAM
 // HBM-roofline `hc_post(BF16) + hc_reduce + rms_norm + quantize` for `hc = 4`, `dim = 5120`,
 // large batches (`tokens >= 256`): 160 threads (5 warps, 4 vectorized uint4 passes/thread)
 // fits 8 CTAs/SM = 1,216 resident CTAs on GB200 (1 single wave at M=512 vs 3 waves at 640 thr),
@@ -1201,7 +1201,7 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
     uint8_t* __restrict__ scales_ptr,
     float eps) {
     // The RMSNorm gain: a model parameter, which no kernel of a step writes, read before the wait.
-    EVOSERVE_PDL_CONSTANT(gamma_ptr);
+    HLSE_PDL_CONSTANT(gamma_ptr);
     static constexpr int THR = 160;
     static constexpr int VECS = 5120 / (THR * 8);  // 4
     static constexpr int WARPS = THR / 32;         // 5
@@ -1328,7 +1328,7 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
             y[2 * j + 1] = fy.y;
             amax = fmaxf(amax, fmaxf(fabsf(fy.x), fabsf(fy.y)));
         }
-        if constexpr (EVOSERVE_SKIP_X_OUT == 0) {
+        if constexpr (HLSE_SKIP_X_OUT == 0) {
             dsv41_st_cs_u4(x_out_ptr + tok * 5120 + c8, *reinterpret_cast<const uint4*>(x2));
         }
 
@@ -1345,7 +1345,7 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
         dsv41_st_cs_u2(codes_ptr + tok * 5120 + c8, *reinterpret_cast<const uint2*>(packed));
         if ((tid & 3) == 0) {
             const int c = c8 >> 5;
-            if constexpr (EVOSERVE_SWIZZLE_SCALES != 0) {
+            if constexpr (HLSE_SWIZZLE_SCALES != 0) {
                 dsv41_store_sf_swizzled(
                     scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), 160, exp_code);
             } else {
@@ -1357,7 +1357,7 @@ extern "C" __global__ void __launch_bounds__(160, 6) hc_post_reduce_norm_quant_s
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_ROPE_HEADS_INV_QUANT
+#ifdef HLSE_KERNEL_ROPE_HEADS_INV_QUANT
 // Zero-SMEM fused `rope_heads(inverse=true) + quantize` for `DIM = 512`, `ROPE = 64`.
 // Grid: [tokens * heads, 1, 1], Block: 64 threads (2 warps, 8 channels/thread -> 512 ch/head).
 extern "C" __global__ void __launch_bounds__(64) rope_heads_inv_quant_sm100(
@@ -1372,8 +1372,8 @@ extern "C" __global__ void __launch_bounds__(64) rope_heads_inv_quant_sm100(
     float high) {
     // The RoPE inverse frequencies: model parameters, which no kernel of a step writes, read before
     // the wait.
-    EVOSERVE_PDL_CONSTANT(freq_ptr);
-    static constexpr bool YARN = (EVOSERVE_YARN != 0);
+    HLSE_PDL_CONSTANT(freq_ptr);
+    static constexpr bool YARN = (HLSE_YARN != 0);
     const int64_t blk = blockIdx.x;  // tok * heads + head
     const int64_t tok = blk / heads;
     const int tid = threadIdx.x;     // 0..63 -> 8 channels each = 512
@@ -1453,7 +1453,7 @@ extern "C" __global__ void __launch_bounds__(64) rope_heads_inv_quant_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_QUANTIZE
+#ifdef HLSE_KERNEL_QUANTIZE
 extern "C" __global__ void __launch_bounds__(256) quantize_sm100(
     const __nv_bfloat16* __restrict__ x_ptr,
     uint8_t* __restrict__ codes_ptr,
@@ -1499,7 +1499,7 @@ extern "C" __global__ void __launch_bounds__(256) quantize_sm100(
     reinterpret_cast<uint2*>(codes_ptr)[idx] =
         *reinterpret_cast<uint2*>(packed);
     if ((threadIdx.x & 3) == 0) {
-        if constexpr (EVOSERVE_SWIZZLE_SCALES != 0) {
+        if constexpr (HLSE_SWIZZLE_SCALES != 0) {
             const int k_sf = static_cast<int>(width >> 5);
             const int64_t g_idx = idx >> 2;
             const int r = (g_idx <= 0x7FFFFFFFLL)
@@ -1516,7 +1516,7 @@ extern "C" __global__ void __launch_bounds__(256) quantize_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_SPLIT_Q_KV_NORM_COMMIT
+#ifdef HLSE_KERNEL_SPLIT_Q_KV_NORM_COMMIT
 // Fused `split_q_kv_norm` + `commit` (Q_DIM = 1280, KV_DIM = 512, ROPE = 64).
 // Grid: [tokens, 1, 1], Block: 224 threads (warps 0..4 = Q norm+quant, warps 5..6 = KV norm+RoPE+commit).
 //
@@ -1547,11 +1547,11 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     float high) {
     // The query and KV RMSNorm gains and the RoPE inverse frequencies: model parameters, which no
     // kernel of a step writes, read before the wait.
-    EVOSERVE_PDL_CONSTANT(q_norm_ptr);
-    EVOSERVE_PDL_CONSTANT(kv_norm_ptr);
-    EVOSERVE_PDL_CONSTANT(freq_ptr);
-    static constexpr bool YARN = (EVOSERVE_YARN != 0);
-    static constexpr int RATIO = EVOSERVE_RATIO;
+    HLSE_PDL_CONSTANT(q_norm_ptr);
+    HLSE_PDL_CONSTANT(kv_norm_ptr);
+    HLSE_PDL_CONSTANT(freq_ptr);
+    static constexpr bool YARN = (HLSE_YARN != 0);
+    static constexpr int RATIO = HLSE_RATIO;
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -1631,7 +1631,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
             *reinterpret_cast<const uint2*>(pk);
         if ((tid & 3) == 0) {
             const int c = tid >> 2;
-            if constexpr (EVOSERVE_SWIZZLE_SCALES != 0) {
+            if constexpr (HLSE_SWIZZLE_SCALES != 0) {
                 dsv41_store_sf_swizzled(
                     qr_scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), 40, ec);
             } else {
@@ -1743,7 +1743,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_ROPE_HEADS_INDEX
+#ifdef HLSE_KERNEL_ROPE_HEADS_INDEX
 __device__ __forceinline__ float dsv41_fp4_round(float x) {
     const float a = fabsf(x);
     const float m = (a <= 0.25f) ? 0.0f
@@ -1771,8 +1771,8 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
     float high) {
     // The RoPE inverse frequencies: model parameters, which no kernel of a step writes, read before
     // the wait.
-    EVOSERVE_PDL_CONSTANT(freq_ptr);
-    static constexpr bool YARN = (EVOSERVE_YARN != 0);
+    HLSE_PDL_CONSTANT(freq_ptr);
+    static constexpr bool YARN = (HLSE_YARN != 0);
     const int64_t tok = static_cast<int64_t>(blockIdx.x >> 1);
     if (tok >= tokens) return;
     const int64_t idx = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
@@ -1847,7 +1847,7 @@ extern "C" __global__ void __launch_bounds__(256) rope_heads_index_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_SWIGLU_QUANT
+#ifdef HLSE_KERNEL_SWIGLU_QUANT
 __device__ __forceinline__ float dsv41_silu_fast(float x) {
     float neg_e;
     asm volatile("ex2.approx.ftz.f32 %0, %1;" : "=f"(neg_e) : "f"(-x * 1.4426950408889634f));
@@ -1912,7 +1912,7 @@ extern "C" __global__ void __launch_bounds__(256) swiglu_quant_sm100(
     }
     *reinterpret_cast<uint2*>(codes_ptr + tok * width + c8) = *reinterpret_cast<const uint2*>(pk);
     if ((threadIdx.x & 3) == 0) {
-        if constexpr (EVOSERVE_SWIZZLE_SCALES != 0) {
+        if constexpr (HLSE_SWIZZLE_SCALES != 0) {
             dsv41_store_sf_swizzled(
                 scales_ptr,
                 static_cast<int>(tok),
@@ -1928,7 +1928,7 @@ extern "C" __global__ void __launch_bounds__(256) swiglu_quant_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_ENGRAM_HASH
+#ifdef HLSE_KERNEL_ENGRAM_HASH
 // PDL CUDA Engram n-gram hashing on the main stream: 1 warp per token (4 tokens per 128-thread
 // CTA), the body shared with the forked hash + lookup launch (`engram_hash.cuh`).
 #include "engram_hash.cuh"
@@ -1948,21 +1948,21 @@ extern "C" __global__ void __launch_bounds__(128) engram_hash_sm100(
     int64_t vocabulary) {
     // The engram's vocabulary map and hash tables: model parameters, which no kernel of a step
     // writes.
-    EVOSERVE_PDL_CONSTANT(map_ptr);
-    EVOSERVE_PDL_CONSTANT(multipliers_ptr);
-    EVOSERVE_PDL_CONSTANT(primes_ptr);
-    EVOSERVE_PDL_CONSTANT(starts_ptr);
+    HLSE_PDL_CONSTANT(map_ptr);
+    HLSE_PDL_CONSTANT(multipliers_ptr);
+    HLSE_PDL_CONSTANT(primes_ptr);
+    HLSE_PDL_CONSTANT(starts_ptr);
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
-    dsv41_engram_hash<EVOSERVE_LAYERS, EVOSERVE_NGRAM, EVOSERVE_HEADS,
-                      EVOSERVE_PER_TOKEN_HISTORY != 0>(
+    dsv41_engram_hash<HLSE_LAYERS, HLSE_NGRAM, HLSE_HEADS,
+                      HLSE_PER_TOKEN_HISTORY != 0>(
         ids_ptr, positions_ptr, offsets_ptr, history_ptr, map_ptr, multipliers_ptr, primes_ptr,
         starts_ptr, out_ptr, requests, tokens, vocabulary);
     DSV41_PDL_RELEASE();
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_ENGRAM_LOOKUP
+#ifdef HLSE_KERNEL_ENGRAM_LOOKUP
 // PDL CUDA Engram MXFP8 table lookup: 1 warp per `(token, col)`, exact `e4m3x2 -> f16x2 -> f32`
 // scaled by UE8M0 power-of-two into coalesced BF16 stores.
 // Grid: [tokens, COLS, 1], Block: 32 threads. Requires `DIM % 32 == 0`.
@@ -1976,11 +1976,11 @@ extern "C" __global__ void __launch_bounds__(32) engram_lookup_sm100(
     int64_t rows) {
     // The engram's embedding table and its scales: model parameters, which no kernel of a step
     // writes, read before the wait.
-    EVOSERVE_PDL_CONSTANT(table_ptr);
-    EVOSERVE_PDL_CONSTANT(scale_ptr);
-    static constexpr int LAYERS = EVOSERVE_LAYERS;
-    static constexpr int COLS = EVOSERVE_COLS;
-    static constexpr int DIM = EVOSERVE_DIM;
+    HLSE_PDL_CONSTANT(table_ptr);
+    HLSE_PDL_CONSTANT(scale_ptr);
+    static constexpr int LAYERS = HLSE_LAYERS;
+    static constexpr int COLS = HLSE_COLS;
+    static constexpr int DIM = HLSE_DIM;
 
     const int64_t tok = blockIdx.x;
     const int64_t col = blockIdx.y;
@@ -2052,7 +2052,7 @@ extern "C" __global__ void __launch_bounds__(32) engram_lookup_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_ENGRAM_GATE
+#ifdef HLSE_KERNEL_ENGRAM_GATE
 // Single-pass PDL CUDA Engram signed-sqrt stream gate for `DIM = 5120`, `HC = 4`.
 // Grid: [tokens, HC, 1], Block: 320 threads (10 warps, 16 BF16s/thread = 2 x uint4).
 // Preloads `h`, `q_weight`, and `k_weight` before `DSV41_PDL_WAIT()` behind the `wkv` GEMM tail
@@ -2066,9 +2066,9 @@ extern "C" __global__ void __launch_bounds__(320, 4) engram_gate_sm100(
     float eps) {
     // The gate's query and key RMSNorm gains: model parameters, which no kernel of a step writes,
     // read before the wait.
-    EVOSERVE_PDL_CONSTANT(q_weight_ptr);
-    EVOSERVE_PDL_CONSTANT(k_weight_ptr);
-    static constexpr int HC = EVOSERVE_HC;
+    HLSE_PDL_CONSTANT(q_weight_ptr);
+    HLSE_PDL_CONSTANT(k_weight_ptr);
+    static constexpr int HC = HLSE_HC;
     static constexpr int DIM = 5120;
 
     const int64_t tok = blockIdx.x;
@@ -2208,7 +2208,7 @@ extern "C" __global__ void __launch_bounds__(320, 4) engram_gate_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_SPLIT_Q_KV_NORM
+#ifdef HLSE_KERNEL_SPLIT_Q_KV_NORM
 // Fused PDL CUDA `split_q_kv_norm` (Q_DIM = 1280, KV_DIM = 512, ROPE = 64) for DSpark blocks.
 // Grid: [tokens, 1, 1], Block: 224 threads (warps 0..4 = Q norm+MXFP8, warps 5..6 = KV norm+RoPE+MXFP8).
 // Preloads static norm weights + warp-5 32-lane `sincosf` before `DSV41_PDL_WAIT()`.
@@ -2228,10 +2228,10 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_sm100(
     float high) {
     // The query and KV RMSNorm gains and the RoPE inverse frequencies: model parameters, which no
     // kernel of a step writes, read before the wait.
-    EVOSERVE_PDL_CONSTANT(q_norm_ptr);
-    EVOSERVE_PDL_CONSTANT(kv_norm_ptr);
-    EVOSERVE_PDL_CONSTANT(freq_ptr);
-    static constexpr bool YARN = (EVOSERVE_YARN != 0);
+    HLSE_PDL_CONSTANT(q_norm_ptr);
+    HLSE_PDL_CONSTANT(kv_norm_ptr);
+    HLSE_PDL_CONSTANT(freq_ptr);
+    static constexpr bool YARN = (HLSE_YARN != 0);
     const int64_t tok = blockIdx.x;
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -2308,7 +2308,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_sm100(
             *reinterpret_cast<const uint2*>(pk);
         if ((tid & 3) == 0) {
             const int c = tid >> 2;
-            if constexpr (EVOSERVE_SWIZZLE_SCALES != 0) {
+            if constexpr (HLSE_SWIZZLE_SCALES != 0) {
                 dsv41_store_sf_swizzled(
                     qr_scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), 40, ec);
             } else {
@@ -2397,7 +2397,7 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_COMPRESS
+#ifdef HLSE_KERNEL_COMPRESS
 // Fused PDL CUDA `compress` (DIM = 512, INDEX = 128, ROPE = 64, RATIO in {1, 2}):
 // pools completed groups, computes `index_key = k_norm(wk @ latent)` with register-unpacked
 // `s_latent` + 8-warp 4-row-unrolled `wk` GEMV (plus single-CTA full 128 KB pre-wait L2
@@ -2430,13 +2430,13 @@ extern "C" __global__ void __launch_bounds__(256) compress_sm100(
     float high) {
     // The compressor's RMSNorm gains and key projection and the RoPE inverse frequencies: model
     // parameters, which no kernel of a step writes, read before the wait.
-    EVOSERVE_PDL_CONSTANT(norm_ptr);
-    EVOSERVE_PDL_CONSTANT(wk_ptr);
-    EVOSERVE_PDL_CONSTANT(k_norm_ptr);
-    EVOSERVE_PDL_CONSTANT(freq_ptr);
-    static constexpr int RATIO = EVOSERVE_RATIO;
-    static constexpr int PROJ = EVOSERVE_PROJ;
-    static constexpr bool YARN = (EVOSERVE_YARN != 0);
+    HLSE_PDL_CONSTANT(norm_ptr);
+    HLSE_PDL_CONSTANT(wk_ptr);
+    HLSE_PDL_CONSTANT(k_norm_ptr);
+    HLSE_PDL_CONSTANT(freq_ptr);
+    static constexpr int RATIO = HLSE_RATIO;
+    static constexpr int PROJ = HLSE_PROJ;
+    static constexpr bool YARN = (HLSE_YARN != 0);
 
     const int32_t tok_i32 = static_cast<int32_t>(blockIdx.x);
     const int64_t tok = tok_i32;
@@ -2770,7 +2770,7 @@ extern "C" __global__ void __launch_bounds__(256) compress_sm100(
 }
 #endif
 
-#ifdef EVOSERVE_KERNEL_HC_EMBED
+#ifdef HLSE_KERNEL_HC_EMBED
 // Vectorized coherent PDL `out[t, s] = table[ids[t]]` for `hc = 4`, `dim % 8 == 0`: the
 // embedding row of each token written straight into its 4 hyper-connection streams, one 16-byte
 // load and 4 stores per thread. An id outside `[0, rows)` writes zero rows, as the shared

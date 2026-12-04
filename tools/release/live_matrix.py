@@ -7,7 +7,7 @@ A release shows that every supported configuration of each text model serves
 correctly and at a reasonable speed without tearing the server down between
 configurations: each model's deployment starts once (its weights load once)
 and every further configuration is the deployment's next package, applied by
-running ``evoserve serve <package>`` again (``docs/admin.md``, Packages), which
+running ``hlse serve <package>`` again (``docs/admin.md``, Packages), which
 the daemon takes as an epoch, generation or program update beside the serving
 engines. A plan (:data:`PLANS`) names a model and its cells in order; a cell is
 one configuration: a layout (``worker_groups`` and the options that go with
@@ -24,7 +24,7 @@ directory:
   failed (the deployment serves throughout an in-place change);
 - correctness: the greedy tokens of fixed prompts, each position's five most
   likely tokens beside them, held by vLLM's near-tie rule
-  (:func:`evoserve_testing.chat.assert_logprobs_close`) to the previous cell's
+  (:func:`hlse_testing.chat.assert_logprobs_close`) to the previous cell's
   on the same server and to the plan's first cell's;
 - performance: one short fixed workload, a closed loop of 16 streams of 1024
   prompt tokens (the fixed rows of the ownership checks' cost measurement,
@@ -39,7 +39,7 @@ on the peer (``--peer``, an ssh destination that mounts the repository and
 the Hugging Face cache at the same paths), which joins the leader and runs
 the ranks the layouts place there. The deployment names both hosts by the
 addresses of the ssh connection between them, never by their host names,
-which can be equal (:class:`evoserve_testing.remote.RemoteHost`). A cell that
+which can be equal (:class:`hlse_testing.remote.RemoteHost`). A cell that
 waits on a defect being fixed elsewhere is recorded ``pending`` with that
 defect and not run.
 
@@ -53,7 +53,7 @@ of different clusters may share: this host's by ``--lock-host`` (or the
 Usage, from the repository root::
 
     PYTHONPATH=tests/support/src python3 tools/release/live_matrix.py run \\
-        --plan qwen3-moe-host --evoserve target/release/evoserve \\
+        --plan qwen3-moe-host --hlse target/release/hlse \\
         --out artifacts/release/live-matrix/qwen3-moe-host --devices 0,1,2,3 \\
         --lock-host rank-0
     PYTHONPATH=tests/support/src python3 tools/release/live_matrix.py report \\
@@ -87,10 +87,10 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from evoserve_testing import admin, chat, packages
-from evoserve_testing.packages import merged
-from evoserve_testing.remote import RemoteHost
-from evoserve_testing.servers import Server, environment, launch
+from hlse_testing import admin, chat, packages
+from hlse_testing.packages import merged
+from hlse_testing.remote import RemoteHost
+from hlse_testing.servers import Server, environment, launch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from live_matrix_plans import (  # noqa: E402
@@ -124,7 +124,7 @@ SHARED_REPOSITORY = _shared_repository_root()
 
 #: The GPU lock files of every host (``flock -n`` for a case's whole life).
 LOCKS = Path(
-    os.environ.get("EVOSERVE_GPU_LOCKS_DIR")
+    os.environ.get("HLSE_GPU_LOCKS_DIR")
     or str(SHARED_REPOSITORY / "specs" / "gpu-locks")
 )
 
@@ -145,7 +145,7 @@ _DEFAULT_HOST_LOCKS = (
     SHARED_REPOSITORY / "artifacts" / "ownership" / "engine-integration" / "e2e"
 )
 HOST_LOCKS = Path(
-    os.environ.get("EVOSERVE_HOST_LOCKS_DIR") or str(_DEFAULT_HOST_LOCKS)
+    os.environ.get("HLSE_HOST_LOCKS_DIR") or str(_DEFAULT_HOST_LOCKS)
 )
 
 #: The checkpoints whose load counts as large (above about 100 GB of host
@@ -234,7 +234,7 @@ def base_options(plan: Plan, hosts: Hosts, settings: Settings) -> dict:
 class Settings:
     """What every deployment of a run shares on its hosts."""
 
-    evoserve: Path
+    hlse: Path
     compile_config: dict
     calibration: Path | None
     join_port: int
@@ -473,7 +473,7 @@ def held_locks(
 
 
 def calibrate(
-    evoserve: Path, output: Path, visible: str, peer: str | None, reads: bool
+    hlse: Path, output: Path, visible: str, peer: str | None, reads: bool
 ) -> None:
     """Measure the transfer calibration of this host's (or `peer`'s) GPUs
     `visible` at `output` (``storage-server calibrate``, with NIXL's READs
@@ -481,7 +481,7 @@ def calibrate(
     """  # noqa: D205
     script = (
         f"test -s {output} || (mkdir -p {output.parent} && "
-        f"CUDA_VISIBLE_DEVICES={visible} {evoserve} storage-server calibrate "
+        f"CUDA_VISIBLE_DEVICES={visible} {hlse} storage-server calibrate "
         f"--output {output}{' --reads' if reads else ''})"
     )
     argv = ["bash", "-c", script]
@@ -516,7 +516,7 @@ def follower(
     assert leader.package is not None
     ssh = ["ssh", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", peer]
     runtime = subprocess.run(
-        [*ssh, "mktemp -d /tmp/evoserve-live-XXXXXX"],
+        [*ssh, "mktemp -d /tmp/hlse-live-XXXXXX"],
         capture_output=True,
         text=True,
         check=True,
@@ -553,7 +553,7 @@ def follower(
         [
             "env",
             *(f"{key}={value}" for key, value in declared.items()),
-            str(settings.evoserve),
+            str(settings.hlse),
             "serve",
             package,
         ]
@@ -988,7 +988,7 @@ def workload(base_url: str, rows_path: Path, load: str = "fixed") -> dict:
 
 
 def apply(server: Server, interrupt_on_trial: bool) -> dict:
-    """Run ``evoserve serve`` again on the server's package: the update. With
+    """Run ``hlse serve`` again on the server's package: the update. With
     `interrupt_on_trial` the command is interrupted :data:`ROLLBACK_AFTER_S`
     after it printed the trial phase, which rolls the update back.
 
@@ -1023,7 +1023,7 @@ def apply(server: Server, interrupt_on_trial: bool) -> dict:
             if (
                 interrupt_on_trial
                 and not interrupted
-                and line.strip() == "evoserve: trial"
+                and line.strip() == "hlse: trial"
             ):
                 time.sleep(ROLLBACK_AFTER_S)
                 process.send_signal(signal.SIGINT)
@@ -1101,8 +1101,8 @@ def wait_for_end(
 
 #: The decode replicas' import counters (``docs/configuration.md``,
 #: Replicas): the imports a handoff responded ``Imported``, and ``Failed``.
-IMPORTED = "evoserve_request_imports_total"
-IMPORT_FAILED = "evoserve_request_import_failures_total"
+IMPORTED = "hlse_request_imports_total"
+IMPORT_FAILED = "hlse_request_import_failures_total"
 
 
 def imports(server: Server) -> dict[str, float]:
@@ -1296,7 +1296,7 @@ def run(arguments: argparse.Namespace) -> int:
     # connection between them, never by their host names, which can be equal.
     leader = lock_host
     if plan.two_hosts:
-        peer = RemoteHost.of(arguments.peer, Path(arguments.evoserve).resolve())
+        peer = RemoteHost.of(arguments.peer, Path(arguments.hlse).resolve())
         hosts = Hosts(leader, arguments.peer, (peer.here, peer.name))
     else:
         hosts = Hosts(leader, None)
@@ -1306,12 +1306,12 @@ def run(arguments: argparse.Namespace) -> int:
     peer_visible = ",".join(map(str, peer_gpus))
     work = Path(arguments.work)
     local = Path(arguments.local)
-    evoserve = Path(arguments.evoserve).resolve()
-    # The executable's sysroot (`evoserve sysroot`), whose packages the cells'
+    hlse = Path(arguments.hlse).resolve()
+    # The executable's sysroot (`hlse sysroot`), whose packages the cells'
     # modules are composed of.
     sysroot = Path(
         subprocess.run(
-            [str(evoserve), "sysroot"],
+            [str(hlse), "sysroot"],
             capture_output=True,
             text=True,
             check=True,
@@ -1381,7 +1381,7 @@ def run(arguments: argparse.Namespace) -> int:
             threading.Thread(
                 target=calibrate,
                 args=(
-                    evoserve,
+                    hlse,
                     calibration,
                     seen,
                     host,
@@ -1399,7 +1399,7 @@ def run(arguments: argparse.Namespace) -> int:
 
         modules = local / "modules"
         settings = Settings(
-            evoserve=evoserve,
+            hlse=hlse,
             compile_config={
                 "writable_root": str(modules),
                 "read_only_roots": sorted(arguments.read_only_root),
@@ -1411,7 +1411,7 @@ def run(arguments: argparse.Namespace) -> int:
         )
         # A Unix socket's path holds at most 107 bytes: the runtime
         # directory lies in /tmp whatever TMPDIR names.
-        runtime = Path(tempfile.mkdtemp(prefix="evoserve-live-", dir="/tmp"))
+        runtime = Path(tempfile.mkdtemp(prefix="hlse-live-", dir="/tmp"))
         owned.callback(shutil.rmtree, runtime, True)
         base = base_options(plan, hosts, settings)
         package = work / "packages" / out.name / "live-matrix"
@@ -1422,7 +1422,7 @@ def run(arguments: argparse.Namespace) -> int:
         )
         started = time.monotonic()
         server = launch(
-            [str(evoserve), "serve", str(package)],
+            [str(hlse), "serve", str(package)],
             out / "leader.log",
             run_environment(settings, runtime, visible),
             package=package,
@@ -1850,9 +1850,7 @@ def main() -> int:
     running.add_argument(
         "--out", required=True, help="the run's directory under artifacts/"
     )
-    running.add_argument(
-        "--evoserve", required=True, help="the evoserve executable"
-    )
+    running.add_argument("--hlse", required=True, help="the hlse executable")
     running.add_argument(
         "--devices", default="0,1,2,3", help="this host's GPUs"
     )

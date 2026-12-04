@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Call structure of the fused 1-kernel cooperative PDL `hyper_connection_mixer` module
-// (`evoserve_launch`).
+// (`hlse_launch`).
 //
 // `packages/layers/src/nn/hyper.rs` launches the module positionally; the compile base packs
 // arguments in declaration order with C alignment per `hyper_mixer_build.py` and appends the
@@ -12,9 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_hyper_mixer_call {
+struct hlse_hyper_mixer_call {
   /// `[tokens, 4 * 2560]` BF16: step-produced input residual streams.
   const void* streams;
   /// `[4 * 2560]` BF16: zero-centred per-stream RMSNorm gain (`1 + norm_w`).
@@ -37,24 +37,24 @@ struct evoserve_hyper_mixer_call {
   /// Batch token count (`1 <= tokens <= 128`).
   int64_t tokens;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
 static_assert(
-    offsetof(evoserve_hyper_mixer_call, streams) == 0,
-    "the package's packing of evoserve_hyper_mixer_call");
+    offsetof(hlse_hyper_mixer_call, streams) == 0,
+    "the package's packing of hlse_hyper_mixer_call");
 static_assert(
-    offsetof(evoserve_hyper_mixer_call, out) == 56,
-    "the package's packing of evoserve_hyper_mixer_call");
+    offsetof(hlse_hyper_mixer_call, out) == 56,
+    "the package's packing of hlse_hyper_mixer_call");
 static_assert(
-    offsetof(evoserve_hyper_mixer_call, eps) == 64,
-    "the package's packing of evoserve_hyper_mixer_call");
+    offsetof(hlse_hyper_mixer_call, eps) == 64,
+    "the package's packing of hlse_hyper_mixer_call");
 static_assert(
-    offsetof(evoserve_hyper_mixer_call, tokens) == 72,
-    "the package's packing of evoserve_hyper_mixer_call");
+    offsetof(hlse_hyper_mixer_call, tokens) == 72,
+    "the package's packing of hlse_hyper_mixer_call");
 static_assert(
-    offsetof(evoserve_hyper_mixer_call, error) == 80,
-    "the package's packing of evoserve_hyper_mixer_call");
+    offsetof(hlse_hyper_mixer_call, error) == 80,
+    "the package's packing of hlse_hyper_mixer_call");
 static_assert(
-    sizeof(evoserve_hyper_mixer_call) == 592,
-    "the package's packing of evoserve_hyper_mixer_call");
+    sizeof(hlse_hyper_mixer_call) == 592,
+    "the package's packing of hlse_hyper_mixer_call");

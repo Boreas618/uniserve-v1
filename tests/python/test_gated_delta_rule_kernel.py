@@ -6,7 +6,7 @@ chunked rule, and a row takes the one its own advance calls for
 (``gated_delta_rule.py``): a row's outputs and state are the same numbers
 whatever else its step holds and whichever form of the chunked rule's scan
 the step's memory selects. A request's state is a page of the device arena,
-named by its byte offset (``evoserve::context::Field``): the kernels read and
+named by its byte offset (``hlse::context::Field``): the kernels read and
 write exactly the pages a step's columns name, wherever they lie, and leave
 every other byte of the arena as it was.
 
@@ -27,8 +27,8 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
-from evoserve_testing.packages import load_module
+from hlse_testing.devices import check_cuda as _checked
+from hlse_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -64,7 +64,7 @@ CHUNK, LEVELS = 64, 6
 #: most.
 UNBOUNDED = 2**31 - 1
 
-#: The alignment of every page in the arena (`evoserve::context::PAGE_ALIGN`).
+#: The alignment of every page in the arena (`hlse::context::PAGE_ALIGN`).
 PAGE_ALIGN = 256
 
 #: A page column's entry that names no page: `u64::MAX`, which an int64
@@ -514,14 +514,14 @@ def recurrence(tmp_path_factory):
 
         cubin = directory / f"gdn_{int(value_rows)}_{CUDA_TYPES[dtype]}.cubin"
         definitions = {
-            "EVOSERVE_DTYPE": 1,
-            "EVOSERVE_STATE_DTYPE": CUDA_TYPES[dtype],
-            "EVOSERVE_KEY_HEADS": KEY_HEADS,
-            "EVOSERVE_VALUE_HEADS": VALUE_HEADS,
-            "EVOSERVE_KEY_DIM": KEY_DIM,
-            "EVOSERVE_VALUE_DIM": VALUE_DIM,
-            "EVOSERVE_TILE_V": TILE_V,
-            "EVOSERVE_VALUE_ROWS": int(value_rows),
+            "HLSE_DTYPE": 1,
+            "HLSE_STATE_DTYPE": CUDA_TYPES[dtype],
+            "HLSE_KEY_HEADS": KEY_HEADS,
+            "HLSE_VALUE_HEADS": VALUE_HEADS,
+            "HLSE_KEY_DIM": KEY_DIM,
+            "HLSE_VALUE_DIM": VALUE_DIM,
+            "HLSE_TILE_V": TILE_V,
+            "HLSE_VALUE_ROWS": int(value_rows),
         }
         nvcc = Path(CUDA_HOME) / "bin" / "nvcc"
         subprocess.run(
@@ -706,23 +706,23 @@ def fusion(tmp_path_factory):
         cubin = directory / f"{name}_{cluster_v}_{len(modules)}.cubin"
         if name == "conv":
             definitions = {
-                "EVOSERVE_DTYPE": 1,
-                "EVOSERVE_WIDTH": 4,
-                "EVOSERVE_DILATION": 1,
-                "EVOSERVE_ACTIVATION": 1,
+                "HLSE_DTYPE": 1,
+                "HLSE_WIDTH": 4,
+                "HLSE_DILATION": 1,
+                "HLSE_ACTIVATION": 1,
             }
             _nvcc(CONV_SOURCE, cubin, definitions)
         else:
             definitions = {
-                "EVOSERVE_DTYPE": 1,
-                "EVOSERVE_STATE_DTYPE": CUDA_TYPES[dtype],
-                "EVOSERVE_KEY_HEADS": KEY_HEADS,
-                "EVOSERVE_VALUE_HEADS": VALUE_HEADS,
-                "EVOSERVE_KEY_DIM": KEY_DIM,
-                "EVOSERVE_VALUE_DIM": VALUE_DIM,
-                "EVOSERVE_TILE_V": TILE_V,
-                "EVOSERVE_VALUE_ROWS": 0,
-                "EVOSERVE_CLUSTER_V": cluster_v,
+                "HLSE_DTYPE": 1,
+                "HLSE_STATE_DTYPE": CUDA_TYPES[dtype],
+                "HLSE_KEY_HEADS": KEY_HEADS,
+                "HLSE_VALUE_HEADS": VALUE_HEADS,
+                "HLSE_KEY_DIM": KEY_DIM,
+                "HLSE_VALUE_DIM": VALUE_DIM,
+                "HLSE_TILE_V": TILE_V,
+                "HLSE_VALUE_ROWS": 0,
+                "HLSE_CLUSTER_V": cluster_v,
             }
             _nvcc(CUDA_SOURCE, cubin, definitions)
         torch.zeros(1, device="cuda")
@@ -1370,15 +1370,15 @@ def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path, state_dtype):
         CUDA_SOURCE,
         cubin,
         {
-            "EVOSERVE_DTYPE": 1,
-            "EVOSERVE_STATE_DTYPE": state_code,
-            "EVOSERVE_KEY_HEADS": kh,
-            "EVOSERVE_VALUE_HEADS": vh,
-            "EVOSERVE_KEY_DIM": kd,
-            "EVOSERVE_VALUE_DIM": vd,
-            "EVOSERVE_TILE_V": 32,
-            "EVOSERVE_VALUE_ROWS": 0,
-            "EVOSERVE_CLUSTER_V": 1,
+            "HLSE_DTYPE": 1,
+            "HLSE_STATE_DTYPE": state_code,
+            "HLSE_KEY_HEADS": kh,
+            "HLSE_VALUE_HEADS": vh,
+            "HLSE_KEY_DIM": kd,
+            "HLSE_VALUE_DIM": vd,
+            "HLSE_TILE_V": 32,
+            "HLSE_VALUE_ROWS": 0,
+            "HLSE_CLUSTER_V": 1,
         },
     )
     torch.zeros(1, device="cuda")
@@ -1526,16 +1526,16 @@ def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path, state_dtype):
                     CUDA_SOURCE,
                     sc_cubin,
                     {
-                        "EVOSERVE_DTYPE": 1,
-                        "EVOSERVE_STATE_DTYPE": state_code,
-                        "EVOSERVE_KEY_HEADS": kh,
-                        "EVOSERVE_VALUE_HEADS": vh,
-                        "EVOSERVE_KEY_DIM": kd,
-                        "EVOSERVE_VALUE_DIM": vd,
-                        "EVOSERVE_TILE_V": 32,
-                        "EVOSERVE_VALUE_ROWS": 0,
-                        "EVOSERVE_CLUSTER_V": 1,
-                        "EVOSERVE_SINGLE_CHUNK": sc,
+                        "HLSE_DTYPE": 1,
+                        "HLSE_STATE_DTYPE": state_code,
+                        "HLSE_KEY_HEADS": kh,
+                        "HLSE_VALUE_HEADS": vh,
+                        "HLSE_KEY_DIM": kd,
+                        "HLSE_VALUE_DIM": vd,
+                        "HLSE_TILE_V": 32,
+                        "HLSE_VALUE_ROWS": 0,
+                        "HLSE_CLUSTER_V": 1,
+                        "HLSE_SINGLE_CHUNK": sc,
                     },
                 )
                 sc_mod = _checked(
@@ -1605,16 +1605,16 @@ def test_fused_single_chunk_and_khead_match_two_programs(
         CUDA_SOURCE,
         cubin,
         {
-            "EVOSERVE_DTYPE": 1,
-            "EVOSERVE_STATE_DTYPE": CUDA_TYPES[state_dtype],
-            "EVOSERVE_KEY_HEADS": KEY_HEADS,
-            "EVOSERVE_VALUE_HEADS": VALUE_HEADS,
-            "EVOSERVE_KEY_DIM": KEY_DIM,
-            "EVOSERVE_VALUE_DIM": VALUE_DIM,
-            "EVOSERVE_TILE_V": TILE_V,
-            "EVOSERVE_VALUE_ROWS": 0,
-            "EVOSERVE_CLUSTER_V": cluster_v,
-            "EVOSERVE_SINGLE_CHUNK": 1,
+            "HLSE_DTYPE": 1,
+            "HLSE_STATE_DTYPE": CUDA_TYPES[state_dtype],
+            "HLSE_KEY_HEADS": KEY_HEADS,
+            "HLSE_VALUE_HEADS": VALUE_HEADS,
+            "HLSE_KEY_DIM": KEY_DIM,
+            "HLSE_VALUE_DIM": VALUE_DIM,
+            "HLSE_TILE_V": TILE_V,
+            "HLSE_VALUE_ROWS": 0,
+            "HLSE_CLUSTER_V": cluster_v,
+            "HLSE_SINGLE_CHUNK": 1,
         },
     )
     torch.zeros(1, device="cuda")

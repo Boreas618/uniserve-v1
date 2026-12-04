@@ -261,7 +261,7 @@ pub(crate) struct Supervisor {
     /// The deployment's claims of the node's GPUs, which every engine's devices are claimed in
     /// before it starts, and released in once nothing of the deployment uses them.
     gpus: super::gpus::Gpus,
-    /// The executable image every engine runs as its `engine` command: the running `evoserve`'s
+    /// The executable image every engine runs as its `engine` command: the running `hlse`'s
     /// own ([`super::RUNNING_IMAGE`]) in a daemon, so the engines it starts run the build it runs.
     image: PathBuf,
     /// The pipe every process inherits the read end of.

@@ -1,4 +1,4 @@
-//! The loop that calls the deployment's controllers (`evoserve::controller::Controller`) while it
+//! The loop that calls the deployment's controllers (`hlse::controller::Controller`) while it
 //! serves, and acts on what they answer.
 //!
 //! The controllers execute in an engine (`TuneControllers`); this loop decides when they are
@@ -10,7 +10,7 @@
 //!   replica's engine changing its serving state, an engine process starting or ending, a
 //!   revision ending), lending each event to every controller once (`controller::events()`);
 //! - while an update is on trial, at each report of the trial's schedulers, once the trial's
-//!   readings are published as the deployment's series (`evoserve::controller::TRIAL_*`), with
+//!   readings are published as the deployment's series (`hlse::controller::TRIAL_*`), with
 //!   the kept side's options (`controller::trial()`).
 //!
 //! An answer equal to the kept side's options rolls the update on trial back; any other answer
@@ -75,9 +75,9 @@ pub(crate) struct Proposal {
     /// The key the controller is registered under.
     pub(crate) controller: String,
     /// The options it was called with.
-    pub(crate) read: evoserve::options::Options,
+    pub(crate) read: hlse::options::Options,
     /// The options it returned.
-    pub(crate) proposed: evoserve::options::Options,
+    pub(crate) proposed: hlse::options::Options,
 }
 
 /// Why the loop woke.
@@ -205,7 +205,7 @@ pub(crate) async fn run<S: Source + 'static>(
             None => {
                 let config = leader.serving_config();
                 let read = controller_options(&config, None);
-                let options = match evoserve::abi::encode(&read) {
+                let options = match hlse::abi::encode(&read) {
                     Ok(options) => options,
                     Err(error) => {
                         warn!("the controllers' options do not encode: {error}");
@@ -275,7 +275,7 @@ pub(crate) async fn run<S: Source + 'static>(
                 }
                 continue;
             }
-            match evoserve::abi::decode::<evoserve::options::Options>(&proposed) {
+            match hlse::abi::decode::<hlse::options::Options>(&proposed) {
                 Ok(proposed) if proposed != read => {
                     let proposal = Proposal {
                         controller,

@@ -1,7 +1,7 @@
 //! Reads profiling evidence (`docs/profiling.md`): a deployment's `span`
 //! events through its admin socket, as one Perfetto trace; an Nsight Systems
 //! export and a cProfile capture, as advisory execution hints. The
-//! `evoserve-profile` executable is its command line.
+//! `hlse-profile` executable is its command line.
 
 pub mod admin;
 pub mod calls;

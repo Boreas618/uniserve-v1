@@ -4,12 +4,12 @@
 
 use std::time::{Duration, Instant};
 
-use evoserve_core::Key;
-use evoserve_core::Machine as _;
-use evoserve_core::device_storage::{
+use hlse_core::Key;
+use hlse_core::Machine as _;
+use hlse_core::device_storage::{
     DeviceStorage, Done, GetMode, Input, LocationId, Output, ProcIdentity, Put, TensorAccess,
 };
-use evoserve_core::machine;
+use hlse_core::machine;
 
 /// The token of deployment 1's claim.
 const SECRET: u128 = 0x5ec7e7;

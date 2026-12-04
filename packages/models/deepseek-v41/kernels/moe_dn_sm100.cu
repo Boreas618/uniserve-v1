@@ -36,9 +36,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-typedef struct evoserve_expert_dn_accum_call {
+typedef struct hlse_expert_dn_accum_call {
   const void* h_codes_ptr;
   const void* h_scales_ptr;
   const void* aligned_ptr;
@@ -62,12 +62,12 @@ typedef struct evoserve_expert_dn_accum_call {
   int64_t tokens;
   int64_t mode;  // 0: down projection into `partials`; 1: combine into `out`
   char error[512];
-} evoserve_expert_dn_accum_call;
+} hlse_expert_dn_accum_call;
 
-static_assert(sizeof(evoserve_expert_dn_accum_call) == 656,
-              "evoserve_expert_dn_accum_call size must match moe_dn_sm100_build.py");
-static_assert(offsetof(evoserve_expert_dn_accum_call, error) == 144,
-              "evoserve_expert_dn_accum_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_expert_dn_accum_call) == 656,
+              "hlse_expert_dn_accum_call size must match moe_dn_sm100_build.py");
+static_assert(offsetof(hlse_expert_dn_accum_call, error) == 144,
+              "hlse_expert_dn_accum_call::error offset must match metadata.json");
 
 namespace {
 
@@ -644,9 +644,9 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(w_ptr);
-  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(w_ptr);
+  HLSE_PDL_CONSTANT(ws_raw_ptr);
+  HLSE_PDL_CONSTANT(width);
   static constexpr int BLOCK_M = 16;
   static constexpr int K_SLABS = 5;
   static constexpr uint32_t TMEM_COLS = 128u;
@@ -1249,9 +1249,9 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(w_ptr);
-  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(w_ptr);
+  HLSE_PDL_CONSTANT(ws_raw_ptr);
+  HLSE_PDL_CONSTANT(width);
   static constexpr int BLOCK_M = 16;
   static constexpr int K_SLABS = 5;
   static constexpr int MAX_SUPER_BLOCKS = 1024;
@@ -1928,9 +1928,9 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
         int64_t capacity,
         int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(w_ptr);
-  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(w_ptr);
+  HLSE_PDL_CONSTANT(ws_raw_ptr);
+  HLSE_PDL_CONSTANT(width);
   static constexpr int BLOCK_M = 16;
   static constexpr int K_SLABS = 5;
   static constexpr int SFA_SLOTS = 4;
@@ -2777,7 +2777,7 @@ __global__ void __launch_bounds__(256) combine_routes_kernel(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-int32_t fail_dn_accum(evoserve_expert_dn_accum_call* call, const char* msg) {
+int32_t fail_dn_accum(hlse_expert_dn_accum_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
 }
@@ -2827,7 +2827,7 @@ static_assert(
 // Combines the routes' products on a grid of at most 8 CTAs per multiprocessor of the device's
 // `sms`.
 cudaError_t launch_dn_combine(
-    int sms, const evoserve_expert_dn_accum_call* call, cudaStream_t stream) {
+    int sms, const hlse_expert_dn_accum_call* call, cudaStream_t stream) {
   const int64_t quads = call->tokens * (call->width >> 2);
   const int64_t vec_blocks = (quads + 255) / 256;
   const int64_t max_blocks = static_cast<int64_t>(8 * sms);
@@ -2851,7 +2851,7 @@ template <int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_s3c3(
     DeviceState& state,
     int kid,
-    const evoserve_expert_dn_accum_call* call,
+    const hlse_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& w_tail_tmap,
     const CUtensorMap& a_tmap,
@@ -2886,7 +2886,7 @@ template <int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_s3c3_nb2(
     DeviceState& state,
     int kid,
-    const evoserve_expert_dn_accum_call* call,
+    const hlse_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& w_tail_tmap,
     const CUtensorMap& a_tmap,
@@ -2921,7 +2921,7 @@ template <int TOP, bool TMA_WS>
 cudaError_t launch_dn_accum_2sm_lpt(
     DeviceState& state,
     int kid,
-    const evoserve_expert_dn_accum_call* call,
+    const hlse_expert_dn_accum_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& w_tail_tmap,
     const CUtensorMap& a_tmap_8,
@@ -2955,7 +2955,7 @@ cudaError_t launch_dn_accum_2sm_lpt(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_expert_dn_accum_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_expert_dn_accum_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }

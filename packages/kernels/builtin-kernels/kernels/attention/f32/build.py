@@ -2,22 +2,22 @@
 
 One set of constants -> one module: `dense.cu` compiled with the call's mask
 and sequence layout and linked with cuBLASLt into ``module.so``, whose entry
-``evoserve_launch`` runs one call. The compile cache compiles it by calling
+``hlse_launch`` runs one call. The compile cache compiles it by calling
 :func:`compile` with the compile request.
 
 The constants are the kernel's (`DenseAttention` and `DenseAttentionVarlen`
 in `src/functional.rs`):
 
-- ``mask``: ``causal`` or ``dense``, compiled in as the ``evoserve_mask``
-  enumerator of that name (``EVOSERVE_MASK``);
+- ``mask``: ``causal`` or ``dense``, compiled in as the ``hlse_mask``
+  enumerator of that name (``HLSE_MASK``);
 - ``sequences``: whether a call carries ``[batch + 1]`` sequence offsets
-  (``EVOSERVE_SEQUENCES``); a call without them attends one sequence.
+  (``HLSE_SEQUENCES``); a call without them attends one sequence.
 """
 
 import json
 
-from evoserve_compile import cuda
-from evoserve_compile.request import Request
+from hlse_compile import cuda
+from hlse_compile.request import Request
 
 #: The module's one translation unit.
 SOURCE = "dense.cu"
@@ -30,14 +30,14 @@ def compile(request: Request) -> None:
         source=request.package / SOURCE,
         standard="c++17",
         definitions={
-            "EVOSERVE_MASK": f"EVOSERVE_MASK_{mask.upper()}",
-            "EVOSERVE_SEQUENCES": request.field("sequences"),
+            "HLSE_MASK": f"HLSE_MASK_{mask.upper()}",
+            "HLSE_SEQUENCES": request.field("sequences"),
         },
     )
     # The two products are cuBLASLt's.
     cuda.native(request, [unit], libraries=["cublasLt"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "out": "*u8",
             "query": "*u8",

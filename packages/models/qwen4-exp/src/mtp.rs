@@ -13,7 +13,7 @@
 //! its own draft cache (its keys, values and index keys) and its own indexer ring; it reads the
 //! model's embedding and head (the checkpoints carry no drafter copy of either).
 
-use evoserve::context;
+use hlse::context;
 use layers::nn::{
     Columns, Embedding, FUSED_STEP_TOKENS, Head, HyperConnection, HyperStreams,
     IndexedAttentionBlock, IndexedShape, Linear, MtpChain, MtpStep, Pass, RmsNorm, StreamShape,

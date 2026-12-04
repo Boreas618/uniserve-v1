@@ -9,9 +9,9 @@ resolution-markers = [
 
 [manifest]
 members = [
-    "evoserve",
-    "evoserve-kernels",
-    "evoserve-testing",
+    "hlse",
+    "hlse-kernels",
+    "hlse-testing",
 ]
 overrides = [
     { name = "nvidia-cuda-cupti", marker = "sys_platform == 'linux'", specifier = "==13.4.92" },
@@ -216,101 +216,6 @@ nvtx = [
 ]
 
 [[package]]
-name = "evoserve"
-version = "2.0.0"
-source = { editable = "." }
-
-[package.optional-dependencies]
-dev = [
-    { name = "build" },
-    { name = "markdown-it-py" },
-    { name = "ruff" },
-]
-gpu = [
-    { name = "nvidia-cuda-cupti", marker = "sys_platform == 'linux'" },
-    { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux'" },
-]
-media = [
-    { name = "evoserve-media" },
-]
-test = [
-    { name = "blake3" },
-    { name = "evoserve-kernels" },
-    { name = "evoserve-testing" },
-    { name = "httpx" },
-    { name = "msgpack" },
-    { name = "pytest" },
-    { name = "pytest-timeout" },
-    { name = "pytest-xdist" },
-    { name = "pyzmq" },
-    { name = "safetensors" },
-    { name = "torch" },
-    { name = "transformers" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "blake3", marker = "extra == 'test'", specifier = ">=1.0" },
-    { name = "build", marker = "extra == 'dev'", specifier = ">=1.2" },
-    { name = "evoserve-kernels", marker = "extra == 'test'", editable = "backends/compile/python/kernels" },
-    { name = "evoserve-media", marker = "extra == 'media'", directory = "backends/media/package" },
-    { name = "evoserve-testing", marker = "extra == 'test'", editable = "tests/support" },
-    { name = "httpx", marker = "extra == 'test'" },
-    { name = "markdown-it-py", marker = "extra == 'dev'", specifier = "<4.0" },
-    { name = "msgpack", marker = "extra == 'test'", specifier = ">=1.0" },
-    { name = "nvidia-cuda-cupti", marker = "sys_platform == 'linux' and extra == 'gpu'" },
-    { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux' and extra == 'gpu'" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=8.1" },
-    { name = "pytest-timeout", marker = "extra == 'test'", specifier = ">=2.3" },
-    { name = "pytest-xdist", marker = "extra == 'test'", specifier = ">=3.6" },
-    { name = "pyzmq", marker = "extra == 'test'", specifier = ">=26" },
-    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
-    { name = "safetensors", marker = "extra == 'test'" },
-    { name = "torch", marker = "extra == 'test'", specifier = ">=2.13,<2.14" },
-    { name = "transformers", marker = "extra == 'test'", specifier = ">=4.57.1" },
-]
-provides-extras = ["media", "test", "dev", "gpu"]
-
-[[package]]
-name = "evoserve-kernels"
-version = "2.0.0"
-source = { editable = "backends/compile/python/kernels" }
-
-[[package]]
-name = "evoserve-media"
-version = "2.0.0"
-source = { directory = "backends/media/package" }
-
-[[package]]
-name = "evoserve-testing"
-version = "2.0.0"
-source = { editable = "tests/support" }
-dependencies = [
-    { name = "av" },
-    { name = "httpx" },
-    { name = "huggingface-hub" },
-    { name = "numpy" },
-    { name = "nvidia-ml-py" },
-    { name = "pillow" },
-    { name = "pytest" },
-    { name = "tomli-w" },
-    { name = "transformers" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "av", specifier = ">=14" },
-    { name = "httpx" },
-    { name = "huggingface-hub" },
-    { name = "numpy" },
-    { name = "nvidia-ml-py" },
-    { name = "pillow", specifier = ">=10.4" },
-    { name = "pytest", specifier = ">=8.1" },
-    { name = "tomli-w" },
-    { name = "transformers" },
-]
-
-[[package]]
 name = "execnet"
 version = "2.1.2"
 source = { registry = "https://pypi.org/simple" }
@@ -360,6 +265,101 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/07/a9/c050bc2743a2bcd68928bfee157b08681667a164a24ec95fbfcfcd717e08/hf_xet-1.5.2-cp38-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:cde8cd167126bb6109b2ceb19b844433a4988643e8f3e01dd9dd0e4a34535097", size = 4636716, upload-time = "2026-07-16T17:29:51.62Z" },
     { url = "https://files.pythonhosted.org/packages/e9/f8/68b01c5c2edb56ac9a67b3d076ffddcb90867abaee923923eb34e7a14e76/hf_xet-1.5.2-cp38-abi3-win_amd64.whl", hash = "sha256:ecf63d1cb69a9a7319910f8f83fcf9b46e7a32dfcf4b8f8eeddb55f647306e65", size = 3988373, upload-time = "2026-07-16T17:29:53.395Z" },
     { url = "https://files.pythonhosted.org/packages/39/c6/988383e9dc17294d536fcbcd6fd16eed882e411ad16c954984a53e47b09c/hf_xet-1.5.2-cp38-abi3-win_arm64.whl", hash = "sha256:1da28519496eb7c8094c11e4d25509b4a468457a0302d58136099db2fd9a671d", size = 3816957, upload-time = "2026-07-16T17:29:54.991Z" },
+]
+
+[[package]]
+name = "hlse"
+version = "2.0.0"
+source = { editable = "." }
+
+[package.optional-dependencies]
+dev = [
+    { name = "build" },
+    { name = "markdown-it-py" },
+    { name = "ruff" },
+]
+gpu = [
+    { name = "nvidia-cuda-cupti", marker = "sys_platform == 'linux'" },
+    { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux'" },
+]
+media = [
+    { name = "hlse-media" },
+]
+test = [
+    { name = "blake3" },
+    { name = "hlse-kernels" },
+    { name = "hlse-testing" },
+    { name = "httpx" },
+    { name = "msgpack" },
+    { name = "pytest" },
+    { name = "pytest-timeout" },
+    { name = "pytest-xdist" },
+    { name = "pyzmq" },
+    { name = "safetensors" },
+    { name = "torch" },
+    { name = "transformers" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "blake3", marker = "extra == 'test'", specifier = ">=1.0" },
+    { name = "build", marker = "extra == 'dev'", specifier = ">=1.2" },
+    { name = "hlse-kernels", marker = "extra == 'test'", editable = "backends/compile/python/kernels" },
+    { name = "hlse-media", marker = "extra == 'media'", directory = "backends/media/package" },
+    { name = "hlse-testing", marker = "extra == 'test'", editable = "tests/support" },
+    { name = "httpx", marker = "extra == 'test'" },
+    { name = "markdown-it-py", marker = "extra == 'dev'", specifier = "<4.0" },
+    { name = "msgpack", marker = "extra == 'test'", specifier = ">=1.0" },
+    { name = "nvidia-cuda-cupti", marker = "sys_platform == 'linux' and extra == 'gpu'" },
+    { name = "nvidia-nccl-cu13", marker = "sys_platform == 'linux' and extra == 'gpu'" },
+    { name = "pytest", marker = "extra == 'test'", specifier = ">=8.1" },
+    { name = "pytest-timeout", marker = "extra == 'test'", specifier = ">=2.3" },
+    { name = "pytest-xdist", marker = "extra == 'test'", specifier = ">=3.6" },
+    { name = "pyzmq", marker = "extra == 'test'", specifier = ">=26" },
+    { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.6" },
+    { name = "safetensors", marker = "extra == 'test'" },
+    { name = "torch", marker = "extra == 'test'", specifier = ">=2.13,<2.14" },
+    { name = "transformers", marker = "extra == 'test'", specifier = ">=4.57.1" },
+]
+provides-extras = ["media", "test", "dev", "gpu"]
+
+[[package]]
+name = "hlse-kernels"
+version = "2.0.0"
+source = { editable = "backends/compile/python/kernels" }
+
+[[package]]
+name = "hlse-media"
+version = "2.0.0"
+source = { directory = "backends/media/package" }
+
+[[package]]
+name = "hlse-testing"
+version = "2.0.0"
+source = { editable = "tests/support" }
+dependencies = [
+    { name = "av" },
+    { name = "httpx" },
+    { name = "huggingface-hub" },
+    { name = "numpy" },
+    { name = "nvidia-ml-py" },
+    { name = "pillow" },
+    { name = "pytest" },
+    { name = "tomli-w" },
+    { name = "transformers" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "av", specifier = ">=14" },
+    { name = "httpx" },
+    { name = "huggingface-hub" },
+    { name = "numpy" },
+    { name = "nvidia-ml-py" },
+    { name = "pillow", specifier = ">=10.4" },
+    { name = "pytest", specifier = ">=8.1" },
+    { name = "tomli-w" },
+    { name = "transformers" },
 ]
 
 [[package]]

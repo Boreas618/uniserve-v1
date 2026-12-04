@@ -11,7 +11,7 @@ mod objects;
 /// for the bytes the daemon writes after it, and a refusal of the records with its status.
 #[test]
 fn the_video_endpoints_serve_the_job_records_the_daemon_reads() {
-    use evoserve::request::Action;
+    use hlse::request::Action;
     use wire::job_request::Kind;
 
     let mut host = handlers::HandlerHost::new(

@@ -10,7 +10,7 @@ the map, the live count and the expert load, which are null pointers without
 them.
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -19,9 +19,9 @@ def compile(request):
         source=request.package / "topk_softmax.cu",
         standard="c++20",
         definitions={
-            "EVOSERVE_EXPERTS": request.field("experts"),
-            "EVOSERVE_TOP": request.field("top"),
-            "EVOSERVE_WARPS": warps,
+            "HLSE_EXPERTS": request.field("experts"),
+            "HLSE_TOP": request.field("top"),
+            "HLSE_WARPS": warps,
         },
     )
     signature = {
@@ -41,5 +41,5 @@ def compile(request):
     cuda.cubin(
         request,
         unit,
-        cuda.Kernel("evoserve_topk_softmax", warps, signature, pdl=True),
+        cuda.Kernel("hlse_topk_softmax", warps, signature, pdl=True),
     )

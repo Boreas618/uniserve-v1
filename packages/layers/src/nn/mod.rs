@@ -1,4 +1,4 @@
-//! Neural network layers built over [`crate::ops`] and [`evoserve`].
+//! Neural network layers built over [`crate::ops`] and [`hlse`].
 
 mod columns;
 mod diffusion;

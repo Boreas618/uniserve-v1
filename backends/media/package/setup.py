@@ -1,15 +1,15 @@
-"""The installation of EvoServe's media component.
+"""The installation of HLSE's media component.
 
 ``pyproject.toml`` states the distribution. This file builds and places its
-files: the ``evoserve-media`` executable, built by Cargo from the media crate
+files: the ``hlse-media`` executable, built by Cargo from the media crate
 with its ``vendored`` feature (``backends/media/build.rs``), which builds the
 pinned FFmpeg 8.1.2 and libx264 from source, and those shared libraries. An
 installation places the executable in ``<prefix>/bin`` and the libraries in
-``<prefix>/lib/evoserve-media``; the executable is linked with the run path
-``$ORIGIN/../lib/evoserve-media``, and every FFmpeg library with ``$ORIGIN``,
+``<prefix>/lib/hlse-media``; the executable is linked with the run path
+``$ORIGIN/../lib/hlse-media``, and every FFmpeg library with ``$ORIGIN``,
 so the installation works wherever its prefix lies.
 
-The package is built from a tree laid out as the EvoServe repository is: the
+The package is built from a tree laid out as the HLSE repository is: the
 repository itself, or the component's source release
 (``tools/release/media_source.sh``), whose ``backends/media/archives`` holds
 the source archives so that the build fetches none. It has no source
@@ -34,11 +34,11 @@ from setuptools.command.sdist import sdist
 ROOT = Path(__file__).resolve().parents[3]
 
 #: Where the libraries are installed, relative to the prefix.
-LIBDIR = "lib/evoserve-media"
+LIBDIR = "lib/hlse-media"
 
 #: The executable's run path: the libraries, relative to ``<prefix>/bin``. The
 #: media crate's build script embeds it in place of the build's library
-#: directories (``EVOSERVE_MEDIA_RUNPATH``).
+#: directories (``HLSE_MEDIA_RUNPATH``).
 RUN_PATH = f"$ORIGIN/../{LIBDIR}"
 
 #: A library by the name the loader opens it by (its soname), such as
@@ -49,7 +49,7 @@ SONAME = re.compile(r"^lib\w+\.so\.\d+$")
 
 
 def cargo_build() -> tuple[Path, Path]:
-    """Builds ``evoserve-media`` with the vendored FFmpeg and libx264, linked
+    """Builds ``hlse-media`` with the vendored FFmpeg and libx264, linked
     with :data:`RUN_PATH`, and returns the executable and the library
     directory of the FFmpeg installation it links.
     """  # noqa: D205
@@ -61,12 +61,12 @@ def cargo_build() -> tuple[Path, Path]:
         "--package",
         "media",
         "--bin",
-        "evoserve-media",
+        "hlse-media",
         "--features",
         "vendored",
         "--message-format=json-render-diagnostics",
     ]
-    environment = dict(os.environ, EVOSERVE_MEDIA_RUNPATH=RUN_PATH)
+    environment = dict(os.environ, HLSE_MEDIA_RUNPATH=RUN_PATH)
     built = subprocess.run(
         command,
         cwd=ROOT,
@@ -87,7 +87,7 @@ def cargo_build() -> tuple[Path, Path]:
         message
         for message in messages
         if message["reason"] == "compiler-artifact"
-        and message["target"]["name"] == "evoserve-media"
+        and message["target"]["name"] == "hlse-media"
     )
     script = next(
         message
@@ -105,7 +105,7 @@ class build_media(Command):  # noqa: N801
     libraries for :data:`LIBDIR`.
     """  # noqa: D205
 
-    description = "build evoserve-media and the FFmpeg and libx264 it links"
+    description = "build hlse-media and the FFmpeg and libx264 it links"
     user_options: list = []
 
     def initialize_options(self) -> None:
@@ -116,7 +116,7 @@ class build_media(Command):  # noqa: N801
 
     def run(self) -> None:
         executable, libraries = cargo_build()
-        staged = Path(self.build_base, "evoserve-media")
+        staged = Path(self.build_base, "hlse-media")
         if staged.exists():
             shutil.rmtree(staged)
         (staged / "bin").mkdir(parents=True)
@@ -168,7 +168,7 @@ class sdist_refused(sdist):  # noqa: N801
 
     def run(self) -> None:
         raise SystemExit(
-            "evoserve-media has no source distribution of its own: its "
+            "hlse-media has no source distribution of its own: its "
             "Corresponding Source is the source release that "
             "tools/release/media_source.sh makes; build a wheel from this "
             "directory instead (`pip wheel`, `uv build --wheel`)"

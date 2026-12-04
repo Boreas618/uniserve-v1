@@ -1,6 +1,6 @@
 """Build module for the Blackwell PDL BF16 row-norm kernels, one CTA a row."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 RMS_SIGNATURE = {
     "x": "*bf16",
@@ -27,19 +27,19 @@ GRN_SIGNATURE = {
 }
 
 KERNELS = {
-    "evoserve_rms_norm_bf16": (8, RMS_SIGNATURE),
-    "evoserve_gated_residual_norm_plain_w8_bf16": (8, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_plain_w16_bf16": (16, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_plain_w32_bf16": (32, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_plain_w16c2_bf16": (16, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_branch_w8_bf16": (8, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_branch_w16_bf16": (16, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_branch_w32_bf16": (32, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_branch_w16c2_bf16": (16, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_shared_w8_bf16": (8, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_shared_w16_bf16": (16, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_shared_w32_bf16": (32, GRN_SIGNATURE),
-    "evoserve_gated_residual_norm_shared_w16c2_bf16": (16, GRN_SIGNATURE),
+    "hlse_rms_norm_bf16": (8, RMS_SIGNATURE),
+    "hlse_gated_residual_norm_plain_w8_bf16": (8, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_plain_w16_bf16": (16, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_plain_w32_bf16": (32, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_plain_w16c2_bf16": (16, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_branch_w8_bf16": (8, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_branch_w16_bf16": (16, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_branch_w32_bf16": (32, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_branch_w16c2_bf16": (16, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_shared_w8_bf16": (8, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_shared_w16_bf16": (16, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_shared_w32_bf16": (32, GRN_SIGNATURE),
+    "hlse_gated_residual_norm_shared_w16c2_bf16": (16, GRN_SIGNATURE),
 }
 
 

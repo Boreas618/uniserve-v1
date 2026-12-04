@@ -1,4 +1,4 @@
-//! The requests' progress on the device (`evoserve::progress`): the operator a step begins with,
+//! The requests' progress on the device (`hlse::progress`): the operator a step begins with,
 //! which prepares the step's inputs from the progress, and the two the base calls after the step's
 //! forward, which advance the progress by what the step's function stated.
 //!
@@ -20,8 +20,8 @@ use crate::kernel::{Argument, Listed};
 
 /// A tensor a call reads, or writes where its field is `#[written]`, when the caller lends one:
 /// it crosses as the tensor, or as the integer 0 that names no handle, which the package's
-/// declaration of the operator reads back as no tensor (`evoserve::kernel::Arg::bound`,
-/// `evoserve::kernel::Arg::bound_mut`).
+/// declaration of the operator reads back as no tensor (`hlse::kernel::Arg::bound`,
+/// `hlse::kernel::Arg::bound_mut`).
 #[derive(Clone, Debug, Default)]
 pub struct Lent(pub Option<Operand>);
 
@@ -35,7 +35,7 @@ impl Listed for Lent {
     }
 }
 
-/// The arguments of `prepare_inputs`, in the order of `evoserve::progress::PrepareArgs`.
+/// The arguments of `prepare_inputs`, in the order of `hlse::progress::PrepareArgs`.
 #[derive(Clone, ops::Args)]
 #[listed]
 pub struct PrepareArgs {
@@ -148,7 +148,7 @@ impl Op for PrepareInputs {
     type Args<'a> = PrepareArgs;
 }
 
-/// The arguments of `commit`, in the order of `evoserve::progress::CommitArgs`.
+/// The arguments of `commit`, in the order of `hlse::progress::CommitArgs`.
 ///
 /// `rows` and `slots + 1` count as in [`PrepareArgs`]; `logits` counts the step's logits rows and
 /// `width` the tokens a slot's future holds.
@@ -238,7 +238,7 @@ impl Op for Commit {
     type Args<'a> = CommitArgs;
 }
 
-/// The arguments of `compact_entries`, in the order of `evoserve::progress::CompactEntriesArgs`.
+/// The arguments of `compact_entries`, in the order of `hlse::progress::CompactEntriesArgs`.
 #[derive(Clone, ops::Args)]
 #[listed]
 pub struct CompactEntriesArgs {
@@ -277,8 +277,8 @@ mod tests {
     #[test]
     fn a_tensor_the_caller_lends_none_of_crosses_as_no_handle() {
         // A package's declaration reads the integer 0 back as no tensor, a read as the tensor
-        // (`evoserve::kernel::Arg::bound`) and a write as the tensor it writes
-        // (`evoserve::kernel::Arg::bound_mut`).
+        // (`hlse::kernel::Arg::bound`) and a write as the tensor it writes
+        // (`hlse::kernel::Arg::bound_mut`).
         let (unlent, lent) = (
             Lent(None),
             Lent(Some(Operand::meta(

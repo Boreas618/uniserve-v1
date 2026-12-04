@@ -16,9 +16,9 @@ import json
 from pathlib import Path
 
 import pytest
-from evoserve_testing import assets, media, packages
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.packages import merged
+from hlse_testing import assets, media, packages
+from hlse_testing.deployments import Deployments
+from hlse_testing.packages import merged
 
 pytestmark = [
     pytest.mark.e2e,

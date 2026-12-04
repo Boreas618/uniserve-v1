@@ -6,9 +6,9 @@ use layers::nn::{GatedDeltaConfig, kv_split};
 use layers::quantization::Quantization;
 use layers::ops::axes;
 use serde::Deserialize;
-use evoserve::context::Slice;
-use evoserve::mesh::{DeviceMesh, Split};
-use evoserve::prelude::{DType, Error, Result};
+use hlse::context::Slice;
+use hlse::mesh::{DeviceMesh, Split};
+use hlse::prelude::{DType, Error, Result};
 
 /// A Qwen3.6 checkpoint's configuration: Hugging Face's `Qwen3_5MoeConfig`, whose language
 /// model's fields are under `text_config`.

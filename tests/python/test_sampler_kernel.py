@@ -19,7 +19,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from evoserve_testing.packages import load_module
+from hlse_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 
@@ -229,10 +229,10 @@ def greedy(
             "-cubin",
             f"-arch=sm_{major}{minor}",
             "-std=c++20",
-            "-DEVOSERVE_LOGITS_DTYPE=0",
-            "-DEVOSERVE_EXTRAS=0",
-            f"-DEVOSERVE_HISTORY={stride}",
-            "-DEVOSERVE_WARPS=4",
+            "-DHLSE_LOGITS_DTYPE=0",
+            "-DHLSE_EXTRAS=0",
+            f"-DHLSE_HISTORY={stride}",
+            "-DHLSE_WARPS=4",
             str(SAMPLER / "greedy_sample" / "greedy_sample.cu"),
             "-o",
             str(cubin),
@@ -243,7 +243,7 @@ def greedy(
     torch.cuda.init()
     module = checked(driver.cuModuleLoadData(cubin.read_bytes()))
     function = checked(
-        driver.cuModuleGetFunction(module, b"evoserve_greedy_sample")
+        driver.cuModuleGetFunction(module, b"hlse_greedy_sample")
     )
     device = {name: tensor.cuda() for name, tensor in step.items()}
     rows = device["logits"].shape[0]

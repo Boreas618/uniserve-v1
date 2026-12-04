@@ -1,7 +1,7 @@
 """Case 3's baseline: replicas behind nginx, changed by rolling restarts.
 
 The protocol is ../layers/protocol.md: replicas of vLLM or SGLang behind nginx
-on the primary host of EVOSERVE_HOSTS.
+on the primary host of HLSE_HOSTS.
 
 `serve STATE` starts nginx and the replicas of STATE/config.json (`system`,
 `port` of nginx) in their base configuration, writes the replica table to
@@ -10,7 +10,7 @@ NAME` moves every replica to the configuration of the change NAME (the base
 configuration with that change alone) one replica at a time: out of the
 upstream (nginx reloaded, connections in flight finish), drained, stopped,
 started, probed and back in. Each replica's window `{"name", "start", "end",
-...}` (wall-clock seconds) is appended to STATE/windows.jsonl for `evoserve-
+...}` (wall-clock seconds) is appended to STATE/windows.jsonl for `hlse-
 eval check-case --windows`.
 """
 

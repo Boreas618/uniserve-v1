@@ -1,9 +1,9 @@
-//! The engine process started as a daemon starts it, the `engine` command of the `evoserve`
+//! The engine process started as a daemon starts it, the `engine` command of the `hlse`
 //! executable, end to end on the meta device.
 //!
 //! The test plays the daemon on two Unix sockets (the request interface and the process
 //! interface) and runs a Storage Server on a thread of its own process. It starts the built
-//! `evoserve engine` with a launch of the Qwen3-MoE fixture on one rank of one group, `device = "meta"`: the
+//! `hlse engine` with a launch of the Qwen3-MoE fixture on one rank of one group, `device = "meta"`: the
 //! engine says hello and `Starting`, claims the node's Storage Server, starts its rank, opens
 //! its session, opens its schedule and serves, building no module (the host holds the built-in
 //! packages' module under their source digest, `testkit::builtins`); it states its metrics, takes a request while
@@ -173,7 +173,7 @@ fn cargo_stub(directory: &Path) -> PathBuf {
     stub
 }
 
-/// Starts the built `evoserve engine` with `launch`, written into `directory` and passed as the
+/// Starts the built `hlse engine` with `launch`, written into `directory` and passed as the
 /// inherited descriptor of that file (`proto::LAUNCH_OPTION`), and plays its daemon up to the
 /// claim, which it makes at `storage` for the engine and responds with: the engine says hello and
 /// `Starting` on its request interface, says hello on its process interface and claims. The process also inherits the
@@ -211,7 +211,7 @@ fn started_under(
     // once the child is spawned.
     let launch_file = std::fs::File::open(&launch_file).unwrap();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_evoserve"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hlse"));
     command
         .arg(proto::ENGINE_COMMAND)
         .arg(proto::LAUNCH_OPTION)
@@ -634,7 +634,7 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
         Default::default(),
     )
     .unwrap();
-    let name = "evoserve_expert_tokens_total";
+    let name = "hlse_expert_tokens_total";
     let mut totals = std::collections::BTreeMap::new();
     let mut returned = 0.0;
     for second in 0..SECONDS {
@@ -715,7 +715,7 @@ fn a_statement_over_a_stats_table_larger_than_a_message_answers_over_every_row()
         &mut ids,
         &format!(
             "SELECT time, name, labels, value, revision, labels AS again FROM stats \
-             WHERE name = 'evoserve_expert_tokens_total' AND CAST(time AS BIGINT) < {until}"
+             WHERE name = 'hlse_expert_tokens_total' AND CAST(time AS BIGINT) < {until}"
         ),
     );
     assert_eq!(status, "HTTP/1.1 200 OK");
@@ -1202,11 +1202,11 @@ fn dedicated_experts(directory: &Path) -> EngineArgs {
     launch
 }
 
-/// This build's `evoserve` as the program a Storage Server runs its Transfer Server from, the
+/// This build's `hlse` as the program a Storage Server runs its Transfer Server from, the
 /// allocator of the device storage an engine on a GPU loads into, as a daemon's server runs it.
 fn transfer_program() -> storage_server::Program {
     storage_server::Program::open(
-        Path::new(env!("CARGO_BIN_EXE_evoserve")),
+        Path::new(env!("CARGO_BIN_EXE_hlse")),
         vec!["--log-level".into(), "warn".into(), "storage-server".into()],
     )
     .unwrap()
@@ -1714,7 +1714,7 @@ fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
     // `storage_config.transfer_calibration`.
     let calibrated = tempfile::tempdir().unwrap();
     let calibration = calibrated.path().join("transfer.json");
-    let measured = Command::new(env!("CARGO_BIN_EXE_evoserve"))
+    let measured = Command::new(env!("CARGO_BIN_EXE_hlse"))
         .args(["storage-server", "calibrate", "--output"])
         .arg(&calibration)
         .status()
@@ -1766,7 +1766,7 @@ fn an_epoch_of_another_tensor_degree_reads_no_weight_from_the_checkpoint() {
 fn an_epoch_on_another_host_reads_no_weight_from_the_checkpoint() {
     let calibrated = tempfile::tempdir().unwrap();
     let calibration = calibrated.path().join("transfer.json");
-    let measured = Command::new(env!("CARGO_BIN_EXE_evoserve"))
+    let measured = Command::new(env!("CARGO_BIN_EXE_hlse"))
         .args([
             "storage-server",
             "calibrate",

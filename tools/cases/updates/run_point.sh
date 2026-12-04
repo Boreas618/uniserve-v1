@@ -8,9 +8,9 @@
 # invalid. The point's bundle must not exist yet: earlier evidence is moved out of
 # the canonical path by hand, never overwritten. Whatever the outcome, every process
 # of the point's deployment is stopped before the script returns. The point holds the
-# host's measurement lock, the file EVOSERVE_MEASURE_LOCK names, for its whole run
+# host's measurement lock, the file HLSE_MEASURE_LOCK names, for its whole run
 # (tools/cases/scripts/measure_lock.sh):
-#   EVOSERVE_MEASURE_LOCK=<the host's measurement lock> tools/cases/updates/run_point.sh ...
+#   HLSE_MEASURE_LOCK=<the host's measurement lock> tools/cases/updates/run_point.sh ...
 set -uo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO=$(cd "$HERE/../../.." && pwd)
@@ -20,9 +20,9 @@ port=18797
 # The cases' configuration (../scripts/env.sh); the profile reads these variables.
 source "$REPO/tools/cases/scripts/env.sh"
 export PATH
-out=$EVOSERVE_ARTIFACTS_DIR/ownership/updates/$group
-export UPDATES_WORK=${UPDATES_WORK:-$EVOSERVE_CASES_WORK/updates}
-export UPDATES_PROMPTS=${UPDATES_PROMPTS:-$EVOSERVE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
+out=$HLSE_ARTIFACTS_DIR/ownership/updates/$group
+export UPDATES_WORK=${UPDATES_WORK:-$HLSE_CASES_WORK/updates}
+export UPDATES_PROMPTS=${UPDATES_PROMPTS:-$HLSE_ARTIFACTS_DIR/cases/prompts/fixed-512.jsonl}
 export MAX_JOBS=8 CARGO_BUILD_JOBS=16
 gpu=${CUDA_VISIBLE_DEVICES:-0}
 export CUDA_VISIBLE_DEVICES=$gpu
@@ -37,7 +37,7 @@ if ! echo "4df00392c6b7ca488698f4cb31fb5dce29b948ad4d5cff00893e6a28caca0e83  $UP
   exit 1
 fi
 
-# The host's measurement lock (EVOSERVE_MEASURE_LOCK), held until the script ends; a caller
+# The host's measurement lock (HLSE_MEASURE_LOCK), held until the script ends; a caller
 # that holds it already (`flock -x LOCK run_point.sh ...`) passes its descriptor, and the
 # evaluator takes it through the descriptor it inherits.
 source "$REPO/tools/cases/scripts/measure_lock.sh"
@@ -70,20 +70,20 @@ host_state() {
   date -u +%FT%TZ
   uname -n
   echo "commit $(git -C "$REPO" rev-parse HEAD) $(git -C "$REPO" status --short | wc -l) modified"
-  sha256sum "$REPO/target/release/evoserve" "$REPO/target/release/evoserve-download" \
-    "$REPO"/target/release/evoserve-?val
+  sha256sum "$REPO/target/release/hlse" "$REPO/target/release/hlse-download" \
+    "$REPO"/target/release/hlse-?val
   echo "GPU $gpu, state $UPDATES_STATE"
   uptime
   free -g
   nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv
   nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv
-  ps -eo pid,etimes,cmd | grep -E 'evoserve|sglang|vllm' | grep -v grep
+  ps -eo pid,etimes,cmd | grep -E 'hlse|sglang|vllm' | grep -v grep
 }
 host_state > "$out/host-start-$point.txt" 2>&1
 
 cd "$REPO"
 timeout --signal=TERM --kill-after=120 "$limit" \
-  target/release/evoserve-?val run --config "$HERE/profiles.toml" "$point" \
+  target/release/hlse-?val run --config "$HERE/profiles.toml" "$point" \
   --output-root "$out" --launch-timeout-s 1800 > "$out/harness-$point.log" 2>&1
 status=$?
 echo "exit status $status" >> "$out/harness-$point.log"
@@ -92,7 +92,7 @@ echo "exit status $status" >> "$out/harness-$point.log"
 # every process whose environment names this point's state directory ends here:
 # SIGTERM, then SIGKILL after a grace period.
 ours() {
-  for pid in $(pgrep -f 'evoserve' 2>/dev/null); do
+  for pid in $(pgrep -f 'hlse' 2>/dev/null); do
     grep -qaF "$UPDATES_STATE" "/proc/$pid/environ" 2>/dev/null && echo "$pid"
   done
 }

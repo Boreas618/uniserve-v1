@@ -67,7 +67,7 @@ CLIPPY_FILES = [".clippy.toml", "clippy.toml"]
 # The head of every plugin crate's generated `clippy.toml`.
 PLUGIN_CLIPPY_HEAD = """\
 # A package runs in its module's instance and reaches the world only
-# through the base: it reads the clock as `evoserve::time::Instant`, opens
+# through the base: it reads the clock as `hlse::time::Instant`, opens
 # no file or socket, and starts no process or thread; and its generic code
 # does not tell its type parameters apart, so it answers a decision lent to
 # it from the candidates' views alone. Clippy reads only the nearest

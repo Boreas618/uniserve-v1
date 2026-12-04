@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use evoserve::request::Media;
+use hlse::request::Media;
 use platform::Stream;
 use tensor::{DType, Tensor};
 

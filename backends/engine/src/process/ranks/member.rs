@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result, bail};
-use evoserve::model::Block;
+use hlse::model::Block;
 use nn::Split;
 use nn::family::{Projection, SequenceSplit};
 use platform::DeviceId;
@@ -263,7 +263,7 @@ impl ModelRunner {
         }))
     }
 
-    /// The blocks the model of this rank's checkpoint declares (`evoserve::model::Model::blocks`),
+    /// The blocks the model of this rank's checkpoint declares (`hlse::model::Model::blocks`),
     /// as the deployment's module or the built-in packages register it.
     ///
     /// # Errors
@@ -343,7 +343,7 @@ impl ModelRunner {
     /// ([`blocks::partitionings`]), over the groups `formed` it holds; empty for a whole model.
     pub(crate) fn partitionings(
         &self,
-        formed: &[(String, evoserve::mesh::Axis, Arc<ops::Group>)],
+        formed: &[(String, hlse::mesh::Axis, Arc<ops::Group>)],
     ) -> std::collections::BTreeMap<String, blocks::Partitioning> {
         match &self.declared {
             Some(declared) => blocks::partitionings(declared, &self.member.blocks, formed),

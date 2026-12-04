@@ -54,7 +54,7 @@ __device__ __forceinline__ void gather_runs_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_gather_runs_u128(
+extern "C" __global__ void __launch_bounds__(256) hlse_gather_runs_u128(
     const uint32_t* __restrict__ index,
     const uint8_t* __restrict__ source,
     uint8_t* __restrict__ target,
@@ -66,7 +66,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_gather_runs_u128(
     gather_runs_impl<uint4>(index, source, target, runs, run_bytes, input, output, matrices);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_gather_runs_u32(
+extern "C" __global__ void __launch_bounds__(256) hlse_gather_runs_u32(
     const uint32_t* __restrict__ index,
     const uint8_t* __restrict__ source,
     uint8_t* __restrict__ target,
@@ -78,7 +78,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_gather_runs_u32(
     gather_runs_impl<uint32_t>(index, source, target, runs, run_bytes, input, output, matrices);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_gather_runs_u8(
+extern "C" __global__ void __launch_bounds__(256) hlse_gather_runs_u8(
     const uint32_t* __restrict__ index,
     const uint8_t* __restrict__ source,
     uint8_t* __restrict__ target,

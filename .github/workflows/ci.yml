@@ -78,7 +78,7 @@ jobs:
 
   # The media component, a GPL-3.0-or-later package of its own: its source release made
   # (`tools/release/media_source.sh`), its package built from that release with Cargo offline and
-  # installed into a fresh environment, and the installed `evoserve-media` run with the FFmpeg and
+  # installed into a fresh environment, and the installed `hlse-media` run with the FFmpeg and
   # libx264 it installed, also from another prefix, and its license metadata read
   # (`tools/release/media_check.sh`). The build compiles FFmpeg and libx264, whose x86-64 kernels
   # nasm assembles.

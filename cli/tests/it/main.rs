@@ -1,4 +1,4 @@
-//! The `evoserve` executable's integration tests: its commands run as the
+//! The `hlse` executable's integration tests: its commands run as the
 //! processes they start.
 
 #![cfg(test)]

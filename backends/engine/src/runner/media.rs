@@ -51,7 +51,7 @@
 //! ## Dealt units
 //!
 //! A block of units deals a request's units over its ranks (`crate::process::ranks::Placement`):
-//! a call that states a unit (`evoserve::model::Forward::unit`, a clip's gather and decode) runs
+//! a call that states a unit (`hlse::model::Forward::unit`, a clip's gather and decode) runs
 //! on the rank its unit is dealt to, and a call of the block that states none (a clip's splice)
 //! on the block's first rank. When the group reaches the first call of a round of units, every
 //! rank of the block computes its first unit of the round then, in plan order, and passes those
@@ -73,9 +73,9 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use evoserve::model::Decoding;
-use evoserve::processor::{Decoded, Muxing};
-use evoserve::request::Media;
+use hlse::model::Decoding;
+use hlse::processor::{Decoded, Muxing};
+use hlse::request::Media;
 use platform::{Event, EventFlags, Stream};
 use proto::MappedMedia;
 use proto::request::ArtifactMedia as _;
@@ -119,7 +119,7 @@ struct Held {
 }
 
 /// What a rank tracks of the request a slot serves: its plan's units, its buffers' flows
-/// between ranks (`evoserve::model::Workspace::writers`) and the calls of its units the rank
+/// between ranks (`hlse::model::Workspace::writers`) and the calls of its units the rank
 /// computed ahead of their turn (module documentation, "Dealt units").
 struct Progress {
     request: RequestId,
@@ -129,7 +129,7 @@ struct Progress {
     /// The functions of the request's plan, by call index, alongside `units`.
     functions: Vec<String>,
     /// The rank's buffers of the request as its model states them, by name.
-    buffers: Vec<evoserve::model::Workspace>,
+    buffers: Vec<hlse::model::Workspace>,
     /// The ranks that computed the call that last wrote each buffer, by buffer.
     written: HashMap<String, Vec<usize>>,
     /// The buffers sent to the ranks that read them since their last write.
@@ -241,11 +241,11 @@ impl Landing {
 
 /// A video unit encoding on a thread of its own: its first frame, its frames, and the thread
 /// that returns its encoded bytes.
-type Unit = (u32, u32, std::thread::JoinHandle<evoserve::Result<Vec<u8>>>);
+type Unit = (u32, u32, std::thread::JoinHandle<hlse::Result<Vec<u8>>>);
 
 /// The soundtrack encoding on a thread of its own: the samples it encodes (`pcm` as read) and
 /// the thread that returns its encoded bytes.
-type Track = (Vec<u8>, std::thread::JoinHandle<evoserve::Result<Vec<u8>>>);
+type Track = (Vec<u8>, std::thread::JoinHandle<hlse::Result<Vec<u8>>>);
 
 /// The video units and the soundtrack of one request encoding beside its calls
 /// ([`MediaRunner::encode_finished`]).
@@ -454,7 +454,7 @@ impl MediaRunner {
             .iter()
             .map(|media| {
                 let plan = Media {
-                    capacity: evoserve::request::Capacity {
+                    capacity: hlse::request::Capacity {
                         text_rows: 0,
                         ..media.capacity
                     },
@@ -619,7 +619,7 @@ impl MediaRunner {
                 row.slot,
                 Progress {
                     request: row.request,
-                    units: plan.iter().map(evoserve::model::Forward::unit).collect(),
+                    units: plan.iter().map(hlse::model::Forward::unit).collect(),
                     functions: plan.iter().map(|call| call.function().to_owned()).collect(),
                     buffers,
                     written: HashMap::new(),
@@ -645,7 +645,7 @@ impl MediaRunner {
 
     /// Moves each buffer the call of `function` of `row`'s request reads to `computing`, the
     /// ranks that compute the call, from the first rank of the call that last wrote it, when
-    /// those ranks did not compute that call too (`evoserve::model::Workspace::writers`): this
+    /// those ranks did not compute that call too (`hlse::model::Workspace::writers`): this
     /// rank sends what it wrote, or receives into its buffer, allocating the request's buffers
     /// first. A buffer moves once after each write. Nothing moves in a group of one rank. Every
     /// rank of the group takes the request's calls in one order, so the ranks meet in these
@@ -1304,17 +1304,17 @@ impl MediaRunner {
                     .into_iter()
                     .map(|(.., unit)| {
                         unit.join().unwrap_or_else(|_| {
-                            Err(evoserve::Error::new("an encoding thread panicked"))
+                            Err(hlse::Error::new("an encoding thread panicked"))
                         })
                     })
-                    .collect::<evoserve::Result<Vec<_>>>()
+                    .collect::<hlse::Result<Vec<_>>>()
                     .map_err(|error| Error::Invalid(format!("muxing the video: {error}")))?;
                 // The soundtrack encoded early holds the samples the buffer holds now, or it is
                 // encoded again from them.
                 let track = match encoding.track {
                     Some((samples, thread)) if samples == pcm => {
                         Some(thread.join().unwrap_or_else(|_| {
-                            Err(evoserve::Error::new("an encoding thread panicked"))
+                            Err(hlse::Error::new("an encoding thread panicked"))
                         }))
                     }
                     _ => None,
@@ -1413,7 +1413,7 @@ impl MediaRunner {
                     let thread = std::thread::Builder::new()
                         .name("media-encode-audio".to_owned())
                         .spawn(move || {
-                            use evoserve::objects::MediaObject as _;
+                            use hlse::objects::MediaObject as _;
                             crate::package::media::HostMedia.encode_audio(&input, sample_rate)
                         })
                         .map_err(|error| {
@@ -1448,7 +1448,7 @@ impl MediaRunner {
             let unit = std::thread::Builder::new()
                 .name("media-encode".to_owned())
                 .spawn(move || {
-                    use evoserve::objects::MediaObject as _;
+                    use hlse::objects::MediaObject as _;
                     crate::package::media::HostMedia
                         .encode_video(&pixels, width, height, count, frame_rate)
                 })
@@ -1494,7 +1494,7 @@ impl MediaRunner {
 ///
 /// A container other than the base's MP4, or media the codec refuses.
 fn mp4(decoded: &Decoded, muxing: &Muxing, rgb: &[u8], pcm: &[u8]) -> Result<Vec<u8>> {
-    use evoserve::objects::MediaObject as _;
+    use hlse::objects::MediaObject as _;
 
     if muxing.content_type != MP4 {
         return Err(Error::Unsupported(format!(
@@ -1503,7 +1503,7 @@ fn mp4(decoded: &Decoded, muxing: &Muxing, rgb: &[u8], pcm: &[u8]) -> Result<Vec
         )));
     }
     let media = crate::package::media::HostMedia;
-    let failed = |error: evoserve::Error| Error::Invalid(format!("muxing the video: {error}"));
+    let failed = |error: hlse::Error| Error::Invalid(format!("muxing the video: {error}"));
 
     // The frames encode as consecutive units of their own, each an H.264 session that starts
     // at a key frame, on threads of their own beside the soundtrack's: an encoder session
@@ -1531,12 +1531,12 @@ fn mp4(decoded: &Decoded, muxing: &Muxing, rgb: &[u8], pcm: &[u8]) -> Result<Vec
             })
             .collect();
         let audio = media.encode_audio(pcm, muxing.sample_rate);
-        let video: evoserve::Result<Vec<Vec<u8>>> = encodes
+        let video: hlse::Result<Vec<Vec<u8>>> = encodes
             .into_iter()
             .map(|encode| {
                 encode
                     .join()
-                    .unwrap_or_else(|_| Err(evoserve::Error::new("an encoding thread panicked")))
+                    .unwrap_or_else(|_| Err(hlse::Error::new("an encoding thread panicked")))
             })
             .collect();
         (video, audio)
@@ -1573,9 +1573,9 @@ fn covers(units: &[Unit], frames: u32) -> bool {
 fn mux_units(
     muxing: &Muxing,
     units: Vec<Vec<u8>>,
-    (pcm, encoded): (&[u8], Option<evoserve::Result<Vec<u8>>>),
+    (pcm, encoded): (&[u8], Option<hlse::Result<Vec<u8>>>),
 ) -> Result<Vec<u8>> {
-    use evoserve::objects::MediaObject as _;
+    use hlse::objects::MediaObject as _;
 
     if muxing.content_type != MP4 {
         return Err(Error::Unsupported(format!(
@@ -1584,7 +1584,7 @@ fn mux_units(
         )));
     }
     let media = crate::package::media::HostMedia;
-    let failed = |error: evoserve::Error| Error::Invalid(format!("muxing the video: {error}"));
+    let failed = |error: hlse::Error| Error::Invalid(format!("muxing the video: {error}"));
     let audio = match encoded {
         Some(encoded) => encoded,
         None => media.encode_audio(pcm, muxing.sample_rate),

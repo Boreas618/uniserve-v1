@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rust-side hazard verification runner for `evoserve-core` (and daemon/engine adapters).
+"""Rust-side hazard verification runner for `hlse-core` (and daemon/engine adapters).
 
 For each model, this runner:
 1. Copies the shipped Rust source files into a temporary directory (never touching
@@ -56,13 +56,13 @@ class HazardSpec:
 
 @dataclasses.dataclass(frozen=True)
 class ModelSpec:
-    """Rust-side hazard verification spec for one `evoserve-core` model."""
+    """Rust-side hazard verification spec for one `hlse-core` model."""
 
     name: str
     # The top-level modules of `core/src/` the model's Rust code exercises; the crate built for
     # it holds these and every module they reach (`copy_core_subset`).
     roots: tuple[str, ...]
-    # Rust safety harness source compiled as an executable linking `evoserve_core`.
+    # Rust safety harness source compiled as an executable linking `hlse_core`.
     harness_rs: str
     hazards: tuple[HazardSpec, ...]
 
@@ -149,7 +149,7 @@ _LIB_USE = re.compile(r"^pub use (\w+)::(.*);$")
 def crate_paths(text: str, crate: str = "crate") -> set[str]:
     """The first segments of every path below `crate` in Rust source `text`, groups included.
 
-    `crate::a::X`, `crate::{b, c::Y}` and, with `crate="evoserve_core"`, the same paths of a
+    `crate::a::X`, `crate::{b, c::Y}` and, with `crate="hlse_core"`, the same paths of a
     program that links the core all name their first segments (`a`, `b`, `c`).
     """
     names = set(re.findall(rf"\b{crate}::(\w+)", text))
@@ -214,11 +214,11 @@ def copy_core_subset(roots: tuple[str, ...], dest_src: Path, *programs: str) -> 
     """Copy into `dest_src` the crate `core/src/` restricted to what a build needs.
 
     The modules are `roots`, the modules each Rust source of `programs` (a harness or a driver
-    linking the crate) names by an `evoserve_core::` path, and every module these reach
+    linking the crate) names by an `hlse_core::` path, and every module these reach
     (`core_modules`); `lib.rs` is the crate's own with the declarations and re-exports of the
     other modules left out.
     """
-    used = {name for program in programs for name in crate_paths(program, "evoserve_core")}
+    used = {name for program in programs for name in crate_paths(program, "hlse_core")}
     modules = core_modules(tuple(roots) + tuple(sorted(used)))
     dest_src.mkdir(parents=True, exist_ok=True)
     for module in modules:
@@ -271,7 +271,7 @@ def compile_core_rlib(
     *,
     verification: bool = False,
 ) -> subprocess.CompletedProcess[str]:
-    """Compile an isolated `evoserve_core` rlib from `src_dir/lib.rs` against Verus deps."""
+    """Compile an isolated `hlse_core` rlib from `src_dir/lib.rs` against Verus deps."""
     deps, vstd_rlib, builtin_rlib, macros_so = deps_tuple
     cmd = [
         _tool_paths.find_rustc(),
@@ -279,7 +279,7 @@ def compile_core_rlib(
         "-C",
         "panic=abort",
         "--crate-type=rlib",
-        "--crate-name=evoserve_core",
+        "--crate-name=hlse_core",
     ]
     if verification:
         # The verification build: a trace states responses the machine did not hand out.
@@ -327,7 +327,7 @@ def compile_core_bin(
         "-L",
         f"dependency={core_rlib.parent}",
         "--extern",
-        f"evoserve_core={core_rlib}",
+        f"hlse_core={core_rlib}",
         str(bin_src),
         "-o",
         str(bin_out),
@@ -352,7 +352,7 @@ def build_and_run_case(
             except Exception as exc:
                 return False, f"FAIL  rust-hazard {label}: mutation setup error: {exc}"
 
-        core_rlib = tmp_path / "libevoserve_core.rlib"
+        core_rlib = tmp_path / "libhlse_core.rlib"
         res_lib = compile_core_rlib(src_dir, core_rlib, deps_tuple, verification=True)
         if res_lib.returncode != 0:
             return (
@@ -807,7 +807,7 @@ def run_model(model: ModelSpec, deps_tuple: tuple[Path, Path, Path, Path], worke
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Run Rust-side hazard checks for evoserve-core models.")
+    ap = argparse.ArgumentParser(description="Run Rust-side hazard checks for hlse-core models.")
     ap.add_argument("model", choices=sorted(MODELS.keys()) + ["all"])
     ap.add_argument("--deps-dir", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=8)

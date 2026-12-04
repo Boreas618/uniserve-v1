@@ -1,7 +1,7 @@
 //! The pages of the contexts a model declares, as the rank lays them out in its device arena.
 //!
 //! The buffer pool places every block of a request's contexts in the arena of its group: a byte
-//! range at a multiple of the block's alignment, which its allocator chose (`evoserve::allocator`).
+//! range at a multiple of the block's alignment, which its allocator chose (`hlse::allocator`).
 //! A block is one range: the pages a kernel reads lie back to back inside it, each at an offset
 //! the layout fixes, so the pool, its allocator and its tables place, move and copy a block of a
 //! context as one page whatever the model's layer count, and a step's growth asks the allocator
@@ -23,8 +23,8 @@
 //! A page's alignment is the largest power of two dividing its bytes, at most [`MAX_ALIGN`]
 //! ([`align_of`]): a table entry is a page's offset divided by it, so the attention kernels read
 //! an appended context's field of every page through one view of the arena whose blocks lie at
-//! that stride (`evoserve::context::Pages::blocks`), and a recurrent kernel reads a state at its
-//! byte offset (`evoserve::context::Field::pages`).
+//! that stride (`hlse::context::Pages::blocks`), and a recurrent kernel reads a state at its
+//! byte offset (`hlse::context::Field::pages`).
 //!
 //! The classes are the contexts the arena holds, in declaration order: every appended context
 //! the model's attention pages and every overwritten context. A context keyed by content and a
@@ -35,11 +35,11 @@
 //! `kv_cache_config.dtype`), and in E4M3 with one F32 scale per page of the field
 //! ([`Part::scaled`]); a field kept once every several positions (an indexer's keys), and
 //! every field of a context that holds the model's own encoding
-//! (`evoserve::context::Context::encoded`, whose kernels address it by its declared widths),
+//! (`hlse::context::Context::encoded`, whose kernels address it by its declared widths),
 //! keep the type the model declared. Every field of an overwritten context keeps its declared
 //! type.
 //!
-//! A field the model splits over the tensor-parallel group (`evoserve::context::Context::shard`)
+//! A field the model splits over the tensor-parallel group (`hlse::context::Context::shard`)
 //! is described by the ranges of the model's axes its bytes hold ([`CacheLayout::arena`]): a
 //! part's rows are its entries times the extents of the entry's dimensions before the split one,
 //! and each row concatenates the field's slices, an entry of a slice being the extents after
@@ -48,7 +48,7 @@
 
 use std::collections::BTreeMap;
 
-use evoserve::context::Shard;
+use hlse::context::Shard;
 use proto::config::ContextKind;
 use storage::protocol::{ArenaClass, ArenaPage, AxisRange, PagePart};
 use tensor::DType;
@@ -58,7 +58,7 @@ use crate::error::{Error, Result};
 use crate::memory::context::{ContextLayout, StateField};
 
 /// The byte alignment of every field's part in a page, and of every page: a multiple of every
-/// element size and of the widest vector access a kernel makes (`evoserve::context::PAGE_ALIGN`).
+/// element size and of the widest vector access a kernel makes (`hlse::context::PAGE_ALIGN`).
 pub const PART_ALIGN: u64 = 256;
 
 /// The largest alignment a page is read at: the device's allocation granularity, beyond which a
@@ -130,7 +130,7 @@ pub(crate) fn cache_dtype(
 /// (`kv_cache_config.dtypes`), else its cache element type (`kv_cache_config.dtype`), else the
 /// model's `activations`' ([`cache_dtype`]).
 ///
-/// A context that holds the model's own encoding (`evoserve::context::Context::encoded`, such as
+/// A context that holds the model's own encoding (`hlse::context::Context::encoded`, such as
 /// DeepSeek-V4.1's compact MXFP8/NVFP4 planes in BF16 containers) keeps its declared types,
 /// which its kernels address its pages by, whatever the deployment states. A deployment that
 /// states another type for its kind states a representation those fields cannot take, so it is
@@ -193,13 +193,13 @@ pub(crate) fn stored_types(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Part {
     /// The field's name as the model declared it, by which a kernel asks for it
-    /// (`evoserve::context::pages`).
+    /// (`hlse::context::pages`).
     pub name: String,
     /// The element type the arena stores the field in.
     pub dtype: DType,
     /// The extents of one entry of the field.
     pub dims: Vec<usize>,
-    /// The positions one entry stands for (`evoserve::context::Context::every`).
+    /// The positions one entry stands for (`hlse::context::Context::every`).
     pub every: u32,
     /// Where the part begins in the page, a multiple of [`PART_ALIGN`].
     pub offset: u64,
@@ -745,10 +745,10 @@ impl CacheLayout {
     /// ranks (`storage::runtime::Class::{tensors, encoding}`): the logical content of its pages,
     /// and their byte layout on every rank with the number of ranks.
     pub fn class_digests(&self, class: usize, ranks: u32) -> ([u8; 32], [u8; 32]) {
-        let mut content = ::storage::key::Digest::new(b"evoserve-page-content-layout");
+        let mut content = ::storage::key::Digest::new(b"hlse-page-content-layout");
         self.content(&mut content, class);
 
-        let mut encoding = ::storage::key::Digest::new(b"evoserve-page-class-encoding");
+        let mut encoding = ::storage::key::Digest::new(b"hlse-page-class-encoding");
         self.content(&mut encoding, class);
         if let Class::Appended(appended) = &self.classes[class] {
             for part in &appended.parts {
@@ -769,7 +769,7 @@ impl CacheLayout {
     pub fn identities(&self, fingerprint: &str) -> Vec<::storage::Key> {
         (0..self.classes.len())
             .map(|class| {
-                let mut identity = ::storage::key::Digest::new(b"evoserve-page-identity");
+                let mut identity = ::storage::key::Digest::new(b"hlse-page-identity");
                 identity.text(fingerprint);
                 let (content, _) = self.class_digests(class, 1);
                 identity.bytes(&content);
@@ -989,7 +989,7 @@ mod tests {
     /// heads. A context of a field the model does not split describes no page.
     #[test]
     fn a_split_field_is_described_by_its_rows_and_ranges_of_the_model_s_axes() {
-        use evoserve::context::Slice;
+        use hlse::context::Slice;
 
         let slice = |extent, start, count| Slice {
             extent,

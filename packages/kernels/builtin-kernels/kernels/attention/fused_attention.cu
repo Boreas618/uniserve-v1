@@ -2,16 +2,16 @@
 //
 // Fused attention pre- and post-processing BF16/FP8 CUDA kernels:
 //
-// 1. `evoserve_rope_kv_stage_bf16` / `evoserve_rope_kv_stage_256_*` / `evoserve_rope_kv_stage_128_*`:
+// 1. `hlse_rope_kv_stage_bf16` / `hlse_rope_kv_stage_256_*` / `hlse_rope_kv_stage_128_*`:
 //    Fuses Q/K per-head RMSNorm + optional RoPE (split-half or adjacent-pair) + paged K/V cache
 //    write (including page initialization flags and unit FP8 scales) + verification query
 //    right-alignment staging into a single PDL launch.
 //
-// 2. `evoserve_gated_scatter_bf16` / `evoserve_gated_scatter_w4_bf16`:
+// 2. `hlse_gated_scatter_bf16` / `hlse_gated_scatter_w4_bf16`:
 //    Fuses verification output left-alignment un-staging (zeroing padding tokens past
 //    `queries[row]`) + sigmoid output gating `attended * sigmoid(gate)` into a single PDL launch.
 //
-// 3. `evoserve_unstage_bf16` / `evoserve_unstage_w4_bf16` / `evoserve_unstage_inplace_bf16`:
+// 3. `hlse_unstage_bf16` / `hlse_unstage_w4_bf16` / `hlse_unstage_inplace_bf16`:
 //    Left-aligns staged verification attention outputs back to token order.
 //
 // PDL contract:
@@ -28,14 +28,14 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-#ifndef EVOSERVE_ROPE_MODE
-#define EVOSERVE_ROPE_MODE -1
+#ifndef HLSE_ROPE_MODE
+#define HLSE_ROPE_MODE -1
 #endif
 
-#ifndef EVOSERVE_CENTRED
-#define EVOSERVE_CENTRED -1
+#ifndef HLSE_CENTRED
+#define HLSE_CENTRED -1
 #endif
 
 namespace {
@@ -154,10 +154,10 @@ __device__ __forceinline__ int32_t fast_div_u31(int32_t n, uint32_t mul, uint32_
 }
 
 __device__ __forceinline__ bool resolve_centred(int32_t centred) {
-#if EVOSERVE_CENTRED == 0
+#if HLSE_CENTRED == 0
     (void)centred;
     return false;
-#elif EVOSERVE_CENTRED == 1
+#elif HLSE_CENTRED == 1
     (void)centred;
     return true;
 #else
@@ -331,8 +331,8 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
     int32_t head_idx,
     int32_t lane) {
     // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(q_weight);
-    EVOSERVE_PDL_CONSTANT(k_weight);
+    HLSE_PDL_CONSTANT(q_weight);
+    HLSE_PDL_CONSTANT(k_weight);
     const int32_t col_base = lane << 3;
     const int32_t pair_lanes = pairs >> 3;
     const bool is_rot = lane < 2 * pair_lanes;
@@ -806,8 +806,8 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
     int32_t head_idx,
     int32_t lane) {
     // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(q_weight);
-    EVOSERVE_PDL_CONSTANT(k_weight);
+    HLSE_PDL_CONSTANT(q_weight);
+    HLSE_PDL_CONSTANT(k_weight);
     const int32_t col_base = lane << 2;
     const bool is_q = head_idx < q_heads;
     const bool is_centred = resolve_centred(centred);
@@ -1142,8 +1142,8 @@ __device__ __forceinline__ void rope_kv_stage_128_v16_warp(
     int32_t lane,
     int32_t half_in_warp) {
     // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(q_weight);
-    EVOSERVE_PDL_CONSTANT(k_weight);
+    HLSE_PDL_CONSTANT(q_weight);
+    HLSE_PDL_CONSTANT(k_weight);
     const int32_t col_base = lane << 3;
     const bool is_q = head_idx < q_heads;
     const bool is_centred = resolve_centred(centred);
@@ -1416,7 +1416,7 @@ __device__ __forceinline__ void rope_kv_write_multi_128_warp(
     int32_t slot_idx,
     int32_t lane) {
     // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(k_weights);
+    HLSE_PDL_CONSTANT(k_weights);
     const int32_t col_base = lane << 2;
     const bool is_centred = resolve_centred(centred);
 
@@ -1566,7 +1566,7 @@ __device__ __forceinline__ void rope_kv_write_multi_128_v16_warp(
     int32_t lane,
     int32_t half_in_warp) {
     // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(k_weights);
+    HLSE_PDL_CONSTANT(k_weights);
     const int32_t col_base = lane << 3;
     const bool is_centred = resolve_centred(centred);
 
@@ -1853,7 +1853,7 @@ __device__ __forceinline__ void gated_scatter_bf16_impl(
 
 // Zero-smem specialized `head_dim == 256` 1-warp variant (for small batches `tokens < 64`).
 // Grid: `(tokens, q_heads + kv_heads, 1)`, Block: `32` threads.
-extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_256_bf16(
+extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_256_bf16(
     const __nv_bfloat16* query,
     const __nv_bfloat16* key,
     const __nv_bfloat16* value,
@@ -1895,7 +1895,7 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_256_bf16
 // Zero-smem specialized `head_dim == 256` 4-warp variant (`tokens % 4 == 0`, `tokens >= 64`):
 // packs 4 consecutive tokens per CTA to unlock 100% SM warp occupancy and cut CTA launches 4x.
 // Grid: `(tokens / 4, q_heads + kv_heads, 1)`, Block: `128` threads.
-extern "C" __global__ void __launch_bounds__(128) evoserve_rope_kv_stage_256_w4_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_rope_kv_stage_256_w4_bf16(
     const __nv_bfloat16* query,
     const __nv_bfloat16* key,
     const __nv_bfloat16* value,
@@ -1937,7 +1937,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_rope_kv_stage_256_w4_
 }
 
 // Grid: `(tokens, q_heads + kv_heads, 1)`, Block: `32` threads (1 warp).
-extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_bf16(
+extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_bf16(
     const __nv_bfloat16* query,
     const __nv_bfloat16* key,
     const __nv_bfloat16* value,
@@ -1967,8 +1967,8 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_bf16(
     int32_t centred,
     float eps) {
     // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(q_weight);
-    EVOSERVE_PDL_CONSTANT(k_weight);
+    HLSE_PDL_CONSTANT(q_weight);
+    HLSE_PDL_CONSTANT(k_weight);
     (void)kv_heads;
     __shared__ float s_norm[512];
 
@@ -2099,7 +2099,7 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_bf16(
 }
 
 // Grid: `(tokens, ceil(width / 256), 1)`, Block: `32` threads (1 warp, 8 elements/lane).
-extern "C" __global__ void __launch_bounds__(32) evoserve_gated_scatter_bf16(
+extern "C" __global__ void __launch_bounds__(32) hlse_gated_scatter_bf16(
     const __nv_bfloat16* attended,
     const __nv_bfloat16* gate,
     const uint32_t* queries,
@@ -2113,9 +2113,9 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_gated_scatter_bf16(
         attended, gate, queries, out, gate_row_stride, width, span, span_mul, span_shift);
 }
 
-// 4-warp (`128`-thread = 1024 columns/CTA) variant of `evoserve_gated_scatter_bf16`.
+// 4-warp (`128`-thread = 1024 columns/CTA) variant of `hlse_gated_scatter_bf16`.
 // Grid: `(tokens, ceil(width / 1024), 1)`, Block: `128` threads.
-extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_gated_scatter_w4_bf16(
     const __nv_bfloat16* attended,
     const __nv_bfloat16* gate,
     const uint32_t* queries,
@@ -2130,7 +2130,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
 }
 
 #define DEFINE_ROPE_KV_128_TRIPLE(SUFFIX, WEIGHT_F32, CACHE_FP8, QUERY_FP8)                        \
-    extern "C" __global__ void __launch_bounds__(32) evoserve_rope_kv_stage_128_##SUFFIX(          \
+    extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_128_##SUFFIX(          \
         const __nv_bfloat16* query,                                                                \
         const __nv_bfloat16* key,                                                                  \
         const __nv_bfloat16* value,                                                                \
@@ -2166,7 +2166,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
         int32_t rope_mode,                                                                         \
         int32_t centred,                                                                           \
         float eps) {                                                                               \
-        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, EVOSERVE_ROPE_MODE, false>(       \
+        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, HLSE_ROPE_MODE, false>(       \
             query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
             value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
             k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
@@ -2176,7 +2176,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
             static_cast<int32_t>(blockIdx.x), static_cast<int32_t>(blockIdx.y),                    \
             static_cast<int32_t>(threadIdx.x));                                                    \
     }                                                                                              \
-    extern "C" __global__ void __launch_bounds__(128) evoserve_rope_kv_stage_128_##SUFFIX##_w4(    \
+    extern "C" __global__ void __launch_bounds__(128) hlse_rope_kv_stage_128_##SUFFIX##_w4(    \
         const __nv_bfloat16* query,                                                                \
         const __nv_bfloat16* key,                                                                  \
         const __nv_bfloat16* value,                                                                \
@@ -2215,7 +2215,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
         const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;                               \
         const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;                               \
         const int32_t slot_idx = (static_cast<int32_t>(blockIdx.x) << 2) + warp;                   \
-        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, EVOSERVE_ROPE_MODE, false>(       \
+        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, HLSE_ROPE_MODE, false>(       \
             query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
             value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
             k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
@@ -2225,7 +2225,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
             slot_idx, static_cast<int32_t>(blockIdx.y), lane);                                     \
     }                                                                                              \
     extern "C" __global__ void __launch_bounds__(128)                                              \
-        evoserve_rope_kv_stage_128_##SUFFIX##_v16_w4(                                              \
+        hlse_rope_kv_stage_128_##SUFFIX##_v16_w4(                                              \
             const __nv_bfloat16* query,                                                            \
             const __nv_bfloat16* key,                                                              \
             const __nv_bfloat16* value,                                                            \
@@ -2265,7 +2265,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_gated_scatter_w4_bf16
         const int32_t lane = static_cast<int32_t>(threadIdx.x) & 15;                               \
         const int32_t half_in_warp = half_id & 1;                                                  \
         const int32_t slot_idx = (static_cast<int32_t>(blockIdx.x) << 3) + half_id;                \
-        rope_kv_stage_128_v16_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, EVOSERVE_ROPE_MODE, false>(   \
+        rope_kv_stage_128_v16_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, HLSE_ROPE_MODE, false>(   \
             query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
             value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
             k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
@@ -2286,7 +2286,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
 
 #define DEFINE_ROPE_KV_128_OWNED_TRIPLE(SUFFIX, WEIGHT_F32, CACHE_FP8, QUERY_FP8)                  \
     extern "C" __global__ void __launch_bounds__(32)                                               \
-        evoserve_rope_kv_stage_128_owned_##SUFFIX(                                                 \
+        hlse_rope_kv_stage_128_owned_##SUFFIX(                                                 \
             const __nv_bfloat16* query,                                                            \
             const __nv_bfloat16* key,                                                              \
             const __nv_bfloat16* value,                                                            \
@@ -2328,7 +2328,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
             const uint32_t* lengths,                                                               \
             int32_t table_rows,                                                                    \
             int64_t table_width) {                                                                 \
-        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, EVOSERVE_ROPE_MODE, true>(        \
+        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, HLSE_ROPE_MODE, true>(        \
             query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
             value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
             k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
@@ -2339,7 +2339,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
             static_cast<int32_t>(threadIdx.x));                                                    \
     }                                                                                              \
     extern "C" __global__ void __launch_bounds__(128)                                              \
-        evoserve_rope_kv_stage_128_owned_##SUFFIX##_w4(                                            \
+        hlse_rope_kv_stage_128_owned_##SUFFIX##_w4(                                            \
             const __nv_bfloat16* query,                                                            \
             const __nv_bfloat16* key,                                                              \
             const __nv_bfloat16* value,                                                            \
@@ -2384,7 +2384,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
         const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;                               \
         const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;                               \
         const int32_t slot_idx = (static_cast<int32_t>(blockIdx.x) << 2) + warp;                   \
-        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, EVOSERVE_ROPE_MODE, true>(        \
+        rope_kv_stage_128_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, HLSE_ROPE_MODE, true>(        \
             query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
             value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
             k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
@@ -2394,7 +2394,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
             slot_idx, static_cast<int32_t>(blockIdx.y), lane);                                     \
     }                                                                                              \
     extern "C" __global__ void __launch_bounds__(128)                                              \
-        evoserve_rope_kv_stage_128_owned_##SUFFIX##_v16_w4(                                        \
+        hlse_rope_kv_stage_128_owned_##SUFFIX##_v16_w4(                                        \
             const __nv_bfloat16* query,                                                            \
             const __nv_bfloat16* key,                                                              \
             const __nv_bfloat16* value,                                                            \
@@ -2440,7 +2440,7 @@ DEFINE_ROPE_KV_128_TRIPLE(bf16w_bf16kv, false, false, false)
         const int32_t lane = static_cast<int32_t>(threadIdx.x) & 15;                               \
         const int32_t half_in_warp = half_id & 1;                                                  \
         const int32_t slot_idx = (static_cast<int32_t>(blockIdx.x) << 3) + half_id;                \
-        rope_kv_stage_128_v16_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, EVOSERVE_ROPE_MODE, true>(    \
+        rope_kv_stage_128_v16_warp<WEIGHT_F32, CACHE_FP8, QUERY_FP8, HLSE_ROPE_MODE, true>(    \
             query, key, value, q_weight, k_weight, cos, sin, queries, slots, staged_q, key_cache,  \
             value_cache, key_written, value_written, key_scale, value_scale, q_token_stride,       \
             k_token_stride, v_token_stride, cache_page_stride, cache_pos_stride,                   \
@@ -2495,7 +2495,7 @@ DEFINE_ROPE_KV_128_OWNED_TRIPLE(bf16w_bf16kv, false, false, false)
 
 #define DEFINE_ROPE_KV_WRITE_MULTI_128_TRIPLE(SUFFIX, WEIGHT_F32, CACHE_FP8)                       \
     extern "C" __global__ void __launch_bounds__(32)                                               \
-        evoserve_rope_kv_write_multi_128_##SUFFIX(                                                 \
+        hlse_rope_kv_write_multi_128_##SUFFIX(                                                 \
             const __nv_bfloat16* kv,                                                               \
             const uint8_t* __restrict__ k_weights,                                                 \
             const float* cos,                                                                      \
@@ -2518,14 +2518,14 @@ DEFINE_ROPE_KV_128_OWNED_TRIPLE(bf16w_bf16kv, false, false, false)
             int32_t centred,                                                                       \
             float eps) {                                                                           \
         SELECT_MULTI_CACHE();                                                                      \
-        rope_kv_write_multi_128_warp<WEIGHT_F32, CACHE_FP8, EVOSERVE_ROPE_MODE>(                   \
+        rope_kv_write_multi_128_warp<WEIGHT_F32, CACHE_FP8, HLSE_ROPE_MODE>(                   \
             kv, k_weights, cos, sin, slice, kv_token_stride, cache_page_stride, cache_pos_stride,  \
             cache_head_stride, num_pages, tokens, kv_heads, layer_idx, kv_h, pairs, page,          \
             page_mul, page_shift, rope_mode, centred, eps, static_cast<int32_t>(blockIdx.x),       \
             static_cast<int32_t>(threadIdx.x));                                                    \
     }                                                                                              \
     extern "C" __global__ void __launch_bounds__(128)                                              \
-        evoserve_rope_kv_write_multi_128_##SUFFIX##_w4(                                            \
+        hlse_rope_kv_write_multi_128_##SUFFIX##_w4(                                            \
             const __nv_bfloat16* kv,                                                               \
             const uint8_t* __restrict__ k_weights,                                                 \
             const float* cos,                                                                      \
@@ -2551,13 +2551,13 @@ DEFINE_ROPE_KV_128_OWNED_TRIPLE(bf16w_bf16kv, false, false, false)
         const int32_t warp = static_cast<int32_t>(threadIdx.x) >> 5;                               \
         const int32_t lane = static_cast<int32_t>(threadIdx.x) & 31;                               \
         const int32_t slot_idx = (static_cast<int32_t>(blockIdx.x) << 2) + warp;                   \
-        rope_kv_write_multi_128_warp<WEIGHT_F32, CACHE_FP8, EVOSERVE_ROPE_MODE>(                   \
+        rope_kv_write_multi_128_warp<WEIGHT_F32, CACHE_FP8, HLSE_ROPE_MODE>(                   \
             kv, k_weights, cos, sin, slice, kv_token_stride, cache_page_stride, cache_pos_stride,  \
             cache_head_stride, num_pages, tokens, kv_heads, layer_idx, kv_h, pairs, page,          \
             page_mul, page_shift, rope_mode, centred, eps, slot_idx, lane);                        \
     }                                                                                              \
     extern "C" __global__ void __launch_bounds__(128)                                              \
-        evoserve_rope_kv_write_multi_128_##SUFFIX##_v16_w4(                                        \
+        hlse_rope_kv_write_multi_128_##SUFFIX##_v16_w4(                                        \
             const __nv_bfloat16* kv,                                                               \
             const uint8_t* __restrict__ k_weights,                                                 \
             const float* cos,                                                                      \
@@ -2584,7 +2584,7 @@ DEFINE_ROPE_KV_128_OWNED_TRIPLE(bf16w_bf16kv, false, false, false)
         const int32_t lane = static_cast<int32_t>(threadIdx.x) & 15;                               \
         const int32_t half_in_warp = half_id & 1;                                                  \
         const int32_t slot_idx = (static_cast<int32_t>(blockIdx.x) << 3) + half_id;                \
-        rope_kv_write_multi_128_v16_warp<WEIGHT_F32, CACHE_FP8, EVOSERVE_ROPE_MODE>(               \
+        rope_kv_write_multi_128_v16_warp<WEIGHT_F32, CACHE_FP8, HLSE_ROPE_MODE>(               \
             kv, k_weights, cos, sin, slice, kv_token_stride, cache_page_stride, cache_pos_stride,  \
             cache_head_stride, num_pages, tokens, kv_heads, layer_idx, kv_h, pairs, page,          \
             page_mul, page_shift, rope_mode, centred, eps, slot_idx, lane, half_in_warp);          \
@@ -2600,7 +2600,7 @@ DEFINE_ROPE_KV_WRITE_MULTI_128_TRIPLE(bf16w_bf16kv, false, false)
 #undef MULTI_CACHE_PARAMS
 
 // Grid: `(tokens, ceil(width / 256), 1)`, Block: `32` threads (1 warp, 8 BF16 elements/lane).
-extern "C" __global__ void __launch_bounds__(32) evoserve_unstage_bf16(
+extern "C" __global__ void __launch_bounds__(32) hlse_unstage_bf16(
     const __nv_bfloat16* attended,
     const uint32_t* queries,
     __nv_bfloat16* __restrict__ out,
@@ -2615,7 +2615,7 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_unstage_bf16(
 }
 
 // Grid: `(tokens, ceil(width / 1024), 1)`, Block: `128` threads (4 warps, 8 BF16 elements/lane).
-extern "C" __global__ void __launch_bounds__(128) evoserve_unstage_w4_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_unstage_w4_bf16(
     const __nv_bfloat16* attended,
     const uint32_t* queries,
     __nv_bfloat16* __restrict__ out,
@@ -2633,7 +2633,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_unstage_w4_bf16(
 // Shifts right-aligned staged attention outputs back to left-aligned token order in place,
 // zeroing slots past `queries[row]`. Full-span rows (`queries[row] >= span`) are already aligned
 // and return immediately without touching `out`, eliminating the intermediate copy and HBM traffic.
-extern "C" __global__ void __launch_bounds__(128) evoserve_unstage_inplace_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_unstage_inplace_bf16(
     __nv_bfloat16* out,
     const uint32_t* queries,
     int64_t row_stride,

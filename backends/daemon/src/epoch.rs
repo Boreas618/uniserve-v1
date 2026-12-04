@@ -63,7 +63,7 @@ struct EpochTable {
 }
 
 /// The epochs a deployment's daemon keeps and the processes it manages on
-/// its node: the state its sampled gauges (`evoserve_epoch_state`) and `process` events
+/// its node: the state its sampled gauges (`hlse_epoch_state`) and `process` events
 /// report and a change is routed by.
 #[derive(Debug)]
 pub struct Epochs {
@@ -76,7 +76,7 @@ pub struct Epochs {
     served: tokio::sync::watch::Sender<u64>,
     /// The thousandths of the new requests of the replicas an update moves that the served
     /// epoch takes, the rest staying on the epoch each replica serves
-    /// (`evoserve_core::updater::WHOLE`: every one).
+    /// (`hlse_core::updater::WHOLE`: every one).
     share: tokio::sync::watch::Sender<u32>,
 }
 
@@ -86,7 +86,7 @@ impl Default for Epochs {
             records: Mutex::default(),
             processes: ProcessTable::default(),
             served: tokio::sync::watch::Sender::new(0),
-            share: tokio::sync::watch::Sender::new(evoserve_core::updater::WHOLE),
+            share: tokio::sync::watch::Sender::new(hlse_core::updater::WHOLE),
         }
     }
 }
@@ -272,7 +272,7 @@ impl Epochs {
         service::lock(&self.processes).clone()
     }
 
-    /// Every epoch's record, ascending by number, whose state `evoserve_epoch_state` samples.
+    /// Every epoch's record, ascending by number, whose state `hlse_epoch_state` samples.
     pub fn statuses(&self) -> Vec<EpochStatus> {
         service::lock(&self.records)
             .records
@@ -427,7 +427,7 @@ mod tests {
             rank: 0,
             pid: Some(42),
             epoch: Some(0),
-            build: "evoserve".to_owned(),
+            build: "hlse".to_owned(),
             generation: 4,
             state: proto::admin::ProcessState::Serving,
             interface: None,
@@ -447,7 +447,7 @@ mod tests {
             rank: 0,
             pid: Some(42),
             epoch: None,
-            build: "evoserve".to_owned(),
+            build: "hlse".to_owned(),
             generation: 1,
             state: proto::admin::ProcessState::Serving,
             interface: None,

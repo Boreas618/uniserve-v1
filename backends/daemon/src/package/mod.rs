@@ -1,10 +1,10 @@
 //! The deployment's package: a Rust crate, the root package of the deployment
 //! (`docs/architecture.md`, "The deployment's module"; `docs/configuration.md`).
 //!
-//! `evoserve serve <address>` names one package, a local directory or a git address. Its
+//! `hlse serve <address>` names one package, a local directory or a git address. Its
 //! `Cargo.toml` states the package's name, which is the deployment's, the packages the
 //! deployment is composed of as ordinary `[dependencies]`, and the option values in
-//! `[package.metadata.evoserve]`, the table Cargo leaves to external tools: the options of
+//! `[package.metadata.hlse]`, the table Cargo leaves to external tools: the options of
 //! vLLM's and SGLang's command lines under the same names. Only the root package's options are
 //! read; an option the table does not state takes its default. Its `main` composes the packages
 //! by calling each one's `register`.
@@ -16,7 +16,7 @@
 //! package the root package depends on, transitively, and the `Cargo.lock` that pins every
 //! other dependency, read by `compile::package::source`, as the built-in packages the deployment
 //! is served with are (`compile::package::builtins`). A package whose dependencies reach the
-//! interface crate `evoserve`, directly or through another package (a probe package whose `main`
+//! interface crate `hlse`, directly or through another package (a probe package whose `main`
 //! calls a reference probe's `register`), has a module: the engines build it from the package's
 //! directory and serve what its `main` registers (`proto::config::Package`).
 
@@ -72,7 +72,7 @@ pub struct Package {
     pub name: String,
     /// Where it was read from.
     pub source: Source,
-    /// The configuration its `[package.metadata.evoserve]` states, every unstated option at its
+    /// The configuration its `[package.metadata.hlse]` states, every unstated option at its
     /// default, with the module the engines build (`Config::package`) set by the base.
     pub config: Config,
     /// The option paths the table states.
@@ -95,7 +95,7 @@ impl Package {
     pub fn read(address: &str) -> anyhow::Result<Self> {
         let cache = service::cache_directory()
             .context("finding the user's cache directory")?
-            .join("evoserve/sources");
+            .join("hlse/sources");
         Self::read_in(&cache, address)
     }
 
@@ -108,7 +108,7 @@ impl Package {
     pub fn read_and_keep(address: &str) -> anyhow::Result<Self> {
         let cache = service::cache_directory()
             .context("finding the user's cache directory")?
-            .join("evoserve/sources");
+            .join("hlse/sources");
         let (package, source_files) = Self::read_in_with_source(&cache, address)?;
         if let Some(module) = &package.config.package {
             service::logging::timed("keep", || {
@@ -364,7 +364,7 @@ pub fn same(left: &Package, right: &Package) -> bool {
 }
 
 /// `package`'s options as TOML: its configuration's non-default options, the table its
-/// manifest's `[package.metadata.evoserve]` holds.
+/// manifest's `[package.metadata.hlse]` holds.
 ///
 /// # Errors
 ///
@@ -556,7 +556,7 @@ pub fn image_digest(path: &Path) -> anyhow::Result<String> {
 }
 
 /// The descriptor of the GNU build ID note in `image`'s bytes: a note whose name is `GNU` and
-/// whose type is `NT_GNU_BUILD_ID` (3), in the little-endian layout of the hosts EvoServe runs on.
+/// whose type is `NT_GNU_BUILD_ID` (3), in the little-endian layout of the hosts HLSE runs on.
 fn build_id(image: &[u8]) -> Option<&[u8]> {
     const NAME: &[u8; 4] = b"GNU\0";
     const TYPE: u32 = 3;
@@ -589,8 +589,8 @@ pub fn own_image() -> &'static str {
     })
 }
 
-/// The version of `evoserve` a revision records: the release and the digest of the executable.
-pub(crate) fn evoserve_version() -> String {
+/// The version of `hlse` a revision records: the release and the digest of the executable.
+pub(crate) fn hlse_version() -> String {
     let digest = own_image();
     format!(
         "{} ({})",
@@ -611,7 +611,7 @@ mod tests {
             directory.join(MANIFEST),
             format!(
                 "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-                 [package.metadata.evoserve]\n{options}\n\n[workspace]\n"
+                 [package.metadata.hlse]\n{options}\n\n[workspace]\n"
             ),
         )
         .unwrap();
@@ -772,7 +772,7 @@ mod tests {
         let manifest = |field: &str| {
             format!(
                 "[package]\nname = \"d\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{field}\n\n\
-                 [package.metadata.evoserve]\nmodel = \"m\"\n\n[workspace]\n"
+                 [package.metadata.hlse]\nmodel = \"m\"\n\n[workspace]\n"
             )
         };
         for (field, source) in [
@@ -851,7 +851,7 @@ mod tests {
     fn reading_a_package_runs_no_program_the_package_names() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/evoserve");
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/hlse");
         let package = |extra: &[(&str, &str)]| {
             let directory = tempfile::tempdir().unwrap();
             let ran = directory.path().join("ran");
@@ -876,7 +876,7 @@ mod tests {
                 directory.path(),
                 "d",
                 &format!(
-                    "model = \"m\"\n[dependencies]\nevoserve = {{ path = \"{}\" }}\n",
+                    "model = \"m\"\n[dependencies]\nhlse = {{ path = \"{}\" }}\n",
                     interface.display()
                 ),
                 &files,
@@ -921,15 +921,15 @@ mod tests {
     #[test]
     fn a_change_of_options_alone_keeps_the_module() {
         let directory = tempfile::tempdir().unwrap();
-        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/evoserve");
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/hlse");
         let write = |chunk: u32, extra: &str| {
             write_package(
                 directory.path(),
                 "d",
                 &format!(
                     "model = \"m\"\n\
-                     [package.metadata.evoserve.scheduler_config]\nchunked_prefill_size = {chunk}\n\
-                     [dependencies]\nevoserve = {{ path = \"{}\" }}\n{extra}",
+                     [package.metadata.hlse.scheduler_config]\nchunked_prefill_size = {chunk}\n\
+                     [dependencies]\nhlse = {{ path = \"{}\" }}\n{extra}",
                     interface.display()
                 ),
                 &[],
@@ -969,14 +969,14 @@ mod tests {
     /// changes its module's digest.
     #[test]
     fn a_package_that_reaches_the_interface_through_another_has_a_module() {
-        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/evoserve");
+        let interface = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../sdk/hlse");
         let probe = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(probe.path().join("src")).unwrap();
         std::fs::write(
             probe.path().join(MANIFEST),
             format!(
                 "[package]\nname = \"probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-                 [dependencies]\nevoserve = {{ path = \"{}\" }}\n",
+                 [dependencies]\nhlse = {{ path = \"{}\" }}\n",
                 interface.display()
             ),
         )
@@ -1035,14 +1035,13 @@ mod tests {
                 PathBuf::from(MANIFEST),
                 format!(
                     "[package]\nname = \"d\"\nversion = \"0.1.0\"\n\n\
-                     [package.metadata.evoserve]\nmodel = \"m\"\n\n[dependencies]\n{dependencies}"
+                     [package.metadata.hlse]\nmodel = \"m\"\n\n[dependencies]\n{dependencies}"
                 )
                 .into_bytes(),
             )])
         };
         let direct =
-            Package::from_files(manifest("evoserve = { path = \"/e\" }\n"), source.clone())
-                .unwrap();
+            Package::from_files(manifest("hlse = { path = \"/e\" }\n"), source.clone()).unwrap();
         assert_eq!(direct.config.package.unwrap().digest, "00");
         let other = Package::from_files(manifest("probe = { path = \"/p\" }\n"), source).unwrap();
         assert_eq!(other.config.package, None);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Native Blackwell/Hopper PDL CUDA kernel for `compact_entries` (`evoserve::progress`).
+// Native Blackwell/Hopper PDL CUDA kernel for `compact_entries` (`hlse::progress`).
 //
 // Moves cache entries of compacted speculative tree paths across up to 32 field views of a step's
 // appended contexts in one launch. Each view states its own `[units, page, entry]` layout and the
@@ -174,5 +174,5 @@ __device__ __forceinline__ void compact_entries_impl(
     compact_entries_impl<WORD_T>(view, rows, cache_into, cache_from, token_count);                 \
   }
 
-DEFINE_COMPACT_ENTRIES(evoserve_compact_entries_u32, uint32_t)
-DEFINE_COMPACT_ENTRIES(evoserve_compact_entries_u8, uint8_t)
+DEFINE_COMPACT_ENTRIES(hlse_compact_entries_u32, uint32_t)
+DEFINE_COMPACT_ENTRIES(hlse_compact_entries_u8, uint8_t)

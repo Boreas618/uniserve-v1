@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `markov_chain`'s module entry (`evoserve_launch`).
+// The call structure of `markov_chain`'s module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`speculative.rs`): the compile base packs the
 // launch's arguments into this structure by the signature the module's `metadata.json` states
@@ -12,9 +12,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_markov_chain_call {
+struct hlse_markov_chain_call {
   /// The Markov head's embedding `[vocab, 256]` BF16, whole on every rank.
   const void* embed;
   /// The `[rows]` U32 tokens each row's chain follows (the anchors).
@@ -51,12 +51,12 @@ struct evoserve_markov_chain_call {
   /// Nonzero when each depth's values round to BF16 (`markov_argmax`'s `rounded`).
   int64_t rounded;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(offsetof(evoserve_markov_chain_call, local) == 56,
-              "the package's packing of evoserve_markov_chain_call");
-static_assert(offsetof(evoserve_markov_chain_call, rounded) == 144,
-              "the package's packing of evoserve_markov_chain_call");
-static_assert(offsetof(evoserve_markov_chain_call, error) == 152,
-              "the package's packing of evoserve_markov_chain_call");
+static_assert(offsetof(hlse_markov_chain_call, local) == 56,
+              "the package's packing of hlse_markov_chain_call");
+static_assert(offsetof(hlse_markov_chain_call, rounded) == 144,
+              "the package's packing of hlse_markov_chain_call");
+static_assert(offsetof(hlse_markov_chain_call, error) == 152,
+              "the package's packing of hlse_markov_chain_call");

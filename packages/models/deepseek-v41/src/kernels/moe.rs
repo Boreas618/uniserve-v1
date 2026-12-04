@@ -1,9 +1,9 @@
 //! Routed FP4 and shared MXFP8 MoE kernels: routing, alignment, packed expert GEMMs, and combine.
 
-use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Constant, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 
 use super::router::ROUTER_RECORD_TOKENS;
 use super::{Param, device_sms, is_sm100, launch, warps};
@@ -11,8 +11,8 @@ use super::{Param, device_sms, is_sm100, launch, warps};
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
 const MOE_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("moe_sm100_build.py", "moe_sm100_build.py"),
-        evoserve::kernel_file!("moe_sm100.cu", "moe_sm100.cu"),
+        hlse::kernel_file!("moe_sm100_build.py", "moe_sm100_build.py"),
+        hlse::kernel_file!("moe_sm100.cu", "moe_sm100.cu"),
     ],
     module: "moe_sm100_build",
 };
@@ -22,8 +22,8 @@ const MOE_SM100: Source = Source::Cuda {
 /// neither.
 const MOE_DN_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("moe_dn_sm100_build.py", "moe_dn_sm100_build.py"),
-        evoserve::kernel_file!("moe_dn_sm100.cu", "moe_dn_sm100.cu"),
+        hlse::kernel_file!("moe_dn_sm100_build.py", "moe_dn_sm100_build.py"),
+        hlse::kernel_file!("moe_dn_sm100.cu", "moe_dn_sm100.cu"),
     ],
     module: "moe_dn_sm100_build",
 };
@@ -34,8 +34,8 @@ const MOE_DN_SM100: Source = Source::Cuda {
 /// updates.
 const MOE_SHARED_UP_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("moe_shared_up_sm100_build.py", "moe_shared_up_sm100_build.py"),
-        evoserve::kernel_file!("moe_shared_up_sm100.cu", "moe_shared_up_sm100.cu"),
+        hlse::kernel_file!("moe_shared_up_sm100_build.py", "moe_shared_up_sm100_build.py"),
+        hlse::kernel_file!("moe_shared_up_sm100.cu", "moe_shared_up_sm100.cu"),
     ],
     module: "moe_shared_up_sm100_build",
 };
@@ -44,13 +44,13 @@ const MOE_SHARED_UP_SM100: Source = Source::Cuda {
 /// pipelined GEMM2 at 96 registers) and its host launcher ([`RoutedExperts`]).
 const ROUTED_MOE: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("routed_moe_build.py", "routed_moe_build.py"),
-        evoserve::kernel_file!("routed_moe_sm100.cu", "routed_moe_sm100.cu"),
-        evoserve::kernel_file!("routed_route.cuh", "routed_route.cuh"),
-        evoserve::kernel_file!("routed_route.cu", "routed_route.cu"),
-        evoserve::kernel_file!("routed_route_wide.cu", "routed_route_wide.cu"),
-        evoserve::kernel_file!("routed_gemm1.cu", "routed_gemm1.cu"),
-        evoserve::kernel_file!("routed_gemm2_pipe.cu", "routed_gemm2_pipe.cu"),
+        hlse::kernel_file!("routed_moe_build.py", "routed_moe_build.py"),
+        hlse::kernel_file!("routed_moe_sm100.cu", "routed_moe_sm100.cu"),
+        hlse::kernel_file!("routed_route.cuh", "routed_route.cuh"),
+        hlse::kernel_file!("routed_route.cu", "routed_route.cu"),
+        hlse::kernel_file!("routed_route_wide.cu", "routed_route_wide.cu"),
+        hlse::kernel_file!("routed_gemm1.cu", "routed_gemm1.cu"),
+        hlse::kernel_file!("routed_gemm2_pipe.cu", "routed_gemm2_pipe.cu"),
     ],
     module: "routed_moe_build",
 };

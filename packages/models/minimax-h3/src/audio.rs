@@ -12,8 +12,8 @@
 //! Every convolution's weight is weight-normalized in the checkpoint; the base reads the
 //! normalized weight. Everything is FP32.
 
-use evoserve::primitives::ProductPrecision;
-use evoserve::primitives::{PcmInterleave, PcmInterleaveArgs};
+use hlse::primitives::ProductPrecision;
+use hlse::primitives::{PcmInterleave, PcmInterleaveArgs};
 use layers::ops::{Activation1d, Activation1dArgs, Window, conv, made};
 use layers::prelude::*;
 use serde::Deserialize;

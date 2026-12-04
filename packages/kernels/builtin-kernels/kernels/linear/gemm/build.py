@@ -11,7 +11,7 @@ caller's scratch of `workspace_bytes` bytes.
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -22,7 +22,7 @@ def compile(request):
     )
     cuda.native(request, [unit], libraries=["cublasLt"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "out": "*u8",
             "input": "*u8",

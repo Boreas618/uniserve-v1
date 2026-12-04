@@ -3,8 +3,8 @@
 //! A token model serves two functions: `forward` computes prompt positions or decodes one token,
 //! and `verify` checks the drafts its drafter proposed after the token a request continues from.
 
-use evoserve::request::{Forward, Request};
-use evoserve::tensor::Tensor;
+use hlse::request::{Forward, Request};
+use hlse::tensor::Tensor;
 
 /// The function that computes prompt positions, or decodes the token a request continues from.
 pub const FORWARD: &str = "forward";

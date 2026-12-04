@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `all_gather_rms_norm`'s module entry (`evoserve_launch`).
+// The call structure of `all_gather_rms_norm`'s module entry (`hlse_launch`).
 //
 // Gathers each rank's `[rows, block]` BF16 column shard over NVSwitch multicast directly into
 // transposed `[rows, ranks * block]` row-major layout and applies RMSNorm in one PDL kernel,
@@ -11,9 +11,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_all_gather_rms_norm_call {
+struct hlse_all_gather_rms_norm_call {
   /// `[rows, block]` BF16: this rank's column shard.
   const void* local_in;
   /// `[ranks * block]` BF16: RMSNorm gain weight.
@@ -41,33 +41,33 @@ struct evoserve_all_gather_rms_norm_call {
   int64_t lamport_region_bytes;
   int64_t lamport_local_bytes;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, local_in) == 0,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    offsetof(hlse_all_gather_rms_norm_call, local_in) == 0,
+    "the package's packing of hlse_all_gather_rms_norm_call");
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, local) == 40,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    offsetof(hlse_all_gather_rms_norm_call, local) == 40,
+    "the package's packing of hlse_all_gather_rms_norm_call");
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, rows) == 80,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    offsetof(hlse_all_gather_rms_norm_call, rows) == 80,
+    "the package's packing of hlse_all_gather_rms_norm_call");
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, eps) == 96,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    offsetof(hlse_all_gather_rms_norm_call, eps) == 96,
+    "the package's packing of hlse_all_gather_rms_norm_call");
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, centred) == 104,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    offsetof(hlse_all_gather_rms_norm_call, centred) == 104,
+    "the package's packing of hlse_all_gather_rms_norm_call");
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, lamport_unicast) == 112,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    offsetof(hlse_all_gather_rms_norm_call, lamport_unicast) == 112,
+    "the package's packing of hlse_all_gather_rms_norm_call");
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, lamport_local_bytes) == 144,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    offsetof(hlse_all_gather_rms_norm_call, lamport_local_bytes) == 144,
+    "the package's packing of hlse_all_gather_rms_norm_call");
 static_assert(
-    offsetof(evoserve_all_gather_rms_norm_call, error) == 152,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    offsetof(hlse_all_gather_rms_norm_call, error) == 152,
+    "the package's packing of hlse_all_gather_rms_norm_call");
 static_assert(
-    sizeof(evoserve_all_gather_rms_norm_call) == 664,
-    "the package's packing of evoserve_all_gather_rms_norm_call");
+    sizeof(hlse_all_gather_rms_norm_call) == 664,
+    "the package's packing of hlse_all_gather_rms_norm_call");

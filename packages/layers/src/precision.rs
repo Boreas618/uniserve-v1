@@ -14,7 +14,7 @@
 //! pub dtype: DType,
 //! ```
 
-use evoserve::tensor::DType;
+use hlse::tensor::DType;
 use serde::{Deserialize, Deserializer};
 
 /// The element type of a checkpoint that states none: BF16.
@@ -41,7 +41,7 @@ pub fn dtype<'de, D: Deserializer<'de>>(deserializer: D) -> Result<DType, D::Err
 
 #[cfg(test)]
 mod tests {
-    use evoserve::tensor::DType;
+    use hlse::tensor::DType;
     use serde::Deserialize;
 
     /// A config with only the compute type, read as a model's typed config reads it.

@@ -37,7 +37,7 @@ use std::sync::Arc;
 
 use ::storage::protocol::{Role, StorageRecord, VERSIONS};
 use ::storage::runtime;
-use evoserve_core::device_storage::{DeviceStorage, Image as LedgerImage};
+use hlse_core::device_storage::{DeviceStorage, Image as LedgerImage};
 use serde::{Deserialize, Serialize};
 use service::host::SocketLock;
 use service::{Connection, SocketHandoff};
@@ -1412,18 +1412,18 @@ mod tests {
             location: u32,
             size: u64,
             owner: u32,
-            state: evoserve_core::device_storage::StorageState,
+            state: hlse_core::device_storage::StorageState,
             origin: Option<u32>,
         }
         let encoded = ::storage::protocol::encode(&UnderivedStorageImage {
             location: 1,
             size: 4096,
             owner: 0,
-            state: evoserve_core::device_storage::StorageState::Retained,
+            state: hlse_core::device_storage::StorageState::Retained,
             origin: None,
         })
         .unwrap();
-        let decoded: evoserve_core::device_storage::StorageImage =
+        let decoded: hlse_core::device_storage::StorageImage =
             ::storage::protocol::decode(&encoded).unwrap();
         assert_eq!(decoded.location, 1);
         assert_eq!(decoded.size, 4096);

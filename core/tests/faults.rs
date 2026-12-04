@@ -10,29 +10,27 @@
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 
-use evoserve_core::connections::{Connections, Input as ConnInput, Output as ConnOutput, recorded};
-use evoserve_core::contexts::{
-    ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput,
-};
-use evoserve_core::decision::{Candidates, Pick};
-use evoserve_core::device_storage::{
+use hlse_core::connections::{Connections, Input as ConnInput, Output as ConnOutput, recorded};
+use hlse_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
+use hlse_core::decision::{Candidates, Pick};
+use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, GetMode, Input as DsInput, Output as DsOutput, ProcIdentity,
     Put, Refusal, TensorAccess,
 };
-use evoserve_core::fault::{GroupId, RequestId};
-use evoserve_core::handles::{Access, Extent, Handles};
-use evoserve_core::ledger::Term;
-use evoserve_core::registry::{Binding, Registry};
-use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
-use evoserve_core::scheduler::{
+use hlse_core::fault::{GroupId, RequestId};
+use hlse_core::handles::{Access, Extent, Handles};
+use hlse_core::ledger::Term;
+use hlse_core::registry::{Binding, Registry};
+use hlse_core::requests::{Input as ReqInput, Requests, Stop};
+use hlse_core::scheduler::{
     Budget, Executor, ExecutorInput, ExecutorOutput, Input as SchedInput, Output as SchedOutput,
     Scheduler,
 };
-use evoserve_core::serving::{
+use hlse_core::serving::{
     Arrival, End, Event, Input as ServInput, Launch as ServLaunch, Output as ServOutput,
     RowOutcome, Serving,
 };
-use evoserve_core::{Fault, Key, Machine};
+use hlse_core::{Fault, Key, Machine};
 
 /// An answer of a scheduler's step decision.
 type Answer<'s> = Vec<(Pick<'s, GroupId>, Vec<(Pick<'s, RequestId>, NonZeroU32)>)>;
@@ -562,7 +560,7 @@ fn serving(stall: u32) -> Serving {
 fn serve(s: &mut Serving, input: ServInput) -> Vec<ServOutput> {
     s.take(input);
     s.check().unwrap();
-    evoserve_core::machine::drain(s)
+    hlse_core::machine::drain(s)
 }
 
 fn arrival(request: RequestId, prompt: &[u32]) -> ServInput {
@@ -603,7 +601,7 @@ fn answered(s: &mut Serving, outputs: Vec<ServOutput>, positions: u32) -> Vec<Se
 fn decided(s: &mut Serving, plan: &[(RequestId, u32)]) -> Vec<ServOutput> {
     s.dispatch(|requests, groups| named(requests, groups, &[(0, plan)]));
     s.check().unwrap();
-    evoserve_core::machine::drain(s)
+    hlse_core::machine::drain(s)
 }
 
 /// Places every reservation of `outputs` and returns the launches that gives.
@@ -633,7 +631,7 @@ fn serving_refuses_what_it_did_not_ask_for() {
     // The question is answered once; the request is cancelled; an answer to a question about a
     // request that ended is refused and changes nothing.
     s.take(arrival(2, &[4, 5, 6]));
-    let out = evoserve_core::machine::drain(&mut s);
+    let out = hlse_core::machine::drain(&mut s);
     let _ = answered(&mut s, out, 3);
     serve(&mut s, ServInput::Cancelled { request: 1 });
     let before = s.refusals();

@@ -13,7 +13,7 @@
 //!   link, so a link swapped in after the check is refused too. Only a non-empty regular file is
 //!   read.
 //! - `http(s)://` is fetched unless `media_config.allow_remote` is off, by the
-//!   `evoserve-download` helper ([`download::Client::fetch_media`]), which enforces the
+//!   `hlse-download` helper ([`download::Client::fetch_media`]), which enforces the
 //!   destination, redirect, time and size rules of the policy on every hop; the daemon links no
 //!   HTTP client. A request's fetches run in turn on one helper of its own, and every fetch holds
 //!   one of `media_config.max_concurrent_fetches` slots across the deployment while it runs.
@@ -36,7 +36,7 @@ use proto::request::ArtifactMedia as _;
 use service::download::{self, MediaFetch};
 use tokio::sync::Semaphore;
 
-/// What starts the `evoserve-download` helper a request's `http(s)` fetches run on.
+/// What starts the `hlse-download` helper a request's `http(s)` fetches run on.
 pub type Helper = Arc<dyn Fn() -> std::io::Result<download::Client> + Send + Sync>;
 
 /// The refusal of one URL of a request: its position among the URLs asked, and why.
@@ -69,7 +69,7 @@ impl std::fmt::Debug for Connector {
 }
 
 impl Connector {
-    /// The connector of `config`, whose `http(s)` fetches run on the `evoserve-download` helper
+    /// The connector of `config`, whose `http(s)` fetches run on the `hlse-download` helper
     /// beside the daemon's executable.
     ///
     /// # Errors
@@ -208,14 +208,14 @@ impl Connector {
     }
 }
 
-/// Starts the `evoserve-download` helper beside the daemon's executable (or on `PATH`), which
+/// Starts the `hlse-download` helper beside the daemon's executable (or on `PATH`), which
 /// inherits the daemon's environment.
 fn spawn_helper() -> std::io::Result<download::Client> {
     let executable = std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("evoserve-download")))
+        .and_then(|exe| exe.parent().map(|dir| dir.join("hlse-download")))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("evoserve-download"));
+        .unwrap_or_else(|| PathBuf::from("hlse-download"));
     download::Client::spawn(std::process::Command::new(executable))
 }
 
@@ -381,7 +381,7 @@ mod tests {
         }
     }
 
-    /// Helpers that serve the fetch service `evoserve-download` runs (`::download::Service`) on a
+    /// Helpers that serve the fetch service `hlse-download` runs (`::download::Service`) on a
     /// thread of this test over a socketpair; a `sleep` stands for the process each supervises.
     fn in_process() -> Helper {
         Arc::new(|| {

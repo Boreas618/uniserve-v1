@@ -8,7 +8,7 @@ description = "A deployment whose schedule is the package `speculation`, which t
 
 [dependencies]
 speculation = { path = "../../../packages/schedules/speculation" }
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

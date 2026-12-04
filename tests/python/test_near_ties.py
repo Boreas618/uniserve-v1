@@ -1,5 +1,5 @@
 """A greedy response held to a set of reference responses of its prompt
-(:func:`evoserve_testing.chat.assert_close_to_any`): vLLM's near-tie rule
+(:func:`hlse_testing.chat.assert_close_to_any`): vLLM's near-tie rule
 against the serving's own batch variance rather than a single response.
 """  # noqa: D205
 
@@ -8,7 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from evoserve_testing import chat, packages
+from hlse_testing import chat, packages
 
 pytestmark = pytest.mark.unit
 
@@ -79,11 +79,11 @@ def test_ranked_prompt_tokens_picks_likeliest_per_scored_position() -> None:
     ]
 
 
-def test_path_dependencies_resolves_evoserve_and_workspace_packages() -> None:
+def test_path_dependencies_resolves_hlse_and_workspace_packages() -> None:
     repo = Path(__file__).resolve().parents[2]
     deps = packages.path_dependencies(repo, "layers", "qwen3", "openai")
     assert deps == {
-        "evoserve": {"path": str(repo / "sdk" / "evoserve")},
+        "hlse": {"path": str(repo / "sdk" / "hlse")},
         "layers": {"path": str(repo / "packages" / "layers")},
         "qwen3": {"path": str(repo / "packages" / "models" / "qwen3")},
         "openai": {"path": str(repo / "packages" / "protocols" / "openai")},

@@ -1,10 +1,10 @@
-//! Host-side `"evoserve"` Wasm import callbacks and shared linker setup.
+//! Host-side `"hlse"` Wasm import callbacks and shared linker setup.
 
 use std::sync::{Arc, OnceLock};
 use std::time::Instant as Clock;
 
-use evoserve::abi::{self, ARG_ENTRY, ArgKind, Argument};
-use evoserve_core::{Access, Fault, Handle};
+use hlse::abi::{self, ARG_ENTRY, ArgKind, Argument};
+use hlse_core::{Access, Fault, Handle};
 use wasmtime::{Caller, Linker, Memory, TypedFunc};
 
 use super::store::{
@@ -17,7 +17,7 @@ use crate::{Error, Result};
 /// The name of the base's function a rewritten function calls at its entry and exit.
 pub const PROBE: &str = "probe";
 
-/// Process-wide pre-linked `evoserve` boundary import linker shared across instantiations.
+/// Process-wide pre-linked `hlse` boundary import linker shared across instantiations.
 pub(crate) fn shared_linker() -> Result<&'static Linker<StoreState>> {
     static LINKER: OnceLock<std::result::Result<Linker<StoreState>, String>> = OnceLock::new();
     let linker = LINKER.get_or_init(|| {
@@ -47,8 +47,8 @@ fn active_memory(caller: &mut Caller<'_, StoreState>) -> wasmtime::Result<Memory
 
 /// Allocates and copies `bytes` into the calling module's linear memory, returning packed `(ptr, len)`.
 ///
-/// Empty slices return `0` (`pack(0, 0)`) directly without calling `evoserve_alloc`: the guest's
-/// `abi::guest::take(0)` returns an empty `Vec` without calling `evoserve_free`.
+/// Empty slices return `0` (`pack(0, 0)`) directly without calling `hlse_alloc`: the guest's
+/// `abi::guest::take(0)` returns an empty `Vec` without calling `hlse_free`.
 fn give(caller: &mut Caller<'_, StoreState>, bytes: &[u8]) -> wasmtime::Result<u64> {
     if bytes.is_empty() {
         return Ok(0);
@@ -77,10 +77,10 @@ fn give(caller: &mut Caller<'_, StoreState>, bytes: &[u8]) -> wasmtime::Result<u
 }
 
 /// Encodes a unit (`[]` / `[0]`) or short (`1..=7`-byte) base-object reply directly inside the
-/// `i64` return register of `evoserve::object`, bypassing `evoserve_alloc` + `memory.write` +
-/// `evoserve_free`.
+/// `i64` return register of `hlse::object`, bypassing `hlse_alloc` + `memory.write` +
+/// `hlse_free`.
 ///
-/// Encoding layout (matches `evoserve::base::decode_inline_object_reply`):
+/// Encoding layout (matches `hlse::base::decode_inline_object_reply`):
 /// - `0`: `Ok(())` (`[0u8]` envelope)
 /// - top byte `0x81..=0x87`: `len = tag & 0x07` raw reply bytes stored little-endian in bits `0..56`
 /// - `-1` (`0xFF..FF`): reserved for `abi::FAILED`
@@ -99,7 +99,7 @@ pub(super) fn encode_inline_object_reply(reply: &[u8]) -> Option<i64> {
     None
 }
 
-/// Records an application error for `evoserve::error` and returns [`abi::FAILED`].
+/// Records an application error for `hlse::error` and returns [`abi::FAILED`].
 fn failed(caller: &mut Caller<'_, StoreState>, error: String) -> i32 {
     caller.data_mut().error = error;
     abi::FAILED
@@ -112,7 +112,7 @@ fn fault_trap(caller: &mut Caller<'_, StoreState>, fault: Fault) -> wasmtime::Er
     wasmtime::Error::msg(message)
 }
 
-/// The kind and the 128-bit value of one [`ARG_ENTRY`]-byte entry (`evoserve::abi::ArgEntry`).
+/// The kind and the 128-bit value of one [`ARG_ENTRY`]-byte entry (`hlse::abi::ArgEntry`).
 fn entry_of(entry: &[u8; ARG_ENTRY]) -> (u32, u128) {
     let mut kind = [0; 4];
     kind.copy_from_slice(&entry[..4]);
@@ -122,11 +122,11 @@ fn entry_of(entry: &[u8; ARG_ENTRY]) -> (u32, u128) {
 }
 
 /// Validates raw [`ARG_ENTRY`] argument kinds and checks every referenced handle in the calling
-/// instance's `evoserve_core::Handles` table directly from linear memory without allocating
+/// instance's `hlse_core::Handles` table directly from linear memory without allocating
 /// `Vec<Argument>`: tensors read or written together, and objects lent to read.
 fn check_raw_operator_arguments(
     data: &[u8],
-    handles: &evoserve_core::Handles<crate::objects::ObjectEntry>,
+    handles: &hlse_core::Handles<crate::objects::ObjectEntry>,
     pointer: u32,
     count: u32,
 ) -> wasmtime::Result<std::result::Result<(), Fault>> {
@@ -224,7 +224,7 @@ fn decode_arguments(
 
 /// Invokes a registered wasm kernel in the SAME instance via method 0 (`launch(typed)`).
 ///
-/// Uses the guest's `evoserve_launch` fast-path export when present so intra-instance dispatch
+/// Uses the guest's `hlse_launch` fast-path export when present so intra-instance dispatch
 /// completes in 1 boundary crossing (zero host `alloc`/`memory.write`/`free` crossings on
 /// `Ok(())`), falling back to stack-encoded `alloc` + `invoke` + `free` for older modules.
 fn launch_same_instance(
@@ -545,10 +545,10 @@ fn compared_module(
     Ok(operators.rerun(handles, key, &written, (candidate, reference)))
 }
 
-/// Inline stack buffer size for zero-allocation kernel key reads on the hot `evoserve::call` path.
+/// Inline stack buffer size for zero-allocation kernel key reads on the hot `hlse::call` path.
 const INLINE_KEY_BYTES: usize = 128;
 
-/// Links the base's imports of the `evoserve` module (`register`, `object`, `startup`, `call`,
+/// Links the base's imports of the `hlse` module (`register`, `object`, `startup`, `call`,
 /// `invoke_mounted`, `error`, `panic`, `probe`), each a host function below, onto `linker`.
 pub(crate) fn link(linker: &mut Linker<StoreState>) -> wasmtime::Result<()> {
     const M: &str = abi::IMPORTS;
@@ -604,7 +604,7 @@ fn register(
 }
 
 /// The refusal of a registration of the kernel at `key` that would compute one of the base's own
-/// accounts ([`evoserve::kernel::RESERVED`]), or `None` for a registration the table takes.
+/// accounts ([`hlse::kernel::RESERVED`]), or `None` for a registration the table takes.
 ///
 /// The base lends those kernels every request slot's progress and the whole arena writable and
 /// checks nothing they compute, so their code is the base's own: the module at the bottom of the
@@ -617,7 +617,7 @@ fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> 
     if interface != KERNEL {
         return None;
     }
-    let operator = evoserve::kernel::reserved(key)?;
+    let operator = hlse::kernel::reserved(key)?;
     let refusal = |by: &str| {
         Fault::Trapped(format!(
             "{by} registers a kernel at `{key}`, a path of `{operator}`, whose kernel computes \
@@ -626,9 +626,10 @@ fn reservation(state: &StoreState, interface: &str, key: &str) -> Option<Fault> 
     };
     let over_builtins =
         state.active_origin == Origin::Deployment && state.builtins_exports.is_some();
-    let again = state.registered.iter().any(|(held, path, _)| {
-        held == KERNEL && evoserve::kernel::reserved(path) == Some(operator)
-    });
+    let again = state
+        .registered
+        .iter()
+        .any(|(held, path, _)| held == KERNEL && hlse::kernel::reserved(path) == Some(operator));
     match (over_builtins, again) {
         (true, _) => Some(refusal("the deployment's module")),
         (false, true) => Some(refusal("a second package of the module")),

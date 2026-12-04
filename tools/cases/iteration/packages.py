@@ -3,7 +3,7 @@
 The protocol is artifacts/cases/iteration/protocol.md.
 
 `python3 packages.py [tree]` writes under `packages/`:
-- `evoserve-qwen36/`: the reference deployment repository
+- `hlse-qwen36/`: the reference deployment repository
   composed across all four editable interfaces (`qwen36`, the target and its
   MTP drafter and verification, for Model, `speculation` for Schedule,
   `graph-runner` for Runner, `accept` and `f16-weights` for Kernel) plus the
@@ -22,11 +22,11 @@ The protocol is artifacts/cases/iteration/protocol.md.
     verification stand every draft token without comparing it with the
     target's choice.
 
-Path dependencies into the base tree (`sdk/evoserve`, `packages/layers`,
+Path dependencies into the base tree (`sdk/hlse`, `packages/layers`,
 `packages/probes/latency`, `packages/controllers/agreement`,
 `packages/controllers/trial`, `packages/models/qwen3-vl`) are
 written as absolute paths into `<tree>` (default: the repository root
-containing this script) so `serve.sh` can copy `evoserve-qwen36/` into a fresh
+containing this script) so `serve.sh` can copy `hlse-qwen36/` into a fresh
 git checkout per run without breaking dependencies.
 """
 
@@ -122,8 +122,8 @@ def copy_package(src_dir: Path, dst_dir: Path, tree: Path) -> None:
 
 
 def write_deployment(tree: Path) -> Path:
-    """Writes packages/evoserve-qwen36/ with editable 4-interface packages."""
-    root = PACKAGES / "evoserve-qwen36"
+    """Writes packages/hlse-qwen36/ with editable 4-interface packages."""
+    root = PACKAGES / "hlse-qwen36"
     if root.exists():
         shutil.rmtree(root)
     (root / "src").mkdir(parents=True)
@@ -158,13 +158,13 @@ def write_deployment(tree: Path) -> Path:
             "# Qwen3.6-35B-A3B BF16 with MTP speculative decoding on 1 GB200,",
             "# editable Model, Schedule, Runner, Kernel packages plus probes.",
             "[package]",
-            'name = "evoserve-qwen36"',
+            'name = "hlse-qwen36"',
             'version = "0.1.0"',
             'edition = "2024"',
             "publish = false",
             "",
             "[dependencies]",
-            f'evoserve = {{ path = "{tree}/sdk/evoserve" }}',
+            f'hlse = {{ path = "{tree}/sdk/hlse" }}',
             'qwen36 = { path = "qwen36" }',
             'speculation = { path = "speculation" }',
             'graph-runner = { path = "graph-runner" }',
@@ -174,7 +174,7 @@ def write_deployment(tree: Path) -> Path:
             f'agreement = {{ path = "{tree}/packages/controllers/agreement" }}',
             f'trial = {{ path = "{tree}/packages/controllers/trial" }}',
             "",
-            "[package.metadata.evoserve]",
+            "[package.metadata.hlse]",
             f'model_dir = "{MODELS_DIR / "Qwen3.6-35B-A3B"}"',
             'served_model_name = "Qwen3.6-35B-A3B"',
             "max_model_len = 65536",
@@ -185,22 +185,22 @@ def write_deployment(tree: Path) -> Path:
             "cuda_graph_config = { prefill_token_sizes = [512, 2048], "
             "decode_batch_sizes = [1, 2, 4, 8, 16, 32] }",
             "",
-            "[package.metadata.evoserve.admin_config]",
+            "[package.metadata.hlse.admin_config]",
             'host = "127.0.0.1"',
             "port = 18791",
             "",
-            "[package.metadata.evoserve.update_config]",
+            "[package.metadata.hlse.update_config]",
             'trial = "90s"',
             "",
-            "[package.metadata.evoserve.storage_config]",
+            "[package.metadata.hlse.storage_config]",
             f'buffer_pool_trace = "{env.cases_state()}/iteration/trace"',
             "",
-            "[[package.metadata.evoserve.worker_groups]]",
+            "[[package.metadata.hlse.worker_groups]]",
             'id = "model"',
             'ranks = ["cuda:0"]',
             "queue_depth = 2",
             "",
-            "[package.metadata.evoserve.worker_groups.blocks.model]",
+            "[package.metadata.hlse.worker_groups.blocks.model]",
             "",
             "[workspace]",
             "",
@@ -210,7 +210,7 @@ def write_deployment(tree: Path) -> Path:
 
     main_rs = "\n".join(
         [
-            "//! Case 1 deployment `evoserve-qwen36`: Qwen3.6-35B-A3B with MTP",
+            "//! Case 1 deployment `hlse-qwen36`: Qwen3.6-35B-A3B with MTP",
             "//! speculative decoding across all four interfaces plus probes.",
             "",
             "fn main() {",
@@ -236,7 +236,7 @@ def write_deployment(tree: Path) -> Path:
 
     readme = "\n".join(
         [
-            "# evoserve-qwen36",
+            "# hlse-qwen36",
             "",
             "Deployment repository for Qwen3.6-35B-A3B (BF16) with MTP",
             "speculative decoding on one GB200.",
@@ -254,8 +254,8 @@ def write_deployment(tree: Path) -> Path:
             "",
             "## Commands",
             "",
-            "- Read serving metrics: `evoserve stats .`",
-            "- Apply an edit live: `evoserve serve .`",
+            "- Read serving metrics: `hlse stats .`",
+            "- Apply an edit live: `hlse serve .`",
             "",
         ]
     )
@@ -389,12 +389,12 @@ def write_variants(tree: Path) -> None:
                 "//! verification's, which it executes, so the drafter that",
                 "//! runs inside a verification executes on every live step.",
                 "",
-                "use evoserve::Result;",
-                "use evoserve::model::Batch;",
-                "use evoserve::register;",
-                "use evoserve::runner::{GraphRunner, Runner, options, "
+                "use hlse::Result;",
+                "use hlse::model::Batch;",
+                "use hlse::register;",
+                "use hlse::runner::{GraphRunner, Runner, options, "
                 "plan_buckets};",
-                "use evoserve::schedule::{Bucket, Budget};",
+                "use hlse::schedule::{Bucket, Budget};",
                 "",
                 "#[derive(Default)]",
                 "struct VerifyEager {",

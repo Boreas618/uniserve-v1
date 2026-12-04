@@ -11,7 +11,7 @@
 //! resolution and read nothing remote, shared by the leader's start and update paths,
 //! independent of live replicas. The daemon itself links no Hugging Face Hub
 //! client, HTTP client, tokenizer, or model processor: checkpoint resolution
-//! and downloads run in the `evoserve-download` helper process, spoken to through
+//! and downloads run in the `hlse-download` helper process, spoken to through
 //! [`service::download`], and model request/output processing runs in engine-hosted packages
 //! (`packages/processors`).
 //!
@@ -60,7 +60,7 @@ impl Resolved {
     }
 }
 
-/// Starts the `evoserve-download` helper beside the daemon's executable (or on `PATH`), which
+/// Starts the `hlse-download` helper beside the daemon's executable (or on `PATH`), which
 /// inherits the daemon's environment and so its Hub settings.
 fn spawn_download() -> anyhow::Result<download::Client> {
     let executable = download_executable();
@@ -92,12 +92,12 @@ fn resolve_through_helper(
 fn download_executable() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join("evoserve-download")))
+        .and_then(|exe| exe.parent().map(|dir| dir.join("hlse-download")))
         .filter(|path| path.is_file())
-        .unwrap_or_else(|| PathBuf::from("evoserve-download"))
+        .unwrap_or_else(|| PathBuf::from("hlse-download"))
 }
 
-/// Returns whether `locator` names a checkpoint source handled by `evoserve-download` (an explicit
+/// Returns whether `locator` names a checkpoint source handled by `hlse-download` (an explicit
 /// URI such as `hf://...`, `s3://...`, `oss://...`, `file://...`, or a repository identifier
 /// containing `/` that is not a bare local filesystem path).
 fn is_checkpoint_locator(locator: &str) -> bool {
@@ -272,7 +272,7 @@ fn pipeline_base(directory: &Path) -> anyhow::Result<Option<String>> {
     }
 }
 
-/// Resolves every checkpoint `config` names through one `evoserve-download` child (`download`,
+/// Resolves every checkpoint `config` names through one `hlse-download` child (`download`,
 /// or one this starts once a checkpoint needs it), fetching what the cache lacks: each through
 /// its lock in `locks` when the revision being started recorded one, and otherwise through the
 /// reference the configuration states. `cancel` ends the resolution early.
@@ -389,7 +389,7 @@ pub(crate) async fn resolve_checkpoints(
     resolve_within(config, locks, deadline, None).await
 }
 
-/// [`resolve_checkpoints`] through `download`, the `evoserve-download` child when one runs already.
+/// [`resolve_checkpoints`] through `download`, the `hlse-download` child when one runs already.
 async fn resolve_within(
     config: &Config,
     locks: &Locks,
@@ -447,7 +447,7 @@ pub(crate) fn prepare_engine(
     crate::config::refuse_foreign_options(stated, kind, label)?;
 
     // A video deployment's outputs are encoded and muxed, and its audio and video inputs probed
-    // and decoded, by the media component, which is installed apart from EvoServe
+    // and decoded, by the media component, which is installed apart from HLSE
     // (`service::program::MEDIA`): a deployment this host could not serve is refused at its start
     // or update, naming how to install the component, rather than started to fail every request.
     // A chat deployment needs no media component: it carries no audio or video, and its image
@@ -705,13 +705,13 @@ mod tests {
         lost(report(5, 50));
         tick(2);
         lost(Stats::Ended);
-        let running = "evoserve_scheduler_running_requests";
-        let admitted = "evoserve_scheduler_admitted_requests_total";
+        let running = "hlse_scheduler_running_requests";
+        let admitted = "hlse_scheduler_admitted_requests_total";
         assert_eq!(exposed(&recorder, running), [("0".to_owned(), 3.0)]);
         assert_eq!(exposed(&recorder, admitted), [("0".to_owned(), 2.0)]);
         // Replica 0's device tier and its empty host tier.
         assert_eq!(
-            exposed(&recorder, "evoserve_kv_cache_used_pages"),
+            exposed(&recorder, "hlse_kv_cache_used_pages"),
             [("0".to_owned(), 0.0), ("0".to_owned(), 30.0)]
         );
 
@@ -752,7 +752,7 @@ mod tests {
         }
     }
 
-    /// A download client over the resolution service `evoserve-download` runs
+    /// A download client over the resolution service `hlse-download` runs
     /// (`::download::Service`), served on a thread of this test over a socketpair and reading the
     /// Hugging Face cache `hub` alone, offline; a `sleep` stands for the child process the client
     /// supervises.
@@ -1084,12 +1084,12 @@ mod tests {
         assert!(format!("{error:#}").contains("drafter"), "{error:#}");
     }
 
-    /// A stand-in for `evoserve-download` that takes its channel and never answers, recording
+    /// A stand-in for `hlse-download` that takes its channel and never answers, recording
     /// its pid.
     fn silent_child(directory: &Path) -> (PathBuf, PathBuf) {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let script = directory.join("evoserve-download");
+        let script = directory.join("hlse-download");
         let pid = directory.join("pid");
         std::fs::write(
             &script,

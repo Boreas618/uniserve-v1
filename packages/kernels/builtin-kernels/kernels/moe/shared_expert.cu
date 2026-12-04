@@ -7,13 +7,13 @@
 //
 // Replaces three separate launches (`silu_and_mul`, `down_proj` GEMM, `sigmoid_gated_add`)
 // and two intermediate tensors with one kernel across all batch sizes:
-// - `evoserve_shared_expert_small_bf16` (`tokens <= 8`): stages all `tokens` gated activations
+// - `hlse_shared_expert_small_bf16` (`tokens <= 8`): stages all `tokens` gated activations
 //   in shared memory and streams `weight` once across all tokens (1 warp per output row).
-// - `evoserve_shared_expert_narrow_bf16` (`8 < tokens <= 32`): 32x16x64 4-warp `cp.async`
+// - `hlse_shared_expert_narrow_bf16` (`8 < tokens <= 32`): 32x16x64 4-warp `cp.async`
 //   double-buffered BF16 tensor-core kernel doubling CTA occupancy on small batches.
-// - `evoserve_shared_expert_med_bf16` (`32 < tokens <= 512`): 32x32x64 4-warp `cp.async`
+// - `hlse_shared_expert_med_bf16` (`32 < tokens <= 512`): 32x32x64 4-warp `cp.async`
 //   double-buffered BF16 tensor-core kernel (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`).
-// - `evoserve_shared_expert_large_bf16` (`tokens > 512`): 64x64x64 4-warp `cp.async`
+// - `hlse_shared_expert_large_bf16` (`tokens > 512`): 64x64x64 4-warp `cp.async`
 //   double-buffered BF16 tensor-core kernel cutting weight HBM reads 4x vs 32x16.
 //
 // The step-produced operands (`gate`, `up`, `router_gate`, the routed products and their routing)
@@ -28,7 +28,7 @@
 #include <cuda_runtime.h>
 #include <math.h>
 #include <stdint.h>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -67,7 +67,7 @@ __device__ __forceinline__ uint4 silu_mul_u4(uint4 gv, uint4 uv) {
 // Small-batch fused shared expert (`tokens <= 8`, `k % 8 == 0`).
 // Grid: `(ceil(n / 8), 1, 1)`, Block: `256` threads (8 warps, 1 warp per output channel).
 // Dynamic shared memory: `tokens * k * 2 + tokens * 4` bytes.
-extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_shared_expert_small_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
     const __nv_bfloat16* router_gate,
@@ -80,7 +80,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_small_b
     int64_t up_stride,
     int64_t router_gate_stride) {
     // The weight, a model parameter no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     constexpr int kMaxSmallTokens = 8;
     extern __shared__ uint8_t smem[];
     __nv_bfloat16* s_h = reinterpret_cast<__nv_bfloat16*>(smem);
@@ -257,7 +257,7 @@ __device__ __forceinline__ void shared_expert_mma_impl(
     int64_t up_stride,
     int64_t router_gate_stride) {
     // The weight, a model parameter no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     constexpr int kBK = 64;
     constexpr int kSmemStride = kBK + 8;  // 72 BF16 = 144 B (16-byte aligned, bank-conflict free)
     constexpr int kThreads = 128;
@@ -513,7 +513,7 @@ __device__ __forceinline__ void shared_expert_mma_impl(
 // Narrow-batch (`8 < tokens <= 32`) 32x16x64 4-warp BF16 Tensor-Core fused shared expert.
 // Doubles CTA count vs 32x32 (`128` vs `64` CTAs at `n = 2048, tokens = 32`) to saturate B200 SMs.
 // Grid: `(ceil(n / 16), ceil(tokens / 32), 1)`, Block: `128` threads.
-extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_narrow_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_shared_expert_narrow_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
     const __nv_bfloat16* router_gate,
@@ -532,7 +532,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_narrow_
 
 // Medium-batch (`32 < tokens <= 512`) 32x32x64 4-warp BF16 Tensor-Core fused shared expert.
 // Grid: `(ceil(n / 32), ceil(tokens / 32), 1)`, Block: `128` threads.
-extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_med_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_shared_expert_med_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
     const __nv_bfloat16* router_gate,
@@ -551,7 +551,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_med_bf1
 
 // Large-batch (`tokens > 512`) 64x64x64 4-warp BF16 Tensor-Core fused shared expert.
 // Grid: `(ceil(n / 64), ceil(tokens / 64), 1)`, Block: `128` threads.
-extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_large_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_shared_expert_large_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
     const __nv_bfloat16* router_gate,
@@ -632,7 +632,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
     int64_t up_stride,
     int64_t router_gate_stride) {
     // The weight, a model parameter no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(weight);
+    HLSE_PDL_CONSTANT(weight);
     static_assert(kBK == 32 || kBK == 64, "kBK must be 32 or 64");
     constexpr int kSmemStride = kBK + 8;
     constexpr int kOutStride = kBN + 4;
@@ -1083,7 +1083,7 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_narrow_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_combine_shared_expert_narrow_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
     const __nv_bfloat16* router_gate,
@@ -1104,7 +1104,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert
         tokens, k, n, top, gate_stride, up_stride, router_gate_stride);
 }
 
-extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_med_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_combine_shared_expert_med_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
     const __nv_bfloat16* router_gate,
@@ -1125,7 +1125,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert
         tokens, k, n, top, gate_stride, up_stride, router_gate_stride);
 }
 
-extern "C" __global__ void __launch_bounds__(128) evoserve_combine_shared_expert_large_bf16(
+extern "C" __global__ void __launch_bounds__(128) hlse_combine_shared_expert_large_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
     const __nv_bfloat16* router_gate,
@@ -1278,7 +1278,7 @@ __device__ __forceinline__ void combine_normed_impl(
     int32_t rank,
     int32_t ranks) {
     // The RMSNorm gain, a model parameter no kernel of a step writes: read before the wait.
-    EVOSERVE_PDL_CONSTANT(norm);
+    HLSE_PDL_CONSTANT(norm);
     constexpr int kMaxTop = 32;
     constexpr int kStride = kWarps * 32 * 8;
     const int32_t token = static_cast<int32_t>(blockIdx.x);
@@ -1536,7 +1536,7 @@ __device__ __forceinline__ void combine_normed_impl(
 
 }  // namespace
 
-#define EVOSERVE_DEFINE_COMBINE_NORMED(NAME, WARPS, CHUNKS)                                    \
+#define HLSE_DEFINE_COMBINE_NORMED(NAME, WARPS, CHUNKS)                                    \
     extern "C" __global__ void __launch_bounds__((WARPS) * 32) NAME(                           \
         const __nv_bfloat16* products,                                                         \
         const int32_t* expanded,                                                               \
@@ -1555,7 +1555,7 @@ __device__ __forceinline__ void combine_normed_impl(
             0LL, tokens, hidden, top, tile, held, eps, 0, 1);                                  \
     }
 
-#define EVOSERVE_DEFINE_COMBINE_NORMED_PUBLISH(NAME, WARPS, CHUNKS, MODE)                      \
+#define HLSE_DEFINE_COMBINE_NORMED_PUBLISH(NAME, WARPS, CHUNKS, MODE)                      \
     extern "C" __global__ void __launch_bounds__((WARPS) * 32) NAME(                           \
         const __nv_bfloat16* products,                                                         \
         const int32_t* expanded,                                                               \
@@ -1581,16 +1581,16 @@ __device__ __forceinline__ void combine_normed_impl(
             ranks);                                                                            \
     }
 
-EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w8_bf16, 8, 1)
-EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w16_bf16, 16, 1)
-EVOSERVE_DEFINE_COMBINE_NORMED(evoserve_combine_normed_w16c2_bf16, 16, 2)
+HLSE_DEFINE_COMBINE_NORMED(hlse_combine_normed_w8_bf16, 8, 1)
+HLSE_DEFINE_COMBINE_NORMED(hlse_combine_normed_w16_bf16, 16, 1)
+HLSE_DEFINE_COMBINE_NORMED(hlse_combine_normed_w16c2_bf16, 16, 2)
 
-EVOSERVE_DEFINE_COMBINE_NORMED_PUBLISH(evoserve_combine_normed_bt_w8_bf16, 8, 1, 2)
-EVOSERVE_DEFINE_COMBINE_NORMED_PUBLISH(evoserve_combine_normed_bt_w16_bf16, 16, 1, 2)
-EVOSERVE_DEFINE_COMBINE_NORMED_PUBLISH(evoserve_combine_normed_bt_w16c2_bf16, 16, 2, 2)
+HLSE_DEFINE_COMBINE_NORMED_PUBLISH(hlse_combine_normed_bt_w8_bf16, 8, 1, 2)
+HLSE_DEFINE_COMBINE_NORMED_PUBLISH(hlse_combine_normed_bt_w16_bf16, 16, 1, 2)
+HLSE_DEFINE_COMBINE_NORMED_PUBLISH(hlse_combine_normed_bt_w16c2_bf16, 16, 2, 2)
 
-#undef EVOSERVE_DEFINE_COMBINE_NORMED
-#undef EVOSERVE_DEFINE_COMBINE_NORMED_PUBLISH
+#undef HLSE_DEFINE_COMBINE_NORMED
+#undef HLSE_DEFINE_COMBINE_NORMED_PUBLISH
 
 namespace {
 
@@ -1669,7 +1669,7 @@ __device__ __forceinline__ int32_t sort_tiles_of(int32_t count, int32_t tile_tok
 
 // Vectorized zero-barrier Blackwell PDL MXFP8 row encoder (4 lanes per 32-element MX block,
 // 256 threads = 2048 BF16 elements per CTA).
-extern "C" __global__ void __launch_bounds__(256) evoserve_mxfp8_rows_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_mxfp8_rows_bf16(
     const __nv_bfloat16* x,
     uint8_t* codes,
     uint8_t* scales,
@@ -1702,7 +1702,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_mxfp8_rows_bf16(
 //   single-warp tile scan when `local_experts <= 32`, and 16-byte `int4` padding stores.
 // - `blockIdx.x = 1..tokens`: encodes live BF16 activation row `blockIdx.x - 1` into MXFP8
 //   (`x_codes`, `x_scales`) in parallel on the SMs the single-block sort otherwise leaves idle.
-extern "C" __global__ void __launch_bounds__(1024) evoserve_sort_mxfp8_bf16(
+extern "C" __global__ void __launch_bounds__(1024) hlse_sort_mxfp8_bf16(
     const int32_t* ids,
     const int32_t* live_tokens,
     const __nv_bfloat16* hidden,
@@ -2147,7 +2147,7 @@ extern "C" __global__ void __launch_bounds__(1024) evoserve_sort_mxfp8_bf16(
 // Vectorized 128-bit Blackwell PDL BF16 element-wise `relu(x)^2` (8 BF16 elements per thread,
 // 2048 elements per 256-thread CTA).
 // Grid: `(ceil(elements / 2048), 1, 1)`, Block: `256` threads.
-extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_relu2_bf16(
     const __nv_bfloat16* x,
     __nv_bfloat16* __restrict__ out,
     int64_t elements) {
@@ -2177,7 +2177,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_bf16(
 // loads strictly after `griddepcontrol.wait`.
 //
 // Grid: `(rows, ceil(cols / 2048), 1)`, Block: `256` threads.
-extern "C" __global__ void __launch_bounds__(256) evoserve_silu_mul_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_silu_mul_bf16(
     const __nv_bfloat16* gate,
     const __nv_bfloat16* up,
     __nv_bfloat16* __restrict__ out,

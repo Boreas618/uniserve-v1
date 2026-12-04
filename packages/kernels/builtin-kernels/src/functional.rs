@@ -4,10 +4,10 @@
 mod attention;
 mod media;
 
-use evoserve::compute::{Arg, Constant, File, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, base, compute, register};
+use hlse::compute::{Arg, Constant, File, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, base, compute, register};
 use layers::ops::{
     AddNoise, AddNoiseArgs, ApplyRotaryEmb, ApplyRotaryEmbArgs, EulerStep, EulerStepArgs,
     GatedResidual, GatedResidualArgs, LayerNorm, LayerNormArgs, Linear, LinearArgs,
@@ -26,7 +26,7 @@ use crate::triton::{
 };
 
 const RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "rms_norm.py",
         "element/norm/rms_norm.py"
     )],
@@ -35,7 +35,7 @@ const RMS_NORM_SOURCE: Source = Source::Triton {
 };
 
 const LAYER_NORM_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "layer_norm.py",
         "element/norm/layer_norm.py"
     )],
@@ -44,7 +44,7 @@ const LAYER_NORM_SOURCE: Source = Source::Triton {
 };
 
 const GATED_RESIDUAL_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "gated_residual.py",
         "element/modulation/gated_residual.py"
     )],
@@ -53,7 +53,7 @@ const GATED_RESIDUAL_SOURCE: Source = Source::Triton {
 };
 
 const MODULATED_RMS_NORM_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "modulated_rms_norm.py",
         "element/modulation/modulated_rms_norm.py"
     )],
@@ -62,7 +62,7 @@ const MODULATED_RMS_NORM_SOURCE: Source = Source::Triton {
 };
 
 const SCALED_RESIDUAL_RMS_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "scaled_residual_rms_norm.py",
         "element/residual/scaled_residual_rms_norm.py"
     )],
@@ -71,7 +71,7 @@ const SCALED_RESIDUAL_RMS_SOURCE: Source = Source::Triton {
 };
 
 const SCALED_RESIDUAL_LN_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "scaled_residual_layer_norm.py",
         "element/residual/scaled_residual_layer_norm.py"
     )],
@@ -80,7 +80,7 @@ const SCALED_RESIDUAL_LN_SOURCE: Source = Source::Triton {
 };
 
 const VALUE_FIRST_SWIGLU_SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "value_first_swiglu.py",
         "element/activation/value_first_swiglu.py"
     )],
@@ -88,7 +88,7 @@ const VALUE_FIRST_SWIGLU_SOURCE: Source = Source::Triton {
     kernel: "_value_first_swiglu_kernel",
 };
 
-const ROPE_APPLY_FILES: &[File] = &[evoserve::kernel_file!(
+const ROPE_APPLY_FILES: &[File] = &[hlse::kernel_file!(
     "rope_apply.py",
     "sequence/rope/rope_apply.py"
 )];
@@ -105,7 +105,7 @@ const ROPE_APPLY_NARROWED_SOURCE: Source = Source::Triton {
     kernel: "_rope_apply_narrowed_kernel",
 };
 
-const QK_NORM_ROPE_UNWEIGHTED_FILES: &[File] = &[evoserve::kernel_file!(
+const QK_NORM_ROPE_UNWEIGHTED_FILES: &[File] = &[hlse::kernel_file!(
     "qk_norm_rope.py",
     "sequence/rope/qk_norm_rope.py"
 )];

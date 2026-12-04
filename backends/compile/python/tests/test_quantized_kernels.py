@@ -35,9 +35,9 @@ import threading
 import pytest
 import torch
 import triton
-from evoserve_compile import request as request_module
-from evoserve_compile import toolchain as toolchain_module
-from evoserve_compile import triton as compile_triton
+from hlse_compile import request as request_module
+from hlse_compile import toolchain as toolchain_module
+from hlse_compile import triton as compile_triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler.compiler import ASTSource
 
@@ -70,7 +70,7 @@ JOBS = 4
 FP8_RANGE = 448.0
 NVFP4_RANGE = 6.0 * 448.0
 
-#: The constants' launch types, as ``evoserve::compute::Value::Type`` states
+#: The constants' launch types, as ``hlse::compute::Value::Type`` states
 #: them.
 I32 = {"type": "i32", "aligned": False}
 I64 = {"type": "i64", "aligned": False}
@@ -128,7 +128,7 @@ def workspace(tmp_path_factory) -> pathlib.Path:
 
 def stage(root: pathlib.Path, files: dict[str, str]) -> pathlib.Path:
     """A source's workspace: each file of the package's ``kernels`` directory
-    at the path the source names it by (``evoserve::kernel_file!``).
+    at the path the source names it by (``hlse::kernel_file!``).
     """  # noqa: D205
     root.mkdir(parents=True, exist_ok=True)
     for path, file in files.items():
@@ -185,9 +185,9 @@ def program(root, files, module, kernel, constants) -> TritonProgram:
 class NativeModule:
     """A CUDA or CuTe DSL source's module, compiled by a compile job.
 
-    The job is the compile cache's: ``python -m evoserve_compile compile`` in
+    The job is the compile cache's: ``python -m hlse_compile compile`` in
     the source's workspace, the request on its standard input. The module is
-    the ``module.so`` it writes, launched through its ``evoserve_launch``
+    the ``module.so`` it writes, launched through its ``hlse_launch``
     entry with the call structure its ``metadata.json`` states, packed as the
     compile base packs it: field after field with C alignment, then the
     message bytes.
@@ -218,7 +218,7 @@ class NativeModule:
         while True:
             pathlib.Path(request["misses"]).write_text("")
             done = subprocess.run(
-                [sys.executable, "-m", "evoserve_compile", "compile"],
+                [sys.executable, "-m", "hlse_compile", "compile"],
                 input=json.dumps(request),
                 cwd=package,
                 env=environment,
@@ -238,7 +238,7 @@ class NativeModule:
             for line in sorted(misses):
                 miss = json.loads(line)
                 subprocess.run(
-                    [sys.executable, "-m", "evoserve_compile", "provision"]
+                    [sys.executable, "-m", "hlse_compile", "provision"]
                     + [miss["pin"], "--cache", request["cache"]]
                     + [f"--file={name}" for name in miss["files"]],
                     env=environment,
@@ -262,12 +262,12 @@ class NativeModule:
         self.library = ctypes.CDLL(
             str(output / "module.so"), mode=os.RTLD_LAZY | os.RTLD_LOCAL
         )
-        if hasattr(self.library, "evoserve_load"):
+        if hasattr(self.library, "hlse_load"):
             loaded = LoadCall(str(output).encode())
-            status = self.library.evoserve_load(ctypes.byref(loaded), None)
+            status = self.library.hlse_load(ctypes.byref(loaded), None)
             assert status == 0, loaded.error.decode()
-        self.library.evoserve_launch.restype = ctypes.c_int32
-        self.library.evoserve_launch.argtypes = [
+        self.library.hlse_launch.restype = ctypes.c_int32
+        self.library.hlse_launch.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
         ]
@@ -294,7 +294,7 @@ class NativeModule:
         ]
         call = self.call(*words)
         stream = torch.cuda.current_stream().cuda_stream
-        entry = self.library.evoserve_launch
+        entry = self.library.hlse_launch
 
         def run():
             status = entry(ctypes.byref(call), stream)
@@ -304,7 +304,7 @@ class NativeModule:
 
 
 class LoadCall(ctypes.Structure):
-    """A native module's load entry's call (``evoserve_load.h``)."""
+    """A native module's load entry's call (``hlse_load.h``)."""
 
     _fields_ = (("directory", ctypes.c_char_p), ("error", ctypes.c_char * 512))
 
@@ -534,12 +534,12 @@ def fp8_product(root, codes, x_scale, weight, scale, bias, dtype):
         "cuda",
         GEMM,
         {
-            "EVOSERVE_INPUT_TYPE": "CUDA_R_8F_E4M3",
-            "EVOSERVE_WEIGHT_TYPE": "CUDA_R_8F_E4M3",
-            "EVOSERVE_ACCUMULATE_TYPE": "CUBLAS_COMPUTE_32F",
-            "EVOSERVE_OUTPUT_TYPE": output,
-            "EVOSERVE_KXN": False,
-            "EVOSERVE_BIAS": bias is not None,
+            "HLSE_INPUT_TYPE": "CUDA_R_8F_E4M3",
+            "HLSE_WEIGHT_TYPE": "CUDA_R_8F_E4M3",
+            "HLSE_ACCUMULATE_TYPE": "CUBLAS_COMPUTE_32F",
+            "HLSE_OUTPUT_TYPE": output,
+            "HLSE_KXN": False,
+            "HLSE_BIAS": bias is not None,
         },
         f"fp8-gemm-{output}-{int(bias is not None)}",
     )
@@ -598,7 +598,7 @@ def mxfp8_product(root, codes, a_scale, weight, w_scale, groups, dtype):
         root,
         "cuda",
         MXFP8_GEMM,
-        {"EVOSERVE_OUTPUT_TYPE": output, "EVOSERVE_OUTPUT_BYTES": size},
+        {"HLSE_OUTPUT_TYPE": output, "HLSE_OUTPUT_BYTES": size},
         f"mxfp8-gemm-{output}",
     )
 
@@ -1258,7 +1258,7 @@ GEMM_WORKSPACE = 65536
 
 
 def abi_code(dtype: torch.dtype) -> int:
-    """An element type's number in a call structure (``evoserve_abi.h``)."""
+    """An element type's number in a call structure (``hlse_abi.h``)."""
     return {
         torch.uint8: 0,
         torch.float16: 3,

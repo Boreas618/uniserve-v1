@@ -1,4 +1,4 @@
-//! The supervised `evoserve-media` client's bounds on a child that does not answer, in the build
+//! The supervised `hlse-media` client's bounds on a child that does not answer, in the build
 //! every serving binary links (no `ffmpeg` feature): `/bin/sh` stand-ins play the child.
 
 #![cfg(test)]
@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 use media::limits::{CALL_CPU, CALL_GRACE, CHILD_ADDRESS_SPACE};
 use media::subprocess::SupervisedClient;
 
-/// Writes an executable stand-in for `evoserve-media` that takes its channel and never answers (a
+/// Writes an executable stand-in for `hlse-media` that takes its channel and never answers (a
 /// decode that does not end), recording its pid and its resource limits at each spawn.
 fn hung_child(directory: &Path) -> PathBuf {
-    let script = directory.join("evoserve-media");
+    let script = directory.join("hlse-media");
     std::fs::write(
         &script,
         format!(

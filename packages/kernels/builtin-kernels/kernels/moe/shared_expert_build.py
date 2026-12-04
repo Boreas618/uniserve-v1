@@ -4,7 +4,7 @@ One kernel of the unit per module: `KERNEL` names it and `SHARED` its dynamic
 shared memory in bytes (`0` for the static-smem tensor-core kernel).
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 ADD_SIGNATURE = {
     "gate": "*bf16",
@@ -122,47 +122,47 @@ SORT_MXFP8_SIGNATURE = {
 }
 
 KERNELS = {
-    "evoserve_shared_expert_small_bf16": (8, ADD_SIGNATURE),
-    "evoserve_shared_expert_narrow_bf16": (4, ADD_SIGNATURE),
-    "evoserve_shared_expert_med_bf16": (4, ADD_SIGNATURE),
-    "evoserve_shared_expert_large_bf16": (4, ADD_SIGNATURE),
-    "evoserve_combine_shared_expert_narrow_bf16": (
+    "hlse_shared_expert_small_bf16": (8, ADD_SIGNATURE),
+    "hlse_shared_expert_narrow_bf16": (4, ADD_SIGNATURE),
+    "hlse_shared_expert_med_bf16": (4, ADD_SIGNATURE),
+    "hlse_shared_expert_large_bf16": (4, ADD_SIGNATURE),
+    "hlse_combine_shared_expert_narrow_bf16": (
         4,
         COMBINE_SIGNATURE,
     ),
-    "evoserve_combine_shared_expert_med_bf16": (
+    "hlse_combine_shared_expert_med_bf16": (
         4,
         COMBINE_SIGNATURE,
     ),
-    "evoserve_combine_shared_expert_large_bf16": (
+    "hlse_combine_shared_expert_large_bf16": (
         4,
         COMBINE_SIGNATURE,
     ),
-    "evoserve_combine_normed_w8_bf16": (8, COMBINE_NORMED_SIGNATURE),
-    "evoserve_combine_normed_w16_bf16": (
+    "hlse_combine_normed_w8_bf16": (8, COMBINE_NORMED_SIGNATURE),
+    "hlse_combine_normed_w16_bf16": (
         16,
         COMBINE_NORMED_SIGNATURE,
     ),
-    "evoserve_combine_normed_w16c2_bf16": (
+    "hlse_combine_normed_w16c2_bf16": (
         16,
         COMBINE_NORMED_SIGNATURE,
     ),
-    "evoserve_combine_normed_bt_w8_bf16": (
+    "hlse_combine_normed_bt_w8_bf16": (
         8,
         COMBINE_NORMED_PUBLISH_SIGNATURE,
     ),
-    "evoserve_combine_normed_bt_w16_bf16": (
+    "hlse_combine_normed_bt_w16_bf16": (
         16,
         COMBINE_NORMED_PUBLISH_SIGNATURE,
     ),
-    "evoserve_combine_normed_bt_w16c2_bf16": (
+    "hlse_combine_normed_bt_w16c2_bf16": (
         16,
         COMBINE_NORMED_PUBLISH_SIGNATURE,
     ),
-    "evoserve_mxfp8_rows_bf16": (8, MXFP8_ROWS_SIGNATURE),
-    "evoserve_relu2_bf16": (8, RELU2_SIGNATURE),
-    "evoserve_silu_mul_bf16": (8, SILU_MUL_SIGNATURE),
-    "evoserve_sort_mxfp8_bf16": (32, SORT_MXFP8_SIGNATURE),
+    "hlse_mxfp8_rows_bf16": (8, MXFP8_ROWS_SIGNATURE),
+    "hlse_relu2_bf16": (8, RELU2_SIGNATURE),
+    "hlse_silu_mul_bf16": (8, SILU_MUL_SIGNATURE),
+    "hlse_sort_mxfp8_bf16": (32, SORT_MXFP8_SIGNATURE),
 }
 
 

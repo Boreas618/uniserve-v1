@@ -9,7 +9,7 @@
 //! - [`UpdateReport`]: an update as its `log` events of source `update` state it, one for each
 //!   phase it enters.
 //! - [`ManagedProcess`]: an engine process as its `process` events state it.
-//! - [`ServingState`]: a replica's engine state, as the `evoserve_replica_state` gauge and the
+//! - [`ServingState`]: a replica's engine state, as the `hlse_replica_state` gauge and the
 //!   `log` events of source `engine` name it.
 //! - [`EpochState`], [`NodeUsage`]: an epoch's state and a node's storage, which the sampled
 //!   gauges state.

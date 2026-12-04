@@ -11,9 +11,9 @@
 //!
 //! Each submodule declares its operators and kernels and registers them via [`register`].
 
-use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result};
+use hlse::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 
 /// Declares an operator of named fields, in the order its kernel reads them: `read`
 /// (`&Tensor`), `bound` (`&Tensor` that may be [`Tensor::unbound`] for an operand the call does
@@ -33,16 +33,16 @@ macro_rules! operator {
             $($(#[$field_meta])* pub $field: operator!(@type 'a, $kind),)*
         }
 
-        impl evoserve::kernel::Op for $op {
+        impl hlse::kernel::Op for $op {
             const NAME: &'static str = $name;
             type Args<'a> = $args<'a>;
 
-            fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<evoserve::compute::Arg<'a>> {
+            fn arguments<'a>(arguments: &'a mut $args<'_>) -> Vec<hlse::compute::Arg<'a>> {
                 vec![$(operator!(@arg $kind, arguments.$field)),*]
             }
 
-            fn from_arguments<'a>(arguments: Vec<evoserve::compute::Arg<'a>>) -> evoserve::Result<$args<'a>> {
-                let [$($field),*] = evoserve::kernel::listed(Self::NAME, arguments)?;
+            fn from_arguments<'a>(arguments: Vec<hlse::compute::Arg<'a>>) -> hlse::Result<$args<'a>> {
+                let [$($field),*] = hlse::kernel::listed(Self::NAME, arguments)?;
                 Ok($args {
                     $($field: operator!(@from $kind, $field),)*
                 })
@@ -50,17 +50,17 @@ macro_rules! operator {
         }
     };
 
-    (@type $lifetime:lifetime, read) => { &$lifetime evoserve::tensor::Tensor };
-    (@type $lifetime:lifetime, bound) => { &$lifetime evoserve::tensor::Tensor };
-    (@type $lifetime:lifetime, write) => { &$lifetime mut evoserve::tensor::Tensor };
+    (@type $lifetime:lifetime, read) => { &$lifetime hlse::tensor::Tensor };
+    (@type $lifetime:lifetime, bound) => { &$lifetime hlse::tensor::Tensor };
+    (@type $lifetime:lifetime, write) => { &$lifetime mut hlse::tensor::Tensor };
     (@type $lifetime:lifetime, float) => { f32 };
     (@type $lifetime:lifetime, integer) => { usize };
 
-    (@arg read, $value:expr) => { evoserve::compute::Arg::Read($value) };
-    (@arg bound, $value:expr) => { evoserve::compute::Arg::read_bound($value) };
-    (@arg write, $value:expr) => { evoserve::compute::Arg::Write(&mut *$value) };
-    (@arg float, $value:expr) => { evoserve::compute::Arg::from($value) };
-    (@arg integer, $value:expr) => { evoserve::compute::Arg::from($value) };
+    (@arg read, $value:expr) => { hlse::compute::Arg::Read($value) };
+    (@arg bound, $value:expr) => { hlse::compute::Arg::read_bound($value) };
+    (@arg write, $value:expr) => { hlse::compute::Arg::Write(&mut *$value) };
+    (@arg float, $value:expr) => { hlse::compute::Arg::from($value) };
+    (@arg integer, $value:expr) => { hlse::compute::Arg::from($value) };
 
     (@from read, $value:ident) => { $value.read()? };
     (@from bound, $value:ident) => { $value.bound()? };
@@ -98,8 +98,8 @@ pub use shared::*;
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` Sparse Attention cubins.
 pub(super) const ATTEND_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("attend_sm100_build.py", "attend_sm100_build.py"),
-        evoserve::kernel_file!("attend_sm100.cu", "attend_sm100.cu"),
+        hlse::kernel_file!("attend_sm100_build.py", "attend_sm100_build.py"),
+        hlse::kernel_file!("attend_sm100.cu", "attend_sm100.cu"),
     ],
     module: "attend_sm100_build",
 };
@@ -107,9 +107,9 @@ pub(super) const ATTEND_SM100: Source = Source::Cuda {
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` HC, RoPE, and quant cubins.
 pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("hc_rope_quant_sm100_build.py", "hc_rope_quant_sm100_build.py"),
-        evoserve::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
-        evoserve::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
+        hlse::kernel_file!("hc_rope_quant_sm100_build.py", "hc_rope_quant_sm100_build.py"),
+        hlse::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
+        hlse::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
     ],
     module: "hc_rope_quant_sm100_build",
 };
@@ -119,9 +119,9 @@ pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
 /// next block reads the weights.
 pub(super) const HC_SPREAD_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("hc_spread_overlap_build.py", "hc_spread_overlap_build.py"),
-        evoserve::kernel_file!("hc_spread_overlap_sm100.cu", "hc_spread_overlap_sm100.cu"),
-        evoserve::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
+        hlse::kernel_file!("hc_spread_overlap_build.py", "hc_spread_overlap_build.py"),
+        hlse::kernel_file!("hc_spread_overlap_sm100.cu", "hc_spread_overlap_sm100.cu"),
+        hlse::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "hc_spread_overlap_build",
 };
@@ -130,15 +130,15 @@ pub(super) const HC_SPREAD_OVERLAP_SM100: Source = Source::Cuda {
 /// rms_norm + MXFP8 quant`, standalone BF16 `AllReduce`, and distributed `ReduceArgmax`).
 pub(super) const HC_ALLREDUCE_LAMPORT_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!(
+        hlse::kernel_file!(
             "hc_allreduce_lamport_build.py",
             "hc_allreduce_lamport_build.py"
         ),
-        evoserve::kernel_file!(
+        hlse::kernel_file!(
             "hc_allreduce_lamport_sm100.cu",
             "hc_allreduce_lamport_sm100.cu"
         ),
-        evoserve::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
+        hlse::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
     ],
     module: "hc_allreduce_lamport_build",
 };
@@ -203,42 +203,42 @@ const PROGRAMS: [&str; 36] = [
 /// The file of every program's module, `<program>.py`, each the package's kernel source
 /// `deepseek_v41.py`, which holds every program.
 const FILES: [File; 36] = [
-    evoserve::kernel_file!("block_linear.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("bf16_linear.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("linear_sum.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("swiglu_quant.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("route.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("align.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("quantize.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("expert_gemm.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("expert_act_quant.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("combine.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("hc_mix.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("hc_mix_weights.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("hc_reduce.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("hc_post.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("hc_embed.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("rope_heads.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("rope_heads_index.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("split_q_kv_norm.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("compress.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("index_score_full.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("select_topk_full.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("select_candidate_blocks.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("index_score_candidates.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("select_topk_candidates.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("attend.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("attend_sum.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("commit.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("engram_hash.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("engram_lookup.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("engram_gate.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("stream_mean_cat.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("dspark_write_context.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("dspark_build_block.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("dspark_attend.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("dspark_pack_drafts.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("dspark_pop_draft.py", "deepseek_v41.py"),
+    hlse::kernel_file!("block_linear.py", "deepseek_v41.py"),
+    hlse::kernel_file!("bf16_linear.py", "deepseek_v41.py"),
+    hlse::kernel_file!("linear_sum.py", "deepseek_v41.py"),
+    hlse::kernel_file!("swiglu_quant.py", "deepseek_v41.py"),
+    hlse::kernel_file!("route.py", "deepseek_v41.py"),
+    hlse::kernel_file!("align.py", "deepseek_v41.py"),
+    hlse::kernel_file!("quantize.py", "deepseek_v41.py"),
+    hlse::kernel_file!("expert_gemm.py", "deepseek_v41.py"),
+    hlse::kernel_file!("expert_act_quant.py", "deepseek_v41.py"),
+    hlse::kernel_file!("combine.py", "deepseek_v41.py"),
+    hlse::kernel_file!("hc_mix.py", "deepseek_v41.py"),
+    hlse::kernel_file!("hc_mix_weights.py", "deepseek_v41.py"),
+    hlse::kernel_file!("hc_reduce.py", "deepseek_v41.py"),
+    hlse::kernel_file!("hc_post.py", "deepseek_v41.py"),
+    hlse::kernel_file!("hc_embed.py", "deepseek_v41.py"),
+    hlse::kernel_file!("rope_heads.py", "deepseek_v41.py"),
+    hlse::kernel_file!("rope_heads_index.py", "deepseek_v41.py"),
+    hlse::kernel_file!("split_q_kv_norm.py", "deepseek_v41.py"),
+    hlse::kernel_file!("compress.py", "deepseek_v41.py"),
+    hlse::kernel_file!("index_score_full.py", "deepseek_v41.py"),
+    hlse::kernel_file!("select_topk_full.py", "deepseek_v41.py"),
+    hlse::kernel_file!("select_candidate_blocks.py", "deepseek_v41.py"),
+    hlse::kernel_file!("index_score_candidates.py", "deepseek_v41.py"),
+    hlse::kernel_file!("select_topk_candidates.py", "deepseek_v41.py"),
+    hlse::kernel_file!("attend.py", "deepseek_v41.py"),
+    hlse::kernel_file!("attend_sum.py", "deepseek_v41.py"),
+    hlse::kernel_file!("commit.py", "deepseek_v41.py"),
+    hlse::kernel_file!("engram_hash.py", "deepseek_v41.py"),
+    hlse::kernel_file!("engram_lookup.py", "deepseek_v41.py"),
+    hlse::kernel_file!("engram_gate.py", "deepseek_v41.py"),
+    hlse::kernel_file!("stream_mean_cat.py", "deepseek_v41.py"),
+    hlse::kernel_file!("dspark_write_context.py", "deepseek_v41.py"),
+    hlse::kernel_file!("dspark_build_block.py", "deepseek_v41.py"),
+    hlse::kernel_file!("dspark_attend.py", "deepseek_v41.py"),
+    hlse::kernel_file!("dspark_pack_drafts.py", "deepseek_v41.py"),
+    hlse::kernel_file!("dspark_pop_draft.py", "deepseek_v41.py"),
 ];
 
 /// Triton's pointer type of a tensor's elements. Every operand is a tensor the base allocated or

@@ -17,13 +17,13 @@
 
 #include "routed_gemm.h"
 
-#ifndef EVOSERVE_GELU_TANH
-#error "EVOSERVE_GELU_TANH is not defined; the build states the activation"
+#ifndef HLSE_GELU_TANH
+#error "HLSE_GELU_TANH is not defined; the build states the activation"
 #endif
 
 namespace {
 
-namespace routed = evoserve::trtllm::routed;
+namespace routed = hlse::trtllm::routed;
 
 using ActivationType = tensorrt_llm::kernels::trtllmgen_moe::MoE::ActivationType;
 
@@ -31,12 +31,12 @@ using ActivationType = tensorrt_llm::kernels::trtllmgen_moe::MoE::ActivationType
 // `silu(gate) · up` Swiglu and `gelu_tanh(gate) · up` Geglu, and the cubins the build published
 // are the same activation's.
 constexpr ActivationType kActivation =
-    EVOSERVE_GELU_TANH ? ActivationType::Geglu : ActivationType::Swiglu;
+    HLSE_GELU_TANH ? ActivationType::Geglu : ActivationType::Swiglu;
 
 struct FirstMatrixNvfp4 {
   using Runner = tensorrt_llm::kernels::trtllmgen_moe::PermuteGemm1::Runner;
-  using Call = evoserve_gather_gemm_nvfp4_call;
-  static constexpr int64_t kOutput = EVOSERVE_DTYPE_U8;
+  using Call = hlse_gather_gemm_nvfp4_call;
+  static constexpr int64_t kOutput = HLSE_DTYPE_U8;
 
   static Runner& runner() {
     static Runner one(
@@ -83,6 +83,6 @@ struct FirstMatrixNvfp4 {
 
 }  // namespace
 
-extern "C" int evoserve_launch(evoserve_gather_gemm_nvfp4_call* call, void* stream) {
+extern "C" int hlse_launch(hlse_gather_gemm_nvfp4_call* call, void* stream) {
   return routed::entry<FirstMatrixNvfp4>(call, stream);
 }

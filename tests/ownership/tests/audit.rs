@@ -1,14 +1,14 @@
-//! Defects of the EvoServe core audit whose act reaches a ledger of the core as an input, each
+//! Defects of the HLSE core audit whose act reaches a ledger of the core as an input, each
 //! written as the code that commits it: the ledger refuses the act and nothing else changes. Test
 //! names start with the defect's number in the audit.
 
 mod support;
 
-use evoserve_core::Fault;
-use evoserve_core::contexts::{Input, Output};
-use evoserve_core::handles::{Access, Extent, Handles};
-use evoserve_core::ledger::Term;
-use evoserve_core::serving::{Output as ServingOutput, RequestView};
+use hlse_core::Fault;
+use hlse_core::contexts::{Input, Output};
+use hlse_core::handles::{Access, Extent, Handles};
+use hlse_core::ledger::Term;
+use hlse_core::serving::{Output as ServingOutput, RequestView};
 use support::{
     answer_next, arrive, context_state, contexts, decide, landed, launches, place, serving, step,
 };

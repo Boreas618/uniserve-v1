@@ -227,7 +227,7 @@ pub enum RejectionKind {
     /// The waiting queue is at its bound.
     Overloaded,
     /// The deployment's schedule ended the request while it waited
-    /// (`evoserve::schedule::Schedule::reject`): an overload, a quota or a
+    /// (`hlse::schedule::Schedule::reject`): an overload, a quota or a
     /// deadline the schedule states.
     Rejected,
 }

@@ -4,14 +4,14 @@
 //! it.
 //!
 //! A CUDA source's build module is package code: the compile driver imports it from the job's
-//! workspace and calls its `compile(request)` (`evoserve_compile.__main__.DRIVERS["cuda"]`). The
+//! workspace and calls its `compile(request)` (`hlse_compile.__main__.DRIVERS["cuda"]`). The
 //! job tests run that path through the public `Jobs` API with a compile environment whose
 //! interpreter does exactly that import and call, so the code under test is the base's job
 //! runner, cache and publication; the package's `build.py` is the only actor.
 //!
 //! The environment is a stand-in at the process boundary: a source tree whose
 //! `backends/compile/python/.venv` records the tree's lock (so no `uv sync` runs), whose
-//! `evoserve-compile toolchain --json` prints a description with a CUDA toolkit, and whose
+//! `hlse-compile toolchain --json` prints a description with a CUDA toolkit, and whose
 //! `python` imports the request's build module from the workspace and calls `compile(request)`.
 //! No GPU and no real toolchain are needed.
 
@@ -25,11 +25,11 @@ use compile::{Cache, File, Jobs, Key, Request, Source, Target, Value};
 use proto::config::{CompileConfig, PeakMemory};
 use sha2::Digest as _;
 
-/// What `evoserve-compile toolchain --json` prints: a toolchain whose CUDA toolkit is available,
+/// What `hlse-compile toolchain --json` prints: a toolchain whose CUDA toolkit is available,
 /// so a CUDA source's job runs.
 const TOOLCHAIN: &str = r#"{"interpreter":"/stand-in/python","driver":"stand-in","kernels":{"missing":"none"},"distributions":{},"triton":{"missing":"none"},"cute_dsl":{"missing":"none"},"cuda":{"available":{"version":"13.0.0","root":"/none","nvcc":"/none/nvcc","include":"/none/include","lib":"/none/lib","stubs":"/none/stubs"}},"cudnn":{"missing":"none"},"host_compiler":{"missing":"none"}}"#;
 
-/// The start of the environment's program: `evoserve-compile provision --jobs N --cache=DIR
+/// The start of the environment's program: `hlse-compile provision --jobs N --cache=DIR
 /// --file=PATH ... PIN` places each named file of the pin in the cache of pins, its content
 /// `provisioned <PIN>/<PATH>`, as the program places a verified file there; any other command
 /// falls through to the description.
@@ -54,8 +54,8 @@ if [ "$1" = provision ]; then
 fi
 "#;
 
-/// The environment's interpreter, run as `python -m evoserve_compile compile` in the workspace:
-/// what `evoserve_compile.__main__` does for a CUDA source, importing the request's build module
+/// The environment's interpreter, run as `python -m hlse_compile compile` in the workspace:
+/// what `hlse_compile.__main__` does for a CUDA source, importing the request's build module
 /// from the workspace and calling its `compile(request)`.
 const INTERPRETER: &str = r#"#!/usr/bin/env python3
 import importlib, json, pathlib, sys
@@ -78,7 +78,7 @@ fn tree(root: &Path) -> PathBuf {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
-    std::fs::write(project.join(".venv/evoserve-complete-lock"), digest).unwrap();
+    std::fs::write(project.join(".venv/hlse-complete-lock"), digest).unwrap();
 
     let executable = |path: PathBuf, text: &str| {
         use std::os::unix::fs::PermissionsExt as _;
@@ -86,7 +86,7 @@ fn tree(root: &Path) -> PathBuf {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     };
     executable(
-        bin.join("evoserve-compile"),
+        bin.join("hlse-compile"),
         &format!("{PROVISION}cat <<'EOF'\n{TOOLCHAIN}\nEOF\n"),
     );
     executable(bin.join("python"), INTERPRETER);
@@ -624,7 +624,7 @@ fn a_child_neither_reads_the_sealing_key_nor_writes_outside_its_directories() {
 }
 
 /// A CUDA source whose build module uses the file `data` of the pin `needed` from the cache of
-/// pins, recording a miss (as `evoserve_compile.fetch` does) when the cache lacks it, and also
+/// pins, recording a miss (as `hlse_compile.fetch` does) when the cache lacks it, and also
 /// tries to rewrite the file `data` of the pin `shared`, which other jobs use, and to add a file
 /// to the cache. It publishes what it read and reports which of its writes the host refused.
 const PINNED: &[File] = &[File {

@@ -842,7 +842,7 @@ class FileRewriter:
             if result is None:
                 result = self.vocab_identifier(m.group(0), kebab)
             elif kebab:
-                # A word of a kebab-case name (`evoserve-numerics`) keeps
+                # A word of a kebab-case name (`hlse-numerics`) keeps
                 # the name's separator.
                 result = result.replace("_", "-")
             if result is not None:

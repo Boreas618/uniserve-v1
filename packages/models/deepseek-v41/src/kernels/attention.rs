@@ -1,9 +1,9 @@
 //! Sliding-window and sparse compressed NVFP4/MXFP8 attention kernels.
 
-use evoserve::compute::{self, Arg, Grid, Value};
-use evoserve::kernel::{Kernel, Op, listed};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Result, register};
+use hlse::compute::{self, Arg, Grid, Value};
+use hlse::kernel::{Kernel, Op, listed};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Result, register};
 
 use super::kv::{Place, SourceRows, shared_stride};
 use super::rope::{RopeHeadsInvQuantArgs, RopeHeadsInvQuantKernel, Rotation};
@@ -550,13 +550,13 @@ impl Op for AttendRopeInvQuantDedup {
     fn from_arguments<'a>(mut arguments: Vec<Arg<'a>>) -> Result<AttendRopeInvQuantDedupArgs<'a>> {
         let len = arguments.len();
         let (Some(dedup_upack), Some(dedup_meta)) = (arguments.pop(), arguments.pop()) else {
-            return Err(evoserve::Error::new(format!(
+            return Err(hlse::Error::new(format!(
                 "{} takes 29 arguments, got {len}",
                 Self::NAME
             )));
         };
         if arguments.len() != 27 {
-            return Err(evoserve::Error::new(format!(
+            return Err(hlse::Error::new(format!(
                 "{} takes 29 arguments, got {len}",
                 Self::NAME
             )));
@@ -886,7 +886,7 @@ fn launch_attend_inv_quant(
     }
 
     if rope_q {
-        return Err(evoserve::Error::new(
+        return Err(hlse::Error::new(
             "attend_rope_inv_quant requires sm_100+ with head_dim=512, rope_dim=64, heads%16==0",
         ));
     }

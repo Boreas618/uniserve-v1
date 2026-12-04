@@ -1,5 +1,5 @@
 # The configuration of FA4's forward pass per set of constants: the source's tuning data
-# (read through `evoserve_compile.request.Request.tuned`).
+# (read through `hlse_compile.request.Request.tuned`).
 #
 # A compilation takes the first `[[configuration]]` whose `constants` its constants all
 # equal, each spelled as the kernel states it (`head_dim = 128`, `mask = "causal"`); a

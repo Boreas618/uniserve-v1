@@ -1,4 +1,4 @@
-//! `evoserve-eval run` over its public command line, against a stand-in of the
+//! `hlse-eval run` over its public command line, against a stand-in of the
 //! OpenAI chat completions API and a deployment's Prometheus exposition
 //! (`/metrics`) served in this process, and a stand-in of a deployment's admin
 //! socket (`/admin/policy`, `/admin/query`).
@@ -100,14 +100,14 @@ async fn metrics(State(reads): State<Arc<AtomicU32>>) -> Response {
         (8.0, 4, 0.75)
     };
     format!(
-        "# TYPE evoserve_requests_total counter\n\
-         evoserve_requests_total{{replica=\"0\",finish_reason=\"length\"}} {requests}\n\
-         # TYPE evoserve_requests_running gauge\n\
-         evoserve_requests_running {requests}\n\
-         # TYPE evoserve_ttft_seconds histogram\n\
-         evoserve_ttft_seconds_bucket{{le=\"+Inf\"}} {count}\n\
-         evoserve_ttft_seconds_sum {sum}\n\
-         evoserve_ttft_seconds_count {count}\n"
+        "# TYPE hlse_requests_total counter\n\
+         hlse_requests_total{{replica=\"0\",finish_reason=\"length\"}} {requests}\n\
+         # TYPE hlse_requests_running gauge\n\
+         hlse_requests_running {requests}\n\
+         # TYPE hlse_ttft_seconds histogram\n\
+         hlse_ttft_seconds_bucket{{le=\"+Inf\"}} {count}\n\
+         hlse_ttft_seconds_sum {sum}\n\
+         hlse_ttft_seconds_count {count}\n"
     )
     .into_response()
 }
@@ -160,7 +160,7 @@ async fn query(body: Bytes) -> Response {
     let form: Vec<(String, String)> = serde_urlencoded::from_bytes(&body).expect("a form");
     assert!(form.iter().any(|(key, _)| key == "q"), "a statement");
     axum::Json(json!([
-        {"time": now_ns(), "name": "evoserve_requests_total",
+        {"time": now_ns(), "name": "hlse_requests_total",
          "labels": {"finish_reason": "length", "replica": "0"}, "value": 3.0, "revision": 2},
     ]))
     .into_response()
@@ -262,24 +262,21 @@ fn a_text_point_measures_every_row_and_writes_its_bundle() {
     let config = profile(directory.path(), serve(), &rows);
     let output = directory.path().join("results");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+    let status = Command::new(env!("CARGO_BIN_EXE_hlse-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("text-standin")
         .arg("--output-root")
         .arg(&output)
         .env("TMPDIR", directory.path())
-        .env(
-            "EVOSERVE_MEASURE_LOCK",
-            directory.path().join("measure.lock"),
-        )
+        .env("HLSE_MEASURE_LOCK", directory.path().join("measure.lock"))
         .status()
         .expect("the evaluator runs");
     let bundle = output.join("text-standin");
     let summary = std::fs::read_to_string(bundle.join("summary.json")).unwrap_or_default();
     assert!(
         status.success(),
-        "evoserve-eval run exited with {status}: {summary}"
+        "hlse-eval run exited with {status}: {summary}"
     );
 
     let records: Vec<Value> = std::fs::read_to_string(bundle.join("requests.jsonl"))
@@ -361,7 +358,7 @@ fn phase_run(ends: Option<&'static str>) -> PhaseRun {
         format!(
             "#!/bin/bash\nif [ \"$3\" = --ready-fd ]; then printf '%s\\n' \"$RECORD\" >&\"$4\"; \
              exec sleep 600; fi\nprintf '%s\\n' \"$2\" >> {applied}\n{wait}\
-             echo 'evoserve: revision 2 converged (effect step, 0.1 s)'\n",
+             echo 'hlse: revision 2 converged (effect step, 0.1 s)'\n",
             applied = applied.display()
         ),
     )
@@ -419,17 +416,14 @@ command = ["touch", "{acted}"]
     std::fs::write(&config, text).expect("the profile is written");
     let output = directory.path().join("results");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+    let status = Command::new(env!("CARGO_BIN_EXE_hlse-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("timeline-standin")
         .arg("--output-root")
         .arg(&output)
         .env("TMPDIR", directory.path())
-        .env(
-            "EVOSERVE_MEASURE_LOCK",
-            directory.path().join("measure.lock"),
-        )
+        .env("HLSE_MEASURE_LOCK", directory.path().join("measure.lock"))
         .status()
         .expect("the evaluator runs");
     let bundle = output.join("timeline-standin");
@@ -471,7 +465,7 @@ fn a_change_on_an_update_phase_acts_while_the_phase_is_active() {
         origin,
         buckets,
     } = phase_run(None);
-    assert!(success, "evoserve-eval run failed: {summary} {timeline}");
+    assert!(success, "hlse-eval run failed: {summary} {timeline}");
 
     assert_eq!(applied, "<package>\n");
     assert!(acted, "{timeline}");
@@ -508,15 +502,15 @@ fn a_change_on_an_update_phase_acts_while_the_phase_is_active() {
     assert_eq!(
         observed["counter_deltas"],
         json!({
-            r#"evoserve_requests_total{finish_reason="length",replica="0"}"#: 3.0,
-            "evoserve_ttft_seconds_count": 2.0,
-            "evoserve_ttft_seconds_sum": 0.5,
+            r#"hlse_requests_total{finish_reason="length",replica="0"}"#: 3.0,
+            "hlse_ttft_seconds_count": 2.0,
+            "hlse_ttft_seconds_sum": 0.5,
         }),
         "{summary}"
     );
     assert_eq!(buckets.len(), 1);
     assert_eq!(buckets[0]["origin"], origin.as_str());
-    assert_eq!(buckets[0]["name"], "evoserve_requests_total");
+    assert_eq!(buckets[0]["name"], "hlse_requests_total");
 }
 
 /// An update that leaves its trial before the change testing it could act (it
@@ -610,17 +604,14 @@ metrics = {{ output_throughput = "higher" }}
     std::fs::write(&config, text).expect("the profile is written");
     let output = directory.path().join("results");
 
-    let mut run = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+    let mut run = Command::new(env!("CARGO_BIN_EXE_hlse-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("text-standin")
         .arg("--output-root")
         .arg(&output)
         .env("TMPDIR", directory.path())
-        .env(
-            "EVOSERVE_MEASURE_LOCK",
-            directory.path().join("measure.lock"),
-        )
+        .env("HLSE_MEASURE_LOCK", directory.path().join("measure.lock"))
         .spawn()
         .expect("the evaluator runs");
     // Far longer than the point's one-second bound and the server's start.
@@ -709,24 +700,21 @@ request_rate = 20.0
     )
     .expect("the profile is written");
     let output = directory.path().join("results");
-    let status = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+    let status = Command::new(env!("CARGO_BIN_EXE_hlse-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("shifting")
         .arg("--output-root")
         .arg(&output)
         .env("TMPDIR", directory.path())
-        .env(
-            "EVOSERVE_MEASURE_LOCK",
-            directory.path().join("measure.lock"),
-        )
+        .env("HLSE_MEASURE_LOCK", directory.path().join("measure.lock"))
         .status()
         .expect("the evaluator runs");
     let bundle = output.join("shifting");
     let summary = std::fs::read_to_string(bundle.join("summary.json")).unwrap_or_default();
     assert!(
         status.success(),
-        "evoserve-eval run exited with {status}: {summary}"
+        "hlse-eval run exited with {status}: {summary}"
     );
 
     let timeline: Value = serde_json::from_str(
@@ -816,24 +804,21 @@ load = {{ num_prompts = 2, request_rate = inf, max_concurrency = 2, warmup_reque
     )
     .expect("the profile is written");
     let output = directory.path().join("results");
-    let status = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+    let status = Command::new(env!("CARGO_BIN_EXE_hlse-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("quiet")
         .arg("--output-root")
         .arg(&output)
         .env("TMPDIR", directory.path())
-        .env(
-            "EVOSERVE_MEASURE_LOCK",
-            directory.path().join("measure.lock"),
-        )
+        .env("HLSE_MEASURE_LOCK", directory.path().join("measure.lock"))
         .status()
         .expect("the evaluator runs");
     let bundle = output.join("quiet");
     let summary = std::fs::read_to_string(bundle.join("summary.json")).unwrap_or_default();
     assert!(
         status.success(),
-        "evoserve-eval run exited with {status}: {summary}"
+        "hlse-eval run exited with {status}: {summary}"
     );
 
     let timeline: Value = serde_json::from_str(
@@ -928,17 +913,14 @@ load = {{ num_prompts = 1, request_rate = inf, max_concurrency = 2, warmup_reque
     )
     .expect("the profile is written");
     let output = directory.path().join("results");
-    Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+    Command::new(env!("CARGO_BIN_EXE_hlse-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("refused")
         .arg("--output-root")
         .arg(&output)
         .env("TMPDIR", directory.path())
-        .env(
-            "EVOSERVE_MEASURE_LOCK",
-            directory.path().join("measure.lock"),
-        )
+        .env("HLSE_MEASURE_LOCK", directory.path().join("measure.lock"))
         .status()
         .expect("the evaluator runs");
     let records: Vec<Value> =
@@ -956,7 +938,7 @@ load = {{ num_prompts = 1, request_rate = inf, max_concurrency = 2, warmup_reque
     assert!(records.iter().all(|record| record["success"] == false));
 }
 
-/// Runs `evoserve-eval run` on `config`'s point `point` into `output`, with the
+/// Runs `hlse-eval run` on `config`'s point `point` into `output`, with the
 /// measurement lock `lock` and the further variables `environment`; its exit
 /// status and its standard error.
 fn run_point(
@@ -966,17 +948,17 @@ fn run_point(
     lock: Option<&Path>,
     environment: &[(&str, &str)],
 ) -> (std::process::ExitStatus, String) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hlse-eval"));
     command
         .args(["run", "--config"])
         .arg(config)
         .arg(point)
         .arg("--output-root")
         .arg(output)
-        .env_remove("EVOSERVE_MEASURE_LOCK")
+        .env_remove("HLSE_MEASURE_LOCK")
         .envs(environment.iter().copied());
     if let Some(lock) = lock {
-        command.env("EVOSERVE_MEASURE_LOCK", lock);
+        command.env("HLSE_MEASURE_LOCK", lock);
     }
     let result = command.output().expect("the evaluator runs");
     (
@@ -1085,7 +1067,7 @@ metrics = {{ output_throughput = "higher" }}
             assert!(!text.contains(secret), "{} holds {secret}", path.display());
         }
     }
-    let plan = Command::new(env!("CARGO_BIN_EXE_evoserve-eval"))
+    let plan = Command::new(env!("CARGO_BIN_EXE_hlse-eval"))
         .args(["plan", "--config"])
         .arg(&config)
         .arg("text-standin")
@@ -1197,7 +1179,7 @@ metrics = {{ output_throughput = "higher" }}
     assert_eq!(summary["ok_count"], 1, "{summary}");
 }
 
-/// The evaluator takes the host's measurement lock that `EVOSERVE_MEASURE_LOCK`
+/// The evaluator takes the host's measurement lock that `HLSE_MEASURE_LOCK`
 /// names: through the descriptor of a launcher that holds it and runs the
 /// evaluator under it; it refuses to run while another process holds it, or
 /// when no lock is named.
@@ -1216,13 +1198,13 @@ fn the_measurement_lock_is_one_domain_with_the_launchers() {
     let launched = Command::new("flock")
         .arg("-x")
         .arg(&lock)
-        .arg(env!("CARGO_BIN_EXE_evoserve-eval"))
+        .arg(env!("CARGO_BIN_EXE_hlse-eval"))
         .args(["run", "--config"])
         .arg(&config)
         .arg("text-standin")
         .arg("--output-root")
         .arg(directory.path().join("under-launcher"))
-        .env("EVOSERVE_MEASURE_LOCK", &lock)
+        .env("HLSE_MEASURE_LOCK", &lock)
         .output()
         .expect("flock runs the evaluator");
     assert!(
@@ -1265,7 +1247,7 @@ fn the_measurement_lock_is_one_domain_with_the_launchers() {
         &[],
     );
     assert_eq!(status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("EVOSERVE_MEASURE_LOCK"), "{stderr}");
+    assert!(stderr.contains("HLSE_MEASURE_LOCK"), "{stderr}");
 }
 
 /// A GSM8K run records the identity of the checkpoint its server's package
@@ -1285,7 +1267,7 @@ fn a_gsm8k_run_records_the_content_of_the_checkpoint_it_served() {
         package.join("Cargo.toml"),
         format!(
             "[package]\nname = \"cell\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n\
-             [package.metadata.evoserve]\nmodel_dir = \"{}\"\n",
+             [package.metadata.hlse]\nmodel_dir = \"{}\"\n",
             checkpoint.display()
         ),
     )

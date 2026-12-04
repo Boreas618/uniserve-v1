@@ -492,7 +492,7 @@ impl GroupId {
 }
 
 /// Wire tag identifying a registered cross-host transfer transport (`0` / `1`, mapped to
-/// transport registrations outside `evoserve-core` so core carries no vendor names).
+/// transport registrations outside `hlse-core` so core carries no vendor names).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]
@@ -741,7 +741,7 @@ pub enum Location {
 }
 
 /// A page a step needs, or a copy the base may keep, as the queue pair's allocator is asked for
-/// it (`evoserve::allocator::Demand`).
+/// it (`hlse::allocator::Demand`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Serialize))]
 #[cfg_attr(all(not(verus_keep_ghost), feature = "serde"), derive(serde::Deserialize))]

@@ -4,7 +4,7 @@
 
 #include <cstdint>
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_cat2_last_axis_u128(
+extern "C" __global__ void __launch_bounds__(256) hlse_cat2_last_axis_u128(
     const uint8_t* __restrict__ left,
     const uint8_t* __restrict__ right,
     uint8_t* __restrict__ out,

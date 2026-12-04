@@ -3,7 +3,7 @@
 // Fused dual RMSNorm + horizontal concatenation (`[tokens, width] || [tokens, width] ->
 // [tokens, 2 * width]`) for Qwen3.6's MTP entry and chained draft passes.
 //
-// `evoserve_embed_dual_rms_norm_cat_bf16` additionally fuses the replicated token-embedding
+// `hlse_embed_dual_rms_norm_cat_bf16` additionally fuses the replicated token-embedding
 // gather (`embed_table[ids[row]]`) into `blockIdx.y == 0`, eliminating 3 `embedding` kernel
 // launches and 3 `[tokens, width]` global-memory round-trips per step.
 //
@@ -16,7 +16,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -147,7 +147,7 @@ __device__ __forceinline__ void rms_norm_row_bf16(
 // `blockIdx.y == 0` gathers `embed_table[ids[row]]` and normalizes with `left_weight` into
 // `out[row, 0..width)`.
 // `blockIdx.y == 1` normalizes `right[row]` with `right_weight` into `out[row, width..2*width)`.
-extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_cat_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_embed_dual_rms_norm_cat_bf16(
     const uint32_t* ids,
     const __nv_bfloat16* __restrict__ embed_table,
     const __nv_bfloat16* __restrict__ left_weight,
@@ -159,8 +159,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_c
     float eps,
     int32_t centred) {
   // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(left_weight);
-  EVOSERVE_PDL_CONSTANT(right_weight);
+  HLSE_PDL_CONSTANT(left_weight);
+  HLSE_PDL_CONSTANT(right_weight);
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t half = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -206,7 +206,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_embed_dual_rms_norm_c
 // Grid: `(tokens, 2, 1)`, Block: `(256, 1, 1)` (8 warps).
 // `blockIdx.y == 0` normalizes `left` with `left_weight` into `out[row, 0..width)`.
 // `blockIdx.y == 1` normalizes `right` with `right_weight` into `out[row, width..2*width)`.
-extern "C" __global__ void __launch_bounds__(256) evoserve_dual_rms_norm_cat_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_dual_rms_norm_cat_bf16(
     const __nv_bfloat16* left,
     const __nv_bfloat16* __restrict__ left_weight,
     const __nv_bfloat16* right,
@@ -216,8 +216,8 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_dual_rms_norm_cat_bf1
     float eps,
     int32_t centred) {
   // The RMSNorm gains, model parameters no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(left_weight);
-  EVOSERVE_PDL_CONSTANT(right_weight);
+  HLSE_PDL_CONSTANT(left_weight);
+  HLSE_PDL_CONSTANT(right_weight);
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t half = static_cast<int32_t>(blockIdx.y);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);

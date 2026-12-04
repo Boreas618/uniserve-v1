@@ -1,5 +1,5 @@
 //! Typed subprocess IPC protocol for running FFmpeg codecs, container probing, audio and video
-//! condition reading, and MP4 muxing inside a long-lived `evoserve-media` child process. Images
+//! condition reading, and MP4 muxing inside a long-lived `hlse-media` child process. Images
 //! decode in the calling process ([`crate::read::read_image`]) and never cross this boundary.
 //!
 //! Control envelopes ([`Request`] and [`Response`]) travel as MessagePack frames over a dedicated
@@ -9,7 +9,7 @@
 //!
 //! The child process is supervised by a Linux `pidfd`, a lifeline pipe (`--lifeline`), and an
 //! exit-reason memory file (`service::exit_reason`), matching the workspace's supervision model.
-//! [`SupervisedClient`] lazily spawns `evoserve-media` on first FFmpeg call and spawns a fresh one
+//! [`SupervisedClient`] lazily spawns `hlse-media` on first FFmpeg call and spawns a fresh one
 //! for the next call once a child exited.
 //!
 //! The parent bounds every call and the child's resources ([`crate::limits`]): a call that is not

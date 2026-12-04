@@ -25,7 +25,7 @@
 // `cudnnBackendExecute` and nothing else. The workspace comes from the stream's
 // pool, so a captured graph records it like any other work.
 //
-// The call structure (`launch_conv` in `src/functional.rs`, `evoserve_conv_call`) carries three spatial axes for every convolution, so this
+// The call structure (`launch_conv` in `src/functional.rs`, `hlse_conv_call`) carries three spatial axes for every convolution, so this
 // module always describes three spatial dimensions: a 1-d convolution passes
 // `[l, 1, 1]`, whose filters and strides are trivial along the other two, and
 // cuDNN's arithmetic with them is the 1-d convolution's.
@@ -44,7 +44,7 @@
 // output's order, so it is told it.
 //
 // The element types are the module's, known when it is compiled: the kernel's constants
-// define `EVOSERVE_CONV_INPUT`, `EVOSERVE_CONV_WEIGHT` and `EVOSERVE_CONV_OUTPUT` as
+// define `HLSE_CONV_INPUT`, `HLSE_CONV_WEIGHT` and `HLSE_CONV_OUTPUT` as
 // cuDNN's data types of the operands' element types (`launch_conv` in `src/functional.rs`). cuDNN computes every convolution here in FP32, which keeps
 // the video VAE's precision and lets the engine use its tensor cores for it.
 //
@@ -76,9 +76,9 @@
 #include <string>
 #include <vector>
 
-#if !defined(EVOSERVE_CONV_INPUT) || !defined(EVOSERVE_CONV_WEIGHT) || \
-    !defined(EVOSERVE_CONV_OUTPUT)
-#error "the kernel's constants define EVOSERVE_CONV_INPUT, _WEIGHT and _OUTPUT"
+#if !defined(HLSE_CONV_INPUT) || !defined(HLSE_CONV_WEIGHT) || \
+    !defined(HLSE_CONV_OUTPUT)
+#error "the kernel's constants define HLSE_CONV_INPUT, _WEIGHT and _OUTPUT"
 #endif
 
 namespace {
@@ -89,19 +89,19 @@ constexpr bool computed(cudnnDataType_t type) {
   return type == CUDNN_DATA_FLOAT || type == CUDNN_DATA_HALF || type == CUDNN_DATA_BFLOAT16;
 }
 
-static_assert(computed(EVOSERVE_CONV_INPUT) && computed(EVOSERVE_CONV_WEIGHT) &&
-                  computed(EVOSERVE_CONV_OUTPUT),
+static_assert(computed(HLSE_CONV_INPUT) && computed(HLSE_CONV_WEIGHT) &&
+                  computed(HLSE_CONV_OUTPUT),
               "a convolution's element types are those cuDNN computes: f32, f16 or bf16");
 
 // Whether this module's input element type is FP32, the only precision whose
 // convolution has a TF32 choice to make.
-constexpr bool kFp32Inputs = EVOSERVE_CONV_INPUT == CUDNN_DATA_FLOAT;
+constexpr bool kFp32Inputs = HLSE_CONV_INPUT == CUDNN_DATA_FLOAT;
 
 /// Whether a call computes over FP32 storage: a biased call into an output narrower than FP32,
 /// whose bias is added to the FP32 sum before the one rounding into the output. Its graph is
 /// cuDNN's FP32 convolution, over its operands widened to FP32 and into an FP32 buffer.
-bool staged(const evoserve_conv_call& call) {
-  return call.bias != nullptr && EVOSERVE_CONV_OUTPUT != CUDNN_DATA_FLOAT;
+bool staged(const hlse_conv_call& call) {
+  return call.bias != nullptr && HLSE_CONV_OUTPUT != CUDNN_DATA_FLOAT;
 }
 
 /// The alignment every tensor of this program is passed to cuDNN with.
@@ -124,7 +124,7 @@ constexpr int32_t kSpatial = 3;
 
 /// Writes `message` into an entry's error buffer and returns its status.
 int32_t refuse(char* error, const char* message) {
-  std::snprintf(error, EVOSERVE_MESSAGE, "%s", message);
+  std::snprintf(error, HLSE_MESSAGE, "%s", message);
   return 1;
 }
 
@@ -161,7 +161,7 @@ struct Executable {
 };
 
 /// The executable of a shape, from the process's cache or from cuDNN's heuristic.
-Executable executable_of(const evoserve_conv_call& call, const std::string& key,
+Executable executable_of(const hlse_conv_call& call, const std::string& key,
                          cudnnHandle_t handle, char* error, int32_t* status) {
   static std::mutex mutex;
   static std::map<std::string, Executable> executables;
@@ -209,7 +209,7 @@ Executable executable_of(const evoserve_conv_call& call, const std::string& key,
     if (cudnnBackendFinalize(descriptor) == CUDNN_STATUS_SUCCESS) {
       return true;
     }
-    std::snprintf(error, EVOSERVE_MESSAGE,
+    std::snprintf(error, HLSE_MESSAGE,
                   "cudnnBackendFinalize failed on %s: dims [%lld %lld %lld %lld %lld] strides "
                   "[%lld %lld %lld %lld %lld] dtype %d",
                   which, static_cast<long long>(dims[0]), static_cast<long long>(dims[1]),
@@ -245,9 +245,9 @@ Executable executable_of(const evoserve_conv_call& call, const std::string& key,
   // The tensors the convolution reads and writes: the call's own, or for a staged call FP32
   // buffers of their shapes and orders - the widened operands, and the sum the bias kernel rounds
   // into the output.
-  const cudnnDataType_t x_type = staged(call) ? CUDNN_DATA_FLOAT : EVOSERVE_CONV_INPUT;
-  const cudnnDataType_t w_type = staged(call) ? CUDNN_DATA_FLOAT : EVOSERVE_CONV_WEIGHT;
-  const cudnnDataType_t y_type = staged(call) ? CUDNN_DATA_FLOAT : EVOSERVE_CONV_OUTPUT;
+  const cudnnDataType_t x_type = staged(call) ? CUDNN_DATA_FLOAT : HLSE_CONV_INPUT;
+  const cudnnDataType_t w_type = staged(call) ? CUDNN_DATA_FLOAT : HLSE_CONV_WEIGHT;
+  const cudnnDataType_t y_type = staged(call) ? CUDNN_DATA_FLOAT : HLSE_CONV_OUTPUT;
 
   int64_t x_dims[5];
   int64_t x_strides[5];
@@ -702,7 +702,7 @@ void add_bias(void* y, const float* sum, const void* bias, int64_t elements, int
 /// The key of one shape's executable: the tensors, the config, the element
 /// types and the device, because an executable belongs to a device's cuDNN
 /// context.
-std::string executable_key(const evoserve_conv_call& call, int32_t device) {
+std::string executable_key(const hlse_conv_call& call, int32_t device) {
   std::string key;
   auto append = [&key](const char* name, const int64_t* values, int32_t count) {
     key += name;
@@ -726,11 +726,11 @@ std::string executable_key(const evoserve_conv_call& call, int32_t device) {
   }
   key += call.transposed != 0 ? "_transposed" : "_forward";
   key += '_';
-  key += std::to_string(EVOSERVE_CONV_INPUT);
+  key += std::to_string(HLSE_CONV_INPUT);
   key += '_';
-  key += std::to_string(EVOSERVE_CONV_WEIGHT);
+  key += std::to_string(HLSE_CONV_WEIGHT);
   key += '_';
-  key += std::to_string(EVOSERVE_CONV_OUTPUT);
+  key += std::to_string(HLSE_CONV_OUTPUT);
   // The engine the executable holds depends on the call's TF32 permission...
   key += call.tf32 != 0 ? "_tf32" : "_exact";
   // ...and on the iteration order, because the two orders' tensor descriptors make different
@@ -746,7 +746,7 @@ std::string executable_key(const evoserve_conv_call& call, int32_t device) {
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(const evoserve_conv_call* call, void* stream) {
+extern "C" int32_t hlse_launch(const hlse_conv_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -853,8 +853,8 @@ extern "C" int32_t evoserve_launch(const evoserve_conv_call* call, void* stream)
   if (executable.staged) {
     const int64_t input_elements = elements_of(call->input_shape);
     const int64_t weight_elements = elements_of(call->weight_shape);
-    const bool widen_input = EVOSERVE_CONV_INPUT != CUDNN_DATA_FLOAT;
-    const bool widen_weight = EVOSERVE_CONV_WEIGHT != CUDNN_DATA_FLOAT;
+    const bool widen_input = HLSE_CONV_INPUT != CUDNN_DATA_FLOAT;
+    const bool widen_weight = HLSE_CONV_WEIGHT != CUDNN_DATA_FLOAT;
     if ((widen_input && !fp32_buffer(&wide_input, input_elements)) ||
         (widen_weight && !fp32_buffer(&wide_weight, weight_elements)) ||
         !fp32_buffer(&sum, elements)) {
@@ -862,13 +862,13 @@ extern "C" int32_t evoserve_launch(const evoserve_conv_call* call, void* stream)
       return refuse(error, "a convolution's FP32 buffers could not be allocated");
     }
     if (widen_input) {
-      widen(static_cast<float*>(wide_input), call->input, input_elements, EVOSERVE_CONV_INPUT,
+      widen(static_cast<float*>(wide_input), call->input, input_elements, HLSE_CONV_INPUT,
             on_stream);
       input = wide_input;
     }
     if (widen_weight) {
       widen(static_cast<float*>(wide_weight), call->weight, weight_elements,
-            EVOSERVE_CONV_WEIGHT, on_stream);
+            HLSE_CONV_WEIGHT, on_stream);
       weight = wide_weight;
     }
     if (cudaGetLastError() != cudaSuccess) {
@@ -920,7 +920,7 @@ extern "C" int32_t evoserve_launch(const evoserve_conv_call* call, void* stream)
     const float* const fp32_sum =
         executable.staged ? static_cast<const float*>(sum) : static_cast<const float*>(call->out);
     add_bias(call->out, fp32_sum, call->bias, elements, channels,
-             call->channels_last != 0 ? 1 : spatial, EVOSERVE_CONV_OUTPUT, on_stream);
+             call->channels_last != 0 ? 1 : spatial, HLSE_CONV_OUTPUT, on_stream);
     if (cudaGetLastError() != cudaSuccess) {
       release();
       return refuse(error, "a convolution's bias could not be added");

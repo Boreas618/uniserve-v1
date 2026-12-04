@@ -12,14 +12,14 @@ projects and caches the one key/value head its four query heads read under
 grouped-query attention. Its greedy chat outputs agree with the outputs of a
 tensor group of four ranks on this host, which divides both, by the rule of
 vLLM's ``check_logprobs_close``
-(:func:`evoserve_testing.chat.assert_logprobs_close`): the tokens are equal,
+(:func:`hlse_testing.chat.assert_logprobs_close`): the tokens are equal,
 or at their first difference each side's token is among the other side's
 five most likely tokens, as a change in reduction order may break a near
 tie. Two outputs that agree on every position both reached have the same
 length.
 
 The Qwen3-30B-A3B case's second host is the run's peer host (``--peer-host``,
-:mod:`evoserve_testing.remote`); without one the test is skipped. The case
+:mod:`hlse_testing.remote`); without one the test is skipped. The case
 leases four GPUs of this host and its daemon on the second host runs on the
 run's ``--peer-devices`` there, four of them.
 """
@@ -27,11 +27,11 @@ run's ``--peer-devices`` there, four of them.
 from __future__ import annotations
 
 import pytest
-from evoserve_testing import chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments, two_hosts
-from evoserve_testing.packages import merged
-from evoserve_testing.remote import RemoteHost
+from hlse_testing import chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments, two_hosts
+from hlse_testing.packages import merged
+from hlse_testing.remote import RemoteHost
 
 # Each case serves on four GPUs of this host.
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.gpus(4)]

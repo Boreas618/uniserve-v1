@@ -328,7 +328,7 @@ __device__ __forceinline__ void kv_write_scaled_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_kv_write_scaled_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_kv_write_scaled_bf16(
     const __nv_bfloat16* key_src,
     const __nv_bfloat16* value_src,
     const int32_t* slots,
@@ -368,7 +368,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_kv_write_scaled_bf16(
       row_width);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_kv_write_scaled_f32(
+extern "C" __global__ void __launch_bounds__(256) hlse_kv_write_scaled_f32(
     const float* key_src,
     const float* value_src,
     const int32_t* slots,

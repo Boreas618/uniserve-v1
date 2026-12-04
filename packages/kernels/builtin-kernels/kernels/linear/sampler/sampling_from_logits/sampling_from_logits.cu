@@ -47,7 +47,7 @@
 // token the greedy pass chose.
 //
 // The module is a cubin of one entry: its build module names the entry and
-// defines the warps of a block (`EVOSERVE_WARPS`), and each entry reads its
+// defines the warps of a block (`HLSE_WARPS`), and each entry reads its
 // arguments in the order its Rust kernel launches them. Launches synchronize
 // nothing, so CUDA graphs capture them.
 
@@ -55,8 +55,8 @@
 
 #include <cstdint>
 
-#if !defined(EVOSERVE_WARPS)
-#error "the build module defines EVOSERVE_WARPS"
+#if !defined(HLSE_WARPS)
+#error "the build module defines HLSE_WARPS"
 #endif
 
 namespace {
@@ -65,7 +65,7 @@ using u32 = unsigned int;
 using u64 = unsigned long long;
 
 constexpr int kWarp = 32;
-constexpr int kWarps = EVOSERVE_WARPS;
+constexpr int kWarps = HLSE_WARPS;
 constexpr int kThreads = kWarps * kWarp;
 constexpr u32 kFull = 0xffffffffu;
 
@@ -1028,7 +1028,7 @@ __device__ void distribute_row(Shared& shared, const float* values, int vocabula
 // none, or whose kept candidates hold a NaN or +inf, reports 0 and holds
 // token 0. One block per row.
 extern "C" __global__ void __launch_bounds__(kThreads)
-    evoserve_sampling_from_logits(const float* logits, int64_t row_stride, int rows, int vocabulary,
+    hlse_sampling_from_logits(const float* logits, int64_t row_stride, int rows, int vocabulary,
                                   const float* parameters, const float* draws, int32_t* tokens,
                                   int32_t* valid) {
   __shared__ Shared shared;
@@ -1056,7 +1056,7 @@ extern "C" __global__ void __launch_bounds__(kThreads)
            row);
 }
 
-// The distribution `evoserve_sampling_from_logits` draws each row's token from,
+// The distribution `hlse_sampling_from_logits` draws each row's token from,
 // over the same kept set: the shaped logits, their row stride, the row count,
 // the vocabulary (at most `kMaxVocabulary`) and each row's parameters as the
 // draw reads them; then the output, `[rows, vocabulary]` FP32 at its own row
@@ -1065,7 +1065,7 @@ extern "C" __global__ void __launch_bounds__(kThreads)
 // zero everywhere in a row the draw reports unusable. The output must not
 // overlap the logits. One block per row.
 extern "C" __global__ void __launch_bounds__(kThreads)
-    evoserve_sampling_distribution(const float* logits, int64_t row_stride, int rows,
+    hlse_sampling_distribution(const float* logits, int64_t row_stride, int rows,
                                    int vocabulary, const float* parameters, float* distribution,
                                    int64_t distribution_stride, int32_t* valid) {
   __shared__ Shared shared;
@@ -1093,7 +1093,7 @@ extern "C" __global__ void __launch_bounds__(kThreads)
 // its row stride, one at the chosen token and zero elsewhere. One block per
 // row.
 extern "C" __global__ void __launch_bounds__(kThreads)
-    evoserve_sampling_one_hot(const uint32_t* tokens, int rows, int vocabulary,
+    hlse_sampling_one_hot(const uint32_t* tokens, int rows, int vocabulary,
                               float* distribution, int64_t distribution_stride) {
   const int row = blockIdx.x;
   if (row >= rows) return;

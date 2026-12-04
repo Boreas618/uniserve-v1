@@ -8,7 +8,7 @@ and 1D `128x4 VEC32_UE8M0` pre-swizzled `h_scales`) never invalidate
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -29,7 +29,7 @@ def compile(request):
     )
     cuda.native(request, [unit], libraries=["cuda"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "a_ptr": "*u8",
             "a_sc_ptr": "*u8",

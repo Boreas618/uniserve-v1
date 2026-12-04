@@ -39,9 +39,9 @@ DATA_PLANE_MODEL = rh.ModelSpec(
             mutations=(
                 rh.Mutation(
                     "core/src/key.rs",
-                    '    let mut digest = Digest::new(b"evoserve-page-root");\n'
+                    '    let mut digest = Digest::new(b"hlse-page-root");\n'
                     "    digest.bytes(&seed.0);",
-                    '    let mut digest = Digest::new(b"evoserve-page-root");\n'
+                    '    let mut digest = Digest::new(b"hlse-page-root");\n'
                     "    let _ = &seed.0;",
                 ),
             ),
@@ -123,7 +123,7 @@ SIBLING_GUARDS: tuple[tuple[str, str, str], ...] = (
     (
         "LayoutBlind",
         "backends/storage-server/src/mooncake.rs",
-        '            "evoserve_{}_{}_{}-{}",\n'
+        '            "hlse_{}_{}_{}-{}",\n'
         "            key.hex(),\n"
         "            self.shape.layout.hex(),\n"
         "            self.shape.kv_head_offset,\n"

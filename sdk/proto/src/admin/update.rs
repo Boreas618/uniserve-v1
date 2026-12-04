@@ -176,7 +176,7 @@ pub struct Rates {
 }
 
 /// What a trial read, as the update's report states it: the readings the base publishes as the
-/// deployment's series for the controller that judges the trial (`evoserve::controller::TRIAL_*`).
+/// deployment's series for the controller that judges the trial (`hlse::controller::TRIAL_*`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrialReport {
     /// How long the trial has run.

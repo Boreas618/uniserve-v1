@@ -34,9 +34,9 @@ fn package(directory: &Path, hosts: &[&str], join: u16) -> PathBuf {
     package
 }
 
-/// `evoserve serve PACKAGE ARGUMENTS` under the runtime and state directory `directory`.
+/// `hlse serve PACKAGE ARGUMENTS` under the runtime and state directory `directory`.
 fn serve(directory: &Path, package: &Path, arguments: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_evoserve"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hlse"));
     command
         .arg("serve")
         .arg(package)
@@ -85,9 +85,9 @@ fn a_node_started_as_its_entry_joins_and_is_reached_at_it() {
             join_wait: JOIN_WAIT,
             node_lease: DEFAULT_NODE_LEASE,
             storage: Default::default(),
-            // The `evoserve` executable the follower runs: the leader starts its engines as its
+            // The `hlse` executable the follower runs: the leader starts its engines as its
             // `engine` command, as a daemon of it starts them from its own image.
-            image: env!("CARGO_BIN_EXE_evoserve").into(),
+            image: env!("CARGO_BIN_EXE_hlse").into(),
         },
         Some(join),
     )

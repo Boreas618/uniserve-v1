@@ -129,7 +129,7 @@
 //! deployment.
 //!
 //! **Program.** The deployment's KV program, a wasm32 module of its policy
-//! package that decides the path of a handoff (`evoserve::kv`). Its head sets it
+//! package that decides the path of a handoff (`hlse::kv`). Its head sets it
 //! on every Storage Server of the deployment ([`Request::Program`]), and what the
 //! program logged and how its outputs were refused is drained by the head
 //! ([`Request::ProgramRecords`]).
@@ -533,7 +533,7 @@ pub enum Request {
     Expose {
         deployment: String,
         ranges: Vec<Extent>,
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
         write: bool,
     },
     /// From another host's Transfer Server: the operations of the peer's exposure `exposure`
@@ -745,7 +745,7 @@ pub enum Request {
     },
     /// From a head: run `program` as its deployment's KV program on this
     /// server from now on, or none. The module must be a KV program
-    /// (`evoserve::kv::KvPolicy`) of this build's program interface.
+    /// (`hlse::kv::KvPolicy`) of this build's program interface.
     /// The same module with the same name and arguments keeps the running
     /// instance and takes the new period; any other is a new
     /// instance, restored from the state the program saved as `<name>.state`
@@ -860,7 +860,7 @@ pub struct ProgramRecord {
 pub enum ProgramEvent {
     /// A record the program wrote with the `log` crate.
     Log {
-        level: evoserve::kv::Level,
+        level: hlse::kv::Level,
         text: String,
     },
     /// The instance ended: it panicked, ran past its fuel or memory,
@@ -1082,7 +1082,7 @@ pub enum Event {
         request: u64,
         peer: u64,
         ranges: Vec<Exposed>,
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
         write: bool,
     },
     /// To the Transfer Server: create device storage of at least `bytes` on

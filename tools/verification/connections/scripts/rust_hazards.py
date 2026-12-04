@@ -347,7 +347,7 @@ CONNECTIONS_MODEL = shared_rust_hazards.ModelSpec(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Run Rust-side hazard checks for evoserve_core::connections."
+        description="Run Rust-side hazard checks for hlse_core::connections."
     )
     ap.add_argument("--deps-dir", type=Path, default=None)
     ap.add_argument("--workers", type=int, default=8)

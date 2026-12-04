@@ -1236,7 +1236,7 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_and_bloc
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-#ifndef EVOSERVE_KERNEL_SELECT_TOPK_CANDIDATES_REG512
+#ifndef HLSE_KERNEL_SELECT_TOPK_CANDIDATES_REG512
 extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_candidates(
     const uint32_t* __restrict__ scores,
     const int32_t* __restrict__ candidates,
@@ -1280,9 +1280,9 @@ extern "C" __global__ void __launch_bounds__(1024, 2) dsv41_select_topk_candidat
   radix_topk_row<DSV41_TOPK, true, true, false>(row, out_row, cand_row, eff_cap, visible);
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // !EVOSERVE_KERNEL_SELECT_TOPK_CANDIDATES_REG512
+#endif  // !HLSE_KERNEL_SELECT_TOPK_CANDIDATES_REG512
 
-#ifdef EVOSERVE_KERNEL_BLKMAX
+#ifdef HLSE_KERNEL_BLKMAX
 // ============================================================================
 // Mathematically Exact Block-Max Superset Top-K — 512 threads/CTA:
 //   - `dsv41_select_topk_full_blkmax`: 1-pass sample+filter over pre-emitted
@@ -1723,7 +1723,7 @@ __device__ __forceinline__ uint32_t load_vec_row_512(
 
 }  // namespace blkmax
 
-#if defined(EVOSERVE_KERNEL_SELECT_TOPK_CANDIDATES_REG512)
+#if defined(HLSE_KERNEL_SELECT_TOPK_CANDIDATES_REG512)
 // 1-pass register-resident 512-thread candidate top-k (`eff_cap <= 16384`, `TOPK <= 512`,
 // `CBLOCK == 8`): eliminates threshold sampling (1,024 stride-16 scalar LDGs), second HBM scan,
 // SMEM candidate buffer, and `warp_alloc` in emit via pre-zeroed `s_bitmap` behind PDL wait.
@@ -1849,7 +1849,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_candidate
 }
 #endif
 
-#if defined(EVOSERVE_KERNEL_SELECT_TOPK_FULL_BLKMAX)
+#if defined(HLSE_KERNEL_SELECT_TOPK_FULL_BLKMAX)
 extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_full_blkmax(
     const uint32_t* __restrict__ scores,
     const uint32_t* __restrict__ blk_max,
@@ -2247,7 +2247,7 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_topk_full_blkm
 }
 #endif
 
-#if defined(EVOSERVE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX)
+#if defined(HLSE_KERNEL_SELECT_CANDIDATE_BLOCKS_BLKMAX)
 extern "C" __global__ void __launch_bounds__(512, 2) dsv41_select_candidate_blocks_blkmax(
     const uint32_t* __restrict__ blk_max,
     const int32_t* __restrict__ slots,

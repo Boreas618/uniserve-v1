@@ -3,8 +3,8 @@
 Every step's inputs come from the requests' progress on the device: a staged
 row takes its prompt tokens and positions, any other row its next token and
 its proposals, at its length's cache positions, each layer's page table's
-cache slots and its stream's draws (``evoserve::progress``), and every row the
-pages of its recurrent state (``evoserve::context::Field``). The draws are the
+cache slots and its stream's draws (``hlse::progress``), and every row the
+pages of its recurrent state (``hlse::context::Field``). The draws are the
 base's Philox addressing (``backends/engine/src/batch/philox.rs``), checked here
 against the Random123 known-answer vectors the base's own test states.
 """
@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
-from evoserve_testing.kernels import u32
+from hlse_testing.devices import check_cuda as _checked
+from hlse_testing.kernels import u32
 
 torch = pytest.importorskip("torch")
 

@@ -46,10 +46,10 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, VecDeque};
 use std::num::NonZeroU32;
 
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::{Request, RequestId};
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::{Request, RequestId};
+use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 
 /// A step the schedule granted a request and holds to be on the device.
 #[derive(Clone, Copy, Debug)]
@@ -352,9 +352,9 @@ pub fn register(keep: f64) {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::schedule::{BlockId, Bucket, GroupId};
-    use evoserve::time::Instant;
-    use evoserve_testing::{Base, Record, budget};
+    use hlse::schedule::{BlockId, Bucket, GroupId};
+    use hlse::time::Instant;
+    use hlse_testing::{Base, Record, budget};
 
     use super::*;
 

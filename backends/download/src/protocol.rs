@@ -1,4 +1,4 @@
-//! The helper's side of the `evoserve-download` interface ([`service::download`]): the service
+//! The helper's side of the `hlse-download` interface ([`service::download`]): the service
 //! that answers its requests, and the descriptors and lifeline the helper takes from its
 //! supervisor.
 //!
@@ -19,7 +19,7 @@ use crate::error::Result;
 use crate::hub::{HubAsset, HubSettings};
 use crate::source::{CheckpointResolver, HubSource, LocalSource, ResolvedCheckpoint};
 
-/// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `evoserve-download`,
+/// Dispatcher executing [`Request`]s against a [`CheckpointResolver`] inside `hlse-download`,
 /// and pinned requests against its Hugging Face Hub source.
 #[derive(Default)]
 pub struct Service {

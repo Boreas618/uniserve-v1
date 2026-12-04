@@ -14,12 +14,12 @@
 //! columns and 160 of the shared expert's; NVFP4 experts; up to 256 tokens a step in requests of
 //! 1 to 4 positions. A call of another shape is refused.
 
-use evoserve::compute::{self, Arg, Grid, Source, collective};
-use evoserve::context::{self, Field};
-use evoserve::kernel::Kernel;
-use evoserve::mesh::Axis;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Grid, Source, collective};
+use hlse::context::{self, Field};
+use hlse::kernel::Kernel;
+use hlse::mesh::Axis;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 use layers::ops::{
     GatedDeltaMoe, GatedDeltaMoeArgs, GatedDeltaMoePack, GatedDeltaMoePackArgs, MATRICES, WINDOW,
 };
@@ -63,22 +63,22 @@ const PART_TAIL: usize = 3;
 
 const CHAIN: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "gdn/chain_build.py"),
-        evoserve::kernel_file!("chain.cu", "gdn/chain.cu"),
-        evoserve::kernel_file!("common.cuh", "gdn/common.cuh"),
-        evoserve::kernel_file!("tc.cuh", "gdn/tc.cuh"),
-        evoserve::kernel_file!("weights.cuh", "gdn/weights.cuh"),
-        evoserve::kernel_file!("gdn_layer.h", "gdn/gdn_layer.h"),
+        hlse::kernel_file!("build.py", "gdn/chain_build.py"),
+        hlse::kernel_file!("chain.cu", "gdn/chain.cu"),
+        hlse::kernel_file!("common.cuh", "gdn/common.cuh"),
+        hlse::kernel_file!("tc.cuh", "gdn/tc.cuh"),
+        hlse::kernel_file!("weights.cuh", "gdn/weights.cuh"),
+        hlse::kernel_file!("gdn_layer.h", "gdn/gdn_layer.h"),
     ],
     module: "build",
 };
 
 const PACK: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "gdn/pack_build.py"),
-        evoserve::kernel_file!("pack.cu", "gdn/pack.cu"),
-        evoserve::kernel_file!("weights.cuh", "gdn/weights.cuh"),
-        evoserve::kernel_file!("pack.h", "gdn/pack.h"),
+        hlse::kernel_file!("build.py", "gdn/pack_build.py"),
+        hlse::kernel_file!("pack.cu", "gdn/pack.cu"),
+        hlse::kernel_file!("weights.cuh", "gdn/weights.cuh"),
+        hlse::kernel_file!("pack.h", "gdn/pack.h"),
     ],
     module: "build",
 };

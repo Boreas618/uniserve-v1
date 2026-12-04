@@ -56,14 +56,14 @@ impl Module {
     }
 }
 
-/// The C entry every native module exports: `int32_t evoserve_launch(const <call>* call, void*
+/// The C entry every native module exports: `int32_t hlse_launch(const <call>* call, void*
 /// stream)`, its call structure being the kernel's own.
-pub const LAUNCH_ENTRY: &str = "evoserve_launch";
+pub const LAUNCH_ENTRY: &str = "hlse_launch";
 
 /// The C entry a native module that reads files published beside its library exports:
-/// `int32_t evoserve_load(LoadCall* call, void* stream)`, called once when the module is loaded
+/// `int32_t hlse_load(LoadCall* call, void* stream)`, called once when the module is loaded
 /// with the directory of its files.
-pub const LOAD_ENTRY: &str = "evoserve_load";
+pub const LOAD_ENTRY: &str = "hlse_load";
 
 /// A compiled module read from disk on the host, ready to load into a CUDA context with
 /// [`load_staged`].
@@ -209,7 +209,7 @@ pub fn module_named(source: &Named, constants: &[(String, Value)]) -> Result<Mod
 }
 
 /// [`module_named`] of the source and constants `message` names: the bytes a package's kernel
-/// sent for its module (`evoserve::base::module`), which `decode` reads. The context's generation
+/// sent for its module (`hlse::base::module`), which `decode` reads. The context's generation
 /// keys each message once and finds every later one by its bytes
 /// ([`crate::Generation::message_key`]), so a kernel launched at every step costs one digest of
 /// its message, not a decode and a key digest; what the key stands for is remembered as

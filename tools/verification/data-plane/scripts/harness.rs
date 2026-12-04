@@ -1,5 +1,5 @@
 //! Standalone Rust safety harness for the KV data plane (`KvPlane.tla`) guards
-//! implemented in `evoserve_core::key` and `evoserve_core::buffer_pool`.
+//! implemented in `hlse_core::key` and `hlse_core::buffer_pool`.
 //!
 //! Driven by `tools/verification/data-plane/scripts/rust_hazards.py` against both
 //! the unmutated shipped source (exiting 0) and single-guard mutations (printing
@@ -7,10 +7,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use evoserve_core::buffer_pool::{BufferPool, Output};
-use evoserve_core::key::{Key, page_key, page_root, page_seed, page_seed_with_writer};
-use evoserve_core::machine::Machine;
-use evoserve_core::storage::{
+use hlse_core::buffer_pool::{BufferPool, Output};
+use hlse_core::key::{Key, page_key, page_root, page_seed, page_seed_with_writer};
+use hlse_core::machine::Machine;
+use hlse_core::storage::{
     Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Region as OpenRegion,
     Request, RequestId, VERSIONS,
 };

@@ -544,10 +544,10 @@ fn alltoall_rank(rank: u32, generation: Arc<Generation>, channel: Arc<Channel>) 
     let (suspend, restore) = unsafe {
         (
             module
-                .native_symbol::<Entry>("evoserve_expert_exchange_suspend")
+                .native_symbol::<Entry>("hlse_expert_exchange_suspend")
                 .unwrap(),
             module
-                .native_symbol::<Entry>("evoserve_expert_exchange_restore")
+                .native_symbol::<Entry>("hlse_expert_exchange_restore")
                 .unwrap(),
         )
     };

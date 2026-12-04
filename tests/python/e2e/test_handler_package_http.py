@@ -39,9 +39,9 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import chat, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
+from hlse_testing import chat, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
 
 pytestmark = [
     pytest.mark.e2e,

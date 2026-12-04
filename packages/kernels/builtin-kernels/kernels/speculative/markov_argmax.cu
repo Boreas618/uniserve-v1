@@ -7,8 +7,8 @@
 // ranks then reduce. `markov_argmax_sm100.cu` fuses the correction's product into the same pass on
 // Blackwell for up to 64 rows; these kernels compute the same values from the materialized
 // correction:
-//   - evoserve_markov_local_argmax: one CTA a row;
-//   - evoserve_markov_local_argmax_part + evoserve_markov_reduce_parts: a row split over `parts`
+//   - hlse_markov_local_argmax: one CTA a row;
+//   - hlse_markov_local_argmax_part + hlse_markov_reduce_parts: a row split over `parts`
 //     CTAs when the rows leave the device's multiprocessors idle.
 // Ties go to the lowest global token id, as the fused kernel and the ranks' reduction break them.
 
@@ -16,16 +16,16 @@
 #include <cuda_runtime.h>
 #include <cstdint>
 
-#ifndef EVOSERVE_MARKOV_ROUNDED
-#define EVOSERVE_MARKOV_ROUNDED 0
+#ifndef HLSE_MARKOV_ROUNDED
+#define HLSE_MARKOV_ROUNDED 0
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-#define EVOSERVE_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
-#define EVOSERVE_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
+#define HLSE_PDL_WAIT() asm volatile("griddepcontrol.wait;" ::: "memory")
+#define HLSE_PDL_RELEASE() asm volatile("griddepcontrol.launch_dependents;" ::: "memory")
 #else
-#define EVOSERVE_PDL_WAIT()
-#define EVOSERVE_PDL_RELEASE()
+#define HLSE_PDL_WAIT()
+#define HLSE_PDL_RELEASE()
 #endif
 
 namespace {
@@ -38,7 +38,7 @@ __device__ __forceinline__ bool better_pair(float v_a, uint32_t i_a, float v_b, 
 }
 
 __device__ __forceinline__ float add_corrected(float base, float bias) {
-#if EVOSERVE_MARKOV_ROUNDED
+#if HLSE_MARKOV_ROUNDED
   return __bfloat162float(__float2bfloat16_rn(
       __bfloat162float(__float2bfloat16_rn(base)) +
       __bfloat162float(__float2bfloat16_rn(bias))));
@@ -47,7 +47,7 @@ __device__ __forceinline__ float add_corrected(float base, float bias) {
 #endif
 }
 
-// Coherent global loads, which `ptxas` cannot hoist above `EVOSERVE_PDL_WAIT()`.
+// Coherent global loads, which `ptxas` cannot hoist above `HLSE_PDL_WAIT()`.
 __device__ __forceinline__ float ld_f32(const void* p) {
   float v;
   asm volatile("ld.global.f32 %0, [%1];" : "=f"(v) : "l"(p));
@@ -118,7 +118,7 @@ __device__ __forceinline__ void cta_reduce_and_store_pair(
 // Grid: (rows, 1, 1), Block: (256, 1, 1).
 // Computes local `(max_val_bits, global_idx)` over `local_base[row*drafts + step, 0..valid_cols)`
 // + `local_mk[row, 0..valid_cols)` and writes `[rows, 2]` I32 (bitcast f32 val, u32 global idx).
-extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax(
+extern "C" __global__ void __launch_bounds__(256) hlse_markov_local_argmax(
     const float* __restrict__ local_base,
     const float* __restrict__ local_mk,
     int32_t* __restrict__ out_best,
@@ -136,7 +136,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax(
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
-  EVOSERVE_PDL_WAIT();
+  HLSE_PDL_WAIT();
 
   const int64_t vec_cols = valid_cols >> 2;
   const float4* __restrict__ b4 = reinterpret_cast<const float4*>(base_row);
@@ -161,12 +161,12 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax(
   }
 
   cta_reduce_and_store_pair(best_v, best_i, tid, out_best + row * 2);
-  EVOSERVE_PDL_RELEASE();
+  HLSE_PDL_RELEASE();
 }
 
 // Grid: (rows, parts, 1), Block: (256, 1, 1).
-// Split-N partner of `evoserve_markov_local_argmax` saturating SMs when `rows` is small.
-extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax_part(
+// Split-N partner of `hlse_markov_local_argmax` saturating SMs when `rows` is small.
+extern "C" __global__ void __launch_bounds__(256) hlse_markov_local_argmax_part(
     const float* __restrict__ local_base,
     const float* __restrict__ local_mk,
     int32_t* __restrict__ out_partial,
@@ -191,7 +191,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax_p
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
-  EVOSERVE_PDL_WAIT();
+  HLSE_PDL_WAIT();
 
   const float4* __restrict__ b4 = reinterpret_cast<const float4*>(base_row);
   const float4* __restrict__ m4 = reinterpret_cast<const float4*>(mk_row);
@@ -217,12 +217,12 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_markov_local_argmax_p
   }
 
   cta_reduce_and_store_pair(best_v, best_i, tid, out_partial + (row * parts + part) * 2);
-  EVOSERVE_PDL_RELEASE();
+  HLSE_PDL_RELEASE();
 }
 
 // Grid: (rows, 1, 1), Block: (32, 1, 1).
 // Reduces `[rows, parts, 2]` I32 partial pairs -> `[rows, 2]` I32 in a single warp.
-extern "C" __global__ void __launch_bounds__(32) evoserve_markov_reduce_parts(
+extern "C" __global__ void __launch_bounds__(32) hlse_markov_reduce_parts(
     const int32_t* __restrict__ partial_best,
     int32_t* __restrict__ out_best,
     int64_t parts) {
@@ -232,7 +232,7 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_markov_reduce_parts(
   float best_v = -__int_as_float(0x7F800000);
   uint32_t best_i = 0xFFFFFFFFu;
 
-  EVOSERVE_PDL_WAIT();
+  HLSE_PDL_WAIT();
 
   const int32_t* __restrict__ row_part = partial_best + row * parts * 2;
   for (int64_t p = lane; p < parts; p += 32) {
@@ -256,5 +256,5 @@ extern "C" __global__ void __launch_bounds__(32) evoserve_markov_reduce_parts(
     out_best[row * 2 + 0] = static_cast<int32_t>(__float_as_uint(best_v));
     out_best[row * 2 + 1] = static_cast<int32_t>(best_i);
   }
-  EVOSERVE_PDL_RELEASE();
+  HLSE_PDL_RELEASE();
 }

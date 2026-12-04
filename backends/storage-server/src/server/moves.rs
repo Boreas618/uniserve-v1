@@ -26,7 +26,7 @@ use std::os::fd::OwnedFd;
 use ::storage::protocol::{
     Allocation, ErrorKind, Event, FabricHandle, Location, Response, StorageRecord, TaskStatus,
 };
-use evoserve_core::device_storage::{Done, Move};
+use hlse_core::device_storage::{Done, Move};
 
 use super::ledger::{Answer, Backing, Input, refused};
 use super::{Handling, Server, invalid};
@@ -187,12 +187,7 @@ impl Server {
         };
         match location {
             Location::Host { numa_node } => {
-                match crate::memory::shared_memory(
-                    "evoserve-weights",
-                    copy.bytes(),
-                    numa_node,
-                    true,
-                ) {
+                match crate::memory::shared_memory("hlse-weights", copy.bytes(), numa_node, true) {
                     Ok((descriptor, observed)) => {
                         let record = StorageRecord {
                             location,

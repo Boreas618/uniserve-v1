@@ -1,4 +1,4 @@
-//! The serving state of a replica's engine, as the `evoserve_replica_state` gauge and the `log`
+//! The serving state of a replica's engine, as the `hlse_replica_state` gauge and the `log`
 //! events of source `engine` name it.
 
 use serde::{Deserialize, Serialize};

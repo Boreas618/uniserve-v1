@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::process::exit;
 
-use evoserve_core::device_storage::{
+use hlse_core::device_storage::{
     Allocate, Close, DeploymentId, DeviceStorage, EpochId, GetMode, HeadId, Image, Input, Kill,
     LocationId, Move, Open, Output, ProcId, ProcIdentity, ProcLifecycle, Put, Retainer,
     SessionId, ShootState, StorageId, StorageState, TensorAccess, TensorRecord,
 };
-use evoserve_core::key::Key;
-use evoserve_core::machine::{Machine, drain};
+use hlse_core::key::Key;
+use hlse_core::machine::{Machine, drain};
 
 fn violated(prop: &str, msg: String) -> ! {
     println!("VIOLATED:{prop}: {msg}");
@@ -247,7 +247,7 @@ fn grant_ok(img: &Image, q: ProcId, t: &TensorRecord) -> bool {
 /// `Scoped` and `SessionScoped` (S2) and `Retired` (S5) of a step from `before` to `after`;
 /// `token` is the token an opening of a session stated.
 fn check_step(before: &Image, after: &Image, token: Option<Option<u128>>) {
-    let retainer = |st: &evoserve_core::device_storage::ProcState| -> Retainer { (st.identity.deployment, st.identity.scope, st.epoch) };
+    let retainer = |st: &hlse_core::device_storage::ProcState| -> Retainer { (st.identity.deployment, st.identity.scope, st.epoch) };
     let old = |id: &(Key, LocationId)| before.tensors.iter().find(|(x, _)| x == id).map(|(_, t)| t);
     for (id, t) in &after.tensors {
         let prev = old(id);

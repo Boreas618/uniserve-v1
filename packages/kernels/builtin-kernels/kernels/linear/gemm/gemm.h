@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `gemm`'s module entry (`evoserve_launch`).
+// The call structure of `gemm`'s module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`core.rs`, `triton.rs`): the compile base packs
 // the launch's arguments into this structure by the signature the module's `metadata.json`
@@ -11,10 +11,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-/// The call structure passed to `gemm.cpp`'s `evoserve_launch` entry.
-struct EvoserveGemmCall {
+/// The call structure passed to `gemm.cpp`'s `hlse_launch` entry.
+struct HlseGemmCall {
   /// `[m, n]` row-major, the product.
   void *out;
   /// `[m, k]` row-major, the activations.
@@ -49,23 +49,23 @@ struct EvoserveGemmCall {
   /// A scalar applied to the product before the epilogue; 1.0 for a plain product.
   float alpha;
   /// The entry's message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(EvoserveGemmCall) == 632, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, out) == 0, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, input) == 8, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, weight) == 16, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, bias) == 24, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, weight_scale) == 32, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, input_scale) == 40, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, workspace) == 48, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, m) == 56, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, n) == 64, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, k) == 72, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, input_row_stride) == 80, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, weight_row_stride) == 88, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, out_row_stride) == 96, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, workspace_bytes) == 104, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, alpha) == 112, "the package\'s packing of EvoserveGemmCall");
-static_assert(offsetof(EvoserveGemmCall, error) == 116, "the package\'s packing of EvoserveGemmCall");
+static_assert(sizeof(HlseGemmCall) == 632, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, out) == 0, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, input) == 8, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, weight) == 16, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, bias) == 24, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, weight_scale) == 32, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, input_scale) == 40, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, workspace) == 48, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, m) == 56, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, n) == 64, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, k) == 72, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, input_row_stride) == 80, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, weight_row_stride) == 88, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, out_row_stride) == 96, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, workspace_bytes) == 104, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, alpha) == 112, "the package\'s packing of HlseGemmCall");
+static_assert(offsetof(HlseGemmCall, error) == 116, "the package\'s packing of HlseGemmCall");

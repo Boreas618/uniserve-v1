@@ -15,7 +15,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from evoserve_testing.packages import load_module
+from hlse_testing.packages import load_module
 
 torch = pytest.importorskip("torch")
 

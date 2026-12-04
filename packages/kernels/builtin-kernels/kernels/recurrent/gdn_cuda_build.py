@@ -1,6 +1,6 @@
 """Build module for native sm_100a CUDA recurrent Gated Delta Rule kernels."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 DTYPE_INFO = {
     "fp32": (0, "*fp32"),
@@ -58,16 +58,16 @@ def compile(request):
         source=request.package / "gdn_cuda.cu",
         standard="c++20",
         definitions={
-            "EVOSERVE_DTYPE": dtype_code,
-            "EVOSERVE_STATE_DTYPE": state_dtype_code,
-            "EVOSERVE_KEY_HEADS": key_heads,
-            "EVOSERVE_VALUE_HEADS": value_heads,
-            "EVOSERVE_KEY_DIM": key_dim,
-            "EVOSERVE_VALUE_DIM": value_dim,
-            "EVOSERVE_TILE_V": tile_v,
-            "EVOSERVE_VALUE_ROWS": value_rows,
-            "EVOSERVE_CLUSTER_V": cluster_v,
-            "EVOSERVE_SINGLE_CHUNK": single_chunk,
+            "HLSE_DTYPE": dtype_code,
+            "HLSE_STATE_DTYPE": state_dtype_code,
+            "HLSE_KEY_HEADS": key_heads,
+            "HLSE_VALUE_HEADS": value_heads,
+            "HLSE_KEY_DIM": key_dim,
+            "HLSE_VALUE_DIM": value_dim,
+            "HLSE_TILE_V": tile_v,
+            "HLSE_VALUE_ROWS": value_rows,
+            "HLSE_CLUSTER_V": cluster_v,
+            "HLSE_SINGLE_CHUNK": single_chunk,
         },
     )
     if fused_conv:

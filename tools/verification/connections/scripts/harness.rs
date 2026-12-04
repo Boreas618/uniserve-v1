@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
-use evoserve_core::connections::{
+use hlse_core::connections::{
     ConnId, ConnState, ConnectionFault, Connections, Input, ListenerId, Output, recorded,
 };
-use evoserve_core::machine::{Machine, drain};
+use hlse_core::machine::{Machine, drain};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");

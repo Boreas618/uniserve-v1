@@ -241,7 +241,7 @@ pub const DEFAULT_HOST_RATIO: f64 = 2.0;
 #[serde(default, deny_unknown_fields)]
 pub struct KvCacheConfig {
     /// The bytes of each rank's device arena, which every context's pages lie in and the
-    /// deployment's allocator places them in (`evoserve::allocator`); the device memory left once
+    /// deployment's allocator places them in (`hlse::allocator`); the device memory left once
     /// the weights, the kernels' workspaces and the graphs are in place when unset. The arena is
     /// mapped when an epoch opens, so a change of it is an epoch's.
     #[reload(epoch)]
@@ -377,7 +377,7 @@ impl KvCacheConfig {
 }
 
 /// What an appended context of a model's keeps, as its declaration states it
-/// (`evoserve::context::Context`), by which a deployment states a cache element type for every
+/// (`hlse::context::Context`), by which a deployment states a cache element type for every
 /// context of a kind (`kv_cache_config.dtypes`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -466,7 +466,7 @@ pub struct SpeculativeConfig {
     /// standard Hugging Face cache's snapshot of it. Unset, the model drafts with the drafter
     /// its own checkpoint carries (Qwen3.6's MTP layer, DeepSeek-V4.1's DSpark). The engines
     /// open the drafter's files as the `drafter` component of the model's checkpoint
-    /// (`evoserve::checkpoint::DRAFTER`). In an engine configuration the leader resolved, the
+    /// (`hlse::checkpoint::DRAFTER`). In an engine configuration the leader resolved, the
     /// reference is unset and `model_dir` names the snapshot. A change loads the model again
     /// beside the serving weights with the other drafter's: a kernel generation, as a change of
     /// the drafts is.
@@ -681,7 +681,7 @@ impl Default for LoggingConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, crate::reload::Reload)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProfilingConfig {
-    /// Whether the engine's NVTX ranges (the `evoserve.worker` domain and the scheduler's and
+    /// Whether the engine's NVTX ranges (the `hlse.worker` domain and the scheduler's and
     /// control thread's ranges) are emitted, for a profiler that records them, such as Nsight
     /// Systems. They are host ranges no graph captures: every main process switches them with
     /// its engine's next step values ([`Tuning`](crate::config::Tuning)).

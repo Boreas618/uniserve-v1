@@ -27,7 +27,7 @@ fn a_child_of_a_profiled_base_inherits_no_profiler_injection() {
         );
         std::env::set_var("NSYS_PROFILING_SESSION_ID", "101808966");
         std::env::set_var("QUADD_INJECTION_CONFIG", "/tmp/injection_config");
-        std::env::set_var("EVOSERVE_KEPT", "kept");
+        std::env::set_var("HLSE_KEPT", "kept");
     }
 
     // `env -0` prints the program's environment as NUL-terminated entries; the loader does not
@@ -55,7 +55,7 @@ fn a_child_of_a_profiled_base_inherits_no_profiler_injection() {
         value("LD_PRELOAD").as_deref(),
         Some("/opt/vendor/lib/libkept.so")
     );
-    assert_eq!(value("EVOSERVE_KEPT").as_deref(), Some("kept"));
+    assert_eq!(value("HLSE_KEPT").as_deref(), Some("kept"));
     for name in [
         "CUDA_INJECTION64_PATH",
         "NSYS_PROFILING_SESSION_ID",

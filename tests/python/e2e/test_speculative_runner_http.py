@@ -18,10 +18,10 @@ a prompt.
   deployment is served by the built-in runner
   (``packages/runners/graph-runner``), which captures every shape the base
   prepared, the verifications' among them, and one whose ``main`` registers
-  ``evoserve::runner::EagerRunner``, which captures none and executes every
+  ``hlse::runner::EagerRunner``, which captures none and executes every
   step. The prompts' greedy responses, with the five most likely tokens at
   every position, are held to each other by vLLM's near-tie rule
-  (:func:`evoserve_testing.chat.assert_logprobs_close`): the two runners
+  (:func:`hlse_testing.chat.assert_logprobs_close`): the two runners
   compute the same functions over the same rows at other shapes. Both
   deployments' verifications accept drafts, the graph runner's deployment
   replays graphs and the eager one replays none.
@@ -46,10 +46,10 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -85,7 +85,7 @@ OPTIONS: dict[str, Any] = {
 EAGER = (
     "fn main() {\n"
     "    // Every step executes now, verifications and prompts alike.\n"
-    "    evoserve::register::runner(evoserve::runner::EagerRunner);\n"
+    "    hlse::register::runner(hlse::runner::EagerRunner);\n"
     "}\n"
 )
 
@@ -109,9 +109,9 @@ TOP = 5
 
 #: The verifications that carried drafts, the drafts they accepted, and the
 #: graphs the engine replayed, each summed over its label sets.
-VERIFICATIONS = "evoserve_spec_verify_rows_total"
-ACCEPTED = "evoserve_spec_verify_accepted_tokens_total"
-REPLAYS = "evoserve_graph_replays_total"
+VERIFICATIONS = "hlse_spec_verify_rows_total"
+ACCEPTED = "hlse_spec_verify_accepted_tokens_total"
+REPLAYS = "hlse_graph_replays_total"
 
 #: The line the scheduler writes the first time it measures a served shape's
 #: step time (``backends/engine/src/scheduler/package.rs``), with the shape's
@@ -188,7 +188,7 @@ def reported(server: Server) -> dict[str, float]:
     the interval since the last, and no event announces a report: the case
     waits for a report that counts a verification that carried drafts, and
     then reads the counts until they stopped moving
-    (:func:`evoserve_testing.admin.settled`), since that first report can
+    (:func:`hlse_testing.admin.settled`), since that first report can
     hold the first steps alone.
     """  # noqa: D205
     server.wait_until(

@@ -23,7 +23,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 /// The environment variable that names the descriptor of a process's exit reason file.
-pub const VARIABLE: &str = "EVOSERVE_EXIT_REASON_FD";
+pub const VARIABLE: &str = "HLSE_EXIT_REASON_FD";
 
 /// The most bytes of an exit reason: what a process states, and what its supervisor reads.
 pub const LIMIT: usize = 4096;
@@ -41,7 +41,7 @@ static FILE: OnceLock<File> = OnceLock::new();
 ///
 /// Fails when the file cannot be created.
 pub fn create() -> io::Result<OwnedFd> {
-    crate::memfd(c"evoserve-exit-reason")
+    crate::memfd(c"hlse-exit-reason")
 }
 
 /// Has the process `command` starts inherit `file` at its descriptor number, which [`VARIABLE`]

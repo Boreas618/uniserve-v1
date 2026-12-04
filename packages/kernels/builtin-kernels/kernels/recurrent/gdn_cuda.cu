@@ -32,53 +32,53 @@
 #include <cmath>
 #include <cstdint>
 #include <type_traits>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-#ifndef EVOSERVE_DTYPE
-#define EVOSERVE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
+#ifndef HLSE_DTYPE
+#define HLSE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
 #endif
-#ifndef EVOSERVE_STATE_DTYPE
-#define EVOSERVE_STATE_DTYPE 0  // 0 = fp32, 1 = bf16
+#ifndef HLSE_STATE_DTYPE
+#define HLSE_STATE_DTYPE 0  // 0 = fp32, 1 = bf16
 #endif
-#ifndef EVOSERVE_KEY_HEADS
-#define EVOSERVE_KEY_HEADS 4
+#ifndef HLSE_KEY_HEADS
+#define HLSE_KEY_HEADS 4
 #endif
-#ifndef EVOSERVE_VALUE_HEADS
-#define EVOSERVE_VALUE_HEADS 8
+#ifndef HLSE_VALUE_HEADS
+#define HLSE_VALUE_HEADS 8
 #endif
-#ifndef EVOSERVE_KEY_DIM
-#define EVOSERVE_KEY_DIM 128
+#ifndef HLSE_KEY_DIM
+#define HLSE_KEY_DIM 128
 #endif
-#ifndef EVOSERVE_VALUE_DIM
-#define EVOSERVE_VALUE_DIM 128
+#ifndef HLSE_VALUE_DIM
+#define HLSE_VALUE_DIM 128
 #endif
-#ifndef EVOSERVE_TILE_V
-#define EVOSERVE_TILE_V 16
+#ifndef HLSE_TILE_V
+#define HLSE_TILE_V 16
 #endif
-#ifndef EVOSERVE_VALUE_ROWS
-#define EVOSERVE_VALUE_ROWS 0
+#ifndef HLSE_VALUE_ROWS
+#define HLSE_VALUE_ROWS 0
 #endif
-#ifndef EVOSERVE_CLUSTER_V
-#define EVOSERVE_CLUSTER_V 1
+#ifndef HLSE_CLUSTER_V
+#define HLSE_CLUSTER_V 1
 #endif
-#ifndef EVOSERVE_SINGLE_CHUNK
-#define EVOSERVE_SINGLE_CHUNK 0
+#ifndef HLSE_SINGLE_CHUNK
+#define HLSE_SINGLE_CHUNK 0
 #endif
 
 namespace {
 
-#if EVOSERVE_DTYPE == 0
+#if HLSE_DTYPE == 0
 using elem_t = float;
 __device__ __forceinline__ float to_f32(elem_t v) { return v; }
 __device__ __forceinline__ elem_t from_f32(float v) { return v; }
 [[maybe_unused]] __device__ __forceinline__ float smem_to_f32(float v) { return v; }
-#elif EVOSERVE_DTYPE == 1
+#elif HLSE_DTYPE == 1
 using elem_t = __nv_bfloat16;
 __device__ __forceinline__ float to_f32(elem_t v) { return __bfloat162float(v); }
 __device__ __forceinline__ elem_t from_f32(float v) { return __float2bfloat16(v); }
 [[maybe_unused]] __device__ __forceinline__ float smem_to_f32(float v) { return v; }
 [[maybe_unused]] __device__ __forceinline__ float smem_to_f32(elem_t v) { return to_f32(v); }
-#elif EVOSERVE_DTYPE == 2
+#elif HLSE_DTYPE == 2
 using elem_t = __half;
 __device__ __forceinline__ float to_f32(elem_t v) { return __half2float(v); }
 __device__ __forceinline__ elem_t from_f32(float v) { return __float2half(v); }
@@ -88,7 +88,7 @@ __device__ __forceinline__ elem_t from_f32(float v) { return __float2half(v); }
 
 // Recurrent state storage type in HBM (`float` or `__nv_bfloat16`). All inner-loop recurrence
 // state and arithmetic stay in FP32 registers; conversion occurs strictly at HBM load/store.
-#if EVOSERVE_STATE_DTYPE == 0
+#if HLSE_STATE_DTYPE == 0
 using state_t = float;
 [[maybe_unused]] __device__ __forceinline__ float4 load_state4(const state_t* ptr) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
@@ -124,7 +124,7 @@ using state_t = float;
 [[maybe_unused]] __device__ __forceinline__ void store_state1(state_t* ptr, float v) {
   *ptr = v;
 }
-#elif EVOSERVE_STATE_DTYPE == 1
+#elif HLSE_STATE_DTYPE == 1
 using state_t = __nv_bfloat16;
 [[maybe_unused]] __device__ __forceinline__ float4 load_state4(const state_t* ptr) {
   const uint2 raw = *reinterpret_cast<const uint2*>(ptr);
@@ -168,13 +168,13 @@ using state_t = __nv_bfloat16;
 }
 #endif
 
-constexpr int kKeyHeads = EVOSERVE_KEY_HEADS;
-constexpr int kValueHeads = EVOSERVE_VALUE_HEADS;
-constexpr int kKeyDim = EVOSERVE_KEY_DIM;
-constexpr int kValueDim = EVOSERVE_VALUE_DIM;
-constexpr int kTileV = EVOSERVE_TILE_V;
-constexpr bool kValueRows = (EVOSERVE_VALUE_ROWS != 0);
-constexpr int kClusterV = EVOSERVE_CLUSTER_V;
+constexpr int kKeyHeads = HLSE_KEY_HEADS;
+constexpr int kValueHeads = HLSE_VALUE_HEADS;
+constexpr int kKeyDim = HLSE_KEY_DIM;
+constexpr int kValueDim = HLSE_VALUE_DIM;
+constexpr int kTileV = HLSE_TILE_V;
+constexpr bool kValueRows = (HLSE_VALUE_ROWS != 0);
+constexpr int kClusterV = HLSE_CLUSTER_V;
 constexpr int kThreads = 128;  // 4 warps
 constexpr float kL2Eps = 1e-6f;
 constexpr float kSoftplusThreshold = 20.0f;
@@ -252,8 +252,8 @@ extern "C" __global__ void gdn_recurrent_kernel(
     int32_t recurrent_tokens,
     int32_t tokens) {
   // The model parameters, which no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(a_log_ptr);
-  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
+  HLSE_PDL_CONSTANT(a_log_ptr);
+  HLSE_PDL_CONSTANT(dt_bias_ptr);
   const int v_tile = static_cast<int>(blockIdx.x);
   const int head = static_cast<int>(blockIdx.y);
   const int row = static_cast<int>(blockIdx.z);
@@ -364,7 +364,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
 
       float4 q4;
       float4 k4;
-#if EVOSERVE_DTYPE == 1
+#if HLSE_DTYPE == 1
       {
         const uint2 rq = *reinterpret_cast<const uint2*>(q_row + k0);
         const float2 q01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&rq.x));
@@ -428,7 +428,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
         if (lane == 0) {
           out_ptr[out_base + vi] = from_f32(out_v);
         }
-#if EVOSERVE_STATE_DTYPE == 1
+#if HLSE_STATE_DTYPE == 1
         // Match single-token HBM state quantization after every token so multi-token speculative
         // verification (`count > 1`) is bit-for-bit identical to step-by-step decoding (`count == 1`).
         const float2 q01 = __bfloat1622float2(__floats2bfloat162_rn(s[vi].x, s[vi].y));
@@ -627,7 +627,7 @@ extern "C" __global__ void gdn_recurrent_kernel(
           s[ki][vi] = fmaf(sk_val, delta[vi], s[ki][vi]);
           partial_q[vi] = fmaf(sq_val, s[ki][vi], partial_q[vi]);
         }
-#if EVOSERVE_STATE_DTYPE == 1
+#if HLSE_STATE_DTYPE == 1
         // Quantize carried state to BF16 after computing this token's output so multi-token
         // verification (`count > 1`) matches single-token decode (`count == 1`) bit-for-bit.
         if constexpr (kVecV == 4) {
@@ -761,9 +761,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     float norm_eps,
     int32_t sigmoid_gate) {
   // The model parameters, which no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(a_log_ptr);
-  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
-  EVOSERVE_PDL_CONSTANT(norm_weight_ptr);
+  HLSE_PDL_CONSTANT(a_log_ptr);
+  HLSE_PDL_CONSTANT(dt_bias_ptr);
+  HLSE_PDL_CONSTANT(norm_weight_ptr);
   if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128) {
     constexpr int kNormWarps = 8;
     constexpr int kKPerWarp = kKeyDim / kNormWarps;  // 16
@@ -960,7 +960,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
           s[ki][vi] = updated;
           partial_q[vi] = fmaf(sq_val, updated, partial_q[vi]);
         }
-#if EVOSERVE_STATE_DTYPE == 1
+#if HLSE_STATE_DTYPE == 1
         const float2 q0 = __bfloat1622float2(__floats2bfloat162_rn(s[ki][0], s[ki][1]));
         const float2 q1 = __bfloat1622float2(__floats2bfloat162_rn(s[ki][2], s[ki][3]));
         s[ki][0] = q0.x;
@@ -1066,7 +1066,7 @@ namespace {
 
 __device__ __forceinline__ void copy_conv_taps4(
     elem_t dst[4], const elem_t* __restrict__ conv_weight_ptr, int32_t ch) {
-#if EVOSERVE_DTYPE == 0
+#if HLSE_DTYPE == 0
   *reinterpret_cast<float4*>(dst) =
       *reinterpret_cast<const float4*>(conv_weight_ptr + static_cast<int64_t>(ch) * 4);
 #else
@@ -1076,7 +1076,7 @@ __device__ __forceinline__ void copy_conv_taps4(
 }
 
 __device__ __forceinline__ void unpack_conv_taps4(const elem_t src[4], float (&w)[4]) {
-#if EVOSERVE_DTYPE == 1
+#if HLSE_DTYPE == 1
   const uint2 raw = *reinterpret_cast<const uint2*>(src);
   const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
   const float2 w23 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.y));
@@ -1173,15 +1173,15 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
     float norm_eps,
     int32_t sigmoid_gate) {
   // The model parameters, which no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(conv_weight_ptr);
-  EVOSERVE_PDL_CONSTANT(a_log_ptr);
-  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
-  EVOSERVE_PDL_CONSTANT(norm_weight_ptr);
+  HLSE_PDL_CONSTANT(conv_weight_ptr);
+  HLSE_PDL_CONSTANT(a_log_ptr);
+  HLSE_PDL_CONSTANT(dt_bias_ptr);
+  HLSE_PDL_CONSTANT(norm_weight_ptr);
   if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128 &&
                 (kClusterV == 1 || kClusterV == 2 || kClusterV == 4) &&
                 (!kSmemState ||
-                 (kClusterV == 1 && EVOSERVE_DTYPE == 1 &&
-                  (EVOSERVE_STATE_DTYPE == 0 || EVOSERVE_STATE_DTYPE == 1)))) {
+                 (kClusterV == 1 && HLSE_DTYPE == 1 &&
+                  (HLSE_STATE_DTYPE == 0 || HLSE_STATE_DTYPE == 1)))) {
     constexpr int kNormWarps = 8;
     constexpr int kKPerWarp = kKeyDim / kNormWarps;  // 16
     constexpr int kVPerCta = kValueDim / kClusterV;  // 128, 64, or 32
@@ -1197,7 +1197,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
     // shared memory stays at ~73.3 KiB (3 CTAs/SM = 444 CTAs/wave on 227 KiB SM100). BF16 state
     // (`32 KiB`) fits in static shared memory (`<= 48 KiB`, 4 CTAs/SM = 592 CTAs/wave) with
     // separate K/Q reduction buffers and zero extra barriers.
-    constexpr bool kDynSmemMat = kSmemState && (EVOSERVE_STATE_DTYPE == 0);
+    constexpr bool kDynSmemMat = kSmemState && (HLSE_STATE_DTYPE == 0);
 
     const int cluster_x = static_cast<int>(blockIdx.x);
     const int head_in_group = (kClusterV == 1) ? cluster_x : (cluster_x / kClusterV);
@@ -1353,7 +1353,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
 #pragma unroll
         for (int ki = 0; ki < kKPerWarp; ++ki) {
           const int row_k = k_start + ki;
-          if constexpr (EVOSERVE_STATE_DTYPE == 0) {
+          if constexpr (HLSE_STATE_DTYPE == 0) {
             *reinterpret_cast<float4*>(s_mat_base + row_k * kValueDim + v_col) =
                 *reinterpret_cast<const float4*>(src + static_cast<int64_t>(row_k) * kValueDim);
           } else {
@@ -1687,7 +1687,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
           const float sk_val = smem_to_f32(sk[i][k_start + ki]) * k_inv;
           if constexpr (kSmemState) {
             const state_t* mat_ptr = s_mat_base + (k_start + ki) * kValueDim + v_local;
-            if constexpr (EVOSERVE_STATE_DTYPE == 0) {
+            if constexpr (HLSE_STATE_DTYPE == 0) {
               const float4 s4 = *reinterpret_cast<const float4*>(mat_ptr);
               partial_k[0] = fmaf(sk_val, s4.x * exp_g, partial_k[0]);
               partial_k[1] = fmaf(sk_val, s4.y * exp_g, partial_k[1]);
@@ -1827,7 +1827,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
           float u[kVecV];
           if constexpr (kSmemState) {
             state_t* mat_ptr = s_mat_base + (k_start + ki) * kValueDim + v_local;
-            if constexpr (EVOSERVE_STATE_DTYPE == 0) {
+            if constexpr (HLSE_STATE_DTYPE == 0) {
               const float4 s4 = *reinterpret_cast<const float4*>(mat_ptr);
               u[0] = fmaf(sk_val, delta[0], s4.x * exp_g);
               u[1] = fmaf(sk_val, delta[1], s4.y * exp_g);
@@ -1854,7 +1854,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
           for (int vi = 0; vi < kVecV; ++vi) {
             partial_q[vi] = fmaf(sq_val, u[vi], partial_q[vi]);
           }
-#if EVOSERVE_STATE_DTYPE == 1
+#if HLSE_STATE_DTYPE == 1
           if constexpr (kSmemState) {
             const __nv_bfloat162 b0 = __floats2bfloat162_rn(u[0], u[1]);
             const __nv_bfloat162 b1 = __floats2bfloat162_rn(u[2], u[3]);
@@ -2193,7 +2193,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
 #pragma unroll
           for (int ki = 0; ki < kKPerWarp; ++ki) {
             const int row_k = k_start + ki;
-            if constexpr (EVOSERVE_STATE_DTYPE == 0) {
+            if constexpr (HLSE_STATE_DTYPE == 0) {
               *reinterpret_cast<float4*>(dst + static_cast<int64_t>(row_k) * kValueDim) =
                   *reinterpret_cast<const float4*>(s_mat_base + row_k * kValueDim + v_local);
             } else {
@@ -2306,10 +2306,10 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
     float norm_eps,
     int32_t sigmoid_gate) {
   // The model parameters, which no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(conv_weight_ptr);
-  EVOSERVE_PDL_CONSTANT(a_log_ptr);
-  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
-  EVOSERVE_PDL_CONSTANT(norm_weight_ptr);
+  HLSE_PDL_CONSTANT(conv_weight_ptr);
+  HLSE_PDL_CONSTANT(a_log_ptr);
+  HLSE_PDL_CONSTANT(dt_bias_ptr);
+  HLSE_PDL_CONSTANT(norm_weight_ptr);
   if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128 &&
                 (kClusterV == 1 || kClusterV == 2 || kClusterV == 4)) {
     constexpr int kNormWarps = 8;
@@ -2376,7 +2376,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
       s_head_const[0] = -expf(to_f32(a_log_ptr[head]));
       s_head_const[1] = to_f32(dt_bias_ptr[head]);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-      if constexpr (kClusterV > 1 && EVOSERVE_SINGLE_CHUNK != 0) {
+      if constexpr (kClusterV > 1 && HLSE_SINGLE_CHUNK != 0) {
         const uint32_t mb_addr = static_cast<uint32_t>(__cvta_generic_to_shared(&s_norm_mbar));
         asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" :: "r"(mb_addr) : "memory");
       }
@@ -2451,7 +2451,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
     // zero spills (`cv=4` at 64 regs, `4 blk/SM`). For `cv=1` (16 K-rows/thread), `conv1d`
     // pre-normalizes `sq`/`sk` in SMEM; for `cv>1` (4–8 K-rows/thread), `conv1d` runs barrier-free
     // and applies `k_inv`/`q_inv` inside the short recurrence loop to avoid 4 `bar.sync` latencies.
-    if constexpr (EVOSERVE_SINGLE_CHUNK != 0) {
+    if constexpr (HLSE_SINGLE_CHUNK != 0) {
       if (count > kHoistMax) return;
 
       {
@@ -2697,7 +2697,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
         }
       }
 
-      constexpr bool kStreamCs = (EVOSERVE_STATE_DTYPE == 0) && (kClusterV == 1);
+      constexpr bool kStreamCs = (HLSE_STATE_DTYPE == 0) && (kClusterV == 1);
       for (int32_t i = 0; i < count; ++i) {
         const float k_inv = (kClusterV == 1)
                                 ? 1.0f
@@ -2769,7 +2769,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
           pq1 = fmaf(sq_val, u1, pq1);
           pq2 = fmaf(sq_val, u2, pq2);
           pq3 = fmaf(sq_val, u3, pq3);
-#if EVOSERVE_STATE_DTYPE == 1
+#if HLSE_STATE_DTYPE == 1
           const __nv_bfloat162 b0 = __floats2bfloat162_rn(u0, u1);
           const __nv_bfloat162 b1 = __floats2bfloat162_rn(u2, u3);
           const uint32_t w0 = *reinterpret_cast<const uint32_t*>(&b0);
@@ -2941,7 +2941,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
       asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
-      const bool live_cs = (EVOSERVE_STATE_DTYPE == 0) && (gridDim.z >= 16u);
+      const bool live_cs = (HLSE_STATE_DTYPE == 0) && (gridDim.z >= 16u);
       const int64_t last_tb = s_pages[2 + count - 1];
       const int64_t ckpt_page = (s_meta[2] == s_meta[3]) ? checkpoint_pages_ptr[row] : -1;
       if (ckpt_page >= 0 && ckpt_page != live_page && ckpt_page != last_tb) {
@@ -3178,7 +3178,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
           const float u3 = fmaf(sk_val, d3, s_reg[ki][3]);
           pq0 = fmaf(sq_val, u0, pq0); pq1 = fmaf(sq_val, u1, pq1);
           pq2 = fmaf(sq_val, u2, pq2); pq3 = fmaf(sq_val, u3, pq3);
-#if EVOSERVE_STATE_DTYPE == 1
+#if HLSE_STATE_DTYPE == 1
           const __nv_bfloat162 b0 = __floats2bfloat162_rn(u0, u1);
           const __nv_bfloat162 b1 = __floats2bfloat162_rn(u2, u3);
           const uint32_t w0 = *reinterpret_cast<const uint32_t*>(&b0);
@@ -3312,7 +3312,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
     const int64_t live_page = s_pages[0];
     const int64_t last_tb = (per_token != 0) ? token_pages_ptr[last_tok_i32] : -1;
     const int64_t ckpt_page = at_ckpt ? checkpoint_pages_ptr[row] : -1;
-    const bool live_cs = (EVOSERVE_STATE_DTYPE == 0) && (gridDim.z >= 16u);
+    const bool live_cs = (HLSE_STATE_DTYPE == 0) && (gridDim.z >= 16u);
     const int64_t cs_pages[2] = {
         (ckpt_page >= 0 && ckpt_page != live_page && ckpt_page != last_tb) ? ckpt_page : -1,
         (last_tb >= 0 && last_tb != live_page) ? last_tb : -1,
@@ -3348,7 +3348,7 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
 // `cv=1` (`64` state floats/thread) runs at `2 blk/SM` (`0 B` spills on `count <= 4`), while
 // `cv=2` (`32` state floats/thread) and `cv=4` (`16` state floats/thread, `float4` vectorized)
 // run at `4 blk/SM` (`64` regs, `592 CTAs/wave` on GB200).
-extern "C" __global__ void __launch_bounds__(256, (EVOSERVE_CLUSTER_V <= 2) ? 2 : 4)
+extern "C" __global__ void __launch_bounds__(256, (HLSE_CLUSTER_V <= 2) ? 2 : 4)
 gdn_conv_recurrent_norm_kernel(
     const elem_t* qkv_ptr,
     const elem_t* __restrict__ conv_weight_ptr,
@@ -3428,12 +3428,12 @@ gdn_conv_recurrent_norm_khead_kernel(
     float norm_eps,
     int32_t sigmoid_gate) {
   // The model parameters, which no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(conv_weight_ptr);
-  EVOSERVE_PDL_CONSTANT(a_log_ptr);
-  EVOSERVE_PDL_CONSTANT(dt_bias_ptr);
-  EVOSERVE_PDL_CONSTANT(norm_weight_ptr);
+  HLSE_PDL_CONSTANT(conv_weight_ptr);
+  HLSE_PDL_CONSTANT(a_log_ptr);
+  HLSE_PDL_CONSTANT(dt_bias_ptr);
+  HLSE_PDL_CONSTANT(norm_weight_ptr);
   if constexpr (!kValueRows && kKeyDim == 128 && kValueDim == 128 &&
-                (kValueHeads / kKeyHeads) == 2 && EVOSERVE_STATE_DTYPE == 0) {
+                (kValueHeads / kKeyHeads) == 2 && HLSE_STATE_DTYPE == 0) {
     constexpr int kNormWarps = 8;
     constexpr int kKPerWarp = kKeyDim / kNormWarps;  // 16
     constexpr int kKeyWidth = kKeyHeads * kKeyDim;
@@ -3550,7 +3550,7 @@ gdn_conv_recurrent_norm_khead_kernel(
 
     // Compile-time single-chunk specialization (`count <= 4`): single `conv1d` + pre-normalized
     // Q/K shared across both value heads, zero register spills, overlapped L2 prefetch of head 1.
-    if constexpr (EVOSERVE_SINGLE_CHUNK != 0) {
+    if constexpr (HLSE_SINGLE_CHUNK != 0) {
       if (count > kHoistMax) return;
       if (tid < count * 2) {
         const int lh = tid / count;
@@ -4041,7 +4041,7 @@ gdn_conv_recurrent_norm_khead_kernel(
 
 // High-occupancy TMA SMEM-state fused conv1d + GDN + Gated RMSNorm (`4 blk/SM` for BF16 `32 KiB`,
 // `3 blk/SM` for FP32 `64 KiB` dynamic SMEM).
-extern "C" __global__ void __launch_bounds__(256, (EVOSERVE_STATE_DTYPE == 0) ? 3 : 4)
+extern "C" __global__ void __launch_bounds__(256, (HLSE_STATE_DTYPE == 0) ? 3 : 4)
 gdn_conv_recurrent_norm_smem_kernel(
     const elem_t* qkv_ptr,
     const elem_t* __restrict__ conv_weight_ptr,

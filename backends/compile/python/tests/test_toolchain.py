@@ -1,6 +1,6 @@
 """The toolchain description the compile cache reads once per process.
 
-The compile cache runs ``evoserve-compile toolchain --json`` and parses
+The compile cache runs ``hlse-compile toolchain --json`` and parses
 the object it prints (``Toolchain`` in ``backends/compile/src/environment.rs``),
 then hands the same object back to every compilation in its request; these
 tests state that behaviour from the program's side.
@@ -14,7 +14,7 @@ import re
 import subprocess
 import sys
 
-from evoserve_compile.toolchain import Toolchain
+from hlse_compile.toolchain import Toolchain
 
 #: The fields the compile cache's `Toolchain` reads, each exactly once.
 FIELDS = {
@@ -35,7 +35,7 @@ FIELDS = {
 def described() -> dict:
     """The description the program prints, as the compile cache runs it."""
     printed = subprocess.run(
-        [sys.executable, "-m", "evoserve_compile", "toolchain", "--json"],
+        [sys.executable, "-m", "hlse_compile", "toolchain", "--json"],
         capture_output=True,
         text=True,
         check=True,
@@ -53,7 +53,7 @@ def test_the_description_names_this_environment_and_its_compilers():
     # the include directory of a native compilation.
     kernels = description["kernels"]["available"]
     assert re.fullmatch(r"[0-9a-f]{64}", kernels["digest"])
-    assert pathlib.Path(kernels["include"], "evoserve_abi.h").is_file()
+    assert pathlib.Path(kernels["include"], "hlse_abi.h").is_file()
     # The two Python compilers are distributions this environment locks.
     assert description["triton"] == {
         "available": description["distributions"]["triton"]
@@ -106,7 +106,7 @@ def test_what_the_environment_installs_is_part_of_its_description(
     """
     import sysconfig
 
-    from evoserve_compile import toolchain
+    from hlse_compile import toolchain
 
     before = toolchain.installed()
     assert re.fullmatch(r"[0-9a-f]{64}", before)
@@ -136,7 +136,7 @@ def test_installed_is_independent_of_venv_and_sysroot_paths(
     import importlib.resources
     import sysconfig
 
-    from evoserve_compile import toolchain
+    from hlse_compile import toolchain
 
     host_bin = tmp_path / "host-bin"
     host_bin.mkdir()
@@ -165,8 +165,8 @@ def test_installed_is_independent_of_venv_and_sysroot_paths(
         src_kernels = (
             root / "backends" / "compile" / "python" / "kernels" / "src"
         )
-        (src_compile / "evoserve_compile").mkdir(parents=True)
-        (src_kernels / "evoserve_kernels").mkdir(parents=True)
+        (src_compile / "hlse_compile").mkdir(parents=True)
+        (src_kernels / "hlse_kernels").mkdir(parents=True)
         venv = root / "backends" / "compile" / "python" / ".venv"
         scripts = venv / "bin"
         site = venv / "lib" / "python3.12" / "site-packages"
@@ -198,10 +198,10 @@ def test_installed_is_independent_of_venv_and_sysroot_paths(
             f"sample_pkg-1.0.0.dist-info/RECORD,,\n"
         )
 
-        # Editable evoserve-compile and evoserve-kernels distributions.
+        # Editable hlse-compile and hlse-kernels distributions.
         for dist_name, pkg_name, src_dir in (
-            ("evoserve_compile", "evoserve_compile", src_compile),
-            ("evoserve_kernels", "evoserve_kernels", src_kernels),
+            ("hlse_compile", "hlse_compile", src_compile),
+            ("hlse_kernels", "hlse_kernels", src_kernels),
         ):
             dist_dir = site / f"{dist_name}-2.0.0.dist-info"
             dist_dir.mkdir()
@@ -267,10 +267,10 @@ def test_installed_is_independent_of_venv_and_sysroot_paths(
         )
 
         def fake_files(pkg: str):
-            if pkg == "evoserve_compile":
-                return src_compile / "evoserve_compile"
-            if pkg == "evoserve_kernels":
-                return src_kernels / "evoserve_kernels"
+            if pkg == "hlse_compile":
+                return src_compile / "hlse_compile"
+            if pkg == "hlse_kernels":
+                return src_kernels / "hlse_kernels"
             return orig_files(pkg)
 
         monkeypatch.setattr(importlib.resources, "files", fake_files)
@@ -308,7 +308,7 @@ def test_toolchain_cli_does_not_import_heavy_compilers() -> None:
     probe = "\n".join(
         [
             "import contextlib, io, sys",
-            "from evoserve_compile.__main__ import main",
+            "from hlse_compile.__main__ import main",
             "buf = io.StringIO()",
             "with contextlib.redirect_stdout(buf):",
             "    rc = main(['toolchain', '--json'])",

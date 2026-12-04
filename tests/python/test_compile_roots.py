@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from evoserve_testing.deployments import Deployments, Settings
+from hlse_testing.deployments import Deployments, Settings
 
 pytestmark = pytest.mark.unit
 
@@ -15,7 +15,7 @@ def _deployments(directory: Path, cache: Path | None) -> Deployments:
     compile cache is `cache`.
     """  # noqa: D205
     settings = Settings(time_scale=1.0, config={}, compile_cache=cache)
-    return Deployments(Path("evoserve"), None, settings, None, directory)
+    return Deployments(Path("hlse"), None, settings, None, directory)
 
 
 def test_a_session_publishes_into_its_own_root_and_reads_the_others(

@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use evoserve_core::buffer_pool::model::SessionNames;
-use evoserve_core::buffer_pool::{BufferPool, ClientId, Memories, Output, QueueId, Revoke};
-use evoserve_core::key::Key;
-use evoserve_core::machine::Machine;
-use evoserve_core::storage::{
+use hlse_core::buffer_pool::model::SessionNames;
+use hlse_core::buffer_pool::{BufferPool, ClientId, Memories, Output, QueueId, Revoke};
+use hlse_core::key::Key;
+use hlse_core::machine::Machine;
+use hlse_core::storage::{
     BlockState, Cause, Class, Completion, Context, GroupId, Lender, Medium, Open, OwnerId, Page,
     Region, Request, RequestId, Stamps, TransportCode, VERSIONS,
 };
@@ -440,7 +440,7 @@ impl Driver {
             for gm in groups.iter().filter(|gm| &gm.epoch == ep) {
                 let kv = index_of(&mut regions, &gm.region_name);
                 let rows = index_of(&mut regions, &format!("slots_{}", gm.name));
-                stated_groups.push(evoserve_core::storage::Group {
+                stated_groups.push(hlse_core::storage::Group {
                     id: gm.gid,
                     memory: gm.memory_name.clone(),
                     slots: rows,

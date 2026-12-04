@@ -1,14 +1,14 @@
-//! Engine-hosted WebAssembly protocol [`Handler`](evoserve::handler::Handler) runtime.
+//! Engine-hosted WebAssembly protocol [`Handler`](hlse::handler::Handler) runtime.
 //!
 //! The daemon never executes package code (`wasmtime` is absent from `daemon`). Instead, the
 //! daemon accepts OS sockets, buffers raw bytes in its `Connections` machine, and forwards each
-//! handler call's unread bytes to the engine's [`HandlerHost`], which runs `evoserve-builtins`
+//! handler call's unread bytes to the engine's [`HandlerHost`], which runs `hlse-builtins`
 //! (`packages/http-api`, `packages/openai`, `packages/sql-query`, `packages/telemetry`,
 //! `packages/dynamo`) layered under any deployment-supplied protocol package through the single
 //! wasm32 [`registry::Registry`].
 //!
 //! When a deployment's handler traps or faults after commit, [`HandlerHost`] calls
-//! `Registry::unregister("Handler", key)` so `evoserve-builtins` takes over immediately without
+//! `Registry::unregister("Handler", key)` so `hlse-builtins` takes over immediately without
 //! dropping the open connection or losing buffered bytes. The host records the key as disabled
 //! ([`HandlerHost::disabled`]), so that its owner disables the same handler in every other
 //! instance of the program ([`HandlerHost::disable`]): one fault ends the deployment's handler for
@@ -18,9 +18,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use arc_swap::ArcSwap;
-use evoserve::handler::{Output, Response};
-use evoserve::objects::{HandlerHostObject, MediaObject, ObservationObject};
-use evoserve::request::{Action, Request};
+use hlse::handler::{Output, Response};
+use hlse::objects::{HandlerHostObject, MediaObject, ObservationObject};
+use hlse::request::{Action, Request};
 use proto::request::wire;
 use registry::{Access, Budget, Error as RegistryError, Module, Registry};
 
@@ -29,7 +29,7 @@ use crate::package::media::HostMedia;
 /// Interface name of byte-stream protocol handlers.
 const INTERFACE: &str = "Handler";
 
-/// Method indices of `#[interface] pub trait Handler` (`evoserve::handler`).
+/// Method indices of `#[interface] pub trait Handler` (`hlse::handler`).
 const ACCEPT: u32 = 0;
 const RESPOND: u32 = 1;
 
@@ -89,14 +89,14 @@ impl HandlerHostObject for SharedContext {
 
 impl SharedContext {
     /// The next rows of cursor `cursor` over `table`, through the request's fetch.
-    fn fetch(&self, table: &str, cursor: u32, filter: &[String]) -> evoserve::Result<Vec<u8>> {
+    fn fetch(&self, table: &str, cursor: u32, filter: &[String]) -> hlse::Result<Vec<u8>> {
         let ctx = self.context.load();
         let Some(fetch) = &ctx.fetch else {
-            return Err(evoserve::Error::new(
+            return Err(hlse::Error::new(
                 "this request reads no table of the observation store",
             ));
         };
-        let rows = fetch(table, cursor, filter).map_err(evoserve::Error::new)?;
+        let rows = fetch(table, cursor, filter).map_err(hlse::Error::new)?;
         // Each batch of rows is input the handler's call processes: its budget bounds the work
         // between two batches, so a statement over a table of any size runs to its end.
         registry::replenish_budget();
@@ -112,7 +112,7 @@ impl SharedContext {
     /// Every row of the series the deployment exports at `/metrics`: the rows a daemon of an
     /// interface before `proto::METRICS` handed with the request, else those of a cursor over
     /// the daemon's `metrics` table, read to its end; none for a request that reads no table.
-    fn exported(&self) -> evoserve::Result<Vec<u8>> {
+    fn exported(&self) -> hlse::Result<Vec<u8>> {
         let ctx = self.context.load();
         if !ctx.stats_json.is_empty() || ctx.fetch.is_none() {
             return Ok(ctx.stats_json.clone());
@@ -125,7 +125,7 @@ impl SharedContext {
             let inner = batch
                 .strip_prefix(b"[")
                 .and_then(|batch| batch.strip_suffix(b"]"))
-                .ok_or_else(|| evoserve::Error::new("a batch of rows is not a JSON array"))?;
+                .ok_or_else(|| hlse::Error::new("a batch of rows is not a JSON array"))?;
             if inner.is_empty() {
                 break;
             }
@@ -140,7 +140,7 @@ impl SharedContext {
 }
 
 impl ObservationObject for SharedContext {
-    fn stats_snapshot(&self, names: &[String]) -> evoserve::Result<Vec<u8>> {
+    fn stats_snapshot(&self, names: &[String]) -> hlse::Result<Vec<u8>> {
         let exported = self.exported()?;
         if exported.is_empty() {
             return Ok(b"[]".to_vec());
@@ -151,11 +151,11 @@ impl ObservationObject for SharedContext {
         Ok(filter_stats_json(&exported, names))
     }
 
-    fn fetch_stats(&self, cursor: u32, names: &[String]) -> evoserve::Result<Vec<u8>> {
+    fn fetch_stats(&self, cursor: u32, names: &[String]) -> hlse::Result<Vec<u8>> {
         self.fetch("stats", cursor, names)
     }
 
-    fn fetch_events(&self, cursor: u32, kinds: &[String]) -> evoserve::Result<Vec<u8>> {
+    fn fetch_events(&self, cursor: u32, kinds: &[String]) -> hlse::Result<Vec<u8>> {
         self.fetch("events", cursor, kinds)
     }
 
@@ -164,7 +164,7 @@ impl ObservationObject for SharedContext {
         kinds: &[String],
         after_id: u64,
         limit: u32,
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         let ctx = self.context.load();
         if ctx.events_json.is_empty() {
             return Ok(b"[]".to_vec());
@@ -221,7 +221,7 @@ pub(crate) fn close_respond_span_async(span: RespondSpan) {
 
 fn build_respond_closed(span: RespondSpan) -> registry::Closed {
     let mut closed = registry::Closed::new(
-        evoserve::probe::Function::new("Handler::respond", false),
+        hlse::probe::Function::new("Handler::respond", false),
         span.end_ns,
         span.end_ns,
         0,
@@ -714,7 +714,7 @@ pub(crate) struct Subscription {
 /// The session of a synchronous video request (`POST /v1/videos/sync`), which the daemon hands
 /// back with the request's events (`FormatEvents`): the handler that accepted it with the
 /// request, and the facts of what the request generates, which the handler's response states
-/// beside the video as its job's (`evoserve::handler::Job`).
+/// beside the video as its job's (`hlse::handler::Job`).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct VideoSession {
     pub(crate) video: Subscription,
@@ -915,7 +915,7 @@ fn reason_phrase(status: u16) -> &'static str {
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
-        _ => evoserve::handler::http::reason_phrase(status),
+        _ => hlse::handler::http::reason_phrase(status),
     }
 }
 
@@ -1212,7 +1212,7 @@ impl HandlerHost {
             }
         }
 
-        let (consumed, req) = match evoserve::handler::http::parse_request(bytes) {
+        let (consumed, req) = match hlse::handler::http::parse_request(bytes) {
             Ok(Some(pair)) => pair,
             Ok(None) => return Ok(AcceptedFrame::NeedMore),
             Err(error) => {
@@ -1455,7 +1455,7 @@ mod tests {
         )
         .expect("instantiate HandlerHost");
 
-        // Paths covered directly in `evoserve-builtins` resolve to their exact path key.
+        // Paths covered directly in `hlse-builtins` resolve to their exact path key.
         for path in [
             "/v1/chat/completions",
             "/v1/models",
@@ -1516,17 +1516,17 @@ mod tests {
     #[test]
     fn observation_snapshot_filters_stats_by_name_and_events_by_kind_id_limit() {
         let stats = br#"[
-            {"time":1,"end_ns":1000000001,"name":"evoserve_requests_admitted_total","instrument":"counter","labels":{},"value":1.0,"histogram":null,"revision":1},
-            {"time":2,"end_ns":1000000002,"name":"evoserve_requests_running","instrument":"gauge","labels":{},"value":0.0,"histogram":null,"revision":1},
-            {"time":3,"end_ns":1000000003,"name":"evoserve_requests_admitted_total","instrument":"counter","labels":{},"value":2.0,"histogram":null,"revision":2}
+            {"time":1,"end_ns":1000000001,"name":"hlse_requests_admitted_total","instrument":"counter","labels":{},"value":1.0,"histogram":null,"revision":1},
+            {"time":2,"end_ns":1000000002,"name":"hlse_requests_running","instrument":"gauge","labels":{},"value":0.0,"histogram":null,"revision":1},
+            {"time":3,"end_ns":1000000003,"name":"hlse_requests_admitted_total","instrument":"counter","labels":{},"value":2.0,"histogram":null,"revision":2}
         ]"#;
-        let filtered_stats = filter_stats_json(stats, &["evoserve_requests_admitted_total".into()]);
+        let filtered_stats = filter_stats_json(stats, &["hlse_requests_admitted_total".into()]);
         let parsed: Vec<serde_json::Value> = serde_json::from_slice(&filtered_stats).unwrap();
         assert_eq!(parsed.len(), 2);
         assert!(
             parsed
                 .iter()
-                .all(|r| r["name"] == "evoserve_requests_admitted_total")
+                .all(|r| r["name"] == "hlse_requests_admitted_total")
         );
 
         let events = br#"[
@@ -1599,7 +1599,7 @@ mod tests {
             });
             let response = host.respond(&key, &request, &[]).unwrap();
             assert!(!response.finished);
-            let chunk = evoserve::handler::http::encode_chunk(message.as_bytes());
+            let chunk = hlse::handler::http::encode_chunk(message.as_bytes());
             assert_eq!(
                 String::from_utf8_lossy(&response.bytes),
                 String::from_utf8_lossy(&chunk)
@@ -1648,7 +1648,7 @@ mod tests {
             };
             assert_eq!(consumed, request.len());
 
-            let usage = evoserve::handler::Usage {
+            let usage = hlse::handler::Usage {
                 prompt_tokens: 1,
                 completion_tokens: 1,
                 cached_tokens: 0,
@@ -1699,7 +1699,7 @@ mod tests {
             request_id_headers: true,
             ..RequestPolicy::default()
         };
-        let usage = evoserve::handler::Usage {
+        let usage = hlse::handler::Usage {
             prompt_tokens: 1,
             completion_tokens: 1,
             cached_tokens: 0,
@@ -2186,7 +2186,7 @@ mod tests {
                 };
                 assert_eq!(
                     generate.prompts,
-                    vec![evoserve::request::Prompt::Tokens(vec![10, 20, 30])]
+                    vec![hlse::request::Prompt::Tokens(vec![10, 20, 30])]
                 );
                 // Its response goes to the frontend's response server.
                 assert_eq!(

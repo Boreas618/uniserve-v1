@@ -511,9 +511,9 @@ impl MainProcess {
             // A timeline shows when each event leaves for its daemon, with its request as the
             // payload.
             let name = if terminal {
-                c"evoserve.process.terminal"
+                c"hlse.process.terminal"
             } else {
-                c"evoserve.process.event"
+                c"hlse.process.event"
             };
             let _range = crate::profiling::ranges::range(name, Some(id.0));
             let (event, media) = event.to_wire(stream.local());

@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use evoserve_core::serving::{Input, Map, Publish, Reclaim, Release};
+use hlse_core::serving::{Input, Map, Publish, Reclaim, Release};
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
@@ -40,7 +40,7 @@ pub(in crate::scheduler) struct Pinning {
 /// new owner imports every position it holds, and commits the shared blocks the new group did not
 /// know under their keys.
 pub(in crate::scheduler) struct Moving {
-    migrate: evoserve_core::serving::Migrate,
+    migrate: hlse_core::serving::Migrate,
     /// The old owner, lent for the import.
     from: OwnerId,
     /// What the new owner imports: `(class, first block, blocks)`.
@@ -560,7 +560,7 @@ impl Scheduler {
         );
         self.preempt(id);
 
-        let tier: std::collections::HashSet<evoserve_core::key::Key> = self
+        let tier: std::collections::HashSet<hlse_core::key::Key> = self
             .serving
             .contexts()
             .tier_blocks()
@@ -572,7 +572,7 @@ impl Scheduler {
                 continue;
             };
             self.vanished.insert(block);
-            if tier.contains(&evoserve_core::key::Key(key.0)) {
+            if tier.contains(&hlse_core::key::Key(key.0)) {
                 self.take(Input::Demote { block });
             } else {
                 self.take(Input::Reclaim { block });
@@ -860,7 +860,7 @@ impl Scheduler {
     /// continues the request, stamped behind the batches that may still write its pages, for the
     /// deployment's lease; a drain's lend for no longer than the drain's span, so that the pages
     /// of a continuation that never imports return within the drain's own time.
-    pub(super) fn lend(&mut self, lend: evoserve_core::serving::Lend) {
+    pub(super) fn lend(&mut self, lend: hlse_core::serving::Lend) {
         let id = RequestId(lend.request());
         // A drain does not lend a request whose positions are still being copied to another
         // group (`Migrate`): the copy has not filled its owner's pages yet. The refusal ends it
@@ -891,7 +891,7 @@ impl Scheduler {
     /// An appended context imports the blocks through `top`, an overwritten one its live value
     /// (position 0, the state after the lent positions) and the checkpoint the imported step's
     /// commit publishes ([`Scheduler::checkpoint`]).
-    pub(super) fn import(&mut self, import: evoserve_core::serving::Import) {
+    pub(super) fn import(&mut self, import: hlse_core::serving::Import) {
         let id = RequestId(import.request());
         let Some(entry) = self.cache.get(&id) else {
             self.count_import(None);
@@ -1051,7 +1051,7 @@ impl Scheduler {
     /// their keys; the old owner is the lend's from then on, released when the import ends. The
     /// request forms no step until the copy ends ([`Scheduler::moved`]); its sampling state starts
     /// again on the new group's slot.
-    pub(super) fn migrate(&mut self, migrate: evoserve_core::serving::Migrate) {
+    pub(super) fn migrate(&mut self, migrate: hlse_core::serving::Migrate) {
         let id = RequestId(migrate.request());
         let to = migrate.to() as usize;
         let computed = self.serving.view(id.0).map_or(0, |view| view.computed);
@@ -1188,7 +1188,7 @@ impl Scheduler {
                     owner: from,
                 },
                 push: false,
-                transport: runtime::transport_code(evoserve::kv::Transport::Nixl),
+                transport: runtime::transport_code(hlse::kv::Transport::Nixl),
                 trace,
             });
         }

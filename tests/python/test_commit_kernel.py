@@ -1,7 +1,7 @@
 """The ``commit`` and ``compact_entries`` kernels on a GPU.
 
 After every step's forward the base applies the step's commit flags and
-proposal to the requests' progress on the device (``evoserve::progress``):
+proposal to the requests' progress on the device (``hlse::progress``):
 a staged row commits its positions, a row on the device the root-to-node path
 of its proposal tree that stands, compacted to a prefix of the row when it
 is a branch, whose cache entries ``compact_entries`` then moves for every
@@ -19,8 +19,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
-from evoserve_testing.kernels import u32
+from hlse_testing.devices import check_cuda as _checked
+from hlse_testing.kernels import u32
 
 torch = pytest.importorskip("torch")
 
@@ -82,7 +82,7 @@ def kernel(tmp_path_factory):
     from cuda.bindings import driver
 
     mod = _compile_cubin(tmp_path_factory, KERNELS / "commit.cu", "commit")
-    return _checked(driver.cuModuleGetFunction(mod, b"evoserve_commit"))
+    return _checked(driver.cuModuleGetFunction(mod, b"hlse_commit"))
 
 
 @pytest.fixture(scope="module")
@@ -95,10 +95,10 @@ def compact(tmp_path_factory):
     )
     return {
         "u32": _checked(
-            driver.cuModuleGetFunction(mod, b"evoserve_compact_entries_u32")
+            driver.cuModuleGetFunction(mod, b"hlse_compact_entries_u32")
         ),
         "u8": _checked(
-            driver.cuModuleGetFunction(mod, b"evoserve_compact_entries_u8")
+            driver.cuModuleGetFunction(mod, b"hlse_compact_entries_u8")
         ),
     }
 

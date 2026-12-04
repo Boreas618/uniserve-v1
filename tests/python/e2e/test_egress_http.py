@@ -31,10 +31,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -53,8 +53,8 @@ EXCHANGED_S = 120
 #: whose addresses the case formats in (``answering``, ``closed``,
 #: ``outside``).
 MAIN = """
-use evoserve::probe::{Function, Probe, Span};
-use evoserve::stats::Metric;
+use hlse::probe::{Function, Probe, Span};
+use hlse::stats::Metric;
 
 const ANSWERING: &str = "{answering}";
 const CLOSED: &str = "{closed}";
@@ -95,17 +95,17 @@ impl Probe for Egress {
             self.refusals_tried = true;
             let tried = [(CLOSED, "failed"), (OUTSIDE, "refused")];
             for (address, outcome) in tried {
-                match evoserve::base::connect(address) {
+                match hlse::base::connect(address) {
                     Ok(_) => counted("unexpected"),
                     Err(_) => counted(outcome),
                 }
             }
         }
         self.exchange = match std::mem::take(&mut self.exchange) {
-            Exchange::Dial => match evoserve::base::connect(ANSWERING) {
+            Exchange::Dial => match hlse::base::connect(ANSWERING) {
                 Ok(connection) => {
                     let hello = b"hello";
-                    match evoserve::base::connection_write(connection, hello) {
+                    match hlse::base::connection_write(connection, hello) {
                         Ok(()) => Exchange::Waiting(connection, Vec::new()),
                         Err(_) => Exchange::Done,
                     }
@@ -113,14 +113,14 @@ impl Probe for Egress {
                 Err(_) => Exchange::Dial,
             },
             Exchange::Waiting(connection, mut read) => {
-                match evoserve::base::connection_read(connection, 64) {
+                match hlse::base::connection_read(connection, 64) {
                     Ok(bytes) => read.extend(bytes),
                     Err(_) => return,
                 }
                 if read == b"pong" {
                     let ack = b"ack:pong";
-                    let _ = evoserve::base::connection_write(connection, ack);
-                    let _ = evoserve::base::connection_close(connection);
+                    let _ = hlse::base::connection_write(connection, ack);
+                    let _ = hlse::base::connection_close(connection);
                     counted("carried");
                     Exchange::Done
                 } else {
@@ -134,7 +134,7 @@ impl Probe for Egress {
 
 fn main() {
     qwen3::register();
-    evoserve::register::probe("egress", Egress::default());
+    hlse::register::probe("egress", Egress::default());
 }
 """
 
@@ -222,7 +222,7 @@ def test_a_package_dials_through_the_daemon_and_each_outcome_is_stated(
             deployment([listener.address, closed]),
             name="egress",
             dependencies={
-                "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+                "hlse": {"path": str(repository / "sdk" / "hlse")},
                 "qwen3": {
                     "path": str(packages.package_dir(repository, "qwen3"))
                 },

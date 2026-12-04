@@ -1,6 +1,6 @@
 //! The core's fifth thing to every call: probes.
 //!
-//! Probes live in `evoserve-builtins` (`step-probes`, `request-probes`) and optionally in the
+//! Probes live in `hlse-builtins` (`step-probes`, `request-probes`) and optionally in the
 //! deployment's module, current through the single wasm path in [`Registry`]. A probe's instance
 //! is lent the services every host lends ([`Objects::new`]), the metrics it writes collected per
 //! span, and the span closing and its requests (`SpanStore`, `RequestStore`).
@@ -8,10 +8,10 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use evoserve::interface::Interface;
-use evoserve::objects::{RequestStoreObject, SpanStoreObject};
-use evoserve::probe::{Function, Span};
-use evoserve_core::Access;
+use hlse::interface::Interface;
+use hlse::objects::{RequestStoreObject, SpanStoreObject};
+use hlse::probe::{Function, Span};
+use hlse_core::Access;
 
 use crate::Result;
 use crate::objects::Objects;
@@ -154,7 +154,7 @@ impl Probes {
 }
 
 /// What the base knows of a request when a span closes: every field a probe reads through
-/// `evoserve::request::Request`. Instants are nanoseconds since the UNIX epoch.
+/// `hlse::request::Request`. Instants are nanoseconds since the UNIX epoch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Record {
     pub id: u64,
@@ -168,7 +168,7 @@ pub struct Record {
 }
 
 impl Record {
-    /// The value of the field `field` (`evoserve::base::RequestField`'s order).
+    /// The value of the field `field` (`hlse::base::RequestField`'s order).
     fn field(&self, field: u32) -> u64 {
         match field {
             0 => self.priority as i64 as u64,
@@ -191,8 +191,8 @@ pub struct Closed {
     pub end: u64,
     pub step: u64,
     pub request: Option<u64>,
-    pub queue: Option<evoserve::schedule::Queue>,
-    pub batch: Option<evoserve::probe::Batch>,
+    pub queue: Option<hlse::schedule::Queue>,
+    pub batch: Option<hlse::probe::Batch>,
     pub records: Vec<Record>,
     pub tokens: Vec<u32>,
     pub candidates: Vec<Vec<u32>>,
@@ -221,7 +221,7 @@ impl Closed {
 }
 
 fn span_of(closed: &Closed, id: u64) -> Span {
-    use evoserve::time::Instant;
+    use hlse::time::Instant;
 
     Span::new(
         id,
@@ -235,25 +235,25 @@ fn span_of(closed: &Closed, id: u64) -> Span {
 /// serving `SpanStore`, `RequestStore`, `Stats`, and `Series` through `Objects` without native
 /// package execution.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn close_probe(probe: &mut dyn evoserve::probe::Probe, closed: Closed) -> Vec<Sample> {
+pub fn close_probe(probe: &mut dyn hlse::probe::Probe, closed: Closed) -> Vec<Sample> {
     struct ObjectsDispatcher(Objects);
 
-    impl evoserve::base::test_objects::Dispatcher for ObjectsDispatcher {
+    impl hlse::base::test_objects::Dispatcher for ObjectsDispatcher {
         fn call(
             &mut self,
             handle: u32,
             interface: &str,
             method: u32,
             input: &[u8],
-        ) -> evoserve::Result<Vec<u8>> {
+        ) -> hlse::Result<Vec<u8>> {
             self.0
                 .dispatch_object(handle, interface, method, input)
-                .map_err(|fault| evoserve::Error::new(fault.to_string()))?
+                .map_err(|fault| hlse::Error::new(fault.to_string()))?
         }
 
-        fn startup(&mut self, interface: &str) -> evoserve::Result<u32> {
+        fn startup(&mut self, interface: &str) -> hlse::Result<u32> {
             self.0.startup(interface).ok_or_else(|| {
-                evoserve::Error::new(format!("the base lent this instance no `{interface}`"))
+                hlse::Error::new(format!("the base lent this instance no `{interface}`"))
             })
         }
     }
@@ -266,7 +266,7 @@ pub fn close_probe(probe: &mut dyn evoserve::probe::Probe, closed: Closed) -> Ve
     }
     let span = span_of(&closed, 1);
     observer.begin_close(Arc::new(closed));
-    let _ = evoserve::base::test_objects::scope(Box::new(ObjectsDispatcher(objects)), || {
+    let _ = hlse::base::test_objects::scope(Box::new(ObjectsDispatcher(objects)), || {
         probe.on_close(&span);
     });
     observer.end_close();
@@ -406,12 +406,12 @@ mod erased {
 
     impl<T: serde::Serialize> Message for T {
         fn encode(&self) -> Vec<u8> {
-            evoserve::abi::encode(self).unwrap_or_default()
+            hlse::abi::encode(self).unwrap_or_default()
         }
     }
 }
 
-/// The probes of one process: `evoserve-builtins` and the deployment module, attached to the
+/// The probes of one process: `hlse-builtins` and the deployment module, attached to the
 /// functions the process calls.
 pub struct Runtime {
     registry: Registry,

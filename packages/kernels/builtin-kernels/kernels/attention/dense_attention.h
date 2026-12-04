@@ -15,26 +15,26 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
 /// The mask a module is compiled for, as the FP32 module's definition names it
-/// (`evoserve_mask` in `evoserve_dense_attention.h`; `EVOSERVE_MASK_CAUSAL`).
-enum evoserve_mask : int32_t {
+/// (`hlse_mask` in `hlse_dense_attention.h`; `HLSE_MASK_CAUSAL`).
+enum hlse_mask : int32_t {
   /// A query at place `i` of its sequence sees the keys `0 ..= i` of it (and, with a window,
   /// `i − window_left ..= i`).
-  EVOSERVE_MASK_CAUSAL = 1,
+  HLSE_MASK_CAUSAL = 1,
   /// Every query sees every key of its sequence.
-  EVOSERVE_MASK_DENSE = 0,
+  HLSE_MASK_DENSE = 0,
 };
 
 /// The call structure a native module's entry receives, declared to it as
-/// `evoserve_dense_attention_call` (`evoserve_dense_attention.h`, generated with its layout
+/// `hlse_dense_attention_call` (`hlse_dense_attention.h`, generated with its layout
 /// asserted: `crate::headers`).
 ///
 /// Every pointer is a device address. `cu_seq_lens_q` and `cu_seq_lens_k` are the two offset
 /// tables the scheduler writes, read on the device, so an entry never copies them to the host and
 /// a captured call stays capturable.
-struct evoserve_dense_attention_call {
+struct hlse_dense_attention_call {
   /// `[q_tokens, q_heads, head_dim]` output.
   void *out;
   /// `[q_tokens, q_heads, head_dim]` queries.
@@ -86,33 +86,33 @@ struct evoserve_dense_attention_call {
   /// `DType`'s ABI number of the output.
   int64_t dtype_output;
   /// The entry's message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(evoserve_dense_attention_call) == 712, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, out) == 0, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, query) == 8, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, key) == 16, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, value) == 24, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, cu_seq_lens_q) == 32, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, cu_seq_lens_k) == 40, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, batch) == 48, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, q_tokens) == 56, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, kv_tokens) == 64, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, max_q_len) == 72, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, q_heads) == 80, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, kv_heads) == 88, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, head_dim) == 96, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, q_stride_tokens) == 104, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, q_stride_heads) == 112, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, kv_stride_tokens) == 120, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, kv_stride_heads) == 128, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, o_stride_tokens) == 136, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, o_stride_heads) == 144, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, scale) == 152, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, window_left) == 160, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, causal) == 168, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, dtype_query) == 176, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, dtype_key_value) == 184, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, dtype_output) == 192, "the operator crate's layout of evoserve_dense_attention_call");
-static_assert(offsetof(evoserve_dense_attention_call, error) == 200, "the operator crate's layout of evoserve_dense_attention_call");
+static_assert(sizeof(hlse_dense_attention_call) == 712, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, out) == 0, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, query) == 8, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, key) == 16, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, value) == 24, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, cu_seq_lens_q) == 32, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, cu_seq_lens_k) == 40, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, batch) == 48, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, q_tokens) == 56, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, kv_tokens) == 64, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, max_q_len) == 72, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, q_heads) == 80, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, kv_heads) == 88, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, head_dim) == 96, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, q_stride_tokens) == 104, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, q_stride_heads) == 112, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, kv_stride_tokens) == 120, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, kv_stride_heads) == 128, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, o_stride_tokens) == 136, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, o_stride_heads) == 144, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, scale) == 152, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, window_left) == 160, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, causal) == 168, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, dtype_query) == 176, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, dtype_key_value) == 184, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, dtype_output) == 192, "the operator crate's layout of hlse_dense_attention_call");
+static_assert(offsetof(hlse_dense_attention_call, error) == 200, "the operator crate's layout of hlse_dense_attention_call");

@@ -89,7 +89,7 @@ static int run(const Buffers& b, bool pdl, std::vector<unsigned char>* written) 
   const int64_t page_stride = static_cast<int64_t>(PAGE) * KV_HEADS * DIM;
   const int64_t pos_stride = KV_HEADS * DIM, head_stride = DIM;
   CHECK(cudaLaunchKernelEx(
-      &config, evoserve_rope_kv_stage_256_bf16, b.query, b.key, b.value, b.q_weight, b.k_weight,
+      &config, hlse_rope_kv_stage_256_bf16, b.query, b.key, b.value, b.q_weight, b.k_weight,
       b.cos, b.sin, b.queries, b.slots, b.staged_q, b.key_cache, b.value_cache, b.key_written,
       b.value_written, q_stride, kv_stride, kv_stride, page_stride, pos_stride, head_stride,
       Q_HEADS, KV_HEADS, DIM, PAIRS, PAGE, /*span=*/1, /*centred=*/1, 1e-6f));

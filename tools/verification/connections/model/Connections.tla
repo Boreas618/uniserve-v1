@@ -1,6 +1,6 @@
 ---------------------------- MODULE Connections -----------------------------
 (***************************************************************************)
-(* The design model of EvoServe's Connections machine                      *)
+(* The design model of HLSE's Connections machine                      *)
 (* (docs/architecture.md, The request interface).                          *)
 (*                                                                         *)
 (* Connections lives in the state-holding daemon: it owns listener and     *)

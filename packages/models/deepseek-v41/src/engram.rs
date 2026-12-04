@@ -13,7 +13,7 @@
 //! retrieval and multi-chunk table loading while dispatching DeepSeek-V4.1's custom MXFP8 Engram
 //! Triton kernels.
 
-use evoserve::compute::{Started, collective};
+use hlse::compute::{Started, collective};
 use layers::nn::{chunked_rows, token_history};
 use layers::prelude::*;
 

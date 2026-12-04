@@ -1,7 +1,7 @@
 //! The GPU a module is compiled for, and the hardware facts of each GPU target.
 //!
 //! The GPU targets and their hardware facts are described once, in the compile environment's
-//! package (`python/src/evoserve_compile/targets.toml`), which this crate compiles in: the target a
+//! package (`python/src/hlse_compile/targets.toml`), which this crate compiles in: the target a
 //! device of a compute capability is compiled for, and the facts every compilation is passed in
 //! its request (warp size, architecture families, shared and tensor memory, the matrix
 //! instructions, dependent launch, FP8), so a source states what it requires of a target instead
@@ -17,7 +17,7 @@ use crate::{Error, Result};
 
 /// The description of the GPU targets, as the compile environment's package states it for its
 /// compilations too.
-const DESCRIPTION: &str = include_str!("../python/src/evoserve_compile/targets.toml");
+const DESCRIPTION: &str = include_str!("../python/src/hlse_compile/targets.toml");
 
 /// The hardware facts of one GPU target's architecture, as `targets.toml` states them; every
 /// compilation for the target is passed them.

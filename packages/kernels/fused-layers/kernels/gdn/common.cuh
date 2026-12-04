@@ -8,7 +8,7 @@
 #include <cstddef>
 #include "tc.cuh"
 #include "weights.cuh"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace gdn {
 using namespace tc;
@@ -104,7 +104,7 @@ __device__ __forceinline__ void tmem_alloc_keep(uint32_t* dst_smem, uint32_t nco
 // Stage hand-over. A kernel waits for its predecessor with griddepcontrol.wait: only warp 0 executes it, the other
 // warps park on the CTA barrier and are released together; warp 0 then gives up the tensor-memory allocation permit
 // (see above). Before its dependency wait a kernel reads only the packed weights, which it declares
-// (`EVOSERVE_PDL_CONSTANT`), and writes nothing to global memory: a kernel launched with programmatic dependence may
+// (`HLSE_PDL_CONSTANT`), and writes nothing to global memory: a kernel launched with programmatic dependence may
 // start while its predecessor, and kernels before that one, still run, and their writes are visible only after the
 // wait. Everything a kernel clears or reads of the step (the call's inputs, the states and their pages, the scratch)
 // follows its wait, with ordinary coherent loads. The call's first kernel is launched without programmatic

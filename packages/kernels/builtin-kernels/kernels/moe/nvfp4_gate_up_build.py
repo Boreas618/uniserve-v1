@@ -5,7 +5,7 @@ One set of constants -> one module.
 Compiles trtllm-gen's routed block-scaled first matrix (`PermuteGemm1::Runner`
 with E2M1 activations, weights and output, the gated activation fused) with
 the options :func:`nvfp4_options.gate_up` selects, via
-`evoserve_compile.trtllm.build_routed_gemm`. The constants are the block's
+`hlse_compile.trtllm.build_routed_gemm`. The constants are the block's
 extents (`hidden`, `intermediate`, `experts`, `top`), the gated `activation`
 and the MMA `tile` and `cluster` (`quantized_moe.rs`).
 """
@@ -13,16 +13,16 @@ and the MMA `tile` and `cluster` (`quantized_moe.rs`).
 import json
 
 import nvfp4_options
-from evoserve_compile import trtllm
+from hlse_compile import trtllm
 
 
 def write_metadata(request):
     """The positional signature of the module's entry."""
-    # The fields of `evoserve_gather_gemm_nvfp4_call` (`nvfp4_gate_up.h`) in
+    # The fields of `hlse_gather_gemm_nvfp4_call` (`nvfp4_gate_up.h`) in
     # declaration order, by which the compile base packs a launch's
     # arguments, the error buffer trailing them.
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "hidden": "*u8",
             "hidden_scale": "*u8",
@@ -63,7 +63,7 @@ def compile(request):
 
     The activation selects the gated epilogue twice: the library's kernels by
     their `mActType`, and the runner's activation in the entry unit, which
-    reads `EVOSERVE_GELU_TANH`.
+    reads `HLSE_GELU_TANH`.
     """
     activation = request.field("activation")
     tile, _ = request.field("tile")
@@ -71,6 +71,6 @@ def compile(request):
         request,
         "nvfp4_gate_up.cu",
         nvfp4_options.gate_up(tile, activation),
-        entry_definitions={"EVOSERVE_GELU_TANH": activation == "gelu_tanh"},
+        entry_definitions={"HLSE_GELU_TANH": activation == "gelu_tanh"},
     )
     write_metadata(request)

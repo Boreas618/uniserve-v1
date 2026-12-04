@@ -15,10 +15,10 @@
 //! supplies every coordinate a pass writes and reads by ([`Pass`]) and the acceptance of a
 //! verification ([`MtpChain::accept`]).
 
-use evoserve::compute::{self, Arg, Grid, Source, Value};
-use evoserve::context;
-use evoserve::model::Proposal;
-use evoserve::progress::Rule;
+use hlse::compute::{self, Arg, Grid, Source, Value};
+use hlse::context;
+use hlse::model::Proposal;
+use hlse::progress::Rule;
 
 use crate::nn::attention_context;
 use crate::ops::{Accept, AcceptArgs, DEFAULT_SPAN, IndexSelect, IndexSelectArgs, KEYS};
@@ -26,8 +26,8 @@ use crate::prelude::*;
 
 const MTP_STEP_CUDA: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "mtp/mtp_step_build.py"),
-        evoserve::kernel_file!("mtp_step.cu", "mtp/mtp_step.cu"),
+        hlse::kernel_file!("build.py", "mtp/mtp_step_build.py"),
+        hlse::kernel_file!("mtp_step.cu", "mtp/mtp_step.cu"),
     ],
     module: "build",
 };
@@ -56,7 +56,7 @@ pub struct Pass<'a> {
     /// `[rows]` U32 in a chained pass, unbound in the entry pass: the step's token each row's
     /// draft follows (its last standing one), whose state a drafter that keeps an overwritten
     /// context reads and advances: in a verification the page after that token
-    /// (`evoserve::context::Field::token_pages`), which the commit makes the row's live page.
+    /// (`hlse::context::Field::token_pages`), which the commit makes the row's live page.
     pub last: &'a Tensor,
     /// The tokens of a row's span: one in a chained pass, [`DEFAULT_SPAN`] (the step's own) in
     /// the entry pass.
@@ -275,7 +275,7 @@ impl MtpChain {
         let commit_arg = commit.unwrap_or(following);
         let prep_module = compute::module(
             MTP_STEP_CUDA,
-            &[("KERNEL", Value::Text("evoserve_mtp_prepare"))],
+            &[("KERNEL", Value::Text("hlse_mtp_prepare"))],
         )?;
         compute::launch(
             &prep_module,
@@ -410,7 +410,7 @@ impl MtpChain {
         let mut prop_parents = Tensor::temporary(&[rows, self.drafts], DType::I32);
         let pack_module = compute::module(
             MTP_STEP_CUDA,
-            &[("KERNEL", Value::Text("evoserve_mtp_pack_proposal"))],
+            &[("KERNEL", Value::Text("hlse_mtp_pack_proposal"))],
         )?;
         let pack_grid = Grid::linear(rows.div_ceil(64).max(1));
         for step_base in (0..self.drafts).step_by(4) {

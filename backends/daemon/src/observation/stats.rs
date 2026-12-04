@@ -433,7 +433,7 @@ impl Table {
 
     /// Ages only the metrics named in `names` (or every metric when `None`) to time `now`,
     /// so narrow readers (e.g. per-second probe summaries) never scan unrelated high-cardinality
-    /// metrics such as `evoserve_expert_tokens_total` under the stats lock.
+    /// metrics such as `hlse_expert_tokens_total` under the stats lock.
     pub(crate) fn prune_names(&mut self, names: Option<&[String]>, now: i64) {
         let Some(names) = names else {
             self.prune(now);
@@ -637,7 +637,7 @@ impl Table {
     /// held revisions, matching `telemetry::prometheus::exposition` in O(series)
     /// time without scanning historical time buckets.
     ///
-    /// Omits `evoserve_expert_tokens_total`: on MoE models (e.g. 40 layers x 256 experts =
+    /// Omits `hlse_expert_tokens_total`: on MoE models (e.g. 40 layers x 256 experts =
     /// 10,240 series) that per-expert routing counter is a high-cardinality SQL profiling
     /// series (`docs/profiling.md`, queried through `/admin/query` over the `stats` table),
     /// not a low-cardinality Prometheus scrape metric.
@@ -648,7 +648,7 @@ impl Table {
         let latest_revision = self.latest_revision;
 
         for (name, entry) in &self.metrics {
-            if name == "evoserve_expert_tokens_total" {
+            if name == "hlse_expert_tokens_total" {
                 continue;
             }
             // High-cardinality per-kernel profiling histograms (`kernel_seconds`, 30+ kernels x

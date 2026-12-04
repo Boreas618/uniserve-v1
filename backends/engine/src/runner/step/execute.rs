@@ -277,7 +277,7 @@ fn successors(inputs: &Tensor, parents: &Tensor) -> Result<Tensor> {
 
 impl StepRunner {
     /// Commits a step into its slots' progress, on the step's stream behind its forward: the
-    /// `commit` operator (`evoserve::progress::Commit`) over the step's rows, which also advances
+    /// `commit` operator (`hlse::progress::Commit`) over the step's rows, which also advances
     /// each slot's token history by the ids its row commits for a model whose layers read them
     /// (`slots`, the context table) and, where the slots keep draft distributions, installs the
     /// distributions each row's proposal was drawn from with it, then, for a step of

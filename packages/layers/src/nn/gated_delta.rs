@@ -2,12 +2,12 @@
 
 use std::ops::Range;
 
-use evoserve::checkpoint::Weights;
-use evoserve::context::{Context, Slice};
-use evoserve::kernel::call;
-use evoserve::mesh::{DeviceMesh, Parallel, Split};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result};
+use hlse::checkpoint::Weights;
+use hlse::context::{Context, Slice};
+use hlse::kernel::call;
+use hlse::mesh::{DeviceMesh, Parallel, Split};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 use serde::{Deserialize, Deserializer};
 
 use super::layers::{Linear, Partial, RowLinear};

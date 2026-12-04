@@ -1,4 +1,4 @@
-//! Inbound connections a package listens for (`evoserve::base::listen`, `listener_accept`,
+//! Inbound connections a package listens for (`hlse::base::listen`, `listener_accept`,
 //! `listener_close`): the sockets a publisher binds for its subscribers to dial, such as a ZMQ
 //! PUB or ROUTER socket.
 //!
@@ -26,7 +26,7 @@ use std::io::ErrorKind;
 use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::sync::{Arc, Mutex};
 
-use evoserve_core::connections::ConnId;
+use hlse_core::connections::ConnId;
 use tokio::net::TcpSocket;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;

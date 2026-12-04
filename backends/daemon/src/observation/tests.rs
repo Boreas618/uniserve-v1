@@ -66,7 +66,7 @@ fn short() -> Retention {
 #[test]
 fn snapshots_and_retention_expose_exact_stats_and_events() {
     let (store, clock) = store(short());
-    let name = "evoserve_requests_total";
+    let name = "hlse_requests_total";
     let none = Labels::new();
 
     for (second, delta) in [(0.2, 1.0), (0.7, 1.0), (1.5, 1.0), (3.2, 2.0)] {
@@ -126,7 +126,7 @@ fn snapshots_and_retention_expose_exact_stats_and_events() {
 #[test]
 fn windows_read_quantiles_rates_and_latest_values() {
     let (store, clock) = store(Retention::default());
-    let tpot = "evoserve_tpot_seconds";
+    let tpot = "hlse_tpot_seconds";
     let none = Labels::new();
 
     at(&clock, 0.0);
@@ -154,8 +154,8 @@ fn windows_read_quantiles_rates_and_latest_values() {
     assert!((window.mean().unwrap() - 0.0505).abs() < 1e-9);
     assert!((window.rate().unwrap() - 100.0 / 15.0).abs() < 1e-9);
 
-    let tokens = "evoserve_generation_tokens_total";
-    let pages = "evoserve_kv_pages";
+    let tokens = "hlse_generation_tokens_total";
+    let pages = "hlse_kv_pages";
     for second in 0..10 {
         at(&clock, 100.0 + f64::from(second));
         for replica in ["0", "1"] {
@@ -231,7 +231,7 @@ fn writes_keep_names_and_instruments_consistent() {
 
     assert!(store.add("requests_total", &none, 1, 1.0).is_ok());
     assert!(matches!(
-        store.add("evoserve:requests_total", &none, 1, 1.0),
+        store.add("hlse:requests_total", &none, 1, 1.0),
         Err(Error::Name(_))
     ));
     assert!(matches!(
@@ -239,16 +239,16 @@ fn writes_keep_names_and_instruments_consistent() {
         Err(Error::Name(_))
     ));
     assert!(matches!(
-        store.add("evoserve_requests_total", &none, 1, -1.0),
+        store.add("hlse_requests_total", &none, 1, -1.0),
         Err(Error::Value { .. })
     ));
     assert!(matches!(
-        store.set("evoserve_queue_requests", &none, 1, f64::NAN),
+        store.set("hlse_queue_requests", &none, 1, f64::NAN),
         Err(Error::Value { .. })
     ));
-    store.add("evoserve_requests_total", &none, 1, 1.0).unwrap();
+    store.add("hlse_requests_total", &none, 1, 1.0).unwrap();
     assert!(matches!(
-        store.set("evoserve_requests_total", &none, 1, 1.0),
+        store.set("hlse_requests_total", &none, 1, 1.0),
         Err(Error::Instrument { .. })
     ));
 }
@@ -264,7 +264,7 @@ async fn a_cursor_batch_holds_no_more_rows_than_its_fetch_asks_for() {
         at(&clock, f64::from(second));
         for series in 0..5 {
             let labels = labels(&[("series", &series.to_string())]);
-            store.add("evoserve_tokens_total", &labels, 1, 1.0).unwrap();
+            store.add("hlse_tokens_total", &labels, 1, 1.0).unwrap();
         }
     }
 

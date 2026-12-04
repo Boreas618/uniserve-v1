@@ -236,7 +236,7 @@ pub trait Runner: Forward {
 
     /// Whether a batch may be formed against `shape`, one of the shapes the runner states: a
     /// shape the deployment's runner serves, which its `warm_up` returned
-    /// (`evoserve::runner::Runner::warm_up`). Every shape, by default, for a runner whose shapes
+    /// (`hlse::runner::Runner::warm_up`). Every shape, by default, for a runner whose shapes
     /// are the base's alone.
     fn serves(&self, shape: &crate::batch::Shape) -> bool {
         let _ = shape;

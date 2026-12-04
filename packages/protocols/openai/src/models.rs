@@ -1,8 +1,8 @@
 //! `GET /v1/models`: the names a request may name the served model by.
 
-use evoserve::handler::{Handler, Output, http, models};
-use evoserve::request::Request;
-use evoserve::time::Instant;
+use hlse::handler::{Handler, Output, http, models};
+use hlse::request::Request;
+use hlse::time::Instant;
 use serde_json::json;
 
 use crate::error::method_not_allowed;
@@ -30,7 +30,7 @@ impl Models {
                     "id": id,
                     "object": "model",
                     "created": created,
-                    "owned_by": "evoserve",
+                    "owned_by": "hlse",
                 })
             })
             .collect();
@@ -43,11 +43,11 @@ impl Models {
 }
 
 impl Handler for Models {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         accept_reply_bytes(bytes, |http| self.accept_http(http))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> hlse::handler::Response {
         reply_only(request)
     }
 }

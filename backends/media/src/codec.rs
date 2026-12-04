@@ -71,7 +71,7 @@ fn encoder_spec(encoder: &Encoder) -> crate::ffi::EncoderSpec {
 }
 
 /// Verifies that the FFmpeg runtime (linked directly under `ffmpeg`, or hosted by the supervised
-/// `evoserve-media` subprocess otherwise) provides [`VIDEO_ENCODER`] and [`AUDIO_ENCODER`] and
+/// `hlse-media` subprocess otherwise) provides [`VIDEO_ENCODER`] and [`AUDIO_ENCODER`] and
 /// opens both with their declared options, as the encodes open them.
 ///
 /// # Errors

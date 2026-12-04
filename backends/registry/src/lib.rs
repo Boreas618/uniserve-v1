@@ -1,8 +1,8 @@
 //! The wasmtime backend of the core's registry.
 //!
-//! Every package — the built-in packages (`evoserve-builtins`, which the base builds from its
+//! Every package — the built-in packages (`hlse-builtins`, which the base builds from its
 //! source as it builds a deployment's root crate) and a deployment's own module — runs through one
-//! WebAssembly path over `evoserve_core::Registry` and one `evoserve_core::Handles` table per
+//! WebAssembly path over `hlse_core::Registry` and one `hlse_core::Handles` table per
 //! module instance. Every base object a package calls is registered natively as a `#[interface]`
 //! implementation in [`Objects`]; `trait Host` and native package execution do not exist.
 
@@ -23,8 +23,8 @@ use std::time::Duration;
 
 pub use build::{BUILD_TIMEOUT, built_kernel_directories, clean_root, tree_builtins};
 pub use egress::{Egress, Unreachable};
-pub use evoserve::abi::{Argument, Level};
-pub use evoserve_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
+pub use hlse::abi::{Argument, Level};
+pub use hlse_core::{Access, Binding, Extent, Fault, Handle, HandleInfo, Handles, Term};
 pub use instance::{
     Budget, Entry, Instance, Module, Origin, PROBE, Span, replenish_budget, take_crossings,
 };
@@ -78,7 +78,7 @@ pub(crate) fn current_epoch_acquire() -> u64 {
 /// Why a call through the registry failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
-    /// The module's bytes did not compile or link, imported outside `"evoserve"`, or `main` failed.
+    /// The module's bytes did not compile or link, imported outside `"hlse"`, or `main` failed.
     Load(String),
     /// No implementation of the interface is registered at the key or any path above it.
     Unresolved { interface: String, key: String },
@@ -135,7 +135,7 @@ pub fn compiling<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     let pool = POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
             .num_threads(COMPILING_THREADS)
-            .thread_name(|index| format!("evoserve-compile-{index}"))
+            .thread_name(|index| format!("hlse-compile-{index}"))
             .start_handler(|_| {
                 // `None` names the calling thread, whose nice value Linux keeps apart from its
                 // process's other threads; lowering one's own priority needs no privilege, and a
@@ -153,7 +153,7 @@ pub fn compiling<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 
 /// The process's one wasmtime engine, with fuel metering and epoch interruption enabled.
 ///
-/// Spawns one daemon ticker thread (`evoserve-epoch`) incrementing the engine's epoch every
+/// Spawns one daemon ticker thread (`hlse-epoch`) incrementing the engine's epoch every
 /// [`EPOCH_TICK_MS`] milliseconds so runaway calls trap within their wall-clock deadline.
 ///
 /// # Errors
@@ -173,7 +173,7 @@ pub fn engine() -> Result<&'static wasmtime::Engine> {
             .map_err(|error| format!("this host has no engine for package modules: {error}"))?;
         let ticker = engine.clone();
         let _ = std::thread::Builder::new()
-            .name("evoserve-epoch".to_owned())
+            .name("hlse-epoch".to_owned())
             .spawn(move || {
                 loop {
                     std::thread::sleep(Duration::from_millis(EPOCH_TICK_MS));

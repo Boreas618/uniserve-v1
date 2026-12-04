@@ -25,7 +25,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use anyhow::{Context as _, Result, bail};
 use compile::{Build, Cache, Jobs, Key, Target};
-use evoserve::compute::Properties;
+use hlse::compute::Properties;
 use ops::Image;
 use ops::compute::StagedModule;
 use platform::DeviceId;
@@ -522,7 +522,7 @@ fn read_directory(
             let unsourced = path
                 .file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| evoserve::compute::UNSOURCED.contains(&name));
+                .is_some_and(|name| hlse::compute::UNSOURCED.contains(&name));
             if !unsourced {
                 read_directory(root, &path, found)?;
             }
@@ -649,7 +649,7 @@ static COMPILER: std::sync::OnceLock<Arc<Compiler>> = std::sync::OnceLock::new()
 /// The properties of the process's devices, once its start found them.
 static PROPERTIES: std::sync::OnceLock<Properties> = std::sync::OnceLock::new();
 
-/// The properties of the process's devices (`evoserve::compute::Properties`), which every host a
+/// The properties of the process's devices (`hlse::compute::Properties`), which every host a
 /// package's kernels run on states alike: the meta host of a profile run and a rank's GPU host
 /// answer with the GPU's, so a tactic derived from them launches the same grids on both. A
 /// process no start of devices set them in (a test, a tool) computes for its first visible GPU.

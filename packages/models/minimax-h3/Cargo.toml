@@ -12,11 +12,11 @@ qwen3-vl = { path = "../qwen3-vl" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 
 [dev-dependencies]
 # The base the unit tests read a request's record from.
-evoserve-testing.workspace = true
+hlse-testing.workspace = true
 
 [lints]
 workspace = true

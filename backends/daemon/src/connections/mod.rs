@@ -1,4 +1,4 @@
-//! OS connection backend over [`evoserve_core::connections::Connections`].
+//! OS connection backend over [`hlse_core::connections::Connections`].
 //!
 //! The daemon owns TCP/Unix listening sockets and accepted connection file descriptors, and
 //! carries out the outputs of the verified [`Connections`] machine, which holds every
@@ -31,12 +31,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use evoserve_core::Machine as _;
-use evoserve_core::connections::{
+use futures::future::BoxFuture;
+use hlse_core::Machine as _;
+use hlse_core::connections::{
     Call, ConnId, ConnectionFault, Connections, Delivered, EngineGen, Grant, HandoffSnapshot,
     Handover, Input, ListenerId, Output, Write,
 };
-use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, watch};
@@ -263,7 +263,7 @@ struct LiveConnection {
     awaited: usize,
     /// The frame the connection's byte consumer was handed and answered `NeedMore` for: the
     /// machine hands each call only the segment past what the handler peeked
-    /// ([`evoserve_core::connections::Call::peek_off`]), so the call's frame is the first
+    /// ([`hlse_core::connections::Call::peek_off`]), so the call's frame is the first
     /// `peek_off` of these bytes followed by the segment. A request that arrives in many small
     /// reads is copied out of the machine once in all rather than once a read.
     peeked: Vec<u8>,
@@ -619,7 +619,7 @@ impl ConnectionManager {
 
     /// Starts the machine's next engine generation, handled by the same consumer, once the engine
     /// processes the consumer hands the connections' bytes to changed (the connections survive
-    /// engine loss, `evoserve_core::connections`): every handler call in
+    /// engine loss, `hlse_core::connections`): every handler call in
     /// flight and every response formatted under the generation that ends are refused, their
     /// request bytes left unread, and every connection's unread bytes are handed to the next
     /// generation's calls. Sockets stay open and no byte is dropped.
@@ -640,7 +640,7 @@ impl ConnectionManager {
 
     /// Runs the accept loop on `listener`, registering accepted sockets under `listener_id`, until
     /// `accepting` is cancelled. The loop drives the machine's intake (no connection is taken
-    /// outside the exec's handover, `evoserve_core::connections`): it takes a connection
+    /// outside the exec's handover, `hlse_core::connections`): it takes a connection
     /// from the listener's backlog only under a take the machine granted (a [`Grant`]), and
     /// while an exec stops the intake it takes none, so a client that connects meanwhile waits in
     /// the backlog for the next image, which inherits the listener and accepts it.

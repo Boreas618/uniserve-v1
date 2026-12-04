@@ -10,7 +10,7 @@ impact on other module build digests across hot updates.
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -29,11 +29,11 @@ def compile(request):
     unit = cuda.Unit(
         source=request.package / "markov_argmax_sm100.cu",
         standard="c++20",
-        definitions={"EVOSERVE_MARKOV_ROUNDED": rounded},
+        definitions={"HLSE_MARKOV_ROUNDED": rounded},
     )
     cuda.native(request, [unit], libraries=["cuda"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "markov_embed_ptr": "*bf16",
             "prev_ids_ptr": "*u32",

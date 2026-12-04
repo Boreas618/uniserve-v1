@@ -17,7 +17,7 @@ use registry::Argument;
 use serde::Deserialize;
 use tensor::Tensor;
 
-/// A source as a package's module encodes it (`evoserve::compute::Source`).
+/// A source as a package's module encodes it (`hlse::compute::Source`).
 #[derive(Deserialize)]
 enum Encoded {
     Triton {
@@ -35,7 +35,7 @@ enum Encoded {
     },
 }
 
-/// A file of a source as a package's module encodes it (`evoserve::compute::File`).
+/// A file of a source as a package's module encodes it (`hlse::compute::File`).
 #[derive(Deserialize)]
 struct EncodedFile {
     path: String,
@@ -43,7 +43,7 @@ struct EncodedFile {
     file: String,
 }
 
-/// A constant's value as a package's module encodes it (`evoserve::compute::Value`).
+/// A constant's value as a package's module encodes it (`hlse::compute::Value`).
 #[derive(Deserialize)]
 enum EncodedValue {
     Integer(i64),
@@ -82,7 +82,7 @@ pub(crate) fn module(message: &[u8]) -> Result<Module, String> {
 /// The source and constants of a `(source, constants)` module message.
 fn decode_module(message: &[u8]) -> Result<(Named, Vec<(String, Value)>), String> {
     let (source, constants): (Encoded, Vec<(String, EncodedValue)>) =
-        evoserve::abi::decode(message).map_err(|error| error.to_string())?;
+        hlse::abi::decode(message).map_err(|error| error.to_string())?;
 
     let source = match source {
         Encoded::Triton {
@@ -266,13 +266,13 @@ mod tests {
         ));
         let _guard = context.enter();
 
-        const NAMED: &[evoserve::compute::File] = &[evoserve::compute::File {
+        const NAMED: &[hlse::compute::File] = &[hlse::compute::File {
             path: "dyn_add.py",
             package: "kernels",
             file: "element/dyn_add.py",
         }];
-        let payload = evoserve::abi::encode(&(
-            evoserve::compute::Source::Triton {
+        let payload = hlse::abi::encode(&(
+            hlse::compute::Source::Triton {
                 files: NAMED,
                 module: "dyn_add",
                 kernel: "add_kernel",
@@ -280,12 +280,12 @@ mod tests {
             vec![
                 (
                     "x_ptr",
-                    evoserve::compute::Value::Type {
+                    hlse::compute::Value::Type {
                         name: "*bf16",
                         aligned: true,
                     },
                 ),
-                ("BLOCK", evoserve::compute::Value::Integer(64)),
+                ("BLOCK", hlse::compute::Value::Integer(64)),
             ],
         ))
         .unwrap();

@@ -52,8 +52,8 @@ constexpr double kLn2 = 0.69314718055994530941723212125898;
 constexpr uint64_t kElementBytes = sizeof(__nv_bfloat16);
 
 // The message an entry writes before it returns a nonzero status.
-int32_t refuse(const evoserve_sparse_attention_call* call, const char* message) {
-  std::snprintf(const_cast<evoserve_sparse_attention_call*>(call)->error, sizeof(call->error), "%s",
+int32_t refuse(const hlse_sparse_attention_call* call, const char* message) {
+  std::snprintf(const_cast<hlse_sparse_attention_call*>(call)->error, sizeof(call->error), "%s",
                 message);
   return 1;
 }
@@ -93,7 +93,7 @@ __global__ void to_natural_log(float* lse, int64_t count, double ln2) {
 // selection names. The caller has checked the shape, the strides and the pointers; a
 // tensor map the driver cannot encode, or a launch the runtime refuses, is the returned
 // status.
-cudaError_t launch(const evoserve_sparse_attention_call* call, int heads, int query_tiles,
+cudaError_t launch(const hlse_sparse_attention_call* call, int heads, int query_tiles,
                    int key_rows, int selected, cudaStream_t stream) {
   const int query_rows = query_tiles * static_cast<int>(kBlock);
   // A work item is a pair of adjacent query tiles of one head; an odd count leaves the
@@ -199,11 +199,11 @@ cudaError_t launch(const evoserve_sparse_attention_call* call, int heads, int qu
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(const evoserve_sparse_attention_call* call, void* stream) {
+extern "C" int32_t hlse_launch(const hlse_sparse_attention_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
-  if (call->dtype != EVOSERVE_DTYPE_BF16 || call->output_dtype != EVOSERVE_DTYPE_BF16) {
+  if (call->dtype != HLSE_DTYPE_BF16 || call->output_dtype != HLSE_DTYPE_BF16) {
     return refuse(call, "the tcgen05 module serves bf16 queries, keys, values and output");
   }
   if (call->head_dim != kHeadDim) {
@@ -256,7 +256,7 @@ extern "C" int32_t evoserve_launch(const evoserve_sparse_attention_call* call, v
       launch(call, static_cast<int>(call->heads), static_cast<int>(query_tiles),
              static_cast<int>(call->key_rows), static_cast<int>(call->selected), queue);
   if (status != cudaSuccess) {
-    std::snprintf(const_cast<evoserve_sparse_attention_call*>(call)->error, sizeof(call->error),
+    std::snprintf(const_cast<hlse_sparse_attention_call*>(call)->error, sizeof(call->error),
                   "the VSA kernel refused this launch: %s", cudaGetErrorString(status));
     return 1;
   }
@@ -268,7 +268,7 @@ extern "C" int32_t evoserve_launch(const evoserve_sparse_attention_call* call, v
     to_natural_log<<<blocks, threads, 0, queue>>>(static_cast<float*>(call->lse), rows, kLn2);
     const cudaError_t converted = cudaGetLastError();
     if (converted != cudaSuccess) {
-      std::snprintf(const_cast<evoserve_sparse_attention_call*>(call)->error, sizeof(call->error),
+      std::snprintf(const_cast<hlse_sparse_attention_call*>(call)->error, sizeof(call->error),
                     "the normalizer conversion failed: %s", cudaGetErrorString(converted));
       return 1;
     }

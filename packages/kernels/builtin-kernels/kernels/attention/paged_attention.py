@@ -1,7 +1,7 @@
 """The paged attention's Triton programs, which read a page of any cache type.
 
 The operator is `layers::ops::PagedAttention`; its kernel, which computes these
-programs' constants from the pages the base lends (`evoserve::context::pages`)
+programs' constants from the pages the base lends (`hlse::context::pages`)
 and refuses what they do not compute, is `attention.rs` of the built-in
 kernels. These programs serve the caches trtllm-gen's kernels do not read: a page of `E4M3` bytes
 with **one f32 scale for the whole page** (`QUANTIZED`), and a dense page (BF16,

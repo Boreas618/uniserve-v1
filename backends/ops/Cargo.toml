@@ -28,9 +28,9 @@ half.workspace = true
 # The layout of each call structure a native package receives (`abi::Layout`), derived from the
 # structure's definition.
 ops-derive.workspace = true
-# The vocabulary of the tensor primitives a package's kernels compute (`evoserve::primitives`): the
+# The vocabulary of the tensor primitives a package's kernels compute (`hlse::primitives`): the
 # functions an elementwise, an index and a reduce call name, which cross the module boundary.
-evoserve.workspace = true
+hlse.workspace = true
 # The digest a generation finds the key of a package kernel's module message by
 # (`Generation::message_key`).
 xxhash-rust.workspace = true
@@ -44,7 +44,7 @@ expect-test.workspace = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

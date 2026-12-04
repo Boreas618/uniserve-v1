@@ -12,7 +12,7 @@
 //!
 //! Register this standalone probe package in a deployment's `main` via [`register`].
 
-use evoserve::prelude::*;
+use hlse::prelude::*;
 
 /// The most likely tokens of the other side a differing choice must be among to be a near tie.
 const NEAR: usize = 5;

@@ -2,9 +2,9 @@
 //! operation is a primitive call (`layers::ops::TensorExt`, `crate::primitives`).
 
 use layers::ops::{Matmul, MatmulArgs};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::Tensor;
-use evoserve::{Error, Result, register};
+use hlse::kernel::Kernel;
+use hlse::tensor::Tensor;
+use hlse::{Error, Result, register};
 
 use crate::triton::launch_gemm;
 

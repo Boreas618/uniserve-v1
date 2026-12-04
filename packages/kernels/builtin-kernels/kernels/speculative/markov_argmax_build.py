@@ -4,11 +4,11 @@ The step over a materialized correction: one cubin a kernel, named by the
 request's `KERNEL` field.
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 #: Each kernel's warps and launch signature.
 KERNELS = {
-    "evoserve_markov_local_argmax": (
+    "hlse_markov_local_argmax": (
         8,
         {
             "local_base": "*fp32",
@@ -21,7 +21,7 @@ KERNELS = {
             "drafts": "i64",
         },
     ),
-    "evoserve_markov_local_argmax_part": (
+    "hlse_markov_local_argmax_part": (
         8,
         {
             "local_base": "*fp32",
@@ -35,7 +35,7 @@ KERNELS = {
             "parts": "i64",
         },
     ),
-    "evoserve_markov_reduce_parts": (
+    "hlse_markov_reduce_parts": (
         1,
         {
             "partial_best": "*i32",
@@ -54,7 +54,7 @@ def compile(request):
     unit = cuda.Unit(
         source=request.package / "markov_argmax.cu",
         standard="c++20",
-        definitions={"EVOSERVE_MARKOV_ROUNDED": rounded},
+        definitions={"HLSE_MARKOV_ROUNDED": rounded},
     )
     cuda.cubin(
         request,

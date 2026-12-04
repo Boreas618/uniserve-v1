@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Makes the source release of EvoServe's media component: the Corresponding Source of the
-# `evoserve-media` package (backends/media/package/CORRESPONDING-SOURCE), from which the package
+# Makes the source release of HLSE's media component: the Corresponding Source of the
+# `hlse-media` package (backends/media/package/CORRESPONDING-SOURCE), from which the package
 # builds without fetching anything but the Rust toolchain.
 #
 # The release is a tree laid out as the repository is, holding from the tracked files at REVISION:
 #   - the media crate and every crate of the workspace it depends on by path (in any dependency
 #     table, since Cargo loads every member's), with a workspace manifest whose members are those
-#     crates alone, the lockfile, the toolchain file, the Cargo configuration, and EvoServe's
+#     crates alone, the lockfile, the toolchain file, the Cargo configuration, and HLSE's
 #     LICENSE and NOTICE;
 # and, added to them:
 #   - `vendor/`: every crate of the lockfile, as `cargo vendor` places it, with the Cargo
 #     configuration that builds from it;
 #   - `backends/media/archives/`: the FFmpeg and libx264 source archives backends/media/sources.toml
 #     pins, each verified against its SHA-256.
-# It is written as OUT_DIR/evoserve-media-VERSION-source.tar.gz (VERSION is the package's), whose
-# path the script prints; the tree unpacks to `evoserve-media-VERSION/`.
+# It is written as OUT_DIR/hlse-media-VERSION-source.tar.gz (VERSION is the package's), whose
+# path the script prints; the tree unpacks to `hlse-media-VERSION/`.
 #
 # Needs git, python3 (3.11 or later), cargo (rustup's) and curl. Exits non-zero at the first step
 # that fails.
@@ -35,7 +35,7 @@ import sys, tomllib
 with open(sys.argv[1], "rb") as manifest:
     print(tomllib.load(manifest)["project"]["version"])
 ' "$work/tree/backends/media/package/pyproject.toml")
-name=evoserve-media-$version
+name=hlse-media-$version
 release=$work/$name
 
 # The crates of the release and its workspace manifest.
@@ -89,7 +89,7 @@ crates = sorted(reached)
 
 release.mkdir(parents=True)
 for crate in crates:
-    # A crate may lie inside another (`sdk/evoserve/macros`), which copied it already.
+    # A crate may lie inside another (`sdk/hlse/macros`), which copied it already.
     shutil.copytree(tree / crate, release / crate, symlinks=True, dirs_exist_ok=True)
 for file in FILES:
     (release / file).parent.mkdir(parents=True, exist_ok=True)

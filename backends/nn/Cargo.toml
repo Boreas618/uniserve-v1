@@ -16,8 +16,8 @@ tensor.workspace = true
 ops.workspace = true
 # The root file a checkpoint states its format by (`proto::checkpoint::RootFile`).
 proto.workspace = true
-# The weight layouts a checkpoint's tensors are arranged in (`evoserve::checkpoint`).
-evoserve.workspace = true
+# The weight layouts a checkpoint's tensors are arranged in (`hlse::checkpoint`).
+hlse.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true

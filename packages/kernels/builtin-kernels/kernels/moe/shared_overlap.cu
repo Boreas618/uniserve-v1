@@ -8,10 +8,10 @@
 // layer. Its product depends on the layer's input alone, so the operator starts it beside the
 // forward (`compute::start`), on the stream the base runs started launches on:
 //
-// - `evoserve_shared_expert_write_f32_{32,64}` compute the shared expert's
+// - `hlse_shared_expert_write_f32_{32,64}` compute the shared expert's
 //   `silu(gate) * up @ weight^T * sigmoid(router_gate)` with Tensor-Core MMAs into an unrounded
 //   FP32 buffer `shared_out[tokens, n]`, while the routing sort and the first routed product run.
-// - `evoserve_combine_add_f32_bf16` runs after the second routed product, once the forward waited
+// - `hlse_combine_add_f32_bf16` runs after the second routed product, once the forward waited
 //   for the started launch: a zero-smem, 1-token-per-CTA coalesced `uint4` PDL kernel that sums
 //   the routed `products` into `shared_out` in FP32 and rounds once to BF16 (`out`).
 
@@ -374,7 +374,7 @@ __device__ __forceinline__ uint4 pack_f32x8_to_bf16(const float (&acc)[8]) {
 
 // The shared expert's FP32 product in `kBM x kBN` tiles of `shared_out`: 32 x 32 for steps of up
 // to 128 tokens, 64 x 64 above. Grid: `(ceil(n / kBN), ceil(tokens / kBM), 1)`, Block: 128.
-extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f32_32(
+extern "C" __global__ void __launch_bounds__(128) hlse_shared_expert_write_f32_32(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -390,7 +390,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_shared_expert_write_f
                                   gate_stride, up_stride, router_gate_stride);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_write_f32_64(
+extern "C" __global__ void __launch_bounds__(256) hlse_shared_expert_write_f32_64(
     const __nv_bfloat16* __restrict__ gate,
     const __nv_bfloat16* __restrict__ up,
     const __nv_bfloat16* __restrict__ router_gate,
@@ -420,7 +420,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_shared_expert_write_f
 // may move above the wait.
 //
 // Grid: `(ceil(n / 512), tokens, 1)`, Block: 64; `n` is a multiple of 8.
-extern "C" __global__ void __launch_bounds__(64) evoserve_combine_add_f32_bf16(
+extern "C" __global__ void __launch_bounds__(64) hlse_combine_add_f32_bf16(
     const __nv_bfloat16* products,
     const int32_t* expanded_to_permuted,
     const float* route_weights,

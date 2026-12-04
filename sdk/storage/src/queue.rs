@@ -267,7 +267,7 @@ impl QueuePair {
         let bytes = rings + 2 * ring_bytes;
 
         let memory =
-            memfd_create(c"evoserve-queue-pair", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
+            memfd_create(c"hlse-queue-pair", MemfdFlags::CLOEXEC).map_err(io::Error::from)?;
         ftruncate(&memory, bytes as u64).map_err(io::Error::from)?;
         let doorbells = [doorbell()?, doorbell()?];
 

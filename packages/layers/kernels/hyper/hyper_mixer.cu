@@ -32,7 +32,7 @@
 #include <exception>
 
 #include "hyper_mixer.h"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -126,7 +126,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 // Grid: 320 CTAs x 128 threads (4 warps), 0 B dynamic SMEM.
 // =========================================================================
 template <int kMaxTokens>
-__global__ void __launch_bounds__(128, 3) evoserve_hyper_mixer_small_kernel(
+__global__ void __launch_bounds__(128, 3) hlse_hyper_mixer_small_kernel(
     const __nv_bfloat16* streams,
     const __nv_bfloat16* __restrict__ norm_w,
     const __nv_bfloat16* __restrict__ down_w,
@@ -137,8 +137,8 @@ __global__ void __launch_bounds__(128, 3) evoserve_hyper_mixer_small_kernel(
     int32_t tokens,
     float eps) {
   // The norm and down weights, model parameters: read before the dependency wait.
-  EVOSERVE_PDL_CONSTANT(norm_w);
-  EVOSERVE_PDL_CONSTANT(down_w);
+  HLSE_PDL_CONSTANT(norm_w);
+  HLSE_PDL_CONSTANT(down_w);
   constexpr int kNormTiles = kHidden / (128 * 4);  // 5
 
   auto grid = cooperative_groups::this_grid();
@@ -370,7 +370,7 @@ __global__ void __launch_bounds__(128, 3) evoserve_hyper_mixer_small_kernel(
               __bfloat162float(norm_buf[(static_cast<int64_t>(r) * kStreams + st) * kHidden + ch]);
           prod = __fmul_rn(opened, nval);
         }
-        // Pairwise non-FMA reduction across `st = 0..3` matches `evoserve_hyper_mix_gate_bf16`.
+        // Pairwise non-FMA reduction across `st = 0..3` matches `hlse_hyper_mix_gate_bf16`.
         const float p01 = __fadd_rn(prod, __shfl_xor_sync(0xFFFFFFFFu, prod, 4));
         const float p0123 = __fadd_rn(p01, __shfl_xor_sync(0xFFFFFFFFu, p01, 8));
         if (st == 0 && r < tokens) {
@@ -391,7 +391,7 @@ __global__ void __launch_bounds__(128, 3) evoserve_hyper_mixer_small_kernel(
 // Kernel 2: Medium/Large-batch (`5 <= tokens <= 128`) 1-kernel cooperative PDL mixer.
 // Grid: 160 CTAs x 256 threads (8 warps), 62,464 B dynamic SMEM.
 // =========================================================================
-__global__ void __launch_bounds__(256, 2) evoserve_hyper_mixer_large_kernel(
+__global__ void __launch_bounds__(256, 2) hlse_hyper_mixer_large_kernel(
     const __nv_bfloat16* streams,
     const __nv_bfloat16* __restrict__ norm_w,
     const __nv_bfloat16* __restrict__ down_w,
@@ -403,8 +403,8 @@ __global__ void __launch_bounds__(256, 2) evoserve_hyper_mixer_large_kernel(
     int32_t tokens,
     float eps) {
   // The norm and down weights, model parameters: read before the dependency wait.
-  EVOSERVE_PDL_CONSTANT(norm_w);
-  EVOSERVE_PDL_CONSTANT(down_w);
+  HLSE_PDL_CONSTANT(norm_w);
+  HLSE_PDL_CONSTANT(down_w);
   constexpr int kSplits = 8;
   constexpr int kPerCta = kWidth / kSplits;  // 1280 = 20 chunks of 64
   constexpr int kLowStride = kRank + 16;
@@ -681,7 +681,7 @@ __global__ void __launch_bounds__(256, 2) evoserve_hyper_mixer_large_kernel(
 #endif
 }
 
-int refuse(evoserve_hyper_mixer_call* call, const char* message) {
+int refuse(hlse_hyper_mixer_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -691,7 +691,7 @@ bool ensure_large_smem() {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
     return cudaFuncSetAttribute(
-               evoserve_hyper_mixer_large_kernel,
+               hlse_hyper_mixer_large_kernel,
                cudaFuncAttributeMaxDynamicSharedMemorySize,
                kLargeSmemBytes) == cudaSuccess;
   }
@@ -700,7 +700,7 @@ bool ensure_large_smem() {
     return true;
   }
   if (cudaFuncSetAttribute(
-          evoserve_hyper_mixer_large_kernel,
+          hlse_hyper_mixer_large_kernel,
           cudaFuncAttributeMaxDynamicSharedMemorySize,
           kLargeSmemBytes) != cudaSuccess) {
     return false;
@@ -723,7 +723,7 @@ bool fits_cooperative_grid(KernelFn kernel, int grid, int block, int smem_bytes)
   return sms * bpsm >= grid;
 }
 
-int launch_impl(evoserve_hyper_mixer_call* call, void* stream) {
+int launch_impl(hlse_hyper_mixer_call* call, void* stream) {
   call->error[0] = '\0';
   if (call->tokens <= 0) {
     return 0;
@@ -762,13 +762,13 @@ int launch_impl(evoserve_hyper_mixer_call* call, void* stream) {
   const int32_t tokens = static_cast<int32_t>(call->tokens);
 
   if (tokens == 1 &&
-      fits_cooperative_grid(evoserve_hyper_mixer_small_kernel<1>, kSmallGrid, 128, 0)) {
+      fits_cooperative_grid(hlse_hyper_mixer_small_kernel<1>, kSmallGrid, 128, 0)) {
     config.gridDim = dim3(kSmallGrid);
     config.blockDim = dim3(128);
     config.dynamicSmemBytes = 0;
     err = cudaLaunchKernelEx(
         &config,
-        evoserve_hyper_mixer_small_kernel<1>,
+        hlse_hyper_mixer_small_kernel<1>,
         static_cast<const __nv_bfloat16*>(call->streams),
         static_cast<const __nv_bfloat16*>(call->norm_w),
         static_cast<const __nv_bfloat16*>(call->down_w),
@@ -780,13 +780,13 @@ int launch_impl(evoserve_hyper_mixer_call* call, void* stream) {
         call->eps);
   } else if (
       tokens <= 4 &&
-      fits_cooperative_grid(evoserve_hyper_mixer_small_kernel<4>, kSmallGrid, 128, 0)) {
+      fits_cooperative_grid(hlse_hyper_mixer_small_kernel<4>, kSmallGrid, 128, 0)) {
     config.gridDim = dim3(kSmallGrid);
     config.blockDim = dim3(128);
     config.dynamicSmemBytes = 0;
     err = cudaLaunchKernelEx(
         &config,
-        evoserve_hyper_mixer_small_kernel<4>,
+        hlse_hyper_mixer_small_kernel<4>,
         static_cast<const __nv_bfloat16*>(call->streams),
         static_cast<const __nv_bfloat16*>(call->norm_w),
         static_cast<const __nv_bfloat16*>(call->down_w),
@@ -802,7 +802,7 @@ int launch_impl(evoserve_hyper_mixer_call* call, void* stream) {
     }
     if (!ensure_large_smem() ||
         !fits_cooperative_grid(
-            evoserve_hyper_mixer_large_kernel, kLargeGrid, 256, kLargeSmemBytes)) {
+            hlse_hyper_mixer_large_kernel, kLargeGrid, 256, kLargeSmemBytes)) {
       return refuse(call, "hyper_mixer cooperative large grid exceeds device occupancy");
     }
     config.gridDim = dim3(kLargeGrid);
@@ -810,7 +810,7 @@ int launch_impl(evoserve_hyper_mixer_call* call, void* stream) {
     config.dynamicSmemBytes = kLargeSmemBytes;
     err = cudaLaunchKernelEx(
         &config,
-        evoserve_hyper_mixer_large_kernel,
+        hlse_hyper_mixer_large_kernel,
         static_cast<const __nv_bfloat16*>(call->streams),
         static_cast<const __nv_bfloat16*>(call->norm_w),
         static_cast<const __nv_bfloat16*>(call->down_w),
@@ -831,7 +831,7 @@ int launch_impl(evoserve_hyper_mixer_call* call, void* stream) {
 
 }  // namespace
 
-extern "C" int evoserve_launch(evoserve_hyper_mixer_call* call, void* stream) {
+extern "C" int hlse_launch(hlse_hyper_mixer_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

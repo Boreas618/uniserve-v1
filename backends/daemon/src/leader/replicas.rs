@@ -162,7 +162,7 @@ pub(crate) struct Replicas {
 /// and each new request of the replicas the update moves goes to one side, the targets taking
 /// their share as the weighted clusters of a route do (Envoy). The side is chosen by smooth
 /// weighted round robin (nginx's upstream balancing): every request adds the targets' share to a
-/// credit, and a credit of [`evoserve_core::updater::WHOLE`] or more sends the request to the
+/// credit, and a credit of [`hlse_core::updater::WHOLE`] or more sends the request to the
 /// targets and pays it, so of any `WHOLE` consecutive requests the targets take their share
 /// exactly. Replicas the update does not move are on both sides.
 struct Split {
@@ -177,7 +177,7 @@ struct Split {
 impl Split {
     /// Whether the next new request goes to the targets, when they take `share` thousandths.
     fn next_to_targets(&mut self, share: u32) -> bool {
-        let whole = evoserve_core::updater::WHOLE;
+        let whole = hlse_core::updater::WHOLE;
         self.credit = self.credit.saturating_add(share.min(whole));
         if self.credit >= whole {
             self.credit -= whole;

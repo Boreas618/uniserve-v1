@@ -3,7 +3,7 @@
 ``tools/release/install_check.sh`` installs the source release of the
 checkout's ``HEAD`` (its ``git archive``) into a fresh environment as the
 README installs it, removes the unpacked source, and checks the installation
-on the host's CPU: its executables run, ``evoserve sysroot`` names the
+on the host's CPU: its executables run, ``hlse sysroot`` names the
 sysroot installed beside the executable (``docs/configuration.md``,
 Sysroot), and the README's video quickstart package resolves to the
 sysroot's packages. CI runs it. This module serves from the installation it
@@ -31,10 +31,10 @@ from pathlib import Path
 
 import httpx
 import pytest
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import HOST_CACHE_GIB, runtime_directory
-from evoserve_testing.devices import Lease
-from evoserve_testing.servers import environment, launch
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import HOST_CACHE_GIB, runtime_directory
+from hlse_testing.devices import Lease
+from hlse_testing.servers import environment, launch
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.slow]
 
@@ -58,7 +58,7 @@ def prefix(repository: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
     )
     installed = work / "env"
     sysroot = subprocess.run(
-        [str(installed / "bin" / "evoserve"), "sysroot"],
+        [str(installed / "bin" / "hlse"), "sysroot"],
         env=environment(),
         check=True,
         capture_output=True,
@@ -77,7 +77,7 @@ def quickstart() -> Iterator[Path]:
     ``cargo new`` makes a package of its own: the test's directory lies in
     the checkout, whose workspace ``cargo new`` would add the package to.
     """  # noqa: D205
-    directory = Path(tempfile.mkdtemp(prefix="evoserve-quickstart-"))
+    directory = Path(tempfile.mkdtemp(prefix="hlse-quickstart-"))
     try:
         yield directory
     finally:
@@ -106,7 +106,7 @@ def test_the_chat_quickstart_serves(
     manifest = package / "Cargo.toml"
     manifest.write_text(
         manifest.read_text()
-        + "\n[package.metadata.evoserve]\n"
+        + "\n[package.metadata.hlse]\n"
         + f'model = "{CHECKPOINTS["qwen3"].model}"\n'
         + 'admin_config = { host = "127.0.0.1", port = 0 }\n'
         + f"kv_cache_config = {{ host_gib = {HOST_CACHE_GIB} }}\n"
@@ -114,7 +114,7 @@ def test_the_chat_quickstart_serves(
 
     with runtime_directory(tmp_path / "storage") as runtime:
         server = launch(
-            [str(prefix / "bin" / "evoserve"), "serve", str(package)],
+            [str(prefix / "bin" / "hlse"), "serve", str(package)],
             tmp_path / "server.log",
             environment(
                 XDG_RUNTIME_DIR=str(runtime),

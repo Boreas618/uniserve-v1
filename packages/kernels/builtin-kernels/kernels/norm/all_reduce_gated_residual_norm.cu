@@ -65,7 +65,7 @@
 #include <type_traits>
 
 #include "all_reduce_gated_residual_norm.h"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -889,7 +889,7 @@ __device__ __forceinline__ void grn_row_bt_1024(
 // Path 1: Zero-barrier 3-ring Multimem Lamport All-Reduce + GatedResidualNorm (1024 threads/CTA,
 // 1 uint4/thread across hidden <= 8192).
 template <int NRanks, bool kShared>
-__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_lamport_bf16(
     const void* branch_ptr,
     const void* shared_ptr,
     const float* __restrict__ shared_weight,
@@ -913,10 +913,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
     int32_t skip_publish) {
   // Model parameters, which no kernel of a step writes: read before the wait and through the
   // read-only path.
-  EVOSERVE_PDL_CONSTANT(shared_weight);
-  EVOSERVE_PDL_CONSTANT(post_weight);
-  EVOSERVE_PDL_CONSTANT(gate);
-  EVOSERVE_PDL_CONSTANT(next_weight);
+  HLSE_PDL_CONSTANT(shared_weight);
+  HLSE_PDL_CONSTANT(post_weight);
+  HLSE_PDL_CONSTANT(gate);
+  HLSE_PDL_CONSTANT(next_weight);
   constexpr int64_t kLaneU4 = (kLamportSlotBytes / NRanks) >> 4;
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -1148,7 +1148,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_lamport_bf16(
 // registers), owner canonical `0..NRanks-1` FP32 reduce + `multimem.st` Stage-2 broadcast, and
 // pipelined zero-barrier GRN with inline L1/L2-hot clears.
 template <int NRanks, bool kShared, bool kSkipPublish, bool kCombine>
-__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_bt_twoshot_bf16(
     const void* partial_ptr,
     const float* __restrict__ shared_weight,
     const float* __restrict__ post_weight,
@@ -1171,10 +1171,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
     int32_t chunk_shift) {
   // Model parameters, which no kernel of a step writes: read before the wait and through the
   // read-only path.
-  EVOSERVE_PDL_CONSTANT(shared_weight);
-  EVOSERVE_PDL_CONSTANT(post_weight);
-  EVOSERVE_PDL_CONSTANT(gate);
-  EVOSERVE_PDL_CONSTANT(next_weight);
+  HLSE_PDL_CONSTANT(shared_weight);
+  HLSE_PDL_CONSTANT(post_weight);
+  HLSE_PDL_CONSTANT(gate);
+  HLSE_PDL_CONSTANT(next_weight);
   constexpr int kRankShift = (NRanks == 2) ? 1 : (NRanks == 4) ? 2 : 3;
   constexpr int64_t kBtInLaneU4 = (kBtInBytes / NRanks) >> 4;
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
@@ -1482,7 +1482,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_bt_twoshot_bf
 
 // Path 2: One-shot NVSwitch `multimem.ld_reduce` All-Reduce + GatedResidualNorm (`<= 1 MiB`).
 template <bool kShared>
-__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_oneshot_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_oneshot_bf16(
     const void* branch_ptr,
     const void* shared_ptr,
     const float* __restrict__ shared_weight,
@@ -1507,10 +1507,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_oneshot_bf16(
     int32_t arrival_stride) {
   // Model parameters, which no kernel of a step writes: read before the wait and through the
   // read-only path.
-  EVOSERVE_PDL_CONSTANT(shared_weight);
-  EVOSERVE_PDL_CONSTANT(post_weight);
-  EVOSERVE_PDL_CONSTANT(gate);
-  EVOSERVE_PDL_CONSTANT(next_weight);
+  HLSE_PDL_CONSTANT(shared_weight);
+  HLSE_PDL_CONSTANT(post_weight);
+  HLSE_PDL_CONSTANT(gate);
+  HLSE_PDL_CONSTANT(next_weight);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -1605,7 +1605,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_oneshot_bf16(
 // - Single-pass Step 3 keeping `pw_ci[8]`, `ki[8]`, and `res[8]` in registers (zero `residual`
 //   re-reads) with optional fused BF16 residual capture.
 template <bool kShared>
-__global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_bf16(
+__global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_twoshot_w32_bf16(
     const void* branch_ptr,
     const void* shared_ptr,
     const float* __restrict__ shared_weight,
@@ -1631,10 +1631,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_b
     int32_t act) {
   // Model parameters, which no kernel of a step writes: read before the wait and through the
   // read-only path.
-  EVOSERVE_PDL_CONSTANT(shared_weight);
-  EVOSERVE_PDL_CONSTANT(post_weight);
-  EVOSERVE_PDL_CONSTANT(gate);
-  EVOSERVE_PDL_CONSTANT(next_weight);
+  HLSE_PDL_CONSTANT(shared_weight);
+  HLSE_PDL_CONSTANT(post_weight);
+  HLSE_PDL_CONSTANT(gate);
+  HLSE_PDL_CONSTANT(next_weight);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int32_t warp = tid >> 5;
@@ -1756,7 +1756,7 @@ __global__ void __launch_bounds__(kWideThreads, 1) evoserve_ar_grn_twoshot_w32_b
 
 namespace {
 
-int32_t refuse(evoserve_all_reduce_gated_residual_norm_call* call, const char* message) {
+int32_t refuse(hlse_all_reduce_gated_residual_norm_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -1802,7 +1802,7 @@ cudaError_t launch_pdl(
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
-int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t stream) {
+int32_t launch(hlse_all_reduce_gated_residual_norm_call* call, cudaStream_t stream) {
   if (call->rows <= 0) {
     return 0;
   }
@@ -1887,13 +1887,13 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
     auto* lstate = reinterpret_cast<uint64_t*>(local + kLamportLocalOffset);
     auto kernel = has_shared
                       ? (call->ranks == 2
-                             ? evoserve_ar_grn_lamport_bf16<2, true>
-                             : (call->ranks == 4 ? evoserve_ar_grn_lamport_bf16<4, true>
-                                                 : evoserve_ar_grn_lamport_bf16<8, true>))
+                             ? hlse_ar_grn_lamport_bf16<2, true>
+                             : (call->ranks == 4 ? hlse_ar_grn_lamport_bf16<4, true>
+                                                 : hlse_ar_grn_lamport_bf16<8, true>))
                       : (call->ranks == 2
-                             ? evoserve_ar_grn_lamport_bf16<2, false>
-                             : (call->ranks == 4 ? evoserve_ar_grn_lamport_bf16<4, false>
-                                                 : evoserve_ar_grn_lamport_bf16<8, false>));
+                             ? hlse_ar_grn_lamport_bf16<2, false>
+                             : (call->ranks == 4 ? hlse_ar_grn_lamport_bf16<4, false>
+                                                 : hlse_ar_grn_lamport_bf16<8, false>));
     cudaError_t status = launch_pdl(
         kernel, lamport_grid, kWideThreads, stream,
         static_cast<const void*>(branch_base), static_cast<const void*>(shared_base), shared_w,
@@ -1951,9 +1951,9 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
       constexpr bool kS = decltype(shared)::value;
       constexpr bool kP = decltype(skip)::value;
       constexpr bool kC = decltype(combined)::value;
-      return call->ranks == 2   ? evoserve_ar_grn_bt_twoshot_bf16<2, kS, kP, kC>
-             : call->ranks == 4 ? evoserve_ar_grn_bt_twoshot_bf16<4, kS, kP, kC>
-                                : evoserve_ar_grn_bt_twoshot_bf16<8, kS, kP, kC>;
+      return call->ranks == 2   ? hlse_ar_grn_bt_twoshot_bf16<2, kS, kP, kC>
+             : call->ranks == 4 ? hlse_ar_grn_bt_twoshot_bf16<4, kS, kP, kC>
+                                : hlse_ar_grn_bt_twoshot_bf16<8, kS, kP, kC>;
     };
     using Yes = std::true_type;
     using No = std::false_type;
@@ -1972,8 +1972,8 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
   // Path 3: One-shot NVSwitch `multimem.ld_reduce` fallback (`total_bytes <= 1 MiB`).
   if (total_bytes <= kSlotBytes) {
     const int oneshot_grid = call->rows < sms ? static_cast<int>(call->rows) : sms;
-    auto kernel = has_shared ? evoserve_ar_grn_oneshot_bf16<true>
-                             : evoserve_ar_grn_oneshot_bf16<false>;
+    auto kernel = has_shared ? hlse_ar_grn_oneshot_bf16<true>
+                             : hlse_ar_grn_oneshot_bf16<false>;
     cudaError_t status = launch_pdl(
         kernel, oneshot_grid, kWideThreads, stream,
         static_cast<const void*>(branch_base), static_cast<const void*>(shared_base), shared_w,
@@ -1993,8 +1993,8 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
       kTwoShotBytes / per_row_slot_bytes > 0 ? kTwoShotBytes / per_row_slot_bytes : 1;
   auto* mc_flag2 = reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(mc_flag) + kTwoShotFlagOffset);
   auto* uc_flag2 = reinterpret_cast<uint64_t*>(reinterpret_cast<char*>(uc_flag) + kTwoShotFlagOffset);
-  auto kernel = has_shared ? evoserve_ar_grn_twoshot_w32_bf16<true>
-                           : evoserve_ar_grn_twoshot_w32_bf16<false>;
+  auto kernel = has_shared ? hlse_ar_grn_twoshot_w32_bf16<true>
+                           : hlse_ar_grn_twoshot_w32_bf16<false>;
   for (int64_t first = 0; first < call->rows; first += chunk_rows) {
     const int64_t rows = call->rows - first < chunk_rows ? call->rows - first : chunk_rows;
     const int64_t chunk_u4 = rows * (call->hidden >> 3) * (has_shared ? 2LL : 1LL);
@@ -2035,8 +2035,8 @@ int32_t launch(evoserve_all_reduce_gated_residual_norm_call* call, cudaStream_t 
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(
-    evoserve_all_reduce_gated_residual_norm_call* call, void* stream) {
+extern "C" int32_t hlse_launch(
+    hlse_all_reduce_gated_residual_norm_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

@@ -3,7 +3,7 @@
 // PDL-enabled CUDA kernels of the MTP drafting chain (`layers::nn::MtpChain`): step preparation
 // and proposal packing.
 //
-// - `evoserve_mtp_prepare`: builds entry-pass `next_ids`, `entry_slots`, `last_idx`,
+// - `hlse_mtp_prepare`: builds entry-pass `next_ids`, `entry_slots`, `last_idx`,
 //   `chain_offsets`, `chain_queries`, AND precomputes all `drafts - 1` chained steps'
 //   rotary positions, visible KV lengths, and MTP KV write slots in one launch. The entry at a
 //   position embeds the token after it: the step's `following` token where the base states one
@@ -11,7 +11,7 @@
 //   end the prompt), else the token the step chose after that position (a row continued from
 //   the device, a prompt's last token). The chain writes the `drafts - 1` positions after the
 //   row's last standing position, which the drafter's context declares ahead of the commit.
-// - `evoserve_mtp_pack_proposal`: packs up to 4 draft token vectors (`[rows] u32`) into
+// - `hlse_mtp_pack_proposal`: packs up to 4 draft token vectors (`[rows] u32`) into
 //   `Proposal { tokens: [rows, drafts] u32, parents: [rows, drafts] i32 }` in one launch.
 //
 // Every input is produced within the step and read only after `griddepcontrol.wait`, with ordinary
@@ -123,7 +123,7 @@ __device__ __forceinline__ int32_t logits_row(
 // for the logits row `l` of token `t` (`logits`, `logits_count` rows). A row's tokens past its
 // queries (`queries[row]`, the tokens it writes) are padding of a strided layout: they write no
 // entry and never stand.
-extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
+extern "C" __global__ void __launch_bounds__(128) hlse_mtp_prepare(
     const int32_t* positions,
     const uint32_t* offsets,
     const uint32_t* lengths,
@@ -312,7 +312,7 @@ extern "C" __global__ void __launch_bounds__(128) evoserve_mtp_prepare(
 // Grid: `(ceil(rows / 64), 1, 1)`, Block: `(64, 1, 1)` (2 warps).
 // Packs `batch_count` (1..4) draft columns starting at `step_base` into `tokens_out` and
 // `parents_out` (`[rows, drafts]`).
-extern "C" __global__ void __launch_bounds__(64) evoserve_mtp_pack_proposal(
+extern "C" __global__ void __launch_bounds__(64) hlse_mtp_pack_proposal(
     const uint32_t* d0,
     const uint32_t* d1,
     const uint32_t* d2,

@@ -461,7 +461,7 @@ impl Leader {
             .into_iter()
             .map(|started| started.context("the engine startup task did not complete")?)
             .collect::<anyhow::Result<Vec<_>>>()
-            .context("failed to start the EvoServe engine")?;
+            .context("failed to start the HLSE engine")?;
         let mut clients = clients.into_iter();
         let (client, served, observer) = clients
             .next()
@@ -616,7 +616,7 @@ impl Leader {
     }
 
     /// What the base serves the deployment's handlers as its capabilities, as JSON
-    /// (`evoserve::handler::capabilities`): for a deployment of a video model, the bounds of its
+    /// (`hlse::handler::capabilities`): for a deployment of a video model, the bounds of its
     /// job records (`video_jobs`: `max_jobs`, `max_retained_bytes`, `retention_seconds`), as
     /// `server_config.video_jobs` states them now; empty for a deployment whose model generates
     /// no video.

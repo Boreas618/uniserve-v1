@@ -1,7 +1,7 @@
 """A deployment's lifecycle and live updates through the admin API.
 
 Qwen3 serves on the GPUs each case leases, as the live-update deployment
-(:data:`evoserve_testing.updates.PROFILE`), its daemon serving the
+(:data:`hlse_testing.updates.PROFILE`), its daemon serving the
 deployment's storage: a case that reads the storage names the runtime
 directory it serves under (the ``runtime`` fixture).
 
@@ -24,8 +24,8 @@ directory it serves under (the ``runtime`` fixture).
   epoch's KV cache, a lost main process and a fault on trial leave the
   requests in flight whole.
 
-Every change is a package ``evoserve serve`` run again applies
-(:mod:`evoserve_testing.admin`): the options a case changes over the
+Every change is a package ``hlse serve`` run again applies
+(:mod:`hlse_testing.admin`): the options a case changes over the
 deployment's current package. What the deployment executes and owns a case
 reads from its observation store (``/admin/query``): the leader's gauges of
 each replica and GPU quota, and the ``log`` events of each update phase.
@@ -50,20 +50,20 @@ from typing import Any
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat, packages, updates
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.caching import cached_tokens
-from evoserve_testing.deployments import (
+from hlse_testing import admin, chat, packages, updates
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.caching import cached_tokens
+from hlse_testing.deployments import (
     HOST_CACHE_GIB,
     Deployments,
     free_port,
     runtime_directory,
     storage_status,
 )
-from evoserve_testing.devices import Lease
-from evoserve_testing.packages import Config, merged
-from evoserve_testing.servers import Server
-from evoserve_testing.updates import Stream, numbers
+from hlse_testing.devices import Lease
+from hlse_testing.packages import Config, merged
+from hlse_testing.servers import Server
+from hlse_testing.updates import Stream, numbers
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 
@@ -138,7 +138,7 @@ TAKEOVER_S = 120
 
 #: How long a standby takes to park, in seconds: it starts as an update's
 #: target does, and the bound is the one a target's preparation has
-#: (:func:`evoserve_testing.admin.wait_for_log`).
+#: (:func:`hlse_testing.admin.wait_for_log`).
 STANDBY_S = 900
 
 #: How long the copies of a request's blocks to the host tier take to
@@ -152,7 +152,7 @@ GIB = 1 << 30
 
 
 @pytest.fixture
-def runtime(evoserve: Path, tmp_path: Path) -> Iterator[Path]:
+def runtime(hlse: Path, tmp_path: Path) -> Iterator[Path]:
     """The runtime directory of a case that reads or restarts its Storage
     Server, whose logs the case keeps under ``storage-server``.
     """  # noqa: D205
@@ -214,7 +214,7 @@ def _ask(base_url: str, name: str, prompt: str, tokens: int = 16) -> str:
 
 def _cached(base_url: str, name: str, prompt: str, tokens: int = 1) -> int:
     """The prompt tokens the admission of a request for `prompt` found
-    cached, in any tier (:mod:`evoserve_testing.caching`).
+    cached, in any tier (:mod:`hlse_testing.caching`).
     """  # noqa: D205
     return cached_tokens(
         chat.complete(base_url, _request(name, prompt, tokens))
@@ -351,8 +351,7 @@ def _held_requests(server: Server) -> int:
     """The new requests the daemon holds before an engine takes them."""
     return int(
         sum(
-            sample.value
-            for sample in admin.gauge(server, "evoserve_requests_held")
+            sample.value for sample in admin.gauge(server, "hlse_requests_held")
         )
     )
 
@@ -389,7 +388,7 @@ def _held_of(listing: dict[str, Any], name: str) -> dict[str, list]:
 
 
 def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
-    deployments: Deployments, evoserve: Path, runtime: Path
+    deployments: Deployments, hlse: Path, runtime: Path
 ):
     name = "qwen3-live-storage-owner"
     with _serve(deployments, name, runtime=runtime) as server:
@@ -397,8 +396,8 @@ def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
 
         # The deployment's Storage Server holds the deployment: its claim and
         # the weights its quota reserves.
-        assert storage_status(evoserve, runtime, name) is not None
-        held = _held_of(updates.listing(evoserve, runtime), name)
+        assert storage_status(hlse, runtime, name) is not None
+        held = _held_of(updates.listing(hlse, runtime), name)
         assert held["deployments"], held
         reserved = {
             entry["item"]
@@ -407,14 +406,14 @@ def test_a_deployment_releases_its_storage_and_one_too_large_does_not_come_up(
         }
         assert "weights" in reserved, held
         # The host's available storage, as the Storage Server reads it.
-        (usage,) = admin.gauge(server, "evoserve_host_available_bytes")
+        (usage,) = admin.gauge(server, "hlse_host_available_bytes")
         available = int(usage.value)
 
         # The daemon serves the deployment's storage on a thread of its own,
         # so its weights and caches are released as it comes down on SIGTERM.
         server.process.send_signal(signal.SIGTERM)
         assert server.process.wait() == 0, "the daemon ended in an error"
-    assert storage_status(evoserve, runtime, name) is None, (
+    assert storage_status(hlse, runtime, name) is None, (
         "the deployment's storage outlived its daemon"
     )
 
@@ -789,7 +788,7 @@ def _exec_with_a_json_body(server: Server, name: str) -> dict:
             sum(
                 sample.value
                 for sample in admin.gauge(
-                    server, "evoserve_scheduler_running_requests"
+                    server, "hlse_scheduler_running_requests"
                 )
             )
             >= 1
@@ -817,11 +816,11 @@ def _exec_with_a_json_body(server: Server, name: str) -> dict:
     return restarted
 
 
-def _storage_pid(evoserve: Path, runtime: Path) -> int | None:
+def _storage_pid(hlse: Path, runtime: Path) -> int | None:
     """The process that serves the Storage Server's socket under `runtime`,
     as its readiness record states it; ``None`` while none responds.
     """  # noqa: D205
-    record = storage_status(evoserve, runtime)
+    record = storage_status(hlse, runtime)
     return None if record is None else record["pid"]
 
 
@@ -856,7 +855,7 @@ def _held(listing: dict[str, Any]) -> dict[str, Any]:
 
 
 def test_a_storage_setting_of_the_daemons_exec_keeps_the_deployment_serving(
-    deployments: Deployments, evoserve: Path, runtime: Path, tmp_path: Path
+    deployments: Deployments, hlse: Path, runtime: Path, tmp_path: Path
 ):
     """A storage setting the storage server takes only at its start (its
     trace's directory) is the daemon's exec: the daemon, which serves the
@@ -867,8 +866,8 @@ def test_a_storage_setting_of_the_daemons_exec_keeps_the_deployment_serving(
     with _serve(deployments, name, runtime=runtime) as server:
         prompt = SEA * 40
         _ask(server.base_url, name, prompt)
-        before = _held(updates.listing(evoserve, runtime))
-        storage_pid = _storage_pid(evoserve, runtime)
+        before = _held(updates.listing(hlse, runtime))
+        storage_pid = _storage_pid(hlse, runtime)
 
         stream = _streaming(server, name)
         trace = tmp_path / "storage-trace"
@@ -879,10 +878,10 @@ def test_a_storage_setting_of_the_daemons_exec_keeps_the_deployment_serving(
             )
         )
         assert changed["effect"] == "daemon", changed
-        assert _storage_pid(evoserve, runtime) == storage_pid, (
+        assert _storage_pid(hlse, runtime) == storage_pid, (
             "the storage is served by another process after the exec"
         )
-        assert _held(updates.listing(evoserve, runtime)) == before
+        assert _held(updates.listing(hlse, runtime)) == before
 
         # The deployment serves throughout: the count goes on, a new
         # request is responded to, and an epoch change maps the weights the
@@ -1013,7 +1012,7 @@ def _wait_for_standby(
     generations.
 
     The leader's gauges state the standby's launch generations once it
-    parked (``evoserve_replica_standby_generation``), which are read every
+    parked (``hlse_replica_standby_generation``), which are read every
     second.
     """  # noqa: D205
     server.wait_until(
@@ -1577,7 +1576,7 @@ def test_a_request_that_ends_at_once_leaves_its_blocks_in_the_host_tier(
         assert found > 0, found
         # What moved the blocks is on the report beside what computed them.
         copied = admin.counter(
-            server, "evoserve_stream_seconds_total", stream="copy"
+            server, "hlse_stream_seconds_total", stream="copy"
         )
         print("copy stream:", copied)
         assert copied > 0, copied

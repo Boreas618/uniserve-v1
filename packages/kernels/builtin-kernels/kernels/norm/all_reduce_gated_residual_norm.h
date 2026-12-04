@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of `all_reduce_gated_residual_norm`'s module entry (`evoserve_launch`).
+// The call structure of `all_reduce_gated_residual_norm`'s module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`core.rs`): the compile base packs the launch's
 // arguments into this structure by the signature the module's `metadata.json` states
@@ -13,9 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_all_reduce_gated_residual_norm_call {
+struct hlse_all_reduce_gated_residual_norm_call {
   /// `[rows, hidden]` BF16 (`has_shared == 0`) or `[2 * rows, hidden]` BF16 (`[branch; shared]`,
   /// `has_shared != 0`): this rank's partial sum to reduce before the gated residual boundary.
   const void *partial;
@@ -64,45 +64,45 @@ struct evoserve_all_reduce_gated_residual_norm_call {
   ///   2 = Path 2 (BT 2-shot) Stage-1 peer rows already pushed into `bt_peers` (`tok % ranks != rank`).
   int64_t skip_publish;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, partial) == 0,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, partial) == 0,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, local) == 72,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, local) == 72,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, hidden) == 120,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, hidden) == 120,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, eps) == 128,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, eps) == 128,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, has_shared) == 136,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, has_shared) == 136,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, captured) == 144,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, captured) == 144,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, captured_row_stride) == 152,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, captured_row_stride) == 152,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, bt_unicast) == 160,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, bt_unicast) == 160,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, bt_peers) == 176,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, bt_peers) == 176,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, bt_local_bytes) == 200,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, bt_local_bytes) == 200,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, skip_publish) == 208,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, skip_publish) == 208,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    offsetof(evoserve_all_reduce_gated_residual_norm_call, error) == 216,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    offsetof(hlse_all_reduce_gated_residual_norm_call, error) == 216,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");
 static_assert(
-    sizeof(evoserve_all_reduce_gated_residual_norm_call) == 728,
-    "the package's packing of evoserve_all_reduce_gated_residual_norm_call");
+    sizeof(hlse_all_reduce_gated_residual_norm_call) == 728,
+    "the package's packing of hlse_all_reduce_gated_residual_norm_call");

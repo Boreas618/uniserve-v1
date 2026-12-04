@@ -1,4 +1,4 @@
-//! The media component (`evoserve-media`) is installed apart from `evoserve`
+//! The media component (`hlse-media`) is installed apart from `hlse`
 //! (`docs/configuration.md`, Media component): a video deployment on a host where it is not
 //! installed is refused when it starts, by an error that names the component and how to install
 //! it, and starts once the component is found.
@@ -14,7 +14,7 @@ use super::readiness::manifest;
 const START: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// `executable serve PACKAGE` in `runtime`, with no device visible, `PATH` naming the directory
-/// `search` and the toolchain's (which reads the package), and `named` as `EVOSERVE_MEDIA_BIN`
+/// `search` and the toolchain's (which reads the package), and `named` as `HLSE_MEDIA_BIN`
 /// when given; returns its output once it ended.
 fn serve(
     executable: &Path,
@@ -39,9 +39,9 @@ fn serve(
             "PATH",
             std::env::join_paths([search, toolchain.as_path()]).unwrap(),
         )
-        .env_remove("EVOSERVE_MEDIA_BIN");
+        .env_remove("HLSE_MEDIA_BIN");
     if let Some(named) = named {
-        command.env("EVOSERVE_MEDIA_BIN", named);
+        command.env("HLSE_MEDIA_BIN", named);
     }
 
     // The daemon ends with the deployment's failed start; the bound only keeps a daemon that
@@ -60,7 +60,7 @@ fn serve(
         Ok(output) => output.unwrap(),
         Err(_) => {
             let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
-            panic!("`evoserve serve` did not end within {START:?}");
+            panic!("`hlse serve` did not end within {START:?}");
         }
     }
 }
@@ -70,17 +70,17 @@ fn written(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned() + &String::from_utf8_lossy(&output.stdout)
 }
 
-/// An `evoserve` whose directory, `PATH` and environment hold no media component refuses a video
+/// An `hlse` whose directory, `PATH` and environment hold no media component refuses a video
 /// deployment's start, naming the component, its license, how to install it and the variable that
-/// names it. Named by `EVOSERVE_MEDIA_BIN`, the component is found and the same start goes on to
+/// names it. Named by `HLSE_MEDIA_BIN`, the component is found and the same start goes on to
 /// start its engine, which a host with no visible device then refuses.
 #[test]
 fn a_video_deployment_needs_the_media_component() {
     // The executable runs from a directory of its own, a hard link on the target directory's file
-    // system, so a media component a build placed beside the built `evoserve` is not beside it.
-    let built = Path::new(env!("CARGO_BIN_EXE_evoserve"));
+    // system, so a media component a build placed beside the built `hlse` is not beside it.
+    let built = Path::new(env!("CARGO_BIN_EXE_hlse"));
     let installed = tempfile::tempdir_in(built.parent().unwrap()).unwrap();
-    let executable = installed.path().join("evoserve");
+    let executable = installed.path().join("hlse");
     std::fs::hard_link(built, &executable).unwrap();
 
     let runtime = tempfile::tempdir().unwrap();
@@ -113,16 +113,16 @@ fn a_video_deployment_needs_the_media_component() {
     assert!(!refused.status.success(), "{message}");
     for stated in [
         "this host cannot serve a video deployment",
-        "`evoserve-media` is not installed",
+        "`hlse-media` is not installed",
         "GPL-3.0-or-later",
-        "install the `evoserve-media` package",
-        "cargo build --release -p media --bin evoserve-media --features vendored",
-        "EVOSERVE_MEDIA_BIN",
+        "install the `hlse-media` package",
+        "cargo build --release -p media --bin hlse-media --features vendored",
+        "HLSE_MEDIA_BIN",
     ] {
         assert!(message.contains(stated), "{message}\nlacks {stated:?}");
     }
 
-    let component = search.join("evoserve-media");
+    let component = search.join("hlse-media");
     std::fs::write(&component, "#!/bin/sh\nexit 1\n").unwrap();
     std::fs::set_permissions(&component, std::fs::Permissions::from_mode(0o755)).unwrap();
     let started = serve(
@@ -135,7 +135,7 @@ fn a_video_deployment_needs_the_media_component() {
     let message = written(&started);
     assert!(!started.status.success(), "{message}");
     assert!(
-        message.contains("failed to start the EvoServe engine"),
+        message.contains("failed to start the HLSE engine"),
         "{message}"
     );
     assert!(

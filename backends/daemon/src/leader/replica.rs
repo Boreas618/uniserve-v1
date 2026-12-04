@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::Context as _;
-use evoserve_core::updater as core;
+use hlse_core::updater as core;
 use proto::admin::ServingState;
 use proto::request::{Request, wire};
 use tokio::sync::watch;
@@ -1309,7 +1309,7 @@ impl Replica {
 
     /// What an exec hands the next image of this replica's engine. When the replica has no
     /// serving engine (e.g. closed after repeated crashes), hands over `client: None` (`engine: 0`)
-    /// so `evoserve serve` can still exec to a fixed binary and recover the deployment in place.
+    /// so `hlse serve` can still exec to a fixed binary and recover the deployment in place.
     pub(crate) fn engine_handoff(&self) -> anyhow::Result<EngineHandoff> {
         let client = self.hold.client();
         let engine = match &client {

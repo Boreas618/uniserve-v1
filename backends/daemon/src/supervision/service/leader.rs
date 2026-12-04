@@ -54,7 +54,7 @@ pub(crate) fn serve_leader(
 /// A request that starts something on a node of the deployment that has not joined the leader
 /// yet ([`places`]): the service holds it until the node joins, and routes it then, or until its
 /// wait ([`Joins::wait`]) ended, and refuses it then, naming the node. A node joins a running
-/// deployment once `evoserve serve` runs there with the deployment's package, as after an update
+/// deployment once `hlse serve` runs there with the deployment's package, as after an update
 /// that added it to `hosts`, whose epoch places its engines there.
 pub(super) struct Held {
     owner: Owner,
@@ -1342,7 +1342,7 @@ impl LeaderService {
                 Some(failed(
                     &held.request,
                     format!(
-                        "node {host} did not join the deployment within {wait:?}: run `evoserve \
+                        "node {host} did not join the deployment within {wait:?}: run `hlse \
                          serve` with the deployment's package there"
                     ),
                 ))

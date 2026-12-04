@@ -8,7 +8,7 @@ description = "Dummy weight loader, mock tier, constant sampler, and fixed accep
 
 [dependencies]
 layers.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of the routed BF16 second product's module entry (`evoserve_launch`).
+// The call structure of the routed BF16 second product's module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`moe.rs`): the compile base packs the launch's
 // arguments into this structure by the signature the module's `metadata.json` states (its build
@@ -12,11 +12,11 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
 /// One BF16 FC2 launch, as the trtllm-gen batched-GEMM entry reads it, declared to it as
-/// `evoserve_route_gemm_bf16_call` (`down.h`).
-struct evoserve_route_gemm_bf16_call {
+/// `hlse_route_gemm_bf16_call` (`down.h`).
+struct hlse_route_gemm_bf16_call {
   /// `[routes, intermediate]` BF16 gated rows from FC1.
   const void *hidden;
   /// `[experts, hidden, intermediate]` BF16 weights (`BlockMajorK(64)` + `Shuffled`).
@@ -58,29 +58,29 @@ struct evoserve_route_gemm_bf16_call {
   /// Output element type code (`abi::code`).
   int64_t dtype;
   /// NUL-terminated refusal message on nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(evoserve_route_gemm_bf16_call) == 680, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, hidden) == 0, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, weights) == 8, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, tile_to_expert) == 16, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, tile_to_limit) == 24, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, permuted_to_expanded) == 32, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, num_non_exiting_tiles) == 40, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, total_padded_tokens) == 48, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, out) == 56, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, workspace) == 64, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, workspace_bytes) == 72, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, tokens) == 80, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, routes) == 88, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, hidden_size) == 96, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, intermediate) == 104, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, experts) == 112, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, top) == 120, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, tile_m) == 128, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, tile_n) == 136, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, cluster_m) == 144, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, cluster_n) == 152, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, dtype) == 160, "the package's packing of evoserve_route_gemm_bf16_call");
-static_assert(offsetof(evoserve_route_gemm_bf16_call, error) == 168, "the package's packing of evoserve_route_gemm_bf16_call");
+static_assert(sizeof(hlse_route_gemm_bf16_call) == 680, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, hidden) == 0, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, weights) == 8, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, tile_to_expert) == 16, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, tile_to_limit) == 24, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, permuted_to_expanded) == 32, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, num_non_exiting_tiles) == 40, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, total_padded_tokens) == 48, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, out) == 56, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, workspace) == 64, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, workspace_bytes) == 72, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, tokens) == 80, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, routes) == 88, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, hidden_size) == 96, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, intermediate) == 104, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, experts) == 112, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, top) == 120, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, tile_m) == 128, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, tile_n) == 136, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, cluster_m) == 144, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, cluster_n) == 152, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, dtype) == 160, "the package's packing of hlse_route_gemm_bf16_call");
+static_assert(offsetof(hlse_route_gemm_bf16_call, error) == 168, "the package's packing of hlse_route_gemm_bf16_call");

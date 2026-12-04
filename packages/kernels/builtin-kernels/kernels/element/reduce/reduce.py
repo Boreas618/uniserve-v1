@@ -32,7 +32,7 @@ tile replaces the best only when it is strictly better.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch, strided
+from hlse_kernels import dependent_launch, strided
 
 #: The largest and the smallest value a 64-bit accumulator holds, and an
 #: infinity: the start values of an extremum.

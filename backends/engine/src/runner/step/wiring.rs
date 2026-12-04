@@ -258,7 +258,7 @@ fn state(
 
 /// Checks that every token page of `pages`, `[fields, tokens]` byte offsets, lies whole inside
 /// the mapped step pages `steps` (first byte, end), each field's page of `bytes[f]` bytes: the
-/// host never lends a token page the device would refuse (`evoserve::progress::PrepareArgs::
+/// host never lends a token page the device would refuse (`hlse::progress::PrepareArgs::
 /// step_pages`).
 ///
 /// # Errors

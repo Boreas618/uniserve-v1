@@ -10,9 +10,9 @@ serves every call and every stage.
 
 import json
 
-from evoserve_compile import cuda, fetch
+from hlse_compile import cuda, fetch
 
-#: The fields of `evoserve_sparse_layer_call` in declaration order
+#: The fields of `hlse_sparse_layer_call` in declaration order
 #: (`sparse_layer.h`), by which the compile base packs a launch's arguments, the
 #: error buffer trailing them.
 FIELDS = [
@@ -154,7 +154,7 @@ def compile(request):
     # The driver library encodes the tensor-memory attention's tensor maps.
     cuda.native(request, units, libraries=["cuda"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": dict(FIELDS),
         "error_bytes": 512,
     }

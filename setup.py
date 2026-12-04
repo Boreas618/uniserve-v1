@@ -1,18 +1,18 @@
-"""The installation of EvoServe: its executables and its sysroot.
+"""The installation of HLSE: its executables and its sysroot.
 
 ``pyproject.toml`` states the distribution and the executables it installs
-onto ``<prefix>/bin``. This file adds what an installed ``evoserve`` serves
+onto ``<prefix>/bin``. This file adds what an installed ``hlse`` serves
 with, its sysroot (``compile::sysroot``): the built-in packages, every package
 a deployment may name by path, the interface crate, the workspace manifest,
 lockfile, toolchain and Cargo configuration they build with, and the compile
 environment's project, laid out as the repository lays them out, under
-``<prefix>/share/evoserve``. The installed executable finds that directory
+``<prefix>/share/hlse``. The installed executable finds that directory
 beside itself, so an installation serves the sources it was installed with
 wherever its prefix lies, and the checkout that built it may be moved, edited
 or removed.
 
 An editable install (the repository's development environment, ``uv sync``)
-installs no data files: its ``evoserve`` is a development build, which serves
+installs no data files: its ``hlse`` is a development build, which serves
 the checkout it was compiled in as its live source (the ``live-source``
 feature, which every Cargo build of the executable in a checkout has too).
 """
@@ -34,12 +34,12 @@ ROOT = Path(__file__).resolve().parent
 
 #: The installation's sysroot, relative to its prefix (``compile::sysroot``'s
 #: ``DATADIR``).
-DATADIR = "share/evoserve"
+DATADIR = "share/hlse"
 
 #: Where the build writes the files of the sysroot it generates rather than
 #: copies (the workspace manifest), relative to the repository: the
 #: setuptools build directory, which Git ignores.
-GENERATED = "build/evoserve-sysroot"
+GENERATED = "build/hlse-sysroot"
 
 #: The workspace members every package of the sysroot is reached from: the
 #: packages (`packages/`) a deployment is composed of, the built-in ones among
@@ -176,9 +176,9 @@ def sysroot_files() -> list[tuple[str, list[str]]]:
 
 class build_rust(setuptools_rust.build_rust):  # noqa: N801
     """setuptools-rust's build of the executables, whose editable install
-    builds ``evoserve`` as a development build.
+    builds ``hlse`` as a development build.
 
-    ``pyproject.toml`` builds ``evoserve`` without its default features, as
+    ``pyproject.toml`` builds ``hlse`` without its default features, as
     an installation's executable, which finds its sysroot beside itself. An
     editable install (setuptools builds it in place) installs no sysroot: its
     executable serves the checkout it is built from, so it is built with the
@@ -186,7 +186,7 @@ class build_rust(setuptools_rust.build_rust):  # noqa: N801
     """  # noqa: D205
 
     def run_for_extension(self, ext: setuptools_rust.RustExtension) -> None:
-        if self.inplace and ext.name == "evoserve":
+        if self.inplace and ext.name == "hlse":
             ext.features = [*ext.features, "live-source"]
         super().run_for_extension(ext)
 

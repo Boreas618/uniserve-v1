@@ -7,6 +7,6 @@ edition = "2024"
 publish = false
 
 [dependencies]
-evoserve = { path = "../../../../sdk/evoserve" }
+hlse = { path = "../../../../sdk/hlse" }
 
 [workspace]

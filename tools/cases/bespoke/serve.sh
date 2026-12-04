@@ -1,7 +1,7 @@
 #!/bin/bash
 # Serves one of case 4's deployments (artifacts/cases/bespoke/protocol.md) on this host:
-# `serve.sh serve <package> [--ready-fd N]`, the `evoserve serve` command of docs/configuration.md,
-# with the executable of the export of the tree under test (EVOSERVE_TREE).
+# `serve.sh serve <package> [--ready-fd N]`, the `hlse serve` command of docs/configuration.md,
+# with the executable of the export of the tree under test (HLSE_TREE).
 #
 # On a fresh start (`--ready-fd`): clears prior state, archives earlier buffer-pool traces to
 # the shared work tree, measures transfer calibration if the package names one and the host lacks it, sets
@@ -10,12 +10,12 @@
 set -uo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/../scripts/env.sh"
-FFMPEG_LIB=${EVOSERVE_FFMPEG_LIB:-$EVOSERVE_CASES_WORK/ffmpeg-lib}
-TREE=${EVOSERVE_TREE:?the export of the tree under test}
-BIN=${EVOSERVE_BIN:-$TREE/target/release/evoserve}
-WORK=$EVOSERVE_CASES_WORK/bespoke
-STATE=$EVOSERVE_CASES_STATE/bespoke
-RUNTIME=/tmp/evoserve-cases-bespoke-run
+FFMPEG_LIB=${HLSE_FFMPEG_LIB:-$HLSE_CASES_WORK/ffmpeg-lib}
+TREE=${HLSE_TREE:?the export of the tree under test}
+BIN=${HLSE_BIN:-$TREE/target/release/hlse}
+WORK=$HLSE_CASES_WORK/bespoke
+STATE=$HLSE_CASES_STATE/bespoke
+RUNTIME=/tmp/hlse-cases-bespoke-run
 
 [ "${1:-}" = serve ] && [ -n "${2:-}" ] || {
   echo "usage: serve.sh serve <package> [--ready-fd N]" >&2
@@ -44,10 +44,10 @@ run_env() {
 }
 
 if [ $start = 1 ]; then
-  for p in $(pgrep -f 'evoserve|/proc/self/exe' 2>/dev/null || true); do
+  for p in $(pgrep -f 'hlse|/proc/self/exe' 2>/dev/null || true); do
     grep -qaF "$WORK/state" "/proc/$p/environ" 2>/dev/null && kill -9 "$p" 2>/dev/null || true
   done
-  rm -rf "$WORK/state" "$RUNTIME/evoserve"
+  rm -rf "$WORK/state" "$RUNTIME/hlse"
   mkdir -p "$WORK/tmp" "$WORK/state" "$WORK/cache" "$RUNTIME"
 
   # Archive previous buffer-pool traces and link a fresh trace directory for this run.

@@ -1,6 +1,6 @@
 //! An etcd v3 client over etcd's JSON gateway (`/v3/...`, grpc-gateway's mapping of the KV and
 //! Lease services), carried by the deployment's outbound connections
-//! (`evoserve::base::connect`).
+//! (`hlse::base::connect`).
 //!
 //! Every call is one HTTP/1.1 `POST` on a connection of its own, closed after the answer. Keys
 //! and values cross the gateway in base64, and 64-bit integers (lease ids, TTLs) as decimal
@@ -8,9 +8,9 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use evoserve::handler::http;
-use evoserve::time::Duration;
-use evoserve::{Error, Result};
+use hlse::handler::http;
+use hlse::time::Duration;
+use hlse::{Error, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 

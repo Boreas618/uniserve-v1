@@ -1,6 +1,6 @@
 //! Pure-Rust Dynamo TCP request-plane and two-part message framing (zero `tokio`).
 
-use evoserve::{Error, Result};
+use hlse::{Error, Result};
 
 /// Maximum Dynamo request frame size (`DYN_TCP_MAX_MESSAGE_SIZE` = 32 MiB).
 pub const MAX_FRAME: usize = 32 << 20;

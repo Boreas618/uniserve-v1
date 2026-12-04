@@ -1,5 +1,5 @@
 //! Wire protocol envelopes (`Request`/`Response`) and `memfd` descriptor helpers for
-//! `evoserve-media` subprocess IPC.
+//! `hlse-media` subprocess IPC.
 
 use std::io::{self, Write as _};
 use std::os::fd::OwnedFd;
@@ -30,7 +30,7 @@ pub enum ErrorKind {
     MissingCodec,
 }
 
-/// One typed codec/probe/mux/read request sent over [`service::Connection`] to `evoserve-media`.
+/// One typed codec/probe/mux/read request sent over [`service::Connection`] to `hlse-media`.
 ///
 /// Every non-zero `bytes` length corresponds to one sealed `memfd` descriptor attached via
 /// `SCM_RIGHTS` in declaration order. Zero-length inputs attach no descriptor.
@@ -116,7 +116,7 @@ pub enum Request {
     },
 }
 
-/// One typed response sent over [`service::Connection`] by `evoserve-media`.
+/// One typed response sent over [`service::Connection`] by `hlse-media`.
 ///
 /// [`Response::Media`] carries one sealed `memfd` descriptor via `SCM_RIGHTS` whenever `bytes > 0`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

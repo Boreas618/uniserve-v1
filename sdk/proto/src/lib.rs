@@ -1,4 +1,4 @@
-//! EvoServe's interfaces across builds.
+//! HLSE's interfaces across builds.
 //!
 //! A deployment's daemons outlive its engines: an epoch change replaces the
 //! engine with one of another build while the daemons serve on. The
@@ -49,13 +49,13 @@ pub use media::{MappedMedia, MediaReceiver};
 /// Shared wire messages imported by `process.proto` and `request.proto` (`common.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod common {
-    include!(concat!(env!("OUT_DIR"), "/evoserve.common.rs"));
+    include!(concat!(env!("OUT_DIR"), "/hlse.common.rs"));
 }
 
 /// The messages of the process interface (`process.proto`).
 #[allow(clippy::all, reason = "code generated from the schema")]
 pub mod process {
-    include!(concat!(env!("OUT_DIR"), "/evoserve.process.rs"));
+    include!(concat!(env!("OUT_DIR"), "/hlse.process.rs"));
     pub use crate::common::{GraphOptions, VersionRefusal};
 }
 
@@ -124,7 +124,7 @@ pub const MODULES_BY_DIGEST: u32 = 23;
 
 /// The version of the engine interface in which the leader daemon hands each engine the buckets
 /// of the deployment's time series its observation store holds (`EngineCommand::series`,
-/// `Series`), which the engine keeps and lends its packages (`evoserve::stats`). An engine whose
+/// `Series`), which the engine keeps and lends its packages (`hlse::stats`). An engine whose
 /// connection agreed on an earlier version is handed no series, and its packages read none.
 pub const SERIES: u32 = 24;
 
@@ -173,7 +173,7 @@ pub const METRICS: u32 = 29;
 /// The version of the engine interface in which an update's trial thresholds and comparison
 /// tolerance are the `trial` controller package's own parameters (`packages/controllers/trial`):
 /// the leader daemon publishes a trial's readings as the deployment's series
-/// (`evoserve::controller::TRIAL_*`, handed over as [`SERIES`] states), `TuneControllers` lends
+/// (`hlse::controller::TRIAL_*`, handed over as [`SERIES`] states), `TuneControllers` lends
 /// no series of its own (its field 5 reserved), and `Tune` carries no comparison tolerance (its
 /// field 28 reserved). An engine whose connection agreed on an earlier version reads its trial's
 /// thresholds from controller options the daemon no longer states and its readings from a field
@@ -193,7 +193,7 @@ pub const LEASES: u32 = 31;
 
 /// The version of the engine interface in which the leader daemon asks an engine's controllers
 /// what a target engine lost once an epoch update's switch began makes of the update
-/// (`ReadTargetLost`, answered by `TargetLostStated`: `evoserve::controller::TargetLost`), as it
+/// (`ReadTargetLost`, answered by `TargetLostStated`: `hlse::controller::TargetLost`), as it
 /// applies the update, and the updater starts a lost target again only when they state
 /// `Relaunch`. An engine whose connection agreed on an earlier version is not asked, and a lost
 /// target rolls its update back.
@@ -239,9 +239,9 @@ pub const SAMPLED_DRAFTS: u32 = 36;
 /// The version of the engine interface in which the request slots keep the distributions their
 /// proposed drafts were drawn from, where the deployment's drafter draws its drafts
 /// (`GraphOptions::draft_sample_method` probabilistic) under a rule that judges them by those
-/// distributions: a model states them with its proposal (`evoserve::model::Proposal::drawn_from`),
+/// distributions: a model states them with its proposal (`hlse::model::Proposal::drawn_from`),
 /// the commit installs them beside the proposal in the slot, and the next verification's forward
-/// is lent them in place with each token's row of them (`evoserve::model::Batch::draft`,
+/// is lent them in place with each token's row of them (`hlse::model::Batch::draft`,
 /// `draft_rows`). They come out of the memory the engine gives its cache. A model package built
 /// for an engine of an earlier version is lent neither and states none.
 pub const DRAFT_DISTRIBUTIONS: u32 = 37;
@@ -518,7 +518,7 @@ pub const ENGINE_RUNTIME_ENV: [(&str, &str); 3] = [
     ("NCCL_GRAPH_REGISTER", "0"),
 ];
 
-/// The command of the `evoserve` executable that serves an engine process: a node's daemon starts
+/// The command of the `hlse` executable that serves an engine process: a node's daemon starts
 /// every engine as this command of its own image, followed by the engine's launch
 /// ([`LAUNCH_OPTION`]) and its lifeline ([`LIFELINE_OPTION`]).
 pub const ENGINE_COMMAND: &str = "engine";
@@ -537,11 +537,7 @@ pub const LAUNCH_OPTION: &str = "--launch";
 /// The build this crate is compiled in: the package version, then `+` and a
 /// digest of the workspace sources every artifact of the build is compiled
 /// from, as a daemon's registration states it.
-pub const BUILD: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+",
-    env!("EVOSERVE_SOURCE_DIGEST")
-);
+pub const BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("HLSE_SOURCE_DIGEST"));
 
 /// The build of the engine processes this crate's executable starts: the package version, then
 /// `+` and a digest of the sources an engine runs, the workspace's crates but the daemon's, the
@@ -549,15 +545,11 @@ pub const BUILD: &str = concat!(
 /// engine states it at its hello and an epoch records it (`config::EngineConfig::executable`):
 /// an executable whose engine code is unchanged starts engines of the serving epoch's build, so
 /// a change of the daemon alone, or of a package alone, starts no epoch.
-pub const ENGINE_BUILD: &str = concat!(
-    env!("CARGO_PKG_VERSION"),
-    "+",
-    env!("EVOSERVE_ENGINE_DIGEST")
-);
+pub const ENGINE_BUILD: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("HLSE_ENGINE_DIGEST"));
 
 /// The workspace this crate is compiled in, as Cargo locates it: the root the
 /// build's digest covers. Tests that read files another package of the
 /// workspace owns, such as the deployment files under `configs/`, join their
 /// paths to it, and a development build serves it as its sysroot's live source
 /// (`compile::sysroot`); an installed executable never reads it.
-pub const WORKSPACE: &str = env!("EVOSERVE_WORKSPACE");
+pub const WORKSPACE: &str = env!("HLSE_WORKSPACE");

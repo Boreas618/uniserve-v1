@@ -1,16 +1,16 @@
 //! DSpark 3-layer speculative drafter and distributed local-top-1 argmax kernels; the drafter's
 //! Markov chain is the shared `layers::nn::dspark::Markov`'s.
 
-use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Started, Value};
-use evoserve::kernel::{Kernel, call};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Constant, File, Grid, Source, Started, Value};
+use hlse::kernel::{Kernel, call};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 
 use super::kv::page_stride;
 use super::{ATTEND_SM100, Param, device_sms, is_sm100, launch, warps};
 
 const DSPARK_PROPOSE_FILES: &[File] =
-    &[evoserve::kernel_file!("dspark_propose.py", "dspark_propose.py")];
+    &[hlse::kernel_file!("dspark_propose.py", "dspark_propose.py")];
 
 const PREPARE_ENTRIES_TRITON: Source = Source::Triton {
     files: DSPARK_PROPOSE_FILES,
@@ -42,8 +42,8 @@ const I64_ARG: Value = Value::Type {
 /// Blackwell `sm_100a` CUDA C++ DSpark drafter and distributed local-top-1 argmax kernels (`Source::Cuda`).
 const DSPARK_CUDA: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("dspark_cuda.cu", "dspark_cuda.cu"),
-        evoserve::kernel_file!("dspark_cuda_build.py", "dspark_cuda_build.py"),
+        hlse::kernel_file!("dspark_cuda.cu", "dspark_cuda.cu"),
+        hlse::kernel_file!("dspark_cuda_build.py", "dspark_cuda_build.py"),
     ],
     module: "dspark_cuda_build",
 };

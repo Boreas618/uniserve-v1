@@ -7,7 +7,7 @@ publish = false
 description = "A deployment whose trial controller rolls an update back once a quarter of its trial's requests failed, which the end-to-end cases serve."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 trial = { path = "../../../packages/controllers/trial" }
 
 [lints]

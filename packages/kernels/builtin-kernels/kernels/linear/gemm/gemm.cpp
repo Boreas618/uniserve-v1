@@ -1,5 +1,5 @@
 // The `gemm` operator's cuBLASLt kernel: a native module whose entry
-// `evoserve_launch` runs one dense product through cuBLASLt.
+// `hlse_launch` runs one dense product through cuBLASLt.
 //
 // The module is compiled once per set of constants: the element types, the
 // weight order and whether a bias is added are macros the kernel's launch
@@ -59,12 +59,12 @@
 
 // The module's compile-time choices, which the kernel's constants define: the
 // cuBLASLt data types of the input, the weight and the output, the compute type
-// of the accumulation, whether the weight is stored `[k, n]` (`EVOSERVE_KXN` 1)
+// of the accumulation, whether the weight is stored `[k, n]` (`HLSE_KXN` 1)
 // or `[n, k]`, the checkpoint's own layout (0), and whether the epilogue adds a
-// bias (`EVOSERVE_BIAS` 1 or 0).
-#if !defined(EVOSERVE_INPUT_TYPE) || !defined(EVOSERVE_WEIGHT_TYPE) ||       \
-    !defined(EVOSERVE_ACCUMULATE_TYPE) || !defined(EVOSERVE_OUTPUT_TYPE) || \
-    !defined(EVOSERVE_KXN) || !defined(EVOSERVE_BIAS)
+// bias (`HLSE_BIAS` 1 or 0).
+#if !defined(HLSE_INPUT_TYPE) || !defined(HLSE_WEIGHT_TYPE) ||       \
+    !defined(HLSE_ACCUMULATE_TYPE) || !defined(HLSE_OUTPUT_TYPE) || \
+    !defined(HLSE_KXN) || !defined(HLSE_BIAS)
 #error "the kernel's constants define the module's compile-time choices"
 #endif
 
@@ -72,7 +72,7 @@ namespace {
 
 /// Writes this entry's message into the call structure and returns the
 /// failure code the operator reports.
-int fail(EvoserveGemmCall* call, const char* format, ...) {
+int fail(HlseGemmCall* call, const char* format, ...) {
   va_list arguments;
   va_start(arguments, format);
   std::vsnprintf(call->error, sizeof(call->error), format, arguments);
@@ -121,12 +121,12 @@ const char* cublas_status(cublasStatus_t status) {
 /// (`cublasLtMatmulDescInit` leaves nothing to destroy).
 cublasStatus_t describe(cublasLtMatmulDesc_t operation, const void* bias, const void* weight_scale,
                         const void* input_scale, std::string* error) {
-  cublasStatus_t status = cublasLtMatmulDescInit(operation, EVOSERVE_ACCUMULATE_TYPE, CUDA_R_32F);
+  cublasStatus_t status = cublasLtMatmulDescInit(operation, HLSE_ACCUMULATE_TYPE, CUDA_R_32F);
   if (status != CUBLAS_STATUS_SUCCESS) {
     *error = std::string("creating the matmul description: ") + cublas_status(status);
     return status;
   }
-  const cublasOperation_t operation_a = EVOSERVE_KXN ? CUBLAS_OP_N : CUBLAS_OP_T;
+  const cublasOperation_t operation_a = HLSE_KXN ? CUBLAS_OP_N : CUBLAS_OP_T;
   const cublasOperation_t operation_b = CUBLAS_OP_N;
   status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_TRANSA, &operation_a,
                                           sizeof(operation_a));
@@ -138,9 +138,9 @@ cublasStatus_t describe(cublasLtMatmulDesc_t operation, const void* bias, const 
     *error = std::string("describing the transpose: ") + cublas_status(status);
     return status;
   }
-  if (EVOSERVE_BIAS) {
+  if (HLSE_BIAS) {
     const cublasLtEpilogue_t epilogue = CUBLASLT_EPILOGUE_BIAS;
-    const cudaDataType_t bias_type = EVOSERVE_OUTPUT_TYPE;
+    const cudaDataType_t bias_type = HLSE_OUTPUT_TYPE;
     status = cublasLtMatmulDescSetAttribute(operation, CUBLASLT_MATMUL_DESC_EPILOGUE, &epilogue,
                                             sizeof(epilogue));
     if (status == CUBLAS_STATUS_SUCCESS) {
@@ -285,7 +285,7 @@ struct MatmulKeyHash {
 class MatmulCache {
  public:
   /// The matmul for one shape, built when it is first asked for.
-  Matmul* of(const MatmulKey& key, cublasLtHandle_t handle, const EvoserveGemmCall* call,
+  Matmul* of(const MatmulKey& key, cublasLtHandle_t handle, const HlseGemmCall* call,
              cublasLtMatmulDesc_t live_operation, cudaStream_t stream, bool capturing,
              std::string* error) {
     {
@@ -345,24 +345,24 @@ class MatmulCache {
   /// True when `call->out` is disjoint from every read operand and workspace, so
   /// candidate algorithms can safely write into `call->out` (with `beta = 0`)
   /// before the final launch overwrites it.
-  static bool output_disjoint(const EvoserveGemmCall* call) {
+  static bool output_disjoint(const HlseGemmCall* call) {
     if (call == nullptr || call->out == nullptr || call->input == nullptr ||
         call->weight == nullptr) {
       return false;
     }
     const size_t out_bytes = static_cast<size_t>(call->m) *
                              static_cast<size_t>(call->out_row_stride) *
-                             dtype_bytes(EVOSERVE_OUTPUT_TYPE);
+                             dtype_bytes(HLSE_OUTPUT_TYPE);
     const size_t in_bytes = static_cast<size_t>(call->m) *
                             static_cast<size_t>(call->input_row_stride) *
-                            dtype_bytes(EVOSERVE_INPUT_TYPE);
-    const int64_t weight_rows = EVOSERVE_KXN ? call->k : call->n;
+                            dtype_bytes(HLSE_INPUT_TYPE);
+    const int64_t weight_rows = HLSE_KXN ? call->k : call->n;
     const size_t w_bytes = static_cast<size_t>(weight_rows) *
                            static_cast<size_t>(call->weight_row_stride) *
-                           dtype_bytes(EVOSERVE_WEIGHT_TYPE);
+                           dtype_bytes(HLSE_WEIGHT_TYPE);
     const size_t bias_bytes =
-        EVOSERVE_BIAS && call->bias != nullptr
-            ? static_cast<size_t>(call->n) * dtype_bytes(EVOSERVE_OUTPUT_TYPE)
+        HLSE_BIAS && call->bias != nullptr
+            ? static_cast<size_t>(call->n) * dtype_bytes(HLSE_OUTPUT_TYPE)
             : 0;
     const size_t ws_bytes =
         call->workspace != nullptr && call->workspace_bytes > 0
@@ -379,7 +379,7 @@ class MatmulCache {
   /// Times each valid heuristic candidate on `stream` (outside capture) and picks
   /// the lowest heuristic index within `kTieMargin` of the measured minimum.
   static int select_fastest(cublasLtHandle_t handle, const Matmul* matmul,
-                            const EvoserveGemmCall* call,
+                            const HlseGemmCall* call,
                             cublasLtMatmulDesc_t live_operation,
                             const cublasLtMatmulHeuristicResult_t* candidates, int count,
                             cudaStream_t stream) {
@@ -532,10 +532,10 @@ class MatmulCache {
 
   /// Builds one matmul: the four layouts and the chosen heuristic algorithm with
   /// the workspace it asks for.
-  static bool build(const MatmulKey& key, cublasLtHandle_t handle, const EvoserveGemmCall* call,
+  static bool build(const MatmulKey& key, cublasLtHandle_t handle, const HlseGemmCall* call,
                     cublasLtMatmulDesc_t live_operation, cudaStream_t stream,
                     bool capturing, Matmul* matmul, std::string* error) {
-    const bool kxn = EVOSERVE_KXN;
+    const bool kxn = HLSE_KXN;
     // cuBLASLt's view: A is [n, k] (kxn, transposed by the layout) or [k, n]
     // (nxk, transposed by the operation), B is [k, m] and C, D are [n, m].
     const uint64_t a_rows = kxn ? static_cast<uint64_t>(key.n) : static_cast<uint64_t>(key.k);
@@ -547,20 +547,20 @@ class MatmulCache {
       return false;
     }
 
-    status = cublasLtMatrixLayoutCreate(&matmul->a, EVOSERVE_WEIGHT_TYPE, a_rows, a_columns,
+    status = cublasLtMatrixLayoutCreate(&matmul->a, HLSE_WEIGHT_TYPE, a_rows, a_columns,
                                         key.weight_row_stride);
     if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(&matmul->b, EVOSERVE_INPUT_TYPE,
+      status = cublasLtMatrixLayoutCreate(&matmul->b, HLSE_INPUT_TYPE,
                                           static_cast<uint64_t>(key.k),
                                           static_cast<uint64_t>(key.m), key.input_row_stride);
     }
     if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(&matmul->c, EVOSERVE_OUTPUT_TYPE,
+      status = cublasLtMatrixLayoutCreate(&matmul->c, HLSE_OUTPUT_TYPE,
                                           static_cast<uint64_t>(key.n),
                                           static_cast<uint64_t>(key.m), key.out_row_stride);
     }
     if (status == CUBLAS_STATUS_SUCCESS) {
-      status = cublasLtMatrixLayoutCreate(&matmul->d, EVOSERVE_OUTPUT_TYPE,
+      status = cublasLtMatrixLayoutCreate(&matmul->d, HLSE_OUTPUT_TYPE,
                                           static_cast<uint64_t>(key.n),
                                           static_cast<uint64_t>(key.m), key.out_row_stride);
     }
@@ -631,9 +631,9 @@ MatmulCache& matmuls() {
 /// One dense product. Returns 0 when the product ran, 1 with this entry's
 /// message in `call->error` otherwise: a module reports through the call
 /// structure it was given.
-namespace evoserve_gemm {
+namespace hlse_gemm {
 
-int run(EvoserveGemmCall* call, void* stream) {
+int run(HlseGemmCall* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -700,10 +700,10 @@ int run(EvoserveGemmCall* call, void* stream) {
                 static_cast<long long>(call->m), static_cast<long long>(call->n),
                 static_cast<long long>(call->k), static_cast<long long>(call->m),
                 static_cast<long long>(call->k),
-                EVOSERVE_KXN
+                HLSE_KXN
                     ? static_cast<long long>(call->k)
                     : static_cast<long long>(call->n),
-                EVOSERVE_KXN
+                HLSE_KXN
                     ? static_cast<long long>(call->n)
                     : static_cast<long long>(call->k),
                 cublas_status(status));
@@ -711,10 +711,10 @@ int run(EvoserveGemmCall* call, void* stream) {
   return 0;
 }
 
-}  // namespace evoserve_gemm
+}  // namespace hlse_gemm
 
-#ifndef EVOSERVE_GEMM_EMBEDDED
-extern "C" int evoserve_launch(EvoserveGemmCall* call, void* stream) {
-  return evoserve_gemm::run(call, stream);
+#ifndef HLSE_GEMM_EMBEDDED
+extern "C" int hlse_launch(HlseGemmCall* call, void* stream) {
+  return hlse_gemm::run(call, stream);
 }
 #endif

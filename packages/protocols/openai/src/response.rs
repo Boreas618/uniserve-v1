@@ -5,9 +5,9 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use evoserve::handler::{Failure, Output, Stop, Usage, http};
-use evoserve::request::{Action, Generate, Request};
-use evoserve::time::Instant;
+use hlse::handler::{Failure, Output, Stop, Usage, http};
+use hlse::request::{Action, Generate, Request};
+use hlse::time::Instant;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -60,7 +60,7 @@ pub(crate) fn parse_post_json(
 pub(crate) fn accept_http_bytes(
     bytes: &[u8],
     accept: impl FnOnce(&http::Request) -> Result<Request, http::Response>,
-) -> evoserve::Result<Option<(usize, Request)>> {
+) -> hlse::Result<Option<(usize, Request)>> {
     let Some((consumed, http)) = http::parse_request(bytes)? else {
         return Ok(None);
     };
@@ -76,7 +76,7 @@ pub(crate) fn accept_http_bytes(
 pub(crate) fn accept_reply_bytes(
     bytes: &[u8],
     reply: impl FnOnce(&http::Request) -> http::Response,
-) -> evoserve::Result<Option<(usize, Request)>> {
+) -> hlse::Result<Option<(usize, Request)>> {
     let Some((consumed, http)) = http::parse_request(bytes)? else {
         return Ok(None);
     };
@@ -87,17 +87,17 @@ pub(crate) fn accept_reply_bytes(
 }
 
 /// Returns the finished wire response if `request` already carries an immediate [`Action::Reply`].
-pub(crate) fn immediate_reply(request: &Request) -> Option<evoserve::handler::Response> {
+pub(crate) fn immediate_reply(request: &Request) -> Option<hlse::handler::Response> {
     match request.action() {
-        Some(Action::Reply(bytes)) => Some(evoserve::handler::Response::finished(bytes.clone())),
+        Some(Action::Reply(bytes)) => Some(hlse::handler::Response::finished(bytes.clone())),
         _ => None,
     }
 }
 
 /// Finishes a stateless [`Request::reply`] request, returning an empty finished response if no
 /// reply payload was stored.
-pub(crate) fn reply_only(request: &Request) -> evoserve::handler::Response {
-    immediate_reply(request).unwrap_or_else(|| evoserve::handler::Response::finished(Vec::new()))
+pub(crate) fn reply_only(request: &Request) -> hlse::handler::Response {
+    immediate_reply(request).unwrap_or_else(|| hlse::handler::Response::finished(Vec::new()))
 }
 
 /// Wraps `generate` with its serialized response `fields`, marking the request streamed whenever
@@ -199,12 +199,12 @@ pub(crate) fn wire(
     request: &Request,
     outputs: &[Output],
     response: &http::Response,
-) -> evoserve::handler::Response {
+) -> hlse::handler::Response {
     if !request.is_streamed() {
-        return evoserve::handler::Response::finished(response.to_http1_bytes());
+        return hlse::handler::Response::finished(response.to_http1_bytes());
     }
     if outputs.is_empty() {
-        return evoserve::handler::Response::more(response.to_http1_stream_head());
+        return hlse::handler::Response::more(response.to_http1_stream_head());
     }
     let mut bytes = http::encode_chunk(response.bytes());
     let finished = outputs
@@ -212,23 +212,23 @@ pub(crate) fn wire(
         .any(|output| matches!(output, Output::Done(_) | Output::Failed(_)));
     if finished {
         bytes.extend_from_slice(http::FINAL_CHUNK);
-        return evoserve::handler::Response::finished(bytes);
+        return hlse::handler::Response::finished(bytes);
     }
-    evoserve::handler::Response::more(bytes)
+    hlse::handler::Response::more(bytes)
 }
 
 /// The response that fails its request with `failed` and ends it: for a stream whose head went
 /// out (`sse`), an error event, `[DONE]` and the terminal chunk; otherwise the error document.
-pub(crate) fn failed(failed: &Failure, sse: bool) -> evoserve::handler::Response {
+pub(crate) fn failed(failed: &Failure, sse: bool) -> hlse::handler::Response {
     if !sse {
-        return evoserve::handler::Response::finished(failure(failed).to_http1_bytes());
+        return hlse::handler::Response::finished(failure(failed).to_http1_bytes());
     }
     let mut body = Vec::new();
     event(&mut body, &document(failed));
     body.extend_from_slice(DONE);
     let mut bytes = http::encode_chunk(&body);
     bytes.extend_from_slice(http::FINAL_CHUNK);
-    evoserve::handler::Response::finished(bytes)
+    hlse::handler::Response::finished(bytes)
 }
 
 /// The response fields of type `T` that `accept` stored with `request` as its extra field
@@ -283,7 +283,7 @@ pub(crate) fn kept<T: DeserializeOwned + Default>(request: &Request) -> Result<T
     if request.state().is_empty() {
         return Ok(T::default());
     }
-    evoserve::abi::decode(request.state()).map_err(|error| {
+    hlse::abi::decode(request.state()).map_err(|error| {
         refusal(
             500,
             "server_error",
@@ -296,11 +296,11 @@ pub(crate) fn kept<T: DeserializeOwned + Default>(request: &Request) -> Result<T
 /// for the next step; a state that does not encode fails the request instead (`sse` as for
 /// [`failed`]).
 pub(crate) fn continuing<T: Serialize>(
-    response: evoserve::handler::Response,
+    response: hlse::handler::Response,
     state: &T,
     sse: bool,
-) -> evoserve::handler::Response {
-    match evoserve::abi::encode(state) {
+) -> hlse::handler::Response {
+    match hlse::abi::encode(state) {
         Ok(state) => response.keeping(state),
         Err(error) => failed(
             &refusal(

@@ -1,4 +1,4 @@
-//! A package's options (`[package.metadata.evoserve]`) as a [`Config`]: parsing them, the option
+//! A package's options (`[package.metadata.hlse]`) as a [`Config`]: parsing them, the option
 //! paths they state, and printing a configuration back as that table.
 //!
 //! The table is deserialized once, so every option is checked by its own type and an error names
@@ -220,7 +220,7 @@ mod tests {
         );
 
         let mut next = config.clone();
-        next.compile_config.writable_root = Some("/srv/evoserve/modules".into());
+        next.compile_config.writable_root = Some("/srv/hlse/modules".into());
         let changes = proto::reload::changes(Some(&config), &next);
         assert_eq!(
             changes,

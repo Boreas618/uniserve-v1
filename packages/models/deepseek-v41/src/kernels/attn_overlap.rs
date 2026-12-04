@@ -8,14 +8,14 @@
 //!   [`start_select_candidate_blocks_blkmax`]: non-TMEM 512-thread radix top-k selectors started
 //!   beside the forward's `Attention::wq_b` and `lamport_all_gather_i32`.
 //!
-//! A started operation (`evoserve::compute::start`) runs on the forward's branch stream after
+//! A started operation (`hlse::compute::start`) runs on the forward's branch stream after
 //! everything the forward issued so far; the returned [`Started`] holds the tensors it reads and
 //! writes until the caller waits for it (`Started::wait`) before reading its output.
 
-use evoserve::compute::{self, Arg, Grid, Source, Started};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::Tensor;
-use evoserve::{Result, register};
+use hlse::compute::{self, Arg, Grid, Source, Started};
+use hlse::kernel::Kernel;
+use hlse::tensor::Tensor;
+use hlse::{Result, register};
 
 use super::kv::{Place, SourceRows, page_stride};
 use super::rope::Rotation;
@@ -23,14 +23,14 @@ use super::rope::Rotation;
 /// Self-authored Blackwell `sm_100a` native non-TMEM attention overlap library.
 const ATTN_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("attn_overlap_sm100_build.py", "attn_overlap_sm100_build.py"),
-        evoserve::kernel_file!("attn_overlap_sm100.cu", "attn_overlap_sm100.cu"),
-        evoserve::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
+        hlse::kernel_file!("attn_overlap_sm100_build.py", "attn_overlap_sm100_build.py"),
+        hlse::kernel_file!("attn_overlap_sm100.cu", "attn_overlap_sm100.cu"),
+        hlse::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "attn_overlap_sm100_build",
 };
 
-/// The module's call (`evoserve_attn_overlap_call`): 11 read pointers, 1 written pointer, 9
+/// The module's call (`hlse_attn_overlap_call`): 11 read pointers, 1 written pointer, 9
 /// integers, 4 floats and the op.
 type Call<'a> = [Arg<'a>; 26];
 

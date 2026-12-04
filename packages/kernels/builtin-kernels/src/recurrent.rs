@@ -13,11 +13,11 @@
 //! zero state, any other from its page's. The programs read every page column as `int64`, a
 //! negative offset ([`context::NO_PAGE`]) naming no page.
 
-use evoserve::compute::{self, Arg, File, Grid, Source, Value};
-use evoserve::context::{self, Field};
-use evoserve::kernel::{Kernel, call};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, File, Grid, Source, Value};
+use hlse::context::{self, Field};
+use hlse::kernel::{Kernel, call};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 use layers::ops::{
     CausalConv1d, CausalConv1dArgs, GatedDelta, GatedDeltaArgs, GatedDeltaRule, GatedDeltaRuleArgs,
     GatedRmsNorm, GatedRmsNormArgs, MATRICES, WINDOW, axes::VALUE_KEY,
@@ -49,7 +49,7 @@ const MAX_CLUSTER: usize = 8;
 /// 512 MiB at the bound).
 const CHUNK_STATE_SLOTS: usize = 16_384;
 
-const RULE_FILES: &[File] = &[evoserve::kernel_file!(
+const RULE_FILES: &[File] = &[hlse::kernel_file!(
     "gated_delta_rule.py",
     "recurrent/gated_delta_rule.py"
 )];
@@ -65,14 +65,14 @@ const fn rule_program(kernel: &'static str) -> Source {
 /// The recurrent rule on sm_100a: one CTA a tile of value columns of one head of one request.
 const RULE_CUDA: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "recurrent/gdn_cuda_build.py"),
-        evoserve::kernel_file!("gdn_cuda.cu", "recurrent/gdn_cuda.cu"),
+        hlse::kernel_file!("build.py", "recurrent/gdn_cuda_build.py"),
+        hlse::kernel_file!("gdn_cuda.cu", "recurrent/gdn_cuda.cu"),
     ],
     module: "build",
 };
 
 const CONV_PROGRAM: Source = Source::Triton {
-    files: &[evoserve::kernel_file!(
+    files: &[hlse::kernel_file!(
         "causal_conv1d.py",
         "recurrent/causal_conv1d.py"
     )],
@@ -83,8 +83,8 @@ const CONV_PROGRAM: Source = Source::Triton {
 /// The convolution on sm_100a: a register ring over the history, and a token-parallel prefill.
 const CONV_CUDA: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "recurrent/causal_conv1d_build.py"),
-        evoserve::kernel_file!("causal_conv1d_cuda.cu", "recurrent/causal_conv1d_cuda.cu"),
+        hlse::kernel_file!("build.py", "recurrent/causal_conv1d_build.py"),
+        hlse::kernel_file!("causal_conv1d_cuda.cu", "recurrent/causal_conv1d_cuda.cu"),
     ],
     module: "build",
 };

@@ -12,12 +12,12 @@
 // coherent post-`ACQBULK` loads on all upstream buffers, `tcgen05.dealloc`
 // strictly before `griddepcontrol.launch_dependents`, and zero local spills).
 
-#if defined(EVOSERVE_NATIVE_EXPERT_UP) || defined(EVOSERVE_NATIVE_EXPERT_DN) || \
-    defined(EVOSERVE_NATIVE_SHARED_UP) || defined(EVOSERVE_NATIVE_SHARED_DN)
-#define EVOSERVE_MOE_NATIVE 1
+#if defined(HLSE_NATIVE_EXPERT_UP) || defined(HLSE_NATIVE_EXPERT_DN) || \
+    defined(HLSE_NATIVE_SHARED_UP) || defined(HLSE_NATIVE_SHARED_DN)
+#define HLSE_MOE_NATIVE 1
 #endif
 
-#ifdef EVOSERVE_MOE_NATIVE
+#ifdef HLSE_MOE_NATIVE
 #include <cuda.h>
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -35,11 +35,11 @@
 #include <cmath>
 #include <cstdint>
 #endif
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
-#ifdef EVOSERVE_MOE_NATIVE
+#ifdef HLSE_MOE_NATIVE
 
 static constexpr int kMaxDevices = 16;
 static constexpr int kNumKernelSlots = 24;
@@ -147,7 +147,7 @@ bool encode_tmap_u8_2d(
              CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 
-#if defined(EVOSERVE_NATIVE_EXPERT_UP) || defined(EVOSERVE_NATIVE_EXPERT_DN)
+#if defined(HLSE_NATIVE_EXPERT_UP) || defined(HLSE_NATIVE_EXPERT_DN)
 bool encode_tmap_u4_2d(
     CUtensorMap* map,
     const void* base,
@@ -177,7 +177,7 @@ bool encode_tmap_u4_2d(
 }
 #endif
 
-#if defined(EVOSERVE_NATIVE_EXPERT_UP) || defined(EVOSERVE_NATIVE_SHARED_UP)
+#if defined(HLSE_NATIVE_EXPERT_UP) || defined(HLSE_NATIVE_SHARED_UP)
 float bits_to_f32(int64_t bits) {
   const uint32_t u = static_cast<uint32_t>(bits);
   float f = 0.0f;
@@ -388,7 +388,7 @@ __device__ __forceinline__ void tcgen05_commit(uint32_t mbar_smem) {
 }
 #endif  // __CUDA_ARCH_FEAT_SM100_ALL
 
-#if defined(EVOSERVE_NATIVE_EXPERT_UP) || defined(EVOSERVE_NATIVE_SHARED_UP)
+#if defined(HLSE_NATIVE_EXPERT_UP) || defined(HLSE_NATIVE_SHARED_UP)
 [[maybe_unused]] __device__ __forceinline__ float silu_fast(float g) {
   float t = (-g) * __uint_as_float(0x3FB8AA3Bu);
   float e, s;
@@ -404,14 +404,14 @@ __device__ __forceinline__ void tcgen05_commit(uint32_t mbar_smem) {
 }
 #endif
 
-#ifdef EVOSERVE_NATIVE_EXPERT_UP
+#ifdef HLSE_NATIVE_EXPERT_UP
 // Exact UE8M0 scale byte `pow2_ceil_exp(1e-4f * (1.0f / 448.0f))` produced for all-zero padding
 // rows (bits 0x346facad -> exponent 104 + 1 = 105).
 [[maybe_unused]] static constexpr uint8_t ZERO_ROW_SCALE = 105u;
 #endif
 
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL) && \
-    (defined(EVOSERVE_NATIVE_EXPERT_UP) || defined(EVOSERVE_NATIVE_EXPERT_DN))
+    (defined(HLSE_NATIVE_EXPERT_UP) || defined(HLSE_NATIVE_EXPERT_DN))
 
 // Binary search the count of live tiles in `blocks_ptr[0..num_tiles)`, where `align_sm100`
 // guarantees `blocks_ptr[0..live) >= 0` and `blocks_ptr[live..num_tiles) == -1`.
@@ -429,7 +429,7 @@ __device__ __forceinline__ int find_live_blocks(const int32_t* blocks_ptr, int n
   return lo;
 }
 
-#ifdef EVOSERVE_NATIVE_EXPERT_UP
+#ifdef HLSE_NATIVE_EXPERT_UP
 // O(1) closed-form bijection assigning `live_blocks * full_n` full 128-col tiles round-robin and
 // water-filling `live_blocks` half 64-col tiles onto trailing CTAs (up to 2 half tiles = 1 full
 // tile equivalent per trailing CTA) before distributing any remainder round-robin. Eliminates
@@ -489,9 +489,9 @@ struct UpSchedule {
     }
   }
 };
-#endif  // EVOSERVE_NATIVE_EXPERT_UP
+#endif  // HLSE_NATIVE_EXPERT_UP
 
-#ifdef EVOSERVE_NATIVE_EXPERT_DN
+#ifdef HLSE_NATIVE_EXPERT_DN
 // Choose `G` consecutive `grp_n` tiles per CTA strip for SMEM+TMEM-resident activation reuse in
 // `expert_dn_sm100` by minimizing `ceil(strips / grid_size) * (G * 100 + alpha_pct)` over divisors
 // of `n_groups` in `{1, 2, 4, 5, 10}` (balancing activation reuse against wave quantization tail).
@@ -577,12 +577,12 @@ __device__ __forceinline__ void load_row_18b_coh(
     s4 = (a4 >> 16) | 0x7F7F0000u;
   }
 }
-#endif  // EVOSERVE_NATIVE_EXPERT_DN
+#endif  // HLSE_NATIVE_EXPERT_DN
 
-#endif  // EVOSERVE_NATIVE_EXPERT_UP || EVOSERVE_NATIVE_EXPERT_DN
-#endif  // EVOSERVE_MOE_NATIVE
+#endif  // HLSE_NATIVE_EXPERT_UP || HLSE_NATIVE_EXPERT_DN
+#endif  // HLSE_MOE_NATIVE
 
-#ifdef EVOSERVE_KERNEL_ALIGN
+#ifdef HLSE_KERNEL_ALIGN
 // `routes_ptr` holds the step's routing results and is read after `griddepcontrol.wait`; it is
 // not `__restrict__` so `nvcc` emits ordinary coherent loads for it, never a read-only `.nc`
 // load that may be served from a stale L1 line or hoisted above the wait.
@@ -704,14 +704,14 @@ __device__ __forceinline__ void align_body(
     }
   }
 }
-#endif  // EVOSERVE_KERNEL_ALIGN
+#endif  // HLSE_KERNEL_ALIGN
 
 }  // namespace
 
 // ============================================================================
 // 1. Standalone warp-parallel 256-thread `align_sm100` (PDL cubin)
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_ALIGN
+#ifdef HLSE_KERNEL_ALIGN
 extern "C" __global__ void __launch_bounds__(256) align_sm100(
     const int32_t* routes_ptr,
     int32_t* __restrict__ out_ptr,
@@ -723,7 +723,7 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   __shared__ __align__(128) uint8_t s_scratch[7168];
-  align_body<EVOSERVE_TOP, EVOSERVE_BLOCK_M>(
+  align_body<HLSE_TOP, HLSE_BLOCK_M>(
       s_scratch, routes_ptr, out_ptr, routes, capacity, block_count, first, held);
   // Every slot and tile map is committed, so the expert grids may begin.
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
@@ -734,15 +734,15 @@ extern "C" __global__ void __launch_bounds__(256) align_sm100(
 // 2 & 3. Native `ExpertUp` (`gather_a`, `expert_up`, `expert_up_direct[_sk]`,
 //        `expert_up_sk_reduce`, host-encoded `__grid_constant__ CUtensorMap`)
 // ============================================================================
-#ifdef EVOSERVE_NATIVE_EXPERT_UP
+#ifdef HLSE_NATIVE_EXPERT_UP
 
 // The layout of the weight scales the launch reads (`moe_sm100_build.py`, `packed_scales`):
 // `0` the checkpoint's rows, `1` the model's 512-byte `tcgen05.cp` slabs.
-#ifndef EVOSERVE_UP_PACKED_SCALES
-#define EVOSERVE_UP_PACKED_SCALES 0
+#ifndef HLSE_UP_PACKED_SCALES
+#define HLSE_UP_PACKED_SCALES 0
 #endif
 
-typedef struct evoserve_expert_up_call {
+typedef struct hlse_expert_up_call {
   const void* codes_ptr;
   const void* scales_ptr;
   const void* aligned_ptr;
@@ -764,12 +764,12 @@ typedef struct evoserve_expert_up_call {
   int64_t grid_blocks;
   int64_t mode;
   char error[512];
-} evoserve_expert_up_call;
+} hlse_expert_up_call;
 
-static_assert(sizeof(evoserve_expert_up_call) == 672,
-              "evoserve_expert_up_call size must match moe_sm100_build.py");
-static_assert(offsetof(evoserve_expert_up_call, error) == 160,
-              "evoserve_expert_up_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_expert_up_call) == 672,
+              "hlse_expert_up_call size must match moe_sm100_build.py");
+static_assert(offsetof(hlse_expert_up_call, error) == 160,
+              "hlse_expert_up_call::error offset must match metadata.json");
 
 namespace {
 
@@ -862,9 +862,9 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_up_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(ws_ptr);
-  EVOSERVE_PDL_CONSTANT(inter);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(ws_ptr);
+  HLSE_PDL_CONSTANT(inter);
+  HLSE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -1550,9 +1550,9 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_up_direct_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(ws_ptr);
-  EVOSERVE_PDL_CONSTANT(inter);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(ws_ptr);
+  HLSE_PDL_CONSTANT(inter);
+  HLSE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -2415,7 +2415,7 @@ __global__ void __launch_bounds__(256) expert_up_sk_reduce_kernel(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-int32_t fail_up(evoserve_expert_up_call* call, const char* msg) {
+int32_t fail_up(hlse_expert_up_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
 }
@@ -2434,7 +2434,7 @@ template <int STAGES, int MIN_CTAS, int SPLIT_K, bool PACKED>
 cudaError_t launch_direct_sk_pair(
     DeviceState& state,
     int kid,
-    const evoserve_expert_up_call* call,
+    const hlse_expert_up_call* call,
     const CUtensorMap& w128_tmap,
     const CUtensorMap& w64_tmap,
     const uint8_t* ws_ptr,
@@ -2443,7 +2443,7 @@ cudaError_t launch_direct_sk_pair(
     float limit,
     cudaStream_t stream) {
   constexpr size_t kSmem = expert_up_smem_bytes<STAGES, 16>();
-  auto k_gemm = expert_up_direct_kernel<EVOSERVE_TOP, 16, STAGES, MIN_CTAS, SPLIT_K, PACKED>;
+  auto k_gemm = expert_up_direct_kernel<HLSE_TOP, 16, STAGES, MIN_CTAS, SPLIT_K, PACKED>;
   const cudaError_t attr_err = ensure_smem(state, kid, k_gemm, kSmem);
   if (attr_err != cudaSuccess) {
     return attr_err;
@@ -2474,7 +2474,7 @@ cudaError_t launch_direct_sk_pair(
     return err;
   }
   return launch_pdl(
-      expert_up_sk_reduce_kernel<EVOSERVE_TOP, 16, SPLIT_K>,
+      expert_up_sk_reduce_kernel<HLSE_TOP, 16, SPLIT_K>,
       dim3(red_grid, 1, 1),
       256,
       0,
@@ -2494,7 +2494,7 @@ template <int BLOCK_M, int STAGES, int MIN_CTAS, bool PACKED>
 cudaError_t launch_gather_up_pair(
     DeviceState& state,
     int kid,
-    const evoserve_expert_up_call* call,
+    const hlse_expert_up_call* call,
     const CUtensorMap& w128_tmap,
     const CUtensorMap& w64_tmap,
     const CUtensorMap& a_tmap,
@@ -2503,7 +2503,7 @@ cudaError_t launch_gather_up_pair(
     float limit,
     cudaStream_t stream) {
   const cudaError_t err = launch_pdl(
-      gather_a_kernel<EVOSERVE_TOP, BLOCK_M>,
+      gather_a_kernel<HLSE_TOP, BLOCK_M>,
       dim3(static_cast<unsigned>(call->num_tiles), 1, 1),
       256,
       0,
@@ -2520,7 +2520,7 @@ cudaError_t launch_gather_up_pair(
     return err;
   }
   constexpr size_t kSmem = expert_up_smem_bytes<STAGES, BLOCK_M>();
-  auto k_up = expert_up_kernel<EVOSERVE_TOP, BLOCK_M, STAGES, MIN_CTAS, PACKED>;
+  auto k_up = expert_up_kernel<HLSE_TOP, BLOCK_M, STAGES, MIN_CTAS, PACKED>;
   const cudaError_t attr_err = ensure_smem(state, kid, k_up, kSmem);
   if (attr_err != cudaSuccess) {
     return attr_err;
@@ -3100,7 +3100,7 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_up_n64_dyn_kernel(
 cudaError_t launch_n64_direct(
     DeviceState& state,
     int kid,
-    const evoserve_expert_up_call* call,
+    const hlse_expert_up_call* call,
     const CUtensorMap& w64_tmap_256,
     const uint8_t* ws64_ptr,
     unsigned grid,
@@ -3108,7 +3108,7 @@ cudaError_t launch_n64_direct(
     cudaStream_t stream) {
   if (call->scratch1_ptr != nullptr) {
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, 1, true>();
-    auto k_n64 = expert_up_n64_dyn_kernel<EVOSERVE_TOP, 3, 2, 3, 1, true>;
+    auto k_n64 = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, 1, true>;
     const cudaError_t err = ensure_smem(state, kid + 4, k_n64, kSmem, /*max_shared=*/true);
     if (err != cudaSuccess) {
       return err;
@@ -3137,7 +3137,7 @@ cudaError_t launch_n64_direct(
         call->num_tiles);
   }
   constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, 1, false>();
-  auto k_n64 = expert_up_n64_dyn_kernel<EVOSERVE_TOP, 3, 2, 3, 1, false>;
+  auto k_n64 = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, 1, false>;
   const cudaError_t err = ensure_smem(state, kid, k_n64, kSmem, /*max_shared=*/true);
   if (err != cudaSuccess) {
     return err;
@@ -3170,7 +3170,7 @@ template <int SPLIT_K>
 cudaError_t launch_n64_sk_pair(
     DeviceState& state,
     int kid,
-    const evoserve_expert_up_call* call,
+    const hlse_expert_up_call* call,
     const CUtensorMap& w64_tmap_256,
     const uint8_t* ws64_ptr,
     unsigned gemm_grid,
@@ -3180,7 +3180,7 @@ cudaError_t launch_n64_sk_pair(
   cudaError_t err = cudaSuccess;
   if (call->scratch1_ptr != nullptr) {
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, SPLIT_K, true>();
-    auto k_sk = expert_up_n64_dyn_kernel<EVOSERVE_TOP, 3, 2, 3, SPLIT_K, true>;
+    auto k_sk = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, SPLIT_K, true>;
     err = ensure_smem(state, kid + 4, k_sk, kSmem, /*max_shared=*/true);
     if (err != cudaSuccess) {
       return err;
@@ -3209,7 +3209,7 @@ cudaError_t launch_n64_sk_pair(
         call->num_tiles);
   } else {
     constexpr size_t kSmem = expert_up_n64_smem_bytes<3, 2, SPLIT_K, false>();
-    auto k_sk = expert_up_n64_dyn_kernel<EVOSERVE_TOP, 3, 2, 3, SPLIT_K, false>;
+    auto k_sk = expert_up_n64_dyn_kernel<HLSE_TOP, 3, 2, 3, SPLIT_K, false>;
     err = ensure_smem(state, kid, k_sk, kSmem, /*max_shared=*/true);
     if (err != cudaSuccess) {
       return err;
@@ -3240,7 +3240,7 @@ cudaError_t launch_n64_sk_pair(
   if (err != cudaSuccess) {
     return err;
   }
-  auto k_red = expert_up_sk_reduce_kernel<EVOSERVE_TOP, 16, SPLIT_K>;
+  auto k_red = expert_up_sk_reduce_kernel<HLSE_TOP, 16, SPLIT_K>;
   return launch_pdl(
       k_red,
       dim3(red_grid, 1, 1),
@@ -3260,7 +3260,7 @@ cudaError_t launch_n64_sk_pair(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_expert_up_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -3319,7 +3319,7 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
   }
 
   // The UE8M0 up/gate scales, in the layout this module is built for
-  // (`EVOSERVE_UP_PACKED_SCALES`): the checkpoint's rows `[held, 2*inter, depth/32]`, which each
+  // (`HLSE_UP_PACKED_SCALES`): the checkpoint's rows `[held, 2*inter, depth/32]`, which each
   // CTA gathers per row, or the 512-byte slabs `[held, inter/64, depth/128, 512]` the model's
   // load arranged (`moe::up_gate_scales`: per 64 output columns, those gate rows then the
   // matching up rows), which one thread copies per k-slab with a 1D TMA. The packed decode
@@ -3327,7 +3327,7 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
   // packed kernels hold fewer stage arrivals and run 3 CTAs/SM over the whole grid (the gather
   // kernel at `block_m == 16`; `block_m == 32` runs 1 CTA/SM); the raw ones, which spend
   // registers on the gathers, are capped at 2 CTAs/SM.
-  constexpr bool packed = EVOSERVE_UP_PACKED_SCALES != 0;
+  constexpr bool packed = HLSE_UP_PACKED_SCALES != 0;
   const uint8_t* ws_ptr = static_cast<const uint8_t*>(call->ws_raw_ptr);
   const int sms = up_device_sms(device);
   if (sms <= 0) {
@@ -3404,7 +3404,7 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
     constexpr int kStages = 3;
     constexpr int kMinCtas = 2;
     constexpr size_t kSmem = expert_up_smem_bytes<kStages, 16>();
-    auto k_dir = expert_up_direct_kernel<EVOSERVE_TOP, 16, kStages, kMinCtas, 1, false>;
+    auto k_dir = expert_up_direct_kernel<HLSE_TOP, 16, kStages, kMinCtas, 1, false>;
     err = ensure_smem(state, 0, k_dir, kSmem);
     if (err == cudaSuccess) {
       err = launch_pdl(
@@ -3504,7 +3504,7 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
   }
   return 0;
 }
-#endif  // EVOSERVE_NATIVE_EXPERT_UP
+#endif  // HLSE_NATIVE_EXPERT_UP
 
 // ============================================================================
 // 4. Native 6-warp ALL-TMA persistent `tcgen05` Expert Down (raw WS):
@@ -3519,9 +3519,9 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
 //    CUtensorMap`s (`w_tmap` + `w_tail_tmap` + `a_tmap`), zero `tmap_ws`,
 //    zero dynamic `LDG.E.CONSTANT`, `dealloc < preexit`, zero stack/spills!
 // ============================================================================
-#ifdef EVOSERVE_NATIVE_EXPERT_DN
+#ifdef HLSE_NATIVE_EXPERT_DN
 
-typedef struct evoserve_expert_dn_call {
+typedef struct hlse_expert_dn_call {
   const void* h_codes_ptr;
   const void* h_scales_ptr;
   const void* aligned_ptr;
@@ -3540,12 +3540,12 @@ typedef struct evoserve_expert_dn_call {
   int64_t tokens;
   int64_t mode;
   char error[512];
-} evoserve_expert_dn_call;
+} hlse_expert_dn_call;
 
-static_assert(sizeof(evoserve_expert_dn_call) == 648,
-              "evoserve_expert_dn_call size must match moe_sm100_build.py");
-static_assert(offsetof(evoserve_expert_dn_call, error) == 136,
-              "evoserve_expert_dn_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_expert_dn_call) == 648,
+              "hlse_expert_dn_call size must match moe_sm100_build.py");
+static_assert(offsetof(hlse_expert_dn_call, error) == 136,
+              "hlse_expert_dn_call::error offset must match metadata.json");
 
 namespace {
 
@@ -3633,10 +3633,10 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(w_ptr);
-  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_ptr);
+  HLSE_PDL_CONSTANT(ws_raw_ptr);
+  HLSE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(depth);
   static constexpr int HALVES = BLOCK_M / 16;
 
   static constexpr uint32_t N_BITS = (BLOCK_M == 32) ? 0x00080000u : 0x00040000u;
@@ -4139,9 +4139,9 @@ __global__ void __launch_bounds__(192, MIN_CTAS) expert_dn_accum_v3_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
-  EVOSERVE_PDL_CONSTANT(w_ptr);
-  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(w_ptr);
+  HLSE_PDL_CONSTANT(ws_raw_ptr);
+  HLSE_PDL_CONSTANT(width);
   static constexpr int BLOCK_M = 16;
   static constexpr int K_SLABS = 5;
   static constexpr uint32_t TMEM_COLS = 128u;
@@ -4560,7 +4560,7 @@ __global__ void __launch_bounds__(256) cast_f32_to_bf16_kernel(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-int32_t fail_dn(evoserve_expert_dn_call* call, const char* msg) {
+int32_t fail_dn(hlse_expert_dn_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
 }
@@ -4585,7 +4585,7 @@ template <int BLOCK_M, int STAGES, int MIN_CTAS>
 cudaError_t launch_dn_variant(
     DeviceState& state,
     int kid,
-    const evoserve_expert_dn_call* call,
+    const hlse_expert_dn_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& w_tail_tmap,
     const CUtensorMap& a_tmap,
@@ -4622,7 +4622,7 @@ cudaError_t launch_dn_accum_v3(
     DeviceState& state,
     int sms,
     int kid,
-    const evoserve_expert_dn_call* call,
+    const hlse_expert_dn_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap& w_tail_tmap,
     const CUtensorMap& a_tmap,
@@ -4672,7 +4672,7 @@ cudaError_t launch_dn_accum_v3(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_expert_dn_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_expert_dn_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -4784,7 +4784,7 @@ extern "C" int32_t evoserve_launch(evoserve_expert_dn_call* call, void* raw_stre
   }
   return 0;
 }
-#endif  // EVOSERVE_NATIVE_EXPERT_DN
+#endif  // HLSE_NATIVE_EXPERT_DN
 
 // ============================================================================
 // 5. Native Fused MXFP8 Shared Expert Up + Bounded SwiGLU + Per-32 E4M3 Quant
@@ -4793,9 +4793,9 @@ extern "C" int32_t evoserve_launch(evoserve_expert_dn_call* call, void* raw_stre
 //      weight prefetch before `ACQBULK`, L2 weight retention across `tiles_m > 1`,
 //      coherent post-`ACQBULK` dynamic loads, and fused split-K + reduce launch.
 // ============================================================================
-#ifdef EVOSERVE_NATIVE_SHARED_UP
+#ifdef HLSE_NATIVE_SHARED_UP
 
-typedef struct evoserve_shared_up_call {
+typedef struct hlse_shared_up_call {
   const void* a_ptr;
   const void* a_sc_ptr;
   const void* w_ptr;
@@ -4812,12 +4812,12 @@ typedef struct evoserve_shared_up_call {
   int64_t bm;
   int64_t grid_blocks;
   char error[512];
-} evoserve_shared_up_call;
+} hlse_shared_up_call;
 
-static_assert(sizeof(evoserve_shared_up_call) == 632,
-              "evoserve_shared_up_call size must match moe_sm100_build.py");
-static_assert(offsetof(evoserve_shared_up_call, error) == 120,
-              "evoserve_shared_up_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_shared_up_call) == 632,
+              "hlse_shared_up_call size must match moe_sm100_build.py");
+static_assert(offsetof(hlse_shared_up_call, error) == 120,
+              "hlse_shared_up_call::error offset must match metadata.json");
 
 namespace {
 
@@ -5159,10 +5159,10 @@ __global__ void __launch_bounds__(192, 3) shared_up_small_kernel(
     int64_t chunk_k) {
   // The weights' scales are a model parameter, which no kernel of a step writes, read through
   // the read-only path; the extents that address them are the module's shape.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(inter);
-  EVOSERVE_PDL_CONSTANT(depth);
-  EVOSERVE_PDL_CONSTANT(chunk_k);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(inter);
+  HLSE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(chunk_k);
   shared_up_impl<BM, STAGES, SPLIT_K>(
       &w_tmap,
       nullptr,
@@ -5197,10 +5197,10 @@ __global__ void __launch_bounds__(192, 3) shared_up_tma_kernel(
     int64_t chunk_k) {
   // The weights' scales are a model parameter, which no kernel of a step writes, read through
   // the read-only path; the extents that address them are the module's shape.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(inter);
-  EVOSERVE_PDL_CONSTANT(depth);
-  EVOSERVE_PDL_CONSTANT(chunk_k);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(inter);
+  HLSE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(chunk_k);
   shared_up_impl<BM, STAGES, SPLIT_K>(
       &w_tmap,
       &a_tmap,
@@ -5270,7 +5270,7 @@ __global__ void __launch_bounds__(256) shared_swiglu_quant_reduce_kernel(
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
-int32_t fail_sh_up(evoserve_shared_up_call* call, const char* msg) {
+int32_t fail_sh_up(hlse_shared_up_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
 }
@@ -5279,7 +5279,7 @@ template <int BM, bool SPLIT_K>
 cudaError_t launch_shared_up_variant(
     DeviceState& state,
     int kid,
-    const evoserve_shared_up_call* call,
+    const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap* a_tmap,
     float limit,
@@ -5345,7 +5345,7 @@ template <bool SPLIT_K>
 cudaError_t dispatch_shared_up_bm(
     DeviceState& state,
     int base_kid,
-    const evoserve_shared_up_call* call,
+    const hlse_shared_up_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap* a_tmap,
     float limit,
@@ -5370,7 +5370,7 @@ cudaError_t dispatch_shared_up_bm(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_shared_up_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -5457,7 +5457,7 @@ extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stre
   }
   return 0;
 }
-#endif  // EVOSERVE_NATIVE_SHARED_UP
+#endif  // HLSE_NATIVE_SHARED_UP
 
 // ============================================================================
 // 6. Native Double-Buffered TMEM Fused `shared_down_combine`
@@ -5467,9 +5467,9 @@ extern "C" int32_t evoserve_launch(evoserve_shared_up_call* call, void* raw_stre
 //    before `ACQBULK`, L2 weight retention across `tiles_m > 1`, coherent
 //    post-`ACQBULK` dynamic loads, and `dealloc < preexit`.
 // ============================================================================
-#ifdef EVOSERVE_NATIVE_SHARED_DN
+#ifdef HLSE_NATIVE_SHARED_DN
 
-typedef struct evoserve_shared_dn_call {
+typedef struct hlse_shared_dn_call {
   const void* a_ptr;
   const void* a_sc_ptr;
   const void* w_ptr;
@@ -5482,12 +5482,12 @@ typedef struct evoserve_shared_dn_call {
   int64_t bm;
   int64_t grid_blocks;
   char error[512];
-} evoserve_shared_dn_call;
+} hlse_shared_dn_call;
 
-static_assert(sizeof(evoserve_shared_dn_call) == 600,
-              "evoserve_shared_dn_call size must match moe_sm100_build.py");
-static_assert(offsetof(evoserve_shared_dn_call, error) == 88,
-              "evoserve_shared_dn_call::error offset must match metadata.json");
+static_assert(sizeof(hlse_shared_dn_call) == 600,
+              "hlse_shared_dn_call size must match moe_sm100_build.py");
+static_assert(offsetof(hlse_shared_dn_call, error) == 88,
+              "hlse_shared_dn_call::error offset must match metadata.json");
 
 namespace {
 
@@ -5832,9 +5832,9 @@ __global__ void __launch_bounds__(192, 3) shared_dn_small_kernel(
     int64_t rows,
     int64_t width,
     int64_t depth) {
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(depth);
   shared_dn_impl<BM, STAGES, TOP>(
       &w_tmap, nullptr, a_ptr, a_sc_ptr, w_sc_ptr, prod_ptr, out_ptr, rows, width, depth);
 }
@@ -5850,14 +5850,14 @@ __global__ void __launch_bounds__(192, 3) shared_dn_tma_kernel(
     int64_t rows,
     int64_t width,
     int64_t depth) {
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
-  EVOSERVE_PDL_CONSTANT(width);
-  EVOSERVE_PDL_CONSTANT(depth);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(width);
+  HLSE_PDL_CONSTANT(depth);
   shared_dn_impl<BM, STAGES, TOP>(
       &w_tmap, &a_tmap, nullptr, a_sc_ptr, w_sc_ptr, prod_ptr, out_ptr, rows, width, depth);
 }
 
-int32_t fail_sh_dn(evoserve_shared_dn_call* call, const char* msg) {
+int32_t fail_sh_dn(hlse_shared_dn_call* call, const char* msg) {
   std::snprintf(call->error, sizeof(call->error), "%s", msg);
   return 1;
 }
@@ -5866,7 +5866,7 @@ template <int BM>
 cudaError_t launch_shared_dn_variant(
     DeviceState& state,
     int kid,
-    const evoserve_shared_dn_call* call,
+    const hlse_shared_dn_call* call,
     const CUtensorMap& w_tmap,
     const CUtensorMap* a_tmap,
     cudaStream_t stream) {
@@ -5875,7 +5875,7 @@ cudaError_t launch_shared_dn_variant(
                                                           1024u) +
                            4096u + static_cast<size_t>(2 * STAGES + 4) * 8u + 64u;
   if constexpr (BM <= 16) {
-    auto kernel = shared_dn_small_kernel<BM, STAGES, EVOSERVE_TOP>;
+    auto kernel = shared_dn_small_kernel<BM, STAGES, HLSE_TOP>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
     if (attr_err != cudaSuccess) {
       return attr_err;
@@ -5896,7 +5896,7 @@ cudaError_t launch_shared_dn_variant(
         call->width,
         call->depth);
   } else {
-    auto kernel = shared_dn_tma_kernel<BM, STAGES, EVOSERVE_TOP>;
+    auto kernel = shared_dn_tma_kernel<BM, STAGES, HLSE_TOP>;
     const cudaError_t attr_err = ensure_smem(state, kid, kernel, kSmem);
     if (attr_err != cudaSuccess) {
       return attr_err;
@@ -5921,7 +5921,7 @@ cudaError_t launch_shared_dn_variant(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_shared_dn_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_shared_dn_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -5998,4 +5998,4 @@ extern "C" int32_t evoserve_launch(evoserve_shared_dn_call* call, void* raw_stre
   }
   return 0;
 }
-#endif  // EVOSERVE_NATIVE_SHARED_DN
+#endif  // HLSE_NATIVE_SHARED_DN

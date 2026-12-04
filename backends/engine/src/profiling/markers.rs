@@ -63,7 +63,7 @@ use ops::{Arguments, Image, LaunchGrid, Operand};
 use platform::{DeviceAllocation, DeviceId, DevicePtr, DeviceRange, Lender, PinnedBuffer, Stream};
 use tensor::DType;
 use registry::Closed;
-use evoserve::probe::Function;
+use hlse::probe::Function;
 
 use crate::error::{Error, Result};
 use service::lock;

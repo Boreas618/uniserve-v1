@@ -1,24 +1,24 @@
-//! The sysroot: the directory that holds the sources an `evoserve` executable serves with.
+//! The sysroot: the directory that holds the sources an `hlse` executable serves with.
 //!
 //! A deployment is served with the built-in packages (`packages/builtins`, [`BUILTINS`]), whose
 //! module every engine builds from their source, and a deployment's own package names the
 //! interface crate and the packages it is composed of by path. Kernels compile in the compile
 //! environment, the locked Python project [`crate::PROJECT`]. All of them are files the
-//! executable reads as it serves, laid out as the EvoServe repository lays them out: the
+//! executable reads as it serves, laid out as the HLSE repository lays them out: the
 //! workspace manifest, its lockfile and pinned toolchain at the root, every package under
-//! `packages/`, the interface crate under `sdk/evoserve`, and the compile environment's project
+//! `packages/`, the interface crate under `sdk/hlse`, and the compile environment's project
 //! under `backends/compile/python`. That directory is the executable's sysroot, as rustc's
 //! sysroot holds the standard library it links: a checkout of the repository is one, and an
 //! installation holds one beside its executable.
 //!
 //! The executable locates it once ([`locate`]), by the first of:
 //!
-//! 1. `EVOSERVE_SYSROOT` ([`VARIABLE`]), a directory the operator names explicitly;
+//! 1. `HLSE_SYSROOT` ([`VARIABLE`]), a directory the operator names explicitly;
 //! 2. the live source of a development build: the checkout the executable was compiled in, for a
-//!    build with the `live-source` feature (the `evoserve` executable's default, which a Cargo
+//!    build with the `live-source` feature (the `hlse` executable's default, which a Cargo
 //!    build in a checkout and an editable install have, and an installation is built without);
-//! 3. the installation's: `share/evoserve` ([`DATADIR`]) of the prefix whose `bin` holds the
-//!    executable (`<prefix>/bin/evoserve`), as Go finds its root beside its executable.
+//! 3. the installation's: `share/hlse` ([`DATADIR`]) of the prefix whose `bin` holds the
+//!    executable (`<prefix>/bin/hlse`), as Go finds its root beside its executable.
 //!
 //! An installation therefore serves the sources it was installed with wherever its prefix is
 //! moved, and the checkout that built it can be edited or removed. Every process of an
@@ -40,12 +40,12 @@ use anyhow::{Context as _, ensure};
 use serde::{Deserialize, Serialize};
 
 /// The variable that names the sysroot explicitly, over the executable's own.
-pub const VARIABLE: &str = "EVOSERVE_SYSROOT";
+pub const VARIABLE: &str = "HLSE_SYSROOT";
 
 /// The sysroot of an installation, relative to its prefix: the prefix's data directory of
-/// EvoServe, as the GNU coding standards' `$(datadir)/<package>` places a program's
+/// HLSE, as the GNU coding standards' `$(datadir)/<package>` places a program's
 /// architecture-independent data.
-pub const DATADIR: &str = "share/evoserve";
+pub const DATADIR: &str = "share/hlse";
 
 /// The built-in packages' root package, relative to the sysroot.
 pub const BUILTINS: &str = "packages/builtins";
@@ -89,7 +89,7 @@ impl Sysroot {
         let manifest = path.join(BUILTINS).join(crate::MANIFEST);
         ensure!(
             manifest.is_file(),
-            "{} (named by {origin}) is no EvoServe sysroot: it holds no {}",
+            "{} (named by {origin}) is no HLSE sysroot: it holds no {}",
             path.display(),
             manifest.display()
         );
@@ -219,7 +219,7 @@ fn own() -> anyhow::Result<Sysroot> {
     let installed = prefix.join(DATADIR);
     Sysroot::at(&installed, Origin::Prefix).with_context(|| {
         format!(
-            "{} is no installation that holds its sources: install EvoServe into a prefix \
+            "{} is no installation that holds its sources: install HLSE into a prefix \
              (`pip install` of the repository, which places the executable in `<prefix>/bin` \
              and its sysroot in `<prefix>/{DATADIR}`), or name a checkout or an installed \
              sysroot in {VARIABLE}",

@@ -1,6 +1,6 @@
 /// The chain value of the first `blocks` blocks of `toks` under `salt` (`spec_chain`).
 fn chain(salt: &[u8], toks: &[Token], blocks: usize, b: usize) -> Key {
-    let mut root = Digest::new(b"evoserve-context-chain");
+    let mut root = Digest::new(b"hlse-context-chain");
     root.bytes(salt);
     let mut key = root.key();
     for j in 0..blocks {
@@ -18,7 +18,7 @@ fn final_digest(ver: usize, ctx: usize, form: KeyForm, chain: &Key, tail: &[Toke
         KeyForm::Snapshot => 2,
         KeyForm::Tail => 3,
     };
-    let mut digest = Digest::new(b"evoserve-context-key");
+    let mut digest = Digest::new(b"hlse-context-key");
     digest.number(ver as u64);
     digest.number(ctx as u64);
     digest.number(tag);

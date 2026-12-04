@@ -3,7 +3,7 @@
 //!
 //! The buffer pool in the Storage Server places every page of a request's contexts in the
 //! arena of its group's memory, a byte range at a multiple of the page's alignment its allocator
-//! chose (`evoserve::allocator`); its completions reach the rank's host tables
+//! chose (`hlse::allocator`); its completions reach the rank's host tables
 //! ([`BlockTables`](crate::memory::tables::BlockTables)), whose changes this module writes into
 //! the device tables. [`KvCacheMemory`] owns:
 //!
@@ -527,7 +527,7 @@ impl KvCacheMemory {
     }
 
     /// The state table `[slots + 1, columns, fields]` U32 and the fields' alignments `[fields]`
-    /// U32 (`evoserve::progress::PrepareArgs::state_tables`); `None` for a model of no
+    /// U32 (`hlse::progress::PrepareArgs::state_tables`); `None` for a model of no
     /// overwritten context.
     pub(crate) fn state_table(&self) -> Result<Option<(Tensor, Tensor)>> {
         self.tables.state()

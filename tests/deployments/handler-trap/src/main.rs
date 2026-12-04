@@ -3,9 +3,9 @@
 //! request accepted is therefore one the deployment's endpoint did not serve, which tells its
 //! fallback to the built-in one apart from its serving.
 
-use evoserve::handler::{Handler, Output, Response};
-use evoserve::register;
-use evoserve::request::Request;
+use hlse::handler::{Handler, Output, Response};
+use hlse::register;
+use hlse::request::Request;
 
 /// The bytes on which the endpoint traps.
 const TRAP: &[u8] = b"trap";
@@ -14,7 +14,7 @@ const TRAP: &[u8] = b"trap";
 struct Trapping;
 
 impl Handler for Trapping {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         if bytes.windows(TRAP.len()).any(|window| window == TRAP) {
             panic!("the chat endpoint traps on a request that names `trap`");
         }

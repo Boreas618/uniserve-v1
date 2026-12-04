@@ -94,7 +94,7 @@ __device__ __forceinline__ void row_gather_u128_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_u32_u128(
+extern "C" __global__ void __launch_bounds__(256) hlse_row_gather_u32_u128(
     const uint32_t* ids,
     const uint8_t* table,
     uint8_t* __restrict__ out,
@@ -108,7 +108,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_u32_u128(
         ids, table, out, tokens, row_bytes, first, table_rows, tiles_per_row, clamp_neg);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_i32_u128(
+extern "C" __global__ void __launch_bounds__(256) hlse_row_gather_i32_u128(
     const int32_t* ids,
     const uint8_t* table,
     uint8_t* __restrict__ out,
@@ -122,7 +122,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_i32_u128(
         ids, table, out, tokens, row_bytes, first, table_rows, tiles_per_row, clamp_neg);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_row_gather_i64_u128(
+extern "C" __global__ void __launch_bounds__(256) hlse_row_gather_i64_u128(
     const int64_t* ids,
     const uint8_t* table,
     uint8_t* __restrict__ out,
@@ -165,7 +165,7 @@ __device__ __forceinline__ void elem_gather_impl(
 
 }  // namespace
 
-#define EVOSERVE_ELEM_GATHER_KERNEL(NAME, ID_T, ELEM_T)              \
+#define HLSE_ELEM_GATHER_KERNEL(NAME, ID_T, ELEM_T)              \
     extern "C" __global__ void __launch_bounds__(256) NAME(          \
         const ID_T* ids,                                             \
         const ELEM_T* src,                                           \
@@ -175,16 +175,16 @@ __device__ __forceinline__ void elem_gather_impl(
         elem_gather_impl<ID_T, ELEM_T>(ids, src, out, count, src_len); \
     }
 
-EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_u32_b1, uint32_t, uint8_t)
-EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_u32_b2, uint32_t, uint16_t)
-EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_u32_b4, uint32_t, uint32_t)
-EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_u32_b8, uint32_t, uint64_t)
-EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_i64_b1, int64_t, uint8_t)
-EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_i64_b2, int64_t, uint16_t)
-EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_i64_b4, int64_t, uint32_t)
-EVOSERVE_ELEM_GATHER_KERNEL(evoserve_elem_gather_i64_b8, int64_t, uint64_t)
+HLSE_ELEM_GATHER_KERNEL(hlse_elem_gather_u32_b1, uint32_t, uint8_t)
+HLSE_ELEM_GATHER_KERNEL(hlse_elem_gather_u32_b2, uint32_t, uint16_t)
+HLSE_ELEM_GATHER_KERNEL(hlse_elem_gather_u32_b4, uint32_t, uint32_t)
+HLSE_ELEM_GATHER_KERNEL(hlse_elem_gather_u32_b8, uint32_t, uint64_t)
+HLSE_ELEM_GATHER_KERNEL(hlse_elem_gather_i64_b1, int64_t, uint8_t)
+HLSE_ELEM_GATHER_KERNEL(hlse_elem_gather_i64_b2, int64_t, uint16_t)
+HLSE_ELEM_GATHER_KERNEL(hlse_elem_gather_i64_b4, int64_t, uint32_t)
+HLSE_ELEM_GATHER_KERNEL(hlse_elem_gather_i64_b8, int64_t, uint64_t)
 
-#undef EVOSERVE_ELEM_GATHER_KERNEL
+#undef HLSE_ELEM_GATHER_KERNEL
 
 namespace {
 
@@ -313,7 +313,7 @@ __device__ __forceinline__ void batched_row_gather_u256_impl(
 
 }  // namespace
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_batched_row_gather_u32_u256(
+extern "C" __global__ void __launch_bounds__(256) hlse_batched_row_gather_u32_u256(
     const uint32_t* ids,
     const uint8_t* src,
     uint8_t* __restrict__ out,
@@ -326,7 +326,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_batched_row_gather_u3
         ids, src, out, outer, count, src_rows, row_bytes, tiles_per_row);
 }
 
-extern "C" __global__ void __launch_bounds__(256) evoserve_batched_row_gather_i64_u256(
+extern "C" __global__ void __launch_bounds__(256) hlse_batched_row_gather_i64_u256(
     const int64_t* ids,
     const uint8_t* src,
     uint8_t* __restrict__ out,

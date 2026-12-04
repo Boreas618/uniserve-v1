@@ -1,7 +1,7 @@
-use evoserve_core::fault::Fault;
-use evoserve_core::handles::{Access, Extent, Handle, Handles};
-use evoserve_core::ledger::Term;
-use evoserve_core::registry::{Binding, Registry};
+use hlse_core::fault::Fault;
+use hlse_core::handles::{Access, Extent, Handle, Handles};
+use hlse_core::ledger::Term;
+use hlse_core::registry::{Binding, Registry};
 
 fn fail(prop: &str, msg: &str) -> ! {
     println!("VIOLATED:{prop}: {msg}");

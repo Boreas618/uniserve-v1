@@ -12,11 +12,11 @@
 //! and passed to the probe thread, so the step never waits for a probe. The request records a
 //! span names state what the scheduler knows of each request.
 
-use evoserve::probe::Function;
-use evoserve::probe::{Batch as Computed, Work};
-use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve::schedule::{Group, Queue};
-use evoserve::time::Instant as At;
+use hlse::probe::Function;
+use hlse::probe::{Batch as Computed, Work};
+use hlse::request::{Request as View, RequestId as ViewId};
+use hlse::schedule::{Group, Queue};
+use hlse::time::Instant as At;
 use proto::config::KvEventsConfig;
 use proto::request::RequestId;
 use registry::{Closed, Record};

@@ -21,41 +21,41 @@
 #include <cuda_runtime.h>
 #include <cmath>
 #include <cstdint>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-#ifndef EVOSERVE_DTYPE
-#define EVOSERVE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
+#ifndef HLSE_DTYPE
+#define HLSE_DTYPE 1  // 0 = fp32, 1 = bf16, 2 = fp16
 #endif
-#ifndef EVOSERVE_WIDTH
-#define EVOSERVE_WIDTH 4
+#ifndef HLSE_WIDTH
+#define HLSE_WIDTH 4
 #endif
-#ifndef EVOSERVE_DILATION
-#define EVOSERVE_DILATION 1
+#ifndef HLSE_DILATION
+#define HLSE_DILATION 1
 #endif
-#ifndef EVOSERVE_ACTIVATION
-#define EVOSERVE_ACTIVATION 1
+#ifndef HLSE_ACTIVATION
+#define HLSE_ACTIVATION 1
 #endif
 
 namespace {
 
-#if EVOSERVE_DTYPE == 0
+#if HLSE_DTYPE == 0
 using elem_t = float;
 __device__ __forceinline__ float to_f32(elem_t v) { return v; }
 __device__ __forceinline__ elem_t from_f32(float v) { return v; }
-#elif EVOSERVE_DTYPE == 1
+#elif HLSE_DTYPE == 1
 using elem_t = __nv_bfloat16;
 __device__ __forceinline__ float to_f32(elem_t v) { return __bfloat162float(v); }
 __device__ __forceinline__ elem_t from_f32(float v) { return __float2bfloat16(v); }
-#elif EVOSERVE_DTYPE == 2
+#elif HLSE_DTYPE == 2
 using elem_t = __half;
 __device__ __forceinline__ float to_f32(elem_t v) { return __half2float(v); }
 __device__ __forceinline__ elem_t from_f32(float v) { return __float2half(v); }
 #endif
 
-constexpr int kWidth = EVOSERVE_WIDTH;
-constexpr int kDilation = EVOSERVE_DILATION;
+constexpr int kWidth = HLSE_WIDTH;
+constexpr int kDilation = HLSE_DILATION;
 constexpr int kHistory = (kWidth - 1) * kDilation;
-constexpr bool kActivation = (EVOSERVE_ACTIVATION != 0);
+constexpr bool kActivation = (HLSE_ACTIVATION != 0);
 
 __device__ __forceinline__ float maybe_silu(float x) {
   if constexpr (kActivation) {
@@ -118,7 +118,7 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   // The conv taps are model parameters: fetch them while the upstream grid drains.
   float w[kWidth];
   if (in_bounds) {
-#if EVOSERVE_DTYPE == 1
+#if HLSE_DTYPE == 1
     if constexpr (kWidth == 4) {
       const uint2 raw = *reinterpret_cast<const uint2*>(weight_ptr + ch * 4);
       const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));
@@ -145,7 +145,7 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   // row metadata (offsets, queries, lengths, page columns), `x` and the `WINDOW` state pages are
   // produced or updated within the step and become visible only after the wait, and `out` and
   // the state pages may still be in use by a predecessor until then.
-  EVOSERVE_PDL_CONSTANT(weight_ptr);
+  HLSE_PDL_CONSTANT(weight_ptr);
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
 #endif
@@ -387,7 +387,7 @@ extern "C" __global__ void causal_conv1d_prefill_out(
 
   const int64_t x_row_stride = static_cast<int64_t>(x_row_stride_i32);
   float w[kWidth];
-#if EVOSERVE_DTYPE == 1
+#if HLSE_DTYPE == 1
   if constexpr (kWidth == 4) {
     const uint2 raw = *reinterpret_cast<const uint2*>(weight_ptr + ch * 4);
     const float2 w01 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&raw.x));

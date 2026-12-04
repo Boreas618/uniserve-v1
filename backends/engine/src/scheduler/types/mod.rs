@@ -25,7 +25,7 @@ use crate::batch::{Batch, BatchId, Capacity};
 ///
 /// - `submit`: the batch's output arrives exactly once as [`Message::Output`]. Each call row of
 ///   a token batch ([`crate::batch::Row`]) is one row of a step the core launched
-///   (`evoserve_core::serving::LaunchRow`): its request's slot on the group, its function, and
+///   (`hlse_core::serving::LaunchRow`): its request's slot on the group, its function, and
 ///   its rows in the batch's columns; a staged row (a prompt chunk) states its tokens' ids,
 ///   rotary positions and cache positions, a progress row continues at its slot's length on the
 ///   device. The runner derives the device row record `prepare_inputs` reads (`[rows, 6]`: slot,
@@ -274,7 +274,7 @@ impl fmt::Debug for ModelCheckpoint {
         formatter
             .debug_struct("ModelCheckpoint")
             .field("root", &self.0.root())
-            .field("drafter", &self.0.component(evoserve::checkpoint::DRAFTER))
+            .field("drafter", &self.0.component(hlse::checkpoint::DRAFTER))
             .finish()
     }
 }

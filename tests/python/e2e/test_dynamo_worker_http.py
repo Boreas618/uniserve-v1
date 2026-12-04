@@ -58,10 +58,10 @@ from typing import Any
 
 import blake3
 import pytest
-from evoserve_testing import admin, packages
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments, free_port
-from evoserve_testing.servers import Server
+from hlse_testing import admin, packages
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments, free_port
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -126,7 +126,7 @@ fn main() {
         dynamo::Settings::new("{etcd}", "{address}", {block_size});
     settings.namespace = "{namespace}".to_owned();
     settings.served_model_name = Some("{name}".to_owned());
-    settings.lease_ttl = evoserve::time::Duration::from_secs({ttl});
+    settings.lease_ttl = hlse::time::Duration::from_secs({ttl});
     settings.files = serde_json::from_str(FILES).expect("a JSON object");
     settings.events = {events};
     dynamo::register_with(settings);
@@ -526,7 +526,7 @@ def worker(
         config,
         name="dynamo",
         dependencies={
-            "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+            "hlse": {"path": str(repository / "sdk" / "hlse")},
             "qwen3": {"path": str(packages.package_dir(repository, "qwen3"))},
             "dynamo": {"path": str(packages.package_dir(repository, "dynamo"))},
             "serde_json": "1",
@@ -652,7 +652,7 @@ def in_flight(server: Server) -> float:
     return sum(
         sample.value
         for sample in admin.gauge(
-            server, "evoserve_requests_in_flight", sampled=True
+            server, "hlse_requests_in_flight", sampled=True
         )
     )
 
@@ -686,9 +686,7 @@ def test_a_client_that_goes_away_cancels_its_request_in_the_worker(
             f"the frontend did not list {NAME}",
         )
         assert (
-            admin.counter(
-                server, "evoserve_requests_total", finish_reason="abort"
-            )
+            admin.counter(server, "hlse_requests_total", finish_reason="abort")
             == 0
         )
 
@@ -721,7 +719,7 @@ def test_a_client_that_goes_away_cancels_its_request_in_the_worker(
         server.wait_until(
             lambda: (
                 admin.counter(
-                    server, "evoserve_requests_total", finish_reason="abort"
+                    server, "hlse_requests_total", finish_reason="abort"
                 )
                 == 1
             ),
@@ -734,9 +732,7 @@ def test_a_client_that_goes_away_cancels_its_request_in_the_worker(
             "the cancelled request is still in flight",
         )
         assert (
-            admin.counter(
-                server, "evoserve_requests_total", finish_reason="length"
-            )
+            admin.counter(server, "hlse_requests_total", finish_reason="length")
             == 0
         )
 

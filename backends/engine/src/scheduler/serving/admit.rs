@@ -6,12 +6,12 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve::schedule::Group;
-use evoserve_core::contexts::ContextDecl;
-use evoserve_core::decision::Pick;
-use evoserve_core::requests::Stop;
-use evoserve_core::serving::{Answer, Arrival, Input};
+use hlse::request::{Request as View, RequestId as ViewId};
+use hlse::schedule::Group;
+use hlse_core::contexts::ContextDecl;
+use hlse_core::decision::Pick;
+use hlse_core::requests::Stop;
+use hlse_core::serving::{Answer, Arrival, Input};
 use proto::request::{Event, RejectionKind, RequestId};
 use storage::runtime::{self, OwnerId};
 
@@ -420,7 +420,7 @@ impl Scheduler {
     /// Within one process a change of numerics renames every key by the machine's version
     /// (`Input::Replace`, [`Scheduler::renumber`]).
     fn key_root(&self, index: usize) -> [u8; 32] {
-        let mut root = storage::key::Digest::new(b"evoserve-block-root");
+        let mut root = storage::key::Digest::new(b"hlse-block-root");
         let seeds = &self.groups[index].capacity.seeds;
         root.number(seeds.len() as u64);
         for seed in seeds {
@@ -591,7 +591,7 @@ impl Scheduler {
         {
             return false;
         }
-        let reached = |serving: &evoserve_core::serving::Serving, id: u64| {
+        let reached = |serving: &hlse_core::serving::Serving, id: u64| {
             serving
                 .view(id)
                 .map(|view| view.computed.saturating_add(view.in_flight))
@@ -832,7 +832,7 @@ fn salt(root: &[u8; 32], input: &proto::request::GenerationRequest) -> Vec<u8> {
     reason = "the base lends the machine's candidates to the schedule package as views at their \
               positions, and maps the package's positions back to the picks"
 )]
-fn split<T>(candidates: evoserve_core::decision::Candidates<'_, T>) -> Vec<(Pick<'_, T>, T)> {
+fn split<T>(candidates: hlse_core::decision::Candidates<'_, T>) -> Vec<(Pick<'_, T>, T)> {
     candidates.split()
 }
 

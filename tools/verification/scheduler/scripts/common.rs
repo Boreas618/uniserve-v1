@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 
-use evoserve_core::decision::{Candidates, Pick};
-use evoserve_core::fault::{Fault, GroupId, RequestId};
-use evoserve_core::machine::{Machine, drain};
-use evoserve_core::scheduler::{
+use hlse_core::decision::{Candidates, Pick};
+use hlse_core::fault::{Fault, GroupId, RequestId};
+use hlse_core::machine::{Machine, drain};
+use hlse_core::scheduler::{
     Batch, Budget, Input, Launch, Output, Proposal, Scheduler, Work, recorded,
 };
 

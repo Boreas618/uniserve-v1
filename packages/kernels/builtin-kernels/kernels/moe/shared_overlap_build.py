@@ -6,7 +6,7 @@ starts beside the forward, or the combine that adds it to the routed products
 with a programmatic dependent launch.
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 #: The shared expert's product: its gate, up and router-gate columns, its
 #: down weight, the FP32 output, and the extents and row strides.
@@ -27,9 +27,9 @@ WRITE = {
 #: Each kernel's warps, signature and whether it launches dependent on the
 #: kernel before it.
 KERNELS = {
-    "evoserve_shared_expert_write_f32_32": (4, WRITE, False),
-    "evoserve_shared_expert_write_f32_64": (8, WRITE, False),
-    "evoserve_combine_add_f32_bf16": (
+    "hlse_shared_expert_write_f32_32": (4, WRITE, False),
+    "hlse_shared_expert_write_f32_64": (8, WRITE, False),
+    "hlse_combine_add_f32_bf16": (
         2,
         {
             "products": "*bf16",

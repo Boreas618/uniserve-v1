@@ -49,7 +49,7 @@
 //! bit for bit. The cost of the order is that a column is sequential: a scatter's work is spread
 //! over its columns, not along its axis.
 
-use evoserve::primitives::Indexing;
+use hlse::primitives::Indexing;
 
 use crate::Op;
 use crate::Operand;

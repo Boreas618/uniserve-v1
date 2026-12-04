@@ -53,7 +53,7 @@ mod splice;
 mod text;
 mod vae;
 
-use evoserve::request::{Decode, Media};
+use hlse::request::{Decode, Media};
 use layers::ops::{
     AddNoise, AddNoiseArgs, EulerStep, EulerStepArgs, ScaleNoise, ScaleNoiseArgs, made,
 };
@@ -79,8 +79,8 @@ pub const ARCHITECTURE: &str = "MiniMaxH3ModularPipeline";
 
 /// Registers the model and its request processor for checkpoints of [`ARCHITECTURE`].
 pub fn register() {
-    evoserve::register::model::<MinimaxH3>(ARCHITECTURE);
-    evoserve::register::processor::<crate::request::H3Processor>(ARCHITECTURE);
+    hlse::register::model::<MinimaxH3>(ARCHITECTURE);
+    hlse::register::processor::<crate::request::H3Processor>(ARCHITECTURE);
 }
 
 /// The largest resolution the resolution rule admits, in latent cells: with the longest video
@@ -156,9 +156,9 @@ fn video_request(media: &Media) -> (VideoRequest, Capacity) {
         .iter()
         .map(|condition| Condition {
             role: match condition.role {
-                evoserve::request::Role::FirstFrame => Role::FirstFrame,
-                evoserve::request::Role::LastFrame => Role::LastFrame,
-                evoserve::request::Role::Reference => Role::Reference,
+                hlse::request::Role::FirstFrame => Role::FirstFrame,
+                hlse::request::Role::LastFrame => Role::LastFrame,
+                hlse::request::Role::Reference => Role::Reference,
             },
             frames: condition.frames,
             height: condition.height,
@@ -1193,7 +1193,7 @@ impl Model for MinimaxH3 {
                         media.frames as usize,
                         rows,
                         columns,
-                        evoserve::primitives::RGB_CHANNELS,
+                        hlse::primitives::RGB_CHANNELS,
                     ],
                 ),
             ]);
@@ -1418,7 +1418,7 @@ impl Model for MinimaxH3 {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::request::{Capacity, Condition, Decode, Media, Role as Placed, Span, Vision};
+    use hlse::request::{Capacity, Condition, Decode, Media, Role as Placed, Span, Vision};
 
     use super::{Call, next_call, plan};
 

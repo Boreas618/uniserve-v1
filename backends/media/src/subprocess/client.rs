@@ -1,4 +1,4 @@
-//! Parent-side supervised client for the long-lived `evoserve-media` child process.
+//! Parent-side supervised client for the long-lived `hlse-media` child process.
 
 use std::fs::File;
 use std::io;
@@ -56,7 +56,7 @@ impl Drop for PendingChild {
     }
 }
 
-/// Reusable handle to a long-lived, supervised `evoserve-media` child process speaking typed
+/// Reusable handle to a long-lived, supervised `hlse-media` child process speaking typed
 /// MessagePack frames over a Unix socketpair with `SCM_RIGHTS` sealed `memfd` payloads.
 pub struct Client {
     child: Child,
@@ -68,7 +68,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Spawns `executable` (`evoserve-media`) with a Unix socketpair, Linux `pidfd`, lifeline
+    /// Spawns `executable` (`hlse-media`) with a Unix socketpair, Linux `pidfd`, lifeline
     /// pipe, and `service::exit_reason` memory file, limited to [`CHILD_ADDRESS_SPACE`] of address
     /// space and [`CALL_CPU`] of CPU time until it arms its own per-call limit.
     ///
@@ -143,7 +143,7 @@ impl Client {
     }
 
     /// Spawns the installed media component, found by `service::program::MEDIA`: the path
-    /// `EVOSERVE_MEDIA_BIN` names, else `evoserve-media` beside the current executable, else on
+    /// `HLSE_MEDIA_BIN` names, else `hlse-media` beside the current executable, else on
     /// `PATH`.
     ///
     /// # Errors
@@ -155,7 +155,7 @@ impl Client {
         Self::spawn(&executable)
     }
 
-    /// Process ID of the running `evoserve-media` child.
+    /// Process ID of the running `hlse-media` child.
     pub fn pid(&self) -> u32 {
         self.child.id()
     }
@@ -222,7 +222,7 @@ impl Client {
             Ok(None) => {
                 self.end();
                 Err(Error::Codec(format!(
-                    "evoserve-media did not answer within {:?}; it was ended",
+                    "hlse-media did not answer within {:?}; it was ended",
                     started.elapsed()
                 )))
             }
@@ -563,7 +563,7 @@ impl Client {
         )?)
     }
 
-    /// Gracefully closes the channel and waits for `evoserve-media` to exit cleanly.
+    /// Gracefully closes the channel and waits for `hlse-media` to exit cleanly.
     ///
     /// # Errors
     ///
@@ -603,7 +603,7 @@ impl Drop for Client {
     }
 }
 
-/// Thread-safe, lazily spawned supervisor of the resident `evoserve-media` children.
+/// Thread-safe, lazily spawned supervisor of the resident `hlse-media` children.
 ///
 /// No child is spawned until the first FFmpeg-backed operation is invoked, so pure-text processes
 /// incur zero process overhead. Stateless calls (probes, decodes, reads, encodes) each take a
@@ -644,7 +644,7 @@ impl SupervisedClient {
         Self::default()
     }
 
-    /// Creates a lazy supervisor targeting an explicit `evoserve-media` executable path.
+    /// Creates a lazy supervisor targeting an explicit `hlse-media` executable path.
     pub fn with_executable(executable: impl Into<PathBuf>) -> Self {
         Self {
             executable: Some(executable.into()),
@@ -652,7 +652,7 @@ impl SupervisedClient {
         }
     }
 
-    /// Returns the PID of a live `evoserve-media` child (the session child, else an idle pooled
+    /// Returns the PID of a live `hlse-media` child (the session child, else an idle pooled
     /// one), if one has been spawned. A pooled child a call holds is not reported.
     pub fn pid(&self) -> Option<u32> {
         let mut sessions = self
@@ -692,7 +692,7 @@ impl SupervisedClient {
                 }
                 let pid = client.pid();
                 let reason = client.exit_reason();
-                tracing::warn!(pid, %reason, "evoserve-media exited; spawning a fresh child");
+                tracing::warn!(pid, %reason, "hlse-media exited; spawning a fresh child");
             }
             if pool.busy < CHILD_PROCESSES {
                 pool.busy += 1;
@@ -735,7 +735,7 @@ impl SupervisedClient {
                     pid,
                     %reason,
                     error = %transport_err,
-                    "evoserve-media call failed; a later call spawns a fresh child"
+                    "hlse-media call failed; a later call spawns a fresh child"
                 );
                 drop(client);
                 self.checkin(None);
@@ -760,7 +760,7 @@ impl SupervisedClient {
         {
             let pid = client.pid();
             let reason = client.exit_reason();
-            tracing::warn!(pid, %reason, "evoserve-media exited; spawning a fresh child");
+            tracing::warn!(pid, %reason, "hlse-media exited; spawning a fresh child");
             *guard = None;
         }
         if guard.is_none() {
@@ -780,7 +780,7 @@ impl SupervisedClient {
                     pid,
                     %reason,
                     error = %transport_err,
-                    "evoserve-media call failed; the next session call spawns a fresh child"
+                    "hlse-media call failed; the next session call spawns a fresh child"
                 );
                 *guard = None;
                 Err(transport_err)
@@ -793,7 +793,7 @@ impl SupervisedClient {
         self.run(|client| client.call_transport(&Request::Ping, &[]).map(expect_pong))
     }
 
-    /// Verifies that `evoserve-media`'s FFmpeg runtime provides the serving encoders.
+    /// Verifies that `hlse-media`'s FFmpeg runtime provides the serving encoders.
     pub fn require_codecs(&self) -> Result<()> {
         self.run(|client| {
             client
@@ -1066,7 +1066,7 @@ impl SupervisedClient {
     }
 }
 
-/// Process-wide lazily spawned resident `evoserve-media` client used by free functions when the
+/// Process-wide lazily spawned resident `hlse-media` client used by free functions when the
 /// crate is built without the `ffmpeg` feature.
 #[cfg(not(feature = "ffmpeg"))]
 pub(crate) fn shared_client() -> &'static SupervisedClient {
@@ -1074,7 +1074,7 @@ pub(crate) fn shared_client() -> &'static SupervisedClient {
     SHARED.get_or_init(SupervisedClient::new)
 }
 
-/// The resource limits a `evoserve-media` child starts with: [`CHILD_ADDRESS_SPACE`] of address
+/// The resource limits a `hlse-media` child starts with: [`CHILD_ADDRESS_SPACE`] of address
 /// space and [`CALL_CPU`] of CPU time, each within the hard limit this process holds (which an
 /// unprivileged child cannot exceed), the CPU limit's hard limit kept so the child can rearm it
 /// for each call.
@@ -1280,7 +1280,7 @@ mod tests {
 
     #[test]
     fn supervised_client_is_lazy_and_reports_missing_executable() {
-        let client = SupervisedClient::with_executable("/nonexistent/evoserve-media-test-bin");
+        let client = SupervisedClient::with_executable("/nonexistent/hlse-media-test-bin");
         assert!(client.pid().is_none());
         assert!(matches!(client.ping(), Err(Error::Codec(_))));
         assert!(client.pid().is_none());

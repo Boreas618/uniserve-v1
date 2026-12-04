@@ -1,4 +1,4 @@
-//! `evoserve serve <address>`: a node's daemon, or the deployment's update.
+//! `hlse serve <address>`: a node's daemon, or the deployment's update.
 //!
 //! The address names a package (`daemon::package::Package`), a crate whose `Cargo.toml` states
 //! the deployment's options; the package's name is the deployment's. The command reads the
@@ -123,11 +123,11 @@ fn update(stream: UnixStream, name: &str, address: &str, digest: Option<&str>) -
     };
     if let Some(digest) = digest {
         println!(
-            "evoserve: updating {name} to {address} ({})",
+            "hlse: updating {name} to {address} ({})",
             &digest[..digest.len().min(12)]
         );
     } else {
-        println!("evoserve: updating {name} to {address}");
+        println!("hlse: updating {name} to {address}");
     }
     let ended = exchange(stream, &submit)?;
     Ok(match ended {
@@ -150,24 +150,24 @@ fn exchange(mut stream: UnixStream, submit: &Submit) -> Result<Option<Record>> {
         let report: Report = serde_json::from_str(&line)
             .with_context(|| format!("reading the daemon's report {line}"))?;
         match report {
-            Report::Phase { phase } => println!("evoserve: {phase}"),
-            Report::Metrics { line } => println!("evoserve: probes: {line}"),
+            Report::Phase { phase } => println!("hlse: {phase}"),
+            Report::Metrics { line } => println!("hlse: probes: {line}"),
             Report::Comparison { lines } => {
-                println!("evoserve: before and after the switch:");
+                println!("hlse: before and after the switch:");
                 for line in lines {
-                    println!("evoserve:   {line}");
+                    println!("hlse:   {line}");
                 }
             }
             Report::Series { lines } => {
                 for line in lines {
-                    println!("evoserve: {line}");
+                    println!("hlse: {line}");
                 }
             }
             Report::Ended {
                 refused: Some(refused),
                 ..
             } => {
-                eprintln!("evoserve: refused: {refused}");
+                eprintln!("hlse: refused: {refused}");
                 return Ok(None);
             }
             Report::Ended { record, .. } => {
@@ -193,7 +193,7 @@ fn print_record(record: &Record) {
         .effect
         .map_or_else(|| "none".to_owned(), |effect| effect.name().to_owned());
     println!(
-        "evoserve: revision {} {result} (effect {effect}{})",
+        "hlse: revision {} {result} (effect {effect}{})",
         record.revision,
         record
             .seconds
@@ -205,7 +205,7 @@ fn print_record(record: &Record) {
             value.map_or_else(|| "default".to_owned(), ToString::to_string)
         };
         println!(
-            "evoserve:   {} {} -> {} ({})",
+            "hlse:   {} {} -> {} ({})",
             change.path,
             value(
                 change
@@ -223,6 +223,6 @@ fn print_record(record: &Record) {
         );
     }
     if let Some(reason) = &record.reason {
-        println!("evoserve: {reason}");
+        println!("hlse: {reason}");
     }
 }

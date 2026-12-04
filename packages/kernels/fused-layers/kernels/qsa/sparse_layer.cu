@@ -2,7 +2,7 @@
 //
 // The sparse layer module: one step of a decoder layer of indexed sparse attention and a sparse
 // MoE over four hyper-connected streams at four tensor-parallel ranks, and the open-time repacks
-// of its weights. The entry (`evoserve_launch`) runs one stage a call (`sparse_layer.h`); the
+// of its weights. The entry (`hlse_launch`) runs one stage a call (`sparse_layer.h`); the
 // package sequences the stages of a step with the runtime's GEMM and cache write between them
 // (`src/qsa.rs`):
 //
@@ -39,7 +39,7 @@
 #include "sparse_layer.h"
 #include "vendor/vllm/topk_histogram_4096.cuh"
 #include "vendor/vllm/topk_histogram_4096_overflow.cuh"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 #include "common.cuh"
 #include "lamport.cuh"
@@ -54,7 +54,7 @@
 namespace {
 
 using namespace qsa;
-using Call = evoserve_sparse_layer_call;
+using Call = hlse_sparse_layer_call;
 
 /// Selection widths the histogram and radix selectors serve: `HISTOGRAM_COLUMNS` for short
 /// contexts (<= 82K tokens), `RADIX_WIDE_COLUMNS` for long contexts up to 262K tokens (sharded
@@ -149,7 +149,7 @@ CUresult encode_rows(CUtensorMap* map, const void* field, int64_t rows) {
 
 int pack(Call* call, cudaStream_t stream) {
     switch (call->stage) {
-    case EVOSERVE_SPARSE_PACK_FIRST: {
+    case HLSE_SPARSE_PACK_FIRST: {
         // [512, 320, 1280] FP4 pairs and their linear scales repacked into the start of the
         // stream layout's storage (241 of its 283 MB), tiled from there, then streamed.
         int n = 320, k = 2560, kp = 2560, np = 384;
@@ -166,7 +166,7 @@ int pack(Call* call, cudaStream_t stream) {
         CHECKED(cudaGetLastError());
         return 0;
     }
-    case EVOSERVE_SPARSE_PACK_SECOND: {
+    case HLSE_SPARSE_PACK_SECOND: {
         // [512, 2560, 80] FP4 pairs, contraction 160 padded to 192, repacked into the start of
         // `pack_stream` (scratch of at least 142 MB the package lends), then tiled.
         int n = 2560, k = 160, kp = 192, np = 2560;
@@ -180,7 +180,7 @@ int pack(Call* call, cudaStream_t stream) {
         CHECKED(qsa_pack_down_tiles(values, scales, as<uint8_t>(call->pack_tiles), stream));
         return 0;
     }
-    case EVOSERVE_SPARSE_PACK_DENSE: {
+    case HLSE_SPARSE_PACK_DENSE: {
         int columns = int(call->pack_rows), inner = int(call->pack_columns);
         if (inner % 8 != 0 || columns <= 0) return refuse(call, "a dense weight of %d columns over %d", columns, inner);
         pack_dense_four_kernel<<<(columns + 15) / 16, 256, 0, stream>>>(
@@ -189,12 +189,12 @@ int pack(Call* call, cudaStream_t stream) {
         CHECKED(cudaGetLastError());
         return 0;
     }
-    case EVOSERVE_SPARSE_PACK_STREAM_GATES:
+    case HLSE_SPARSE_PACK_STREAM_GATES:
         pack_hc_up_kernel<<<H / 4, 128, 0, stream>>>(as<unsigned>(call->pack_source),
             as<uint4>(call->pack_tiles));
         CHECKED(cudaGetLastError());
         return 0;
-    case EVOSERVE_SPARSE_PACK_SCALES:
+    case HLSE_SPARSE_PACK_SCALES:
         expert_scales_kernel<<<(EXPERTS + 255) / 256, 256, 0, stream>>>(
             as<float>(call->pack_source), as<float>(call->pack_scales),
             as<float>(call->pack_input_scale), as<float>(call->pack_intermediate_scale),
@@ -209,7 +209,7 @@ int pack(Call* call, cudaStream_t stream) {
 int hyper(Call* call, cudaStream_t stream) {
     int rows = int(call->rows);
     switch (call->stage) {
-    case EVOSERVE_SPARSE_HYPER_NORM:
+    case HLSE_SPARSE_HYPER_NORM:
         if (rows == 4) {
             CHECKED(launch(hc_fused_four_kernel, dim3(324), dim3(128), 0, stream, true, true,
                 as<bf16>(call->hc_hidden), as<bf16>(call->hc_block), as<bf16>(call->hc_logits),
@@ -224,7 +224,7 @@ int hyper(Call* call, cudaStream_t stream) {
                 int(call->hc_logits_stride), int(call->tokens)));
         }
         return 0;
-    case EVOSERVE_SPARSE_HYPER_LOW:
+    case HLSE_SPARSE_HYPER_LOW:
         if (call->hc_normed != nullptr && call->hc_down != nullptr && rows <= 16) {
             constexpr int K_SPLITS = 10;
             dim3 grid((HC_DOWN_ROWS + 15) / 16, K_SPLITS, 1);
@@ -276,7 +276,7 @@ int hyper(Call* call, cudaStream_t stream) {
             return refuse(call, "sparse_layer: hc_down requires normed input and down weights");
         }
         return 0;
-    case EVOSERVE_SPARSE_HYPER_MIX: {
+    case HLSE_SPARSE_HYPER_MIX: {
         int chunks = (rows + 31) / 32;
         int y_splits = chunks < 8 ? chunks : 8;
         CHECKED(ensure_smem(hc_up_mix_wsmem_kernel, HC_UP_WSMEM_BYTES));
@@ -307,7 +307,7 @@ Prepare prepare_of(const Call* call) {
     p.trailing = as<int>(call->trailing);
     p.tokens = int(call->tokens);
     p.query = call->query;
-    p.query_fp8 = call->kv_dtype == EVOSERVE_DTYPE_F8E4M3;
+    p.query_fp8 = call->kv_dtype == HLSE_DTYPE_F8E4M3;
     p.index_query = as<bf16>(call->index_query);
     p.key = as<bf16>(call->key);
     p.value = as<bf16>(call->value);
@@ -325,7 +325,7 @@ Prepare prepare_of(const Call* call) {
     p.token_key_pages = as<int64_t>(call->token_key_pages);
     p.token_position_pages = as<int64_t>(call->token_position_pages);
     p.ring_override = as<uint32_t>(call->ring_override);
-    if (call->kv_dtype == EVOSERVE_DTYPE_BF16) {
+    if (call->kv_dtype == HLSE_DTYPE_BF16) {
         p.cache_keys = as<bf16>(call->kv_keys);
         p.cache_values = as<bf16>(call->kv_values);
         p.cache_stride = call->kv_stride;
@@ -467,7 +467,7 @@ int attend(Call* call, cudaStream_t stream) {
     a.chosen = chosen;
     a.partial = as<float>(call->partial);
     a.lse = as<float>(call->lse);
-    bool encoded = call->kv_dtype == EVOSERVE_DTYPE_F8E4M3;
+    bool encoded = call->kv_dtype == HLSE_DTYPE_F8E4M3;
     a.splits = attention_splits(rows, encoded);
     if (encoded && rows > 4) {
         // The fields as maps of 256-byte rows: block `b`'s row `r` is row `b · stride / 256 + r`,
@@ -595,7 +595,7 @@ int collective(Call* call, cudaStream_t stream) {
     int rank = int(call->rank);
     int packs = rows * H / 8;
     switch (call->stage) {
-    case EVOSERVE_SPARSE_OUTPUT:
+    case HLSE_SPARSE_OUTPUT:
         if (rows == 4) {
             CHECKED(launch(dense_four_collective_kernel, dim3(H / 16), dim3(256), 0, stream, true,
                 true, as<bf16>(call->attended), as<uint4>(call->o_tiles),
@@ -639,12 +639,12 @@ int collective(Call* call, cudaStream_t stream) {
             return refuse(call, "the fused output projection takes 4..=256 rows, not %d", rows);
         }
         return 0;
-    case EVOSERVE_SPARSE_REDUCE:
+    case HLSE_SPARSE_REDUCE:
         CHECKED(launch(allreduce_packed_kernel, dim3((packs + 127) / 128), dim3(128), 0, stream,
             true, true, as<uint4>(call->reduce_input), as<uint4>(call->reduce_output), multicast,
             unicast, state, stride, rank, packs));
         return 0;
-    case EVOSERVE_SPARSE_COMBINE:
+    case HLSE_SPARSE_COMBINE:
         if (rows == 4) {
             CHECKED(launch(expert_reduce_shared_four_kernel, dim3(H / 4), dim3(32), 0, stream, true,
                 true, as<bf16>(call->shared_mid), as<bf16>(call->shared_down),
@@ -669,22 +669,22 @@ int collective(Call* call, cudaStream_t stream) {
 }
 
 int run(Call* call, cudaStream_t stream) {
-    if (call->stage < EVOSERVE_SPARSE_HYPER_NORM) return pack(call, stream);
+    if (call->stage < HLSE_SPARSE_HYPER_NORM) return pack(call, stream);
     int rows = int(call->rows);
     if (rows < 4 || rows > 256 || call->tokens < 1 || call->tokens > rows || (rows > 4 && call->tokens != rows))
         return refuse(call, "a step of %lld tokens in %d rows: 1 to 256 tokens, padded to four rows",
             static_cast<long long>(call->tokens), rows);
     switch (call->stage) {
-    case EVOSERVE_SPARSE_HYPER_NORM:
-    case EVOSERVE_SPARSE_HYPER_LOW:
-    case EVOSERVE_SPARSE_HYPER_MIX:
+    case HLSE_SPARSE_HYPER_NORM:
+    case HLSE_SPARSE_HYPER_LOW:
+    case HLSE_SPARSE_HYPER_MIX:
         return hyper(call, stream);
-    case EVOSERVE_SPARSE_PROJECT:
+    case HLSE_SPARSE_PROJECT:
         if (rows != 4) return refuse(call, "the four-row projection takes four rows, not %d", rows);
         CHECKED(launch(projection::projection_four_kernel, dim3(QKV / 16), dim3(256), 0, stream, false,
             true, as<bf16>(call->block_input), as<uint4>(call->qkv_tiles), as<bf16>(call->projected)));
         return 0;
-    case EVOSERVE_SPARSE_PREPARE: {
+    case HLSE_SPARSE_PREPARE: {
         if (call->capacity < 1 || call->capacity > RING_ROWS || call->lanes < call->axes ||
             call->capacity * call->lanes > 32)
             return refuse(call, "a ring of %lld rows of %lld lanes", static_cast<long long>(call->capacity),
@@ -693,15 +693,15 @@ int run(Call* call, cudaStream_t stream) {
             prepare_of(call), rows));
         return 0;
     }
-    case EVOSERVE_SPARSE_ATTEND:
-        if (call->kv_dtype != EVOSERVE_DTYPE_BF16 && call->kv_dtype != EVOSERVE_DTYPE_F8E4M3)
+    case HLSE_SPARSE_ATTEND:
+        if (call->kv_dtype != HLSE_DTYPE_BF16 && call->kv_dtype != HLSE_DTYPE_F8E4M3)
             return refuse(call, "a cache of element type %lld: BF16 or E4M3", static_cast<long long>(call->kv_dtype));
         return attend(call, stream);
-    case EVOSERVE_SPARSE_EXPERTS:
+    case HLSE_SPARSE_EXPERTS:
         return experts(call, stream);
-    case EVOSERVE_SPARSE_OUTPUT:
-    case EVOSERVE_SPARSE_REDUCE:
-    case EVOSERVE_SPARSE_COMBINE:
+    case HLSE_SPARSE_OUTPUT:
+    case HLSE_SPARSE_REDUCE:
+    case HLSE_SPARSE_COMBINE:
         return collective(call, stream);
     default:
         return refuse(call, "no stage %lld", static_cast<long long>(call->stage));
@@ -710,7 +710,7 @@ int run(Call* call, cudaStream_t stream) {
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_sparse_layer_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_sparse_layer_call* call, void* stream) {
     if (call == nullptr) return 1;
     return run(call, static_cast<cudaStream_t>(stream));
 }

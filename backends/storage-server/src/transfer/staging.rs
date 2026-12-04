@@ -31,7 +31,7 @@
 use std::sync::{Arc, Mutex};
 
 use ::storage::protocol::LinkEnd;
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use platform::{DeviceId, DevicePtr, DeviceRange, Issued, Lease, Stream};
 
 use super::contexts::{Hold, StagingReservation};
@@ -222,7 +222,7 @@ impl Staging {
             }
             None => {
                 let (descriptor, bytes) =
-                    crate::memory::shared_memory("evoserve-staging", bytes, None, false)
+                    crate::memory::shared_memory("hlse-staging", bytes, None, false)
                         .map_err(|error| format!("creating host storage for a staging: {error}"))?;
                 let mapping =
                     Mapping::created(end.clone(), bytes, descriptor, None, Arc::clone(on_drop));

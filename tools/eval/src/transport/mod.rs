@@ -32,8 +32,8 @@ pub struct ReferenceMedia {
 
 /// An endpoint payload and its streaming mode.
 ///
-/// A video request's `payload` is EvoServe's `/v1/videos` body, which the
-/// video transport sends to EvoServe as is and translates into each
+/// A video request's `payload` is HLSE's `/v1/videos` body, which the
+/// video transport sends to HLSE as is and translates into each
 /// baseline's form; `video` names the backend and the fields a baseline needs
 /// beyond the body, `video_shape` the stated shape the output is held to, and
 /// `reference_media` the body's `file://` references' files in order, for

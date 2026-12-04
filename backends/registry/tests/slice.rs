@@ -15,7 +15,7 @@ struct Copying;
 
 impl Kernel<Twice> for Copying {
     fn launch(&self, arguments: TwiceArgs<'_>) -> Result<()> {
-        evoserve::base::copy(arguments.out.handle(), arguments.x.handle())
+        hlse::base::copy(arguments.out.handle(), arguments.x.handle())
     }
 }
 "#;
@@ -26,8 +26,8 @@ struct Copying;
 
 impl Kernel<Twice> for Copying {
     fn launch(&self, arguments: TwiceArgs<'_>) -> Result<()> {
-        evoserve::base::copy(arguments.out.handle(), arguments.x.handle())?;
-        evoserve::base::copy(arguments.out.handle(), arguments.x.handle())
+        hlse::base::copy(arguments.out.handle(), arguments.x.handle())?;
+        hlse::base::copy(arguments.out.handle(), arguments.x.handle())
     }
 }
 "#;
@@ -114,14 +114,14 @@ impl Schedule for First {
 const PRELUDE: &str = r#"
 use std::num::NonZeroU32;
 
-use evoserve::Result;
-use evoserve::compute::Arg;
-use evoserve::decision::{Candidates, Pick};
-use evoserve::kernel::{Kernel, Op};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
-use evoserve::tensor::Tensor;
+use hlse::Result;
+use hlse::compute::Arg;
+use hlse::decision::{Candidates, Pick};
+use hlse::kernel::{Kernel, Op};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{Batch, Block, Budget, Group, Schedule, Shortage, Victim};
+use hlse::tensor::Tensor;
 
 struct Twice;
 
@@ -139,7 +139,7 @@ impl Op for Twice {
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<TwiceArgs<'a>> {
-        let [x, out] = evoserve::kernel::listed(Self::NAME, arguments)?;
+        let [x, out] = hlse::kernel::listed(Self::NAME, arguments)?;
         Ok(TwiceArgs {
             x: x.read()?,
             out: out.write()?,
@@ -157,16 +157,16 @@ fn tree() -> PathBuf {
 /// [`PRELUDE`]), built as the base builds a deployment's root crate ([`Module::build`]). Each
 /// case writes its crate in a directory of its own, so the builds of one case are incremental;
 /// clearing only this crate's Cargo fingerprint avoids stale mtime hits on filesystems with
-/// 1-second timestamp granularity while keeping `evoserve` cached.
+/// 1-second timestamp granularity while keeping `hlse` cached.
 fn build(name: &str, items: &[&str], main: &str) -> Module {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join("slice")
         .join(name);
     std::fs::create_dir_all(directory.join("src")).expect("the crate's directory");
-    let sdk = tree().join("sdk/evoserve");
+    let sdk = tree().join("sdk/hlse");
     let manifest = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\npublish = false\n\n\
-         [dependencies]\nevoserve = {{ path = {sdk:?} }}\n\n[workspace]\n"
+         [dependencies]\nhlse = {{ path = {sdk:?} }}\n\n[workspace]\n"
     );
     std::fs::write(directory.join("Cargo.toml"), manifest).expect("the manifest");
     std::fs::copy(tree().join("Cargo.lock"), directory.join("Cargo.lock")).expect("the lockfile");

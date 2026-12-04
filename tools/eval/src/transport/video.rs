@@ -1,4 +1,4 @@
-//! Video APIs: EvoServe's `/v1/videos`, sent as the task builds it, and the
+//! Video APIs: HLSE's `/v1/videos`, sent as the task builds it, and the
 //! native forms the baselines this harness compares with take for the same work.
 //!
 //! The synchronous route responds with the MP4 itself; the job route responds
@@ -10,7 +10,7 @@
 //! The baselines (SGLang, vLLM-Omni, FastVideo) take a video request in their
 //! own forms, which name the request's task as the MiniMax-H3 video family's
 //! forms do (`t2va`, `fl2va`, `ref2va`): the forms are those systems' APIs for
-//! that family, and EvoServe's body is translated into them so that each is
+//! that family, and HLSE's body is translated into them so that each is
 //! asked for the same work.
 
 use std::collections::BTreeMap;
@@ -54,7 +54,7 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
         .as_ref()
         .context("a video request carries its point's video settings")?;
     let payload = request.payload.clone();
-    if video.backend == VideoBackend::Evoserve {
+    if video.backend == VideoBackend::Hlse {
         return Ok(Native::Json(payload));
     }
     let shape = request
@@ -68,7 +68,7 @@ pub fn native_request(request: &TaskRequest) -> Result<Native> {
     let task = family_task(&references)?;
     let field = |key: &str| payload.get(key).cloned().unwrap_or(Value::Null);
     match video.backend {
-        VideoBackend::Evoserve => Ok(Native::Json(request.payload.clone())),
+        VideoBackend::Hlse => Ok(Native::Json(request.payload.clone())),
         VideoBackend::Sglang => {
             // Native admission names its resolution by the short edge and an aspect
             // ratio and its frames by a duration, which the point states as the

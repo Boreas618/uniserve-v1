@@ -24,7 +24,7 @@
 #include <exception>
 
 #include "vocab_embedding.h"
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 namespace {
 
@@ -329,7 +329,7 @@ __device__ __forceinline__ void mc_store_u4(uint32_t* dst, uint4 v) {
 //   kTableBf16 = true,  kOutBf16 = true  -> BF16 -> BF16 (row_u4 = hidden / 8)
 //   kTableBf16 = true,  kOutBf16 = false -> BF16 -> F32 (row_u4 = hidden / 4)
 template <typename IndexT, bool kTableBf16, bool kOutBf16>
-__global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_kernel(
+__global__ void __launch_bounds__(kThreads) hlse_vocab_embedding_kernel(
     const IndexT* ids,
     const void* table_ptr,
     void* out_ptr,
@@ -347,7 +347,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_kernel(
     int64_t vocab,
     int32_t tiles_per_row) {
   // The embedding table is a model parameter, which no kernel of a step writes.
-  EVOSERVE_PDL_CONSTANT(table_ptr);
+  HLSE_PDL_CONSTANT(table_ptr);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int64_t row_u4 = kOutBf16 ? (hidden >> 3) : (hidden >> 2);
@@ -457,7 +457,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_kernel(
 // ranks that own zero tokens in a step synchronize ring slot reuse safely, and polling local
 // unicast memory directly into `out`.
 template <typename IndexT, bool kTableBf16, bool kOutBf16>
-__global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_lamport_kernel(
+__global__ void __launch_bounds__(kThreads) hlse_vocab_embedding_lamport_kernel(
     const IndexT* ids,
     const void* table_ptr,
     void* out_ptr,
@@ -473,7 +473,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_lamport_ker
     int64_t vocab,
     int32_t tiles_per_row) {
   // The embedding table is a model parameter, which no kernel of a step writes.
-  EVOSERVE_PDL_CONSTANT(table_ptr);
+  HLSE_PDL_CONSTANT(table_ptr);
   const int32_t bid = static_cast<int32_t>(blockIdx.x);
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
   const int64_t row_u4 = kOutBf16 ? (hidden >> 3) : (hidden >> 2);
@@ -645,7 +645,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_vocab_embedding_lamport_ker
 
 namespace {
 
-int32_t refuse(evoserve_vocab_embedding_call* call, const char* message) {
+int32_t refuse(hlse_vocab_embedding_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -710,12 +710,12 @@ cudaError_t dispatch_dtypes(
     int32_t tiles_per_row) {
   auto kernel =
       (!table_bf16 && !out_bf16)
-          ? evoserve_vocab_embedding_kernel<IndexT, false, false>
+          ? hlse_vocab_embedding_kernel<IndexT, false, false>
           : ((!table_bf16 && out_bf16)
-                 ? evoserve_vocab_embedding_kernel<IndexT, false, true>
+                 ? hlse_vocab_embedding_kernel<IndexT, false, true>
                  : ((table_bf16 && out_bf16)
-                        ? evoserve_vocab_embedding_kernel<IndexT, true, true>
-                        : evoserve_vocab_embedding_kernel<IndexT, true, false>));
+                        ? hlse_vocab_embedding_kernel<IndexT, true, true>
+                        : hlse_vocab_embedding_kernel<IndexT, true, false>));
   return launch_pdl(
       kernel, grid, stream, ids, table_ptr, out_ptr, uc_buf, mc_buf, mc_flag, uc_flag, state,
       rank, nranks, tokens, hidden, first, table_rows, vocab, tiles_per_row);
@@ -743,18 +743,18 @@ cudaError_t dispatch_dtypes_lamport(
     int32_t tiles_per_row) {
   auto kernel =
       (!table_bf16 && !out_bf16)
-          ? evoserve_vocab_embedding_lamport_kernel<IndexT, false, false>
+          ? hlse_vocab_embedding_lamport_kernel<IndexT, false, false>
           : ((!table_bf16 && out_bf16)
-                 ? evoserve_vocab_embedding_lamport_kernel<IndexT, false, true>
+                 ? hlse_vocab_embedding_lamport_kernel<IndexT, false, true>
                  : ((table_bf16 && out_bf16)
-                        ? evoserve_vocab_embedding_lamport_kernel<IndexT, true, true>
-                        : evoserve_vocab_embedding_lamport_kernel<IndexT, true, false>));
+                        ? hlse_vocab_embedding_lamport_kernel<IndexT, true, true>
+                        : hlse_vocab_embedding_lamport_kernel<IndexT, true, false>));
   return launch_pdl(
       kernel, grid, stream, ids, table_ptr, out_ptr, uc_base, mc_base, lamport_state, rank, nranks,
       tokens, hidden, first, table_rows, vocab, tiles_per_row);
 }
 
-int32_t launch(evoserve_vocab_embedding_call* call, cudaStream_t stream) {
+int32_t launch(hlse_vocab_embedding_call* call, cudaStream_t stream) {
   if (call->tokens <= 0) {
     return 0;
   }
@@ -772,23 +772,23 @@ int32_t launch(evoserve_vocab_embedding_call* call, cudaStream_t stream) {
     return refuse(call, "vocab_embedding requires 16-byte aligned table and out");
   }
   bool table_bf16 = false;
-  if (call->table_dtype == EVOSERVE_DTYPE_BF16) {
+  if (call->table_dtype == HLSE_DTYPE_BF16) {
     table_bf16 = true;
-  } else if (call->table_dtype != EVOSERVE_DTYPE_F32) {
+  } else if (call->table_dtype != HLSE_DTYPE_F32) {
     return refuse(call, "vocab_embedding supports F32 or BF16 table");
   }
   bool out_bf16 = false;
   int64_t out_elem_bytes = 4;
-  if (call->out_dtype == EVOSERVE_DTYPE_BF16) {
+  if (call->out_dtype == HLSE_DTYPE_BF16) {
     out_bf16 = true;
     out_elem_bytes = 2;
-  } else if (call->out_dtype != EVOSERVE_DTYPE_F32) {
+  } else if (call->out_dtype != HLSE_DTYPE_F32) {
     return refuse(call, "vocab_embedding supports F32 or BF16 output");
   }
   int64_t id_bytes = 0;
-  if (call->ids_dtype == EVOSERVE_DTYPE_U32 || call->ids_dtype == EVOSERVE_DTYPE_I32) {
+  if (call->ids_dtype == HLSE_DTYPE_U32 || call->ids_dtype == HLSE_DTYPE_I32) {
     id_bytes = 4;
-  } else if (call->ids_dtype == EVOSERVE_DTYPE_I64) {
+  } else if (call->ids_dtype == HLSE_DTYPE_I64) {
     id_bytes = 8;
   } else {
     return refuse(call, "vocab_embedding supports U32, I32, or I64 token ids");
@@ -834,13 +834,13 @@ int32_t launch(evoserve_vocab_embedding_call* call, cudaStream_t stream) {
           static_cast<void*>(static_cast<char*>(call->out) + first_tok * out_row_bytes);
 
       cudaError_t status = cudaSuccess;
-      if (call->ids_dtype == EVOSERVE_DTYPE_U32) {
+      if (call->ids_dtype == HLSE_DTYPE_U32) {
         status = dispatch_dtypes_lamport<uint32_t>(
             table_bf16, out_bf16, grid, stream, reinterpret_cast<const uint32_t*>(ids_slice),
             call->table, out_slice, call->lamport_unicast, call->lamport_multicast, lamport_state,
             call->rank, call->ranks, chunk, call->hidden, call->first, call->table_rows,
             call->vocab, tiles_per_row);
-      } else if (call->ids_dtype == EVOSERVE_DTYPE_I32) {
+      } else if (call->ids_dtype == HLSE_DTYPE_I32) {
         status = dispatch_dtypes_lamport<int32_t>(
             table_bf16, out_bf16, grid, stream, reinterpret_cast<const int32_t*>(ids_slice),
             call->table, out_slice, call->lamport_unicast, call->lamport_multicast, lamport_state,
@@ -876,14 +876,14 @@ int32_t launch(evoserve_vocab_embedding_call* call, cudaStream_t stream) {
         static_cast<void*>(static_cast<char*>(call->out) + first_tok * out_row_bytes);
 
     cudaError_t status = cudaSuccess;
-    if (call->ids_dtype == EVOSERVE_DTYPE_U32) {
+    if (call->ids_dtype == HLSE_DTYPE_U32) {
       status = dispatch_dtypes<uint32_t>(
           table_bf16, out_bf16, grid, stream, reinterpret_cast<const uint32_t*>(ids_slice),
           call->table, out_slice, static_cast<void*>(uc + kTwoShotOffset),
           static_cast<void*>(mc + kTwoShotOffset), mc_flag, uc_flag, state, call->rank,
           call->ranks, chunk, call->hidden, call->first, call->table_rows, call->vocab,
           tiles_per_row);
-    } else if (call->ids_dtype == EVOSERVE_DTYPE_I32) {
+    } else if (call->ids_dtype == HLSE_DTYPE_I32) {
       status = dispatch_dtypes<int32_t>(
           table_bf16, out_bf16, grid, stream, reinterpret_cast<const int32_t*>(ids_slice),
           call->table, out_slice, static_cast<void*>(uc + kTwoShotOffset),
@@ -907,7 +907,7 @@ int32_t launch(evoserve_vocab_embedding_call* call, cudaStream_t stream) {
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_vocab_embedding_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_vocab_embedding_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

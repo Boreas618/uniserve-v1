@@ -2,7 +2,7 @@
 
 ``packages/kernels/builtin-kernels/kernels/attention`` holds the programs the
 ``paged_attention`` kernel launches over the pages an appended context lends
-(``evoserve::context::Pages``). A step of one stride (a verification of drafts)
+(``hlse::context::Pages``). A step of one stride (a verification of drafts)
 lays row ``r`` over the tokens ``r · span .. (r + 1) · span``: its
 ``queries[r]`` queries first, at the positions ``lengths[r] − queries[r] ..
 lengths[r]``, and the span's other tokens no row's. These checks hold the two

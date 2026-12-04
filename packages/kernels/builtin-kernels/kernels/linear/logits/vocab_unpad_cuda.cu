@@ -274,14 +274,14 @@ __device__ __forceinline__ void vocab_unpad_impl(
                                    tiles_per_shard);                                              \
   }
 
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_bf16_to_f32, __nv_bfloat16, float)
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_f16_to_f32, __half, float)
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_f32_to_f32, float, float)
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_bf16_to_bf16, __nv_bfloat16, __nv_bfloat16)
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_f16_to_f16, __half, __half)
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_f32_to_bf16, float, __nv_bfloat16)
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_f32_to_f16, float, __half)
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_bf16_to_f16, __nv_bfloat16, __half)
-DEFINE_VOCAB_UNPAD(evoserve_vocab_unpad_f16_to_bf16, __half, __nv_bfloat16)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_bf16_to_f32, __nv_bfloat16, float)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_f16_to_f32, __half, float)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_f32_to_f32, float, float)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_bf16_to_bf16, __nv_bfloat16, __nv_bfloat16)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_f16_to_f16, __half, __half)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_f32_to_bf16, float, __nv_bfloat16)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_f32_to_f16, float, __half)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_bf16_to_f16, __nv_bfloat16, __half)
+DEFINE_VOCAB_UNPAD(hlse_vocab_unpad_f16_to_bf16, __half, __nv_bfloat16)
 
 #undef DEFINE_VOCAB_UNPAD

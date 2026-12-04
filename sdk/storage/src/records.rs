@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use evoserve_core::key::Key;
-pub use evoserve_core::storage::{Segment, Sharing};
+pub use hlse_core::key::Key;
+pub use hlse_core::storage::{Segment, Sharing};
 
 /// Where a storage's physical storage is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

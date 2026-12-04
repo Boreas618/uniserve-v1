@@ -1,7 +1,7 @@
 """Case 1's baseline table: each restart's window, beside its measures.
 
 Each window of scripts/restartable.py with the parts of its down time read from
-the server's log, beside the measures `evoserve-eval check-case` computed for
+the server's log, beside the measures `hlse-eval check-case` computed for
 the window. Usage: report_restarts.py BUNDLE STATE > restarts.md
 """
 

@@ -43,7 +43,7 @@ pub(in crate::server) struct Exposing {
     ranges: Vec<Exposed>,
     bytes: Vec<Bytes>,
     fabric: Vec<Option<FabricExport>>,
-    transport: evoserve::kv::Transport,
+    transport: hlse::kv::Transport,
     write: bool,
 }
 
@@ -53,7 +53,7 @@ impl Exposing {
         ranges: Vec<Exposed>,
         bytes: Vec<Bytes>,
         fabric: Vec<Option<FabricExport>>,
-        transport: evoserve::kv::Transport,
+        transport: hlse::kv::Transport,
         write: bool,
     ) -> Self {
         Self {
@@ -225,7 +225,7 @@ impl Exposures {
         client: ClientId,
         request: u64,
         exposing: Exposing,
-    ) -> (u64, Vec<Exposed>, evoserve::kv::Transport, bool) {
+    ) -> (u64, Vec<Exposed>, hlse::kv::Transport, bool) {
         let number = self.next_registration;
         self.next_registration += 1;
         self.staged.insert(client);

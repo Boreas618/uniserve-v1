@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of the routed MXFP4 first product's module entry (`evoserve_launch`).
+// The call structure of the routed MXFP4 first product's module entry (`hlse_launch`).
 //
 // The package launches the module positionally (`quantized_moe.rs`): the compile base packs the
 // launch's arguments into this structure by the signature the module's `metadata.json` states
@@ -12,10 +12,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
 /// One MXFP4 first-product launch, as the trtllm-gen batched-GEMM entry reads it: MXFP8 activations, MXFP4 weights, MXFP8 output.
-struct evoserve_gather_gemm_mxfp4_call {
+struct hlse_gather_gemm_mxfp4_call {
   /// `[tokens, hidden]` U8: the tokens' E4M3 codes (the product gathers each permuted row's token itself).
   const void * hidden;
   /// `[tokens, hidden / 32]` U8: the tokens' UE8M0 block scales, row-major.
@@ -65,32 +65,32 @@ struct evoserve_gather_gemm_mxfp4_call {
   /// The element type of `out` (`abi::code`): the bytes of the codes, `u8`.
   int64_t dtype;
   /// NUL-terminated refusal message on nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(evoserve_gather_gemm_mxfp4_call) == 704, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, hidden) == 0, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, hidden_scale) == 8, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, weights) == 16, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, weight_scales) == 24, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, tile_to_expert) == 32, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, tile_to_limit) == 40, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, permuted_to_token) == 48, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, num_non_exiting_tiles) == 56, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, total_padded_tokens) == 64, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, out) == 72, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, out_scale) == 80, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, workspace) == 88, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, workspace_bytes) == 96, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, tokens) == 104, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, routes) == 112, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, hidden_size) == 120, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, intermediate) == 128, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, experts) == 136, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, top) == 144, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, tile_m) == 152, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, tile_n) == 160, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, cluster_m) == 168, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, cluster_n) == 176, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, dtype) == 184, "the package's packing of evoserve_gather_gemm_mxfp4_call");
-static_assert(offsetof(evoserve_gather_gemm_mxfp4_call, error) == 192, "the package's packing of evoserve_gather_gemm_mxfp4_call");
+static_assert(sizeof(hlse_gather_gemm_mxfp4_call) == 704, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, hidden) == 0, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, hidden_scale) == 8, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, weights) == 16, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, weight_scales) == 24, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, tile_to_expert) == 32, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, tile_to_limit) == 40, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, permuted_to_token) == 48, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, num_non_exiting_tiles) == 56, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, total_padded_tokens) == 64, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, out) == 72, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, out_scale) == 80, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, workspace) == 88, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, workspace_bytes) == 96, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, tokens) == 104, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, routes) == 112, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, hidden_size) == 120, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, intermediate) == 128, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, experts) == 136, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, top) == 144, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, tile_m) == 152, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, tile_n) == 160, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, cluster_m) == 168, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, cluster_n) == 176, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, dtype) == 184, "the package's packing of hlse_gather_gemm_mxfp4_call");
+static_assert(offsetof(hlse_gather_gemm_mxfp4_call, error) == 192, "the package's packing of hlse_gather_gemm_mxfp4_call");

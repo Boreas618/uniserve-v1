@@ -1,4 +1,4 @@
-//! The allocator host: the queue pair's allocator (`evoserve::allocator::Allocator`, registered
+//! The allocator host: the queue pair's allocator (`hlse::allocator::Allocator`, registered
 //! at the key `allocator`) instantiated on the scheduler's thread, answering the buffer pool's
 //! questions.
 //!
@@ -7,7 +7,7 @@
 //! offsets, or `migrate(demands)`'s moves when the pool asks it to make room. Places the pool
 //! learns are free (`Completion::Freed`) go to `deallocate`. The allocator holds no memory: the
 //! pool checks every answer against its own ledger, so a wrong answer costs a refusal or memory
-//! and never a page (`evoserve::allocator`). The pool starts each move it accepts as it takes the
+//! and never a page (`hlse::allocator`). The pool starts each move it accepts as it takes the
 //! answer (`Completion::Move`) and refuses the others without a word to the queue pair, so a
 //! destination whose move had not started when the pool asks its next question goes to
 //! `deallocate` too: the allocator would otherwise hold those bytes for as long as it serves, and
@@ -30,7 +30,7 @@
 //! module answer, which learns them.
 //!
 //! A shared arena may be full of the other epoch's pages when an instance first names it, so
-//! `allocator::held` delivers them a batch at a time (`evoserve::allocator::FETCH_MAX_PAGES`),
+//! `allocator::held` delivers them a batch at a time (`hlse::allocator::FETCH_MAX_PAGES`),
 //! and the batch that first delivers pages to a call replenishes the call's budget
 //! (`registry::replenish_budget`): the fuel bounds an instance's work per batch of pages it learns,
 //! as it bounds a call's work per question, whatever the arena holds. A batch a call reads again
@@ -44,7 +44,7 @@
 //! give back thousands of pages, so a fixed budget per call would fault the allocator under a
 //! load it serves; the budget per item keeps every call bounded.
 //!
-//! An arena is work for a call as well (`evoserve::allocator::GRANULARITY`): an instance may
+//! An arena is work for a call as well (`hlse::allocator::GRANULARITY`): an instance may
 //! index an arena's bytes the first time it names it, and rebuild that index the first time it
 //! names it after its bytes changed, which a target's arena does every few hundred milliseconds
 //! as its device's quota gives it room. Such a call counts one item for each granule of the arena
@@ -60,11 +60,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use evoserve::allocator::{
+use hlse::allocator::{
     Arena, Demand, FETCH_MAX_PAGES, GRANULARITY, Location, Medium, Move, Page, Room,
 };
-use evoserve::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
-use evoserve::request::{Request as View, RequestId as ViewId};
+use hlse::objects::{AllocatorHostObject, ClockObject, RequestStoreObject};
+use hlse::request::{Request as View, RequestId as ViewId};
 use proto::request::RequestId;
 use registry::{Access, Module, Registry};
 use service::lock;
@@ -535,7 +535,7 @@ impl Allocator {
         let items = pages.len();
         let named: BTreeSet<u32> = pages.iter().map(|page| page.arena).collect();
         let deallocated = self.call::<_, ()>(
-            evoserve::abi::allocator::DEALLOCATE,
+            hlse::abi::allocator::DEALLOCATE,
             &(pages,),
             items,
             (&named, false),
@@ -554,7 +554,7 @@ impl Allocator {
         }
     }
 
-    /// The serving instance's room for each of `sizes` ([`evoserve::allocator::Allocator::room`]):
+    /// The serving instance's room for each of `sizes` ([`hlse::allocator::Allocator::room`]):
     /// how many pages of it `allocate` would place now without a move, at most its `enough`.
     /// `None` when the instance does not count room (a reply of another length), which leaves
     /// the caller to count free bytes; a fault of the deployment's allocator makes the built-in
@@ -570,7 +570,7 @@ impl Allocator {
         let items = sizes.len();
         let named: BTreeSet<u32> = sizes.iter().map(|size| size.arena).collect();
         let counted = self.call::<_, Vec<u64>>(
-            evoserve::abi::allocator::ROOM,
+            hlse::abi::allocator::ROOM,
             &(sizes.to_vec(),),
             items,
             (&named, false),
@@ -655,7 +655,7 @@ impl Allocator {
             // page held and every arena's granules are work it is asked.
             let items = demands.len() + lock(&self.host.0).held.len();
             let moves: Vec<Move> = self.call(
-                evoserve::abi::allocator::MIGRATE,
+                hlse::abi::allocator::MIGRATE,
                 &(demands.to_vec(),),
                 items,
                 (&named, true),
@@ -667,7 +667,7 @@ impl Allocator {
             return Ok(Asked::Moves(moves));
         }
         let offsets: Vec<Option<u64>> = self.call(
-            evoserve::abi::allocator::ALLOCATE,
+            hlse::abi::allocator::ALLOCATE,
             &(demands.to_vec(),),
             demands.len(),
             (&named, false),
@@ -714,7 +714,7 @@ impl Allocator {
         (named, every): (&BTreeSet<u32>, bool),
     ) -> Result<R, Fault> {
         let input =
-            evoserve::abi::encode(arguments).map_err(|error| Fault::Illegal(error.to_string()))?;
+            hlse::abi::encode(arguments).map_err(|error| Fault::Illegal(error.to_string()))?;
 
         // Every call reads the held places from the start of its own reach.
         lock(&self.host.0).fetched.clear();
@@ -726,7 +726,7 @@ impl Allocator {
         self.registry.set_fuel(self.fuel);
 
         let output = output.map_err(Fault::Package)?;
-        evoserve::abi::decode(&output).map_err(|error| Fault::Illegal(error.to_string()))
+        hlse::abi::decode(&output).map_err(|error| Fault::Illegal(error.to_string()))
     }
 
     /// The items of work the arenas a call names ask of it: one for every [`GRANULARITY`] bytes
@@ -737,7 +737,7 @@ impl Allocator {
     /// every arena, each time.
     ///
     /// Only the arenas of `named` are recorded at their bytes now: the instance brings its index
-    /// of an arena a call names up to its bytes within that call (`evoserve::allocator`), and
+    /// of an arena a call names up to its bytes within that call (`hlse::allocator`), and
     /// fuel given once for that work is not given again. A migration's count of the arenas it
     /// does not name is fuel for its ranking alone: the pool asks `migrate(&[])` at the end of
     /// every step, which names no arena and indexes none, so recording the arenas it counts

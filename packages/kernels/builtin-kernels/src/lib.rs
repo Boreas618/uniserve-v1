@@ -1,5 +1,5 @@
 //! Built-in numerical kernels, safetensors weight loader (`load/safetensors`), and host storage
-//! tier (`Tier: host`) compiled into `evoserve-builtins`.
+//! tier (`Tier: host`) compiled into `hlse-builtins`.
 
 mod attention;
 mod core;

@@ -42,7 +42,7 @@ pub fn anonymous(size: usize) -> io::Result<File> {
     }
 
     let descriptor = rustix::fs::memfd_create(
-        c"evoserve-media",
+        c"hlse-media",
         MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
     )?;
     let file = File::from(descriptor);

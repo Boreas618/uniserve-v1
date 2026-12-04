@@ -47,7 +47,7 @@ use crate::updates::observe::{
     Baseline, Observer, Trial, controller_options, span as observe_span,
 };
 use crate::updates::update::{EpochSwitch, Node, Recovery, Update};
-use evoserve_core::updater as core;
+use hlse_core::updater as core;
 
 /// Whether `path` is a step-effect option the daemon applies itself, rather than one the
 /// engines' schedulers read from [`proto::config::Tuning`].

@@ -36,10 +36,10 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from evoserve_testing import admin, client, updates
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import admin, client, updates
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,

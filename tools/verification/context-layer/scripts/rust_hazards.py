@@ -23,7 +23,7 @@ hazard mutates. The device-side sibling of `KeepLive` (the copy of the
 recurrent states by the indices the fused verification epilogue derives from
 each row's last accepted token) is checked verbatim in the engine's runner.
 
-Compiles an isolated `evoserve_core` crate (`collections`, `machine`, `key`,
+Compiles an isolated `hlse_core` crate (`collections`, `machine`, `key`,
 `sha256`, `contexts`) with `rustc` against cached `vstd`/`verus_builtin`
 artifacts.
 
@@ -636,7 +636,7 @@ def build(
     shared_hazards.copy_core_subset(CORE_ROOTS, src)
     shared_hazards.apply_mutations(src, mutations)
 
-    lib = tmp / "libevoserve_core.rlib"
+    lib = tmp / "libhlse_core.rlib"
     res = shared_hazards.compile_core_rlib(src, lib, deps_tuple)
     if res.returncode != 0:
         return src / "lib.rs", f"crate compile failed:\n{res.stderr[-1500:]}"

@@ -202,7 +202,7 @@ __device__ __forceinline__ void twoshot_reduce_broadcast_512(
 
 }  // namespace
 
-__global__ void __launch_bounds__(512) evoserve_ar_oneshot_f32(
+__global__ void __launch_bounds__(512) hlse_ar_oneshot_f32(
     const void* src_ptr,
     void* dst_ptr,
     void* uc_buf0,
@@ -273,7 +273,7 @@ __global__ void __launch_bounds__(512) evoserve_ar_oneshot_f32(
 #endif
 }
 
-__global__ void __launch_bounds__(512) evoserve_ar_oneshot_bf16(
+__global__ void __launch_bounds__(512) hlse_ar_oneshot_bf16(
     const void* src_ptr,
     void* dst_ptr,
     void* uc_buf0,
@@ -345,7 +345,7 @@ __global__ void __launch_bounds__(512) evoserve_ar_oneshot_bf16(
 }
 
 template <bool kBf16>
-__global__ void __launch_bounds__(512) evoserve_ar_twoshot(
+__global__ void __launch_bounds__(512) hlse_ar_twoshot(
     const void* src_ptr,
     void* dst_ptr,
     void* uc_buf,
@@ -629,7 +629,7 @@ __device__ __forceinline__ uint4 ar_poll_reduce_canonical(
 // pre-filled with `-0.0bf16` via `Fill::Bits16(0x8000)`, zero init barrier, canonical `0..NRanks-1`
 // FP32 reduction, 256-bit GPU-scope prior-ring peer clears overlapped with NVSwitch transit).
 template <int NRanks>
-__global__ void __launch_bounds__(kBtThreads, 1) evoserve_ar_lamport_bf16(
+__global__ void __launch_bounds__(kBtThreads, 1) hlse_ar_lamport_bf16(
     void* x_ptr,
     void* bt_unicast,
     void* bt_multicast,
@@ -743,7 +743,7 @@ __global__ void __launch_bounds__(kBtThreads, 1) evoserve_ar_lamport_bf16(
 // canonical `0..NRanks-1` FP32 reduce + `multimem.st` Stage-2 broadcast + inline Stage-1 clears ->
 // zero-barrier Stage-3 in-place writeback + inline Stage-2 clears.
 template <int NRanks>
-__global__ void __launch_bounds__(kBtThreads) evoserve_ar_bt_twoshot_bf16(
+__global__ void __launch_bounds__(kBtThreads) hlse_ar_bt_twoshot_bf16(
     void* x_ptr,
     void* bt_unicast,
     void* bt_multicast,
@@ -889,7 +889,7 @@ cudaError_t launch_pdl_block(
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
-int32_t refuse(evoserve_all_reduce_call* call, const char* message) {
+int32_t refuse(hlse_all_reduce_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -930,7 +930,7 @@ cudaError_t launch_pdl(void (*kernel)(Args...), int grid, cudaStream_t stream, A
   return cudaLaunchKernelEx(&config, kernel, args...);
 }
 
-int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
+int32_t launch(hlse_all_reduce_call* call, cudaStream_t stream) {
   if (call->count <= 0) {
     return 0;
   }
@@ -946,10 +946,10 @@ int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
 
   bool is_bf16 = false;
   int64_t elem_bytes = 0;
-  if (call->dtype == EVOSERVE_DTYPE_BF16 && call->count % 8 == 0) {
+  if (call->dtype == HLSE_DTYPE_BF16 && call->count % 8 == 0) {
     is_bf16 = true;
     elem_bytes = 2;
-  } else if (call->dtype == EVOSERVE_DTYPE_F32 && call->count % 4 == 0) {
+  } else if (call->dtype == HLSE_DTYPE_F32 && call->count % 4 == 0) {
     is_bf16 = false;
     elem_bytes = 4;
   } else {
@@ -984,9 +984,9 @@ int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
       const int lgrid = needed < 1 ? 1 : (needed < sms ? static_cast<int>(needed) : sms);
       auto* lstate = reinterpret_cast<uint64_t*>(call->bt_local);
       auto kernel = call->ranks == 2
-                        ? evoserve_ar_lamport_bf16<2>
-                        : (call->ranks == 4 ? evoserve_ar_lamport_bf16<4>
-                                            : evoserve_ar_lamport_bf16<8>);
+                        ? hlse_ar_lamport_bf16<2>
+                        : (call->ranks == 4 ? hlse_ar_lamport_bf16<4>
+                                            : hlse_ar_lamport_bf16<8>);
       cudaError_t status = launch_pdl_block(
           kernel, lgrid, kBtThreads, stream, call->x, call->bt_unicast, call->bt_multicast,
           lstate, call->rank, n_u4);
@@ -999,9 +999,9 @@ int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
         const int bgrid = needed < 1 ? 1 : (needed < sms ? static_cast<int>(needed) : sms);
         auto* lstate = reinterpret_cast<uint64_t*>(static_cast<char*>(call->bt_local) + 256);
         auto kernel = call->ranks == 2
-                          ? evoserve_ar_bt_twoshot_bf16<2>
-                          : (call->ranks == 4 ? evoserve_ar_bt_twoshot_bf16<4>
-                                              : evoserve_ar_bt_twoshot_bf16<8>);
+                          ? hlse_ar_bt_twoshot_bf16<2>
+                          : (call->ranks == 4 ? hlse_ar_bt_twoshot_bf16<4>
+                                              : hlse_ar_bt_twoshot_bf16<8>);
         cudaError_t status = launch_pdl_block(
             kernel, bgrid, kBtThreads, stream, call->x, call->bt_unicast, call->bt_multicast,
             call->bt_peers, lstate, call->bt_region_bytes, call->rank, n_u4, slice_u4);
@@ -1014,7 +1014,7 @@ int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
     auto* mc_flag = reinterpret_cast<uint64_t*>(mc + kFlagBaseOffset + kOneShotFlagOffset);
     auto* uc_flag = reinterpret_cast<uint64_t*>(uc + kFlagBaseOffset + kOneShotFlagOffset);
     auto* state = reinterpret_cast<uint64_t*>(local + kLocalOneShotOffset);
-    auto kernel = is_bf16 ? evoserve_ar_oneshot_bf16 : evoserve_ar_oneshot_f32;
+    auto kernel = is_bf16 ? hlse_ar_oneshot_bf16 : hlse_ar_oneshot_f32;
     const int64_t n_u4 = is_bf16 ? (call->count >> 3) : (call->count >> 2);
     const int64_t needed_ctas = (n_u4 + kThreads - 1) / kThreads;
     int oneshot_grid = needed_ctas < 1 ? 1 : (needed_ctas < grid ? static_cast<int>(needed_ctas) : grid);
@@ -1029,7 +1029,7 @@ int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
   auto* mc_flag = reinterpret_cast<uint64_t*>(mc + kFlagBaseOffset + kTwoShotFlagOffset);
   auto* uc_flag = reinterpret_cast<uint64_t*>(uc + kFlagBaseOffset + kTwoShotFlagOffset);
   auto* state = reinterpret_cast<uint64_t*>(local + kLocalTwoShotOffset);
-  auto kernel = is_bf16 ? evoserve_ar_twoshot<true> : evoserve_ar_twoshot<false>;
+  auto kernel = is_bf16 ? hlse_ar_twoshot<true> : hlse_ar_twoshot<false>;
   const int64_t chunk_elems = kTwoShotBytes / elem_bytes;
   for (int64_t offset_elems = 0; offset_elems < call->count; offset_elems += chunk_elems) {
     const int64_t this_elems =
@@ -1066,7 +1066,7 @@ int32_t launch(evoserve_all_reduce_call* call, cudaStream_t stream) {
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_all_reduce_call* call, void* stream) {
+extern "C" int32_t hlse_launch(hlse_all_reduce_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

@@ -47,7 +47,7 @@ const KEYS: &str = "keys";
 const KEY: &str = "seal";
 
 /// The first line of every record: the format's name and version.
-const FORMAT: &str = "evoserve-seal 1";
+const FORMAT: &str = "hlse-seal 1";
 
 /// How a reader trusts a sealed tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

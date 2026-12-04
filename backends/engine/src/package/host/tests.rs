@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use evoserve::mesh::Split;
+use hlse::mesh::Split;
 use registry::Handles;
 use tensor::{DType, Device, Tensor};
 
 use super::{Files, Read, Slot, TensorHost, code, lend_slot, rebind_slot};
 
-const ROW_MAJOR: evoserve::checkpoint::Layout = evoserve::checkpoint::Layout::ROW_MAJOR;
+const ROW_MAJOR: hlse::checkpoint::Layout = hlse::checkpoint::Layout::ROW_MAJOR;
 
 /// A model opened again after a trap reads its weights from what its first `open` read: the
 /// new instance's host has no loader, and a weight stored as it is read binds the tensor the
@@ -54,8 +54,8 @@ fn a_model_opened_again_reads_its_weights_without_a_loader() {
 /// bound anew is bound back to the caller's handle.
 #[test]
 fn a_reference_call_keeps_the_identity_of_a_tensor_it_wrote_in_place() {
-    use evoserve::abi::Argument;
-    use evoserve_core::Access;
+    use hlse::abi::Argument;
+    use hlse_core::Access;
 
     let mut host =
         TensorHost::reopened(Files::at(PathBuf::from("/nonexistent")), Read::default());
@@ -238,7 +238,7 @@ fn a_drafter_released_apart_is_read_as_a_component_of_the_models_checkpoint() {
     use std::collections::BTreeMap;
     use std::sync::Mutex;
 
-    use evoserve::checkpoint::DRAFTER;
+    use hlse::checkpoint::DRAFTER;
     use nn::{FileIdentity, RetainedWeights, Shape, WeightKey, WeightLoader};
     use safetensors::tensor::{Dtype as SafeDtype, TensorView};
 
@@ -376,10 +376,10 @@ fn call<T: serde::de::DeserializeOwned>(
     method: u32,
     input: &impl serde::Serialize,
 ) -> Result<Result<T, String>, registry::Fault> {
-    let input = evoserve::abi::encode(input).unwrap();
+    let input = hlse::abi::encode(input).unwrap();
     let reply = objects.dispatch_object(handle, interface, method, &input)?;
     Ok(reply
-        .map(|bytes| evoserve::abi::decode::<T>(&bytes[1..]).unwrap())
+        .map(|bytes| hlse::abi::decode::<T>(&bytes[1..]).unwrap())
         .map_err(|error| error.to_string()))
 }
 
@@ -636,7 +636,7 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
     use std::sync::{Arc, Mutex};
 
     use compile::Build;
-    use evoserve::abi::Argument;
+    use hlse::abi::Argument;
     use nn::{Checkpoint, RetainedWeights, Shape, WeightKey, WeightLoader};
     use ops::compute::Sources;
     use safetensors::tensor::{Dtype as SafeDtype, TensorView};
@@ -753,25 +753,25 @@ fn derived_open_weights_are_retained_by_provenance_and_reused_across_opens() {
             )
             .unwrap();
 
-        const TMP_FILES: &[evoserve::compute::File] = &[evoserve::compute::File {
+        const TMP_FILES: &[hlse::compute::File] = &[hlse::compute::File {
             path: "tmp.cu",
             package: "test-pkg",
             file: "tmp.cu",
         }];
-        const PACK_FILES: &[evoserve::compute::File] = &[evoserve::compute::File {
+        const PACK_FILES: &[hlse::compute::File] = &[hlse::compute::File {
             path: "pack.cu",
             package: "test-pkg",
             file: "pack.cu",
         }];
         let compile_src = |objects: &mut registry::Objects,
-                           files: &'static [evoserve::compute::File]|
+                           files: &'static [hlse::compute::File]|
          -> u32 {
-            let payload = evoserve::abi::encode(&(
-                evoserve::compute::Source::Cuda {
+            let payload = hlse::abi::encode(&(
+                hlse::compute::Source::Cuda {
                     files,
                     module: "build",
                 },
-                Vec::<(&str, evoserve::compute::Value)>::new(),
+                Vec::<(&str, hlse::compute::Value)>::new(),
             ))
             .unwrap();
             call::<u32>(objects, (device, "Device"), 3, &(payload,))

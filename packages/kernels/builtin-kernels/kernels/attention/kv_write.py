@@ -23,7 +23,7 @@ and nothing outside the rows' tables, whatever slots it was handed.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 #: Largest finite FP8 E4M3 magnitude used for unit-scale FP8 cache writes.
 E4M3_MAX = tl.constexpr(448.0)

@@ -1,6 +1,6 @@
 """Build module for native Blackwell-PDL CUDA `prepare_inputs`."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 SIGNATURE = {
     "lengths": "*i32",

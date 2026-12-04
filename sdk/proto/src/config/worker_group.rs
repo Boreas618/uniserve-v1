@@ -503,7 +503,7 @@ impl WorkerGroupConfig {
 
     /// One block tensor-parallel over every rank.
     ///
-    /// The `evoserve` CLI uses this rank layout when no `--worker-groups` configuration
+    /// The `hlse` CLI uses this rank layout when no `--worker-groups` configuration
     /// is given, and the default engine settings and the simulation use it. A
     /// deployment with several blocks, or with other partitions, writes
     /// its own configuration.
@@ -910,7 +910,7 @@ mod tests {
             if !model_path.is_dir() {
                 continue;
             }
-            // Each published deployment is a package, whose `[package.metadata.evoserve]`
+            // Each published deployment is a package, whose `[package.metadata.hlse]`
             // states its layout.
             for entry in std::fs::read_dir(&model_path).unwrap() {
                 let entry_path = entry.unwrap().path();
@@ -921,7 +921,7 @@ mod tests {
                 let text = std::fs::read_to_string(&path).unwrap();
                 // The package's layout is its options' `[[worker_groups]]` tables.
                 let manifest: toml::Table = toml::from_str(&text).unwrap();
-                let mut config = manifest["package"]["metadata"]["evoserve"]
+                let mut config = manifest["package"]["metadata"]["hlse"]
                     .as_table()
                     .unwrap()
                     .clone();

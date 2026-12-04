@@ -104,7 +104,7 @@ fn an_unproven_connection_from_another_host_is_served_nothing() {
                 offset: 0,
                 bytes: 64,
             }],
-            transport: evoserve::kv::Transport::Nixl,
+            transport: hlse::kv::Transport::Nixl,
             write: true,
         },
         protocol::Request::Close,
@@ -171,7 +171,7 @@ fn an_unproven_connection_from_another_host_is_served_nothing() {
     let reached = peer.expose(
         "other".into(),
         vec![other],
-        evoserve::kv::Transport::Nixl,
+        hlse::kv::Transport::Nixl,
         false,
     );
     assert_eq!(server_error(reached), ErrorKind::Invalid);
@@ -222,7 +222,7 @@ fn an_exposure_reaches_its_ranges_alone_and_writes_none_it_may_not() {
 
     let mut peer = Client::connect_peer(&server.tcp, "model", &PEER_SECRET).unwrap();
     let mut expose = |ranges: Vec<Extent>, write: bool| {
-        peer.expose("model".into(), ranges, evoserve::kv::Transport::Nixl, write)
+        peer.expose("model".into(), ranges, hlse::kv::Transport::Nixl, write)
     };
     // Past the weights' 32 bytes, into the norms packed after them, and past the cache's.
     assert_eq!(
@@ -353,7 +353,7 @@ fn a_borrow_whose_connection_closes_mid_read_keeps_its_blocks_until_the_read_is_
     let read = protocol::Request::Expose {
         deployment: "model".into(),
         ranges,
-        transport: evoserve::kv::Transport::Nixl,
+        transport: hlse::kv::Transport::Nixl,
         write: false,
     };
     borrower.submit(&read, &[]).unwrap();

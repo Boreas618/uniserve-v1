@@ -5,7 +5,7 @@ entrypoint, and optional `ROPE_MODE` / `CENTRED` fields specialize the
 128-dim kernels at compile time.
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 ROPE_KV_SIGNATURE = {
     "query": "*bf16",
@@ -172,82 +172,82 @@ _ROPE_WRITE_MULTI_128_BASES = (
 
 #: Each kernel's warps and signature. The rope/KV stages read their RMSNorm
 #: gains before their dependency wait, which the source declares
-#: (`EVOSERVE_PDL_CONSTANT`).
+#: (`HLSE_PDL_CONSTANT`).
 KERNELS = {
-    "evoserve_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE),
-    "evoserve_rope_kv_stage_256_bf16": (1, ROPE_KV_SIGNATURE),
-    "evoserve_rope_kv_stage_256_w4_bf16": (
+    "hlse_rope_kv_stage_bf16": (1, ROPE_KV_SIGNATURE),
+    "hlse_rope_kv_stage_256_bf16": (1, ROPE_KV_SIGNATURE),
+    "hlse_rope_kv_stage_256_w4_bf16": (
         4,
         ROPE_KV_SIGNATURE,
     ),
     **{
-        f"evoserve_rope_kv_stage_128_{base}": (
+        f"hlse_rope_kv_stage_128_{base}": (
             1,
             ROPE_KV_128_SIGNATURE,
         )
         for base in _ROPE_128_BASES
     },
     **{
-        f"evoserve_rope_kv_stage_128_{base}_w4": (
+        f"hlse_rope_kv_stage_128_{base}_w4": (
             4,
             ROPE_KV_128_SIGNATURE,
         )
         for base in _ROPE_128_BASES
     },
     **{
-        f"evoserve_rope_kv_stage_128_{base}_v16_w4": (
+        f"hlse_rope_kv_stage_128_{base}_v16_w4": (
             4,
             ROPE_KV_128_SIGNATURE,
         )
         for base in _ROPE_128_BASES
     },
     **{
-        f"evoserve_rope_kv_stage_128_owned_{base}": (
+        f"hlse_rope_kv_stage_128_owned_{base}": (
             1,
             ROPE_KV_128_OWNED_SIGNATURE,
         )
         for base in _ROPE_128_BASES
     },
     **{
-        f"evoserve_rope_kv_stage_128_owned_{base}_w4": (
+        f"hlse_rope_kv_stage_128_owned_{base}_w4": (
             4,
             ROPE_KV_128_OWNED_SIGNATURE,
         )
         for base in _ROPE_128_BASES
     },
     **{
-        f"evoserve_rope_kv_stage_128_owned_{base}_v16_w4": (
+        f"hlse_rope_kv_stage_128_owned_{base}_v16_w4": (
             4,
             ROPE_KV_128_OWNED_SIGNATURE,
         )
         for base in _ROPE_128_BASES
     },
     **{
-        f"evoserve_rope_kv_write_multi_128_{base}": (
+        f"hlse_rope_kv_write_multi_128_{base}": (
             1,
             ROPE_KV_WRITE_MULTI_128_SIGNATURE,
         )
         for base in _ROPE_WRITE_MULTI_128_BASES
     },
     **{
-        f"evoserve_rope_kv_write_multi_128_{base}_w4": (
+        f"hlse_rope_kv_write_multi_128_{base}_w4": (
             4,
             ROPE_KV_WRITE_MULTI_128_SIGNATURE,
         )
         for base in _ROPE_WRITE_MULTI_128_BASES
     },
     **{
-        f"evoserve_rope_kv_write_multi_128_{base}_v16_w4": (
+        f"hlse_rope_kv_write_multi_128_{base}_v16_w4": (
             4,
             ROPE_KV_WRITE_MULTI_128_SIGNATURE,
         )
         for base in _ROPE_WRITE_MULTI_128_BASES
     },
-    "evoserve_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE),
-    "evoserve_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE),
-    "evoserve_unstage_bf16": (1, UNSTAGE_SIGNATURE),
-    "evoserve_unstage_w4_bf16": (4, UNSTAGE_SIGNATURE),
-    "evoserve_unstage_inplace_bf16": (4, UNSTAGE_INPLACE_SIGNATURE),
+    "hlse_gated_scatter_bf16": (1, GATED_SCATTER_SIGNATURE),
+    "hlse_gated_scatter_w4_bf16": (4, GATED_SCATTER_SIGNATURE),
+    "hlse_unstage_bf16": (1, UNSTAGE_SIGNATURE),
+    "hlse_unstage_w4_bf16": (4, UNSTAGE_SIGNATURE),
+    "hlse_unstage_inplace_bf16": (4, UNSTAGE_INPLACE_SIGNATURE),
 }
 
 
@@ -256,9 +256,9 @@ def compile(request):
     warps, signature = KERNELS[name]
     definitions = {}
     if "ROPE_MODE" in request.fields:
-        definitions["EVOSERVE_ROPE_MODE"] = int(request.fields["ROPE_MODE"])
+        definitions["HLSE_ROPE_MODE"] = int(request.fields["ROPE_MODE"])
     if "CENTRED" in request.fields:
-        definitions["EVOSERVE_CENTRED"] = int(request.fields["CENTRED"])
+        definitions["HLSE_CENTRED"] = int(request.fields["CENTRED"])
     unit = cuda.Unit(
         source=request.package / "fused_attention.cu",
         standard="c++20",

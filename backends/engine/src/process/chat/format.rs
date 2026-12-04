@@ -2,8 +2,8 @@
 //! and any serving engine ([`ChatFormatSession`]), and the outputs a protocol handler renders
 //! from them (text, log-probabilities, the parsed message and the finish).
 
-use evoserve::handler::{Echo, Failure, Logprob, Output, Stop, Usage};
-use evoserve::processor::Completion;
+use hlse::handler::{Echo, Failure, Logprob, Output, Stop, Usage};
+use hlse::processor::Completion;
 use proto::request::{
     Event, FinishReason, PositionLogprobs, RejectionKind, StopReason, TokenLogprob, wire,
 };
@@ -56,7 +56,7 @@ impl From<&StoredLogprob> for TokenLogprob {
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ChatFormatSession {
     pub(super) handler_key: String,
-    pub(super) handler_request: evoserve::request::Request,
+    pub(super) handler_request: hlse::request::Request,
     pub(super) prompt_len: u32,
     /// Whether the completion begins inside the message's reasoning.
     #[serde(default)]
@@ -155,7 +155,7 @@ impl ChatFormatSession {
     /// Initializes a new opaque formatting session from a lowered chat request.
     pub(crate) fn new(
         handler_key: String,
-        handler_request: evoserve::request::Request,
+        handler_request: hlse::request::Request,
         lowered: &LoweredChatRequest,
         probe_request_id: u64,
         arrived_at: u64,
@@ -555,9 +555,9 @@ impl ChatEngine {
     where
         F: FnMut(
             &str,
-            &evoserve::request::Request,
+            &hlse::request::Request,
             &[Output],
-        ) -> Result<evoserve::handler::Response, String>,
+        ) -> Result<hlse::handler::Response, String>,
     {
         let mut batch = FormattedBatch::default();
 
@@ -1092,7 +1092,7 @@ fn close_respond_span(
     })
 }
 
-/// The message a processor parsed a completion into (`evoserve::processor::Processor::parse`):
+/// The message a processor parsed a completion into (`hlse::processor::Processor::parse`):
 /// its reasoning, its visible text, and each tool call's function and arguments.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct ParsedMessage {

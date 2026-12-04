@@ -24,8 +24,8 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
-use evoserve::checkpoint::Weights;
-use evoserve::{Error, Result};
+use hlse::checkpoint::Weights;
+use hlse::{Error, Result};
 
 /// How one projection's weight is stored, and so which product computes with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

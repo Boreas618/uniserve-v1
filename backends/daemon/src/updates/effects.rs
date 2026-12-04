@@ -12,7 +12,7 @@
 
 use std::time::{Duration, Instant};
 
-use evoserve_core::updater as core;
+use hlse_core::updater as core;
 use proto::process;
 
 use crate::supervision::processes::{Processes, Unstarted};

@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use evoserve::time::Duration;
-use evoserve::{Error, Result};
+use hlse::time::Duration;
+use hlse::{Error, Result};
 
 use crate::{EventRow, Histogram, Instrument, StatRow};
 
@@ -13,7 +13,7 @@ use crate::{EventRow, Histogram, Instrument, StatRow};
 pub struct OtlpConfig {
     /// The collector's `host:port`, an entry of the deployment's `server_config.egress`.
     pub address: String,
-    /// The deployment's name, the resource attribute `evoserve.deployment`.
+    /// The deployment's name, the resource attribute `hlse.deployment`.
     pub deployment: String,
     /// The time between two pushes, in nanoseconds.
     pub period_ns: u64,
@@ -155,19 +155,19 @@ pub fn encode_logs_request(deployment: &str, events: &[EventRow]) -> Vec<u8> {
 
 fn encode_resource(deployment: &str) -> Vec<u8> {
     let mut out = Vec::new();
-    write_msg(&mut out, 1, &encode_kv_str("service.name", "evoserve"));
+    write_msg(&mut out, 1, &encode_kv_str("service.name", "hlse"));
     write_msg(
         &mut out,
         1,
         &encode_kv_str("service.version", env!("CARGO_PKG_VERSION")),
     );
-    write_msg(&mut out, 1, &encode_kv_str("evoserve.deployment", deployment));
+    write_msg(&mut out, 1, &encode_kv_str("hlse.deployment", deployment));
     out
 }
 
 fn encode_scope() -> Vec<u8> {
     let mut out = Vec::new();
-    write_str(&mut out, 1, "evoserve");
+    write_str(&mut out, 1, "hlse");
     write_str(&mut out, 2, env!("CARGO_PKG_VERSION"));
     out
 }

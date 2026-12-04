@@ -1,4 +1,4 @@
-//! The base's clock: the one clock every host lends a package (`evoserve::time::Instant::now`),
+//! The base's clock: the one clock every host lends a package (`hlse::time::Instant::now`),
 //! in nanoseconds since the UNIX epoch.
 //!
 //! A process reads the wall clock once, at its first reading of this clock, and advances it by

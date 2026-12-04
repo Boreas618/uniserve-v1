@@ -5,7 +5,7 @@
 Generates behaviours of `model/DeviceStorage.tla` with TLC `-simulate` in each of the
 nine design configurations (`MC_Tasks`, `MC_Quota`, `MC_Restart`, `MC_Foreign`,
 `MC_Claims`, `MC_Moves`, `MC_Merge`, `MC_Sessions`, `MC_Derive`) and replays every step into the
-shipped `evoserve_core::device_storage::DeviceStorage`, compiled from
+shipped `hlse_core::device_storage::DeviceStorage`, compiled from
 `core/src/device_storage/` without the `verification` feature, so that the replay can
 only reach the machine through its public API: each step is the input the step names,
 and a step that ends an effect answers it by consuming the effect's output (`Fenced`
@@ -564,7 +564,7 @@ def compile_executor(
     deps = deps_tuple[0]
     src_dir = tmp_path / "src"
     shared_hazards.copy_core_subset(("device_storage",), src_dir, EXECUTOR_RS)
-    core_rlib = tmp_path / "libevoserve_core.rlib"
+    core_rlib = tmp_path / "libhlse_core.rlib"
     res = shared_hazards.compile_core_rlib(
         src_dir, core_rlib, deps_tuple, verification=False
     )
@@ -590,7 +590,7 @@ def compile_executor(
             "-L",
             f"dependency={tmp_path}",
             "--extern",
-            f"evoserve_core={core_rlib}",
+            f"hlse_core={core_rlib}",
             str(exe_rs),
             "-o",
             str(exe),

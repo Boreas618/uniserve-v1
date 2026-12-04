@@ -533,7 +533,7 @@ fn a_request_s_handler_stages_name_its_trace_id() {
     else {
         panic!("expected a Compute frame for /v1/chat/completions");
     };
-    let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+    let Some(hlse::request::Action::Generate(generate)) = request.action() else {
         panic!("expected Action::Generate");
     };
 

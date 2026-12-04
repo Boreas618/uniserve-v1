@@ -2,8 +2,8 @@
 //! `<think>` reasoning, and tool calls written as one JSON object each.
 
 use chat::{Chat, Formats, ToolCallFormat};
-use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{Completion, Messages, Processor, Prompt, Refusal};
+use hlse::checkpoint::Checkpoint;
+use hlse::processor::{Completion, Messages, Processor, Prompt, Refusal};
 
 /// What Qwen3 writes; its prompts take no images.
 const FORMATS: Formats = Formats {
@@ -16,7 +16,7 @@ const FORMATS: Formats = Formats {
 pub struct Qwen3Processor(Chat);
 
 impl Processor for Qwen3Processor {
-    fn open(checkpoint: &Checkpoint) -> evoserve::Result<Self> {
+    fn open(checkpoint: &Checkpoint) -> hlse::Result<Self> {
         Chat::open(checkpoint, FORMATS).map(Self)
     }
 
@@ -24,7 +24,7 @@ impl Processor for Qwen3Processor {
         self.0.render(messages)
     }
 
-    fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
+    fn parse(&self, completion: &Completion) -> hlse::Result<Vec<u8>> {
         self.0.parse(completion)
     }
 

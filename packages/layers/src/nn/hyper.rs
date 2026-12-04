@@ -8,12 +8,12 @@
 //!   RMSNorm, low-rank gated mixing, and deferred per-stream injection);
 //! - [`centred_rms_norm`]: zero-centred RMS normalization (`(1 + weight)`) over contiguous rows.
 
-use evoserve::checkpoint::Weights;
-use evoserve::compute::{self, Arg, Grid, Source, Value};
-use evoserve::kernel::call;
-use evoserve::mesh::Parallel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result};
+use hlse::checkpoint::Weights;
+use hlse::compute::{self, Arg, Grid, Source, Value};
+use hlse::kernel::call;
+use hlse::mesh::Parallel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 
 use super::layers::{Linear, RmsNorm};
 use crate::ops::{RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
@@ -21,17 +21,17 @@ use crate::quantization::Quantization;
 
 const HYPER_CUDA: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("hyper_build.py", "hyper/hyper_build.py"),
-        evoserve::kernel_file!("hyper.cu", "hyper/hyper.cu"),
+        hlse::kernel_file!("hyper_build.py", "hyper/hyper_build.py"),
+        hlse::kernel_file!("hyper.cu", "hyper/hyper.cu"),
     ],
     module: "hyper_build",
 };
 
 const HYPER_MIXER_CUDA: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("build.py", "hyper/hyper_mixer_build.py"),
-        evoserve::kernel_file!("hyper_mixer.cu", "hyper/hyper_mixer.cu"),
-        evoserve::kernel_file!("hyper_mixer.h", "hyper/hyper_mixer.h"),
+        hlse::kernel_file!("build.py", "hyper/hyper_mixer_build.py"),
+        hlse::kernel_file!("hyper_mixer.cu", "hyper/hyper_mixer.cu"),
+        hlse::kernel_file!("hyper_mixer.h", "hyper/hyper_mixer.h"),
     ],
     module: "build",
 };
@@ -97,8 +97,8 @@ impl HyperStreams {
         let tokens = addend.len();
         let dtype = streams.dtype();
         let kernel = match dtype {
-            DType::Bf16 => "evoserve_hyper_add_broadcast_bf16",
-            DType::F32 => "evoserve_hyper_add_broadcast_f32",
+            DType::Bf16 => "hlse_hyper_add_broadcast_bf16",
+            DType::F32 => "hlse_hyper_add_broadcast_f32",
             other => {
                 return Err(Error::new(format!(
                     "hyper_streams: unsupported stream dtype {other:?}, BF16 or FP32 expected"
@@ -227,8 +227,8 @@ impl HyperConnection {
         let hidden = width / count;
         let dtype = streams.dtype();
         let kernel = match dtype {
-            DType::Bf16 => "evoserve_hyper_combine_bf16",
-            DType::F32 => "evoserve_hyper_combine_f32",
+            DType::Bf16 => "hlse_hyper_combine_bf16",
+            DType::F32 => "hlse_hyper_combine_f32",
             other => {
                 return Err(Error::new(format!(
                     "hyper_connection: unsupported stream dtype {other:?}, BF16 or FP32 expected"
@@ -275,11 +275,8 @@ impl HyperConnection {
         let dtype = normalized.dtype();
         let (streams, hidden) = (self.streams.streams, self.streams.hidden);
         let (low_kernel, mix_kernel) = match dtype {
-            DType::Bf16 => (
-                "evoserve_hyper_low_act_bf16",
-                "evoserve_hyper_mix_gate_bf16",
-            ),
-            DType::F32 => ("evoserve_hyper_low_act_f32", "evoserve_hyper_mix_gate_f32"),
+            DType::Bf16 => ("hlse_hyper_low_act_bf16", "hlse_hyper_mix_gate_bf16"),
+            DType::F32 => ("hlse_hyper_low_act_f32", "hlse_hyper_mix_gate_f32"),
             other => {
                 return Err(Error::new(format!(
                     "hyper_connection: unsupported stream dtype {other:?}, BF16 or FP32 expected"

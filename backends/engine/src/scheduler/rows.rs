@@ -26,8 +26,8 @@
 
 use std::collections::BTreeMap;
 
-use evoserve::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
-use evoserve_core::serving::LaunchRow;
+use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
+use hlse_core::serving::LaunchRow;
 use proto::request::{RequestId, SamplingParams};
 use storage::runtime::GroupId;
 
@@ -543,7 +543,7 @@ pub(super) fn banned_tokens(
 
 /// The sampler's parameter columns of one row, in the sampler's order: temperature, top-k,
 /// top-p, min-p, the repetition, frequency and presence penalties, and the log-probabilities it
-/// reports (`evoserve::sampling::parameters::LOGPROBS`).
+/// reports (`hlse::sampling::parameters::LOGPROBS`).
 fn parameters(sampling: &SamplingParams) -> [f32; PARAMETERS] {
     let logprobs = if sampling.generated_logprobs_requested() {
         sampling.n_logprobs as f32 + 1.0

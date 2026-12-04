@@ -24,7 +24,7 @@
 //! Images are decoded in this process by the `image` crate, a permissively
 //! licensed Rust decoder that needs no FFmpeg, so a host without the media
 //! component reads them; audio tracks and reference videos decode through
-//! FFmpeg, in the supervised `evoserve-media` child when the crate is built
+//! FFmpeg, in the supervised `hlse-media` child when the crate is built
 //! without the `ffmpeg` feature (every serving binary). The image formats read
 //! are those OpenAI's image inputs accept, PNG, JPEG, WebP and GIF (its first
 //! frame), and an image's header is checked against them and against the
@@ -428,7 +428,7 @@ pub fn read_audio(source: &[u8], transform: &AudioTransform, out: &mut [f32]) ->
 }
 
 /// Decodes a reference video's kept frames through the FFmpeg runtime (linked
-/// directly under `ffmpeg`, or via the supervised `evoserve-media` subprocess
+/// directly under `ffmpeg`, or via the supervised `hlse-media` subprocess
 /// otherwise).
 ///
 /// The video's first stream that is not cover art is decoded, put upright by

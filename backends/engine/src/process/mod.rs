@@ -741,11 +741,11 @@ fn install_term_signal(inbox: Sender<Input>) -> Option<service::SignalWatch> {
 fn subscribed(
     consumed: usize,
     key: String,
-    request: evoserve::request::Request,
+    request: hlse::request::Request,
     request_id: Option<String>,
 ) -> Result<wire::HandledBytes> {
     let consumed = u64::try_from(consumed).unwrap_or(u64::MAX);
-    let Some(evoserve::request::Action::Subscribe { head, after, kinds }) = request.action() else {
+    let Some(hlse::request::Action::Subscribe { head, after, kinds }) = request.action() else {
         bail!("a subscription's request asks no subscription");
     };
     let (after, kinds) = (*after, kinds.clone());
@@ -778,8 +778,8 @@ fn subscribed(
 /// The operation on the leader daemon's job records `request` asks for: the record, the listing,
 /// the cancellation or the media of a background request. `None` for a request that computes, a
 /// background video request included, whose lowering creates its job.
-fn job_operation(request: &evoserve::request::Request) -> Option<wire::job_request::Kind> {
-    use evoserve::request::Action;
+fn job_operation(request: &hlse::request::Request) -> Option<wire::job_request::Kind> {
+    use hlse::request::Action;
     use wire::job_request::Kind;
 
     match request.action()? {
@@ -791,9 +791,9 @@ fn job_operation(request: &evoserve::request::Request) -> Option<wire::job_reque
     }
 }
 
-/// The handler's view of the job record `record` (`evoserve::handler::Job`).
-fn job_of(record: wire::JobRecord) -> evoserve::handler::Job {
-    use evoserve::handler::JobStatus;
+/// The handler's view of the job record `record` (`hlse::handler::Job`).
+fn job_of(record: wire::JobRecord) -> hlse::handler::Job {
+    use hlse::handler::JobStatus;
 
     let status = match wire::JobStatus::try_from(record.status) {
         Ok(wire::JobStatus::Queued) | Err(_) => JobStatus::Queued,
@@ -801,7 +801,7 @@ fn job_of(record: wire::JobRecord) -> evoserve::handler::Job {
         Ok(wire::JobStatus::Completed) => JobStatus::Completed,
         Ok(wire::JobStatus::Failed) => JobStatus::Failed,
     };
-    evoserve::handler::Job {
+    hlse::handler::Job {
         id: record.id,
         model: record.model,
         created_at: record.created_at,
@@ -822,9 +822,9 @@ fn job_of(record: wire::JobRecord) -> evoserve::handler::Job {
     }
 }
 
-/// The handler's view of a job's failure (`evoserve::handler::Failure`).
-fn failure_of(failure: wire::JobFailure) -> evoserve::handler::Failure {
-    evoserve::handler::Failure {
+/// The handler's view of a job's failure (`hlse::handler::Failure`).
+fn failure_of(failure: wire::JobFailure) -> hlse::handler::Failure {
+    hlse::handler::Failure {
         status: u16::try_from(failure.status).unwrap_or(500),
         code: failure.code,
         message: failure.message,
@@ -835,8 +835,8 @@ fn failure_of(failure: wire::JobFailure) -> evoserve::handler::Failure {
 /// The outputs a handler responds to an operation on the job records with (`FormatJob`): the
 /// refusal alone when the daemon refused it; otherwise each record it concerns, then the media
 /// whose bytes the daemon writes after the handler's.
-fn job_outputs(format: wire::FormatJob) -> Vec<evoserve::handler::Output> {
-    use evoserve::handler::Output;
+fn job_outputs(format: wire::FormatJob) -> Vec<hlse::handler::Output> {
+    use hlse::handler::Output;
 
     if let Some(failure) = format.failure {
         return vec![Output::Failed(failure_of(failure))];
@@ -869,7 +869,7 @@ fn format_video(
     session: handlers::VideoSession,
     events: Vec<wire::TimedEvent>,
 ) -> Result<Option<wire::operated::Reports>> {
-    use evoserve::handler::{Failure, Output};
+    use hlse::handler::{Failure, Output};
     use proto::request::{Event, FinishReason, RejectionKind};
 
     let handlers::VideoSession {
@@ -914,13 +914,13 @@ fn format_video(
             } => {
                 job.phase = Some(phase);
                 job.completed_steps = completed_steps;
-                job.status = evoserve::handler::JobStatus::InProgress;
+                job.status = hlse::handler::JobStatus::InProgress;
             }
             Event::Finished {
                 reason: FinishReason::Completed,
                 ..
             } => {
-                job.status = evoserve::handler::JobStatus::Completed;
+                job.status = hlse::handler::JobStatus::Completed;
                 job.completed_steps = job.total_steps;
             }
             Event::Rejected { kind, message } => {
@@ -1139,7 +1139,7 @@ pub(crate) struct MainProcess {
     rooms: BTreeMap<u64, Sender<std::result::Result<(), String>>>,
     next_room: u64,
     /// Engine-hosted wasm protocol `Handler` pool (inference pool + isolated `/metrics`/`/admin`
-    /// host), lazily instantiated over `evoserve-builtins` and the deployment's module.
+    /// host), lazily instantiated over `hlse-builtins` and the deployment's module.
     handlers: Arc<HandlerPool>,
     /// The handlers waiting for what they asked the daemon (the rows of a `wire::Fetch`, the
     /// media of a `wire::FetchMedia`), by the id of the command whose response was their ask,
@@ -1151,7 +1151,7 @@ pub(crate) struct MainProcess {
     )]
     fetches: Arc<std::sync::Mutex<HashMap<u64, (usize, Sender<Answer>)>>>,
     /// Engine-hosted wasm `Controller` runtime, lazily opened over
-    /// `evoserve-builtins` and the deployment's module when `TuneControllers` arrives.
+    /// `hlse-builtins` and the deployment's module when `TuneControllers` arrives.
     controller: Arc<std::sync::Mutex<Option<controllers::ControllerHost>>>,
     /// Engine-hosted wasm `Schedule::pick` replica router.
     router: Arc<std::sync::Mutex<router::Router>>,
@@ -1402,7 +1402,7 @@ impl MainProcess {
     }
 
     /// `HandleBytes`: runs raw connection bytes from the daemon's shared-memory buffer through
-    /// the engine-hosted wasm `Handler` (`evoserve-builtins` + optional deployment module), lowers
+    /// the engine-hosted wasm `Handler` (`hlse-builtins` + optional deployment module), lowers
     /// compute requests via `ChatEngine`, routes them through the deployment's wasm `Schedule`,
     /// and returns either an immediate wire reply or a [`wire::ComputeTask`] for `Leader::submit`.
     fn handle_bytes(&mut self, front: usize, req: wire::HandleBytes) {
@@ -1499,7 +1499,7 @@ impl MainProcess {
             let reply_to = Arc::clone(&reply_to);
             move |remote: video::Remote| -> std::result::Result<Vec<Vec<u8>>, video::Unresolved> {
                 let failed = |message: String| {
-                    video::Unresolved::Failed(evoserve::handler::Failure {
+                    video::Unresolved::Failed(hlse::handler::Failure {
                         status: 500,
                         code: "server_error".to_owned(),
                         message,
@@ -1507,7 +1507,7 @@ impl MainProcess {
                     })
                 };
                 if agreed.0 < proto::MEDIA_URLS {
-                    return Err(video::Unresolved::Failed(evoserve::handler::Failure {
+                    return Err(video::Unresolved::Failed(hlse::handler::Failure {
                         status: 501,
                         code: "unsupported_action".to_owned(),
                         message: "this deployment's daemon resolves no media URL; send each \
@@ -1671,8 +1671,8 @@ impl MainProcess {
                         let respond_failed =
                             |host: &mut handlers::HandlerHost,
                              key: &str,
-                             request: &evoserve::request::Request,
-                             failure: evoserve::handler::Failure|
+                             request: &hlse::request::Request,
+                             failure: hlse::handler::Failure|
                              -> Result<wire::HandledBytes> {
                                 // A request answered elsewhere (`Request::reply_to`) that is refused
                                 // before computing is answered once, on its own connection, with no
@@ -1690,7 +1690,7 @@ impl MainProcess {
                                             .respond(
                                                 key,
                                                 &request,
-                                                &[evoserve::handler::Output::Failed(failure)],
+                                                &[hlse::handler::Output::Failed(failure)],
                                             )
                                             .map_err(|err| anyhow::anyhow!("{err}"))?
                                             .bytes;
@@ -1700,7 +1700,7 @@ impl MainProcess {
                                         host.respond(
                                             key,
                                             request,
-                                            &[evoserve::handler::Output::Failed(failure)],
+                                            &[hlse::handler::Output::Failed(failure)],
                                         )
                                         .map_err(|err| anyhow::anyhow!("{err}"))?
                                         .bytes
@@ -1723,7 +1723,7 @@ impl MainProcess {
                         // daemon's to serve: it holds the records.
                         if let Some(asked) = job_operation(&request) {
                             if agreed.0 < proto::JOBS {
-                                let failure = evoserve::handler::Failure {
+                                let failure = hlse::handler::Failure {
                                     status: 501,
                                     code: "unsupported_action".to_owned(),
                                     message: "this deployment's daemon keeps no background \
@@ -1761,13 +1761,13 @@ impl MainProcess {
                         // A video request lowers through its model's processor into one media
                         // request: a background one becomes a job of the leader daemon, which
                         // keeps its record; a synchronous one is computed as any request.
-                        if let Some(evoserve::request::Action::Video { content_type, body }) =
+                        if let Some(hlse::request::Action::Video { content_type, body }) =
                             request.action()
                         {
                             if agreed.0 < proto::MEDIA_REQUESTS
                                 || (request.is_background() && agreed.0 < proto::JOBS)
                             {
-                                let failure = evoserve::handler::Failure {
+                                let failure = hlse::handler::Failure {
                                     status: 501,
                                     code: "unsupported_action".to_owned(),
                                     message: "this deployment's daemon submits no media request"
@@ -1780,7 +1780,7 @@ impl MainProcess {
                             }
                             let (processors, max_model_len) = chat.media();
                             let lowered = video::served(&engine_config, max_model_len)
-                                .map_err(|message| evoserve::handler::Failure {
+                                .map_err(|message| hlse::handler::Failure {
                                     status: 500,
                                     code: "server_error".to_owned(),
                                     message,
@@ -1918,7 +1918,7 @@ impl MainProcess {
                         // this path routes, submits and formats alike. The daemon's engine
                         // client names each request as it submits it.
                         let lowered = match request.action() {
-                            Some(evoserve::request::Action::Generate(generate)) => chat.lower(
+                            Some(hlse::request::Action::Generate(generate)) => chat.lower(
                                 &modules,
                                 generate,
                                 RequestId(0),
@@ -1926,7 +1926,7 @@ impl MainProcess {
                                 limits.as_ref(),
                                 fallback_max_logprobs,
                             ),
-                            _ => Err(evoserve::handler::Failure {
+                            _ => Err(hlse::handler::Failure {
                                 status: 501,
                                 code: "unsupported_action".to_owned(),
                                 message: "action is not supported on this engine".to_owned(),
@@ -2142,9 +2142,9 @@ impl MainProcess {
                     }
                 }
                 let respond_fn = |key: &str,
-                                  request: &evoserve::request::Request,
-                                  outputs: &[evoserve::handler::Output]|
-                 -> std::result::Result<evoserve::handler::Response, String> {
+                                  request: &hlse::request::Request,
+                                  outputs: &[hlse::handler::Output]|
+                 -> std::result::Result<hlse::handler::Response, String> {
                     // Check out a pooled `HandlerHost` so concurrent `FormatEvents` RPCs format
                     // tokens in parallel and never contend with `/metrics` scrapes.
                     let mut pooled = handlers
@@ -2290,7 +2290,7 @@ impl MainProcess {
 
     /// `Notify`: responds to one batch of a subscription's events through the engine-hosted
     /// wasm `Handler` that accepted it, which reads the batch through the `ObservationObject`
-    /// (`evoserve::base::observation_events`), on the admin pool as the request's acceptance ran.
+    /// (`hlse::base::observation_events`), on the admin pool as the request's acceptance ran.
     /// The response's bytes are the batch's message (none when its rows are none), and it
     /// finishes the subscription when the handler ends the stream.
     fn notify(&mut self, front: usize, req: wire::Notify) {
@@ -3633,8 +3633,8 @@ impl MainProcess {
                 let mut guard = service::lock(&slot);
                 let host = open_controllers(&mut guard, &builtins, package.as_ref())?;
                 let target_lost = match host.target_lost() {
-                    evoserve::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
-                    evoserve::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
+                    hlse::controller::TargetLost::Rollback => wire::TargetLost::Rollback,
+                    hlse::controller::TargetLost::Relaunch => wire::TargetLost::Relaunch,
                 };
                 Ok(Some(wire::operated::Reports::TargetLostStated(
                     wire::TargetLostStated {
@@ -3660,19 +3660,19 @@ impl MainProcess {
         let slot = Arc::clone(&self.controller);
         self.work(Box::new(move || {
             let result = (|| -> Result<Option<wire::operated::Reports>> {
-                let options: evoserve::options::Options = evoserve::abi::decode(&req.options)
+                let options: hlse::options::Options = hlse::abi::decode(&req.options)
                     .map_err(|error| anyhow::anyhow!("decoding controller options: {error}"))?;
-                let trial: Option<evoserve::controller::Trial> = req
+                let trial: Option<hlse::controller::Trial> = req
                     .trial
                     .as_deref()
-                    .map(evoserve::abi::decode)
+                    .map(hlse::abi::decode)
                     .transpose()
                     .map_err(|error| anyhow::anyhow!("decoding controller trial: {error}"))?;
                 let events = req
                     .events
                     .into_iter()
-                    .map(|event| evoserve::controller::Event {
-                        at: evoserve::time::Instant::from_nanos(event.at_ns),
+                    .map(|event| hlse::controller::Event {
+                        at: hlse::time::Instant::from_nanos(event.at_ns),
                         source: event.source,
                         kind: event.kind,
                         labels: event.labels.into_iter().collect(),
@@ -3697,7 +3697,7 @@ impl MainProcess {
                 for answer in tuned.answers {
                     let proposed = answer
                         .proposed
-                        .map(|options| evoserve::abi::encode(&options))
+                        .map(|options| hlse::abi::encode(&options))
                         .transpose()
                         .map_err(|error| anyhow::anyhow!("encoding controller options: {error}"))?;
                     answers.push(wire::ControllerAnswer {
@@ -4696,10 +4696,10 @@ fn judge(
     // read at this instant of the base's clock.
     let now_ns = registry::clock::now();
     let context = controllers::ControllerContext {
-        trial: Some(evoserve::controller::Trial {
+        trial: Some(hlse::controller::Trial {
             kept: kept.clone(),
-            since: evoserve::time::Instant::from_nanos(now_ns),
-            phase: evoserve::controller::TrialPhase::Preparing,
+            since: hlse::time::Instant::from_nanos(now_ns),
+            phase: hlse::controller::TrialPhase::Preparing,
         }),
         now_ns,
         series,
@@ -4755,7 +4755,7 @@ fn agreement(outcome: &shadow::VerifyOutcome) {
     }
     let end = registry::clock::now();
     let start = end.saturating_sub(outcome.forward_ms.saturating_mul(1_000_000));
-    let function = || evoserve::probe::Function::new(MODEL_FORWARD, false);
+    let function = || hlse::probe::Function::new(MODEL_FORWARD, false);
 
     let mut reference = registry::Closed::new(function(), start, end, 0);
     reference.tokens = outcome.baseline_chosen.clone();

@@ -20,13 +20,13 @@
 //! largest exchange filled with the sentinel `0x8000_0000`, and the protocol's state words in the
 //! buffer's local memory, whose zeros are the protocol's initial state.
 
-use evoserve::compute::{self, Arg, Grid, Module, Source, collective};
-use evoserve::context;
-use evoserve::kernel::{Kernel, call};
-use evoserve::mesh::Axis;
-use evoserve::primitives::{Gemm, GemmArgs};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, kernel_file, register};
+use hlse::compute::{self, Arg, Grid, Module, Source, collective};
+use hlse::context;
+use hlse::kernel::{Kernel, call};
+use hlse::mesh::Axis;
+use hlse::primitives::{Gemm, GemmArgs};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, kernel_file, register};
 use layers::ops::{
     INDEX_KEYS, KEYS, KvWrite, KvWriteArgs, PackDenseTiles, PackDenseTilesArgs, PackExperts,
     PackExpertsArgs, PackStreamGates, PackStreamGatesArgs, RING_KEYS, RING_POSITIONS,
@@ -121,7 +121,7 @@ fn radix_parts(columns: usize, chunk: usize) -> usize {
     }
 }
 
-/// The module's stages (`evoserve_sparse_layer_stage`, `sparse_layer.h`).
+/// The module's stages (`hlse_sparse_layer_stage`, `sparse_layer.h`).
 #[derive(Clone, Copy)]
 enum Stage {
     PackFirst = 1,
@@ -140,7 +140,7 @@ enum Stage {
     Combine = 19,
 }
 
-/// The fields of `evoserve_sparse_layer_call` in declaration order (`sparse_layer.h`); a launch
+/// The fields of `hlse_sparse_layer_call` in declaration order (`sparse_layer.h`); a launch
 /// states every one, zero where its stage reads none.
 #[derive(Clone, Copy)]
 enum Field {
@@ -723,7 +723,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         )));
     }
     let columns = index_width * groups_per_block;
-    // The cache's element type as the module reads it (`EVOSERVE_DTYPE_*`).
+    // The cache's element type as the module reads it (`HLSE_DTYPE_*`).
     let kv_code = match encoded {
         true => 6,
         false => 4,

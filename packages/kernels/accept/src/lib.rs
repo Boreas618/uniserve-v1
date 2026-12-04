@@ -1,6 +1,6 @@
 //! Standalone deployable speculative-acceptance kernel package (`accept.py`).
 //!
-//! Implements [`evoserve::progress::Accept`] as a single Triton program (`accept.py`), by the
+//! Implements [`hlse::progress::Accept`] as a single Triton program (`accept.py`), by the
 //! call's rule ([`Rule`]): the standard rule (a draft stands when the target's own sample at its
 //! parent equals it, or, given the drafter's distributions, by speculative sampling), vLLM
 //! 0.34.0's synthetic rule (it stands when its parent's acceptance draw is below its depth's
@@ -8,16 +8,16 @@
 //! and trees via `parents` and `offsets`, the distribution rules over each row's chain; every
 //! rule outputs per-token `commit` flags and `committed` tokens.
 
-use evoserve::compute::{self, Arg, Constant, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::progress::{Accept, AcceptArgs, Rule};
-use evoserve::tensor::DType;
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Constant, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::progress::{Accept, AcceptArgs, Rule};
+use hlse::tensor::DType;
+use hlse::{Error, Result, register};
 
 /// The kernel's source descriptor: the Triton function `accept` of the module `accept`, the
 /// package's kernel source `accept.py`.
 pub const SOURCE: Source = Source::Triton {
-    files: &[evoserve::kernel_file!("accept.py", "accept.py")],
+    files: &[hlse::kernel_file!("accept.py", "accept.py")],
     module: "accept",
     kernel: "accept",
 };
@@ -220,7 +220,7 @@ impl Kernel<Accept> for TritonAccept {
 /// The vocabulary of `tensor`, the `[rows, vocabulary]` F32 distributions a rule reads, named
 /// `what` in a refusal: a row a token when `tokens` states their count, any rows otherwise.
 fn distribution(
-    tensor: &evoserve::tensor::Tensor,
+    tensor: &hlse::tensor::Tensor,
     tokens: Option<usize>,
     what: &str,
     rule: Rule,
@@ -249,11 +249,11 @@ fn distribution(
 mod tests {
     use std::collections::BTreeMap;
 
-    use evoserve::abi::{self, Argument};
-    use evoserve::base::test_objects::{self, Dispatcher};
-    use evoserve::interface::{Interface, output};
-    use evoserve::objects::{DeviceObject, ModuleObject, TensorObject};
-    use evoserve::tensor::Tensor;
+    use hlse::abi::{self, Argument};
+    use hlse::base::test_objects::{self, Dispatcher};
+    use hlse::interface::{Interface, output};
+    use hlse::objects::{DeviceObject, ModuleObject, TensorObject};
+    use hlse::tensor::Tensor;
 
     use super::*;
 

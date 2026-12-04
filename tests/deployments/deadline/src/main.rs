@@ -5,7 +5,7 @@
 //!
 //! The model is the engine's own family for the checkpoint the deployment serves.
 
-use evoserve::time::Duration;
+use hlse::time::Duration;
 
 fn main() {
     deadline::register([

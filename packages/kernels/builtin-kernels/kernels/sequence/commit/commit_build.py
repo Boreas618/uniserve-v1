@@ -1,6 +1,6 @@
 """Build module for native PDL CUDA `commit` and `commit_distributions`."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 COMMIT_SIGNATURE = {
     "rows": "*u32",
@@ -47,8 +47,8 @@ DISTRIBUTIONS_SIGNATURE = {
 }
 
 KERNELS = {
-    "evoserve_commit": (1, COMMIT_SIGNATURE),
-    "evoserve_commit_distributions": (8, DISTRIBUTIONS_SIGNATURE),
+    "hlse_commit": (1, COMMIT_SIGNATURE),
+    "hlse_commit_distributions": (8, DISTRIBUTIONS_SIGNATURE),
 }
 
 

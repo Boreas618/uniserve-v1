@@ -5,8 +5,8 @@
 //! and `<ctrl4>`.
 
 use chat::{Formats, ToolCallFormat};
-use evoserve::checkpoint::Checkpoint;
-use evoserve::processor::{Completion, Messages, Processor, Prompt, Refusal};
+use hlse::checkpoint::Checkpoint;
+use hlse::processor::{Completion, Messages, Processor, Prompt, Refusal};
 
 use crate::encoding;
 
@@ -22,7 +22,7 @@ const FORMATS: Formats = Formats {
 pub struct ErgoProcessor;
 
 impl Processor for ErgoProcessor {
-    fn open(_checkpoint: &Checkpoint) -> evoserve::Result<Self> {
+    fn open(_checkpoint: &Checkpoint) -> hlse::Result<Self> {
         Ok(Self)
     }
 
@@ -30,7 +30,7 @@ impl Processor for ErgoProcessor {
         encoding::encode(messages)
     }
 
-    fn parse(&self, completion: &Completion) -> evoserve::Result<Vec<u8>> {
+    fn parse(&self, completion: &Completion) -> hlse::Result<Vec<u8>> {
         chat::parse(&FORMATS, completion)
     }
 

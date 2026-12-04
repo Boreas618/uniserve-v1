@@ -1,13 +1,13 @@
-//! The kernels of what a step does with the tokens it chooses (`evoserve::sampling`): the choice
+//! The kernels of what a step does with the tokens it chooses (`hlse::sampling`): the choice
 //! of each row's token over the sampling record the step lends (`sample`), the distribution that
 //! choice is drawn from (`distribution`), and the scores of the chosen tokens.
 
 use layers::ops::{Distribution, DistributionArgs, Sample, SampleArgs};
-use evoserve::compute::{self, Arg, Grid, Source, Value};
-use evoserve::kernel::Kernel;
-use evoserve::sampling::{self, Logprobs, LogprobsArgs, Sampling};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, kernel_file, register};
+use hlse::compute::{self, Arg, Grid, Source, Value};
+use hlse::kernel::Kernel;
+use hlse::sampling::{self, Logprobs, LogprobsArgs, Sampling};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, kernel_file, register};
 
 // ---------------------------------------------------------------------------
 // The choice of each row's token
@@ -385,7 +385,7 @@ fn sampling_from_logits(
     valid: &mut Tensor,
 ) -> Result<()> {
     let (rows, vocabulary) = sampled_matrix(shaped)?;
-    let module = sampler_entry("evoserve_sampling_from_logits")?;
+    let module = sampler_entry("hlse_sampling_from_logits")?;
     compute::launch(
         &module,
         Grid::linear(rows),
@@ -413,7 +413,7 @@ fn sampling_distribution(
     valid: &mut Tensor,
 ) -> Result<()> {
     let (rows, vocabulary) = sampled_matrix(shaped)?;
-    let module = sampler_entry("evoserve_sampling_distribution")?;
+    let module = sampler_entry("hlse_sampling_distribution")?;
     let stride = distribution.strides()[0];
     compute::launch(
         &module,
@@ -436,7 +436,7 @@ fn sampling_distribution(
 /// token past the vocabulary (a row with no numeric logit).
 fn one_hot(tokens: &Tensor, distribution: &mut Tensor) -> Result<()> {
     let (rows, vocabulary) = matrix(distribution)?;
-    let module = sampler_entry("evoserve_sampling_one_hot")?;
+    let module = sampler_entry("hlse_sampling_one_hot")?;
     let stride = distribution.strides()[0];
     compute::launch(
         &module,
@@ -745,7 +745,7 @@ fn score(
 // The kernel
 // ---------------------------------------------------------------------------
 
-/// `sample` over the record the step lends (`evoserve::sampling::lent`): a step with no draws
+/// `sample` over the record the step lends (`hlse::sampling::lent`): a step with no draws
 /// takes each row's largest shaped logit in one fused pass; any other shapes its rows and draws
 /// from them, writing each row's validity. A step that reports scores has its chosen tokens, and
 /// a verification's drafts, scored under the rows' raw logits. A step that lends no record (a

@@ -1,39 +1,39 @@
 """Build module for native PDL `relu2` activation + cuBLASLt linear projection.
 
-Compiles `gemm.cpp` (with `EVOSERVE_GEMM_EMBEDDED = 1` so `evoserve_gemm::run`
-is linked locally without exporting a conflicting `evoserve_launch`) alongside
+Compiles `gemm.cpp` (with `HLSE_GEMM_EMBEDDED = 1` so `hlse_gemm::run`
+is linked locally without exporting a conflicting `hlse_launch`) alongside
 `act_linear.cu` into one `module.so` linked with `cublasLt`.
 """
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
-    pre_f32 = bool(request.field("EVOSERVE_PRE_INPUT_F32"))
-    kxn = bool(request.field("EVOSERVE_KXN"))
+    pre_f32 = bool(request.field("HLSE_PRE_INPUT_F32"))
+    kxn = bool(request.field("HLSE_KXN"))
     gemm_unit = cuda.Unit(
         source=request.package / "gemm.cpp",
         standard="c++20",
         definitions={
-            "EVOSERVE_INPUT_TYPE": "CUDA_R_16BF",
-            "EVOSERVE_WEIGHT_TYPE": "CUDA_R_16BF",
-            "EVOSERVE_ACCUMULATE_TYPE": "CUBLAS_COMPUTE_32F",
-            "EVOSERVE_OUTPUT_TYPE": "CUDA_R_16BF",
-            "EVOSERVE_KXN": kxn,
-            "EVOSERVE_BIAS": False,
-            "EVOSERVE_GEMM_EMBEDDED": True,
+            "HLSE_INPUT_TYPE": "CUDA_R_16BF",
+            "HLSE_WEIGHT_TYPE": "CUDA_R_16BF",
+            "HLSE_ACCUMULATE_TYPE": "CUBLAS_COMPUTE_32F",
+            "HLSE_OUTPUT_TYPE": "CUDA_R_16BF",
+            "HLSE_KXN": kxn,
+            "HLSE_BIAS": False,
+            "HLSE_GEMM_EMBEDDED": True,
         },
     )
     act_unit = cuda.Unit(
         source=request.package / "act_linear.cu",
         standard="c++20",
-        definitions={"EVOSERVE_PRE_INPUT_F32": pre_f32},
+        definitions={"HLSE_PRE_INPUT_F32": pre_f32},
     )
     cuda.native(request, [gemm_unit, act_unit], libraries=["cublasLt"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "out": "*u8",
             "input": "*u8",

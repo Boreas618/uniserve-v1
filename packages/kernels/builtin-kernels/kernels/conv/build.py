@@ -1,19 +1,19 @@
 """The build module of `conv`'s cuDNN kernel.
 
 ``conv.cu`` is compiled against cuDNN's headers and linked with its library
-into ``module.so``, whose entry ``evoserve_launch`` runs one call.
+into ``module.so``, whose entry ``hlse_launch`` runs one call.
 
 The constants are the kernel's (`builtin-kernels`, `launch_conv`): cuDNN's
 data types of the input, the filter and the output, defined by their own names
-(``EVOSERVE_CONV_INPUT``, ``EVOSERVE_CONV_WEIGHT``, ``EVOSERVE_CONV_OUTPUT``).
+(``HLSE_CONV_INPUT``, ``HLSE_CONV_WEIGHT``, ``HLSE_CONV_OUTPUT``).
 Every extent, the window, the groups, the direction, the bias, the TF32
 permission and the storage order travel in the call.
 """
 
 import json
 
-from evoserve_compile import cuda
-from evoserve_compile.request import Request
+from hlse_compile import cuda
+from hlse_compile.request import Request
 
 #: The module's one translation unit.
 SOURCE = "conv.cu"
@@ -28,7 +28,7 @@ def compile(request: Request) -> None:
     )
     cuda.native(request, [unit], libraries=["cudnn"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "out": "*u8",
             "input": "*u8",

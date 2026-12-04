@@ -6,7 +6,7 @@
 //! update prepares ([`TrialPhase::Preparing`]).
 //!
 //! - During [`TrialPhase::Trial`], reads the series the base publishes of the trial
-//!   (`evoserve::controller::TRIAL_*`) and the deployment's own series: the share of the trial's
+//!   (`hlse::controller::TRIAL_*`) and the deployment's own series: the share of the trial's
 //!   requests that failed, what each bounded metric added up over the trial, and, once a whole
 //!   [`Thresholds::window`] of the trial passed, the target's average step and throughput over
 //!   that window against the kept side's before the switch. Any breach returns
@@ -32,15 +32,15 @@
 
 use std::collections::BTreeMap;
 
-pub use evoserve::controller::TargetLost;
-use evoserve::controller::{
+pub use hlse::controller::TargetLost;
+use hlse::controller::{
     self, Controller, TRIAL_KEPT_STEP_SECONDS, TRIAL_KEPT_TOKENS_PER_SECOND, TRIAL_REQUESTS_ENDED,
     TRIAL_REQUESTS_FAILED, TRIAL_STEP_SECONDS, TRIAL_TOKENS_PER_SECOND, Trial, TrialPhase,
 };
-use evoserve::options::Options;
-use evoserve::register;
-use evoserve::stats::stats;
-use evoserve::time::{Duration, Instant, secs};
+use hlse::options::Options;
+use hlse::register;
+use hlse::stats::stats;
+use hlse::time::{Duration, Instant, secs};
 
 /// Evaluation period of [`TrialJudge`].
 const PERIOD: Duration = secs(1);
@@ -241,10 +241,10 @@ pub fn register(thresholds: Thresholds) {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::controller::{Controller, Trial, TrialPhase};
-    use evoserve::options::Options;
-    use evoserve::time::Instant;
-    use evoserve_testing::Base;
+    use hlse::controller::{Controller, Trial, TrialPhase};
+    use hlse::options::Options;
+    use hlse::time::Instant;
+    use hlse_testing::Base;
 
     use super::*;
 

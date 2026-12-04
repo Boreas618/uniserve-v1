@@ -3,7 +3,7 @@
 //!
 //! `accept` reads what the response needs of the request (its model, the response fields it
 //! asks for) and translates OpenAI's chat completion schema into the base's typed generation
-//! ([`Generate`](evoserve::request::Generate)): its conversation, which the base renders with
+//! ([`Generate`](hlse::request::Generate)): its conversation, which the base renders with
 //! the model's processor, tokenizes and computes, and its sampling parameters. `respond` writes the
 //! outputs: one step's at a time as `chat.completion.chunk` events, or every output at once as
 //! one `chat.completion`.
@@ -16,10 +16,8 @@
 
 use std::collections::HashMap;
 
-use evoserve::handler::{
-    Failure, Handler, Logprob, Output, Response, generation_config, http, models,
-};
-use evoserve::request::Request;
+use hlse::handler::{Failure, Handler, Logprob, Output, Response, generation_config, http, models};
+use hlse::request::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -187,7 +185,7 @@ impl ChatCompletions {
 }
 
 impl Handler for ChatCompletions {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         accept_http_bytes(bytes, |http| self.accept_http(http))
     }
 
@@ -760,8 +758,8 @@ struct TopLogprob {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::handler::Usage;
-    use evoserve::request::TokenBound;
+    use hlse::handler::Usage;
+    use hlse::request::TokenBound;
 
     use super::*;
 
@@ -1095,7 +1093,7 @@ mod tests {
                     1_700_000_000_000_000_000,
                 )
                 .expect("accept");
-            let Some(evoserve::request::Action::Generate(generate)) = request.action() else {
+            let Some(hlse::request::Action::Generate(generate)) = request.action() else {
                 panic!("a generation");
             };
             generate.params.clone()
@@ -1146,9 +1144,9 @@ mod tests {
 
     #[test]
     fn response_fields_that_do_not_decode_fail_the_response() {
-        let request = Request::generate(evoserve::request::Generate::new(
+        let request = Request::generate(hlse::request::Generate::new(
             Vec::new(),
-            evoserve::request::SamplingParams::default(),
+            hlse::request::SamplingParams::default(),
         ))
         .with_extra(FIELDS, "not the fields");
 

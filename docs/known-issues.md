@@ -1,6 +1,6 @@
 # Known issues
 
-Defects observed in the platforms EvoServe runs on, the conditions under which they appear, and how EvoServe avoids them. Each entry states what was observed, not a model of the vendor component's internals.
+Defects observed in the platforms HLSE runs on, the conditions under which they appear, and how HLSE avoids them. Each entry states what was observed, not a model of the vendor component's internals.
 
 ## Batched copies with a host end
 
@@ -22,7 +22,7 @@ The fault appears both with pageable sources read during the call (`CU_MEMCPY_SR
 - With only a few batched host copies per step, faults are rarer. They come within seconds to minutes under Nsight Systems with CUDA graph node tracing.
 - A standalone program that issues the same batched page-locked copies on four GPUs ran 180 s with no fault, both with and without CUPTI activity records.
 
-**How EvoServe avoids it.** EvoServe submits copies through the driver's batched calls only when both ends of a copy are device storage. Every copy names its ends by leases (`platform::Lease`), and each lease states the kind of memory it lends (`platform::Memory`), set by the owner that minted it, so the submission follows from the ends themselves:
+**How HLSE avoids it.** HLSE submits copies through the driver's batched calls only when both ends of a copy are device storage. Every copy names its ends by leases (`platform::Lease`), and each lease states the kind of memory it lends (`platform::Memory`), set by the owner that minted it, so the submission follows from the ends themselves:
 
 - both ends `Memory::Device`: batched (`platform::CopyBatch`, `platform::PitchedBatch`);
 - an end `Memory::PageLocked` (pinned or registered host memory, the Transfer Server's host storage included): one `cuMemcpyAsync` per copy, or one `cuMemcpy2DAsync_v2` per layer of a pitched copy, read in stream order;

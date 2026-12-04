@@ -5,7 +5,7 @@
 //! ([`crate::sysroot`]). uv creates it, or brings it to the project's lock, the first time a
 //! compile job needs it
 //! ([`Environment::sync`]), and the cache runs the environment's program,
-//! `evoserve-compile toolchain --json`, once and keeps the description ([`Toolchain`]): the
+//! `hlse-compile toolchain --json`, once and keeps the description ([`Toolchain`]): the
 //! versions of Triton, the CuTe DSL, the CUDA toolkit, cuDNN and the host C++ compiler, the
 //! environment's distributions, its interpreter and the digest of its compile driver and of the
 //! kernel sources' shared library. Every compile job runs through that interpreter with the
@@ -33,7 +33,7 @@ use crate::{Error, Result};
 pub const PROJECT: &str = "backends/compile/python";
 
 /// The program of the compile environment.
-pub(crate) const PROGRAM: &str = "evoserve-compile";
+pub(crate) const PROGRAM: &str = "hlse-compile";
 
 /// uv, which creates the environment from its project's lock.
 pub(crate) const UV: &str = "uv";
@@ -45,7 +45,7 @@ const DIRECTORY: &str = ".venv";
 /// brought to and found complete at: the SHA-256 of the project's `uv.lock`, in hexadecimal. It
 /// is written only once every installed distribution holds every file its `RECORD` states
 /// ([`incomplete`]), so an environment that records the project's lock is whole.
-const COMPLETE_LOCK: &str = "evoserve-complete-lock";
+const COMPLETE_LOCK: &str = "hlse-complete-lock";
 
 /// The file in the project that a process holds an exclusive lock of while it decides whether to
 /// sync the environment and syncs it. It lies beside the environment's directory rather than in
@@ -293,7 +293,7 @@ impl Environment {
     pub fn compile(&self, workspace: &Path, timeout: Duration, memory: u64) -> Child {
         Child::new(&self.interpreter, timeout, memory)
             .current_dir(workspace)
-            .args(["-m", "evoserve_compile", "compile"])
+            .args(["-m", "hlse_compile", "compile"])
     }
 }
 
@@ -352,7 +352,7 @@ pub struct Cudnn {
     pub lib: PathBuf,
 }
 
-/// The kernel sources' shared library (`evoserve_kernels`, `backends/compile/python/kernels`) as
+/// The kernel sources' shared library (`hlse_kernels`, `backends/compile/python/kernels`) as
 /// the environment installs it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -369,8 +369,8 @@ pub struct Kernels {
     pub python_digest: String,
 }
 
-/// The toolchain description `evoserve-compile toolchain --json` prints
-/// (`evoserve_compile.toolchain.Toolchain`), which a compile job is passed back in its request.
+/// The toolchain description `hlse-compile toolchain --json` prints
+/// (`hlse_compile.toolchain.Toolchain`), which a compile job is passed back in its request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Toolchain {
@@ -393,7 +393,7 @@ pub struct Toolchain {
     pub host_compiler: Entry<PathBuf>,
     /// The SHA-256 of what the environment installs beyond the distributions' names and
     /// versions: every distribution's normalized record of its files and every normalized `.pth`
-    /// file of its site directories (`evoserve_compile.toolchain.installed`).
+    /// file of its site directories (`hlse_compile.toolchain.installed`).
     #[serde(default)]
     pub installed: String,
     /// The combined and per-kind identities computed when the description is read, never printed

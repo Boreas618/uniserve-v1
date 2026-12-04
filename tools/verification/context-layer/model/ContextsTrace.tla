@@ -1,6 +1,6 @@
 ---------------------------- MODULE ContextsTrace ----------------------------
 (***************************************************************************)
-(* A run of `evoserve-core`'s `Contexts` machine checked as one behaviour  *)
+(* A run of `hlse-core`'s `Contexts` machine checked as one behaviour  *)
 (* of `Contexts` (`model/Contexts.tla`) from its initial state.            *)
 (*                                                                         *)
 (* Each input the implementation took is the unmodified model action it   *)

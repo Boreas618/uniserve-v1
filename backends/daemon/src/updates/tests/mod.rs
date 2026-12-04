@@ -217,7 +217,7 @@ impl Deployment {
             recompute: false,
             drain: Duration::from_secs_f64(UpdateConfig::default().drain_s),
             complete: false,
-            share: evoserve_core::updater::WHOLE,
+            share: hlse_core::updater::WHOLE,
             relaunch: false,
             target_layouts: vec![self.layout()],
             bystanders: Vec::new(),
@@ -1559,7 +1559,7 @@ fn a_closed_epoch_s_ended_engines_stay_retainable_in_the_next_image() {
         HOST,
         FAILED_START,
         "exit status: 1",
-        "the compile environment: evoserve-compile toolchain --json ended with exit status: 1",
+        "the compile environment: hlse-compile toolchain --json ended with exit status: 1",
     );
     previous.run();
 
@@ -1674,12 +1674,12 @@ fn a_recoverys_start_is_answered_the_room_the_leader_makes_for_it() {
 /// left held, as an epoch update's does.
 #[test]
 fn a_generation_updates_report_names_the_replicas_it_left_unserved() {
-    let snapshot = evoserve_core::updater::UpdateSnapshot {
+    let snapshot = hlse_core::updater::UpdateSnapshot {
         number: 1,
         digest: "next".to_owned(),
         serving_epoch: SERVING,
         target_epoch: SERVING,
-        stage: evoserve_core::updater::Stage::RolledBack,
+        stage: hlse_core::updater::Stage::RolledBack,
         is_epoch: false,
         back: true,
         failure: None,

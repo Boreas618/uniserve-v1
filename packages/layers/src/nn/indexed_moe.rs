@@ -2,13 +2,13 @@
 //! operator ([`crate::ops::SparseLayer`]), on one rank of a tensor split whose ranks each hold a
 //! block of every expert's intermediate columns.
 
-use evoserve::checkpoint::Weights;
-use evoserve::context::Context;
-use evoserve::kernel::call;
-use evoserve::mesh::{Axis, DeviceMesh, Parallel};
-use evoserve::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result};
+use hlse::checkpoint::Weights;
+use hlse::context::Context;
+use hlse::kernel::call;
+use hlse::mesh::{Axis, DeviceMesh, Parallel};
+use hlse::primitives::{CopyStrided, CopyStridedArgs, Fill, FillArgs};
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 
 use super::columns::Columns;
 use super::experts::Nvfp4Stacks;
@@ -74,8 +74,8 @@ impl IndexedAttentionBlock {
         eps: f32,
         mesh: &DeviceMesh,
     ) -> Result<bool> {
-        let sm100 = evoserve::compute::properties()
-            .is_ok_and(|properties| properties.capability == (10, 0));
+        let sm100 =
+            hlse::compute::properties().is_ok_and(|properties| properties.capability == (10, 0));
         let heads = (attention.heads, attention.kv_heads, attention.head_dim);
         let index = (attention.index_heads, attention.index_dim, attention.ratio);
         Ok(sm100

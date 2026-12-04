@@ -13,22 +13,22 @@
 //! | `distributions` | F32 `[slots + 1, width − 1, vocabulary]` | the distribution each proposed future token (columns `1..`) was drawn from |
 //! | `logical`, `sampling`, `lengths` | I32 `[slots + 1]` | the rotary and draw positions of the slot's first future token, and the slot's length: the cache positions it committed |
 //! | `bans` | U32 `[rows, ceil(vocabulary / 32)]` | the ban masks of the step being issued |
-//! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`evoserve::base::token_history`) |
+//! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`hlse::base::token_history`) |
 //!
 //! The context table is held only where a forward reads it: for a model whose layers read token
 //! ids (`crate::runner::model::TextModel::token_history`). The distributions table is held only
 //! where a verification reads it, for a deployment whose drafter draws its drafts under a rule that
-//! judges them by their distributions (`evoserve::progress::Acceptance::keeps_distributions`), and
+//! judges them by their distributions (`hlse::progress::Acceptance::keeps_distributions`), and
 //! a step of more than one next input token a slot. It belongs to the proposals beside it: the
 //! commit installs a row's distributions wherever it installs the row's proposal, and a
 //! verification reads them in place by the rows `prepare_inputs` names
-//! (`evoserve::progress::PrepareArgs::draft_rows`). A slot's distributions are read only for the
+//! (`hlse::progress::PrepareArgs::draft_rows`). A slot's distributions are read only for the
 //! proposed tokens its future holds, so a request's start, which drops its slot's proposal, leaves
 //! them as they are.
 //!
 //! The tables a forward gathers by a row's slot hold one row more than the request slots: the
 //! **padding row**, which a row without a slot gathers. It stays as the state starts it (zero),
-//! because the commit (`evoserve::progress::Commit`) and a forward's writes skip a row on no
+//! because the commit (`hlse::progress::Commit`) and a forward's writes skip a row on no
 //! slot.
 //!
 //! ## Writes
@@ -69,7 +69,7 @@ use std::sync::Arc;
 use nn::family::TokenHistory;
 
 use crate::batch::{Columns, NewSlot};
-use evoserve::sampling::ban_words;
+use hlse::sampling::ban_words;
 use ops::allocator::ALIGNMENT;
 use platform::{Behind, Issued, Lease, PinnedBuffer, Stream};
 use strum::{EnumCount, EnumIter, IntoEnumIterator as _};
@@ -79,7 +79,7 @@ use super::columns::slot_row;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
 
-/// A future column that holds no proposal (`evoserve::progress`): no step computes it, and
+/// A future column that holds no proposal (`hlse::progress`): no step computes it, and
 /// `prepare_inputs` embeds id 0 for it.
 pub(crate) const NO_PROPOSAL: u32 = u32::MAX;
 

@@ -6,8 +6,8 @@
 //! own) serves its paths first. The engine authenticates and admits a request, and keeps the admin
 //! paths to the admin listener, before any handler reads it.
 
-use evoserve::handler::{Failure, Handler, Output, http};
-use evoserve::request::{Action, Request};
+use hlse::handler::{Failure, Handler, Output, http};
+use hlse::request::{Action, Request};
 use serde_json::json;
 
 /// The root HTTP/1.1 handler.
@@ -39,7 +39,7 @@ fn get(request: &http::Request, body: serde_json::Value) -> http::Response {
 }
 
 impl Handler for HttpApi {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         let (consumed, request) = match http::parse_request(bytes) {
             Ok(Some(parsed)) => parsed,
             Ok(None) => return Ok(None),
@@ -68,27 +68,27 @@ impl Handler for HttpApi {
     }
 
     /// Every request this handler accepts is a reply it wrote whole.
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> hlse::handler::Response {
         match request.action() {
-            Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
-            _ => evoserve::handler::Response::finished(Vec::new()),
+            Some(Action::Reply(bytes)) => hlse::handler::Response::finished(bytes.clone()),
+            _ => hlse::handler::Response::finished(Vec::new()),
         }
     }
 }
 
 /// Registers the root handler at `/`.
 pub fn register() {
-    evoserve::register::handler("/", HttpApi);
+    hlse::register::handler("/", HttpApi);
 }
 
 #[cfg(test)]
 mod tests {
-    use evoserve_core::connections::{Connections, Input, Output as ConnOutput, recorded};
-    use evoserve_core::machine::{Machine as _, drain};
+    use hlse_core::connections::{Connections, Input, Output as ConnOutput, recorded};
+    use hlse_core::machine::{Machine as _, drain};
 
     use super::*;
 
-    /// Lightweight end-to-end loopback test driving `HttpApi` over `evoserve_core::Connections`,
+    /// Lightweight end-to-end loopback test driving `HttpApi` over `hlse_core::Connections`,
     /// verifying partial reads (`AcceptNeedMore`), pipelined HTTP/1.1 requests, daemon `exec`
     /// preservation, engine loss + stale generation rejection + restart, and HTTP/1.1 wire output.
     #[test]

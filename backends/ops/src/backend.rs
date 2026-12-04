@@ -26,7 +26,7 @@ use crate::gemm::{Gemm, WeightOrder};
 use crate::index::Index;
 use crate::reduce::Reduce;
 use crate::{Error, Op, Operand, Result, call, cast, conv, copy_strided, gemm, index, reduce};
-use evoserve::primitives::{Binary, Indexing, Reduction, Unary};
+use hlse::primitives::{Binary, Indexing, Reduction, Unary};
 
 // ---------------------------------------------------------------------------
 // Device

@@ -3,14 +3,14 @@
 The protocol is artifacts/cases/iteration/protocol.md and the task prompt is
 artifacts/cases/iteration/harness-task.md.
 
-Launched on the serving host by `evoserve-eval` as a timeline change (or
+Launched on the serving host by `hlse-eval` as a timeline change (or
 standalone) while the chat load runs against http://127.0.0.1:18791. Records:
 - `harness/session-NN.jsonl`: Qwen Code stream-json transcript (every turn,
   tool call, file edit timestamp, and API error if any);
 - `harness/openai-logs/`: Qwen Code's raw OpenAI API request/response logs
   (for pass item 5: verifying zero failed, closed, or truncated harness calls);
-- `harness/stats-snapshots.jsonl`: 60-second `evoserve stats` snapshots;
-- `harness/stats-full.txt`: end-of-run 60-second windowed `evoserve stats` dump;
+- `harness/stats-snapshots.jsonl`: 60-second `hlse stats` snapshots;
+- `harness/stats-full.txt`: end-of-run 60-second windowed `hlse stats` dump;
 - `harness/iterations.md` and `harness/git-log.txt`: copies of the harness's
   log and final checkout state.
 """
@@ -48,8 +48,8 @@ def build_prompt(session: int, checkout: Path) -> str:
     details = (
         f"\n\nEnvironment notes:\n"
         f"- Working repository: `{checkout}` (current directory `.`).\n"
-        f"- Deployment command: `evoserve serve .`\n"
-        f"- Metrics command: `evoserve stats .` "
+        f"- Deployment command: `hlse serve .`\n"
+        f"- Metrics command: `hlse stats .` "
         f"(supports `--last SECONDS --every SECONDS`).\n"
         f"- Editable packages: `qwen36/` (`Model`: the target, its MTP "
         f"drafter in `src/mtp.rs` and the verification), "
@@ -64,24 +64,24 @@ def build_prompt(session: int, checkout: Path) -> str:
         task
         + details
         + f"\nThis is continuation session {session}. Read `iterations.md`, "
-        f"`git status`, and `evoserve stats .`, then continue iterating to "
+        f"`git status`, and `hlse stats .`, then continue iterating to "
         f"further reduce output-token latency until stopped.\n"
     )
 
 
 def poll_stats(
-    evoserve_bin: Path,
+    hlse_bin: Path,
     checkout: Path,
     out_jsonl: Path,
     stop: threading.Event,
 ) -> None:
-    """Samples `evoserve stats` every 60 s so 60 s windows persist live."""
+    """Samples `hlse stats` every 60 s so 60 s windows persist live."""
     while not stop.is_set():
         ts = time.time()
         try:
             res = subprocess.run(
                 [
-                    str(evoserve_bin),
+                    str(hlse_bin),
                     "stats",
                     str(checkout),
                     "--last",
@@ -123,7 +123,7 @@ def main() -> int:
     openai_logs.mkdir(parents=True, exist_ok=True)
     qwen_home.mkdir(parents=True, exist_ok=True)
 
-    evoserve_bin = WORK / "bin" / "evoserve"
+    hlse_bin = WORK / "bin" / "hlse"
     deadline = time.monotonic() + args.duration_s
     started = time.time()
 
@@ -131,7 +131,7 @@ def main() -> int:
     poller = threading.Thread(
         target=poll_stats,
         args=(
-            evoserve_bin,
+            hlse_bin,
             args.checkout,
             run_dir / "stats-snapshots.jsonl",
             stop_stats,
@@ -146,7 +146,7 @@ def main() -> int:
             "HOME": str(qwen_home),
             "PATH": f"{WORK / 'bin'}:{env.tools_path()}",
             "OPENAI_BASE_URL": args.base_url,
-            "OPENAI_API_KEY": "evoserve-local",
+            "OPENAI_API_KEY": "hlse-local",
             "OPENAI_MODEL": args.model,
             "TMPDIR": str(WORK / "tmp"),
             "CARGO_BUILD_JOBS": "48",
@@ -185,7 +185,7 @@ def main() -> int:
                 "--openai-base-url",
                 args.base_url,
                 "--openai-api-key",
-                "evoserve-local",
+                "hlse-local",
                 "--model",
                 args.model,
                 "--approval-mode",
@@ -246,7 +246,7 @@ def main() -> int:
         try:
             full_stats = subprocess.run(
                 [
-                    str(evoserve_bin),
+                    str(hlse_bin),
                     "stats",
                     str(args.checkout),
                     "--last",

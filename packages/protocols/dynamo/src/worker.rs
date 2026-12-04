@@ -28,12 +28,12 @@
 //!   again. A decision for prefill workers is not one an aggregated worker applies: it is logged
 //!   and left unacknowledged.
 
-use evoserve::abi::Level;
-use evoserve::base;
-use evoserve::controller::{self, Controller};
-use evoserve::options::Options;
-use evoserve::time::{Duration, Instant};
-use evoserve::{Error, Result};
+use hlse::abi::Level;
+use hlse::base;
+use hlse::controller::{self, Controller};
+use hlse::options::Options;
+use hlse::time::{Duration, Instant};
+use hlse::{Error, Result};
 use serde_json::{Map, Value};
 
 use crate::etcd::Etcd;

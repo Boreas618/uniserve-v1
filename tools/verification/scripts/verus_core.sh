@@ -1,5 +1,5 @@
 #!/bin/bash
-# Single-command in-place Verus verification of the entire shipped `evoserve-core` crate
+# Single-command in-place Verus verification of the entire shipped `hlse-core` crate
 # (`core/src/lib.rs`) plus its zero-escape and default-off-serde audits.
 #
 # Every audit reads its input whole and fails when it cannot: a search or dependency graph that
@@ -40,18 +40,18 @@ if [[ -n $escapes ]]; then
     exit 1
 fi
 
-# Audit 2: default build of `evoserve-core` must have zero `serde` dependency. The graph must be
+# Audit 2: default build of `hlse-core` must have zero `serde` dependency. The graph must be
 # read in full, its root the crate itself, before its absence of serde means anything.
-if ! graph=$(cargo tree -p evoserve-core --no-default-features --offline --manifest-path "$ROOT/Cargo.toml"); then
-    echo "FAIL: cannot read the dependency graph of evoserve-core" >&2
+if ! graph=$(cargo tree -p hlse-core --no-default-features --offline --manifest-path "$ROOT/Cargo.toml"); then
+    echo "FAIL: cannot read the dependency graph of hlse-core" >&2
     exit 1
 fi
-if [[ ${graph%%$'\n'*} != "evoserve-core v"* ]]; then
-    echo "FAIL: the dependency graph read does not start at evoserve-core" >&2
+if [[ ${graph%%$'\n'*} != "hlse-core v"* ]]; then
+    echo "FAIL: the dependency graph read does not start at hlse-core" >&2
     exit 1
 fi
 if grep -qw serde <<<"$graph"; then
-    echo "FAIL: default evoserve-core dependency tree unexpectedly contains serde" >&2
+    echo "FAIL: default hlse-core dependency tree unexpectedly contains serde" >&2
     exit 1
 fi
 

@@ -20,9 +20,9 @@ promoted epoch: it migrates after every token it generated, and the client
 reads one uninterrupted stream, which matches the count asked again afterwards.
 
 The second host is the run's peer host (``--peer-host``,
-:mod:`evoserve_testing.remote`); without one the test is skipped. The
+:mod:`hlse_testing.remote`); without one the test is skipped. The
 deployment's package lists both hosts by their host names, this host first
-(:func:`evoserve_testing.deployments.two_hosts`), so the leader accepts the
+(:func:`hlse_testing.deployments.two_hosts`), so the leader accepts the
 second host's daemon at its join port, and the second host's daemon serves
 the same package there and joins it (``Deployments.follower``). The case
 needs one free GPU on each host: the leased one here and the first of the
@@ -34,11 +34,11 @@ from __future__ import annotations
 
 import httpx
 import pytest
-from evoserve_testing import admin, chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments, Follower, two_hosts
-from evoserve_testing.packages import merged
-from evoserve_testing.remote import RemoteHost
+from hlse_testing import admin, chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments, Follower, two_hosts
+from hlse_testing.packages import merged
+from hlse_testing.remote import RemoteHost
 
 pytestmark = [pytest.mark.e2e, pytest.mark.gpu, pytest.mark.model("qwen3")]
 

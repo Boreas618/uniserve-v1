@@ -1,14 +1,14 @@
 //! Core neural network layers with explicit weight shape declarations.
 
-use evoserve::Result;
+use hlse::Result;
 use std::ops::Range;
 
-use evoserve::checkpoint::{Selection, Weights};
-use evoserve::compute::{self, collective};
-use evoserve::context::{Context, Slice};
-use evoserve::kernel::call;
-use evoserve::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
-use evoserve::tensor::{DType, Tensor};
+use hlse::checkpoint::{Selection, Weights};
+use hlse::compute::{self, collective};
+use hlse::context::{Context, Slice};
+use hlse::kernel::call;
+use hlse::mesh::{Axis, DeviceMesh, Parallel, Projection, Split};
+use hlse::tensor::{DType, Tensor};
 
 use super::quantized::{Share, Weight};
 use crate::ops::{
@@ -457,7 +457,7 @@ impl Linear {
     pub fn forward_as(&self, x: &Tensor, dtype: DType) -> Result<Tensor> {
         match self.parts.as_slice() {
             [weight] if self.bias.is_none() => weight.forward_as(x, None, dtype),
-            _ => Err(evoserve::Error::new(
+            _ => Err(hlse::Error::new(
                 "a typed output is computed by a map of one weight without bias alone",
             )),
         }
@@ -498,7 +498,7 @@ impl Linear {
 /// The shard of a [`Linear`]'s weight `parallel` states, which splits no contraction.
 fn whole_rows(parallel: Parallel) -> Result<Parallel> {
     match parallel {
-        Parallel::Row(split) if split.parts > 1 => Err(evoserve::Error::new(format!(
+        Parallel::Row(split) if split.parts > 1 => Err(hlse::Error::new(format!(
             "a linear map whose contraction is split over {} ranks outputs a partial sum: a \
              RowLinear",
             split.parts
@@ -720,7 +720,7 @@ impl Pipeline {
             || share == 0
             || (1..stages).any(|stage| attention(stage) != attention(0))
         {
-            return Err(evoserve::Error::new(format!(
+            return Err(hlse::Error::new(format!(
                 "a pipeline of {stages} stages over {layers} decoder layers: every stage holds as \
                  many layers, and as many attention layers, as every other"
             )));
@@ -926,14 +926,14 @@ impl Heads {
 pub fn kv_split(split: Split, heads: usize, kv_heads: usize) -> Result<Split> {
     let parts = split.parts.max(1) as usize;
     if !heads.is_multiple_of(parts) {
-        return Err(evoserve::Error::new(format!(
+        return Err(hlse::Error::new(format!(
             "a split of {parts} ranks does not divide the {heads} query heads (of {kv_heads} \
              key/value heads)"
         )));
     }
 
     split.over(kv_heads).map_err(|_| {
-        evoserve::Error::new(format!(
+        hlse::Error::new(format!(
             "a split of {parts} ranks neither divides nor replicates the {kv_heads} key/value \
              heads (of {heads} query heads)"
         ))
@@ -1441,7 +1441,7 @@ impl Attention {
         match (self.rotation, rope) {
             (Rotation::None, _) => Ok(None),
             (_, Some(rope)) => Ok(Some(rope)),
-            (rotation, None) => Err(evoserve::Error::new(format!(
+            (rotation, None) => Err(hlse::Error::new(format!(
                 "attention layer {layer} rotates by {rotation:?} and was given no rotary factors"
             ))),
         }
@@ -1471,7 +1471,7 @@ impl Attention {
         if let Some(kept) = context.kept()
             && (self.window == 0 || self.window > kept)
         {
-            return Err(evoserve::Error::new(format!(
+            return Err(hlse::Error::new(format!(
                 "attention layer {layer} sees {} keys a query, and its context keeps the last \
                  {kept} positions",
                 match self.window {
@@ -1487,7 +1487,7 @@ impl Attention {
             (Some((cos, _)), _) => cos.len(),
             (None, Some(placed)) => placed.slots.len(),
             // The step writes one slot a token, its whole sequence's under a sequence split.
-            (None, None) => evoserve::context::pages(context.split().1, layer, KEYS)?
+            (None, None) => hlse::context::pages(context.split().1, layer, KEYS)?
                 .slots
                 .len(),
         };
@@ -1603,7 +1603,7 @@ impl Attention {
             }
             Projection::Exchange => {
                 let Projections::Separate { query, key, value } = &self.projections else {
-                    return Err(evoserve::Error::new(
+                    return Err(hlse::Error::new(
                         "sequence-exchange attention requires separate Q, K, and V projections",
                     ));
                 };
@@ -1875,7 +1875,7 @@ impl Head {
         let ranks = split.parts as usize;
         let rank = split.index as usize;
         if ranks > 1 && rows.len() != vocabulary.div_ceil(ranks) {
-            return Err(evoserve::Error::new(format!(
+            return Err(hlse::Error::new(format!(
                 "a head of {vocabulary} rows over {ranks} ranks leaves rank {} a shorter shard",
                 split.index
             )));

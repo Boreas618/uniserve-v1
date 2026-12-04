@@ -1,4 +1,4 @@
-"""Writes profiles.toml: the composition experiment's points for evoserve-eval.
+"""Writes profiles.toml: the composition experiment's points for hlse-eval.
 
 `python3 profiles.py [--capacity REQ_PER_S]` writes `profiles.toml` beside this
 script (protocol.md):
@@ -27,13 +27,13 @@ HERE = Path(__file__).resolve().parent
 
 WORK = "${COMPOSITION_WORK}"
 ROWS = "${COMPOSITION_ROWS}"
-EVOSERVE = "${COMPOSITION_BIN}/evoserve"
+HLSE = "${COMPOSITION_BIN}/hlse"
 PORT = 18811
 
 #: The deployment's caches (its compile environment and modules, the module
-#: builds), on the serving host's own disk (`EVOSERVE_CASES_STATE`): a shared
+#: builds), on the serving host's own disk (`HLSE_CASES_STATE`): a shared
 #: file system may refuse the compile environment's large files.
-CACHE = "${EVOSERVE_CASES_STATE}"
+CACHE = "${HLSE_CASES_STATE}"
 
 CONFIGS = ("single", "role", "tenant")
 
@@ -67,7 +67,7 @@ def server(config: str) -> list[str]:
         'host = "127.0.0.1"',
         f"port = {PORT}",
         'ready_path = "/health"',
-        f"command = {toml([EVOSERVE, 'serve', f'{WORK}/packages/{config}'])}",
+        f"command = {toml([HLSE, 'serve', f'{WORK}/packages/{config}'])}",
         "",
         f"[servers.{config}.environment]",
         'CUDA_DEVICE_ORDER = "PCI_BUS_ID"',

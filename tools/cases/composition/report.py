@@ -37,11 +37,11 @@ REPLICAS = ("0", "1")
 
 #: The deployment counters read per replica, by what they count.
 PER_REPLICA = {
-    "admitted": "evoserve_scheduler_admitted_requests_total",
-    "tokens": "evoserve_batch_tokens_total",
-    "imported": "evoserve_request_imports_total",
-    "batches": "evoserve_batches_total",
-    "refusals": "evoserve_schedule_refusals_total",
+    "admitted": "hlse_scheduler_admitted_requests_total",
+    "tokens": "hlse_batch_tokens_total",
+    "imported": "hlse_request_imports_total",
+    "batches": "hlse_batches_total",
+    "refusals": "hlse_schedule_refusals_total",
 }
 
 #: The log lines of a conflict (protocol.md section 6).
@@ -132,7 +132,7 @@ def held_max(samples: list[dict[str, Any]], low: float, high: float) -> float:
     """  # noqa: D205
     return max(
         (
-            s["m"].get("evoserve_requests_held", 0.0)
+            s["m"].get("hlse_requests_held", 0.0)
             for s in samples
             if "m" in s and low <= s["t"] <= high
         ),

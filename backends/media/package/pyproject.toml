@@ -6,17 +6,17 @@ requires = [
 ]
 build-backend = "setuptools.build_meta"
 
-# EvoServe's media component, a distribution of its own: the `evoserve-media`
+# HLSE's media component, a distribution of its own: the `hlse-media`
 # executable with the FFmpeg and libx264 libraries it links, which make it a
-# work under the GPL-3.0-or-later. EvoServe's own distribution (the
+# work under the GPL-3.0-or-later. HLSE's own distribution (the
 # repository's root project, Apache-2.0) contains none of it. `setup.py`
 # builds and places the files.
 [project]
-name = "evoserve-media"
+name = "hlse-media"
 version = "2.0.0"
-description = "EvoServe's media component: the evoserve-media codec process with the FFmpeg and libx264 it links."
+description = "HLSE's media component: the hlse-media codec process with the FFmpeg and libx264 it links."
 readme = "README.md"
-# The combined work's license. NOTICE states the Apache-2.0 EvoServe sources
+# The combined work's license. NOTICE states the Apache-2.0 HLSE sources
 # it is built from, and CORRESPONDING-SOURCE where its source is offered.
 license = "GPL-3.0-or-later"
 license-files = [

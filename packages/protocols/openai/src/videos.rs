@@ -7,8 +7,8 @@
 //! The base parses a video request (JSON, or a form of text parts), computes it, keeps the jobs
 //! and writes a video's bytes; these handlers name the operations and write OpenAI's documents.
 
-use evoserve::handler::{Handler, Job, Output, capabilities, http, models};
-use evoserve::request::{Action, Request};
+use hlse::handler::{Handler, Job, Output, capabilities, http, models};
+use hlse::request::{Action, Request};
 use serde_json::{Map, Value, json};
 
 use crate::error::{failure, method_not_allowed, refusal};
@@ -161,15 +161,15 @@ impl Videos {
 }
 
 impl Handler for Videos {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         accept_http_bytes(bytes, |http| self.accept_http(http))
     }
 
-    fn respond(&self, request: &Request, outputs: &[Output]) -> evoserve::handler::Response {
+    fn respond(&self, request: &Request, outputs: &[Output]) -> hlse::handler::Response {
         if let Some(reply) = immediate_reply(request) {
             return reply;
         }
-        evoserve::handler::Response::finished(self.respond_http(request, outputs).to_http1_bytes())
+        hlse::handler::Response::finished(self.respond_http(request, outputs).to_http1_bytes())
     }
 }
 
@@ -200,18 +200,18 @@ impl Capabilities {
 }
 
 impl Handler for Capabilities {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         accept_reply_bytes(bytes, |http| self.accept_http(http))
     }
 
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> hlse::handler::Response {
         reply_only(request)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use evoserve::handler::JobStatus;
+    use hlse::handler::JobStatus;
 
     use super::*;
 

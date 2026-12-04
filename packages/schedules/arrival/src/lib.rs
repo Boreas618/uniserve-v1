@@ -34,10 +34,10 @@
 use std::cmp::Reverse;
 use std::num::NonZeroU32;
 
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
 use serde::{Deserialize, Serialize};
 
 /// First come first served.
@@ -144,13 +144,13 @@ impl Schedule for Arrival {
     }
 
     fn save(&mut self) -> Vec<u8> {
-        evoserve::abi::encode(&(STATE, &*self)).unwrap_or_default()
+        hlse::abi::encode(&(STATE, &*self)).unwrap_or_default()
     }
 
     fn restore(&mut self, state: Vec<u8>) {
         // Another schedule's state, or another encoding of it, is not read: this one starts with
         // its own turns.
-        if let Ok((STATE, saved)) = evoserve::abi::decode::<(u32, Arrival)>(&state) {
+        if let Ok((STATE, saved)) = hlse::abi::decode::<(u32, Arrival)>(&state) {
             *self = saved;
         }
     }
@@ -185,9 +185,9 @@ pub fn register() {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::schedule::BlockId;
-    use evoserve::time::Instant;
-    use evoserve_testing::{Base, Record, budget};
+    use hlse::schedule::BlockId;
+    use hlse::time::Instant;
+    use hlse_testing::{Base, Record, budget};
 
     use super::*;
 

@@ -27,7 +27,7 @@
 
 use std::collections::BTreeMap;
 
-use evoserve::kv::Transport;
+use hlse::kv::Transport;
 use storage::protocol::{ArenaClass, AxisRange, PagePart, Region, Span};
 
 use super::handoff::{self, Rank, RunIndex};

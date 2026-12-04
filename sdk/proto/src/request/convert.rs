@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use evoserve::request::{AudioDecode, Capacity, Condition, Decode, Media, Role, Span, Vision};
+use hlse::request::{AudioDecode, Capacity, Condition, Decode, Media, Role, Span, Vision};
 
 use super::wire;
 use super::{

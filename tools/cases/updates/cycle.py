@@ -1,19 +1,19 @@
 """Runs one update cycle of the hot-update experiment through the operator path.
 
-`evoserve-eval` runs this script as a `command` change of a timeline load, in
+`hlse-eval` runs this script as a `command` change of a timeline load, in
 the deployment's working directory and environment (protocol.md section 3):
 
-- `--kind scheduler`: `evoserve serve TO` (the switch), `--hold-s` seconds of
-  serving, `evoserve serve BACK` (the rollback); each must converge with effect
+- `--kind scheduler`: `hlse serve TO` (the switch), `--hold-s` seconds of
+  serving, `hlse serve BACK` (the rollback); each must converge with effect
   `program`.
-- `--kind kernel`: `evoserve serve TO`; once the command prints `trial`, after
+- `--kind kernel`: `hlse serve TO`; once the command prints `trial`, after
   `--hold-s` seconds, SIGINT to it, which rolls the trial back; the update must
   reach `trial` with effect `generation` and end `rolled_back`.
 
 Times are the host's `CLOCK_REALTIME` in nanoseconds. The script stamps every
 line the command prints as it arrives (the update's phases as the daemon reports
 them), and reads each change's revision record from the deployment's state
-directory (`$XDG_STATE_HOME/evoserve/deployments/<name>/revisions/`), which
+directory (`$XDG_STATE_HOME/hlse/deployments/<name>/revisions/`), which
 states when the change began, how long it took and how it ended (protocol.md
 sections 4 and 12). It prints one line, `UPDATE-CYCLE <json>`, which the harness
 keeps in `timeline.json` with the change, and exits 0 when the cycle went as the
@@ -42,7 +42,7 @@ DEPLOYMENT = "hot-updates"
 
 #: The line the command prints once a change converged, rolled back or was
 #: abandoned (cli/src/serve.rs).
-REVISION = re.compile(r"^evoserve: revision (\d+) (.+?) \(effect (\w+)")
+REVISION = re.compile(r"^hlse: revision (\d+) (.+?) \(effect (\w+)")
 
 #: How long an update may take to report a phase before the cycle fails, in
 #: seconds: a first preparation compiles the kernel package's module.
@@ -55,7 +55,7 @@ RECORD_TIMEOUT_S = 300.0
 def revisions_directory() -> Path:
     """The deployment's revisions in its persistent state directory."""
     state = Path(os.environ["XDG_STATE_HOME"])
-    return state / "evoserve" / "deployments" / DEPLOYMENT / "revisions"
+    return state / "hlse" / "deployments" / DEPLOYMENT / "revisions"
 
 
 def nanoseconds(stamp: str) -> int:
@@ -112,14 +112,14 @@ def ended_record_since(since: int, timeout_s: float) -> dict[str, Any] | None:
 
 
 class Command:
-    """`evoserve serve <package>` running, its output lines stamped as they
+    """`hlse serve <package>` running, its output lines stamped as they
     arrive, read on a thread of its own.
     """  # noqa: D205
 
-    def __init__(self, evoserve: str, package: str) -> None:
+    def __init__(self, hlse: str, package: str) -> None:
         self.spawned = time.time_ns()
         self.process = subprocess.Popen(
-            [evoserve, "serve", package],
+            [hlse, "serve", package],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -197,11 +197,11 @@ class Command:
         }
 
 
-def converge(evoserve: str, package: str) -> dict[str, Any]:
+def converge(hlse: str, package: str) -> dict[str, Any]:
     """Applies `package` and waits for its command's end; the change's window
     is its revision's, from when the daemon began it to its convergence.
     """  # noqa: D205
-    command = Command(evoserve, package)
+    command = Command(hlse, package)
     code, ended = command.wait()
     result = {**command.record(), "code": code, "ended": ended}
     printed = result["revision"] or {}
@@ -220,13 +220,13 @@ def converge(evoserve: str, package: str) -> dict[str, Any]:
     return result
 
 
-def unchanged_cycle(evoserve: str, package: str) -> dict[str, Any]:
-    """The unchanged cycle: `evoserve serve` of the package the deployment
+def unchanged_cycle(hlse: str, package: str) -> dict[str, Any]:
+    """The unchanged cycle: `hlse serve` of the package the deployment
     serves, byte for byte; the command ends with the current revision's
     record and no change, so its whole life is the daemon reading and
     comparing the package.
     """  # noqa: D205
-    command = Command(evoserve, package)
+    command = Command(hlse, package)
     code, ended = command.wait()
     result: dict[str, Any] = {
         "switch": {**command.record(), "code": code, "ended": ended}
@@ -243,7 +243,7 @@ def place(path: Path, text: str) -> None:
     staged.replace(path)
 
 
-def edit_cycle(evoserve: str, package: str, hold_s: float) -> dict[str, Any]:
+def edit_cycle(hlse: str, package: str, hold_s: float) -> dict[str, Any]:
     """The edit cycle: one file of the serving package edited in place (its
     `main` registers `priority` instead of `arrival`, with a comment that
     makes the source new to every cache) and applied, `hold_s` seconds of
@@ -258,7 +258,7 @@ def edit_cycle(evoserve: str, package: str, hold_s: float) -> dict[str, Any]:
     )
     place(main, edited)
     try:
-        switch = converge(evoserve, package)
+        switch = converge(hlse, package)
         if switch["as_stated"]:
             time.sleep(hold_s)
     finally:
@@ -268,18 +268,18 @@ def edit_cycle(evoserve: str, package: str, hold_s: float) -> dict[str, Any]:
     if not switch["as_stated"]:
         result["as_stated"] = False
         return result
-    result["rollback"] = converge(evoserve, package)
+    result["rollback"] = converge(hlse, package)
     result["as_stated"] = result["rollback"]["as_stated"]
     return result
 
 
-def kernel_cycle(evoserve: str, to: str, hold_s: float) -> dict[str, Any]:
+def kernel_cycle(hlse: str, to: str, hold_s: float) -> dict[str, Any]:
     """The kernel cycle: switch to `to`, hold on trial, roll back by SIGINT."""
-    command = Command(evoserve, to)
+    command = Command(hlse, to)
     result: dict[str, Any] = {}
 
-    trial = command.wait_for_line("evoserve: trial", PHASE_TIMEOUT_S)
-    switching = command.stamp("evoserve: switching")
+    trial = command.wait_for_line("hlse: trial", PHASE_TIMEOUT_S)
+    switching = command.stamp("hlse: switching")
     if trial is None or switching is None:
         code, ended = command.wait()
         result["command"] = {**command.record(), "code": code, "ended": ended}
@@ -316,15 +316,15 @@ def kernel_cycle(evoserve: str, to: str, hold_s: float) -> dict[str, Any]:
 
 
 def scheduler_cycle(
-    evoserve: str, to: str, back: str, hold_s: float
+    hlse: str, to: str, back: str, hold_s: float
 ) -> dict[str, Any]:
     """The scheduler cycle: switch to `to`, hold, apply `back` again."""
-    result: dict[str, Any] = {"switch": converge(evoserve, to)}
+    result: dict[str, Any] = {"switch": converge(hlse, to)}
     if not result["switch"]["as_stated"]:
         result["as_stated"] = False
         return result
     time.sleep(hold_s)
-    result["rollback"] = converge(evoserve, back)
+    result["rollback"] = converge(hlse, back)
     result["as_stated"] = result["rollback"]["as_stated"]
     return result
 
@@ -336,24 +336,24 @@ def main() -> int:
         choices=("scheduler", "kernel", "unchanged", "edit"),
         required=True,
     )
-    parser.add_argument("--evoserve", required=True)
+    parser.add_argument("--hlse", required=True)
     parser.add_argument("--to", required=True)
     parser.add_argument("--back")
     parser.add_argument("--hold-s", type=float, default=10.0)
     args = parser.parse_args()
     if args.kind == "scheduler" and not args.back:
         parser.error("--kind scheduler needs --back")
-    evoserve = str(Path(args.evoserve).resolve())
+    hlse = str(Path(args.hlse).resolve())
 
     issued = time.time_ns()
     if args.kind == "scheduler":
-        result = scheduler_cycle(evoserve, args.to, args.back, args.hold_s)
+        result = scheduler_cycle(hlse, args.to, args.back, args.hold_s)
     elif args.kind == "unchanged":
-        result = unchanged_cycle(evoserve, args.to)
+        result = unchanged_cycle(hlse, args.to)
     elif args.kind == "edit":
-        result = edit_cycle(evoserve, args.to, args.hold_s)
+        result = edit_cycle(hlse, args.to, args.hold_s)
     else:
-        result = kernel_cycle(evoserve, args.to, args.hold_s)
+        result = kernel_cycle(hlse, args.to, args.hold_s)
     result.update({"kind": args.kind, "issued": issued})
     print(
         "UPDATE-CYCLE " + json.dumps(result, separators=(",", ":")), flush=True

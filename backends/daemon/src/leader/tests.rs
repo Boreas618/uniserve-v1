@@ -429,7 +429,7 @@ async fn a_part_share_sends_its_share_of_new_requests_to_the_target_replicas() {
     let mut routed_to = Vec::new();
     engine
         .epochs
-        .announce_route(2, evoserve_core::updater::WHOLE / 4);
+        .announce_route(2, hlse_core::updater::WHOLE / 4);
     for _ in 0..8 {
         let (mut stream, (replica, _)) = engine.submit(text_request()).await.expect("submit");
         assert!(finishes(&mut stream).await);
@@ -450,9 +450,7 @@ async fn a_part_share_sends_its_share_of_new_requests_to_the_target_replicas() {
     }
     assert_eq!(routed_to, [1, 1, 1, 0, 1, 1, 1, 0]);
 
-    engine
-        .epochs
-        .announce_route(2, evoserve_core::updater::WHOLE);
+    engine.epochs.announce_route(2, hlse_core::updater::WHOLE);
     for _ in 0..3 {
         let (mut stream, (replica, _)) = engine.submit(text_request()).await.expect("submit");
         assert!(finishes(&mut stream).await);

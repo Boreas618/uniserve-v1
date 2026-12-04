@@ -5,14 +5,14 @@ The engine converts a weight between two layouts with it on the device
 (`backends/engine/src/memory/convert.rs`).
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 #: Each entry point by the width of the unit it moves, and the parameters every one takes, in
 #: launch order, as a module's signature spells them.
 FUNCTIONS = {
-    "u128": "evoserve_gather_runs_u128",
-    "u32": "evoserve_gather_runs_u32",
-    "u8": "evoserve_gather_runs_u8",
+    "u128": "hlse_gather_runs_u128",
+    "u32": "hlse_gather_runs_u32",
+    "u8": "hlse_gather_runs_u8",
 }
 SIGNATURE = {
     "index": "*u32",

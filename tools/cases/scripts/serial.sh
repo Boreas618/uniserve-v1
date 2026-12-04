@@ -6,18 +6,18 @@
 # points, and a point whose GPUs another track holds lets a later one run meanwhile. Each line:
 # HOSTS|PROFILE|SELECTION|OUTPUT_ROOT|EXTRA ARGS, HOSTS the hosts and GPUs a point uses as
 # host:gpu,gpu;host:gpu..., the driver running on the first host. Before a point: no guard flag
-# on its hosts ($EVOSERVE_ARTIFACTS_DIR/hosts/stop-<host>), no `hold-<host>` file beside the
+# on its hosts ($HLSE_ARTIFACTS_DIR/hosts/stop-<host>), no `hold-<host>` file beside the
 # queues and no process on its GPUs; after it, the processes the point started and left on its
 # GPUs are stopped: those younger than the point whose environment names the cases' work tree
-# ($EVOSERVE_CASES_WORK, under which the case deployments' launchers put every TMPDIR). A process
+# ($HLSE_CASES_WORK, under which the case deployments' launchers put every TMPDIR). A process
 # another track runs on a GPU it borrowed is left alone.
-# Progress goes to $EVOSERVE_ARTIFACTS_DIR/cases/serial.log; a point's own log to
+# Progress goes to $HLSE_ARTIFACTS_DIR/cases/serial.log; a point's own log to
 # <output root>/<selection>.driver.log. The runner ends when every line is done and the file
 # `serial.stop` exists; otherwise it waits for more lines.
 set -uo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/env.sh"
-REPO=$EVOSERVE_ROOT
-ARTIFACTS=$EVOSERVE_ARTIFACTS_DIR
+REPO=$HLSE_ROOT
+ARTIFACTS=$HLSE_ARTIFACTS_DIR
 C=$ARTIFACTS/cases
 log=$C/serial.log
 
@@ -79,7 +79,7 @@ while true; do
   status=$?
   for entry in "${list[@]}"; do
     h=${entry%%:*}; gpus=${entry#*:}
-    ssh -n "$h" "now=\$(date +%s); for p in \$(nvidia-smi -i $gpus --query-compute-apps=pid --format=csv,noheader); do age=\$(ps -o etimes= -p \$p) || continue; if [ \$age -le \$((now - $started)) ] && tr '\\0' '\\n' < /proc/\$p/environ | grep -qF $EVOSERVE_CASES_WORK/; then kill -9 \$p; fi; done; true"
+    ssh -n "$h" "now=\$(date +%s); for p in \$(nvidia-smi -i $gpus --query-compute-apps=pid --format=csv,noheader); do age=\$(ps -o etimes= -p \$p) || continue; if [ \$age -le \$((now - $started)) ] && tr '\\0' '\\n' < /proc/\$p/environ | grep -qF $HLSE_CASES_WORK/; then kill -9 \$p; fi; done; true"
   done
   echo "done $selection $profile status=$status $(date -u +%FT%TZ) $(tail -n 1 $root/$selection.driver.log)" >> "$log"
 done

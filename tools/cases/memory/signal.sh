@@ -4,7 +4,7 @@
 #
 #   signal.sh HOST KIND SIGNAL [SECONDS SIGNAL]
 #
-# KIND names the process: `daemon` (the state-holding process, `evoserve serve`, which serves the
+# KIND names the process: `daemon` (the state-holding process, `hlse serve`, which serves the
 # host's storage), `engine` (the oldest engine process), `connector` (the Mooncake connector the
 # storage server runs as its child) or `transfer` (the Transfer Server, its other child). A process
 # is the deployment's when its environment names the case's state directory. With SECONDS and a
@@ -12,12 +12,12 @@
 # Prints the process signalled; fails when none matches.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/../scripts/env.sh"
-REPO=$EVOSERVE_ROOT
-CASES_WORK=$EVOSERVE_CASES_WORK
+REPO=$HLSE_ROOT
+CASES_WORK=$HLSE_CASES_WORK
 host=$1 kind=$2 first=$3 delay=${4:-} second=${5:-}
 WORK=$CASES_WORK/memory
 case $kind in
-  daemon) pattern='evoserve serve ' ;;
+  daemon) pattern='hlse serve ' ;;
   engine) pattern='^/proc/self/exe engine ' ;;
   connector) pattern='^/proc/self/exe .*mooncake' ;;
   transfer) pattern='^/proc/self/exe .*transfer' ;;

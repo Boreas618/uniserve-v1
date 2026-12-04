@@ -1,4 +1,4 @@
-//! Defects of the EvoServe core audit that the rules make unwritable, in whole or in the part an
+//! Defects of the HLSE core audit that the rules make unwritable, in whole or in the part an
 //! interface of the core types.
 //!
 //! Each item is one finding, numbered as the audit numbers it; its doctests are the defect,
@@ -15,7 +15,7 @@
 /// fields are private (E0451):
 ///
 /// ```compile_fail,E0451
-/// use evoserve_core::serving::Launch;
+/// use hlse_core::serving::Launch;
 ///
 /// fn run(_: Launch) {}
 ///
@@ -27,7 +27,7 @@
 /// end by consuming it.
 ///
 /// ```
-/// use evoserve_core::serving::{Input, Launch, Output};
+/// use hlse_core::serving::{Input, Launch, Output};
 ///
 /// fn perform(output: Output, running: &mut Vec<Launch>) {
 ///     if let Output::Launch(launch) = output {
@@ -40,15 +40,15 @@
 /// }
 ///
 /// let mut running = Vec::new();
-/// perform(Output::Fault(evoserve_core::Fault::NoHandle(1)), &mut running);
+/// perform(Output::Fault(hlse_core::Fault::NoHandle(1)), &mut running);
 /// assert!(running.into_iter().map(ended).next().is_none());
 /// ```
 ///
 /// The serving path does not run this machine yet: the engine launches its own batches
 /// (`defects.toml`).
 ///
-/// [`Serving`]: evoserve_core::serving::Serving
-/// [`Launch`]: evoserve_core::serving::Launch
+/// [`Serving`]: hlse_core::serving::Serving
+/// [`Launch`]: hlse_core::serving::Launch
 pub mod u01 {}
 
 /// Finding 12: the daemon consumed the received bytes of a commit the `Connections` machine
@@ -60,7 +60,7 @@ pub mod u01 {}
 /// therefore means forging one, whose fields are private (E0451):
 ///
 /// ```compile_fail,E0451
-/// use evoserve_core::connections::Delivered;
+/// use hlse_core::connections::Delivered;
 ///
 /// fn start_response(_: Delivered) {}
 ///
@@ -72,9 +72,9 @@ pub mod u01 {}
 /// handler's commit, refused or not: the report consumed the call (E0382).
 ///
 /// ```compile_fail,E0382
-/// use evoserve_core::Machine;
-/// use evoserve_core::connections::{Connections, Input, Output};
-/// use evoserve_core::machine::drain;
+/// use hlse_core::Machine;
+/// use hlse_core::connections::{Connections, Input, Output};
+/// use hlse_core::machine::drain;
 ///
 /// fn consume(_: &[u8]) {}
 ///
@@ -96,9 +96,9 @@ pub mod u01 {}
 /// answers a call of an engine lost before the answer arrived is refused, and yields none.
 ///
 /// ```
-/// use evoserve_core::Machine;
-/// use evoserve_core::connections::{Connections, Input, Output};
-/// use evoserve_core::machine::drain;
+/// use hlse_core::Machine;
+/// use hlse_core::connections::{Connections, Input, Output};
+/// use hlse_core::machine::drain;
 ///
 /// let mut machine = Connections::new([0]);
 /// machine.take(Input::Take { listener: 0 });
@@ -127,7 +127,7 @@ pub mod u01 {}
 /// assert_eq!(machine.rx_off(1), 0);
 /// ```
 ///
-/// [`Delivered`]: evoserve_core::connections::Delivered
+/// [`Delivered`]: hlse_core::connections::Delivered
 pub mod u12 {}
 
 /// Finding 7: positions whose step failed or was discarded were published as a shared prefix.
@@ -140,7 +140,7 @@ pub mod u12 {}
 /// (E0451):
 ///
 /// ```compile_fail,E0451
-/// use evoserve_core::serving::Publish;
+/// use hlse_core::serving::Publish;
 ///
 /// fn publish(_: Publish) {}
 ///
@@ -152,7 +152,7 @@ pub mod u12 {}
 /// identities the pool gave them, by consuming the [`Publish`].
 ///
 /// ```
-/// use evoserve_core::serving::{Input, Publish};
+/// use hlse_core::serving::{Input, Publish};
 ///
 /// fn published(publish: Publish, first: usize) -> Input {
 ///     let count = publish.blocks().len();
@@ -163,7 +163,7 @@ pub mod u12 {}
 /// The serving path does not run this machine yet: the engine's own tables publish what the
 /// engine states (`defects.toml`).
 ///
-/// [`Publish`]: evoserve_core::serving::Publish
+/// [`Publish`]: hlse_core::serving::Publish
 pub mod u07 {}
 
 /// Finding 13: the daemon reported a relaunch under the previous instance's number when nothing
@@ -173,7 +173,7 @@ pub mod u07 {}
 /// updater did not ask for does not compile (E0451):
 ///
 /// ```compile_fail,E0451
-/// use evoserve_core::updater::{Done, Effect, Outcome};
+/// use hlse_core::updater::{Done, Effect, Outcome};
 ///
 /// let forged = Done { ticket: 1, effect: Effect::Relaunch { launch: 4 }, outcome: Outcome::Started(4) };
 /// ```
@@ -187,7 +187,7 @@ pub mod u07 {}
 /// (`defects.toml`).
 ///
 /// ```
-/// use evoserve_core::updater::{Input, Relaunch};
+/// use hlse_core::updater::{Input, Relaunch};
 ///
 /// fn report(relaunch: Relaunch, started: Option<u64>, now_ns: u64) -> Input {
 ///     let launch = started.unwrap_or(relaunch.launch());
@@ -195,7 +195,7 @@ pub mod u07 {}
 /// }
 /// ```
 ///
-/// [`Relaunch`]: evoserve_core::updater::Relaunch
+/// [`Relaunch`]: hlse_core::updater::Relaunch
 pub mod u13 {}
 
 /// Finding 14: host programs were swapped on a replica outside the update machine.
@@ -204,7 +204,7 @@ pub mod u13 {}
 /// reported by consuming it; a swap the updater did not ask for does not compile (E0451):
 ///
 /// ```compile_fail,E0451
-/// use evoserve_core::updater::Program;
+/// use hlse_core::updater::Program;
 ///
 /// fn take(_: Program) {}
 ///
@@ -215,7 +215,7 @@ pub mod u13 {}
 /// it ended.
 ///
 /// ```
-/// use evoserve_core::updater::{Input, Program};
+/// use hlse_core::updater::{Input, Program};
 ///
 /// fn ended(program: Program, swapped: bool, now_ns: u64) -> Input {
 ///     if swapped {
@@ -232,7 +232,7 @@ pub mod u13 {}
 /// back with the engine's reply, so the daemon's leader issues one only for a [`Program`] the
 /// updater asked for.
 ///
-/// [`Program`]: evoserve_core::updater::Program
+/// [`Program`]: hlse_core::updater::Program
 pub mod u14 {}
 
 /// Finding 15: the backend that carried out the updater's commands dropped their results, and
@@ -242,14 +242,14 @@ pub mod u14 {}
 /// (E0382):
 ///
 /// ```compile_fail,E0451
-/// use evoserve_core::updater::{Done, Effect, Outcome};
+/// use hlse_core::updater::{Done, Effect, Outcome};
 ///
 /// let forged = Done { ticket: 1, effect: Effect::Stop { launch: 4 }, outcome: Outcome::Done };
 /// ```
 ///
 /// ```compile_fail,E0382
-/// use evoserve_core::Machine;
-/// use evoserve_core::updater::{Stop, Updater};
+/// use hlse_core::Machine;
+/// use hlse_core::updater::{Stop, Updater};
 ///
 /// fn reaped(updater: &mut Updater, stop: Stop) {
 ///     updater.take(stop.exited(1));
@@ -262,7 +262,7 @@ pub mod u14 {}
 ///
 /// ```compile_fail
 /// #![deny(unused_must_use)]
-/// use evoserve_core::updater::Stop;
+/// use hlse_core::updater::Stop;
 ///
 /// fn dropped(handed: impl FnOnce() -> Stop) {
 ///     handed();
@@ -277,7 +277,7 @@ pub mod u14 {}
 /// each result as it was rests on the backend (`defects.toml`).
 ///
 /// ```
-/// use evoserve_core::updater::{Input, Stop};
+/// use hlse_core::updater::{Input, Stop};
 ///
 /// fn dropped(_: Stop) {}
 ///
@@ -286,5 +286,5 @@ pub mod u14 {}
 /// }
 /// ```
 ///
-/// [`Stop`]: evoserve_core::updater::Stop
+/// [`Stop`]: hlse_core::updater::Stop
 pub mod u15 {}

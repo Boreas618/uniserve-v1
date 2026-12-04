@@ -4,8 +4,8 @@
 use std::sync::Arc;
 use std::time::Instant as Clock;
 
-use evoserve::abi;
-use evoserve_core::{Fault, Registry as CoreRegistry};
+use hlse::abi;
+use hlse_core::{Fault, Registry as CoreRegistry};
 use wasmtime::{AsContextMut, CallHook, Memory, Store, StoreLimits, StoreLimitsBuilder, TypedFunc};
 
 use crate::mount_table::MountTable;
@@ -28,7 +28,7 @@ pub struct Entry {
 /// Which module inside a [`crate::Registry`] registered an entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// The precompiled `evoserve-builtins` module.
+    /// The precompiled `hlse-builtins` module.
     Builtin,
     /// The deployment's own module.
     Deployment,
@@ -109,7 +109,7 @@ pub(crate) struct ModuleExports {
     pub(crate) free: TypedFunc<(u32, u32), ()>,
     pub(crate) invoke: InvokeFunc,
     /// Optional fast-path invoke that frees `Ok(())` replies inside wasm and returns `0`,
-    /// eliminating the `evoserve_free` host→guest crossing on `()`-returning calls.
+    /// eliminating the `hlse_free` host→guest crossing on `()`-returning calls.
     pub(crate) invoke_fast: Option<InvokeFunc>,
     /// Optional fast-path intra-instance `Kernel::launch(typed)` export that runs in 1 crossing
     /// instead of 3 (`alloc` + `invoke` + `free`).
@@ -141,10 +141,10 @@ impl ModuleExports {
             .typed(&*store)
             .map_err(typed)?;
         let invoke_fast = instance
-            .get_func(&mut *store, "evoserve_invoke_fast")
+            .get_func(&mut *store, "hlse_invoke_fast")
             .and_then(|func| func.typed(&*store).ok());
         let launch = instance
-            .get_func(&mut *store, "evoserve_launch")
+            .get_func(&mut *store, "hlse_launch")
             .and_then(|func| func.typed(&*store).ok());
         let main: TypedFunc<(i32, i32), i32> = export(&mut *store, abi::MAIN)?
             .typed(&*store)
@@ -180,9 +180,9 @@ pub(crate) struct StoreState {
     /// that calls a module of the process updates; a call takes the store's own `Arc` instead.
     pub(crate) builtins_exports: Option<Arc<ModuleExports>>,
     pub(crate) deployment_exports: Option<Arc<ModuleExports>>,
-    /// Text of the last boundary error read by `evoserve::error`.
+    /// Text of the last boundary error read by `hlse::error`.
     pub(crate) error: String,
-    /// Panic text reported by `evoserve::panic` right before a wasm trap.
+    /// Panic text reported by `hlse::panic` right before a wasm trap.
     pub(crate) panic: Option<String>,
     /// Named boundary fault that aborted the call in progress (`NoHandle`, `WrongInterface`,
     /// `ReadOnly`, `Aliased`, `Sealed`).
@@ -414,7 +414,7 @@ pub(super) fn memory_slice(data: &[u8], pointer: u32, len: u32) -> wasmtime::Res
 }
 
 /// Writes `input` into `exports`'s linear memory (skipping `alloc` for empty inputs), invokes
-/// `entry::method`, and reads the raw reply bytes (skipping `free` when `evoserve_invoke_fast`
+/// `entry::method`, and reads the raw reply bytes (skipping `free` when `hlse_invoke_fast`
 /// collapses an `Ok(())` reply inside wasm).
 pub(crate) fn exchange(
     mut ctx: impl AsContextMut<Data = StoreState>,

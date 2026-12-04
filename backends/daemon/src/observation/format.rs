@@ -1,4 +1,4 @@
-//! Pure text formatters for `evoserve stats` and update metric comparisons over the observation
+//! Pure text formatters for `hlse stats` and update metric comparisons over the observation
 //! store's time series (zero wasm/registry dependencies).
 
 use super::{Instrument, Stats, Window};
@@ -79,7 +79,7 @@ pub(crate) fn comparison(
         .collect()
 }
 
-/// Time-series lines for `evoserve stats`: for each metric and label set in `last`, a heading
+/// Time-series lines for `hlse stats`: for each metric and label set in `last`, a heading
 /// followed by per-`every` UTC intervals.
 pub(crate) fn series(
     stats: &Stats,

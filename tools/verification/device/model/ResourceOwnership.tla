@@ -1,5 +1,5 @@
 ------------------------- MODULE ResourceOwnership -------------------------
-(* Formal model of EvoServe's unified backend resource ownership spine
+(* Formal model of HLSE's unified backend resource ownership spine
    (`artifacts/ownership/code-quality/OWNERSHIP-ARCHITECTURE.md`):
 
    1. Owned-at-Birth VMM Handles & Transactional Multi-Step Transitions

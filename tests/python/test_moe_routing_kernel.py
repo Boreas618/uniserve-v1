@@ -15,7 +15,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
+from hlse_testing.devices import check_cuda as _checked
 
 torch = pytest.importorskip("torch")
 
@@ -36,7 +36,7 @@ ABI_INC = (
     / "python"
     / "kernels"
     / "src"
-    / "evoserve_kernels"
+    / "hlse_kernels"
     / "include"
 )
 
@@ -98,7 +98,7 @@ def moe_modules(tmp_path_factory):
     mod_tk = build_cubin(
         MOE_DIR / "topk_softmax.cu",
         "topk_softmax",
-        {"EVOSERVE_EXPERTS": EXPERTS, "EVOSERVE_TOP": TOP, "EVOSERVE_WARPS": 4},
+        {"HLSE_EXPERTS": EXPERTS, "HLSE_TOP": TOP, "HLSE_WARPS": 4},
     )
     mod_sh = build_cubin(MOE_DIR / "shared_overlap.cu", "shared_overlap")
 
@@ -122,11 +122,11 @@ def moe_modules(tmp_path_factory):
         check=True,
     )
     lib_sort = ctypes.CDLL(str(so_sort))
-    lib_sort.evoserve_launch.argtypes = [
+    lib_sort.hlse_launch.argtypes = [
         ctypes.POINTER(_SortCall),
         ctypes.c_void_p,
     ]
-    lib_sort.evoserve_launch.restype = ctypes.c_int32
+    lib_sort.hlse_launch.restype = ctypes.c_int32
 
     yield {
         "topk_sort": mod_ts,
@@ -179,12 +179,12 @@ def _launch(fn, grid, block, args, cluster: int = 1, pdl: bool = True) -> None:
 @pytest.mark.parametrize(
     ("tokens", "kernel_name", "warps", "live_count", "local_offset", "held"),
     [
-        (32, "evoserve_topk_sort_32_bf16", 8, 32, 0, 256),
-        (64, "evoserve_topk_sort_64_bf16", 8, 61, 0, 256),
-        (128, "evoserve_topk_sort_128_bf16", 16, 128, 0, 256),
-        (256, "evoserve_topk_sort_256_bf16", 32, 256, 0, 256),
+        (32, "hlse_topk_sort_32_bf16", 8, 32, 0, 256),
+        (64, "hlse_topk_sort_64_bf16", 8, 61, 0, 256),
+        (128, "hlse_topk_sort_128_bf16", 16, 128, 0, 256),
+        (256, "hlse_topk_sort_256_bf16", 32, 256, 0, 256),
         # Partial batch, non-zero EP slice, and partial live count
-        (250, "evoserve_topk_sort_256_bf16", 32, 241, 64, 64),
+        (250, "hlse_topk_sort_256_bf16", 32, 241, 64, 64),
     ],
 )
 def test_cluster_topk_sort_matches_topk_softmax_plus_sort_bit_exact(
@@ -242,7 +242,7 @@ def test_cluster_topk_sort_matches_topk_softmax_plus_sort_bit_exact(
     w_r, t2e_r, t2l_r, e2p_r, p2e_r, p2t_r, pad_r, wrk_r, load_r = alloc()
     fn_tk = _checked(
         driver.cuModuleGetFunction(
-            moe_modules["topk_softmax"], b"evoserve_topk_softmax"
+            moe_modules["topk_softmax"], b"hlse_topk_softmax"
         )
     )
     tk_args = [
@@ -280,7 +280,7 @@ def test_cluster_topk_sort_matches_topk_softmax_plus_sort_bit_exact(
         permuted_to_token=p2t_r.data_ptr(),
     )
     stream_ptr = ctypes.c_void_p(torch.cuda.current_stream().cuda_stream)
-    rc = moe_modules["sort_lib"].evoserve_launch(ctypes.byref(sc), stream_ptr)
+    rc = moe_modules["sort_lib"].hlse_launch(ctypes.byref(sc), stream_ptr)
     assert rc == 0, sc.error.decode()
 
     # Fused 8-CTA cluster candidate
@@ -348,12 +348,12 @@ def test_shared_expert_write_f32_64_matches_32_bit_exact(
 
     fn32 = _checked(
         driver.cuModuleGetFunction(
-            moe_modules["shared"], b"evoserve_shared_expert_write_f32_32"
+            moe_modules["shared"], b"hlse_shared_expert_write_f32_32"
         )
     )
     fn64 = _checked(
         driver.cuModuleGetFunction(
-            moe_modules["shared"], b"evoserve_shared_expert_write_f32_64"
+            moe_modules["shared"], b"hlse_shared_expert_write_f32_64"
         )
     )
 

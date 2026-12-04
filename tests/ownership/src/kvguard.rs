@@ -13,8 +13,8 @@
 /// defect's outcome on the serving path waits for it (`defects.toml`).
 ///
 /// ```compile_fail,E0594
-/// use evoserve_core::Machine;
-/// use evoserve_core::contexts::{ContextDecl, Contexts, Input, Kind};
+/// use hlse_core::Machine;
+/// use hlse_core::contexts::{ContextDecl, Contexts, Input, Kind};
 ///
 /// let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
 /// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1);
@@ -28,8 +28,8 @@
 /// Without the defect: the scheduler reads the position.
 ///
 /// ```
-/// use evoserve_core::Machine;
-/// use evoserve_core::contexts::{ContextDecl, Contexts, Input, Kind};
+/// use hlse_core::Machine;
+/// use hlse_core::contexts::{ContextDecl, Contexts, Input, Kind};
 ///
 /// let declarations = vec![ContextDecl::new("kv", Kind::Append, 0, false)];
 /// let mut machine = Contexts::new(2, 16, 4, 2, declarations, 1);

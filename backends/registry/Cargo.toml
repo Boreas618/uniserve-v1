@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "The wasmtime backend of the core's registry: compiles and instantiates evoserve-builtins and the deployment's module, checks every handle call through evoserve_core::Handles, seals registrations after main, meters fuel and epoch deadlines, and unregisters faulted implementations."
+description = "The wasmtime backend of the core's registry: compiles and instantiates hlse-builtins and the deployment's module, checks every handle call through hlse_core::Handles, seals registrations after main, meters fuel and epoch deadlines, and unregisters faulted implementations."
 
 [dependencies]
 # The toolchain child a build of a root crate runs as (`compile::child`, toolchain confinement), and
@@ -16,12 +16,12 @@ serde.workspace = true
 serde_json.workspace = true
 # The digest of a module's device slice (`Module::slice`).
 sha2.workspace = true
-# The interface crate: the byte layout at the module boundary (`evoserve::abi`) and the
-# base-object `#[interface]` traits (`evoserve::objects`).
-evoserve.workspace = true
+# The interface crate: the byte layout at the module boundary (`hlse::abi`) and the
+# base-object `#[interface]` traits (`hlse::objects`).
+hlse.workspace = true
 # The verified core state machines: Handles (with Access), Registry (with seal/unregister),
 # Binding, and Fault.
-evoserve-core.workspace = true
+hlse-core.workspace = true
 # A probed copy of the module (`rewrite`): its functions read by wasmparser, re-encoded with
 # a probe at the entry and exit of the chosen ones, their names demangled.
 rustc-demangle.workspace = true
@@ -30,7 +30,7 @@ wasmparser.workspace = true
 # The manifests a build of a root crate reads to find the lockfile it may write.
 toml.workspace = true
 # The runtime of package modules: compiles them, meters fuel and epoch deadlines, bounds
-# memory, links only the `evoserve` imports (no WASI).
+# memory, links only the `hlse` imports (no WASI).
 wasmtime.workspace = true
 # The warning that a module's compiled code could not be kept for the next process.
 tracing.workspace = true
@@ -52,7 +52,7 @@ wat.workspace = true
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unreachable_pub = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(evoserve_slice, values("device"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(hlse_slice, values("device"))'] }
 
 [lints.clippy]
 clone_on_ref_ptr = "warn"

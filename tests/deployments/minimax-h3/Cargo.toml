@@ -8,7 +8,7 @@ description = "A deployment of the MiniMax-H3 model package, which the end-to-en
 
 [dependencies]
 minimax-h3 = { path = "../../../packages/models/minimax-h3" }
-evoserve.workspace = true
+hlse.workspace = true
 
 [lints]
 workspace = true

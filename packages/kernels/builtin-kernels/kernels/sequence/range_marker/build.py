@@ -7,13 +7,13 @@ pinned host storage, for a calibration against the host's clocks. Both run one
 thread of one warp and take no shared memory (`range_marker.cu`).
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 #: Each kernel's symbol and its parameters in launch order, as a module's
 #: signature spells them.
 KERNELS = {
     "stamp": (
-        "evoserve_range_marker",
+        "hlse_range_marker",
         {
             "switches": "*u32",
             "klass": "u32",
@@ -28,7 +28,7 @@ KERNELS = {
             "shift": "u32",
         },
     ),
-    "clock": ("evoserve_clock", {"out": "*u64"}),
+    "clock": ("hlse_clock", {"out": "*u64"}),
 }
 
 

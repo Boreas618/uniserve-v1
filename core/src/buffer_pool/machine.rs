@@ -161,7 +161,7 @@ pub enum Output {
     Freed { queue: QueueId, pages: Vec<Page> },
     /// Values a ledger refused of the allocator of queue pair `queue`: offsets and moves that
     /// break its invariants, and answers or ends of nothing it asked
-    /// (`evoserve_allocator_refusals_total`).
+    /// (`hlse_allocator_refusals_total`).
     Refused { queue: QueueId, count: u64 },
 }
 

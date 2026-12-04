@@ -17,8 +17,8 @@
 
 use std::ops::Range;
 
-use evoserve::checkpoint::{Layout, Rows, Selection, Tiles};
-use evoserve::compute::Started;
+use hlse::checkpoint::{Layout, Rows, Selection, Tiles};
+use hlse::compute::Started;
 use layers::ops::{Gemm, GemmArgs};
 use layers::prelude::*;
 

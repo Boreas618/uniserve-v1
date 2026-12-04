@@ -1,5 +1,5 @@
 //! The runner of a rank's steps as a package: which of the shapes the base prepared are
-//! captured, and whether a step replays one or executes now (`evoserve::runner::Runner`,
+//! captured, and whether a step replays one or executes now (`hlse::runner::Runner`,
 //! the architecture documentation).
 //!
 //! A runner is policy and the base is mechanism. The base prepares the shapes of its buckets
@@ -17,7 +17,7 @@
 //!
 //! `warm_up` returns the shapes the runner serves, each one the base prepared: they are the
 //! shapes a batch is formed against, and the schedule reads them with the step time the base
-//! measures for each (`evoserve::schedule::Budget::buckets`).
+//! measures for each (`hlse::schedule::Budget::buckets`).
 //!
 //! The built-in package `graph-runner` captures every prepared shape and replays the smallest
 //! that holds a step; the deployment's module covers it at the same key. The base checks every value: a capture of a shape it did not prepare, a served shape it
@@ -32,12 +32,12 @@
 
 use std::sync::{Arc, Mutex};
 
-use evoserve::interface::Interface;
-use evoserve::model::Forward;
-use evoserve::objects::{GraphObject, RunnerHostObject};
-use evoserve::request::{Request, RequestId};
-use evoserve::runner::RunnerOptions;
-use evoserve::schedule::{Bucket as Shape, Budget as ScheduleBudget};
+use hlse::interface::Interface;
+use hlse::model::Forward;
+use hlse::objects::{GraphObject, RunnerHostObject};
+use hlse::request::{Request, RequestId};
+use hlse::runner::RunnerOptions;
+use hlse::schedule::{Bucket as Shape, Budget as ScheduleBudget};
 use registry::{
     Access, Budget, Handle, Handles, InterfaceBackend, Module, ObjectEntry, Registry, reply,
 };
@@ -196,12 +196,12 @@ impl InterfaceBackend for RunnerBackend {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         match method {
             // capture(&mut self, bucket: &[u8]) -> Result<u32>
             0 => {
-                let (bucket,): (Vec<u8>,) = evoserve::abi::decode(input)?;
-                let bucket: Shape = evoserve::abi::decode(&bucket)?;
+                let (bucket,): (Vec<u8>,) = hlse::abi::decode(input)?;
+                let bucket: Shape = hlse::abi::decode(&bucket)?;
                 let mut state = lock(&self.0);
                 if !state
                     .prepared
@@ -230,22 +230,22 @@ impl InterfaceBackend for RunnerBackend {
                         Access::Read,
                         registry::Term::Mount,
                     )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+                    .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 reply(Ok(graph))
             }
             // execute(&mut self, call: &[u8], batch: u32) -> Result<()>
             1 => {
-                let (call_bytes, batch): (Vec<u8>, u32) = evoserve::abi::decode(input)?;
-                let call: Forward = evoserve::abi::decode(&call_bytes)?;
+                let (call_bytes, batch): (Vec<u8>, u32) = hlse::abi::decode(input)?;
+                let call: Forward = hlse::abi::decode(&call_bytes)?;
                 let mut state = lock(&self.0);
                 reply(state.decide(batch, call.function(), Decision::Execute))
             }
             // options(&self) -> Vec<u8>
             2 => {
                 let state = lock(&self.0);
-                evoserve::interface::output(&state.options)
+                hlse::interface::output(&state.options)
             }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -272,18 +272,18 @@ impl InterfaceBackend for GraphBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         match method {
             // replay(&self, batch: u32) -> Result<()>
             0 => {
-                let (batch,): (u32,) = evoserve::abi::decode(input)?;
+                let (batch,): (u32,) = hlse::abi::decode(input)?;
                 let shape = handles
                     .check(handle, self.interface(), Access::Read)
                     .ok()
                     .and_then(ObjectEntry::downcast_ref::<Shape>)
                     .cloned()
                     .ok_or_else(|| {
-                        evoserve::Error::new(format!(
+                        hlse::Error::new(format!(
                             "the runner replays graph {handle}, which it did not capture"
                         ))
                     })?;
@@ -291,7 +291,7 @@ impl InterfaceBackend for GraphBackend {
                 let mut state = lock(&self.0);
                 reply(state.decide(batch, &function, Decision::Replay(shape)))
             }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -321,7 +321,7 @@ impl Decisions {
     }
 }
 
-/// A rank's runner: `evoserve-builtins` (`graph-runner`) and the deployment's module, as one
+/// A rank's runner: `hlse-builtins` (`graph-runner`) and the deployment's module, as one
 /// wasm registry whose key `runner` the rank's causal steps execute by.
 pub(crate) struct Policy {
     registry: Registry,
@@ -353,7 +353,7 @@ impl Policy {
         options: &RunnerOptions,
         sampled: bool,
     ) -> Result<Buckets> {
-        let encoded_options = evoserve::abi::encode(options).map_err(refused)?;
+        let encoded_options = hlse::abi::encode(options).map_err(refused)?;
         let state = Arc::new(Mutex::new(State {
             options: encoded_options,
             ..State::default()
@@ -542,7 +542,7 @@ impl Policy {
                 &(
                     Forward::named(function.to_owned(), tokens),
                     batch,
-                    evoserve::model::BatchHandles::default(),
+                    hlse::model::BatchHandles::default(),
                     requests,
                 ),
             )
@@ -653,8 +653,7 @@ mod tests {
         let mut backend = RunnerBackend(Arc::clone(&state));
         let mut handles = Handles::new();
         // `capture(&mut self, bucket: &[u8])`, as the runner package calls it.
-        let capture =
-            |shape: &Shape| evoserve::abi::encode(&(evoserve::abi::encode(shape).unwrap(),));
+        let capture = |shape: &Shape| hlse::abi::encode(&(hlse::abi::encode(shape).unwrap(),));
 
         let whole = Shape {
             microbatches: 1,

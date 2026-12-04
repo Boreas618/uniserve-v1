@@ -659,7 +659,7 @@ type HostRegions = Vec<Option<u8>>;
 
 /// The session's number of `rank`'s worker group.
 /// Restricts each group's buckets in `capacities` to the shapes its ranks' runners serve, the
-/// shapes the deployment's runner returned from its warm-up (`evoserve::runner::Runner::warm_up`):
+/// shapes the deployment's runner returned from its warm-up (`hlse::runner::Runner::warm_up`):
 /// a batch is formed against those alone, and a schedule reads them in its budget. `workers` are
 /// the workers of `ranks`, in their order, warmed up.
 ///

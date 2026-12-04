@@ -332,7 +332,7 @@ fn a_killed_process_leaves_none_of_the_nccl_files_it_stated() {
     let mut supervisor = supervisor(dir.path());
     let marker = dir.path().join("stated");
     let segment = PathBuf::from(format!(
-        "/dev/shm/nccl-evoserve-supervisor-{}",
+        "/dev/shm/nccl-hlse-supervisor-{}",
         std::process::id()
     ));
     let command = format!(
@@ -374,10 +374,7 @@ fn a_session_held_only_by_a_zombie_of_another_parent_ends_with_its_process() {
     let dir = tempfile::tempdir().unwrap();
     let mut supervisor = supervisor(dir.path());
     let outsider = dir.path().join("outsider");
-    let segment = PathBuf::from(format!(
-        "/dev/shm/nccl-evoserve-zombie-{}",
-        std::process::id()
-    ));
+    let segment = PathBuf::from(format!("/dev/shm/nccl-hlse-zombie-{}", std::process::id()));
     // The process states a file, and starts a shell that forks a member which exits half a
     // second later, and meanwhile leaves the session (`setsid`, the shell leading no group)
     // as a program that never waits: the member, which the shell could not reap before it

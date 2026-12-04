@@ -3,7 +3,7 @@
 //!
 //! The extents of host media work come from requests and from the packages a deployment runs, so
 //! the work is refused, with [`crate::Error::Invalid`], before it allocates beyond these bounds.
-//! FFmpeg work runs in the `evoserve-media` child ([`crate::subprocess`]), whose calls and
+//! FFmpeg work runs in the `hlse-media` child ([`crate::subprocess`]), whose calls and
 //! process the remaining limits bound.
 
 use std::time::Duration;
@@ -37,7 +37,7 @@ pub(crate) fn elements<T>(what: &str, factors: &[usize]) -> Result<usize> {
         })
 }
 
-/// The longest one call to the `evoserve-media` child runs: the child stops reading and decoding
+/// The longest one call to the `hlse-media` child runs: the child stops reading and decoding
 /// media at this deadline and fails the call, and the parent ends (kills and reaps) a child that
 /// has not answered [`CALL_GRACE`] after it.
 pub const CALL_DEADLINE: Duration = Duration::from_secs(60);
@@ -46,19 +46,19 @@ pub const CALL_DEADLINE: Duration = Duration::from_secs(60);
 /// child.
 pub const CALL_GRACE: Duration = Duration::from_secs(1);
 
-/// The address space of the `evoserve-media` child (`RLIMIT_AS`): its decoders' frame pools and
+/// The address space of the `hlse-media` child (`RLIMIT_AS`): its decoders' frame pools and
 /// threads, the media it maps and the largest output it holds ([`OUTPUT_BYTES`]) fit inside it
 /// several times over.
 pub const CHILD_ADDRESS_SPACE: u64 = 32 << 30;
 
-/// The most `evoserve-media` children one supervisor keeps for stateless calls
+/// The most `hlse-media` children one supervisor keeps for stateless calls
 /// ([`crate::subprocess::SupervisedClient`]), beside the one holding mux and container sessions:
 /// that many calls run at once, each on its own child, so a call that does not end holds one
 /// child until its deadline rather than every call. Each child is bounded by
 /// [`CHILD_ADDRESS_SPACE`] and holds at most an [`OUTPUT_BYTES`] result at a time.
 pub const CHILD_PROCESSES: usize = 4;
 
-/// The CPU time one call to the `evoserve-media` child may use (`RLIMIT_CPU`, rearmed before every
+/// The CPU time one call to the `hlse-media` child may use (`RLIMIT_CPU`, rearmed before every
 /// call): sixteen threads, FFmpeg's most automatic decoder threads, busy for the whole
 /// [`CALL_DEADLINE`].
 pub const CALL_CPU: Duration = Duration::from_secs(16 * CALL_DEADLINE.as_secs());

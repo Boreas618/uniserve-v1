@@ -1,4 +1,4 @@
-//! End-to-end subprocess integration tests for `evoserve-media` over `service::Connection`
+//! End-to-end subprocess integration tests for `hlse-media` over `service::Connection`
 //! (`socketpair` + MessagePack + `SCM_RIGHTS` sealed `memfd` + lifeline + `service::exit_reason`).
 
 #![cfg(test)]
@@ -17,12 +17,12 @@ const FRAME_RATE: u32 = 24;
 const AUDIO_RATE: u32 = 32_000;
 
 fn media_bin() -> &'static Path {
-    Path::new(env!("CARGO_BIN_EXE_evoserve-media"))
+    Path::new(env!("CARGO_BIN_EXE_hlse-media"))
 }
 
 #[test]
 fn long_lived_subprocess_roundtrips_probe_encode_mux_and_decode_over_memfd() {
-    let mut client = Client::spawn(media_bin()).expect("spawn evoserve-media");
+    let mut client = Client::spawn(media_bin()).expect("spawn hlse-media");
     let pid = client.pid();
     assert!(client.is_alive());
 
@@ -176,7 +176,7 @@ fn supervised_client_auto_restarts_after_unexpected_child_crash() {
     client.require_codecs().expect("initial require_codecs");
     let first_pid = client.pid().expect("child is live");
 
-    // Simulate a sudden crash (e.g. SIGKILL / OOM / FFmpeg fault) of `evoserve-media`.
+    // Simulate a sudden crash (e.g. SIGKILL / OOM / FFmpeg fault) of `hlse-media`.
     // SAFETY: signals this test's own child process.
     let rc = unsafe { libc::kill(first_pid as libc::pid_t, libc::SIGKILL) };
     assert_eq!(rc, 0);
@@ -211,7 +211,7 @@ fn subprocess_records_exit_reason_on_bad_channel_fd() {
         .stderr(Stdio::null());
     service::exit_reason::inherit(&mut command, &reason);
 
-    let status = command.status().expect("run evoserve-media");
+    let status = command.status().expect("run hlse-media");
     assert!(!status.success());
     let recorded = service::exit_reason::read(&reason);
     assert!(
@@ -258,7 +258,7 @@ fn subprocess_exits_when_lifeline_write_end_closes() {
         });
     }
 
-    let mut child = command.spawn().expect("spawn evoserve-media");
+    let mut child = command.spawn().expect("spawn hlse-media");
     drop(theirs);
     drop(read_end);
 
@@ -272,7 +272,7 @@ fn subprocess_exits_when_lifeline_write_end_closes() {
         }
         assert!(
             Instant::now() < deadline,
-            "evoserve-media did not exit after lifeline closed"
+            "hlse-media did not exit after lifeline closed"
         );
         std::thread::sleep(Duration::from_millis(10));
     }

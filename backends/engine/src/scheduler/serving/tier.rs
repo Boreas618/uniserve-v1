@@ -2,8 +2,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use evoserve_core::contexts::KeyForm;
-use evoserve_core::serving::{Input, Load, Store};
+use hlse_core::contexts::KeyForm;
+use hlse_core::serving::{Input, Load, Store};
 use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
@@ -52,7 +52,7 @@ impl Scheduler {
                     } else {
                         KeyForm::Prefix
                     };
-                    tiered.push((evoserve_core::key::Key(key.0), context, form));
+                    tiered.push((hlse_core::key::Key(key.0), context, form));
                     self.offered.insert(key);
                 }
                 if held & bit == 0 {
@@ -71,7 +71,7 @@ impl Scheduler {
                 } else {
                     KeyForm::Prefix
                 };
-                let digest = evoserve_core::key::Key(key.0);
+                let digest = hlse_core::key::Key(key.0);
                 blocks.push((self.blocks.identity(key, class), digest, context, form));
             }
         }
@@ -90,14 +90,14 @@ impl Scheduler {
     /// waits for: its host copy is kept when the tier holds one (`Demote`), else it is reclaimed
     /// (`Reclaim`), without an eviction of a key the pool no longer holds.
     fn forget_unlisted(&mut self, group: usize, held: &std::collections::HashSet<Key>) {
-        let tier: std::collections::HashSet<evoserve_core::key::Key> = self
+        let tier: std::collections::HashSet<hlse_core::key::Key> = self
             .serving
             .contexts()
             .tier_blocks()
             .into_iter()
             .map(|(digest, _)| digest)
             .collect();
-        let gone: Vec<(usize, evoserve_core::key::Key)> = self
+        let gone: Vec<(usize, hlse_core::key::Key)> = self
             .serving
             .contexts()
             .shared_blocks(group)

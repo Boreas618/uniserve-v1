@@ -225,12 +225,12 @@ impl Hello {
 
 /// The label every proof of a hello begins with, so that no other use of a deployment's secret
 /// yields one.
-const PROOF_LABEL: &[u8] = b"evoserve storage-server hello proof\0";
+const PROOF_LABEL: &[u8] = b"hlse storage-server hello proof\0";
 
 /// HMAC-SHA-256 of `message` under `key` (RFC 2104, a block of 64 bytes): a key of at most one
 /// block, as a [`PeerSecret`] is, is padded with zeros to the block.
 fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
-    use evoserve_core::sha256::Sha256;
+    use hlse_core::sha256::Sha256;
 
     const BLOCK: usize = 64;
     let mut inner_pad = [0x36_u8; BLOCK];

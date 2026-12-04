@@ -3,18 +3,18 @@
 //! overlap during `ExpertUp` for `129 <= tokens <= 256`), followed by zero-SMEM PDL `Combine`
 //! or direct `ExpertDownAccum` accumulation into `shared_out`.
 
-use evoserve::compute::{self, Arg, Grid, Source, Started};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Result, register};
+use hlse::compute::{self, Arg, Grid, Source, Started};
+use hlse::kernel::Kernel;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Result, register};
 
 use super::is_sm100;
 
 /// Native Blackwell `sm_100a` non-TMEM PDL shared-expert overlap module.
 const SHARED_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!("shared_overlap_build.py", "shared_overlap_build.py"),
-        evoserve::kernel_file!("shared_overlap_sm100.cu", "shared_overlap_sm100.cu"),
+        hlse::kernel_file!("shared_overlap_build.py", "shared_overlap_build.py"),
+        hlse::kernel_file!("shared_overlap_sm100.cu", "shared_overlap_sm100.cu"),
     ],
     module: "shared_overlap_build",
 };

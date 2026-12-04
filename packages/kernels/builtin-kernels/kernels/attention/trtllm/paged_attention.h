@@ -5,7 +5,7 @@
 // The package launches the module positionally (`attention.rs`, `launch_trtllm`): the compile
 // base packs the launch's arguments into this structure by the `signature` the module's
 // `metadata.json` states (`build.py`), field after field in declaration order with C alignment,
-// and appends the `EVOSERVE_MESSAGE`-byte error buffer. The assertions at the end hold this
+// and appends the `HLSE_MESSAGE`-byte error buffer. The assertions at the end hold this
 // declaration to that packing, so a field added on one side and not the other fails the
 // module's compilation instead of shifting every field after it.
 
@@ -14,22 +14,22 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-/// The phase of a call, as `evoserve_paged_attention_call::phase` numbers it.
-enum evoserve_phase : int32_t {
+/// The phase of a call, as `hlse_paged_attention_call::phase` numbers it.
+enum hlse_phase : int32_t {
   /// Packed query rows with `cum_seq_lens_q` offsets: trtllm-gen's context kernels.
-  EVOSERVE_PHASE_PREFILL = 0,
+  HLSE_PHASE_PREFILL = 0,
   /// `max_q_len` query rows per sequence, aligned to the end of its keys: the generation
   /// kernels.
-  EVOSERVE_PHASE_DECODE = 1,
+  HLSE_PHASE_DECODE = 1,
 };
 
-/// One call of the module's entry, `evoserve_launch`.
+/// One call of the module's entry, `hlse_launch`.
 ///
 /// The entry caches what it derives from these fields per (device, element types) — the SM
 /// count, the loaded cubins, the runner — so nothing here is a device property.
-struct evoserve_paged_attention_call {
+struct hlse_paged_attention_call {
   /// `[tokens, q_heads, head_dim]`.
   void *out;
   /// `[tokens, q_heads, head_dim]`.
@@ -91,20 +91,20 @@ struct evoserve_paged_attention_call {
   int64_t causal;
   /// Bytes of the workspace.
   int64_t workspace_bytes;
-  /// `evoserve_dtype` of the queries.
+  /// `hlse_dtype` of the queries.
   int64_t dtype_query;
-  /// `evoserve_dtype` of the cached keys and values.
+  /// `hlse_dtype` of the cached keys and values.
   int64_t dtype_key_value;
-  /// `evoserve_dtype` of the output.
+  /// `hlse_dtype` of the output.
   int64_t dtype_output;
-  /// The call's `evoserve_phase`.
+  /// The call's `hlse_phase`.
   int64_t phase;
   /// The entry's message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(sizeof(evoserve_paged_attention_call) == 784, "the packed layout of evoserve_paged_attention_call");
-static_assert(offsetof(evoserve_paged_attention_call, batch) == 80, "the packed layout of evoserve_paged_attention_call");
-static_assert(offsetof(evoserve_paged_attention_call, scale) == 208, "the packed layout of evoserve_paged_attention_call");
-static_assert(offsetof(evoserve_paged_attention_call, phase) == 264, "the packed layout of evoserve_paged_attention_call");
-static_assert(offsetof(evoserve_paged_attention_call, error) == 272, "the packed layout of evoserve_paged_attention_call");
+static_assert(sizeof(hlse_paged_attention_call) == 784, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, batch) == 80, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, scale) == 208, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, phase) == 264, "the packed layout of hlse_paged_attention_call");
+static_assert(offsetof(hlse_paged_attention_call, error) == 272, "the packed layout of hlse_paged_attention_call");

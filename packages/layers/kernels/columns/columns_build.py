@@ -1,6 +1,6 @@
 """Build module of the per-token columns PDL CUDA kernel."""
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -25,7 +25,7 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            name="evoserve_columns_build",
+            name="hlse_columns_build",
             warps=4,
             signature=signature,
             pdl=True,

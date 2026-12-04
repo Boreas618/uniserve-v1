@@ -47,12 +47,12 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 /// The environment variable that names the descriptor of a process's shared memory file.
-pub const VARIABLE: &str = "EVOSERVE_SHARED_MEMORY_FD";
+pub const VARIABLE: &str = "HLSE_SHARED_MEMORY_FD";
 
 /// The environment variable that names the section of the file a process states in: `1` for a
 /// child its supervised process lent the file's second section ([`ChildSection`]); a process
 /// whose environment names none states in the first.
-pub const SECTION_VARIABLE: &str = "EVOSERVE_SHARED_MEMORY_SECTION";
+pub const SECTION_VARIABLE: &str = "HLSE_SHARED_MEMORY_SECTION";
 
 /// The most bytes the processes state together, and the supervisor reads: room for about two
 /// thousand files.
@@ -76,7 +76,7 @@ static FILE: OnceLock<(File, u64)> = OnceLock::new();
 ///
 /// Fails when the file cannot be created.
 pub fn create() -> io::Result<OwnedFd> {
-    crate::memfd(c"evoserve-shared-memory")
+    crate::memfd(c"hlse-shared-memory")
 }
 
 /// Has the process `command` starts inherit `file` at its descriptor number, which [`VARIABLE`]
@@ -405,10 +405,7 @@ mod tests {
 
     impl Segment {
         fn new(name: &str) -> Self {
-            let path = PathBuf::from(format!(
-                "/dev/shm/nccl-evoserve-{}-{name}",
-                std::process::id()
-            ));
+            let path = PathBuf::from(format!("/dev/shm/nccl-hlse-{}-{name}", std::process::id()));
             std::fs::write(&path, [0_u8; 4096]).unwrap();
             Self(path)
         }

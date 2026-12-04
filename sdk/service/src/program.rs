@@ -1,4 +1,4 @@
-//! The programs an EvoServe process starts that are installed apart from it, and how a process
+//! The programs an HLSE process starts that are installed apart from it, and how a process
 //! finds one ([`Program::locate`]).
 //!
 //! A program is found by the first of:
@@ -17,7 +17,7 @@ use std::fmt;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-/// A program an EvoServe process starts as its child and that may be installed apart from it.
+/// A program an HLSE process starts as its child and that may be installed apart from it.
 #[derive(Clone, Copy, Debug)]
 pub struct Program {
     /// The program's file name.
@@ -28,20 +28,20 @@ pub struct Program {
     pub provision: &'static str,
 }
 
-/// The media component: the `evoserve-media` process that probes, decodes, encodes and muxes
+/// The media component: the `hlse-media` process that probes, decodes, encodes and muxes
 /// audio and video through FFmpeg (images are read in the calling process, without it). It
 /// links an FFmpeg built with libx264, which makes it a work under the GNU GPL, version 3 or
-/// later, so it is distributed apart from EvoServe and installed only by a host that serves
+/// later, so it is distributed apart from HLSE and installed only by a host that serves
 /// video (`backends/media/README.md`).
 pub const MEDIA: Program = Program {
-    name: "evoserve-media",
-    variable: "EVOSERVE_MEDIA_BIN",
+    name: "hlse-media",
+    variable: "HLSE_MEDIA_BIN",
     provision: "video generation and audio or video inputs need the media component \
-                `evoserve-media`, an optional component licensed under the \
-                GPL-3.0-or-later and distributed apart from EvoServe; install the \
-                `evoserve-media` package into this environment, or build it from source \
-                (`cargo build --release -p media --bin evoserve-media --features vendored`) and \
-                put it on PATH or name it with EVOSERVE_MEDIA_BIN (docs/configuration.md, \
+                `hlse-media`, an optional component licensed under the \
+                GPL-3.0-or-later and distributed apart from HLSE; install the \
+                `hlse-media` package into this environment, or build it from source \
+                (`cargo build --release -p media --bin hlse-media --features vendored`) and \
+                put it on PATH or name it with HLSE_MEDIA_BIN (docs/configuration.md, \
                 \"Media component\")",
 };
 
@@ -199,7 +199,7 @@ mod tests {
                 )
                 .unwrap_err();
             assert!(matches!(&error, Missing::Named { path, .. } if *path == refused));
-            assert!(error.to_string().contains("EVOSERVE_MEDIA_BIN"), "{error}");
+            assert!(error.to_string().contains("HLSE_MEDIA_BIN"), "{error}");
         }
     }
 
@@ -245,8 +245,8 @@ mod tests {
         assert!(matches!(error, Missing::Absent { .. }));
         let message = error.to_string();
         for stated in [
-            "`evoserve-media` is not installed",
-            "EVOSERVE_MEDIA_BIN",
+            "`hlse-media` is not installed",
+            "HLSE_MEDIA_BIN",
             &beside.path().display().to_string(),
             "GPL-3.0-or-later",
             "--features vendored",

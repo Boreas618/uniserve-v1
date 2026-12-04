@@ -10,8 +10,8 @@
 //! names and makes no network connection.
 
 use base64::Engine as _;
-use evoserve::handler::Failure;
-use evoserve::processor::{Reference, ReferenceKind, Served, Video};
+use hlse::handler::Failure;
+use hlse::processor::{Reference, ReferenceKind, Served, Video};
 use proto::request::{CachePolicy, MediaRequest, RequestId};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -171,7 +171,7 @@ pub(crate) fn served(
     })
 }
 
-/// The capabilities the deployment's handlers are served (`evoserve::handler`'s
+/// The capabilities the deployment's handlers are served (`hlse::handler`'s
 /// capabilities): `daemon`'s, the daemon's statement (its video jobs' bounds), with the video
 /// model's under `video.model` as the model's processor states them for what the deployment
 /// serves (`Processor::capabilities`). `daemon` as it is for a model that generates no media, or

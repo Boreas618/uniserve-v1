@@ -69,9 +69,9 @@ constexpr size_t kMinRegionBytes = kFlagOffset + 256u;
 constexpr size_t kLocalStateOffset = 0u;
 constexpr size_t kLamportLocalOffset = 256u;
 constexpr size_t kMinLocalBytes = kLamportLocalOffset + 256u;
-using evoserve::lamport::kNotReady;
-using evoserve::lamport::pack_argmax_key;
-using evoserve::lamport::shfl_xor_u64;
+using hlse::lamport::kNotReady;
+using hlse::lamport::pack_argmax_key;
+using hlse::lamport::shfl_xor_u64;
 
 __device__ __forceinline__ bool better_pair(float v_a, uint32_t i_a, float v_b, uint32_t i_b) {
   return (v_a > v_b) || (v_a == v_b && i_a < i_b);
@@ -454,7 +454,7 @@ __device__ __forceinline__ void scan_slice<float>(
 }
 
 template <typename T>
-__global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_kernel(
+__global__ void __launch_bounds__(kThreads) hlse_all_reduce_argmax_kernel(
     const T* local_logits,
     uint32_t* __restrict__ out_tok,
     uint64_t* __restrict__ uc_slot0,
@@ -598,7 +598,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_kernel(
 // round-trip in favor of a single one-way 8-byte `multimem.st` per `(row, split)` plus local L2
 // polling across the `NRanks` fixed lanes of `slot = seq % 3`.
 template <typename T, int NRanks>
-__global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_kernel(
+__global__ void __launch_bounds__(kThreads) hlse_all_reduce_argmax_lamport_kernel(
     const T* local_logits,
     uint32_t* __restrict__ out_tok,
     uint64_t* __restrict__ uc_lamport_base,
@@ -734,7 +734,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
   // from `seq` has landed locally before `seq + 1` resets this ring), reduce max, and write
   // `out_tok`.
   auto poll_all_ranks_max = [&](int64_t key_offset) -> uint64_t {
-    return evoserve::lamport::poll_max<NRanks>(uc_slot + key_offset, kLaneKeys);
+    return hlse::lamport::poll_max<NRanks>(uc_slot + key_offset, kLaneKeys);
   };
 
   if (splits > 1) {
@@ -776,7 +776,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_lamport_k
 
 // Distributed reduction of pre-computed per-rank `(f32_bits_val, global_idx)` I32 pairs
 // (`[rows, 2]`) via ping-pong multicast `multimem.ld_reduce.max.u64` (non-2/4/8 rank fallback).
-__global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_kernel(
+__global__ void __launch_bounds__(kThreads) hlse_all_reduce_argmax_pairs_kernel(
     const int32_t* local_pairs,
     uint32_t* __restrict__ out_tok,
     uint64_t* __restrict__ uc_slot0,
@@ -844,9 +844,9 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_ker
 // global_idx)` I32 pairs (`[rows, 2]`): replaces NCCL `all_gather` + `ReduceArgmax` in DSpark's
 // Markov chain with one one-way 8-byte `multimem.st` per row + local L2 poll across `NRanks`.
 // Shares the `builtin-kernels/all_reduce_argmax` Lamport ring state (`lstate`) with
-// `evoserve_all_reduce_argmax_lamport_kernel`.
+// `hlse_all_reduce_argmax_lamport_kernel`.
 template <int NRanks>
-__global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_lamport_kernel(
+__global__ void __launch_bounds__(kThreads) hlse_all_reduce_argmax_pairs_lamport_kernel(
     const int32_t* local_pairs,
     uint32_t* __restrict__ out_tok,
     uint64_t* __restrict__ uc_lamport_base,
@@ -941,7 +941,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_lam
 
   // Step 3: poll all `NRanks` lanes per row, reduce max, and write `out_tok`.
   for (int64_t row = static_cast<int64_t>(bid) * kThreads + tid; row < rows; row += stride) {
-    const uint64_t best = evoserve::lamport::poll_max<NRanks>(uc_slot + row, kLaneKeys);
+    const uint64_t best = hlse::lamport::poll_max<NRanks>(uc_slot + row, kLaneKeys);
     const uint32_t winner = (best == 0ULL) ? 0xFFFFFFFFu : ~static_cast<uint32_t>(best);
     out_tok[row] = (winner < vocab_u32) ? winner : 0u;
   }
@@ -960,7 +960,7 @@ __global__ void __launch_bounds__(kThreads) evoserve_all_reduce_argmax_pairs_lam
 #endif
 }
 
-int refuse(evoserve_all_reduce_argmax_call* call, const char* message) {
+int refuse(hlse_all_reduce_argmax_call* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -986,7 +986,7 @@ int cached_sm_count() {
 
 template <typename T>
 cudaError_t launch_typed(
-    const evoserve_all_reduce_argmax_call* call,
+    const hlse_all_reduce_argmax_call* call,
     int grid,
     int32_t splits,
     cudaStream_t stream) {
@@ -1016,9 +1016,9 @@ cudaError_t launch_typed(
     auto* uc_init_flag = reinterpret_cast<uint64_t*>(uc_bytes + kLamportInitFlagOffset);
     auto* lstate = reinterpret_cast<uint64_t*>(local_bytes + kLamportLocalOffset);
     auto kernel = call->ranks == 2
-                      ? evoserve_all_reduce_argmax_lamport_kernel<T, 2>
-                      : (call->ranks == 4 ? evoserve_all_reduce_argmax_lamport_kernel<T, 4>
-                                          : evoserve_all_reduce_argmax_lamport_kernel<T, 8>);
+                      ? hlse_all_reduce_argmax_lamport_kernel<T, 2>
+                      : (call->ranks == 4 ? hlse_all_reduce_argmax_lamport_kernel<T, 4>
+                                          : hlse_all_reduce_argmax_lamport_kernel<T, 8>);
     return cudaLaunchKernelEx(
         &config,
         kernel,
@@ -1048,7 +1048,7 @@ cudaError_t launch_typed(
 
   return cudaLaunchKernelEx(
       &config,
-      evoserve_all_reduce_argmax_kernel<T>,
+      hlse_all_reduce_argmax_kernel<T>,
       static_cast<const T*>(call->local_logits),
       static_cast<uint32_t*>(call->out_tok),
       uc_slot0,
@@ -1068,7 +1068,7 @@ cudaError_t launch_typed(
 }
 
 cudaError_t launch_pairs(
-    const evoserve_all_reduce_argmax_call* call,
+    const hlse_all_reduce_argmax_call* call,
     int max_ctas,
     cudaStream_t stream) {
   auto* uc_bytes = static_cast<uint8_t*>(call->unicast);
@@ -1099,9 +1099,9 @@ cudaError_t launch_pairs(
     auto* uc_init_flag = reinterpret_cast<uint64_t*>(uc_bytes + kLamportInitFlagOffset);
     auto* lstate = reinterpret_cast<uint64_t*>(local_bytes + kLamportLocalOffset);
     auto kernel = call->ranks == 2
-                      ? evoserve_all_reduce_argmax_pairs_lamport_kernel<2>
-                      : (call->ranks == 4 ? evoserve_all_reduce_argmax_pairs_lamport_kernel<4>
-                                          : evoserve_all_reduce_argmax_pairs_lamport_kernel<8>);
+                      ? hlse_all_reduce_argmax_pairs_lamport_kernel<2>
+                      : (call->ranks == 4 ? hlse_all_reduce_argmax_pairs_lamport_kernel<4>
+                                          : hlse_all_reduce_argmax_pairs_lamport_kernel<8>);
     return cudaLaunchKernelEx(
         &config,
         kernel,
@@ -1127,7 +1127,7 @@ cudaError_t launch_pairs(
 
   return cudaLaunchKernelEx(
       &config,
-      evoserve_all_reduce_argmax_pairs_kernel,
+      hlse_all_reduce_argmax_pairs_kernel,
       static_cast<const int32_t*>(call->local_logits),
       static_cast<uint32_t*>(call->out_tok),
       uc_slot0,
@@ -1142,7 +1142,7 @@ cudaError_t launch_pairs(
       call->vocab);
 }
 
-int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
+int launch_impl(hlse_all_reduce_argmax_call* call, void* stream) {
   call->error[0] = '\0';
   if (call->rows <= 0) {
     return 0;
@@ -1186,16 +1186,16 @@ int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
   cudaStream_t cs = reinterpret_cast<cudaStream_t>(stream);
   cudaError_t err = cudaSuccess;
   switch (call->dtype) {
-    case EVOSERVE_DTYPE_BF16:
+    case HLSE_DTYPE_BF16:
       err = launch_typed<__nv_bfloat16>(call, grid, splits, cs);
       break;
-    case EVOSERVE_DTYPE_F16:
+    case HLSE_DTYPE_F16:
       err = launch_typed<__half>(call, grid, splits, cs);
       break;
-    case EVOSERVE_DTYPE_F32:
+    case HLSE_DTYPE_F32:
       err = launch_typed<float>(call, grid, splits, cs);
       break;
-    case EVOSERVE_DTYPE_I32:
+    case HLSE_DTYPE_I32:
       err = launch_pairs(call, max_ctas, cs);
       break;
     default:
@@ -1209,7 +1209,7 @@ int launch_impl(evoserve_all_reduce_argmax_call* call, void* stream) {
 
 }  // namespace
 
-extern "C" int evoserve_launch(evoserve_all_reduce_argmax_call* call, void* stream) {
+extern "C" int hlse_launch(hlse_all_reduce_argmax_call* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }

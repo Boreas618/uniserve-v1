@@ -2,7 +2,7 @@
 // block-scaled dense GEMM module for `ops::mxfp8::Mxfp8Gemm`.
 //
 // Computes `out[:, g] = (codes[:, g] * a_scale[:, g]) * (weight[g] * w_scale[g])^T`
-// for `g in 0..groups`, accumulating in FP32 and rounding once into `EVOSERVE_OUTPUT_TYPE`
+// for `g in 0..groups`, accumulating in FP32 and rounding once into `HLSE_OUTPUT_TYPE`
 // (`CUDA_R_16BF` or `CUDA_R_32F`).
 //
 // Scale layout adaptation: cuBLASLt reads block scales in NVIDIA's 128x4 `VEC32_UE8M0`
@@ -52,13 +52,13 @@
 
 #include "mxfp8_gemm.h"
 
-#if !defined(EVOSERVE_OUTPUT_TYPE) || !defined(EVOSERVE_OUTPUT_BYTES)
-#error "the kernel's constants define EVOSERVE_OUTPUT_TYPE and EVOSERVE_OUTPUT_BYTES"
+#if !defined(HLSE_OUTPUT_TYPE) || !defined(HLSE_OUTPUT_BYTES)
+#error "the kernel's constants define HLSE_OUTPUT_TYPE and HLSE_OUTPUT_BYTES"
 #endif
 
 namespace {
 
-int fail(EvoserveMxfp8GemmCall* call, const char* format, ...) {
+int fail(HlseMxfp8GemmCall* call, const char* format, ...) {
   va_list args;
   va_start(args, format);
   std::vsnprintf(call->error, sizeof(call->error), format, args);
@@ -363,7 +363,7 @@ std::unique_ptr<Plan> build_plan(
   }
   if (status == CUBLAS_STATUS_SUCCESS) {
     status = cublasLtMatrixLayoutCreate(
-        &plan->ld, EVOSERVE_OUTPUT_TYPE, static_cast<uint64_t>(key.n), static_cast<uint64_t>(key.m),
+        &plan->ld, HLSE_OUTPUT_TYPE, static_cast<uint64_t>(key.n), static_cast<uint64_t>(key.m),
         key.out_row_stride);
   }
   if (status != CUBLAS_STATUS_SUCCESS) {
@@ -598,7 +598,7 @@ DeviceState* device_state(int device) {
 
 }  // namespace
 
-extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
+extern "C" int hlse_launch(HlseMxfp8GemmCall* call, void* stream_ptr) {
   if (call == nullptr) return 1;
   call->error[0] = '\0';
   if (call->m <= 0 || call->n <= 0 || call->k <= 0 || call->groups <= 0) {
@@ -786,7 +786,7 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
     const void* asp =
         reinterpret_cast<const uint8_t*>(a_scale_swz) + static_cast<size_t>(g) * a_sf_per_g;
     void* op = reinterpret_cast<uint8_t*>(call->out) +
-               static_cast<size_t>(g) * static_cast<size_t>(call->n) * EVOSERVE_OUTPUT_BYTES;
+               static_cast<size_t>(g) * static_cast<size_t>(call->n) * HLSE_OUTPUT_BYTES;
 
     cublasStatus_t status = describe(&operation, wsp, asp);
     if (status == CUBLAS_STATUS_SUCCESS) {

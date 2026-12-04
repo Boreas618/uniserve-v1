@@ -13,12 +13,12 @@
 //! A [`BatchOutput`] responds to a batch with one [`CallOutput`] per request, in the batch's order.
 //!
 //! Everything here is host data: no device, no kernel, no model. The sampler's columns are the
-//! module vocabulary's (`evoserve::sampling::parameters`), and a denoising step's latent layout
+//! module vocabulary's (`hlse::sampling::parameters`), and a denoising step's latent layout
 //! is the video vocabulary's (`proto::video::Layout`).
 //!
 //! [`Capacity`] is what a worker group's workers serve, stated once they are ready, with the cache
 //! groups it names ([`cache`]) and a media group's pipeline, whose products a request's phases
-//! write and read (`evoserve::video`); [`philox`] holds the counter-based draws a sampled row's
+//! write and read (`hlse::video`); [`philox`] holds the counter-based draws a sampled row's
 //! random value comes from, and [`Numerics`] names what a kernel generation's forwards compute
 //! with, which the keys of the blocks they write are bound to. A media read's row carries its request's condition media and a
 //! muxing call's output its generated artifact ([`MediaOutput`]), each a sealed memory file the
@@ -218,7 +218,7 @@ pub struct CallOutput {
     /// that stands. A call whose rows sampled nothing (a prefill chunk that ends no prompt) has
     /// none, which is not the same as a failure.
     pub tokens: Vec<u32>,
-    /// The positions the call committed on the device (`evoserve::progress::Commit`): a prompt
+    /// The positions the call committed on the device (`hlse::progress::Commit`): a prompt
     /// chunk's tokens, or the positions of a row continued from the device that stand. Zero for
     /// a call on no request slot, and for one that failed.
     pub committed: u32,
@@ -463,7 +463,7 @@ pub struct Columns {
     pub input_ids: Vec<i32>,
     /// `[rows]` the sampler's slot view: the runner's per-slot sampling state.
     pub slots: Vec<i32>,
-    /// `rows x evoserve::sampling::parameters::PARAMETER_COLUMNS` f32 request parameters, row-major.
+    /// `rows x hlse::sampling::parameters::PARAMETER_COLUMNS` f32 request parameters, row-major.
     pub parameters: Vec<f32>,
     /// `[rows]` where each row's draw lies: its request's Philox stream and the logical position
     /// of the token it samples ([`philox`]). The runner turns each into the row's uniform
@@ -499,9 +499,9 @@ pub struct Columns {
     pub banned: Vec<Vec<u32>>,
     /// `[rows]` the token after each staged row's last token where its request already holds it,
     /// `-1` where the token the row chooses comes next: a chunk of a prompt that does not end it
-    /// states the prompt token after it (`evoserve::progress::PrepareArgs::staged_following`),
+    /// states the prompt token after it (`hlse::progress::PrepareArgs::staged_following`),
     /// which a context whose positions depend on the input after them embeds at the chunk's last
-    /// position (`evoserve::context::Context::after`). Empty when no row states one.
+    /// position (`hlse::context::Context::after`). Empty when no row states one.
     #[serde(default)]
     pub following: Vec<i32>,
     /// `[tokens]` the prompt token each token's logits score, `-1` for a token that scores none;
@@ -1016,10 +1016,10 @@ pub struct MediaRow {
     pub results: Vec<u32>,
     /// How many leading entries of `results` the call reads; the entries after them it writes.
     pub reads: u32,
-    /// A media request's record (`evoserve::request::Media`), on the row of each of its calls;
+    /// A media request's record (`hlse::request::Media`), on the row of each of its calls;
     /// `None` on a token request's image row. The peer link carries its value.
     #[serde(with = "record_value")]
-    pub record: Option<Arc<evoserve::request::Media>>,
+    pub record: Option<Arc<hlse::request::Media>>,
     /// The call's index among the media request's calls, which the model reads as the request's
     /// computed positions (a media request's calls are its positions); zero on an image row.
     pub call: u32,
@@ -1035,7 +1035,7 @@ mod record_value {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub(super) fn serialize<S: Serializer>(
-        record: &Option<Arc<evoserve::request::Media>>,
+        record: &Option<Arc<hlse::request::Media>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error> {
         record.as_deref().serialize(serializer)
@@ -1043,8 +1043,8 @@ mod record_value {
 
     pub(super) fn deserialize<'de, D: Deserializer<'de>>(
         deserializer: D,
-    ) -> Result<Option<Arc<evoserve::request::Media>>, D::Error> {
-        let record: Option<evoserve::request::Media> = Deserialize::deserialize(deserializer)?;
+    ) -> Result<Option<Arc<hlse::request::Media>>, D::Error> {
+        let record: Option<hlse::request::Media> = Deserialize::deserialize(deserializer)?;
         Ok(record.map(Arc::new))
     }
 }
@@ -1207,7 +1207,7 @@ impl Columns {
     /// Checks every mandatory column against the batch's token, row, and call counts and shape.
     fn check_required_counts(&self, shape: &Shape) -> ValidationResult<()> {
         let (tokens, rows, calls) = (self.tokens(), self.rows(), self.calls());
-        let parameters = evoserve::sampling::parameters::PARAMETER_COLUMNS as usize;
+        let parameters = hlse::sampling::parameters::PARAMETER_COLUMNS as usize;
 
         for (name, actual, expected) in [
             ("positions", self.rows.positions.len(), tokens),
@@ -1372,9 +1372,9 @@ pub(crate) enum Placement {
     /// Every rank of a model-parallel block computes its part of each call: the block's ranks'
     /// positions in the group, ascending.
     Every(Vec<usize>),
-    /// A block of units (`evoserve::model::Partition::Units`, or a block whose deployment
+    /// A block of units (`hlse::model::Partition::Units`, or a block whose deployment
     /// states a distribution): each rank holds the block whole, a call of a unit
-    /// (`evoserve::model::Forward::unit`) runs on the rank its unit is dealt to
+    /// (`hlse::model::Forward::unit`) runs on the rank its unit is dealt to
     /// ([`Placement::dealt`]), and a call of no unit, a join of the units, on the block's first
     /// rank.
     Dealt {
@@ -1464,7 +1464,7 @@ impl Placement {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::sampling::parameters::PARAMETER_COLUMNS;
+    use hlse::sampling::parameters::PARAMETER_COLUMNS;
 
     use super::*;
 

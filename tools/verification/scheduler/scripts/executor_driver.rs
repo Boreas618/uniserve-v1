@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use evoserve_core::machine::{Machine, drain};
-use evoserve_core::scheduler::{
+use hlse_core::machine::{Machine, drain};
+use hlse_core::scheduler::{
     BatchSeq, Executor, ExecutorInput, ExecutorOutput, Position, StampId, Unit,
 };
 

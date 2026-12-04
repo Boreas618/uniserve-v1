@@ -13,10 +13,10 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
-#ifndef EVOSERVE_SWIZZLE_SCALES
-#define EVOSERVE_SWIZZLE_SCALES 0
+#ifndef HLSE_SWIZZLE_SCALES
+#define HLSE_SWIZZLE_SCALES 0
 #endif
 
 // Programmatic dependent launch. A grid may start as soon as its predecessor releases it, while
@@ -446,8 +446,8 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_sm10
     int64_t stage_off,
     float eps) {
   // The RMSNorm gains and RoPE inverse frequencies, model parameters no kernel of a step writes.
-  EVOSERVE_PDL_CONSTANT(kv_norm_ptr);
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(kv_norm_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
   const int64_t tok = blockIdx.x;
   const int tid = threadIdx.x;  // 0..63
   const int warp = tid >> 5;    // 0..1
@@ -689,7 +689,7 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_stream_mean_quant_sm100(
     if ((threadIdx.x & 3) == 0) {
       const int k_sf = static_cast<int>((3 * dim) >> 5);
       const int c = static_cast<int>(out_col >> 5);
-      if constexpr (EVOSERVE_SWIZZLE_SCALES != 0) {
+      if constexpr (HLSE_SWIZZLE_SCALES != 0) {
         dsv41_store_sf_swizzled(
             scales_ptr, static_cast<int>(tok), c, static_cast<int>(gridDim.x), k_sf, ec);
       } else {
@@ -722,10 +722,10 @@ extern "C" __global__ void __launch_bounds__(64) dsv41_dspark_write_context_all_
     int64_t stage_stride,
     float eps) {
   // The RMSNorm gains and RoPE inverse frequencies, model parameters no kernel of a step writes.
-  EVOSERVE_PDL_CONSTANT(kv_norm0_ptr);
-  EVOSERVE_PDL_CONSTANT(kv_norm1_ptr);
-  EVOSERVE_PDL_CONSTANT(kv_norm2_ptr);
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(kv_norm0_ptr);
+  HLSE_PDL_CONSTANT(kv_norm1_ptr);
+  HLSE_PDL_CONSTANT(kv_norm2_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
   const int64_t tok = blockIdx.x;
   const int64_t stage = blockIdx.y;
   const int tid = threadIdx.x;  // 0..63

@@ -19,7 +19,7 @@ use crate::transfer::{Region, Span};
 
 /// Derives the storage key under which a manifest's staging space is retained.
 pub(super) fn staging_key(digest: &[u8; 32], staging: u32) -> Key {
-    let mut hasher = crate::key::Digest::new(b"evoserve-manifest-staging");
+    let mut hasher = crate::key::Digest::new(b"hlse-manifest-staging");
     hasher.bytes(digest);
     hasher.number(u64::from(staging));
     Key(hasher.finish())
@@ -157,7 +157,7 @@ impl Binding {
             Self::Remote { endpoint, .. } => Region::Remote {
                 endpoint: endpoint.clone(),
                 region: Box::new(region),
-                transport: evoserve::kv::Transport::Nixl,
+                transport: hlse::kv::Transport::Nixl,
             },
             _ => region,
         })

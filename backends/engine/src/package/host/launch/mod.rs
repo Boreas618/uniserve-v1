@@ -2,19 +2,19 @@
 //! `RequestStore`), update-comparison hooks, and runtime-backed step operations for [`TensorHost`].
 //!
 //! Contract between Wasm `Kernel` operators and native core step operations:
-//! - Operator resolution (`evoserve::call`) always resolves through registered WebAssembly `Kernel`
-//!   implementations (`evoserve-builtins` or the deployment module). Pure compute kernels compile
+//! - Operator resolution (`hlse::call`) always resolves through registered WebAssembly `Kernel`
+//!   implementations (`hlse-builtins` or the deployment module). Pure compute kernels compile
 //!   and launch device modules directly via `Device::compile_module` and `Module::launch`.
 //! - The step's tensors that live outside Wasm linear memory (contexts' fields and pages, live
 //!   rows, expert load, the sampling record, token history) are lent by the `Device` and `Tensor`
 //!   methods that name them.
 //! - Every tensor handle read or written through `Device`, `Tensor`, or `Module` is
-//!   verified through `evoserve_core::Handles::borrow` (enforcing handle existence, interface
+//!   verified through `hlse_core::Handles::borrow` (enforcing handle existence, interface
 //!   identity, read/write access rights, and non-aliasing) before native execution runs.
 
 mod compare;
 
-use evoserve::mesh::{Axis, DeviceMesh, Split};
+use hlse::mesh::{Axis, DeviceMesh, Split};
 use nn::TokenBatch;
 use platform::nccl::{Fill, Reservation};
 use registry::{Access, Argument, Handles, ObjectEntry, Objects, koid};
@@ -47,10 +47,10 @@ pub(super) fn axis_of(code: u32) -> Result<Axis, String> {
 
 /// The fill of a symmetric buffer whose code (`collective::Fill::code`) is `code`.
 fn fill_of(code: (u32, u32)) -> Result<Fill, String> {
-    match evoserve::compute::collective::Fill::of(code) {
-        Some(evoserve::compute::collective::Fill::Zero) => Ok(Fill::Zero),
-        Some(evoserve::compute::collective::Fill::Bits16(bits)) => Ok(Fill::Bits16(bits)),
-        Some(evoserve::compute::collective::Fill::Bits32(bits)) => Ok(Fill::Bits32(bits)),
+    match hlse::compute::collective::Fill::of(code) {
+        Some(hlse::compute::collective::Fill::Zero) => Ok(Fill::Zero),
+        Some(hlse::compute::collective::Fill::Bits16(bits)) => Ok(Fill::Bits16(bits)),
+        Some(hlse::compute::collective::Fill::Bits32(bits)) => Ok(Fill::Bits32(bits)),
         None => Err(format!("no symmetric buffer fill has the code {code:?}")),
     }
 }
@@ -114,7 +114,7 @@ impl TensorHost {
         name: &str,
         (axis, split): (u32, Split),
         dtype: DType,
-        layout: evoserve::checkpoint::Layout,
+        layout: hlse::checkpoint::Layout,
     ) -> Result<u32, String> {
         if self.files.load_format() == "dummy" {
             return Err(format!(
@@ -135,7 +135,7 @@ impl TensorHost {
         handles: &mut Handles<ObjectEntry>,
         read: StoredRead,
         (shape, dtype): (Option<&[usize]>, DType),
-        layout: evoserve::checkpoint::Layout,
+        layout: hlse::checkpoint::Layout,
     ) -> Result<u32, String> {
         let (tensor, origin) = self.load_read(&read, (shape, dtype), layout)?;
         let slot = match origin {
@@ -148,9 +148,9 @@ impl TensorHost {
     pub(super) fn checkpoint_select(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
-        parts: &[evoserve::base::Part],
+        parts: &[hlse::base::Part],
         (shape, dtype): (&[usize], DType),
-        layout: evoserve::checkpoint::Layout,
+        layout: hlse::checkpoint::Layout,
     ) -> Result<u32, String> {
         if self.files.load_format() == "dummy" {
             return Err("load_format = \"dummy\" does not read checkpoint shards".to_owned());
@@ -337,7 +337,7 @@ impl TensorHost {
     }
 
     /// A host F32 tensor of each of `shapes`, holding in turn the normal draws of one generator
-    /// seeded with `seed` (`evoserve::noise`): for each shape, its uniforms drawn in order where
+    /// seeded with `seed` (`hlse::noise`): for each shape, its uniforms drawn in order where
     /// the previous draw left the generator, then each group of sixteen transformed on the
     /// host's threads; the values the module's own generator draws.
     pub(super) fn tensor_normal(
@@ -346,7 +346,7 @@ impl TensorHost {
         shapes: &[Vec<u64>],
         seed: u64,
     ) -> Result<Vec<u32>, String> {
-        let mut generator = evoserve::noise::Mt19937::new(seed);
+        let mut generator = hlse::noise::Mt19937::new(seed);
         let mut drawn = Vec::with_capacity(shapes.len());
         for shape in shapes {
             let shape: Vec<usize> = shape.iter().map(|extent| *extent as usize).collect();
@@ -358,14 +358,14 @@ impl TensorHost {
             }
             let mut values = generator.uniforms(count);
             let tail = generator.tail(count);
-            evoserve::noise::transform(&mut values, tail.as_ref(), |groups| {
+            hlse::noise::transform(&mut values, tail.as_ref(), |groups| {
                 let threads = std::thread::available_parallelism()
                     .map_or(1, std::num::NonZeroUsize::get)
                     .min(NOISE_THREADS);
                 let share = groups.len().div_ceil(threads).max(1);
                 std::thread::scope(|scope| {
                     for part in groups.chunks_mut(share) {
-                        scope.spawn(|| part.iter_mut().for_each(evoserve::noise::box_muller));
+                        scope.spawn(|| part.iter_mut().for_each(hlse::noise::box_muller));
                     }
                 });
             });
@@ -766,7 +766,7 @@ impl TensorHost {
     }
 
     /// Lends field `name` of layer `layer` of the overwritten context whose present half is
-    /// `present` for the step in progress (`evoserve::context::Field`): the requests' span
+    /// `present` for the step in progress (`hlse::context::Field`): the requests' span
     /// offsets, lengths, pages of this layer field, checkpoints and checkpoint pages, the field's
     /// view of the device arena (written in place), in a step that keeps a state after each token
     /// the page after each token (handle zero otherwise), and the tokens each request advances
@@ -851,7 +851,7 @@ impl TensorHost {
     }
 
     /// Lends field `name` of layer `layer` of the appended context whose present half is
-    /// `present` for the step in progress (`evoserve::context::Pages`): the field of every page of
+    /// `present` for the step in progress (`hlse::context::Pages`): the field of every page of
     /// the arena's view the layer addresses (written in place), its pages at the stride of the
     /// context's alignment, each page's scale when the arena keeps the field in E4M3 (handle zero
     /// otherwise), the pages' written flags, the layer's page table of the rows, their lengths,

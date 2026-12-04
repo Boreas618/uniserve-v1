@@ -1,7 +1,7 @@
 """The build module of `moe_unpermute`'s kernel.
 
 Trtllm-gen's combine kernel, compiled from the FlashInfer distribution's
-sources (``evoserve_compile.trtllm.COMBINE``) into a native module with
+sources (``hlse_compile.trtllm.COMBINE``) into a native module with
 ``entry.cpp``, the module's C entry, in front of it.
 
 The kernel reads every extent, the element types and the routes' row
@@ -12,13 +12,13 @@ environment locks: the kernel is NVIDIA's.
 
 import json
 
-from evoserve_compile import trtllm
+from hlse_compile import trtllm
 
 
 def compile(request):
     trtllm.build(request, trtllm.COMBINE, "combine.cpp")
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "routes": "*u8",
             "out": "*u8",

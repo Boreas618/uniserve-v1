@@ -59,7 +59,7 @@ pub fn package_files(root: &Path) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> 
 ///
 /// - The package's `Cargo.toml` and `Cargo.lock` are always its source.
 /// - A directory beneath it that holds a manifest of its own is another package's, and a
-///   directory [`evoserve::compute::UNSOURCED`] names (cargo's `target`, Python's
+///   directory [`hlse::compute::UNSOURCED`] names (cargo's `target`, Python's
 ///   `__pycache__`, a repository's `.git`) holds no source.
 /// - A package that states `package.include` is the files its patterns name.
 /// - Every other package is each file but those `package.exclude` names and those its
@@ -259,7 +259,7 @@ fn source(rules: &Rules, stack: &[Gitignore], path: &Path, name: &str, is_dir: b
     if rules.hidden && name.starts_with('.') {
         return false;
     }
-    if is_dir && (evoserve::compute::UNSOURCED.contains(&name) || path.join(MANIFEST).exists()) {
+    if is_dir && (hlse::compute::UNSOURCED.contains(&name) || path.join(MANIFEST).exists()) {
         return false;
     }
     if ignored(stack, path, is_dir) {

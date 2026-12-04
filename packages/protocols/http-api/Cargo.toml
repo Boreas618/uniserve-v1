@@ -9,10 +9,10 @@ publish = false
 [dependencies]
 openai.workspace = true
 serde_json.workspace = true
-evoserve.workspace = true
+hlse.workspace = true
 
 [dev-dependencies]
-evoserve-core = { workspace = true, features = ["verification"] }
+hlse-core = { workspace = true, features = ["verification"] }
 
 [lints]
 workspace = true

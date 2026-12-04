@@ -26,9 +26,9 @@ from types import ModuleType
 from typing import Any
 
 import pytest
-from evoserve_testing.devices import check_cuda as _checked
-from evoserve_testing.kernels import u32
-from evoserve_testing.packages import load_module as _load
+from hlse_testing.devices import check_cuda as _checked
+from hlse_testing.kernels import u32
+from hlse_testing.packages import load_module as _load
 
 torch = pytest.importorskip("torch")
 

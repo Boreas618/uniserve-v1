@@ -1,6 +1,6 @@
 //! The fields of `config.json` the model reads.
 
-use evoserve::tensor::DType;
+use hlse::tensor::DType;
 use layers::quantization::Quantization;
 use serde::Deserialize;
 

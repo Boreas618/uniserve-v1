@@ -1,9 +1,9 @@
-"""Writes profiles.toml: case 2's EvoServe points under its protocol 2.
+"""Writes profiles.toml: case 2's HLSE points under its protocol 2.
 
 Run `python3 profiles.py <tree>` to write `profiles.toml` beside this script.
 The profile names no host path: every server command, change package and the
-prompts are references the evaluator expands when it runs, `${EVOSERVE_TREE}`
-(the export of the tree under test) and `${EVOSERVE_ARTIFACTS_DIR}`, so the
+prompts are references the evaluator expands when it runs, `${HLSE_TREE}`
+(the export of the tree under test) and `${HLSE_ARTIFACTS_DIR}`, so the
 same profile runs on any host whose inventory sets them; `<tree>` gives only
 the tree's name, which each point records as its provenance.
 """
@@ -15,8 +15,8 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # The tree under test and the prompts, expanded at run time.
-CASE = "${EVOSERVE_TREE}/tools/cases/shape"
-PROMPTS = "${EVOSERVE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
+CASE = "${HLSE_TREE}/tools/cases/shape"
+PROMPTS = "${HLSE_ARTIFACTS_DIR}/cases/prompts/shifting-mix.jsonl"
 
 SERVERS = [
     ("shape-one-host", "host-removed"),
@@ -116,9 +116,9 @@ def benchmark(
 def main() -> None:
     tree = Path(sys.argv[1]).resolve().name
     lines = [
-        "# Case 2's EvoServe points under its protocol 2, written by",
-        f"# profiles.py for the tree {tree}; EVOSERVE_TREE and",
-        "# EVOSERVE_ARTIFACTS_DIR name its export and the prompts' root.",
+        "# Case 2's HLSE points under its protocol 2, written by",
+        f"# profiles.py for the tree {tree}; HLSE_TREE and",
+        "# HLSE_ARTIFACTS_DIR name its export and the prompts' root.",
         'root = "."',
         "",
     ]
@@ -131,15 +131,15 @@ def main() -> None:
             f'command = ["{CASE}/serve.sh", "serve", "{CASE}/packages/{pkg}"]',
             "",
             f"[servers.{server}.environment]",
-            'EVOSERVE_TREE = "${EVOSERVE_TREE}"',
+            'HLSE_TREE = "${HLSE_TREE}"',
             "",
         ]
 
-    lines += benchmark("evoserve-pd", "shape-pd", tree)
+    lines += benchmark("hlse-pd", "shape-pd", tree)
     for split in ("1p5d", "2p4d", "3p3d", "4p2d", "5p1d"):
-        lines += benchmark(f"evoserve-{split}", f"shape-{split}", tree)
+        lines += benchmark(f"hlse-{split}", f"shape-{split}", tree)
     lines += benchmark(
-        "evoserve-layout",
+        "hlse-layout",
         "shape-pd",
         tree,
         settle_s=300.0,
@@ -151,7 +151,7 @@ def main() -> None:
         ],
     )
     lines += benchmark(
-        "evoserve-devices",
+        "hlse-devices",
         "shape-pd",
         tree,
         settle_s=300.0,

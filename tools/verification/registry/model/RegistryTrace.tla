@@ -1,6 +1,6 @@
 ---------------------------- MODULE RegistryTrace ----------------------------
 (***************************************************************************)
-(* A run of `evoserve-core`'s Registry, Binding, and Handles machines      *)
+(* A run of `hlse-core`'s Registry, Binding, and Handles machines      *)
 (* checked as one behaviour of `Registry` (`model/Registry.tla`) from its  *)
 (* initial state.                                                          *)
 (*                                                                         *)

@@ -28,7 +28,7 @@ side.
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 # The largest finite E4M3 value, the bound an activation is quantized against.
 FP8_MAX = tl.constexpr(448.0)

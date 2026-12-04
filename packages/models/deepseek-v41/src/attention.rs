@@ -13,8 +13,8 @@
 
 use std::cell::RefCell;
 
-use evoserve::checkpoint::Selection;
-use evoserve::compute::Started;
+use hlse::checkpoint::Selection;
+use hlse::compute::Started;
 use layers::nn::RmsNorm;
 use layers::ops::{Gemm, GemmArgs, InvFreq, InvFreqArgs};
 use layers::prelude::*;
@@ -476,7 +476,7 @@ impl Attention {
         let (heads, dim) = (self.heads, self.head_dim);
         let rotation = rope.of(self.rows.ratio > 0);
         let place = batch.place();
-        let sm100 = evoserve::compute::properties()?.capability >= (10, 0);
+        let sm100 = hlse::compute::properties()?.capability >= (10, 0);
 
         // Fused `wq_a` + `wkv` projection using pre-quantized activations, plus optional
         // compressor pool projections, followed by a single fused `SplitQKvNormCommit` kernel
@@ -831,7 +831,7 @@ impl Indexer {
             (src_plane.shape()[1], src_plane.width())
         };
         let requests = batch.offsets.len().saturating_sub(1);
-        let sm100 = evoserve::compute::properties()?.capability >= (10, 0);
+        let sm100 = hlse::compute::properties()?.capability >= (10, 0);
         let use_blkmax = sm100
             && self.heads == 32
             && self.dim == 128

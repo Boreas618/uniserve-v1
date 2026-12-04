@@ -20,11 +20,11 @@ responded and states nothing running or waiting: no import failed.
 
 The one-host case places both replicas on the module's two GPUs. The two-host
 case places the decode replica on the first GPU of the run's second host
-(``--peer-host``, ``evoserve_testing.plugin``): the package lists this host,
+(``--peer-host``, ``hlse_testing.plugin``): the package lists this host,
 the leader, and the second host by their host names
-(:func:`evoserve_testing.deployments.two_hosts`), and the second host's
+(:func:`hlse_testing.deployments.two_hosts`), and the second host's
 daemon serves the same package there and joins the leader
-(:meth:`evoserve_testing.deployments.Deployments.follower`), at a Build
+(:meth:`hlse_testing.deployments.Deployments.follower`), at a Build
 Server there that installs the tree's packages from this repository's path,
 which the second host must mount at the same path. Its Transfer Server reads
 the prefill replica's pages through the NIXL package each host has installed
@@ -35,7 +35,7 @@ one round after another: the deployment's module changes to one that
 registers the built-in schedule ``arrival``, which hands nothing off,
 and back to ``disaggregation``, each a generation of the serving engines,
 and the deployment changes epoch by a build option that keeps its layout
-and weights (:func:`evoserve_testing.updates.epoch_change`), its target
+and weights (:func:`hlse_testing.updates.epoch_change`), its target
 engines started beside the serving ones; every round responds to the
 undivided deployment's tokens and no import fails.
 
@@ -56,12 +56,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat, client, handoffs, updates
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments, two_hosts
-from evoserve_testing.packages import merged
-from evoserve_testing.remote import RemoteHost
-from evoserve_testing.servers import Server
+from hlse_testing import admin, chat, client, handoffs, updates
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments, two_hosts
+from hlse_testing.packages import merged
+from hlse_testing.remote import RemoteHost
+from hlse_testing.servers import Server
 
 # The module's cases share two GPUs: the undivided reference serves on the
 # first, and the one-host deployment of a prefill and a decode replica on
@@ -84,7 +84,7 @@ PROMPTS = (
 )
 
 # Every deployment of the module serves these options, the graphs every
-# handoff case captures (`evoserve_testing.handoffs.GRAPHS`) among them.
+# handoff case captures (`hlse_testing.handoffs.GRAPHS`) among them.
 OPTIONS: dict[str, Any] = {
     "model": CHECKPOINTS["qwen3"].model,
     "served_model_name": SERVED_MODEL,
@@ -92,7 +92,7 @@ OPTIONS: dict[str, Any] = {
 }
 
 # Each prompt's greedy tokens, each by its token id with no candidate ranked
-# (`evoserve_testing.chat.ranked_tokens`).
+# (`hlse_testing.chat.ranked_tokens`).
 Decoded = list[list[tuple[str, set[str]]]]
 
 
@@ -155,7 +155,7 @@ def _device_pages(server: Server, after: int | None = None) -> dict[str, float]:
                 sample.value
                 for sample in admin.gauge(
                     server,
-                    "evoserve_kv_cache_pages",
+                    "hlse_kv_cache_pages",
                     after=after,
                     replica=replica,
                     tier="device",

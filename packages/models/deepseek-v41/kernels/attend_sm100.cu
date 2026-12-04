@@ -39,7 +39,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 #include <cstdint>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 #ifndef DSV41_HEADS
 #define DSV41_HEADS 32
@@ -229,10 +229,10 @@ namespace {
   return *reinterpret_cast<const uint32_t*>(&h);
 }
 
-#if defined(EVOSERVE_KERNEL_ATTEND) || defined(EVOSERVE_KERNEL_ATTEND_H16_8W) || \
-    defined(EVOSERVE_KERNEL_ATTEND_H16_LEAN) || defined(EVOSERVE_KERNEL_ATTEND_H32) || \
-    defined(EVOSERVE_KERNEL_ATTEND_G4_K64) || defined(EVOSERVE_KERNEL_DEDUP_G4) || \
-    defined(EVOSERVE_KERNEL_DSPARK_ATTEND_INV_QUANT)
+#if defined(HLSE_KERNEL_ATTEND) || defined(HLSE_KERNEL_ATTEND_H16_8W) || \
+    defined(HLSE_KERNEL_ATTEND_H16_LEAN) || defined(HLSE_KERNEL_ATTEND_H32) || \
+    defined(HLSE_KERNEL_ATTEND_G4_K64) || defined(HLSE_KERNEL_DEDUP_G4) || \
+    defined(HLSE_KERNEL_DSPARK_ATTEND_INV_QUANT)
 
 [[maybe_unused]] constexpr float kLog2e = 1.44269504088896340736f;
 [[maybe_unused]] constexpr float kLn2 = 0.69314718055994530942f;
@@ -594,14 +594,14 @@ __device__ __forceinline__ int dsv41_sw_f4(int r, int c4) {
 }
 #endif
 
-#endif  // EVOSERVE_KERNEL_ATTEND || EVOSERVE_KERNEL_ATTEND_H16_8W || ...
+#endif  // HLSE_KERNEL_ATTEND || HLSE_KERNEL_ATTEND_H16_8W || ...
 
 }  // namespace
 
 // ============================================================================
 // 1. 16-head/CTA 4-warp `dsv41_attend_cuda` (unrolled low-BS path, 2 CTAs/SM)
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_ATTEND
+#ifdef HLSE_KERNEL_ATTEND
 extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
     const __nv_bfloat16* __restrict__ q_ptr,
     const int32_t* __restrict__ list_ptr,
@@ -639,9 +639,9 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
 ) {
   // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
   // writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(sink_ptr);
 #if DSV41_FUSE_QUANT || DSV41_ROPE_Q
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
 #endif
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
   const int64_t token = blockIdx.x;
@@ -1111,7 +1111,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
   }
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_ATTEND
+#endif  // HLSE_KERNEL_ATTEND
 
 // ============================================================================
 // 1b. 16-head/CTA 8-warp 2-CTA/SM Persistent-TMEM Coalesced Attention
@@ -1127,7 +1127,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) dsv41_attend_cuda(
 //       `PV` MMA.
 //     - Single-pass dead-`s_k` epilogue across all 256 threads + fused Q-RoPE.
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_ATTEND_H16_8W
+#ifdef HLSE_KERNEL_ATTEND_H16_8W
 #if DSV41_CLUSTER_REDUCE
 extern "C" __global__ void __cluster_dims__(DSV41_PARTS, 1, 1)
     __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
@@ -1170,9 +1170,9 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
 ) {
   // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
   // writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(sink_ptr);
 #if DSV41_FUSE_QUANT || DSV41_ROPE_Q
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
 #endif
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
 #if DSV41_CLUSTER_REDUCE
@@ -2105,7 +2105,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
   }
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_ATTEND_H16_8W
+#endif  // HLSE_KERNEL_ATTEND_H16_8W
 
 // ============================================================================
 // 1c. 16-head/CTA 16-warp Zero-TMEM Single-Block-Per-CTA Lean Sparse Attention
@@ -2116,7 +2116,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
 //     partial writes, 64-thread/row coalesced `L1::evict_first.L2::256B` KV loads,
 //     and early `griddepcontrol.launch_dependents` so the fused reducer overlaps.
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_ATTEND_H16_LEAN
+#ifdef HLSE_KERNEL_ATTEND_H16_LEAN
 namespace {
 
 constexpr int kLeanStride = DSV41_DIM + 8;  // 520 halfs = 1,040 B (bank-conflict-free ldmatrix)
@@ -2214,9 +2214,9 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h16_lean_cuda(
 ) {
   // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
   // writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(sink_ptr);
 #if DSV41_FUSE_QUANT || DSV41_ROPE_Q
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
 #endif
   static_assert(DSV41_HEADS == 16, "dsv41_attend_h16_lean_cuda requires HEADS=16");
   static_assert(DSV41_DIM == 512, "dsv41_attend_h16_lean_cuda requires DIM=512");
@@ -2536,13 +2536,13 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_h16_lean_cuda(
   *reinterpret_cast<float2*>(row_lo + 24 + 2 * t) = make_float2(o3[0], o3[1]);
   *reinterpret_cast<float2*>(row_hi + 24 + 2 * t) = make_float2(o3[2], o3[3]);
 }
-#endif  // EVOSERVE_KERNEL_ATTEND_H16_LEAN
+#endif  // HLSE_KERNEL_ATTEND_H16_LEAN
 
 // ============================================================================
 // 2. 32-head/CTA persistent `dsv41_attend_h32_cuda` (8-warp, 2 CTAs/SM,
 //    single-shot 32-head P@V + persistent TMEM O_acc + fused inv_rope + quant)
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_ATTEND_H32
+#ifdef HLSE_KERNEL_ATTEND_H32
 extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     const __nv_bfloat16* __restrict__ q_ptr,
     const int32_t* __restrict__ list_ptr,
@@ -3044,7 +3044,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
     asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 256;" : : "r"(tmem));
   }
 }
-#endif  // EVOSERVE_KERNEL_ATTEND_H32
+#endif  // HLSE_KERNEL_ATTEND_H32
 
 // ============================================================================
 // 2b. 4-Token Request-Grouped 3-Stage Q-in-TMEM 12-Warp Sparse & SWA Attention
@@ -3060,7 +3060,7 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h32_cuda(
 //       `231,936 B` dynamic SMEM (`0 B` static SMEM, `512 B` below GB200's `232,448 B` opt-in
 //       cap), overlapping Producer `block+2` loads+dequant with Consumer `QK+Softmax+O_rescale+PV`.
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_ATTEND_G4_K64
+#ifdef HLSE_KERNEL_ATTEND_G4_K64
 namespace {
 
 struct alignas(16) G4Meta {
@@ -3333,9 +3333,9 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
 ) {
   // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
   // writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(sink_ptr);
 #if DSV41_FUSE_QUANT || DSV41_ROPE_Q
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
 #endif
   static_assert(
       DSV41_HEADS == 16 && DSV41_DIM == 512 && (DSV41_TOPK == 0 || DSV41_TOPK == 512),
@@ -5152,7 +5152,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
   }
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_ATTEND_G4_K64
+#endif  // HLSE_KERNEL_ATTEND_G4_K64
 
 // ============================================================================
 // 2c. Standalone Once-Per-Indexer 4-Token Selection Dedup
@@ -5163,7 +5163,7 @@ extern "C" __global__ void __launch_bounds__(416, 1) dsv41_attend_g4_k64_cuda(
 //     page-table staging into dead 16 KB `ht_key` (up to 4,096 pages = 256K ctx),
 //     and 512-thread `STG.E.128` output burst.
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_DEDUP_G4
+#ifdef HLSE_KERNEL_DEDUP_G4
 extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cuda(
     const int32_t* __restrict__ list_ptr,
     const int32_t* __restrict__ tables_ptr,
@@ -5371,18 +5371,18 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_dedup_selection_g4_cu
   __syncthreads();
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_DEDUP_G4
+#endif  // HLSE_KERNEL_DEDUP_G4
 
 // ============================================================================
 // 3. Split-K Attention Reduction -> BF16 (`dsv41_attend_reduce_cuda`)
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_ATTEND_REDUCE
+#ifdef HLSE_KERNEL_ATTEND_REDUCE
 extern "C" __global__ void __launch_bounds__(256) dsv41_attend_reduce_cuda(
     const float* __restrict__ partial_ptr,
     const float* __restrict__ sink_ptr,
     __nv_bfloat16* __restrict__ out_ptr) {
   // The attention sinks, model parameters no kernel of a step writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(sink_ptr);
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
   static_assert(DSV41_PARTS <= 32, "DSV41_PARTS must be <= 32");
   const int64_t token = blockIdx.x;
@@ -5442,7 +5442,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attend_reduce_cuda(
   *reinterpret_cast<__nv_bfloat162*>(&out[c0]) = __floats2bfloat162_rn(v0 * inv, v1 * inv);
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_ATTEND_REDUCE
+#endif  // HLSE_KERNEL_ATTEND_REDUCE
 
 // ============================================================================
 // 4. Fused Split-K Attention Reduction + Inverse RoPE + Per-32 MXFP8 Quant
@@ -5452,7 +5452,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_attend_reduce_cuda(
 //        Grid: [tokens, 1, 1], Block: 512 threads (1 warp/head, 16 ch/lane,
 //        4x `LDG.E.128`, 1x `STG.E.128`, single-warp `dsv41_sincosf`, 1 barrier)
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT
+#ifdef HLSE_KERNEL_ATTEND_REDUCE_INV_QUANT
 extern "C" __global__ void __launch_bounds__(128) dsv41_attend_reduce_inv_quant_cuda(
     const float* __restrict__ partial_ptr,
     const float* __restrict__ sink_ptr,
@@ -5465,8 +5465,8 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_attend_reduce_inv_quant_
     float high) {
   // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
   // writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(sink_ptr);
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
   static_assert(DSV41_PARTS <= 32, "DSV41_PARTS must be <= 32");
   const int64_t token = blockIdx.x;
@@ -5573,9 +5573,9 @@ extern "C" __global__ void __launch_bounds__(128) dsv41_attend_reduce_inv_quant_
     scales_ptr[head_g * 16 + (tid >> 3)] = exp_code;
   }
 }
-#endif  // EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT
+#endif  // HLSE_KERNEL_ATTEND_REDUCE_INV_QUANT
 
-#ifdef EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT_TOK
+#ifdef HLSE_KERNEL_ATTEND_REDUCE_INV_QUANT_TOK
 extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_reduce_inv_quant_tok_cuda(
     const float* __restrict__ partial_ptr,
     const float* __restrict__ sink_ptr,
@@ -5588,8 +5588,8 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_reduce_inv_qua
     float high) {
   // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
   // writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(sink_ptr);
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
   static_assert(DSV41_HEADS == 16, "dsv41_attend_reduce_inv_quant_tok_cuda requires HEADS=16");
   static_assert(DSV41_DIM == 512, "DSV41_DIM must be 512");
   static_assert(DSV41_PARTS <= 32, "DSV41_PARTS must be <= 32");
@@ -5719,13 +5719,13 @@ extern "C" __global__ void __launch_bounds__(512, 2) dsv41_attend_reduce_inv_qua
   }
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_ATTEND_REDUCE_INV_QUANT_TOK
+#endif  // HLSE_KERNEL_ATTEND_REDUCE_INV_QUANT_TOK
 
 // ============================================================================
 // 5. DSpark Non-Causal Block Attention + Fused Inverse-RoPE + MXFP8 Quant
 //    (`dspark_attend_inv_quant_sm100`, 8 warps, 128 TMEM cols, 2 CTAs/SM, PDL)
 // ============================================================================
-#ifdef EVOSERVE_KERNEL_DSPARK_ATTEND_INV_QUANT
+#ifdef HLSE_KERNEL_DSPARK_ATTEND_INV_QUANT
 extern "C" __global__ void __launch_bounds__(256, 2) dspark_attend_inv_quant_sm100(
     const __nv_bfloat16* __restrict__ q_ptr,
     const uint8_t* __restrict__ bk_codes_ptr,
@@ -5750,8 +5750,8 @@ extern "C" __global__ void __launch_bounds__(256, 2) dspark_attend_inv_quant_sm1
     float scale) {
   // The attention sinks and RoPE inverse frequencies, model parameters no kernel of a step
   // writes: read before the wait.
-  EVOSERVE_PDL_CONSTANT(sink_ptr);
-  EVOSERVE_PDL_CONSTANT(freq_ptr);
+  HLSE_PDL_CONSTANT(sink_ptr);
+  HLSE_PDL_CONSTANT(freq_ptr);
   extern __shared__ __align__(1024) uint8_t smem_raw[];
   uint8_t* s_k = smem_raw;                                          // 65,536 B
   uint8_t* s_q = s_k + 65536;                                       // 16,384 B
@@ -6144,4 +6144,4 @@ extern "C" __global__ void __launch_bounds__(256, 2) dspark_attend_inv_quant_sm1
   }
   asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
-#endif  // EVOSERVE_KERNEL_DSPARK_ATTEND_INV_QUANT
+#endif  // HLSE_KERNEL_DSPARK_ATTEND_INV_QUANT

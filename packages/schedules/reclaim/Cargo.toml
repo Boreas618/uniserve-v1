@@ -7,11 +7,11 @@ publish = false
 description = "Preemption and reclamation as a schedule package: in a shortage every shared block, unheld and least recently used first, before the lowest-priority, latest requests."
 
 [dependencies]
-evoserve.workspace = true
+hlse.workspace = true
 
 [dev-dependencies]
 # The base the unit tests serve the schedule's calls from.
-evoserve-testing.workspace = true
+hlse-testing.workspace = true
 
 [lints]
 workspace = true

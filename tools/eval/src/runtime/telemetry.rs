@@ -424,12 +424,12 @@ mod tests {
     /// came in; a histogram's buckets are no total.
     #[test]
     fn an_exposition_reads_quoted_labels_back() {
-        let text = "# HELP evoserve_kernel_launches_total launches\n\
-                    evoserve_kernel_launches_total{op=\"a,b\",kernel=\"k{\\\"x\\\"}\"} 7 1700000000\n\
-                    evoserve_ttft_seconds_bucket{le=\"0.5\"} 3\n";
+        let text = "# HELP hlse_kernel_launches_total launches\n\
+                    hlse_kernel_launches_total{op=\"a,b\",kernel=\"k{\\\"x\\\"}\"} 7 1700000000\n\
+                    hlse_ttft_seconds_bucket{le=\"0.5\"} 3\n";
         assert_eq!(
             Value::Object(exposition_totals(text)),
-            json!({r#"evoserve_kernel_launches_total{kernel="k{\"x\"}",op="a,b"}"#: 7.0})
+            json!({r#"hlse_kernel_launches_total{kernel="k{\"x\"}",op="a,b"}"#: 7.0})
         );
     }
 }

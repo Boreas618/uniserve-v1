@@ -37,7 +37,7 @@ pub enum ProductPrecision {
 
 crate::listed_enumerations!(ProductPrecision);
 
-/// The arguments of a convolution, listed in field order (`evoserve::primitives::Conv`).
+/// The arguments of a convolution, listed in field order (`hlse::primitives::Conv`).
 #[derive(Clone, crate::Args)]
 #[listed]
 pub struct Args {

@@ -36,7 +36,7 @@ pub use processor::{
     render, sample_frames,
 };
 
-use evoserve::primitives::Unary;
+use hlse::primitives::Unary;
 use layers::nn::{Linear, Rotary};
 use layers::ops::{
     ApplyRotaryEmb, ApplyRotaryEmbArgs, DenseAttentionVarlen, DenseAttentionVarlenArgs,

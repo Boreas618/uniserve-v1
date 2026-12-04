@@ -23,7 +23,7 @@
 //!
 //! The cache of pinned third-party sources is shared by every job of the host, so a job only
 //! reads it: a job that misses a pinned file records the miss and fails, and the base provisions
-//! what it missed with the environment's own program (`evoserve-compile provision`, which runs
+//! what it missed with the environment's own program (`hlse-compile provision`, which runs
 //! nothing of a package and verifies every file against its pin as it writes it) and runs the
 //! job again ([`MISS_ROUNDS`]). No job can change a pinned file another job verified and uses.
 //!
@@ -303,7 +303,7 @@ impl Request {
 }
 
 /// The compile request a job reads on its standard input
-/// (`evoserve_compile.request.Request`).
+/// (`hlse_compile.request.Request`).
 #[derive(Serialize)]
 struct Job<'a> {
     kind: &'static str,
@@ -320,7 +320,7 @@ struct Job<'a> {
     toolchain: &'a Toolchain,
 }
 
-/// A pinned source's files a job found the cache of pins lacking (`evoserve_compile.fetch`'s
+/// A pinned source's files a job found the cache of pins lacking (`hlse_compile.fetch`'s
 /// record of misses): the pin's name, and the files by their paths in its manifest, none for its
 /// published manifest alone.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
@@ -688,7 +688,7 @@ impl Jobs {
     }
 
     /// Provisions the files of a pinned source a job of `request` missed into the cache of pins:
-    /// the environment's program fetches and verifies them (`evoserve-compile provision`), a
+    /// the environment's program fetches and verifies them (`hlse-compile provision`), a
     /// toolchain child that writes the cache alone and runs no code of a package, within the
     /// job's limits.
     ///

@@ -8,7 +8,7 @@
 //! host names of different machines can be equal, and a short host name need not resolve
 //! anywhere but on its own machine.
 //!
-//! A node is the entry it is started as (`evoserve serve --node <entry>`), or else the one entry
+//! A node is the entry it is started as (`hlse serve --node <entry>`), or else the one entry
 //! that resolves to an address of its own ([`Interfaces`]). Several entries can resolve to one
 //! machine's addresses, as when two nodes of a deployment share a machine: such a node is started
 //! as its entry.

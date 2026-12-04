@@ -30,7 +30,7 @@ Server metrics read (the method is the same for every system):
   - vLLM: `vllm:num_requests_running`, `vllm:generation_tokens_total`
     and the verification counters `vllm:spec_decode_num_drafts_total`
     and `vllm:spec_decode_num_accepted_tokens_total`.
-  - UniServe and EvoServe: the `uniserve_*` / `evoserve_*` verification
+  - UniServe and HLSE: the `uniserve_*` / `hlse_*` verification
     counters, with running requests from `*_scheduler_running_requests`
     or the queue gauge `num_requests_running`; the draft-token counter
     gives the drafted tokens per verification row over the plateau.
@@ -154,7 +154,7 @@ def _select_sglang(
 
 
 def extract_engine_sample(t: float, m: dict[str, float]) -> dict[str, float]:
-    """Normalize vLLM, SGLang and UniServe/EvoServe metrics to one schema."""
+    """Normalize vLLM, SGLang and UniServe/HLSE metrics to one schema."""
     if _SGLANG_RUNNING in m:
         gen_toks = m.get(_SGLANG_DECODE_TOKENS, 0.0)
         return {
@@ -184,8 +184,8 @@ def extract_engine_sample(t: float, m: dict[str, float]) -> dict[str, float]:
             "accepted": accepted,
             "committed": committed,
         }
-    # UniServe and EvoServe Prometheus metrics (EvoServe names them
-    # `evoserve_*`; running requests may also come from the queue gauge
+    # UniServe and HLSE Prometheus metrics (HLSE names them
+    # `hlse_*`; running requests may also come from the queue gauge
     # `num_requests_running`): `*_spec_verify_committed_tokens_total`
     # increments every verification step in real time (whereas
     # `generation_tokens_total` flushes on request completion), giving exact
@@ -198,32 +198,32 @@ def extract_engine_sample(t: float, m: dict[str, float]) -> dict[str, float]:
 
     running = max(
         m.get("uniserve_scheduler_running_requests", 0.0),
-        m.get("evoserve_scheduler_running_requests", 0.0),
+        m.get("hlse_scheduler_running_requests", 0.0),
         m.get("num_requests_running", 0.0),
     )
     verify_rows = (
         first(
             "uniserve_spec_verify_rows_total",
-            "evoserve_spec_verify_rows_total",
+            "hlse_spec_verify_rows_total",
         )
         or 0.0
     )
     accepted = (
         first(
             "uniserve_spec_verify_accepted_tokens_total",
-            "evoserve_spec_verify_accepted_tokens_total",
+            "hlse_spec_verify_accepted_tokens_total",
         )
         or 0.0
     )
     committed = first(
         "uniserve_spec_verify_committed_tokens_total",
-        "evoserve_spec_verify_committed_tokens_total",
+        "hlse_spec_verify_committed_tokens_total",
     )
     if committed is None:
         committed = verify_rows + accepted
     draft_tokens = first(
         "uniserve_spec_verify_draft_tokens_total",
-        "evoserve_spec_verify_draft_tokens_total",
+        "hlse_spec_verify_draft_tokens_total",
     )
     gen_toks = (
         committed
@@ -883,14 +883,14 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--base-url", required=True)
     p.add_argument("--endpoint", choices=["chat", "completions-ids"], default="chat")
-    default_model = os.environ.get("EVOSERVE_BENCH_MODEL")
+    default_model = os.environ.get("HLSE_BENCH_MODEL")
     p.add_argument("--model", default=default_model, required=not default_model)
     p.add_argument(
         "--tokenizer",
-        default=os.environ.get("EVOSERVE_BENCH_TOKENIZER"),
+        default=os.environ.get("HLSE_BENCH_TOKENIZER"),
         help=(
             "Path to tokenizer.json (required for --endpoint chat unless "
-            "EVOSERVE_BENCH_TOKENIZER is set)."
+            "HLSE_BENCH_TOKENIZER is set)."
         ),
     )
     p.add_argument("--label", required=True)
@@ -919,7 +919,7 @@ def main() -> None:
         args.suffix_seed = secrets.randbits(63)
     if args.endpoint == "chat" and not args.tokenizer:
         p.error(
-            "--tokenizer (or EVOSERVE_BENCH_TOKENIZER) is required "
+            "--tokenizer (or HLSE_BENCH_TOKENIZER) is required "
             "for --endpoint chat"
         )
     asyncio.run(run_sweep(args))

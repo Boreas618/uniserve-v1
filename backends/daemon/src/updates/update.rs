@@ -1,8 +1,8 @@
 //! Backend adapter between the daemon's protobuf/epoch types and the pure updater state machine
-//! in [`evoserve_core::updater`].
+//! in [`hlse_core::updater`].
 //!
 //! Every transition, acknowledgement, claim sequence, rollback, and trial decision executes in
-//! [`evoserve_core::updater::Updater`]. This module only constructs [`core::UpdateSpec`] values
+//! [`hlse_core::updater::Updater`]. This module only constructs [`core::UpdateSpec`] values
 //! from daemon plans, translates protobuf engine events/commands to and from core types, projects
 //! [`core::UpdateSnapshot`] into [`UpdateReport`], and formats [`core::ActiveModel`] for the
 //! convergence trace (`tools/verification/convergence`, `Updater.tla`).
@@ -10,7 +10,7 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use evoserve_core::updater as core;
+use hlse_core::updater as core;
 use proto::admin::{
     ChangeForm, EngineCounts, EpochState, EpochSwitchReport, Failure, FailureKind, Phase,
     PreviousEpoch, UpdateReport,
@@ -87,7 +87,7 @@ pub(crate) struct EpochSwitch {
     pub(crate) share: u32,
     /// Whether a target lost once the switch began is started again in its place
     /// ([`core::EpochPlan::relaunch`]): what the serving engine's controllers state of a lost
-    /// target (`evoserve::controller::TargetLost::Relaunch`); otherwise the loss rolls the update
+    /// target (`hlse::controller::TargetLost::Relaunch`); otherwise the loss rolls the update
     /// back.
     pub(crate) relaunch: bool,
     pub(crate) target_layouts: Vec<proto::config::Layout>,

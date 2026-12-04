@@ -353,7 +353,7 @@ pub(crate) struct TextRank {
     /// each axis that divides it, by block and axis (`ModelRunner::block_collectives`): what a
     /// forward of one of the block's functions runs its collectives along. Empty for a whole
     /// model and on the meta device.
-    pub(crate) block_axes: Vec<(String, evoserve::mesh::Axis, Arc<ops::Group>)>,
+    pub(crate) block_axes: Vec<(String, hlse::mesh::Axis, Arc<ops::Group>)>,
     /// The config of the rank's runner: the profiled runner's until the rank is opened, the
     /// serving runner's after.
     pub(crate) config: StepConfig,
@@ -1481,15 +1481,15 @@ fn profile_media(
     (meta, experts): (&crate::package::PackageModel, &ExpertOrder),
     functions: &[String],
     partitionings: &BTreeMap<String, crate::process::ranks::Partitioning>,
-    records: &[Arc<evoserve::request::Media>],
+    records: &[Arc<hlse::request::Media>],
     profilers: usize,
 ) -> Result<(crate::modules::kernels::Keys, crate::runner::media::Measured)> {
     let planned = MediaRunner::whole_plans(records);
     let count = profilers.clamp(1, MEDIA_PROFILERS).min(planned.len().max(1));
     // The whole plans first, the costliest, dealt in turn, then the rest.
-    let mut ordered: Vec<&(Arc<evoserve::request::Media>, bool)> = planned.iter().collect();
+    let mut ordered: Vec<&(Arc<hlse::request::Media>, bool)> = planned.iter().collect();
     ordered.sort_by_key(|(_, whole)| !*whole);
-    let share = |index: usize| -> Vec<(Arc<evoserve::request::Media>, bool)> {
+    let share = |index: usize| -> Vec<(Arc<hlse::request::Media>, bool)> {
         ordered
             .iter()
             .skip(index)

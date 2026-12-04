@@ -21,11 +21,11 @@
 
 use std::collections::VecDeque;
 
-use evoserve::allocator::{Allocator, Demand, Location, Page};
-use evoserve::request::{Request as View, RequestId as ViewId};
-use evoserve_core::buffer_pool::{BufferPool, Input, Output};
-use evoserve_core::machine::Machine;
-use evoserve_core::storage::{
+use hlse::allocator::{Allocator, Demand, Location, Page};
+use hlse::request::{Request as View, RequestId as ViewId};
+use hlse_core::buffer_pool::{BufferPool, Input, Output};
+use hlse_core::machine::Machine;
+use hlse_core::storage::{
     self, Class, Completion, Context, Group, GroupId, Medium, Open, OwnerId, Region, Request,
     RequestId, VERSIONS,
 };

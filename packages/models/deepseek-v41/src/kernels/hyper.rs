@@ -1,11 +1,11 @@
 //! Sinkhorn hyper-connection kernels: stream expansion, mix/Sinkhorn weights, reduce, post, and
 //! fused post/reduce/RMSNorm/MXFP8 quantization.
 
-use evoserve::compute::{self, Arg, Grid, Started, Value, collective};
-use evoserve::kernel::{Kernel, call};
-use evoserve::mesh::Axis;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result, register};
+use hlse::compute::{self, Arg, Grid, Started, Value, collective};
+use hlse::kernel::{Kernel, call};
+use hlse::mesh::Axis;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result, register};
 use layers::nn::HyperStreams;
 use layers::ops::{AllReduce, AllReduceArgs, RmsNorm as RmsNormOp, RmsNormArgs, TensorExt};
 
@@ -41,7 +41,7 @@ const LAMPORT_TWO_SHOT: &str = "deepseek-v41/lamport_two_shot";
 const LAMPORT_TWO_SHOT_BYTES: usize = LAMPORT_TWO_SHOT_WINDOW_BYTES + 128;
 const LAMPORT_TWO_SHOT_LOCAL_BYTES: usize = 256;
 
-// Upper-bit op flags packed into `evoserve_dsv41_lamport_call::op` (matching
+// Upper-bit op flags packed into `hlse_dsv41_lamport_call::op` (matching
 // `hc_allreduce_lamport_sm100.cu`).
 const LAMPORT_FLAG_SWIZZLE_SCALES: usize = 1 << 8;
 const LAMPORT_FLAG_INPUT_F32: usize = 1 << 9;
@@ -99,7 +99,7 @@ impl LamportBuffers {
         self.rings.ranks as usize
     }
 
-    /// The module's buffer operands, in `evoserve_dsv41_lamport_call` order from `unicast` to
+    /// The module's buffer operands, in `hlse_dsv41_lamport_call` order from `unicast` to
     /// `ranks`.
     fn args(&mut self) -> [Arg<'_>; 13] {
         let (region, local) = (self.rings.unicast.len(), self.rings.local.len());
@@ -418,12 +418,12 @@ pub struct HcReduceNormQuantArgs<'a> {
     pub scales: &'a mut Tensor,
 }
 
-impl evoserve::kernel::Op for HcReduceNormQuant {
+impl hlse::kernel::Op for HcReduceNormQuant {
     const NAME: &'static str = "hc_reduce_norm_quant";
     type Args<'a> = HcReduceNormQuantArgs<'a>;
 
     /// The base lists the weights as a count of none or one tensor, then the tensor, as the
-    /// SDK's optional operands are listed (`evoserve::primitives::Conv`'s bias).
+    /// SDK's optional operands are listed (`hlse::primitives::Conv`'s bias).
     fn arguments<'a>(arguments: &'a mut HcReduceNormQuantArgs<'_>) -> Vec<Arg<'a>> {
         let mut listed = vec![
             Arg::Read(arguments.h),
@@ -442,7 +442,7 @@ impl evoserve::kernel::Op for HcReduceNormQuant {
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<HcReduceNormQuantArgs<'a>> {
         let malformed = || {
-            evoserve::Error::new(
+            hlse::Error::new(
                 "`hc_reduce_norm_quant` takes [h, n, weights…, gamma, eps, x_out, codes, scales]",
             )
         };

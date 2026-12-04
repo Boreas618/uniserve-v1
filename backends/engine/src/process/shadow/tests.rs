@@ -1386,14 +1386,8 @@ fn a_held_baseline_ends_with_the_engine() {
 fn a_close_ends_a_starting_sandbox_and_removes_the_nccl_files_it_stated() {
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("stated");
-    let segment = PathBuf::from(format!(
-        "/dev/shm/nccl-evoserve-shadow-{}",
-        std::process::id()
-    ));
-    let forming = PathBuf::from(format!(
-        "/dev/shm/nccl-evoserve-forming-{}",
-        std::process::id()
-    ));
+    let segment = PathBuf::from(format!("/dev/shm/nccl-hlse-shadow-{}", std::process::id()));
+    let forming = PathBuf::from(format!("/dev/shm/nccl-hlse-forming-{}", std::process::id()));
     let program = directory.path().join("sandbox");
     std::fs::write(
         &program,

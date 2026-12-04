@@ -21,7 +21,7 @@
 //   TMEM cols) -> max TMEM ever requested on any SM is `3 * 128 = 384 <= 512` cols,
 //   mathematically guaranteeing ZERO concurrent-TMEM deadlock.
 // - Phases 0 and 3 launch on the stream they are given. The model starts them beside the
-//   forward (`evoserve::compute::start`): the base issues them on the forward's branch stream,
+//   forward (`hlse::compute::start`): the base issues them on the forward's branch stream,
 //   after everything the forward issued so far, and the forward waits for them
 //   (`Started::wait`) BEFORE `ExpertDown` / `ExpertDownAccum`, preserving an unbroken trailing
 //   Blackwell PDL chain into `AllReduce` / `Lamport`. The module keeps no stream or event.
@@ -41,10 +41,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
-#include "evoserve_pdl.h"
+#include "hlse_pdl.h"
 
 // Call ABI matching `shared_overlap_build.py` `metadata.json`.
-typedef struct evoserve_shared_overlap_call {
+typedef struct hlse_shared_overlap_call {
   const void* x_codes;      // *fp8e4nv [tokens, hidden]
   const void* x_scales;     // *u8      [tokens, hidden / 32]
   const void* up_weight;    // *fp8e4nv [2 * inter, hidden]
@@ -63,13 +63,13 @@ typedef struct evoserve_shared_overlap_call {
   int64_t phase;            // i64 (0 = started Up+Down, 2 = PDL combine, 3 = started Down-only)
   float limit;              // fp32
   char error[512];
-} evoserve_shared_overlap_call;
+} hlse_shared_overlap_call;
 
-static_assert(offsetof(evoserve_shared_overlap_call, limit) == 128,
+static_assert(offsetof(hlse_shared_overlap_call, limit) == 128,
               "limit offset must match shared_overlap_build.py");
-static_assert(offsetof(evoserve_shared_overlap_call, error) == 132,
+static_assert(offsetof(hlse_shared_overlap_call, error) == 132,
               "error offset must match shared_overlap_build.py");
-static_assert(sizeof(evoserve_shared_overlap_call) == 648,
+static_assert(sizeof(hlse_shared_overlap_call) == 648,
               "call struct size must match shared_overlap_build.py");
 
 namespace {
@@ -941,8 +941,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) shared_up_swiglu_quant_m16_
     int32_t hidden,
     float limit) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(up_weight);
-  EVOSERVE_PDL_CONSTANT(up_scale);
+  HLSE_PDL_CONSTANT(up_weight);
+  HLSE_PDL_CONSTANT(up_scale);
   shared_up_swiglu_quant_impl<16>(
       x_codes, x_scales, up_weight, up_scale, sh_codes, sh_scales, rows, inter, hidden, limit);
 }
@@ -957,8 +957,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) shared_down_f32_m16_sm100(
     int32_t hidden,
     int32_t inter) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(down_weight);
-  EVOSERVE_PDL_CONSTANT(down_scale);
+  HLSE_PDL_CONSTANT(down_weight);
+  HLSE_PDL_CONSTANT(down_scale);
   shared_down_f32_impl<16>(
       sh_codes, sh_scales, down_weight, down_scale, shared_out, rows, hidden, inter);
 }
@@ -973,8 +973,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) shared_down_f32_m32_sm100(
     int32_t hidden,
     int32_t inter) {
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(down_weight);
-  EVOSERVE_PDL_CONSTANT(down_scale);
+  HLSE_PDL_CONSTANT(down_weight);
+  HLSE_PDL_CONSTANT(down_scale);
   shared_down_f32_impl<32>(
       sh_codes, sh_scales, down_weight, down_scale, shared_out, rows, hidden, inter);
 }
@@ -1247,7 +1247,7 @@ extern "C" __global__ void __launch_bounds__(224, 3) shared_up_swiglu_quant_tcge
     float limit) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
   static constexpr int kStages = kTcgen05Stages;
   static constexpr int kBM = kTcgen05BM;
   static constexpr int kAccCols = 64;
@@ -1591,7 +1591,7 @@ extern "C" __global__ void __launch_bounds__(224, 3) shared_down_f32_tcgen05_m64
     int32_t inter) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(w_sc_ptr);
+  HLSE_PDL_CONSTANT(w_sc_ptr);
   static constexpr int kStages = kTcgen05Stages;
   static constexpr int kBM = kTcgen05BM;
   static constexpr int kAccCols = 64;
@@ -1940,7 +1940,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) shared_up_swiglu_quant_stre
     float limit) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(up_scale);
+  HLSE_PDL_CONSTANT(up_scale);
   constexpr int32_t kBM = kStreamBM;
   constexpr int32_t kBK = kUpStreamBK;
   constexpr uint32_t kWBox = 32u * kBK;  // 32 weight rows of 128 bytes
@@ -2161,7 +2161,7 @@ extern "C" __global__ void __launch_bounds__(128, 1) shared_down_f32_stream_sm10
     int32_t inter) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
-  EVOSERVE_PDL_CONSTANT(down_scale);
+  HLSE_PDL_CONSTANT(down_scale);
   constexpr int32_t kBM = kStreamBM;
   constexpr int32_t kBN = kDownStreamBN;
   constexpr int32_t kBK = kDownStreamBK;
@@ -2394,7 +2394,7 @@ int32_t choose_m_groups(int32_t gx, int32_t n_m, int32_t cta_budget) {
 }
 
 cudaError_t launch_shared_down_tcgen05(
-    const evoserve_shared_overlap_call* call, cudaStream_t stream, int32_t sms) {
+    const hlse_shared_overlap_call* call, cudaStream_t stream, int32_t sms) {
   const auto* dn_w = static_cast<const uint8_t*>(call->down_weight);
   const auto* dn_s = static_cast<const uint8_t*>(call->down_scale);
   const auto* sh_codes = static_cast<const uint8_t*>(call->sh_codes);
@@ -2452,7 +2452,7 @@ bool shared_stream_serves(int32_t rows, int32_t hidden, int32_t inter, int32_t o
 // The streamed shared expert (section 4): the TMA-fed up projection, then the down projection
 // that preloads its weight slice before its dependency wait.
 cudaError_t launch_shared_stream(
-    const evoserve_shared_overlap_call* call, cudaStream_t stream, int32_t optin) {
+    const hlse_shared_overlap_call* call, cudaStream_t stream, int32_t optin) {
   const auto* up_w = static_cast<const uint8_t*>(call->up_weight);
   const auto* up_s = static_cast<const uint8_t*>(call->up_scale);
   const auto* dn_w = static_cast<const uint8_t*>(call->down_weight);
@@ -2506,7 +2506,7 @@ cudaError_t launch_shared_stream(
 }
 
 cudaError_t launch_shared_mlp(
-    const evoserve_shared_overlap_call* call, cudaStream_t stream, int32_t sms, int32_t optin) {
+    const hlse_shared_overlap_call* call, cudaStream_t stream, int32_t sms, int32_t optin) {
   const auto* x_codes = static_cast<const uint8_t*>(call->x_codes);
   const auto* x_scales = static_cast<const uint8_t*>(call->x_scales);
   const auto* up_w = static_cast<const uint8_t*>(call->up_weight);
@@ -2579,7 +2579,7 @@ cudaError_t launch_shared_mlp(
 
 }  // namespace
 
-extern "C" int32_t evoserve_launch(evoserve_shared_overlap_call* call, void* raw_stream) {
+extern "C" int32_t hlse_launch(hlse_shared_overlap_call* call, void* raw_stream) {
   if (call == nullptr) {
     return 1;
   }

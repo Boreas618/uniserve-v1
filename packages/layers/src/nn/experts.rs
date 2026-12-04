@@ -13,10 +13,10 @@
 
 use std::ops::Range;
 
-use evoserve::checkpoint::{Layout, Selection, Weights};
-use evoserve::kernel::call;
-use evoserve::tensor::{DType, Tensor};
-use evoserve::{Error, Result};
+use hlse::checkpoint::{Layout, Selection, Weights};
+use hlse::kernel::call;
+use hlse::tensor::{DType, Tensor};
+use hlse::{Error, Result};
 
 use crate::ops::{
     DequantFusedMoe, DequantFusedMoeArgs, DynamicScale, DynamicScaleArgs, FusedMoe, FusedMoeArgs,

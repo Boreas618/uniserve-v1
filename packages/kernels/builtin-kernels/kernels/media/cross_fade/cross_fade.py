@@ -40,7 +40,7 @@ written at, so one buffer serves as both; nothing here reads a neighbouring prog
 
 import triton
 import triton.language as tl
-from evoserve_kernels import dependent_launch
+from hlse_kernels import dependent_launch
 
 
 # Every integer argument is a launch word, read at run time as the kernel's launch compiles it:

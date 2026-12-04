@@ -349,7 +349,7 @@ impl Request {
     pub fn digest(&self) -> Result<[u8; 32]> {
         let encoded = rmp_serde::to_vec(self)
             .map_err(|error| Error::Manifest(format!("encoding a manifest request: {error}")))?;
-        let mut digest = Digest::new(b"evoserve-manifest-request");
+        let mut digest = Digest::new(b"hlse-manifest-request");
         digest.bytes(&encoded);
         Ok(digest.finish())
     }
@@ -537,7 +537,7 @@ impl Manifest {
         );
         let encoded = rmp_serde::to_vec(&directed)
             .map_err(|error| Error::Manifest(format!("encoding a manifest: {error}")))?;
-        let mut digest = Digest::new(b"evoserve-manifest");
+        let mut digest = Digest::new(b"hlse-manifest");
         digest.bytes(&encoded);
         Ok(digest.finish())
     }

@@ -2,7 +2,7 @@
 
 use std::cell::{OnceCell, RefCell};
 
-use evoserve::compute::Started;
+use hlse::compute::Started;
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
 use layers::ops::{Accept, AcceptArgs, KEYS, KvWrite, KvWriteArgs, VALUES};
 use layers::prelude::*;
@@ -836,7 +836,7 @@ impl DeepseekV41 {
         let mut tables = Tensor::unbound();
         let mut slots = Tensor::unbound();
         for (plane, name) in PLANE_FIELDS.iter().enumerate() {
-            let lent = evoserve::context::pages(present, 0, name)?;
+            let lent = hlse::context::pages(present, 0, name)?;
             if plane == 0 {
                 tables = lent.tables;
                 slots = lent.slots;

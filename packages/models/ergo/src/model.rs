@@ -1,7 +1,7 @@
 //! The model: open, declare, next, forward.
 
-use evoserve::checkpoint::DRAFTER;
-use evoserve::progress::Rule;
+use hlse::checkpoint::DRAFTER;
+use hlse::progress::Rule;
 use layers::nn::dspark::{self, Drafter};
 use layers::nn::{
     Attention, Embedding, Head, Heads, Linear, Moe, Partial, Rotary, Rotation, Routing, RowLinear,
@@ -770,7 +770,7 @@ fn speculation(
 
     let acceptance = checkpoint.acceptance();
     let keeps = acceptance.keeps_distributions();
-    let drafted = acceptance.drafting == evoserve::progress::Drafting::Sampled;
+    let drafted = acceptance.drafting == hlse::progress::Drafting::Sampled;
     let opened = Drafter::open(
         drafter,
         &checkpoint.weights(DType::Bf16).at(DRAFTER),

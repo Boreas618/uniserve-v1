@@ -10,7 +10,7 @@ routed scale, the rounding, the bias, and the map, the live count and the
 expert load, which are null pointers without them.
 """
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -19,9 +19,9 @@ def compile(request):
         source=request.package / "topk_sigmoid.cu",
         standard="c++20",
         definitions={
-            "EVOSERVE_EXPERTS": request.field("experts"),
-            "EVOSERVE_TOP": request.field("top"),
-            "EVOSERVE_WARPS": warps,
+            "HLSE_EXPERTS": request.field("experts"),
+            "HLSE_TOP": request.field("top"),
+            "HLSE_WARPS": warps,
         },
     )
     signature = {
@@ -45,7 +45,7 @@ def compile(request):
         request,
         unit,
         cuda.Kernel(
-            "evoserve_topk_sigmoid",
+            "hlse_topk_sigmoid",
             warps,
             signature,
             pdl=True,

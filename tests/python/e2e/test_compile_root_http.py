@@ -1,11 +1,11 @@
-"""A module root populated by ``evoserve serve``, reused read-only by a next.
+"""A module root populated by ``hlse serve``, reused read-only by a next.
 
-A first ``evoserve serve`` starts the dense Qwen3 deployment on the case's GPU
+A first ``hlse serve`` starts the dense Qwen3 deployment on the case's GPU
 with ``compile_config.read_only_roots`` empty and
 ``compile_config.writable_root`` set to ``shipped``, then shuts down cleanly
 once serving: ``shipped`` holds every module the deployment's start loads, each
 a committed directory named by its key, and the ``toolchain`` record. A second
-``evoserve serve`` of the same options mounts ``shipped`` in
+``hlse serve`` of the same options mounts ``shipped`` in
 ``compile_config.read_only_roots`` with a fresh writable root of its own; it
 starts with ``compiled=0`` (finding every module in the read-only root), serves
 a request, and leaves its own writable root empty with no compile job logs.
@@ -18,10 +18,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
-from evoserve_testing.servers import Server
+from hlse_testing import chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
+from hlse_testing.servers import Server
 
 pytestmark = [
     pytest.mark.e2e,
@@ -85,8 +85,8 @@ def found_summaries(server: Server) -> list[dict[str, str]]:
 def test_a_start_reads_a_root_populated_ahead_and_compiles_nothing(
     deployments: Deployments,
 ) -> None:
-    """A root populated by a first ``evoserve serve`` holds every module the
-    deployment's start loads: a second ``evoserve serve`` that mounts it in
+    """A root populated by a first ``hlse serve`` holds every module the
+    deployment's start loads: a second ``hlse serve`` that mounts it in
     ``read_only_roots`` starts with ``compiled=0`` and writes nothing to its
     own writable root.
     """  # noqa: D205

@@ -8,21 +8,21 @@
 //! taken at the lowest candidate column, and the same ascending `(block << 3) | key` output (the
 //! identity row when the visible keys fit in top-k).
 
-use evoserve::compute::{self, Arg, Grid, Source, Started};
-use evoserve::tensor::Tensor;
-use evoserve::{Error, Result};
+use hlse::compute::{self, Arg, Grid, Source, Started};
+use hlse::tensor::Tensor;
+use hlse::{Error, Result};
 
 use super::super::kv::{Place, page_stride};
 
 /// The fused candidate consumer's native module.
 const REINDEX_SELECT_SM100: Source = Source::Cuda {
     files: &[
-        evoserve::kernel_file!(
+        hlse::kernel_file!(
             "reindex_select_sm100_build.py",
             "reindex_select_sm100_build.py"
         ),
-        evoserve::kernel_file!("reindex_select_sm100.cu", "reindex_select_sm100.cu"),
-        evoserve::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
+        hlse::kernel_file!("reindex_select_sm100.cu", "reindex_select_sm100.cu"),
+        hlse::kernel_file!("overlap_launch.cuh", "overlap_launch.cuh"),
     ],
     module: "reindex_select_sm100_build",
 };
@@ -49,7 +49,7 @@ pub struct ReindexSelectArgs<'a> {
     pub out: &'a mut Tensor,
 }
 
-/// Starts the fused candidate consumer beside the forward (`evoserve::compute::start`); the caller
+/// Starts the fused candidate consumer beside the forward (`hlse::compute::start`); the caller
 /// waits on the returned [`Started`] before reading `out`. `None` for no rows.
 ///
 /// # Errors

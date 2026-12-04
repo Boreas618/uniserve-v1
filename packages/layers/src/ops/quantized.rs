@@ -25,9 +25,9 @@
 //! The layouts the weights are read in are the checkpoint read's (`checkpoint::Layout`), stated
 //! by each operator's constants and arranged once by the base at load.
 
-use evoserve::checkpoint::{Layout, Rows, Tiles};
-use evoserve::kernel::{Arg, Op, listed};
-use evoserve::tensor::Tensor;
+use hlse::checkpoint::{Layout, Rows, Tiles};
+use hlse::kernel::{Arg, Op, listed};
+use hlse::tensor::Tensor;
 
 /// Elements one NVFP4 block scale covers.
 pub const NVFP4_BLOCK: usize = 16;
@@ -214,7 +214,7 @@ pub struct Nvfp4FusedMoe;
 impl Nvfp4FusedMoe {
     /// The arrangement of the `up_gate` stack's packed rows: trtllm-gen's gated first product,
     /// each expert's `2 · width` rows padded to whole 128-row tiles (each half to a multiple of
-    /// 64 rows, [`evoserve::checkpoint::Padding`]).
+    /// 64 rows, [`hlse::checkpoint::Padding`]).
     pub const UP_GATE: Layout =
         Layout::new(Rows::Shuffled { gated: true }, Tiles::RowMajor).padded(128, 1);
 
@@ -277,7 +277,7 @@ impl Op for Nvfp4FusedMoe {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Nvfp4FusedMoeArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<Nvfp4FusedMoeArgs<'a>> {
         let [
             hidden,
             hidden_scale,
@@ -381,7 +381,7 @@ impl Op for DequantFusedMoe {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<DequantFusedMoeArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<DequantFusedMoeArgs<'a>> {
         let [
             hidden,
             up_gate,
@@ -585,7 +585,7 @@ impl Op for Mxfp4SparseExperts {
         ]
     }
 
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> evoserve::Result<Mxfp4SparseExpertsArgs<'a>> {
+    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> hlse::Result<Mxfp4SparseExpertsArgs<'a>> {
         let [
             hidden,
             scores,

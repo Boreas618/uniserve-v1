@@ -1181,7 +1181,7 @@ fn media(batch: &Batch, index: usize) -> CallOutput {
         return output;
     };
     if row.call.saturating_add(1) == row.calls {
-        let payload = format!("evoserve-fake-video request={}", row.request.0);
+        let payload = format!("hlse-fake-video request={}", row.request.0);
         match publish(payload.as_bytes()) {
             Ok(media) => output.media_output = Some(media),
             Err(_) => return failed(ErrorCode::ResourceError, None),

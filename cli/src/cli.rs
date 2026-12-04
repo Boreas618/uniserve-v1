@@ -1,6 +1,6 @@
-//! Command-line parsing for the `evoserve` binary.
+//! Command-line parsing for the `hlse` binary.
 //!
-//! One executable runs every EvoServe process, each as a command. The public
+//! One executable runs every HLSE process, each as a command. The public
 //! commands are `serve` (a node's daemon, and on the leader the application),
 //! `stats` (the time series of the deployment a package names, read from its
 //! daemon) and `storage-server` (a deployment's Storage Server on a node, whose
@@ -9,7 +9,7 @@
 //! its own image and hidden from the help. The binary's own options, its log
 //! levels, are global; each command declares its own. `serve` takes the address
 //! of a package, a crate whose `Cargo.toml` states the deployment's options in
-//! `[package.metadata.evoserve]` (`daemon::package::Package`); no option comes
+//! `[package.metadata.hlse]` (`daemon::package::Package`); no option comes
 //! from the command line. `sysroot` prints the directory of the sources the
 //! executable serves with (`compile::sysroot`).
 
@@ -17,9 +17,9 @@ use clap::{Args, Parser, Subcommand};
 use service::logging;
 use tracing::level_filters::LevelFilter;
 
-/// Top-level parser for the `evoserve` binary.
+/// Top-level parser for the `hlse` binary.
 #[derive(Debug, Parser)]
-#[command(name = "evoserve", about = "EvoServe OpenAI-compatible server.")]
+#[command(name = "hlse", about = "HLSE OpenAI-compatible server.")]
 pub(crate) struct Cli {
     #[command(flatten)]
     pub log: LogLevels,
@@ -78,12 +78,12 @@ pub(crate) enum Command {
     StorageServer(Box<storage_server::command::Args>),
     /// Print the sysroot this executable serves with: the directory of the built-in packages,
     /// the packages a deployment names by path and the compile environment. It is
-    /// `EVOSERVE_SYSROOT` when set, else the checkout of a development build, else
-    /// `<prefix>/share/evoserve` of the installation whose `<prefix>/bin` holds the executable.
+    /// `HLSE_SYSROOT` when set, else the checkout of a development build, else
+    /// `<prefix>/share/hlse` of the installation whose `<prefix>/bin` holds the executable.
     Sysroot,
 }
 
-/// `evoserve serve`'s arguments: the package's address, the node a starting daemon is, and the
+/// `hlse serve`'s arguments: the package's address, the node a starting daemon is, and the
 /// descriptors a caller or the daemon's previous image passes, which are no option of the
 /// configuration.
 #[derive(Debug, Args)]
@@ -119,14 +119,14 @@ pub(crate) struct ServeArgs {
     pub read_handoff: bool,
 }
 
-/// `evoserve stats`' arguments.
+/// `hlse stats`' arguments.
 #[derive(Debug, Args)]
 pub(crate) struct StatsArgs {
     /// The package, addressed as `serve` addresses it: its name is the deployment's.
     #[arg(value_name = "ADDRESS")]
     pub address: String,
     /// The metrics to print, by name (`inter_token_latency_seconds`,
-    /// `evoserve_spec_decode_accepted_length`); every metric the probes wrote when none is named.
+    /// `hlse_spec_decode_accepted_length`); every metric the probes wrote when none is named.
     #[arg(value_name = "NAME")]
     pub names: Vec<String>,
     /// The span to read, in seconds before now.
@@ -150,11 +150,11 @@ mod tests {
             (cli.log.log_level, cli.log.log_level_connections)
         };
         assert_eq!(
-            levels(&["evoserve", "--log-level", "debug", "serve", "m"]),
+            levels(&["hlse", "--log-level", "debug", "serve", "m"]),
             (Some(LevelFilter::DEBUG), None)
         );
         assert_eq!(
-            levels(&["evoserve", "serve", "m", "--log-level-connections", "warn"]),
+            levels(&["hlse", "serve", "m", "--log-level-connections", "warn"]),
             (None, Some(LevelFilter::WARN))
         );
     }
@@ -164,7 +164,7 @@ mod tests {
     fn an_unknown_log_level_is_refused() {
         for level in ["bogus", "warning", "critical"] {
             assert!(
-                Cli::try_parse_from(["evoserve", "--log-level", level, "serve", "m"]).is_err(),
+                Cli::try_parse_from(["hlse", "--log-level", level, "serve", "m"]).is_err(),
                 "{level} was accepted"
             );
         }
@@ -174,10 +174,10 @@ mod tests {
     #[test]
     fn each_process_is_a_command() {
         for (args, expected) in [
-            (vec!["evoserve", "serve", "model"], "serve"),
+            (vec!["hlse", "serve", "model"], "serve"),
             (
                 vec![
-                    "evoserve",
+                    "hlse",
                     "engine",
                     "--launch",
                     "3",
@@ -189,16 +189,10 @@ mod tests {
                 "engine",
             ),
             (
-                vec![
-                    "evoserve",
-                    "storage-server",
-                    "list",
-                    "--deployment",
-                    "qwen3",
-                ],
+                vec!["hlse", "storage-server", "list", "--deployment", "qwen3"],
                 "storage-server",
             ),
-            (vec!["evoserve", "stats", "qwen3", "--last", "300"], "stats"),
+            (vec!["hlse", "stats", "qwen3", "--last", "300"], "stats"),
         ] {
             let cli = Cli::try_parse_from(args).expect("parses");
             let name = match cli.command {
@@ -216,17 +210,17 @@ mod tests {
     /// option is no flag.
     #[test]
     fn serve_takes_a_package_alone() {
-        let cli = Cli::try_parse_from(["evoserve", "serve", "qwen3"]).expect("parses");
+        let cli = Cli::try_parse_from(["hlse", "serve", "qwen3"]).expect("parses");
         let Command::Serve(args) = cli.command else {
             panic!("serve parses as serve");
         };
         assert_eq!(args.address.as_deref(), Some("qwen3"));
         for flag in ["--max-running-requests", "--config", "--set", "--port"] {
             assert!(
-                Cli::try_parse_from(["evoserve", "serve", "qwen3", flag, "1"]).is_err(),
+                Cli::try_parse_from(["hlse", "serve", "qwen3", flag, "1"]).is_err(),
                 "{flag} is no flag of serve"
             );
         }
-        assert!(Cli::try_parse_from(["evoserve", "serve"]).is_err());
+        assert!(Cli::try_parse_from(["hlse", "serve"]).is_err());
     }
 }

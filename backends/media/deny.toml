@@ -1,4 +1,4 @@
-# cargo-deny's license policy of the media component, `evoserve-media` (`just licenses`,
+# cargo-deny's license policy of the media component, `hlse-media` (`just licenses`,
 # docs/licenses.md): the crates the executable is built from with the `vendored` feature, which
 # links the FFmpeg and libx264 it builds and makes the component a work under the GNU GPL,
 # version 3 or later (`package/NOTICE`).

@@ -1,5 +1,5 @@
 //! Read-only SQL query engine over the daemon's two observation tables (`stats` and `events`),
-//! registered as a byte-stream [`Handler`](evoserve::handler::Handler) at `/admin/query`.
+//! registered as a byte-stream [`Handler`](hlse::handler::Handler) at `/admin/query`.
 //!
 //! Compiles to `wasm32-unknown-unknown` with zero DataFusion or Arrow dependency.
 
@@ -9,8 +9,8 @@ pub mod parser;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 
-use evoserve::handler::{Handler, Output, http};
-use evoserve::request::{Action, Request};
+use hlse::handler::{Handler, Output, http};
+use hlse::request::{Action, Request};
 use serde_json::{Map, Value, json};
 
 pub use engine::{
@@ -24,7 +24,7 @@ pub struct SqlQuery;
 
 /// Registers the `/admin/query` SQL handler.
 pub fn register() {
-    evoserve::register::handler("/admin/query", SqlQuery);
+    hlse::register::handler("/admin/query", SqlQuery);
 }
 
 fn error_response(status: u16, code: &str, message: impl Into<String>) -> http::Response {
@@ -162,9 +162,9 @@ pub fn subscribe(req: &http::Request) -> Result<Request, http::Response> {
 /// rows over the batch, as a JSON array, and whose `id:` is the identity of the batch's last
 /// event, as one chunk of the response's body; nothing when the rows are none. A statement that
 /// fails over the batch ends the response with its error (`notify_failed`).
-pub fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Response {
+pub fn notify(request: &Request, snapshot: &Snapshot) -> hlse::handler::Response {
     let Some(last) = snapshot.events.iter().map(|event| event.id).max() else {
-        return evoserve::handler::Response::more(Vec::new());
+        return hlse::handler::Response::more(Vec::new());
     };
     let rows = request
         .extra(STATEMENT)
@@ -172,12 +172,12 @@ pub fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Resp
         .and_then(|sql| execute(&sql, snapshot));
 
     match rows {
-        Ok(rows) if rows.is_empty() => evoserve::handler::Response::more(Vec::new()),
+        Ok(rows) if rows.is_empty() => hlse::handler::Response::more(Vec::new()),
         Ok(rows) => {
             let mut message = Vec::new();
             let rows = Value::Array(rows).to_string();
             http::sse::event(&mut message, None, Some(&last.to_string()), rows.as_bytes());
-            evoserve::handler::Response::more(http::encode_chunk(&message))
+            hlse::handler::Response::more(http::encode_chunk(&message))
         }
         Err(error) => notify_failed(&error),
     }
@@ -185,7 +185,7 @@ pub fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Resp
 
 /// The end of a subscription's response that failed with `error`: an `error` event whose
 /// `data:` is the error document, then the body's last chunk.
-fn notify_failed(error: &str) -> evoserve::handler::Response {
+fn notify_failed(error: &str) -> hlse::handler::Response {
     let document = json!({ "error": { "code": "sql_error", "message": error } });
     let mut message = Vec::new();
     http::sse::event(
@@ -197,7 +197,7 @@ fn notify_failed(error: &str) -> evoserve::handler::Response {
     let mut bytes = http::encode_chunk(&message);
     bytes.extend_from_slice(http::FINAL_CHUNK);
 
-    evoserve::handler::Response::finished(bytes)
+    hlse::handler::Response::finished(bytes)
 }
 
 impl SqlQuery {
@@ -217,7 +217,7 @@ impl SqlQuery {
 
 /// The observation store as the base lends it to the request's handler: each scan of a table
 /// reads it through a cursor of its own, a message of rows at a time
-/// (`evoserve::base::fetch_stats`, `evoserve::base::fetch_events`).
+/// (`hlse::base::fetch_stats`, `hlse::base::fetch_events`).
 #[derive(Default)]
 struct Observation {
     /// The number the next scan gives its cursor.
@@ -252,9 +252,9 @@ impl TableProvider for Observation {
         self.next_cursor.set(cursor.wrapping_add(1));
         loop {
             let batch = if table == "stats" {
-                evoserve::base::fetch_stats(cursor, filter)
+                hlse::base::fetch_stats(cursor, filter)
             } else {
-                evoserve::base::fetch_events(cursor, filter)
+                hlse::base::fetch_events(cursor, filter)
             }
             .map_err(|err| self.failed(format!("failed to read {table}: {err}")))?;
 
@@ -374,14 +374,14 @@ impl TableDemand {
 /// The `events` rows of the kinds `kinds` (every kind when empty) the base hands the handler:
 /// the rows a request may read, or the batch a subscription responds to.
 fn load_events(kinds: &[String]) -> Result<Vec<EventRow>, String> {
-    let bytes = evoserve::base::observation_events(kinds, 0, 65_536)
+    let bytes = hlse::base::observation_events(kinds, 0, 65_536)
         .map_err(|err| format!("failed to read events snapshot: {err}"))?;
     serde_json::from_slice::<Vec<EventRow>>(&bytes)
         .map_err(|err| format!("failed to decode events snapshot: {err}"))
 }
 
 impl Handler for SqlQuery {
-    fn accept(&self, bytes: &[u8]) -> evoserve::Result<Option<(usize, Request)>> {
+    fn accept(&self, bytes: &[u8]) -> hlse::Result<Option<(usize, Request)>> {
         let Some((consumed, req)) = http::parse_request(bytes)? else {
             return Ok(None);
         };
@@ -412,9 +412,9 @@ impl Handler for SqlQuery {
 
     /// A reply's bytes, or a subscription's response to the batch of events the base hands the
     /// call ([`notify`]).
-    fn respond(&self, request: &Request, _outputs: &[Output]) -> evoserve::handler::Response {
+    fn respond(&self, request: &Request, _outputs: &[Output]) -> hlse::handler::Response {
         match request.action() {
-            Some(Action::Reply(bytes)) => evoserve::handler::Response::finished(bytes.clone()),
+            Some(Action::Reply(bytes)) => hlse::handler::Response::finished(bytes.clone()),
             Some(Action::Subscribe { kinds, .. }) => match load_events(kinds) {
                 Ok(events) => notify(
                     request,
@@ -426,7 +426,7 @@ impl Handler for SqlQuery {
                 // A batch that cannot be read ends the stream as a failing statement does.
                 Err(error) => notify_failed(&error),
             },
-            _ => evoserve::handler::Response::finished(Vec::new()),
+            _ => hlse::handler::Response::finished(Vec::new()),
         }
     }
 }
@@ -442,7 +442,7 @@ mod tests {
 
     /// Runs `call` with a base whose clock reads [`NOW`], as the endpoint runs in its module.
     fn on_clock<R>(call: impl FnOnce() -> R) -> R {
-        let mut base = evoserve_testing::Base::default();
+        let mut base = hlse_testing::Base::default();
         base.at(NOW);
         base.run(call)
     }
@@ -453,7 +453,7 @@ mod tests {
     }
 
     /// A subscription's response to `snapshot`, its statement's `now()` reading the base's clock.
-    fn notify(request: &Request, snapshot: &Snapshot) -> evoserve::handler::Response {
+    fn notify(request: &Request, snapshot: &Snapshot) -> hlse::handler::Response {
         on_clock(|| super::notify(request, snapshot))
     }
 
@@ -463,8 +463,8 @@ mod tests {
                 StatRow {
                     time: 1_000_000_000,
                     end_ns: 1_000_000_000 + 1_000_000_000,
-                    instrument: evoserve::observation::Instrument::Gauge,
-                    name: "evoserve_requests_total".to_owned(),
+                    instrument: hlse::observation::Instrument::Gauge,
+                    name: "hlse_requests_total".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 3.0,
                     histogram: None,
@@ -473,8 +473,8 @@ mod tests {
                 StatRow {
                     time: 2_000_000_000,
                     end_ns: 2_000_000_000 + 1_000_000_000,
-                    instrument: evoserve::observation::Instrument::Gauge,
-                    name: "evoserve_requests_total".to_owned(),
+                    instrument: hlse::observation::Instrument::Gauge,
+                    name: "hlse_requests_total".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "1".to_owned())]),
                     value: 5.0,
                     histogram: None,
@@ -483,8 +483,8 @@ mod tests {
                 StatRow {
                     time: 2_000_000_000,
                     end_ns: 2_000_000_000 + 1_000_000_000,
-                    instrument: evoserve::observation::Instrument::Gauge,
-                    name: "evoserve_kv_cache_usage_ratio".to_owned(),
+                    instrument: hlse::observation::Instrument::Gauge,
+                    name: "hlse_kv_cache_usage_ratio".to_owned(),
                     labels: BTreeMap::from([
                         ("replica".to_owned(), "0".to_owned()),
                         ("scheduler".to_owned(), "0".to_owned()),
@@ -521,7 +521,7 @@ mod tests {
         let rows = execute(
             "SELECT labels['replica'] AS replica, SUM(value) AS total \
              FROM stats \
-             WHERE name = 'evoserve_requests_total' \
+             WHERE name = 'hlse_requests_total' \
              GROUP BY labels['replica'] \
              ORDER BY total DESC \
              LIMIT 1",
@@ -815,8 +815,8 @@ mod tests {
                 StatRow {
                     time: sec(8),
                     end_ns: sec(8) + 1_000_000_000,
-                    instrument: evoserve::observation::Instrument::Gauge,
-                    name: "evoserve_requests_held".to_owned(),
+                    instrument: hlse::observation::Instrument::Gauge,
+                    name: "hlse_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 1.0,
                     histogram: None,
@@ -826,8 +826,8 @@ mod tests {
                 StatRow {
                     time: sec(9),
                     end_ns: sec(9) + 1_000_000_000,
-                    instrument: evoserve::observation::Instrument::Gauge,
-                    name: "evoserve_requests_held".to_owned(),
+                    instrument: hlse::observation::Instrument::Gauge,
+                    name: "hlse_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 4.0,
                     histogram: None,
@@ -836,8 +836,8 @@ mod tests {
                 StatRow {
                     time: sec(9),
                     end_ns: sec(9) + 1_000_000_000,
-                    instrument: evoserve::observation::Instrument::Gauge,
-                    name: "evoserve_requests_held".to_owned(),
+                    instrument: hlse::observation::Instrument::Gauge,
+                    name: "hlse_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 2.0,
                     histogram: None,
@@ -847,8 +847,8 @@ mod tests {
                 StatRow {
                     time: sec(10),
                     end_ns: sec(10) + 1_000_000_000,
-                    instrument: evoserve::observation::Instrument::Gauge,
-                    name: "evoserve_requests_held".to_owned(),
+                    instrument: hlse::observation::Instrument::Gauge,
+                    name: "hlse_requests_held".to_owned(),
                     labels: BTreeMap::from([("replica".to_owned(), "0".to_owned())]),
                     value: 99.0,
                     histogram: None,
@@ -858,7 +858,7 @@ mod tests {
             events: Vec::new(),
         };
 
-        let window = "name = 'evoserve_requests_held' \
+        let window = "name = 'hlse_requests_held' \
                       AND CAST(time AS BIGINT) > CAST(now() AS BIGINT) - 3000000000 \
                       AND time < date_trunc('second', now())";
         let stated = execute_at(
@@ -894,7 +894,7 @@ mod tests {
     fn admin_py_counter_query_returns_single_null_row_when_empty() {
         let snap = sample_snapshot();
         let matched = execute(
-            "SELECT sum(value) AS total FROM stats WHERE name = 'evoserve_requests_total' AND TRUE",
+            "SELECT sum(value) AS total FROM stats WHERE name = 'hlse_requests_total' AND TRUE",
             &snap,
         )
         .unwrap();
@@ -902,7 +902,7 @@ mod tests {
 
         let empty = execute(
             "SELECT sum(value) AS total FROM stats \
-             WHERE name = 'evoserve_requests_total' AND labels['mode'] = 'eager'",
+             WHERE name = 'hlse_requests_total' AND labels['mode'] = 'eager'",
             &snap,
         )
         .unwrap();
@@ -1000,13 +1000,13 @@ mod tests {
         for sql in [
             "SELECT CAST(now() AS BIGINT) AS now",
             "SELECT name, value FROM stats \
-             WHERE name = 'evoserve_requests_total' \
-             AND time = (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_total')",
+             WHERE name = 'hlse_requests_total' \
+             AND time = (SELECT max(time) FROM stats WHERE name = 'hlse_requests_total')",
             "SELECT kind, id FROM events WHERE kind IN ('request', 'process') AND revision > 0",
-            "SELECT name, value FROM stats WHERE name = 'evoserve_requests_total' OR value < 1",
+            "SELECT name, value FROM stats WHERE name = 'hlse_requests_total' OR value < 1",
             "SELECT value FROM stats \
-             WHERE time = (SELECT max(time) FROM stats WHERE name = 'evoserve_kv_cache_usage_ratio') \
-             AND name = 'evoserve_kv_cache_usage_ratio'",
+             WHERE time = (SELECT max(time) FROM stats WHERE name = 'hlse_kv_cache_usage_ratio') \
+             AND name = 'hlse_kv_cache_usage_ratio'",
             "SELECT name, count(*) AS n FROM stats GROUP BY name ORDER BY name",
             "SELECT count(*) AS n FROM events WHERE kind = 'log' OR revision = 1",
         ] {
@@ -1026,7 +1026,7 @@ mod tests {
         let snap = sample_snapshot();
         let rows = execute(
             "SELECT labels['replica'] AS replica, sum(value) AS total FROM stats \
-             WHERE name = 'evoserve_requests_total' GROUP BY 1 ORDER BY 1",
+             WHERE name = 'hlse_requests_total' GROUP BY 1 ORDER BY 1",
             &snap,
         )
         .unwrap();
@@ -1048,7 +1048,7 @@ mod tests {
             .map(|i| StatRow {
                 time: i * 1_000_000_000,
                 end_ns: i * 1_000_000_000 + 1_000_000_000,
-                instrument: evoserve::observation::Instrument::Gauge,
+                instrument: hlse::observation::Instrument::Gauge,
                 name: if i % 3 == 0 { "a" } else { "b" }.to_owned(),
                 labels: BTreeMap::from([("expert".to_owned(), (i % 7).to_string())]),
                 value: i as f64,
@@ -1098,14 +1098,14 @@ mod tests {
         let mut stats = Vec::with_capacity(2_000);
         for i in 0..2_000i64 {
             let name = if i % 2 == 0 {
-                "evoserve_requests_held"
+                "hlse_requests_held"
             } else {
-                "evoserve_requests_in_flight"
+                "hlse_requests_in_flight"
             };
             stats.push(StatRow {
                 time: base_ns + (i / 4) * 1_000_000_000,
                 end_ns: base_ns + (i / 4) * 1_000_000_000 + 1_000_000_000,
-                instrument: evoserve::observation::Instrument::Gauge,
+                instrument: hlse::observation::Instrument::Gauge,
                 name: name.to_owned(),
                 labels: BTreeMap::from([("replica".to_owned(), (i % 4).to_string())]),
                 value: i as f64,
@@ -1120,10 +1120,10 @@ mod tests {
 
         let rows = execute(
             "SELECT CAST(time AS BIGINT) AS time, value, \
-                    (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_held') AS latest \
+                    (SELECT max(time) FROM stats WHERE name = 'hlse_requests_held') AS latest \
              FROM stats \
-             WHERE name = 'evoserve_requests_held' \
-               AND time = (SELECT max(time) FROM stats WHERE name = 'evoserve_requests_held') \
+             WHERE name = 'hlse_requests_held' \
+               AND time = (SELECT max(time) FROM stats WHERE name = 'hlse_requests_held') \
              ORDER BY value ASC",
             &snap,
         )
@@ -1141,11 +1141,11 @@ mod tests {
         // Nested scalar subquery (second-latest timestamp) also resolves cleanly.
         let nested = execute(
             "SELECT value FROM stats \
-             WHERE name = 'evoserve_requests_held' \
+             WHERE name = 'hlse_requests_held' \
                AND time = (SELECT max(time) FROM stats \
-                           WHERE name = 'evoserve_requests_held' \
+                           WHERE name = 'hlse_requests_held' \
                              AND time < (SELECT max(time) FROM stats \
-                                         WHERE name = 'evoserve_requests_held')) \
+                                         WHERE name = 'hlse_requests_held')) \
              ORDER BY value ASC",
             &snap,
         )

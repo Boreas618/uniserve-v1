@@ -1,5 +1,5 @@
 //! The mount points of a registry as resources on the core's permission map
-//! (`evoserve_core::ledger`).
+//! (`hlse_core::ledger`).
 //!
 //! A registry has the semantics of Linux mounts: an implementation is mounted at a path of an
 //! interface, a later one at the same path covers the earlier one, and unmounting reveals what it
@@ -13,7 +13,7 @@
 //! - **Replacement requires the whole** ([`MountTable::mount`], [`MountTable::unmount`]): neither
 //!   is accepted while any share of the mount point is lent, so the implementation at a mount point
 //!   is replaced only after every decision lent to it returned (Theorem 4,
-//!   `evoserve_core::ledger::theorems::theorem_composition_in_time`).
+//!   `hlse_core::ledger::theorems::theorem_composition_in_time`).
 //! - **A call that ends without an answer makes its mount point fall back**
 //!   ([`MountTable::expired`]): the mount point is faulty, lends no new share, and once the last
 //!   share returned it unmounts the implementation and reveals the one it covered, as sched_ext
@@ -24,8 +24,8 @@
 
 use std::collections::HashMap;
 
-use evoserve_core::Machine;
-use evoserve_core::ledger::{
+use hlse_core::Machine;
+use hlse_core::ledger::{
     Access, Carrier, Error, Holder, Input, Ledger, Loan, ObjectId, ObjectType, Output, Reaper,
     Term, Value,
 };

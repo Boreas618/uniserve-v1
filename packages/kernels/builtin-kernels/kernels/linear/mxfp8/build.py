@@ -6,7 +6,7 @@ workspace) as pointers into the launching forward's memory (`mxfp8_gemm.h`).
 
 import json
 
-from evoserve_compile import cuda
+from hlse_compile import cuda
 
 
 def compile(request):
@@ -18,7 +18,7 @@ def compile(request):
     )
     cuda.native(request, [unit], libraries=["cublasLt"])
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "out": "*u8",
             "codes": "*u8",

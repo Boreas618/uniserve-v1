@@ -24,9 +24,9 @@
 
 use std::collections::HashMap;
 
-use evoserve::abi::Level;
-use evoserve::base;
-use evoserve::probe::{Function, Probe, Span};
+use hlse::abi::Level;
+use hlse::base;
+use hlse::probe::{Function, Probe, Span};
 use kv_events::{KvEvent, Medium, SpanEvent, Tracker, zmtp};
 use serde_json::Value;
 
@@ -349,7 +349,7 @@ impl EventPlane {
     /// Writes the records of rank `n` under the lease of worker `worker`, after deleting the
     /// records an earlier publisher of the rank left; stops the rank's publishing when a later
     /// publisher's records stand.
-    fn record(&mut self, worker: u64, n: u32) -> evoserve::Result<()> {
+    fn record(&mut self, worker: u64, n: u32) -> hlse::Result<()> {
         let settings = &self.settings;
         let Some(rank) = self.ranks.get_mut(&n) else {
             return Ok(());
@@ -405,9 +405,8 @@ impl EventPlane {
             self.etcd.delete(key)?;
         }
 
-        let lease = i64::try_from(worker).map_err(|_| {
-            evoserve::Error::new(format!("instance {worker:x} is no etcd lease id"))
-        })?;
+        let lease = i64::try_from(worker)
+            .map_err(|_| hlse::Error::new(format!("instance {worker:x} is no etcd lease id")))?;
         let (events, metrics) = (ours[0], ours[1]);
         let records = [
             (

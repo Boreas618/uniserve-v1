@@ -27,9 +27,9 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from evoserve_testing import admin, chat
-from evoserve_testing.assets import CHECKPOINTS
-from evoserve_testing.deployments import Deployments
+from hlse_testing import admin, chat
+from hlse_testing.assets import CHECKPOINTS
+from hlse_testing.deployments import Deployments
 
 pytestmark = [
     pytest.mark.e2e,
@@ -70,7 +70,7 @@ def test_a_trapped_package_is_loaded_again_and_its_requests_go_on(
     deployments: Deployments, repository: Path
 ) -> None:
     dependencies = {
-        "evoserve": {"path": str(repository / "sdk" / "evoserve")},
+        "hlse": {"path": str(repository / "sdk" / "hlse")},
         "qwen3": {"path": str(repository / "packages" / "models" / "qwen3")},
     }
     trapping = repository / "tests" / "deployments" / "qwen3-trap" / "src"

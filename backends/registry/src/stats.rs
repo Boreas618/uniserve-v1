@@ -1,4 +1,4 @@
-//! The metrics a package writes and the time series it reads (`evoserve::stats`), as every host
+//! The metrics a package writes and the time series it reads (`hlse::stats`), as every host
 //! lends them: the `Stats` service and the `Series` handles it lends.
 //!
 //! A host is given where the metrics its packages write go ([`Sink`]) and what its packages read
@@ -8,9 +8,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use evoserve::interface::Interface;
-use evoserve::objects::{SeriesObject, StatsObject};
-use evoserve_core::{Access, Extent, Handle, Handles, Term};
+use hlse::interface::Interface;
+use hlse::objects::{SeriesObject, StatsObject};
+use hlse_core::{Access, Extent, Handle, Handles, Term};
 
 use crate::objects::{InterfaceBackend, ObjectEntry, decode_borrowed, ok_reply};
 
@@ -47,7 +47,7 @@ impl Sink for Discard {
 }
 
 /// The deployment's time series as a host's packages read them, by name, over the last
-/// `window` before the base's clock now (`evoserve::stats::Window`). A reading of a window that
+/// `window` before the base's clock now (`hlse::stats::Window`). A reading of a window that
 /// holds no value is the empty reading: `NaN` for a quantile, a rate and a maximum, `0` for a sum
 /// and a count.
 pub trait Series: Send + Sync + 'static {
@@ -105,13 +105,13 @@ impl InterfaceBackend for StatsBackend {
         _handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         match method {
             // series(&mut self, name: &str) -> u32
             0 => {
                 let (name,): (&str,) = decode_borrowed(input)?;
                 // The series is the instance's until it ends; the package keeps the handle of
-                // each name it asked for (`evoserve::base::series`).
+                // each name it asked for (`hlse::base::series`).
                 let handle = handles
                     .lend(
                         <dyn SeriesObject as Interface>::NAME,
@@ -120,7 +120,7 @@ impl InterfaceBackend for StatsBackend {
                         Access::Read,
                         Term::Mount,
                     )
-                    .map_err(|fault| evoserve::Error::new(fault.to_string()))?;
+                    .map_err(|fault| hlse::Error::new(fault.to_string()))?;
                 ok_reply(&handle)
             }
             // metric(&mut self, kind: u32, message: &[u8], value: f64)
@@ -131,8 +131,7 @@ impl InterfaceBackend for StatsBackend {
                     1 => Kind::Gauge,
                     _ => Kind::Histogram,
                 };
-                let (name, labels) =
-                    evoserve::abi::decode::<(String, Vec<(String, String)>)>(message)?;
+                let (name, labels) = hlse::abi::decode::<(String, Vec<(String, String)>)>(message)?;
                 self.0.write(Sample {
                     kind,
                     name,
@@ -141,7 +140,7 @@ impl InterfaceBackend for StatsBackend {
                 });
                 ok_reply(&())
             }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }
@@ -167,36 +166,36 @@ impl InterfaceBackend for SeriesBackend {
         handle: Handle,
         method: u32,
         input: &[u8],
-    ) -> evoserve::Result<Vec<u8>> {
+    ) -> hlse::Result<Vec<u8>> {
         let name = handles
             .check(handle, self.interface(), Access::Read)
             .ok()
             .and_then(ObjectEntry::downcast_ref::<String>)
-            .ok_or_else(|| evoserve::Error::new(format!("handle {handle} names no series")))?;
+            .ok_or_else(|| hlse::Error::new(format!("handle {handle} names no series")))?;
         let series = &self.0;
 
         match method {
             0 => {
-                let (window_ns, quantile): (u64, f64) = evoserve::abi::decode(input)?;
+                let (window_ns, quantile): (u64, f64) = hlse::abi::decode(input)?;
                 ok_reply(&series.quantile(name, Duration::from_nanos(window_ns), quantile))
             }
             1 => {
-                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
+                let (window_ns,): (u64,) = hlse::abi::decode(input)?;
                 ok_reply(&series.rate(name, Duration::from_nanos(window_ns)))
             }
             2 => {
-                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
+                let (window_ns,): (u64,) = hlse::abi::decode(input)?;
                 ok_reply(&series.sum(name, Duration::from_nanos(window_ns)))
             }
             3 => {
-                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
+                let (window_ns,): (u64,) = hlse::abi::decode(input)?;
                 ok_reply(&series.max(name, Duration::from_nanos(window_ns)))
             }
             4 => {
-                let (window_ns,): (u64,) = evoserve::abi::decode(input)?;
+                let (window_ns,): (u64,) = hlse::abi::decode(input)?;
                 ok_reply(&series.count(name, Duration::from_nanos(window_ns)))
             }
-            other => Err(evoserve::interface::unknown(self.interface(), other)),
+            other => Err(hlse::interface::unknown(self.interface(), other)),
         }
     }
 }

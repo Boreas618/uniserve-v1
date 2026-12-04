@@ -25,7 +25,7 @@
 
 syntax = "proto3";
 
-package evoserve.request;
+package hlse.request;
 
 import "common.proto";
 
@@ -65,7 +65,7 @@ message Welcome {
 message Refusal {
   oneof reason {
     // The engine speaks no version of the engine interface the daemon speaks.
-    evoserve.common.VersionRefusal version = 1;
+    hlse.common.VersionRefusal version = 1;
     // The engine states another engine number than the one the link was made
     // for.
     EngineMismatch engine = 2;
@@ -125,8 +125,8 @@ message Metrics {
   // interval's count, as a scheduler's `schedule_refusals`).
   uint64 schedule_refusals = 10;
   // Where each rank's weights came from, from its start on: what the daemon
-  // records as `evoserve_weights_checkpoint_bytes` and
-  // `evoserve_weights_derived_bytes`.
+  // records as `hlse_weights_checkpoint_bytes` and
+  // `hlse_weights_derived_bytes`.
   repeated WeightLoad weights = 11;
 }
 
@@ -444,7 +444,7 @@ message EngineCommand {
     FetchResponse fetch_response = 38;
     // The buckets of the deployment's time series the leader daemon's
     // observation store holds, which the engine keeps for the series its
-    // packages read (`evoserve::stats`); responded with no reports. Sent on a
+    // packages read (`hlse::stats`); responded with no reports. Sent on a
     // connection whose agreed version is `proto::SERIES` or later.
     Series series = 39;
     // Respond to an operation on the leader daemon's job records
@@ -549,12 +549,12 @@ message ApplyProgram {
   string digest = 3;
   // The kernel sources of the deployment's package's path packages
   // (`proto::config::Package::kernels`).
-  repeated evoserve.common.KernelSource kernels = 5;
+  repeated hlse.common.KernelSource kernels = 5;
   // The built-in packages: their root crate's directory, the digest of their source and the
   // kernel sources of their path packages (`proto::config::EngineConfig::builtins`).
   string builtins = 6;
   string builtins_digest = 7;
-  repeated evoserve.common.KernelSource builtins_kernels = 8;
+  repeated hlse.common.KernelSource builtins_kernels = 8;
   // The modules another replica built, the built-in packages' and the deployment's, which this
   // engine installs instead of building them; absent for a module this engine builds.
   optional BuiltModule built_builtins = 9;
@@ -670,7 +670,7 @@ message ComputeTask {
   // a completion of several prompts or samples.
   repeated ComputeChoice choices = 8;
   // Where the response is delivered when the handler named a place other than the request's
-  // connection (`evoserve::request::Request::reply_to`): the daemon answers the request's
+  // connection (`hlse::request::Request::reply_to`): the daemon answers the request's
   // connection with `HandledBytes.response` alone and leaves it free for its next request,
   // dials `reply_to.address` (an entry of `server_config.egress`), writes `reply_to.preamble`
   // and then every formatted response there, and closes it once the response finished.
@@ -832,7 +832,7 @@ message HandledBytes {
   // (`Notify`).
   optional Subscription subscription = 6;
   // Set when the handler asked for an operation on a background request's
-  // record (`evoserve::request::Action::{Video, Retrieve, List, Cancel,
+  // record (`hlse::request::Action::{Video, Retrieve, List, Cancel,
   // Content}` of a background request): the leader daemon serves it from the
   // job records it holds and has the handler respond through `FormatJob`.
   // `response` is empty. Sent on a connection whose agreed version is
@@ -882,7 +882,7 @@ message JobCreate {
 
 message JobList {}
 
-// The record of a background request, as `evoserve::handler::Job` states it.
+// The record of a background request, as `hlse::handler::Job` states it.
 // Timestamps are Unix seconds.
 message JobRecord {
   string id = 1;
@@ -911,7 +911,7 @@ enum JobStatus {
 }
 
 // Why a job failed, or why an operation on the records was refused, as
-// `evoserve::handler::Failure` states it.
+// `hlse::handler::Failure` states it.
 message JobFailure {
   uint32 status = 1;
   string code = 2;
@@ -939,7 +939,7 @@ message FormatJob {
 }
 
 // A subscription to the events the leader daemon's observation store appends
-// (`evoserve::request::Action::Subscribe`).
+// (`hlse::request::Action::Subscribe`).
 message Subscription {
   // Opaque engine-serialized state passed back in each `Notify`: the handler
   // that accepted the subscription and the request it accepted.
@@ -1030,9 +1030,9 @@ message Operated {
 // `now_ns`, each due again one period later.
 message TuneControllers {
   uint64 id = 1;
-  // Postcard-encoded `evoserve::options::Options`.
+  // Postcard-encoded `hlse::options::Options`.
   bytes options = 2;
-  // Optional postcard-encoded `evoserve::controller::Trial`.
+  // Optional postcard-encoded `hlse::controller::Trial`.
   optional bytes trial = 3;
   // The base's instant (nanoseconds since the UNIX epoch), the clock of
   // `trial.since` and of the controllers' periods.
@@ -1054,7 +1054,7 @@ message ReadTargetLost {
 }
 
 // What a target engine lost once an epoch update's switch began makes of the
-// update (`evoserve::controller::TargetLost`).
+// update (`hlse::controller::TargetLost`).
 enum TargetLost {
   // The update rolls back at once: the previous epoch serves again without
   // waiting for any start of the lost engine.
@@ -1069,7 +1069,7 @@ message TargetLostStated {
   TargetLost target_lost = 1;
 }
 
-// One lifecycle event lent to controllers (`evoserve::controller::Event`).
+// One lifecycle event lent to controllers (`hlse::controller::Event`).
 message ControllerEvent {
   // When the daemon recorded it, in nanoseconds since the UNIX epoch.
   uint64 at_ns = 1;
@@ -1121,7 +1121,7 @@ message SeriesBucket {
 message ControllerDecision {
   // What an engine of a version before `CONTROLLER_ANSWERS` answers: the key
   // of the first controller, in key order, that returned options (empty if
-  // none did), and those postcard-encoded `evoserve::options::Options`.
+  // none did), and those postcard-encoded `hlse::options::Options`.
   string controller = 1;
   optional bytes proposed = 2;
   // Each asked controller's answer, in key order; a controller whose call
@@ -1136,7 +1136,7 @@ message ControllerDecision {
 message ControllerAnswer {
   // The key the controller is registered under.
   string controller = 1;
-  // Postcard-encoded `evoserve::options::Options` it returned; absent for
+  // Postcard-encoded `hlse::options::Options` it returned; absent for
   // `None` (change nothing).
   optional bytes proposed = 2;
 }
@@ -1153,7 +1153,7 @@ message MeasureRoom {
   // The options the generation's graphs are captured for; the serving
   // generation's when absent. Other options capture every bucket of the
   // shapes they give the runners, beside the storage those take.
-  optional evoserve.common.GraphOptions graphs = 4;
+  optional hlse.common.GraphOptions graphs = 4;
 }
 
 // What a generation update takes on each rank's device, the scheduler
@@ -1527,7 +1527,7 @@ message GenerationRequest {
 }
 
 // A media generation request: the record its model's processor lowered from a video request
-// (`evoserve::request::Media`). Its calls are its positions: the engine counts the calls whose
+// (`hlse::request::Media`). Its calls are its positions: the engine counts the calls whose
 // results landed as its computed positions, and the model maps that count to the function the
 // next call runs. Its conditions' containers travel with the `Submit` that carries it, in
 // condition order.
@@ -1627,7 +1627,7 @@ message AudioDecode {
   uint64 samples = 5;
 }
 
-// The capacities a deployment computes a media request in (`evoserve::request::Capacity`).
+// The capacities a deployment computes a media request in (`hlse::request::Capacity`).
 message MediaCapacity {
   uint32 text_rows = 1;
   uint32 condition_rows = 2;
@@ -1811,11 +1811,11 @@ message TextToken {
 
 message TokenLogprobs {
   uint32 id = 1;
-  repeated evoserve.common.TokenLogprob candidates = 2;
+  repeated hlse.common.TokenLogprob candidates = 2;
 }
 
 message PromptLogprobs {
-  repeated evoserve.common.PositionLogprobs positions = 1;
+  repeated hlse.common.PositionLogprobs positions = 1;
 }
 
 message MediaProgress {

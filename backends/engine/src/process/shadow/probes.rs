@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::Result;
-use evoserve::sampling::parameters::PARAMETER_COLUMNS;
+use hlse::sampling::parameters::PARAMETER_COLUMNS;
 use storage::runtime::{Completion, GroupId, OwnerId, Request, RequestId};
 
 use crate::batch::philox::DrawAddress;

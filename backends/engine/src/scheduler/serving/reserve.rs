@@ -20,8 +20,8 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use evoserve::allocator::Room;
-use evoserve_core::serving::Input;
+use hlse::allocator::Room;
+use hlse_core::serving::Input;
 use storage::Key;
 
 use super::super::Scheduler;
@@ -182,7 +182,7 @@ impl Scheduler {
         // The oldest released blocks no request of the group holds, offered to the machine in
         // one pass: each is granted, as nothing holds it.
         let contexts = self.serving.contexts();
-        let holders = |key: &Key| contexts.holder_count(index, &evoserve_core::key::Key(key.0));
+        let holders = |key: &Key| contexts.holder_count(index, &hlse_core::key::Key(key.0));
         // Each class's least recently used unheld block: a class gives way only blocks the
         // cache as a whole gives way first. Its blocks used after another class's oldest one in
         // the same arena stay; the rest of its lack falls short and is relieved as without a

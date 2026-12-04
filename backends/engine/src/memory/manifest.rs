@@ -204,7 +204,7 @@ fn encoded(key: &WeightKey, held: &[u64], element: u64, placed: Vec<Field>) -> V
     let groups: BTreeMap<u64, String> = contents
         .into_iter()
         .map(|(unit, contents)| {
-            let mut digest = storage::key::Digest::new(b"evoserve/weight-matrix");
+            let mut digest = storage::key::Digest::new(b"hlse/weight-matrix");
             digest.text(&key.layout.to_string());
             digest.numbers(&logical);
             for content in &contents {
@@ -321,7 +321,7 @@ pub(crate) fn fingerprints<'k>(
 /// finds the manifest an earlier epoch retains under this key and retains it again, without
 /// stating its text anew.
 pub(crate) fn key(records: impl IntoIterator<Item = Key>) -> Key {
-    let mut digest = storage::key::Digest::new(b"evoserve-weights-manifest");
+    let mut digest = storage::key::Digest::new(b"hlse-weights-manifest");
     digest.number(VERSION);
     for record in records {
         digest.bytes(&record.0);

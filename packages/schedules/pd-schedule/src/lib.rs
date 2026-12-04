@@ -41,12 +41,12 @@ use std::cmp::Reverse;
 use std::num::NonZeroU32;
 use std::ops::Range;
 
-use evoserve::decision::{Candidates, Pick};
-use evoserve::register;
-use evoserve::request::Request;
-use evoserve::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
-use evoserve::stats::stats;
-use evoserve::time::{Duration, Instant, secs};
+use hlse::decision::{Candidates, Pick};
+use hlse::register;
+use hlse::request::Request;
+use hlse::schedule::{self, Batch, Block, Budget, Group, Packing, Schedule, Shortage, Victim};
+use hlse::stats::stats;
+use hlse::time::{Duration, Instant, secs};
 
 /// The series of each request's time to first token, in seconds.
 pub const TTFT: &str = "time_to_first_token_seconds";
@@ -145,7 +145,7 @@ impl Disaggregated {
         }
         self.prefill = Some(count);
 
-        evoserve::gauge!(PREFILL_GROUPS).set(count);
+        hlse::gauge!(PREFILL_GROUPS).set(count);
     }
 
     /// The tokens a decoding request verifies this step: its certain token and the drafts worth
@@ -306,8 +306,8 @@ pub fn register(targets: Targets, pinned: Option<usize>) {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::schedule::BlockId;
-    use evoserve_testing::{Base, Record, budget};
+    use hlse::schedule::BlockId;
+    use hlse_testing::{Base, Record, budget};
 
     use super::*;
 

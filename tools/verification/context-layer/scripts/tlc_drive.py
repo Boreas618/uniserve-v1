@@ -4,7 +4,7 @@
 
 Generates behaviours of `model/Contexts.tla` with `tla2tools.jar -simulate` for
 every design configuration (`configs/MC_*.cfg`), compiles a replay driver
-against the shipped `core/src/contexts/` (an isolated `evoserve_core` crate of
+against the shipped `core/src/contexts/` (an isolated `hlse_core` crate of
 `collections`, `machine`, `key`, `sha256` and `contexts`), and drives the Rust
 machine through `Machine::take` / `drain` one TLA action at a time. At every
 step the driver asserts:
@@ -465,7 +465,7 @@ def simulate_config(
 
 # The block, snapshot and tail digests of `core/src/contexts/keys.rs`
 # (`spec_block_digest`, `spec_snap_digest`, `spec_tail_digest`), recomputed from the public SHA-256
-# chain primitives of `evoserve_core::key`: what a key names, independent of the
+# chain primitives of `hlse_core::key`: what a key names, independent of the
 # contexts module's own composition of them. Needs `Digest`, `Key`, `page_key`,
 # `KeyForm` and `Token` in scope.
 KEY_DIGEST_RS = (HERE / "key_digest.rs").read_text()
@@ -476,14 +476,14 @@ CONTEXTS_DRIVER_RS = shared_drive.RUST_JSON_PARSER + KEY_DIGEST_RS + (HERE / "dr
 def compile_driver(
     tmp_path: Path, deps_tuple: tuple[Path, Path, Path, Path]
 ) -> Path:
-    """Compiles the isolated `evoserve_core` crate and the replay driver."""
+    """Compiles the isolated `hlse_core` crate and the replay driver."""
     src_dir = tmp_path / "src"
     shared_hazards.copy_core_subset(("contexts",), src_dir)
 
-    core_rlib = tmp_path / "libevoserve_core.rlib"
+    core_rlib = tmp_path / "libhlse_core.rlib"
     res = shared_hazards.compile_core_rlib(src_dir, core_rlib, deps_tuple)
     if res.returncode != 0:
-        raise RuntimeError(f"compiling evoserve_core failed:\n{res.stderr}")
+        raise RuntimeError(f"compiling hlse_core failed:\n{res.stderr}")
 
     drv_src = tmp_path / "driver.rs"
     drv_src.write_text(CONTEXTS_DRIVER_RS)

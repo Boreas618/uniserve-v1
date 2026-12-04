@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds and installs EvoServe's media component from its source release, as a user who receives
+# Builds and installs HLSE's media component from its source release, as a user who receives
 # that release does, and exercises the result.
 #
 # The check makes the component's source release of REVISION (tools/release/media_source.sh),
@@ -7,10 +7,10 @@
 # Python environment with `uv pip install`, building in a Cargo target directory of its own with
 # Cargo offline and no `curl` to run, so that the release's vendored crates and source archives
 # are all the build has; it then removes the unpacked source and requires:
-#   - the installed `evoserve-media` to load the libraries it links and run, refusing to start
+#   - the installed `hlse-media` to load the libraries it links and run, refusing to start
 #     without the channel its supervisor passes;
-#   - the executable's run path to be `$ORIGIN/../lib/evoserve-media` and every library it loads
-#     (FFmpeg's and libx264's) to come from the installation's `lib/evoserve-media`, also after
+#   - the executable's run path to be `$ORIGIN/../lib/hlse-media` and every library it loads
+#     (FFmpeg's and libx264's) to come from the installation's `lib/hlse-media`, also after
 #     the installation's files are moved to another prefix;
 #   - the installed distribution to state `License-Expression: GPL-3.0-or-later` and to carry
 #     COPYING, COPYING.GPLv2, LICENSE, NOTICE and CORRESPONDING-SOURCE.
@@ -53,7 +53,7 @@ VIRTUAL_ENV="$environment" CARGO_NET_OFFLINE=true CARGO_TARGET_DIR="$work/target
 # What the installation runs must not come from the unpacked source.
 rm -rf "$work/unpacked"
 
-# Started without a channel, an `evoserve-media` that loads and runs refuses its arguments by
+# Started without a channel, an `hlse-media` that loads and runs refuses its arguments by
 # naming `--channel`.
 runs() {
     local program=$1 output
@@ -89,28 +89,28 @@ loads() {
     done
 }
 
-program="$environment/bin/evoserve-media"
+program="$environment/bin/hlse-media"
 runs "$program"
-loads "$program" "$environment/lib/evoserve-media"
+loads "$program" "$environment/lib/hlse-media"
 run_path=$(readelf --dynamic "$program" | sed -n 's/.*(RUNPATH).*\[\(.*\)\]$/\1/p')
-if [[ $run_path != "\$ORIGIN/../lib/evoserve-media" ]]; then
-    echo "FAIL: evoserve-media's run path is '$run_path'" >&2
+if [[ $run_path != "\$ORIGIN/../lib/hlse-media" ]]; then
+    echo "FAIL: hlse-media's run path is '$run_path'" >&2
     exit 1
 fi
-echo "ok    evoserve-media runs from the installation with the libraries it installed"
+echo "ok    hlse-media runs from the installation with the libraries it installed"
 
 # The installation's files work from another prefix.
 mkdir -p "$work/moved/bin" "$work/moved/lib"
 cp "$program" "$work/moved/bin/"
-cp -r "$environment/lib/evoserve-media" "$work/moved/lib/"
-runs "$work/moved/bin/evoserve-media"
-loads "$work/moved/bin/evoserve-media" "$work/moved/lib/evoserve-media"
-echo "ok    evoserve-media runs with its libraries from another prefix"
+cp -r "$environment/lib/hlse-media" "$work/moved/lib/"
+runs "$work/moved/bin/hlse-media"
+loads "$work/moved/bin/hlse-media" "$work/moved/lib/hlse-media"
+echo "ok    hlse-media runs with its libraries from another prefix"
 
 "$environment/bin/python" -I - <<'PYTHON'
 from importlib import metadata
 
-distribution = metadata.distribution("evoserve-media")
+distribution = metadata.distribution("hlse-media")
 expression = distribution.metadata["License-Expression"]
 if expression != "GPL-3.0-or-later":
     raise SystemExit(f"FAIL: License-Expression is {expression!r}")

@@ -1,13 +1,13 @@
 //! The built-in weight loader (`load/safetensors`).
 
-use evoserve::checkpoint::{Load, LoadArgs};
-use evoserve::kernel::Kernel;
-use evoserve::tensor::DType;
-use evoserve::{Error, Result, register};
+use hlse::checkpoint::{Load, LoadArgs};
+use hlse::kernel::Kernel;
+use hlse::tensor::DType;
+use hlse::{Error, Result, register};
 
 /// Default safetensors weight loader registered at `load/safetensors`.
 ///
-/// Reads the checkpoint shard via [`evoserve::checkpoint::Weights::stored`] and delivers it in the
+/// Reads the checkpoint shard via [`hlse::checkpoint::Weights::stored`] and delivers it in the
 /// element type the model computes with ([`LoadArgs::dtype`]), as `load/dummy` makes it:
 ///
 /// - a floating-point tensor stored in another floating-point type (BF16, F16, F32) is read

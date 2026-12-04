@@ -60,9 +60,9 @@ TENANT = "interactive"
 
 def isolation_key(salt: str) -> int:
     """The isolation key a request of cache salt `salt` carries, as the base
-    derives it (`evoserve_core::key::isolation(Some(salt), None)`): the first
+    derives it (`hlse_core::key::isolation(Some(salt), None)`): the first
     eight bytes, little-endian, of the SHA-256 of the length-prefixed tag
-    `evoserve-isolation`, the number 1, the length-prefixed salt and the
+    `hlse-isolation`, the number 1, the length-prefixed salt and the
     number 0, every number and length a little-endian 64-bit integer.
     """  # noqa: D205
 
@@ -73,7 +73,7 @@ def isolation_key(salt: str) -> int:
         return number(len(part)) + part
 
     absorbed = (
-        prefixed(b"evoserve-isolation")
+        prefixed(b"hlse-isolation")
         + number(1)
         + prefixed(salt.encode())
         + number(0)
@@ -81,7 +81,7 @@ def isolation_key(salt: str) -> int:
     return struct.unpack("<Q", hashlib.sha256(absorbed).digest()[:8])[0]
 
 
-#: `[package.metadata.evoserve]` of every package, as TOML lines: two
+#: `[package.metadata.hlse]` of every package, as TOML lines: two
 #: data-parallel replicas of one GPU each.
 OPTIONS = f"""\
 model_dir = "{MODEL_DIR}"
@@ -90,30 +90,30 @@ max_model_len = 8192
 max_running_requests = 128
 data_parallel_size = 2
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model-0"
 ranks = ["cuda:0"]
 queue_depth = 2
 blocks = {{ model = {{}} }}
 
-[[package.metadata.evoserve.worker_groups]]
+[[package.metadata.hlse.worker_groups]]
 id = "model-1"
 ranks = ["cuda:1"]
 queue_depth = 2
 blocks = {{ model = {{}} }}
 
-[package.metadata.evoserve.storage_config]
+[package.metadata.hlse.storage_config]
 transfer_calibration = "{CALIBRATION}"
 
-[package.metadata.evoserve.compile_config]
+[package.metadata.hlse.compile_config]
 writable_root = "{MODULES}"
 
-[package.metadata.evoserve.compile_config.peak_memory]
+[package.metadata.hlse.compile_config.peak_memory]
 triton = "8GiB"
 cute_dsl = "10GiB"
 cuda = "16GiB"
 
-[package.metadata.evoserve.admin_config]
+[package.metadata.hlse.admin_config]
 host = "127.0.0.1"
 port = {PORT}
 """
@@ -167,7 +167,7 @@ def manifest(tree: Path) -> str:
     dependencies are path crates of `tree`.
     """  # noqa: D205
     crates = {
-        "evoserve": tree / "sdk" / "evoserve",
+        "hlse": tree / "sdk" / "hlse",
         "arrival": tree / "packages" / "schedules" / "arrival",
         "hierarchical": tree / "packages" / "schedules" / "hierarchical",
     }
@@ -181,7 +181,7 @@ def manifest(tree: Path) -> str:
         'edition = "2024"\n'
         "publish = false\n"
         "\n"
-        "[package.metadata.evoserve]\n"
+        "[package.metadata.hlse]\n"
         f"{OPTIONS}"
         "\n"
         "[dependencies]\n"

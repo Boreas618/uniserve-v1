@@ -18,7 +18,7 @@
 //! states what one call's outputs take ([`bytes`]), which sizes the region.
 //!
 //! Each pair is measured on the device by the `difference` operator
-//! (`evoserve::primitives::Difference`), a call of the base's that resolves in the packages the
+//! (`hlse::primitives::Difference`), a call of the base's that resolves in the packages the
 //! serving side computes with, under the kept generation's modules: the judge of an update is the
 //! side already serving. Only two numbers a pair cross to the host, and the host reads them once
 //! per diagnostic forward: each call's differences stay in an area of the region of their own until

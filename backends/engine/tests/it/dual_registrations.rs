@@ -4,29 +4,27 @@
 //! requiring GPU hardware:
 //!
 //! 1. Device backend: `cuda` (`ops::cuda`, `TensorHost`) and `meta` (`ops::meta`, `ShapeHost`).
-//! 2. `load`: `load/safetensors` (`evoserve-builtins`) and `load/dummy` (`packages/mock`).
-//! 3. `Tier`: `"host"` (`evoserve-builtins`) and `"mock"` (`MockTier` + `packages/mock`), resolved
+//! 2. `load`: `load/safetensors` (`hlse-builtins`) and `load/dummy` (`packages/mock`).
+//! 3. `Tier`: `"host"` (`hlse-builtins`) and `"mock"` (`MockTier` + `packages/mock`), resolved
 //!    through the package registry.
-//! 4. `sample` and `accept`: built-in (`ArgmaxSample`/`ExactAccept` + `evoserve-builtins`) and
+//! 4. `sample` and `accept`: built-in (`ArgmaxSample`/`ExactAccept` + `hlse-builtins`) and
 //!    `mock` (`FixedSample`/`ScriptedAccept` + `packages/mock`).
 //! 5. OS / platform-free core: Linux OS connection primitives alongside platform-independent
-//!    `evoserve-core` state machines (which also compile for `aarch64-apple-darwin` and
+//!    `hlse-core` state machines (which also compile for `aarch64-apple-darwin` and
 //!    `wasm32-unknown-unknown`).
 
 use std::num::NonZeroU32;
 
-use evoserve_core::Machine as _;
-use evoserve_core::connections::{Connections, Input as ConnInput, recorded};
-use evoserve_core::contexts::{
-    ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput,
-};
-use evoserve_core::decision::{Candidates, Pick};
-use evoserve_core::device_storage::{
+use hlse_core::Machine as _;
+use hlse_core::connections::{Connections, Input as ConnInput, recorded};
+use hlse_core::contexts::{ContextDecl, Contexts, Input as CtxInput, Kind, Output as CtxOutput};
+use hlse_core::decision::{Candidates, Pick};
+use hlse_core::device_storage::{
     DeviceStorage, Done as DsDone, Input as DsInput, Output as DsOutput,
 };
-use evoserve_core::registry::Registry as CoreRegistry;
-use evoserve_core::requests::{Input as ReqInput, Requests, Stop};
-use evoserve_core::scheduler::{
+use hlse_core::registry::Registry as CoreRegistry;
+use hlse_core::requests::{Input as ReqInput, Requests, Stop};
+use hlse_core::scheduler::{
     Budget, Executor, ExecutorInput, Input as SchedInput, Output as SchedOutput, Scheduler,
 };
 use registry::{Budget as WasmBudget, Objects, Registry as WasmRegistry};
@@ -86,13 +84,13 @@ fn device_interface_exposes_both_cuda_and_meta_backends() {
     assert_eq!(format!("{:?}", weight.device()), format!("{meta:?}"));
 }
 
-/// The `load` and `Tier` interfaces, wasm side: `evoserve-builtins` registers real
+/// The `load` and `Tier` interfaces, wasm side: `hlse-builtins` registers real
 /// `load/safetensors`, `Tier: host`, `sample`, and `accept` on the unified wasm32 path.
 #[test]
 fn builtins_wasm_module_resolves_load_tier_sample_and_accept() {
     let builtins = registry::tree_builtins().expect("the built-in packages build");
     let reg = WasmRegistry::with_builtins(builtins, None, Objects::empty(), WasmBudget::MODEL)
-        .expect("evoserve-builtins must load through the single wasm32 path");
+        .expect("hlse-builtins must load through the single wasm32 path");
 
     assert!(
         reg.resolves("Kernel", "load/safetensors"),
@@ -157,7 +155,7 @@ fn load_interface_supports_safetensors_and_dummy_with_unregister() {
     );
 }
 
-/// Multi-in-flight `evoserve-core` machines (`Contexts`, `Requests`, `Scheduler`) compose cleanly
+/// Multi-in-flight `hlse-core` machines (`Contexts`, `Requests`, `Scheduler`) compose cleanly
 /// for multi-token speculative verification without any side step loop.
 #[test]
 fn core_machines_compose_for_multi_in_flight_speculative_verification() {
@@ -324,7 +322,7 @@ fn core_machines_compose_for_multi_in_flight_speculative_verification() {
     assert!(sched.check_invariants().is_ok());
 }
 
-/// Platform-free `evoserve-core` machines operate with zero OS dependencies (matching the
+/// Platform-free `hlse-core` machines operate with zero OS dependencies (matching the
 /// `aarch64-apple-darwin` and `wasm32-unknown-unknown` cross-compile checks).
 #[test]
 fn os_independent_core_machines_compose_without_platform_handles() {
@@ -379,7 +377,7 @@ fn os_independent_core_machines_compose_without_platform_handles() {
         retire: Vec::new(),
         secret: 7,
     });
-    let outputs = evoserve_core::machine::drain(&mut ds);
+    let outputs = hlse_core::machine::drain(&mut ds);
     assert!(
         matches!(
             outputs.as_slice(),

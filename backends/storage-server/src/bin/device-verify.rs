@@ -1,6 +1,6 @@
 //! `device-verify`: the check of engines' memory traces (`platform::trace`, written by a
-//! process that starts with `EVOSERVE_MEMORY_TRACE` naming a directory) against the device
-//! interface's machine (`evoserve_core::device::DeviceModel`, `tools/verification/device`),
+//! process that starts with `HLSE_MEMORY_TRACE` naming a directory) against the device
+//! interface's machine (`hlse_core::device::DeviceModel`, `tools/verification/device`),
 //! built with the crate's `verification` feature.
 //!
 //! `device-verify check TRACES [--steps DIR] [--pool DIR]` replays every `*.trace` of the

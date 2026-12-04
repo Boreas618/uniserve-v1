@@ -29,7 +29,7 @@
 //! engine that continues the request is passed the record and maps the blocks the buffer pool
 //! keeps under its keys (the request's prefix and its previous life's private pages, which
 //! `CacheResume` names): it computes again only the positions below the record's that it
-//! finds no block for, and counts them (`evoserve_request_recomputed_tokens_total`). A record
+//! finds no block for, and counts them (`hlse_request_recomputed_tokens_total`). A record
 //! crosses the daemon's exec with its response (`node::handoff::StreamHandoff::record`), and
 //! the next image's stream migrates from it as this one would have. The request's consumer reads one stream throughout
 //! ([`RequestEvents`]): the new engine continues after the last token it
@@ -755,7 +755,7 @@ impl RequestEvents {
     /// Encodes the resumable request record for handoff.
     pub fn record(&self) -> Option<Vec<u8>> {
         // The record is the request interface's own message, the one the handoff schema names
-        // (`evoserve.request.Request`), stating the private pages and the position reached.
+        // (`hlse.request.Request`), stating the private pages and the position reached.
         let mut record = self.request.clone()?;
         reach_cache(
             record.cache_mut(),
@@ -1408,7 +1408,7 @@ mod tests {
             request_id: RequestId(3),
             trace: 0,
             priority: 0,
-            media: evoserve::request::Media::default(),
+            media: hlse::request::Media::default(),
             cache: CachePolicy::default(),
             containers: Vec::new(),
         }));

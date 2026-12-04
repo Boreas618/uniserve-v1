@@ -168,7 +168,7 @@ operator! {
 operator! {
     /// The cache slot of each token of each row's block (`positions` `[rows, width]` I32) in one
     /// layer of an appended context, through that layer's lent page `tables` and `writable`
-    /// bits (`[rows, pages]` U32, `evoserve::context::pages`) of blocks of `page` positions:
+    /// bits (`[rows, pages]` U32, `hlse::context::pages`) of blocks of `page` positions:
     /// `slots` `[rows, width]` U32, `u32::MAX` where the table holds no page the step may write
     /// and for a row of no `queries`.
     BlockSlots, BlockSlotsArgs = "block_slots" {

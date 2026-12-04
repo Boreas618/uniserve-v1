@@ -5,7 +5,7 @@ One set of constants -> one module.
 Compiles trtllm-gen's routed block-scaled second matrix (`Gemm2::Runner` with
 MXFP8 activations, MXFP4 weights and a BF16 output) with the options
 :func:`mxfp4_options.down` selects, via
-`evoserve_compile.trtllm.build_routed_gemm`. The constants are the block's
+`hlse_compile.trtllm.build_routed_gemm`. The constants are the block's
 extents (`hidden`, `intermediate`, `experts`, `top`) and the MMA `tile` and
 `cluster` (`quantized_moe.rs`).
 """
@@ -13,16 +13,16 @@ extents (`hidden`, `intermediate`, `experts`, `top`) and the MMA `tile` and
 import json
 
 import mxfp4_options
-from evoserve_compile import trtllm
+from hlse_compile import trtllm
 
 
 def write_metadata(request):
     """The positional signature of the module's entry."""
-    # The fields of `evoserve_route_gemm_mxfp4_call` (`mxfp4_down.h`) in
+    # The fields of `hlse_route_gemm_mxfp4_call` (`mxfp4_down.h`) in
     # declaration order, by which the compile base packs a launch's
     # arguments, the error buffer trailing them.
     metadata = {
-        "name": "evoserve_launch",
+        "name": "hlse_launch",
         "signature": {
             "hidden": "*u8",
             "hidden_scale": "*u8",

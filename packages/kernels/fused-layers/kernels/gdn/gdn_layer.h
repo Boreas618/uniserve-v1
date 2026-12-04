@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The call structure of the gated delta + routed experts layer modules' entry (`evoserve_launch`
+// The call structure of the gated delta + routed experts layer modules' entry (`hlse_launch`
 // of `chain.cu` and `persistent.cu`).
 //
 // The package launches the modules positionally (`src/gdn.rs`): the compile base packs the
@@ -11,7 +11,7 @@
 // A step is `requests` requests of `span` consecutive tokens each (`tokens = requests * span`,
 // `span` 1 for a decode, 1 + drafts for a verification). A request's recurrent state is two fields
 // of the layer's overwritten context, each lent as a view of the device arena and byte offsets of
-// the request's pages in it (`evoserve::context::Field`): the convolution window (the last 3
+// the request's pages in it (`hlse::context::Field`): the convolution window (the last 3
 // inputs of the 2560 channels, bf16) and the rule's matrices (12 heads of [value 128][key 128],
 // f32). A request reads its live page (`*_pages`, or a zero state when it starts at position 0 or
 // names no page), writes the state after each token to its token page when the step keeps one
@@ -23,9 +23,9 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "evoserve_abi.h"
+#include "hlse_abi.h"
 
-struct evoserve_gdn_layer_call {
+struct hlse_gdn_layer_call {
   /// The residual streams `[tokens][4 * 2560]` bf16, and the pending block's output
   /// `[tokens][2560]` and combine logits `[tokens][4]`, both bf16.
   const void *streams;
@@ -82,15 +82,15 @@ struct evoserve_gdn_layer_call {
   /// routed block's combine, 2 the state writes (beside part 3), 3 the routed block.
   int64_t part;
   /// NUL-terminated refusal message on a nonzero return.
-  char error[EVOSERVE_MESSAGE];
+  char error[HLSE_MESSAGE];
 };
 
-static_assert(offsetof(evoserve_gdn_layer_call, streams) == 0, "the package's packing of evoserve_gdn_layer_call");
-static_assert(offsetof(evoserve_gdn_layer_call, snap_scratch) == 32, "the package's packing of evoserve_gdn_layer_call");
-static_assert(offsetof(evoserve_gdn_layer_call, lengths) == 104, "the package's packing of evoserve_gdn_layer_call");
-static_assert(offsetof(evoserve_gdn_layer_call, unicast) == 128, "the package's packing of evoserve_gdn_layer_call");
-static_assert(offsetof(evoserve_gdn_layer_call, scratch) == 160, "the package's packing of evoserve_gdn_layer_call");
-static_assert(offsetof(evoserve_gdn_layer_call, weight_bytes) == 192, "the package's packing of evoserve_gdn_layer_call");
-static_assert(offsetof(evoserve_gdn_layer_call, part) == 288, "the package's packing of evoserve_gdn_layer_call");
-static_assert(offsetof(evoserve_gdn_layer_call, error) == 296, "the package's packing of evoserve_gdn_layer_call");
-static_assert(sizeof(evoserve_gdn_layer_call) == 808, "the package's packing of evoserve_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, streams) == 0, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, snap_scratch) == 32, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, lengths) == 104, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, unicast) == 128, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, scratch) == 160, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, weight_bytes) == 192, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, part) == 288, "the package's packing of hlse_gdn_layer_call");
+static_assert(offsetof(hlse_gdn_layer_call, error) == 296, "the package's packing of hlse_gdn_layer_call");
+static_assert(sizeof(hlse_gdn_layer_call) == 808, "the package's packing of hlse_gdn_layer_call");

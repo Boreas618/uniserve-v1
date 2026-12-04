@@ -31,7 +31,7 @@ fn cache_io(path: impl Into<PathBuf>, source: io::Error) -> nn::Error {
 }
 
 /// The cached `.wasm` artifact of the package of `digest`, keyed by the digest and the SDK's ABI
-/// identity (`evoserve::abi::IDENTITY`), when `digest` is a non-empty hex digest: no process
+/// identity (`hlse::abi::IDENTITY`), when `digest` is a non-empty hex digest: no process
 /// reads a module another SDK's build left.
 ///
 /// The artifact is named by the digest of the source it was built from, which its bytes cannot
@@ -43,7 +43,7 @@ fn cached_wasm_path(cache: &Path, digest: &str) -> Option<PathBuf> {
         Some(
             cache
                 .join("wasm")
-                .join(format!("{digest}-{}.wasm", evoserve::abi::IDENTITY)),
+                .join(format!("{digest}-{}.wasm", hlse::abi::IDENTITY)),
         )
     } else {
         None
@@ -158,7 +158,7 @@ fn staged_stat(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
 /// bytes differ from what the root holds ([`Staged`]) are written, each object read once and
 /// checked against its name, so an edit of one file of a package writes one file; every other
 /// file keeps its modification time, which keeps Cargo's incremental build of every unchanged
-/// path dependency (such as `sdk/evoserve` and the schedule crates). A file the root held that
+/// path dependency (such as `sdk/hlse` and the schedule crates). A file the root held that
 /// the tree no longer names is removed, across the root package and every path dependency alike,
 /// so the root mirrors the tree (a deleted file of a dependency would skew a `build.rs`'s hash
 /// of its sources): by the record, or, when the root has none, by a walk that keeps only the
@@ -752,7 +752,7 @@ fn record_slice(package: &proto::config::Package, digest: &str) {
 /// builds and loads again. A generation's built-in packages' module and its deployment's module
 /// are both built here from its configuration, so a registry layers the two of one generation.
 ///
-/// Compiled `.wasm` binaries are cached by source digest under `$XDG_CACHE_HOME/evoserve/packages/wasm/`,
+/// Compiled `.wasm` binaries are cached by source digest under `$XDG_CACHE_HOME/hlse/packages/wasm/`,
 /// and their machine code beside them (`registry::Module::cached`), so a new process neither
 /// builds nor compiles a module an earlier one loaded. A module built here is built with its
 /// device slice (`registry::Module::slice`), at once, and the slice's digest is kept beside the
@@ -1037,7 +1037,7 @@ mod tests {
         }
     }
 
-    /// A checkout of an SDK in `root`: the crate `evoserve` in `sdk`, which depends by path on
+    /// A checkout of an SDK in `root`: the crate `hlse` in `sdk`, which depends by path on
     /// the macros crate in `macros`.
     fn sdk_checkout(root: &Path) {
         write_tree(
@@ -1045,7 +1045,7 @@ mod tests {
             &[
                 (
                     "sdk/Cargo.toml",
-                    "[package]\nname = 'evoserve'\n[dependencies]\nmacros = { path = '../macros' }\n",
+                    "[package]\nname = 'hlse'\n[dependencies]\nmacros = { path = '../macros' }\n",
                 ),
                 ("sdk/src/lib.rs", ""),
                 ("macros/Cargo.toml", "[package]\nname = 'macros'\n"),
@@ -1058,7 +1058,7 @@ mod tests {
     /// that depends on the SDK crate in `sdk` by its absolute path.
     fn candidate(directory: &Path, sdk: &Path) -> proto::config::Package {
         let manifest = format!(
-            "[package]\nname = 'deployment'\n[dependencies]\nevoserve = {{ path = '{}' }}\n\
+            "[package]\nname = 'deployment'\n[dependencies]\nhlse = {{ path = '{}' }}\n\
              [workspace]\n",
             sdk.display()
         );
@@ -1090,10 +1090,7 @@ mod tests {
         write_tree(
             host.path(),
             &[
-                (
-                    "candidates/one/src/main.rs",
-                    "fn main() { evoserve::run(); }\n",
-                ),
+                ("candidates/one/src/main.rs", "fn main() { hlse::run(); }\n"),
                 ("first/macros/src/lib.rs", "pub fn edited() {}\n"),
             ],
         );
@@ -1109,15 +1106,15 @@ mod tests {
             (
                 "/tree/Cargo.toml",
                 "[workspace]\nmembers = ['pkg']\n[workspace.dependencies]\n\
-                 evoserve = { path = 'sdk/evoserve' }\n",
+                 hlse = { path = 'sdk/hlse' }\n",
             ),
             (
                 "/tree/pkg/Cargo.toml",
-                "[package]\nname = 'p'\n[dependencies]\nevoserve = { workspace = true }\n",
+                "[package]\nname = 'p'\n[dependencies]\nhlse = { workspace = true }\n",
             ),
             (
-                "/tree/sdk/evoserve/Cargo.toml",
-                "[package]\nname = 'evoserve'\n[target.'cfg(unix)'.dependencies]\n\
+                "/tree/sdk/hlse/Cargo.toml",
+                "[package]\nname = 'hlse'\n[target.'cfg(unix)'.dependencies]\n\
                  macros = { path = '../macros' }\n",
             ),
             (
@@ -1134,7 +1131,7 @@ mod tests {
             |path| manifests.get(path).map(|text| text.as_bytes().to_vec()),
             normalized,
         );
-        let expected: BTreeSet<PathBuf> = ["/tree", "/tree/sdk/evoserve", "/tree/sdk/macros"]
+        let expected: BTreeSet<PathBuf> = ["/tree", "/tree/sdk/hlse", "/tree/sdk/macros"]
             .into_iter()
             .map(PathBuf::from)
             .collect();
@@ -1178,14 +1175,14 @@ mod tests {
              #[unsafe(link_section = \"{}\")]\n\
              static IDENTITY: [u8; 64] = *b\"{}\";\n\
              #[unsafe(no_mangle)]\n\
-             extern \"C\" fn evoserve_alloc(_len: usize) -> usize {{ 0 }}\n\
+             extern \"C\" fn hlse_alloc(_len: usize) -> usize {{ 0 }}\n\
              #[unsafe(no_mangle)]\n\
-             extern \"C\" fn evoserve_free(_pointer: usize, _len: usize) {{}}\n\
+             extern \"C\" fn hlse_free(_pointer: usize, _len: usize) {{}}\n\
              #[unsafe(no_mangle)]\n\
-             extern \"C\" fn evoserve_invoke(_: u32, _: u32, _: u32, _: u32, _: u32) -> u64 {{ 0 }}\n\
+             extern \"C\" fn hlse_invoke(_: u32, _: u32, _: u32, _: u32, _: u32) -> u64 {{ 0 }}\n\
              fn main() {{}}\n",
-            evoserve::abi::IDENTITY_SECTION,
-            evoserve::abi::IDENTITY
+            hlse::abi::IDENTITY_SECTION,
+            hlse::abi::IDENTITY
         )
     }
 
@@ -1358,8 +1355,8 @@ mod tests {
         };
         let bytes = wat::parse_str(format!(
             r#"(module (@custom "{}" "{}") (func (export "served")))"#,
-            evoserve::abi::IDENTITY_SECTION,
-            evoserve::abi::IDENTITY
+            hlse::abi::IDENTITY_SECTION,
+            hlse::abi::IDENTITY
         ))
         .unwrap();
 
@@ -1431,8 +1428,8 @@ mod tests {
         .unwrap();
         let module_of = |name: &str| {
             wat::parse_str(format!(
-                r#"(module (@custom "evoserve_abi" "{}") (func (export "{name}")))"#,
-                evoserve::abi::IDENTITY
+                r#"(module (@custom "hlse_abi" "{}") (func (export "{name}")))"#,
+                hlse::abi::IDENTITY
             ))
             .unwrap()
         };
@@ -1491,8 +1488,8 @@ mod tests {
 
         // The module the building engine kept under the digest.
         let bytes = wat::parse_str(format!(
-            r#"(module (@custom "evoserve_abi" "{}") (func (export "built")))"#,
-            evoserve::abi::IDENTITY
+            r#"(module (@custom "hlse_abi" "{}") (func (export "built")))"#,
+            hlse::abi::IDENTITY
         ))
         .unwrap();
         let built = Module::new(&bytes).unwrap().with_slice("built-slice");
@@ -1545,7 +1542,7 @@ mod tests {
     }
 
     /// The files of a root package at `package` that depends by absolute path on the package
-    /// `evoserve` of the workspace checked out at `checkout`, with the cargo configuration of
+    /// `hlse` of the workspace checked out at `checkout`, with the cargo configuration of
     /// the package's parent; `main` and `lib` are the two crates' sources.
     fn checkout_files(
         package: &str,
@@ -1557,7 +1554,7 @@ mod tests {
             (
                 format!("{package}/Cargo.toml"),
                 format!(
-                    "[package]\nname = \"p\"\n\n[dependencies]\nevoserve = {{ path = \"{checkout}/sdk/evoserve\" }}\n\n[workspace]\n"
+                    "[package]\nname = \"p\"\n\n[dependencies]\nhlse = {{ path = \"{checkout}/sdk/hlse\" }}\n\n[workspace]\n"
                 ),
             ),
             (format!("{package}/src/main.rs"), main.to_owned()),
@@ -1570,16 +1567,13 @@ mod tests {
             ),
             (
                 format!("{checkout}/Cargo.toml"),
-                "[workspace]\nmembers = [\"sdk/evoserve\"]\n".to_owned(),
+                "[workspace]\nmembers = [\"sdk/hlse\"]\n".to_owned(),
             ),
             (
-                format!("{checkout}/sdk/evoserve/Cargo.toml"),
-                "[package]\nname = \"evoserve\"\n".to_owned(),
+                format!("{checkout}/sdk/hlse/Cargo.toml"),
+                "[package]\nname = \"hlse\"\n".to_owned(),
             ),
-            (
-                format!("{checkout}/sdk/evoserve/src/lib.rs"),
-                lib.to_owned(),
-            ),
+            (format!("{checkout}/sdk/hlse/src/lib.rs"), lib.to_owned()),
         ]
     }
 
@@ -1599,11 +1593,11 @@ mod tests {
         }
     }
 
-    /// The directory the staged root package at `staged` names its dependency `evoserve` at.
+    /// The directory the staged root package at `staged` names its dependency `hlse` at.
     fn staged_dependency(staged: &Path) -> PathBuf {
         let manifest = fs::read_to_string(staged.join("Cargo.toml")).unwrap();
         let table = manifest.parse::<toml::Table>().unwrap();
-        PathBuf::from(table["dependencies"]["evoserve"]["path"].as_str().unwrap())
+        PathBuf::from(table["dependencies"]["hlse"]["path"].as_str().unwrap())
     }
 
     /// Staging a copy writes only the files whose bytes changed: an unchanged dependency keeps
@@ -1630,7 +1624,7 @@ mod tests {
         );
         first.push(("/work/pkg/src/old.rs".into(), "pub fn old() {}\n".into()));
         first.push((
-            "/ckpt/sdk/evoserve/src/removed.rs".into(),
+            "/ckpt/sdk/hlse/src/removed.rs".into(),
             "pub fn gone() {}\n".into(),
         ));
         let pkg_dir = sync_staging(&tree(first), &stage, Path::new("/work/pkg")).unwrap();
@@ -1643,7 +1637,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         // The second copy edits only `src/main.rs`, removes `src/old.rs` and
-        // `sdk/evoserve/src/removed.rs`, and keeps `sdk/evoserve/src/lib.rs` identical.
+        // `sdk/hlse/src/removed.rs`, and keeps `sdk/hlse/src/lib.rs` identical.
         let second = tree(checkout_files(
             "/work/pkg",
             "/ckpt",

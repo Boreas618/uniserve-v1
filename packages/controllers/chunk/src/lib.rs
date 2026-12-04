@@ -16,11 +16,11 @@
 //! The base applies what `tune` returns as an update whose revision names the controller; the
 //! chunk is read at each scheduler's next step.
 
-use evoserve::controller::Controller;
-use evoserve::options::Options;
-use evoserve::register;
-use evoserve::stats::stats;
-use evoserve::time::{Duration, secs};
+use hlse::controller::Controller;
+use hlse::options::Options;
+use hlse::register;
+use hlse::stats::stats;
+use hlse::time::{Duration, secs};
 
 /// The series of each write of a request's tokens after its first since the write before it,
 /// in seconds.
@@ -105,8 +105,8 @@ pub fn register(bounds: Bounds) {
 
 #[cfg(test)]
 mod tests {
-    use evoserve::time::Duration;
-    use evoserve_testing::Base;
+    use hlse::time::Duration;
+    use hlse_testing::Base;
 
     use super::*;
 

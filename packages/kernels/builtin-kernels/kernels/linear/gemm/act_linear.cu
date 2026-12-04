@@ -5,13 +5,13 @@
 //   activated[m, k] = bf16_rn(max(x, 0)^2)
 //   out[m, n]       = alpha * activated @ weight   (kxn) or alpha * activated @ weight^T (nxk)
 //
-// Both steps enqueue onto the exact `stream` handed to `evoserve_launch`, so a single
+// Both steps enqueue onto the exact `stream` handed to `hlse_launch`, so a single
 // `compute::launch` serves synchronous `ActLinear` and a single `compute::start` runs the entire
 // shared-expert activation + down-projection on the forward's branch stream beside routing.
 //
-// When `EVOSERVE_PRE_INPUT_F32` is 1, each FP32 input element is first rounded to BF16 before
+// When `HLSE_PRE_INPUT_F32` is 1, each FP32 input element is first rounded to BF16 before
 // applying `relu(x)^2`, matching the bit-exact rounding of a separate BF16 up-projection followed
-// by `evoserve_relu2_bf16` (used when slicing the shared expert's pre-activations from a fused
+// by `hlse_relu2_bf16` (used when slicing the shared expert's pre-activations from a fused
 // FP32 `[router; shared_up]` projection).
 
 #include <cuda_bf16.h>
@@ -25,17 +25,17 @@
 #include "act_linear.h"
 #include "gemm.h"
 
-#if !defined(EVOSERVE_PRE_INPUT_F32)
-#error "EVOSERVE_PRE_INPUT_F32 must be defined by act_linear_build.py"
+#if !defined(HLSE_PRE_INPUT_F32)
+#error "HLSE_PRE_INPUT_F32 must be defined by act_linear_build.py"
 #endif
 
-namespace evoserve_gemm {
-int run(EvoserveGemmCall* call, void* stream);
-}  // namespace evoserve_gemm
+namespace hlse_gemm {
+int run(HlseGemmCall* call, void* stream);
+}  // namespace hlse_gemm
 
 namespace {
 
-int fail(EvoserveActLinearCall* call, const char* message) {
+int fail(HlseActLinearCall* call, const char* message) {
   std::snprintf(call->error, sizeof(call->error), "%s", message);
   return 1;
 }
@@ -52,7 +52,7 @@ __device__ __forceinline__ __nv_bfloat162 relu2_f32_pair(float a, float b) {
 // strictly after `griddepcontrol.wait`.
 //
 // Grid: `(m, ceil(k / 2048), 1)`, Block: `256` (8 BF16 elements per thread).
-extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_bf16_to_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_relu2_bf16_to_bf16(
     const __nv_bfloat16* input,
     __nv_bfloat16* __restrict__ activated,
     int32_t m,
@@ -103,7 +103,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_bf16_to_bf16(
 // `relu(x)^2` to match `bf16(up) -> relu2` bit-for-bit.
 //
 // Grid: `(m, ceil(k / 1024), 1)`, Block: `256` (4 FP32 elements -> 4 BF16 elements per thread).
-extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_f32_to_bf16(
+extern "C" __global__ void __launch_bounds__(256) hlse_relu2_f32_to_bf16(
     const float* input,
     __nv_bfloat16* __restrict__ activated,
     int32_t m,
@@ -148,7 +148,7 @@ extern "C" __global__ void __launch_bounds__(256) evoserve_relu2_f32_to_bf16(
 #endif
 }
 
-extern "C" int evoserve_launch(EvoserveActLinearCall* call, void* stream) {
+extern "C" int hlse_launch(HlseActLinearCall* call, void* stream) {
   if (call == nullptr) {
     return 1;
   }
@@ -176,18 +176,18 @@ extern "C" int evoserve_launch(EvoserveActLinearCall* call, void* stream) {
   config.numAttrs = 1;
 
   cudaError_t launch_err = cudaSuccess;
-  if constexpr (EVOSERVE_PRE_INPUT_F32 != 0) {
+  if constexpr (HLSE_PRE_INPUT_F32 != 0) {
     const unsigned col_blocks = static_cast<unsigned>((call->k + 1023) / 1024);
     config.gridDim = dim3(static_cast<unsigned>(call->m), col_blocks, 1u);
     launch_err = cudaLaunchKernelEx(
-        &config, evoserve_relu2_f32_to_bf16, static_cast<const float*>(call->input),
+        &config, hlse_relu2_f32_to_bf16, static_cast<const float*>(call->input),
         static_cast<__nv_bfloat16*>(call->activated), static_cast<int32_t>(call->m),
         static_cast<int32_t>(call->k), call->input_row_stride);
   } else {
     const unsigned col_blocks = static_cast<unsigned>((call->k + 2047) / 2048);
     config.gridDim = dim3(static_cast<unsigned>(call->m), col_blocks, 1u);
     launch_err = cudaLaunchKernelEx(
-        &config, evoserve_relu2_bf16_to_bf16, static_cast<const __nv_bfloat16*>(call->input),
+        &config, hlse_relu2_bf16_to_bf16, static_cast<const __nv_bfloat16*>(call->input),
         static_cast<__nv_bfloat16*>(call->activated), static_cast<int32_t>(call->m),
         static_cast<int32_t>(call->k), call->input_row_stride);
   }
@@ -197,7 +197,7 @@ extern "C" int evoserve_launch(EvoserveActLinearCall* call, void* stream) {
     return 1;
   }
 
-  EvoserveGemmCall gemm_call{};
+  HlseGemmCall gemm_call{};
   gemm_call.out = call->out;
   gemm_call.input = call->activated;
   gemm_call.weight = call->weight;
@@ -214,7 +214,7 @@ extern "C" int evoserve_launch(EvoserveActLinearCall* call, void* stream) {
   gemm_call.workspace_bytes = call->workspace_bytes;
   gemm_call.alpha = call->alpha;
 
-  const int rc = evoserve_gemm::run(&gemm_call, stream);
+  const int rc = hlse_gemm::run(&gemm_call, stream);
   if (rc != 0) {
     std::snprintf(call->error, sizeof(call->error), "%s", gemm_call.error);
   }

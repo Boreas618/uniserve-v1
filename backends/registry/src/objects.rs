@@ -1,18 +1,18 @@
 //! Native base objects, and the handle tables of the module instances that name them.
 //!
-//! Every base call a package makes (`evoserve::objects::*`) crosses the single `evoserve::object`
+//! Every base call a package makes (`hlse::objects::*`) crosses the single `hlse::object`
 //! import with `(handle, interface, method, input)`. [`Objects`] verifies the handle in the
-//! calling instance's own `evoserve_core::Handles` table (`NoHandle`, `Expired`,
+//! calling instance's own `hlse_core::Handles` table (`NoHandle`, `Expired`,
 //! `WrongInterface`, `ReadOnly`, `Aliased`) before dispatching to the native implementation
 //! registered for that handle or interface.
 
 use std::any::Any;
 
-use evoserve::abi::Argument;
-use evoserve::interface::Interface;
-use evoserve::objects::{ClockObject, LogObject, ModuleObject, TensorObject};
-use evoserve::{Error as PackageError, Result as PackageResult};
-use evoserve_core::{Access, Extent, Fault, Handle, Handles, Term};
+use hlse::abi::Argument;
+use hlse::interface::Interface;
+use hlse::objects::{ClockObject, LogObject, ModuleObject, TensorObject};
+use hlse::{Error as PackageError, Result as PackageResult};
+use hlse_core::{Access, Extent, Fault, Handle, Handles, Term};
 
 /// A native implementation of one `#[interface]` trait stored directly in `Handles`.
 pub trait NativeObject: Send + 'static {
@@ -128,7 +128,7 @@ pub fn koid(handles: &Handles<ObjectEntry>, handle: Handle) -> Option<Koid> {
     handles.check(handle, interface, Access::Read).ok()?.koid()
 }
 
-/// Grouped per-interface handle borrows verified by `evoserve_core::Handles::borrow` before an
+/// Grouped per-interface handle borrows verified by `hlse_core::Handles::borrow` before an
 /// [`InterfaceBackend::call`] runs.
 pub type HandleBorrows = Vec<(&'static str, Vec<(Handle, Access)>)>;
 
@@ -141,7 +141,7 @@ pub trait InterfaceBackend: Send + 'static {
     /// Receiver access right for `method` (`Interface::ACCESS`).
     fn access(&self, method: u32) -> Access;
 
-    /// Additional handle borrows that `evoserve_core::Handles::borrow` must verify before
+    /// Additional handle borrows that `hlse_core::Handles::borrow` must verify before
     /// invoking [`Self::call`] (e.g. `from`/`send` read handles on `Tensor`, tensor arguments on
     /// `Module::launch`).
     fn extra_borrows(
@@ -191,10 +191,10 @@ pub trait InterfaceBackend: Send + 'static {
     }
 }
 
-/// Profiler and paired update shadow-comparison hooks for `evoserve::call`.
+/// Profiler and paired update shadow-comparison hooks for `hlse::call`.
 ///
 /// Every operator call resolves solely through registered wasm `Kernel` implementations
-/// (`evoserve-builtins` or deployment modules); the base never executes operators directly.
+/// (`hlse-builtins` or deployment modules); the base never executes operators directly.
 pub trait OperatorBackend: Send + 'static {
     /// Marks the start of a registered module kernel call at `key` (`path`).
     fn begin_call(&mut self, _key: &str, _path: &str) -> std::result::Result<(), String> {
@@ -299,16 +299,16 @@ impl ClockObject for BaseClock {
 }
 
 /// The log every host lends: a package's records go to the process's log under the target
-/// `evoserve::package`, at the level the package stated (`evoserve::abi::Level`).
+/// `hlse::package`, at the level the package stated (`hlse::abi::Level`).
 struct PackageLog;
 
 impl LogObject for PackageLog {
     fn log(&mut self, level: u32, message: &str) {
         match level {
-            0 => tracing::error!(target: "evoserve::package", "{message}"),
-            1 => tracing::warn!(target: "evoserve::package", "{message}"),
-            2 => tracing::info!(target: "evoserve::package", "{message}"),
-            _ => tracing::debug!(target: "evoserve::package", "{message}"),
+            0 => tracing::error!(target: "hlse::package", "{message}"),
+            1 => tracing::warn!(target: "hlse::package", "{message}"),
+            2 => tracing::info!(target: "hlse::package", "{message}"),
+            _ => tracing::debug!(target: "hlse::package", "{message}"),
         }
     }
 }
@@ -323,7 +323,7 @@ pub fn tensor_extra_borrows(
         // copy_from(&mut self, from: u32)
         5 => {
             let (from,): (u32,) =
-                evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
                 <dyn TensorObject as Interface>::NAME,
                 vec![(handle, Access::Write), (from, Access::Read)],
@@ -334,7 +334,7 @@ pub fn tensor_extra_borrows(
         // start_all_to_all_into(&mut self, axis: u32, send: u32)
         7..=9 => {
             let (_axis, send): (u32, u32) =
-                evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
                 <dyn TensorObject as Interface>::NAME,
                 vec![(handle, Access::Write), (send, Access::Read)],
@@ -343,7 +343,7 @@ pub fn tensor_extra_borrows(
         // dispatch(&self, axis: u32, ids: u32, weights: u32)
         21 => {
             let (_axis, ids, weights): (u32, u32, u32) =
-                evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
                 <dyn TensorObject as Interface>::NAME,
                 vec![
@@ -356,7 +356,7 @@ pub fn tensor_extra_borrows(
         // combine_into(&mut self, axis: u32, sums: u32)
         22 => {
             let (_axis, sums): (u32, u32) =
-                evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             Ok(vec![(
                 <dyn TensorObject as Interface>::NAME,
                 vec![(handle, Access::Write), (sums, Access::Read)],
@@ -377,12 +377,12 @@ pub fn module_extra_borrows(
     let arguments: Vec<Argument> = match method {
         0 | 2 => {
             let (_grid, arguments): ([u64; 3], Vec<Argument>) =
-                evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
         }
         1 | 3 => {
             let (_axis, _grid, arguments): (u32, [u64; 3], Vec<Argument>) =
-                evoserve::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
+                hlse::abi::decode(input).map_err(|e| Fault::Trapped(e.to_string()))?;
             arguments
         }
         _ => return Ok(Vec::new()),
@@ -801,7 +801,7 @@ impl Objects {
         )
     }
 
-    /// Installs the base operator backend used by `evoserve::call`.
+    /// Installs the base operator backend used by `hlse::call`.
     pub fn set_operators<O: OperatorBackend>(&mut self, operators: O) {
         self.operators = Some(Box::new(operators));
     }
@@ -943,21 +943,21 @@ pub fn decode_borrowed<'de, T: serde::Deserialize<'de>>(bytes: &'de [u8]) -> Pac
         .map_err(|error| PackageError::new(format!("decoding a message: {error}")))
 }
 
-/// Helper to wrap a `PackageResult<T>` reply using `evoserve::interface::output`.
+/// Helper to wrap a `PackageResult<T>` reply using `hlse::interface::output`.
 pub fn ok_reply<T: serde::Serialize>(value: &T) -> PackageResult<Vec<u8>> {
-    evoserve::interface::output(value)
+    hlse::interface::output(value)
 }
 
 /// Helper to convert a `Result<T, String>` into `PackageResult<Vec<u8>>`.
 pub fn reply<T: serde::Serialize>(value: std::result::Result<T, String>) -> PackageResult<Vec<u8>> {
     let value = value.map_err(PackageError::new)?;
-    evoserve::interface::output(&value)
+    hlse::interface::output(&value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use evoserve_core::handles;
+    use hlse_core::handles;
 
     struct CounterBackend {
         calls: u32,
@@ -1023,8 +1023,8 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        let (v1, c1): (u32, u32) = evoserve::abi::decode(&first[1..]).unwrap();
-        let (v2, c2): (u32, u32) = evoserve::abi::decode(&second[1..]).unwrap();
+        let (v1, c1): (u32, u32) = hlse::abi::decode(&first[1..]).unwrap();
+        let (v2, c2): (u32, u32) = hlse::abi::decode(&second[1..]).unwrap();
         assert_eq!((v1, c1), (10, 1));
         assert_eq!((v2, c2), (11, 2));
 
@@ -1034,7 +1034,7 @@ mod tests {
             .dispatch_object(handle, Objects::TENSOR_INTERFACE, 0, &[])
             .unwrap()
             .unwrap();
-        let (v3, c3): (u32, u32) = evoserve::abi::decode(&third[1..]).unwrap();
+        let (v3, c3): (u32, u32) = hlse::abi::decode(&third[1..]).unwrap();
         assert_eq!((v3, c3), (11, 101));
     }
 
@@ -1042,7 +1042,7 @@ mod tests {
     /// boundary's dispatch.
     fn read(objects: &mut Objects, handle: Handle) -> std::result::Result<u32, Fault> {
         let reply = objects.dispatch_object(handle, Objects::TENSOR_INTERFACE, 0, &[])?;
-        let (value, _calls): (u32, u32) = evoserve::abi::decode(&reply.unwrap()[1..]).unwrap();
+        let (value, _calls): (u32, u32) = hlse::abi::decode(&reply.unwrap()[1..]).unwrap();
         Ok(value)
     }
 
@@ -1227,8 +1227,8 @@ mod tests {
     #[test]
     fn decode_borrowed_reads_str_and_byte_slices_without_copying() {
         let payload = [1u8, 2, 3, 4, 5];
-        let encoded = evoserve::abi::encode(&(42u32, "metric_name", &payload[..], 3.5f64))
-            .expect("encode tuple");
+        let encoded =
+            hlse::abi::encode(&(42u32, "metric_name", &payload[..], 3.5f64)).expect("encode tuple");
         let (id, name, bytes, val): (u32, &str, &[u8], f64) =
             decode_borrowed(&encoded).expect("zero-copy decode");
         assert_eq!(id, 42);
@@ -1307,7 +1307,7 @@ mod tests {
                 src,
                 Objects::TENSOR_INTERFACE,
                 5,
-                &evoserve::abi::encode(&(dst,)).unwrap(),
+                &hlse::abi::encode(&(dst,)).unwrap(),
             )
             .expect_err("read-only receiver must fault");
         assert!(matches!(ro, Fault::ReadOnly(_)), "{ro:?}");
@@ -1318,7 +1318,7 @@ mod tests {
                 dst,
                 Objects::TENSOR_INTERFACE,
                 5,
-                &evoserve::abi::encode(&(dst,)).unwrap(),
+                &hlse::abi::encode(&(dst,)).unwrap(),
             )
             .expect_err("aliased copy must fault");
         assert!(matches!(aliased, Fault::Aliased(_)), "{aliased:?}");
@@ -1329,11 +1329,11 @@ mod tests {
                 dst,
                 Objects::TENSOR_INTERFACE,
                 5,
-                &evoserve::abi::encode(&(src,)).unwrap(),
+                &hlse::abi::encode(&(src,)).unwrap(),
             )
             .expect("valid copy")
             .expect("ok reply");
-        let decodes: u32 = evoserve::abi::decode(&reply[1..]).unwrap();
+        let decodes: u32 = hlse::abi::decode(&reply[1..]).unwrap();
         assert_eq!(decodes, 2); // 1 from aliased check + 1 from valid call; 0 from ro receiver
     }
 }

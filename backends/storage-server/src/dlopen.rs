@@ -366,18 +366,18 @@ mod tests {
         assert!(loaded.path().is_some());
         assert!(entry_point(loaded.library(), "malloc").is_ok());
 
-        let missing = entry_point(loaded.library(), "evoserve_definitely_missing_symbol_xyz")
+        let missing = entry_point(loaded.library(), "hlse_definitely_missing_symbol_xyz")
             .expect_err("libc exports no such entry point");
         assert!(
-            missing.contains("evoserve_definitely_missing_symbol_xyz"),
+            missing.contains("hlse_definitely_missing_symbol_xyz"),
             "unexpected error: {missing}"
         );
 
         // SAFETY: as above.
-        let refused = unsafe { open_validated("libc.so.6", "glibc", "evoserve_missing_anchor") }
+        let refused = unsafe { open_validated("libc.so.6", "glibc", "hlse_missing_anchor") }
             .err()
             .expect("an anchor the library lacks refuses it");
-        assert!(refused.contains("evoserve_missing_anchor"), "{refused}");
+        assert!(refused.contains("hlse_missing_anchor"), "{refused}");
     }
 
     #[test]
