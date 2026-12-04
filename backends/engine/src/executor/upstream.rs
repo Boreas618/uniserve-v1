@@ -36,6 +36,7 @@ enum ReplyKind {
     Tables,
     Places,
     Count,
+    Reach,
     DeviceRooms,
     WarmRooms,
     UpdateRooms,
@@ -54,9 +55,8 @@ impl ReplyKind {
             | DataOperation::SegmentTables { .. }
             | DataOperation::Sleep => Self::Tables,
             DataOperation::Places { .. } => Self::Places,
-            DataOperation::FittingSegments { .. } | DataOperation::WarmSegments { .. } => {
-                Self::Count
-            }
+            DataOperation::FittingSegments { .. } => Self::Reach,
+            DataOperation::WarmSegments { .. } => Self::Count,
             DataOperation::DeviceRooms { .. } => Self::DeviceRooms,
             DataOperation::WarmRooms { .. } => Self::WarmRooms,
             DataOperation::UpdateRoom { .. } => Self::UpdateRooms,
@@ -98,6 +98,9 @@ impl ReplyKind {
                 .map_err(decode_err),
             Self::Count => service::msgpack::decode(bytes)
                 .map(OperatedReply::Count)
+                .map_err(decode_err),
+            Self::Reach => service::msgpack::decode(bytes)
+                .map(OperatedReply::Reach)
                 .map_err(decode_err),
             Self::DeviceRooms => service::msgpack::decode(bytes)
                 .map(OperatedReply::DeviceRooms)

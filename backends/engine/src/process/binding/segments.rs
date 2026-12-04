@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::memory::client::unit_runs;
+use crate::memory::pool::info::SegmentReach;
 use crate::process::ranks::Place;
 
 impl WeightBinding {
@@ -243,12 +244,64 @@ impl WeightBinding {
             .collect()
     }
 
+    /// The ranks' side of a grow (module documentation): every rank of the worker groups
+    /// `groups`, which state the device region `region`, ends holding the same segments of its
+    /// memory of the region, those before one count `to` from the arena's first. `to` is as many
+    /// as every rank has room for ([`Self::fitting_segments`]), and no more than `limit` past the
+    /// most any rank holds (every one that fits for `None`). A rank that holds fewer creates the
+    /// given-back segments before `to` ([`Self::create_segments`]); a rank that holds more first
+    /// gives back those from `to` on ([`Self::release_segments`]).
+    ///
+    /// Ranks hold different segments once a create succeeded on some of them and failed on the
+    /// others, as when one GPU's quota refuses a segment; the next grow brings them to one count
+    /// again. The head grants a segment only once every rank holds it (`epoch::grant_held`), so
+    /// it granted none past the fewest any rank holds; `to` is never below those (every rank has
+    /// room for what it holds), so what a rank gives back here holds no unit.
+    ///
+    /// Returns each such rank's segment table as `create_segments` does, or `None` when every rank
+    /// holds the segments before `to` already or none splits its memory of the region.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::fitting_segments`], [`Self::release_segments`] and [`Self::create_segments`].
+    pub(crate) fn grow_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+        limit: Option<u32>,
+    ) -> Result<Option<Vec<Option<CacheTable>>>> {
+        let Some(reach) = self.fitting_segments(groups, region)? else {
+            return Ok(None);
+        };
+        let to = limit.map_or(reach.reach, |limit| {
+            reach.reach.min(reach.most.saturating_add(limit))
+        });
+        if reach.fewest == to && reach.most == to {
+            return Ok(None);
+        }
+
+        // Only ranks that diverged hold more than every rank has room for.
+        if reach.most > to {
+            tracing::warn!(
+                region,
+                fewest = reach.fewest,
+                most = reach.most,
+                to,
+                "the ranks of a region hold different segments; those holding more give back \
+                 the segments the others have no room for"
+            );
+            self.release_segments(groups, region, to)?;
+        }
+        self.create_segments(groups, region, Some(to)).map(Some)
+    }
+
     /// The ranks' side of creating given-back segments (module documentation): every rank of the
-    /// worker groups `groups`, which state the device region `region`, creates the first `limit`
-    /// segments of its memory of the region it gave back, or all of them, at their addresses, and
-    /// resets the KV planes' units. Returns each such rank's segment table of the region, from
-    /// which the head grants the segments held now; none for a rank that keeps no cache or whose
-    /// memory of the region is not split.
+    /// worker groups `groups`, which state the device region `region`, creates the segments of
+    /// its memory of the region it gave back that lie before segment `to`, counted from the
+    /// arena's first, or all of them, at their addresses, and resets the KV planes' units; a rank
+    /// that holds segment `to` already creates none. Returns each such rank's segment table of
+    /// the region, from which the head grants the segments held now; none for a rank that keeps
+    /// no cache or whose memory of the region is not split.
     ///
     /// # Errors
     ///
@@ -258,14 +311,14 @@ impl WeightBinding {
         &self,
         groups: &[GroupId],
         region: u8,
-        limit: Option<u32>,
+        to: Option<u32>,
     ) -> Result<Vec<Option<CacheTable>>> {
         let responses = self.ask_peers(Some(groups), || DataOperation::CreateSegments {
             groups: groups.to_vec(),
             region,
-            count: limit,
+            to,
         })?;
-        let here = self.create_of(Some(groups), region, limit);
+        let here = self.create_of(Some(groups), region, to);
         let tables = joined_tables(here, responses)?;
         agreed(&tables)?;
         Ok(tables)
@@ -281,7 +334,7 @@ impl WeightBinding {
         &self,
         groups: Option<&[GroupId]>,
         region: u8,
-        limit: Option<u32>,
+        to: Option<u32>,
     ) -> Result<Vec<Option<CacheTable>>> {
         let mut selected = Vec::with_capacity(self.ranks.len());
         for (index, rank) in self.ranks.iter().enumerate() {
@@ -313,7 +366,7 @@ impl WeightBinding {
                         };
                         let restore = {
                             let cache = lock(&cache);
-                            cache.prepare_wake(region, limit)?
+                            cache.prepare_wake(region, to)?
                         };
                         if let Some(restore) = restore {
                             let held = restore.count();
@@ -395,27 +448,35 @@ impl WeightBinding {
             .collect()
     }
 
-    /// How many of the segments of device region `region` the ranks of the worker groups
-    /// `groups` gave back, counted from the first of them, every such rank, the peers' included,
-    /// has room for in its GPU's quota and on its device: what a grow creates
-    /// ([`Self::create_segments`]). Zero when a rank has none given back or no room for the
-    /// first, and when no rank of the groups splits its memory of the region.
+    /// What the ranks of the worker groups `groups`, the peers' included, hold of device region
+    /// `region` and how many segments, counted from the first, each has room to hold in its
+    /// GPU's quota and on its device, its given-back segments created again in order
+    /// ([`SegmentReach`]): what a grow brings every rank to ([`Self::grow_segments`]). None when
+    /// no rank of the groups splits its memory of the region.
     ///
     /// # Errors
     ///
     /// When a rank's quota or device cannot be read, here or on a peer's host.
-    pub(crate) fn fitting_segments(&self, groups: &[GroupId], region: u8) -> Result<u32> {
+    pub(crate) fn fitting_segments(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<SegmentReach>> {
         let responses = self.ask_peers(Some(groups), || DataOperation::FittingSegments {
             groups: groups.to_vec(),
             region,
         })?;
         let here = self.fitting_here(groups, region);
         let peers = collect_replies(responses, |reply| match reply {
-            OperatedReply::Count(count) => Ok(count),
+            OperatedReply::Reach(reach) => Ok(reach),
             other => Err(other),
         });
         let (here, peers) = both(here, peers)?;
-        Ok(peers.into_iter().chain([here]).flatten().min().unwrap_or(0))
+        Ok(peers
+            .into_iter()
+            .chain([here])
+            .flatten()
+            .reduce(SegmentReach::join))
     }
 
     /// [`Self::fitting_segments`] over this process's ranks of `groups`; none when none of them
@@ -424,8 +485,12 @@ impl WeightBinding {
     /// # Errors
     ///
     /// When a rank's quota or device cannot be read.
-    pub(super) fn fitting_here(&self, groups: &[GroupId], region: u8) -> Result<Option<u32>> {
-        let mut fitting: Option<u32> = None;
+    pub(super) fn fitting_here(
+        &self,
+        groups: &[GroupId],
+        region: u8,
+    ) -> Result<Option<SegmentReach>> {
+        let mut fitting: Option<SegmentReach> = None;
         for (gpu, room, table, unit_bytes) in self.segment_facts(groups, region)? {
             // The bytes the next given-back segments take on this rank, the first of them first.
             let given_back = table.segments.iter().skip(table.held as usize);
@@ -455,7 +520,8 @@ impl WeightBinding {
                     "the rank's room holds fewer of the segments it gave back"
                 );
             }
-            fitting = Some(fitting.map_or(fits, |fitting| fitting.min(fits)));
+            let rank = SegmentReach::of(table.held, fits);
+            fitting = Some(fitting.map_or(rank, |fitting| fitting.join(rank)));
         }
         Ok(fitting)
     }

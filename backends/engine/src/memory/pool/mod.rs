@@ -1252,22 +1252,19 @@ impl KvCacheMemory {
         Ok(events)
     }
 
-    /// Snapshots the given-back segments of `region` to create again (up to `limit`, or all).
+    /// Snapshots the given-back segments of `region` to create again, those before segment `to`
+    /// (every one for `None`; `Arena::prepare_restore`).
     ///
     /// # Errors
     ///
     /// A region that is not the arena's, or an arena that does not split.
-    pub(crate) fn prepare_wake(
-        &self,
-        region: u8,
-        limit: Option<u32>,
-    ) -> Result<Option<SplitRestore>> {
+    pub(crate) fn prepare_wake(&self, region: u8, to: Option<u32>) -> Result<Option<SplitRestore>> {
         if !self.is_arena(region) {
             return Err(Error::Invalid(format!(
                 "region {region} is not the arena's"
             )));
         }
-        self.arena.prepare_restore(limit)
+        self.arena.prepare_restore(to)
     }
 
     /// Records the segments `[0, held)` of `region` as held once a [`SplitRestore`] ran.

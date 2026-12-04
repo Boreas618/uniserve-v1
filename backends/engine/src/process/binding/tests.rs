@@ -3,7 +3,7 @@ use crate::executor::messages::{
     FromPeer, MainProcessRequest, MainProcessResponse, OperatedReply, ToPeer,
 };
 use crate::executor::peers::{Liveness, accept, register};
-use crate::memory::pool::info::CacheSegment;
+use crate::memory::pool::info::{CacheSegment, SegmentReach};
 use std::thread::JoinHandle;
 
 use testkit::LONG;
@@ -249,9 +249,9 @@ fn a_warm_region_keeps_the_fewest_segments_any_rank_holds_beside_its_process() {
 fn the_segments_that_fit_are_the_fewest_any_rank_a_peer_s_included_has_room_for() {
     const PREFILL: GroupId = GroupId(0);
     const DECODE: GroupId = GroupId(1);
-    let fitting = |fits: Option<u32>| {
+    let fitting = |reach: Option<SegmentReach>| {
         move |operation: &DataOperation| match operation {
-            DataOperation::FittingSegments { .. } => OperatedReply::Count(fits),
+            DataOperation::FittingSegments { .. } => OperatedReply::Reach(reach),
             other => panic!("the peer was sent {other:?}"),
         }
     };
@@ -260,13 +260,22 @@ fn the_segments_that_fit_are_the_fewest_any_rank_a_peer_s_included_has_room_for(
         vec![
             // A peer of the prefill group whose ranks split no plane states none.
             peer(1, vec![PREFILL], fitting(None)),
-            peer(2, vec![PREFILL, DECODE], fitting(Some(3))),
+            peer(
+                2,
+                vec![PREFILL, DECODE],
+                fitting(Some(SegmentReach::of(2, 3))),
+            ),
             // A peer of the decode group alone has no room, which binds no prefill rank.
-            peer(3, vec![DECODE], fitting(Some(0))),
+            peer(3, vec![DECODE], fitting(Some(SegmentReach::of(1, 0)))),
         ],
         |binding| {
-            assert_eq!(binding.fitting_segments(&[PREFILL], 0).unwrap(), 3);
-            assert_eq!(binding.fitting_segments(&[DECODE], 0).unwrap(), 0);
+            assert_eq!(
+                binding.fitting_segments(&[PREFILL], 0).unwrap(),
+                Some(SegmentReach::of(2, 3))
+            );
+            // The decode ranks hold one and two segments, and one of them has room for no more.
+            let decode = binding.fitting_segments(&[DECODE], 0).unwrap().unwrap();
+            assert_eq!((decode.fewest, decode.most, decode.reach), (1, 2, 1));
         },
     );
 
@@ -282,10 +291,8 @@ fn segments_created_on_ranks_whose_tables_disagree_are_refused() {
     // once asked for one.
     let created = |behind: bool| {
         move |operation: &DataOperation| match operation {
-            DataOperation::CreateSegments {
-                count: Some(count), ..
-            } => {
-                let held = if behind && *count == 1 { 2 } else { *count };
+            DataOperation::CreateSegments { to: Some(to), .. } => {
+                let held = if behind && *to == 1 { 2 } else { *to };
                 OperatedReply::Tables(vec![Some(table(held))])
             }
             other => panic!("the peer was sent {other:?}"),
@@ -308,6 +315,67 @@ fn segments_created_on_ranks_whose_tables_disagree_are_refused() {
                 refused.to_string().contains("different segment tables"),
                 "{refused}"
             );
+        },
+    );
+}
+
+/// A peer rank's arena of three segments: it holds the first `held` and has room for those
+/// before `room` (never fewer than it holds), and creates or gives back segments as asked.
+fn arena(held: u32, room: u32) -> impl Fn(&DataOperation) -> OperatedReply + Send + 'static {
+    let held = Mutex::new(held);
+    move |operation: &DataOperation| {
+        let mut held = held.lock().unwrap();
+        match operation {
+            DataOperation::FittingSegments { .. } => {
+                OperatedReply::Reach(Some(SegmentReach::of(*held, room.saturating_sub(*held))))
+            }
+            DataOperation::ReleaseSegments { from, .. } => {
+                *held = (*held).min(*from);
+                OperatedReply::Devices(Vec::new())
+            }
+            DataOperation::CreateSegments { to, .. } => {
+                *held = (*held).max(to.unwrap_or(3).min(room));
+                OperatedReply::Tables(vec![Some(table(*held))])
+            }
+            other => panic!("the peer was sent {other:?}"),
+        }
+    }
+}
+
+/// Ranks a create left holding different segments, as when one GPU's quota refused a segment
+/// the others created, hold the same ones again after the next grow: those behind create up to
+/// the segment the others reached, and when one of them has no room for it, the ranks ahead give
+/// back what it cannot hold. Their tables then agree, so the head grants again.
+#[test]
+fn ranks_that_hold_different_segments_hold_the_same_after_a_grow() {
+    const GROUP: GroupId = GroupId(0);
+
+    // One rank is one segment behind; both have room for every segment. A round of one
+    // segment past the most any rank holds brings both to all three.
+    over(
+        vec![
+            peer(1, vec![GROUP], arena(1, 3)),
+            peer(2, vec![GROUP], arena(2, 3)),
+        ],
+        |binding| {
+            let tables = binding.grow_segments(&[GROUP], 0, Some(1)).unwrap();
+            assert_eq!(tables, Some(vec![Some(table(3)), Some(table(3))]));
+
+            // Ranks that hold every segment they have room for create none.
+            assert_eq!(binding.grow_segments(&[GROUP], 0, Some(1)).unwrap(), None);
+        },
+    );
+
+    // The rank behind has no room for the segment the other holds past it: the rank ahead
+    // gives it back.
+    over(
+        vec![
+            peer(1, vec![GROUP], arena(1, 1)),
+            peer(2, vec![GROUP], arena(2, 3)),
+        ],
+        |binding| {
+            let tables = binding.grow_segments(&[GROUP], 0, None).unwrap();
+            assert_eq!(tables, Some(vec![Some(table(1)), Some(table(1))]));
         },
     );
 }
