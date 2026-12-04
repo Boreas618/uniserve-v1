@@ -412,6 +412,7 @@ impl Serving {
             deferred: Vec::new(),
             handoff: None,
             unanswered: None,
+            held: Vec::new(),
             lend_due: false,
         }));
         let _ = self.ids.insert(request, slot);
@@ -508,6 +509,7 @@ impl Serving {
             deferred: Vec::new(),
             handoff: None,
             unanswered: None,
+            held: Vec::new(),
             lend_due: false,
         }));
         let _ = self.ids.insert(request, slot);

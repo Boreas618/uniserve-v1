@@ -734,6 +734,23 @@ impl Serving {
             decreases slots@.len() - k,
         {
             let slot = slots[k];
+            // The fault dropped the request's unplaced reservation and released the cells it
+            // reserved: the cells a commit left to the pool's answer to it go with them, before
+            // any later step of the request can reserve them again.
+            if slot < self.entries.len() {
+                let ghost before = *self;
+                let held = self.take_held(slot);
+                proof {
+                    lemma_same_marks(before, *self, Set::empty());
+                }
+                if held.len() > 0 {
+                    let ghost before = *self;
+                    self.release_cells(slot, held);
+                    proof {
+                        lemma_same_links(before, *self, Set::empty());
+                    }
+                }
+            }
             let idle = slot < self.entries.len() && slot < self.contexts.reqs.len() && match &self.entries[slot] {
                 Some(e) => !e.reserved && e.rows == 0 && e.ended.is_none(),
                 None => false,

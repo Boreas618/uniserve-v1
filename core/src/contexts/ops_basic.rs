@@ -11,6 +11,7 @@ use crate::key::Key;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
 use super::keys::{Chained, chain_of};
+use super::ops_reserve::{split_emptied, unplaced_marks};
 #[cfg(verus_keep_ghost)]
 use super::safety::*;
 use super::safety::{dec_held_cell, inc_unheld_named};
@@ -1699,7 +1700,22 @@ impl Contexts {
             return;
         }
 
-        let released = self.release_cells(request);
+        // A running request's newest steps may be reservations the pool has not answered: the
+        // private blocks only they made private (at or past each context's `unplaced_mark`) the
+        // pool holds only until it answers, and gives up if it answers short. The discard lists
+        // them `dropped`, never `released`: a release of them would name positions the pool no
+        // longer holds once it answered short, and the pool frees them, placed or not, with the
+        // owner's whole table when the request is forgotten. A waiting request has no step.
+        let ghost pre = *self;
+        let ghost p = self.reqs@[request as int];
+        let running = matches!(self.reqs[request].state, RequestState::Running);
+        let marks = if running {
+            unplaced_marks(&self.reqs[request], &self.decls, Ghost(*self), Ghost(request as int))
+        } else {
+            Vec::new()
+        };
+
+        let emptied = self.release_cells(request);
         let ghost after_release = *self;
 
         // The request ends; none of its steps commits.
@@ -1739,8 +1755,20 @@ impl Contexts {
             };
             lemma_held_inv_frame(after_release, *self);
         }
+        let ghost all = emptied@;
+        let b = self.block_size;
+        let (released, dropped) = if running {
+            split_emptied(emptied, &marks, &self.decls, b, Ghost(pre), Ghost(p))
+        } else {
+            (emptied, Vec::new())
+        };
+        proof {
+            if running {
+                assert(unplaced_split(pre, p, all, released@, dropped@));
+            }
+        }
         let ghost mid = *self;
-        self.emit(Output::Discarded { request, released });
+        self.emit(Output::Discarded { request, released, dropped });
         proof {
             lemma_stutter_keeps(*old(self), mid, *self);
             reveal(spec_discard);

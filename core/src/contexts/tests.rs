@@ -104,12 +104,13 @@ fn forward(m: &mut Contexts, request: usize, tokens: Vec<Token>) {
     assert_eq!(out, vec![Output::Forwarded { request }]);
 }
 
-/// What a commit reported: the committed position, the keys it handed the pool, and the cells
-/// it released.
+/// What a commit reported: the committed position, the keys it handed the pool, the cells it
+/// released, and the cells it left to the pool's answer to an unplaced reservation.
 struct Landed {
     committed_pos: usize,
     published: Vec<(usize, usize, BlockKey)>,
     released: Vec<(usize, usize)>,
+    dropped: Vec<(usize, usize)>,
 }
 
 fn commit(m: &mut Contexts, request: usize, snapshots: Vec<usize>) -> Landed {
@@ -121,11 +122,13 @@ fn commit(m: &mut Contexts, request: usize, snapshots: Vec<usize>) -> Landed {
             committed_pos,
             published,
             released,
+            dropped,
             ..
         }) => Landed {
             committed_pos,
             published,
             released,
+            dropped,
         },
         other => panic!("expected Committed, got {other:?}"),
     }
@@ -778,6 +781,80 @@ fn short_drops_from_the_lowest_watermark() {
     );
 }
 
+/// A step that lands while the pool has not answered the reservation behind it releases only
+/// the blocks the pool holds whatever it answers. The blocks past the shortened reservation that
+/// only the unplaced reservation made private the pool holds only until it answers that
+/// reservation's `Grow`, and gives up if it answers short: the commit drops them, so a release of
+/// them can never reach the pool after it answered short.
+#[test]
+fn a_commit_before_the_pools_answer_drops_what_only_the_unplaced_reservation_reserved() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let a = add(&mut m, 0, vec![1]);
+    admit_request(&mut m, a);
+
+    // The first step reserves positions 0 .. 4 and position 4 (cells 0, 1 and 2) and is placed.
+    // The second reserves 4 .. 8 and position 8 from watermark 5: cells 3 and 4 are its own, and
+    // the pool has not answered it.
+    let first = pick(&mut m, a, 4);
+    place(&mut m, a, first);
+    pick(&mut m, a, 4);
+    assert_eq!(cell(&m, a, 0, 4), Cell::Own);
+
+    // The first lands at position 1, past the one-token record: the reservation now ends at
+    // position 5 and its drafter's 6, so cells 3 and 4 are emptied. Only the unplaced second
+    // reservation made them private: they are dropped, and nothing is released.
+    forward(&mut m, a, vec![9]);
+    let landed = commit(&mut m, a, Vec::new());
+    assert_eq!(landed.committed_pos, 1);
+    assert_eq!(landed.released, Vec::<(usize, usize)>::new());
+    assert_eq!(landed.dropped, [(0, 3), (0, 4)]);
+    assert_eq!(cell(&m, a, 0, 3), Cell::Empty);
+    assert_eq!(cell(&m, a, 0, 4), Cell::Empty);
+
+    // The pool then answers short: the second step's other cells, which the first step's
+    // placement holds, are released; nothing is dropped twice.
+    let out = take(&mut m, Input::Short { request: a });
+    assert_eq!(
+        out,
+        vec![Output::Withdrawn {
+            request: a,
+            steps: 1,
+            released: vec![(0, 1), (0, 2)],
+            dropped: Vec::new(),
+        }]
+    );
+}
+
+/// A request discarded while the pool has not answered its newest reservation releases only the
+/// blocks the pool holds whatever it answers; the blocks only the unplaced reservation made
+/// private it drops, so a release of them can never reach the pool after it answered short.
+#[test]
+fn a_discard_before_the_pools_answer_drops_what_only_the_unplaced_reservation_reserved() {
+    let mut m = Contexts::new(2, 16, 4, 2, vec![mtp()], 1);
+    let a = add(&mut m, 0, vec![1]);
+    admit_request(&mut m, a);
+
+    // The first step reserves positions 0 .. 4 and position 4 (cells 0, 1 and 2) and is placed.
+    // The second reserves 4 .. 8 and position 8 from watermark 5: cells 3 and 4 are its own, and
+    // the pool has not answered it.
+    let first = pick(&mut m, a, 4);
+    place(&mut m, a, first);
+    pick(&mut m, a, 4);
+
+    let out = take(&mut m, Input::Discard { request: a });
+    match out.as_slice() {
+        [Output::Discarded { released, dropped, .. }] => {
+            let mut released = released.clone();
+            released.sort();
+            let mut dropped = dropped.clone();
+            dropped.sort();
+            assert_eq!(released, [(0, 0), (0, 1), (0, 2)]);
+            assert_eq!(dropped, [(0, 3), (0, 4)]);
+        },
+        other => panic!("expected Discarded, got {other:?}"),
+    }
+}
+
 /// A request ends whatever it has in flight: a waiting one and a running one with no step in
 /// flight are discarded too, holding nothing afterwards, and their slots are then reusable. A
 /// request that ended is not discarded again.
@@ -810,11 +887,15 @@ fn forget_then_add_request_reuses_the_slot() {
     assert_eq!((a, b), (0, 1));
     assert!(refused(&take(&mut m, Input::Forget { request: a })));
 
-    // The request ends with a step in flight: every cell it held is released.
+    // The request ends with a step in flight the pool has not placed: the cell only that step
+    // reserved is dropped, never released.
     admit_request(&mut m, a);
     pick(&mut m, a, 2);
     match take(&mut m, Input::Discard { request: a }).as_slice() {
-        [Output::Discarded { released, .. }] => assert_eq!(released, &[(0, 0)]),
+        [Output::Discarded { released, dropped, .. }] => {
+            assert_eq!(released, &[]);
+            assert_eq!(dropped, &[(0, 0)]);
+        },
         other => panic!("expected Discarded, got {other:?}"),
     }
     assert_eq!(m.requests()[a].state, RequestState::Done);

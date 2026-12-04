@@ -78,6 +78,7 @@ ALL_CONFIGS: tuple[str, ...] = (
     "MC_Handoff",
     "MC_Groups",
     "MC_Mtp",
+    "MC_MtpLong",
     "MC_Tenants",
     "MC_Tier",
     "MC_Disagg",
@@ -141,6 +142,11 @@ CONFIG_DECLS: dict[str, dict[str, Any]] = {
         "contexts": [("mtp", {**_KV, "ahead": 1, "after": 1})],
         "prompts": {"r1": "aba", "r2": "abb"},
         "homes": {"r1": "g1", "r2": "g1"},
+    },
+    "MC_MtpLong": {
+        "contexts": [("mtp", {**_KV, "ahead": 1, "after": 1})],
+        "prompts": {"r1": "aba"},
+        "homes": {"r1": "g1"},
     },
     "MC_Tenants": {
         "contexts": [("kv", _KV), ("gdn", _GDN)],

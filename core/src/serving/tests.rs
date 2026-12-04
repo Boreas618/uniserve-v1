@@ -492,6 +492,127 @@ fn a_withdrawn_answer_releases_an_unplaced_reservation_only_once_the_pool_answer
     }
 }
 
+/// A step lands while the pool has not answered the reservation of the request's next step, and
+/// keeps fewer positions than that reservation assumed: the commit shortens the reservation past
+/// a block only the unplaced reservation made private. The pool holds that block from the moment
+/// it takes the reservation's `Grow` until it answers, and gives it up if it answers short, so
+/// nothing releases it before the answer. Answered placed, it is released then; answered short,
+/// it is never released, while the blocks the pool holds whatever it answers are.
+#[test]
+fn a_commit_before_the_pools_answer_releases_what_only_that_reservation_reserved_once_placed() {
+    for answered_placed in [true, false] {
+        let mut s = serving(2);
+        let out = arrive(&mut s, 1, &[1, 2, 3], 16);
+        let _ = answer_next(&mut s, out, 3);
+        let out = decide(&mut s, &[(1, 3)]);
+        let mut out = place(&mut s, out);
+        let prompt = launches(&mut out).pop_front().expect("the prompt's step");
+        // The model is asked again with the prompt's step in flight, and states four positions:
+        // the prompt's token and three drafts.
+        let _ = answer_next(&mut s, out, 4);
+        // The prompt's step lands, and the model is asked the step after the drafted one.
+        let asked = finish(&mut s, prompt, &[&[10]]);
+
+        // The drafted step reserves positions 3 .. 7 (blocks 0 and 1) and launches.
+        let out = decide(&mut s, &[(1, 4)]);
+        let mut out = place(&mut s, out);
+        let drafted = launches(&mut out).pop_front().expect("the drafted step");
+        assert!(out.is_empty());
+
+        // The next step reserves positions 7 .. 11: block 2 only this reservation made private.
+        // The pool has not answered its `Grow`.
+        let _ = answer_next(&mut s, asked, 4);
+        let out = decide(&mut s, &[(1, 4)]);
+        let grow = out
+            .into_iter()
+            .find_map(|output| match output {
+                Output::Grow(grow) => Some(grow),
+                _ => None,
+            })
+            .expect("the next step's reservation");
+
+        // The drafted step lands keeping one position, before the pool's answer is read: the
+        // reservation now ends at position 8, and block 2 is not released.
+        let out = finish(&mut s, drafted, &[&[11]]);
+        assert_eq!(released_of(&out, 1), Vec::<(usize, usize)>::new());
+        assert_eq!(
+            s.contexts.requests()[0].tab[0][2],
+            crate::contexts::Cell::Empty
+        );
+
+        let refused = s.refused;
+        s.take(if answered_placed {
+            grow.placed()
+        } else {
+            grow.short()
+        });
+        let out = settled(&mut s);
+        assert_eq!(s.refused, refused, "the pool's answer is taken");
+        // Placed, the pool holds block 2 and it is released. Short, the pool gave it up: the
+        // short step's block 1, which the drafted step's placement holds, is released instead.
+        let expected = if answered_placed {
+            vec![(0, 2)]
+        } else {
+            vec![(0, 1)]
+        };
+        assert_eq!(released_of(&out, 1), expected, "placed: {answered_placed}");
+        assert_eq!(
+            contains(&out, |o| matches!(o, Output::Launch(_))),
+            answered_placed
+        );
+    }
+}
+
+/// A request ends while the pool has not answered the reservation of its next step: the block
+/// only that reservation made private the pool holds only until it answers, and gives up if it
+/// answers short. The end never releases it, whatever the pool answers: the pool frees it with
+/// the owner's table when the request is forgotten. The blocks the launched step's placement
+/// holds are released once that step's batch ended.
+#[test]
+fn an_end_before_the_pools_answer_never_releases_what_only_that_reservation_reserved() {
+    for answered_placed in [true, false] {
+        let mut s = serving(2);
+        let out = arrive(&mut s, 1, &[1, 2, 3], 16);
+        let _ = answer_next(&mut s, out, 3);
+        let out = decide(&mut s, &[(1, 3)]);
+        let mut out = place(&mut s, out);
+        let prompt = launches(&mut out).pop_front().expect("the prompt's step");
+        let _ = answer_next(&mut s, out, 4);
+        let asked = finish(&mut s, prompt, &[&[10]]);
+
+        // The drafted step reserves positions 3 .. 7 (blocks 0 and 1) and launches.
+        let out = decide(&mut s, &[(1, 4)]);
+        let mut out = place(&mut s, out);
+        let drafted = launches(&mut out).pop_front().expect("the drafted step");
+
+        // The next step reserves positions 7 .. 11: block 2 only this reservation made private.
+        // The pool has not answered its `Grow` when the request is cancelled.
+        let _ = answer_next(&mut s, asked, 4);
+        let out = decide(&mut s, &[(1, 4)]);
+        let grow = out
+            .into_iter()
+            .find_map(|output| match output {
+                Output::Grow(grow) => Some(grow),
+                _ => None,
+            })
+            .expect("the next step's reservation");
+
+        s.take(Input::Cancelled { request: 1 });
+        let mut released = released_of(&settled(&mut s), 1);
+        s.take(if answered_placed {
+            grow.placed()
+        } else {
+            grow.short()
+        });
+        released.extend(released_of(&settled(&mut s), 1));
+        // The drafted step's batch ends: the request is forgotten and what it held is released.
+        released.extend(released_of(&finish(&mut s, drafted, &[&[11]]), 1));
+        released.sort();
+
+        assert_eq!(released, vec![(0, 0), (0, 1)], "placed: {answered_placed}");
+    }
+}
+
 /// A preempted request whose withdrawn reservation the pool has not answered is not resumed: the
 /// answer may still change what the pool holds at the positions an admission maps. Once it
 /// arrives the request resumes.
@@ -1466,9 +1587,10 @@ fn a_deferred_row_launches_the_rest_and_rejoins_the_next_decision_once_placed() 
 }
 
 /// A row set aside whose request ends, or that a withdrawal takes back, while the pool has not
-/// answered it launches nothing, and its reserved positions are released by the time the pool's
-/// late placement arrives (at once, or with that answer, as the withdrawal of a reservation the
-/// pool has not answered does): nothing of it is held.
+/// answered it launches nothing. Withdrawn, its reserved positions are released with the pool's
+/// late placement, as the withdrawal of a reservation the pool has not answered does. Ended, they
+/// are never released, since the pool gives them up if it answers short: the request is
+/// forgotten, and the pool frees them with the owner's table. Nothing of it is held.
 #[test]
 fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held() {
     for withdraw in [false, true] {
@@ -1493,12 +1615,18 @@ fn an_aside_row_ended_or_withdrawn_before_its_late_placement_leaves_nothing_held
         s.take(second.placed());
         out.extend(settled(&mut s));
         assert!(!contains(&out, |o| matches!(o, Output::Launch(_))));
-        assert!(
+        assert_eq!(
             contains(
                 &out,
                 |o| matches!(o, Output::Release(r) if r.request() == 2)
             ),
-            "request 2's reserved positions are released ({withdraw})"
+            withdraw,
+            "request 2's reserved positions are released only when withdrawn ({withdraw})"
+        );
+        assert_eq!(
+            contains(&out, |o| matches!(o, Output::Forget(f) if f.request() == 2)),
+            !withdraw,
+            "an ended request 2 is forgotten ({withdraw})"
         );
         let slot = s.slot(2);
         assert!(

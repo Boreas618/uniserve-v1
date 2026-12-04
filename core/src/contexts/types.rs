@@ -410,8 +410,16 @@ pub enum Output {
         /// window passes it; a duplicate snapshot's cell names the group's block, whose content
         /// it holds.
         published: Vec<(usize, usize, BlockKey)>,
-        /// Cells the request no longer holds (`(context, index)`).
+        /// Cells the request no longer holds (`(context, index)`) whose pages the buffer pool
+        /// holds for the request whatever it answers, which it releases.
         released: Vec<(usize, usize)>,
+        /// Cells the request no longer holds that only a reservation the pool has not placed
+        /// reserved (at or past `unplaced_mark`, the lowest watermark of the unplaced steps). The
+        /// pool holds their blocks from the moment it takes the reservation's `Grow` until it
+        /// answers, and gives them up if it answers short: they are released only once that
+        /// answer states the reservation placed, and forgotten if it states it short (empty
+        /// when every step is placed).
+        dropped: Vec<(usize, usize)>,
     },
     /// Steps of `request` withdrawn (`Withdraw` or `Short`). `released` names the cells whose
     /// pages the buffer pool holds for the request whatever it answers, which it releases.
@@ -426,8 +434,12 @@ pub enum Output {
         released: Vec<(usize, usize)>,
         dropped: Vec<(usize, usize)>,
     },
-    /// Waiting or running request `request` ended and released every cell.
-    Discarded { request: usize, released: Vec<(usize, usize)> },
+    /// Waiting or running request `request` ended and gave up every cell: `released` names those
+    /// whose pages the buffer pool holds for the request whatever it answers, which it releases;
+    /// `dropped` those only a reservation the pool has not placed made private (at or past
+    /// `unplaced_mark`), which the pool gives up if it answers short and otherwise frees with the
+    /// owner's table when the request is forgotten, so they are never released.
+    Discarded { request: usize, released: Vec<(usize, usize)>, dropped: Vec<(usize, usize)> },
     /// Request `request` was preempted and released every cell.
     Preempted { request: usize, released: Vec<(usize, usize)> },
     /// Request `request` kept its partial last block of each appended context as a tail
@@ -1005,12 +1017,14 @@ impl Clone for Output {
                 done,
                 published,
                 released,
+                dropped,
             } => Self::Committed {
                 request: *request,
                 committed_pos: *committed_pos,
                 done: *done,
                 published: published.clone(),
                 released: released.clone(),
+                dropped: dropped.clone(),
             },
             Self::Withdrawn {
                 request,
@@ -1023,9 +1037,14 @@ impl Clone for Output {
                 released: released.clone(),
                 dropped: dropped.clone(),
             },
-            Self::Discarded { request, released } => Self::Discarded {
+            Self::Discarded {
+                request,
+                released,
+                dropped,
+            } => Self::Discarded {
                 request: *request,
                 released: released.clone(),
+                dropped: dropped.clone(),
             },
             Self::Preempted { request, released } => Self::Preempted {
                 request: *request,

@@ -100,7 +100,10 @@ impl Serving {
             assert(!self.scheduler.spec_requests_map().dom().contains(id));
         }
 
+        // The pending answer forgets the request's reservation below: the ended request holds
+        // none, whatever the pool answers it.
         let reserved = e.reserved;
+        e.reserved = false;
         e.ended = Some(cause);
         e.question = None;
         let idle = e.rows == 0 && e.handoff.is_none();

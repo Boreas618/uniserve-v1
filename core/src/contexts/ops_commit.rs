@@ -7,9 +7,16 @@
 //! reservation. A private block the kept positions newly fill is published under its key; one
 //! whose key the group's catalogue holds already (a duplicate) is handed the pool under that key
 //! all the same and stays the request's own. A block the window passed is dropped, a private
-//! block past what the steps still in flight reserve is released, and each listed overwritten
+//! block past what the steps still in flight reserve is emptied, and each listed overwritten
 //! context takes a snapshot at the block boundary the step crossed, releasing the snapshot it
 //! held before: a request holds at most one snapshot of each overwritten context.
+//!
+//! Of the cells emptied, those whose pages the pool holds whatever it answers are `released`. A
+//! block at or past the lowest watermark of the steps the pool has not placed (`unplaced_mark`)
+//! only such a reservation made private: the pool holds it from the moment it takes the
+//! reservation's `Grow` until it answers, and gives it up if it answers short. A commit can land
+//! before the caller read that answer, so it lists such a block `dropped`, for the caller to
+//! release once the answer states the reservation placed and to forget if it states it short.
 //!
 //! A duplicate costs pages: from the commit until the request ends or its window passes it, the
 //! request's own copy is held beside the group's block of the same key (at most the request's
@@ -28,6 +35,7 @@ use crate::key::Key;
 use super::keys;
 #[cfg(verus_keep_ghost)]
 use super::keys::*;
+use super::ops_reserve::{split_emptied, unplaced_marks};
 use super::safety::{dec_held_cell, inc_held_cell};
 #[cfg(verus_keep_ghost)]
 use super::safety::{
@@ -575,7 +583,11 @@ impl Contexts {
                 return;
             },
         };
-        self.land(request, boundary, &mask, Ghost(snapshots@));
+        // Each context's mark (`unplaced_mark`), read off the steps before the landing one leaves
+        // them: the blocks the commit empties at or past it only an unplaced reservation made
+        // private.
+        let marks = unplaced_marks(&self.reqs[request], &self.decls, Ghost(*self), Ghost(request as int));
+        self.land(request, boundary, &mask, &marks, Ghost(snapshots@));
     }
 
     /// The overwritten contexts that take a snapshot at `boundary`, one flag per context: those
@@ -669,13 +681,21 @@ impl Contexts {
     }
 
     /// Lands the oldest step of running request `r` (`Contexts.tla` `Commit(r)`): the step
-    /// crossed `boundary` (`commit_boundary`) and `mask` flags the contexts that take a
-    /// snapshot there.
+    /// crossed `boundary` (`commit_boundary`), `mask` flags the contexts that take a snapshot
+    /// there, and `marks` holds each context's `unplaced_mark`.
     #[verifier::spinoff_prover]
     #[verifier::rlimit(80)]
-    fn land(&mut self, r: usize, boundary: usize, mask: &Vec<bool>, snaps: Ghost<Seq<usize>>)
+    fn land(
+        &mut self,
+        r: usize,
+        boundary: usize,
+        mask: &Vec<bool>,
+        marks: &Vec<usize>,
+        snaps: Ghost<Seq<usize>>,
+    )
         requires
             old(self).wf(),
+            unplaced_marked(*old(self), old(self).reqs@[r as int], marks@),
             commit_landing(*old(self), r as int),
             old(self).reqs@[r as int].no_write ==> snaps@.len() == 0,
             boundary as int == commit_boundary(*old(self), old(self).reqs@[r as int]),
@@ -1133,19 +1153,29 @@ impl Contexts {
             }
         }
 
+        // The cells emptied split at each context's mark: the pool holds those starting below
+        // it whatever it answers, and the others only until it answers the unplaced reservation
+        // that made them private.
+        let ghost emptied = released@;
+        let (released, dropped) = split_emptied(released, marks, &self.decls, b, Ghost(pre), Ghost(p));
+        proof {
+            assert(unplaced_split(pre, p, emptied, released@, dropped@));
+        }
+
         let ghost before_emit = *self;
         // The record holds the token after the positions that stood.
         self.ever = Ghost(add_prefixes(pre.ever@, r2, (kept + 1) as nat));
         // Every block and snapshot the commit took goes to the pool under its key.
         self.pubs = Ghost(commit_pubs(pre, p, snaps@));
         // The pool carries the output in its order: it commits `published`, then releases
-        // `released`.
+        // `released`; `dropped` waits for the pool's answer to the unplaced reservation.
         self.outputs.push_back(Output::Committed {
             request: r,
             committed_pos: kept,
             done,
             published,
             released,
+            dropped,
         });
 
         proof {

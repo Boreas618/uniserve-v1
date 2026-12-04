@@ -1218,6 +1218,16 @@ pub(crate) struct Entry {
     /// A reservation of the request withdrawn before the pool answered its [`Grow`], until that
     /// answer arrives.
     pub(crate) unanswered: Option<Unanswered>,
+    /// The `(context, index)` cells a commit emptied that only the request's reservation of the
+    /// pending answer made private, whose [`Grow`] the pool had not answered when the commit
+    /// landed. The pool holds their blocks from the moment it takes that `Grow` until it answers,
+    /// and gives them up if it answers short: they are released once the answer states the
+    /// reservation placed, forgotten if it states it short, and handed to [`Unanswered`] if the
+    /// reservation is withdrawn first. Non-empty only while the request's newest step is that
+    /// unplaced reservation (`reserved`), so no step of the request reserves a cell of them
+    /// before the answer and the release that follows a placed answer frees no cell a step
+    /// holds. An ended request's are forgotten with it: its owner's detachment frees them.
+    pub(crate) held: Vec<(usize, usize)>,
     /// A lending drain's deadline passed while the request ran: the model is asked nothing more
     /// about it and the scheduler holds no positions for it, so it lends ([`Lend::drains`]) once
     /// its steps in flight landed.
