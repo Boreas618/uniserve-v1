@@ -6,6 +6,7 @@ closeness rule, shared by every text case instead of a copy per file.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import threading
 from collections.abc import Sequence
@@ -195,6 +196,140 @@ def assert_close_to_any(
         f"{context}: the response diverges from every reference at token "
         f"{position}: {token!r}, ranking {sorted(top)}, against "
         f"{[(other, sorted(other_top)) for other, other_top in candidates]}"
+    )
+
+
+#: A position's sampled token with its most likely candidates.
+Ranked = list[tuple[str, set[str]]]
+
+
+@dataclasses.dataclass(frozen=True)
+class Response:
+    """A greedy response: its tokens with their most likely candidates, and
+    the token identifiers of its prompt and of its tokens, which the score of
+    the position where it stopped extends.
+    """  # noqa: D205
+
+    ranked: Ranked
+    prompt_ids: list[int]
+    ids: list[int]
+
+
+def respond(
+    base_url: str, model: str, prompt: str, max_tokens: int, top_logprobs: int
+) -> Response:
+    """A prompt's greedy response with its tokens' most likely candidates.
+
+    The candidates rank the model's whole distribution: a top-k or nucleus
+    cutoff from the checkpoint's generation defaults would leave fewer than
+    `top_logprobs` tokens with a finite score.
+    """
+    response = complete(
+        base_url,
+        body(
+            model,
+            prompt,
+            max_tokens,
+            **GREEDY,
+            **NO_THINKING,
+            logprobs=True,
+            top_logprobs=top_logprobs,
+            return_token_ids=True,
+        ),
+    )
+    ranked = ranked_tokens(response)
+    ids = response["choices"][0]["token_ids"]
+    assert len(ids) == len(ranked), (
+        f"{len(ids)} token identifiers for {len(ranked)} listed tokens"
+    )
+    return Response(ranked, response["prompt_token_ids"], ids)
+
+
+def stopped(expected: Response, actual: Response) -> Response | None:
+    """The response of the two that stopped where the other went on, both
+    alike up to there, or `None` when they differ earlier or are as long.
+
+    The listed tokens of a response end before its stop token, so the
+    near-tie rule cannot judge that position from the responses alone.
+    """  # noqa: D205
+    wanted = [token for token, _ in expected.ranked]
+    tokens = [token for token, _ in actual.ranked]
+    if (
+        len(wanted) == len(tokens)
+        or wanted[: len(tokens)] != tokens[: len(wanted)]
+    ):
+        return None
+    return expected if len(wanted) < len(tokens) else actual
+
+
+#: The ranked tokens of the position where a response stopped: its choice
+#: there (the stop token) as text and as a token identifier, and its most
+#: likely candidates.
+Score = tuple[str, int, set[str]]
+
+
+def score(
+    base_url: str, model: str, response: Response, top_logprobs: int
+) -> Score:
+    """The ranked tokens of the position where `response` stopped, scored by
+    the server that gave it: its prompt and its tokens as a prompt of token
+    identifiers, one greedy token with `top_logprobs` candidates, the stop
+    token kept as a token (``ignore_eos``) so the position is listed, and the
+    chosen token's identifier.
+    """  # noqa: D205
+    reply = httpx.post(
+        f"{base_url}/v1/completions",
+        json={
+            "model": model,
+            "prompt": response.prompt_ids + response.ids,
+            "max_tokens": 1,
+            "logprobs": top_logprobs,
+            "ignore_eos": True,
+            "return_token_ids": True,
+            **GREEDY,
+        },
+        timeout=COMPLETION_S,
+    )
+    reply.raise_for_status()
+    choice = reply.json()["choices"][0]
+    logprobs = choice["logprobs"]
+    return (
+        logprobs["tokens"][0],
+        choice["token_ids"][0],
+        set(logprobs["top_logprobs"][0]),
+    )
+
+
+def compare(
+    expected: Response,
+    actual: Response,
+    context: str,
+    stop: Score | None = None,
+) -> None:
+    """Holds `actual` to `expected` by vLLM's near-tie rule. Where one of them
+    stopped and the other went on, both alike up to there, the rule judges
+    that position with `stop`, the stopped response's ranked tokens there:
+    the stopped response's choice is the other's token there when both are
+    the same token identifier (servers render a special token's text
+    differently: one lists the stop token as ``''``, the other by its name);
+    otherwise the stop token is among the other's candidates and the other's
+    token is among the stopped one's.
+    """  # noqa: D205
+    assert_logprobs_close(expected.ranked, actual.ranked, context)
+    stop_side = stopped(expected, actual)
+    if stop_side is None:
+        return
+    went_on = actual if stop_side is expected else expected
+    position = len(stop_side.ranked)
+    assert stop is not None, f"{context}: no score of the stop at {position}"
+    choice, choice_id, top = stop
+    token, candidates = went_on.ranked[position]
+    if choice_id == went_on.ids[position]:
+        return
+    assert choice in candidates and token in top, (
+        f"{context}: one response stops at token {position} ({choice!r}, "
+        f"ranking {sorted(top)}) where the other goes on with {token!r}, "
+        f"ranking {sorted(candidates)}"
     )
 
 

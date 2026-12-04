@@ -88,3 +88,55 @@ def test_path_dependencies_resolves_hlse_and_workspace_packages() -> None:
         "qwen3": {"path": str(repo / "packages" / "models" / "qwen3")},
         "openai": {"path": str(repo / "packages" / "protocols" / "openai")},
     }
+
+
+# A response that stops where the other goes on (:func:`hlse_testing.chat.
+# compare`): the stopped response's choice there comes from the score of that
+# position, by text and by token identifier.
+
+#: The stop token's identifier in both responses below.
+STOP = 248046
+
+
+def stopping(*steps: tuple[str, str]) -> chat.Response:
+    """A response of `steps` (as :func:`response`) that stopped after them,
+    its token identifiers counting up from 10.
+    """  # noqa: D205
+    ranked = response(*steps)
+    return chat.Response(ranked, [1, 2], list(range(10, 10 + len(ranked))))
+
+
+def going_on(last: tuple[str, str], last_id: int) -> chat.Response:
+    """The response of :func:`stopping`'s steps that goes on with `last`,
+    whose token identifier is `last_id`.
+    """  # noqa: D205
+    ranked = response(("A", "b"), ("B", "c"), last)
+    return chat.Response(ranked, [1, 2], [10, 11, last_id])
+
+
+def test_the_same_stop_token_rendered_differently_is_the_same_token() -> None:
+    # One server lists its stop token with the text '' (a special token's
+    # text skipped), the other names it '<|im_end|>': the same identifier.
+    stop = stopping(("A", "b"), ("B", "c"))
+    other = going_on(("", "x y"), STOP)
+
+    chat.compare(other, stop, "case", ("<|im_end|>", STOP, {"<|im_end|>", "z"}))
+
+
+def test_a_different_token_at_the_stop_ranked_neither_way_fails() -> None:
+    stop = stopping(("A", "b"), ("B", "c"))
+    other = going_on(("x", "y"), 7)
+
+    with pytest.raises(AssertionError, match="stops at token 2"):
+        chat.compare(
+            other, stop, "case", ("<|im_end|>", STOP, {"<|im_end|>", "z"})
+        )
+
+
+def test_a_different_token_at_the_stop_ranked_both_ways_holds() -> None:
+    # The near-tie rule at the stop: the stop token among the other's
+    # candidates, and the other's token among the stopped one's.
+    stop = stopping(("A", "b"), ("B", "c"))
+    other = going_on(("x", "<|im_end|>"), 7)
+
+    chat.compare(other, stop, "case", ("<|im_end|>", STOP, {"<|im_end|>", "x"}))
