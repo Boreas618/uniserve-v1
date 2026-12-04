@@ -21,7 +21,7 @@
 //! | `Advance` of any group | [`arena::Input::Advance`] to every ledger: a shared page's readers may be of another session |
 //! | the end of an input that gives up pages (a request, a tick, a task's end, a borrow's end, a roll-back, a session's end) | [`arena::Input::Advance`] of the pool's first group's word again, or with no group open of each ledger's own first word ([`BufferPool::return_due`]): the pages given up under stamps already reached return to the allocator before the next input |
 //! | `Instance` | [`arena::Input::Instance`] to the ledger the queue pair holds the lease of |
-//! | `Resize` | [`arena::Input::Resize`], with the arena region's units, from the lessee alone |
+//! | `Resize` | [`arena::Input::Resize`], with the arena region's units, from the lessee alone; a shrink after the [`arena::Input::Release`] of each cached block past its new end that only the cache holds ([`BufferPool::evict_past`]) |
 //!
 //! # One ledger per arena, leased to one queue pair
 //!
@@ -64,6 +64,7 @@ use crate::collections::{
     lemma_seq_sum_concat, lemma_seq_sum_push, lemma_seq_sum_remove, lemma_seq_sum_swap_remove,
     lemma_seq_sum_update, seq_sum,
 };
+use crate::key::Key;
 use crate::storage::{Completion, Context, GroupId, Location, OwnerId, Page, RequestId, Stamps};
 
 use crate::machine::Machine;
@@ -2475,11 +2476,99 @@ impl BufferPool {
         Ok(Some(Completion::Done))
     }
 
+    /// Whether paged block `id` has a page in arena `arena` that reaches past the arena's first
+    /// `bytes` bytes.
+    fn reaches_past(&self, id: BlockId, arena: u32, bytes: u64) -> bool {
+        if id >= self.blocks.len() {
+            return false;
+        }
+        let paged = match &self.blocks[id] {
+            Some(block) => match &block.paged {
+                Some(paged) => paged,
+                None => return false,
+            },
+            None => return false,
+        };
+        let mut i: usize = 0;
+        while i < paged.pages.len()
+            decreases paged.pages@.len() - i,
+        {
+            match paged.pages[i] {
+                Location::Page(page) => {
+                    // `offset + bytes > end`, stated without the sum's overflow.
+                    if page.arena == arena && (page.offset >= bytes || page.bytes > bytes - page.offset) {
+                        return true;
+                    }
+                },
+                Location::Tier(_) => {},
+            }
+            i = i + 1;
+        }
+        false
+    }
+
+    /// Evicts the copies the cache holds in arena region `region` with a page past the arena's
+    /// first `bytes` bytes, when nothing but the cache holds them ([`Self::evict_in`]), as a
+    /// shrink of the arena to `bytes` does first.
+    ///
+    /// The queue pair that resizes the arena holds its lease: its ranks map the arena's units up to
+    /// the bytes it asks for, and no further. A cached block past them lies in units another
+    /// session placed it in (a target of the same layout that grew the region into segments of its
+    /// own, gone at a rollback), or in the tail this engine gives back; no request of this engine
+    /// can read it, a pin of its key would name pages its ranks never mapped, and while it stays
+    /// the arena cannot shrink. A copy something else holds (a pin, a deferred release, a copy or a
+    /// task) stays until its holder lets go, and the shrink waits for it.
+    fn evict_past(&mut self, region: u8, bytes: u64)
+        requires
+            old(self).inv(),
+        ensures
+            final(self).inv(),
+            held_eq(final(self).ghost_held@, old(self).ghost_held@),
+            final(self).ghost_priv@ == old(self).ghost_priv@,
+            final(self).ghost_commit@ == old(self).ghost_commit@,
+            keeps_outputs(*old(self), *final(self)),
+            final(self).now == old(self).now,
+            final(self).regions@.len() == old(self).regions@.len(),
+    {
+        let mut past: Vec<Key> = Vec::new();
+        let mut i: usize = 0;
+        while i < self.cache.len()
+            invariant
+                self.inv(),
+                0 <= i <= self.cache.keys_spec().len(),
+            decreases self.cache.keys_spec().len() - i,
+        {
+            if let Some(id) = self.entry_copy_in_at(i, region) {
+                if self.reaches_past(id, region as u32, bytes) {
+                    past.push(*self.cache.key_at(i));
+                }
+            }
+            i = i + 1;
+        }
+        let mut k: usize = 0;
+        while k < past.len()
+            invariant
+                self.inv(),
+                held_eq(self.ghost_held@, old(self).ghost_held@),
+                self.ghost_priv@ == old(self).ghost_priv@,
+                self.ghost_commit@ == old(self).ghost_commit@,
+                keeps_outputs(*old(self), *self),
+                self.now == old(self).now,
+                self.regions@.len() == old(self).regions@.len(),
+                0 <= k <= past@.len(),
+            decreases past@.len() - k,
+        {
+            let _ = self.evict_in(&past[k], region);
+            k = k + 1;
+        }
+    }
+
     /// `Resize`: the quota of arena region `arena` changed to `bytes`, of its part bytes a unit.
     /// It grows as far as its memory space's quota holds; an arena of a ledger shrinks only once
-    /// no page reaches past the new end, any other region gives up its free units past it. The
-    /// response states the bytes it takes now. Only the queue pair whose ledger holds an arena
-    /// resizes it.
+    /// no page reaches past the new end, any other region gives up its free units past it. A
+    /// shrink of an arena first evicts the cached blocks past the new end that nothing but the
+    /// cache holds ([`Self::evict_past`]). The response states the bytes it takes now. Only the
+    /// queue pair whose ledger holds an arena resizes it.
     pub(crate) fn resize(&mut self, queue: QueueId, arena: u32, bytes: u64) -> (res: Taken)
         requires
             old(self).inv(),
@@ -2519,6 +2608,9 @@ impl BufferPool {
                 self.apply(effects);
             }
         } else if wanted < now {
+            if owner.is_some() {
+                self.evict_past(region, bytes);
+            }
             let end = self.regions[region as usize].tail_of(wanted);
             match owner {
                 Some(_) => {

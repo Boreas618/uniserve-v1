@@ -807,6 +807,58 @@ fn a_commit_onto_a_block_another_session_evicted_keeps_the_request_s_own_copy() 
     assert_eq!(serving.tokens(again)[..4], generated[..]);
 }
 
+/// After a rollback, a request whose prompt the target computed reads none of the target's
+/// cached blocks past the serving epoch's own units: those units lie in the target's segments,
+/// which the serving epoch's ranks never mapped. The serving epoch computed a prompt of its own
+/// whose blocks fill its low units, and drained; the target beside it, grown into units 16 to 63,
+/// computed another prompt, whose blocks follow them past unit 16. After the rollback, a request
+/// of the target's prompt is pinned only pages within the epoch's 16 units, computes the rest,
+/// and runs to its end.
+#[test]
+fn a_request_of_the_target_s_prompt_reads_no_block_past_the_rolled_back_epoch_s_units() {
+    let mut serving = Deployment::tokens().kv_units(16).kv_limit(64).build();
+    serving.submit(token(1, 40, 1));
+    serving.settle(100);
+    let replied = serving.drain(Instant::now() + Duration::from_secs(60));
+    serving.run_until(50, |_| replied.try_recv().is_ok());
+
+    let mut target = serving.beside(Deployment::tokens().kv_units(64));
+    target.grant("kv-0", 1, 16, 48);
+    assert_eq!(target.resize("kv-0", 64), 64);
+    let computed = target.submit(sharing(2, 7, 40, 1));
+    target.run_until(200, |harness| harness.terminal(computed).is_some());
+    target.settle(50);
+    let before = target.responses().len();
+
+    let mut serving = target.roll_back();
+    serving.apply(Message::Resume);
+    let again = serving.submit(sharing(3, 7, 40, 4));
+    serving.run_until(400, |harness| harness.terminal(again).is_some());
+    assert!(
+        serving.finished_with(again, FinishReason::MaxTokens),
+        "{:?}",
+        serving.terminal(again)
+    );
+    assert_eq!(serving.tokens(again).len(), 4);
+
+    let own = 16 * crate::harness::KV_UNIT;
+    let pinned: Vec<storage::runtime::Page> = serving
+        .responses()
+        .into_iter()
+        .skip(before)
+        .filter_map(|response| match response {
+            (Request::Pin { .. }, Completion::Pinned { blocks, .. }) => Some(blocks),
+            _ => None,
+        })
+        .flatten()
+        .flatten()
+        .collect();
+    assert!(
+        pinned.iter().all(|page| page.offset + page.bytes <= own),
+        "a pin names a page past the epoch's units: {pinned:?}"
+    );
+}
+
 /// The pins of `owner` the buffer pool answered with fewer blocks than they named.
 fn short_pins(harness: &Harness, owner: OwnerId) -> usize {
     let pins = harness.responses().into_iter().filter(|response| {

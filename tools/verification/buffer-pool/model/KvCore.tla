@@ -1402,7 +1402,9 @@ Lose(e) ==
 (* numbering the host pool was created with, each outside its region. A    *)
 (* shrink takes no block that anything holds and no slot row an owner      *)
 (* holds; a shared block without a pin leaves by `Evict` first, or on the  *)
-(* host by `EvictHost`.                                                    *)
+(* host by `EvictHost`. The Rust pool takes those `Evict` steps itself at  *)
+(* a shrink of an arena, for each cached block past the new end that only  *)
+(* the cache holds, before the shrink: each is an `Evict` of this model.   *)
 Shrink(u) ==
     /\ u \in free \cap Movable
     /\ free' = free \ {u}
