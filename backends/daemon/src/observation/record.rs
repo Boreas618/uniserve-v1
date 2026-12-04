@@ -264,7 +264,12 @@ impl Recorder {
         self.samples(&labels, revision, &stats.samples);
         let seconds = |us: u64| us as f64 * 1e-6;
 
+        // vLLM's queue gauges (`vllm/v1/metrics/loggers.py`, without the `vllm:` prefix) state
+        // the scheduler as its report leaves, as the `hlse_` ones do: a report leaves every
+        // period whether or not a step ran, so an idle scheduler reads none running.
         for (name, value) in [
+            ("num_requests_running", stats.num_running_reqs as f64),
+            ("num_requests_waiting", stats.num_waiting_reqs as f64),
             (
                 "hlse_scheduler_running_requests",
                 stats.num_running_reqs as f64,
@@ -1089,6 +1094,33 @@ mod tests {
             .window(span)
             .sum();
         assert_eq!(moved, None);
+    }
+
+    /// vLLM's queue gauges read the scheduler as its last report states it: a report of an idle
+    /// scheduler, which no step precedes, sets them to none running and none waiting, not to the
+    /// queue of the last step it took.
+    #[test]
+    fn an_idle_schedulers_report_sets_the_queue_gauges_to_none() {
+        let recorder = recorder();
+        let at = Scheduler {
+            replica: 0,
+            scheduler: 0,
+        };
+        let report = |running, waiting| SchedulerStats {
+            revision: 1,
+            num_running_reqs: running,
+            num_waiting_reqs: waiting,
+            ..SchedulerStats::default()
+        };
+        recorder.scheduler(at, &report(64, 3));
+        recorder.scheduler(at, &report(0, 0));
+
+        let stats = recorder.store().stats();
+        let span = Duration::from_secs(60);
+        for name in ["num_requests_running", "num_requests_waiting"] {
+            let last = stats.series(name).window(span).last();
+            assert_eq!(last, Some(0.0), "{name}");
+        }
     }
 
     #[test]
