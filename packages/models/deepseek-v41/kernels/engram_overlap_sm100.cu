@@ -265,6 +265,12 @@ __global__ void __launch_bounds__(128) engram_hash_fork_sm100(
     int64_t requests,
     int64_t tokens,
     int64_t vocabulary) {
+  // The engram's vocabulary map and hash tables: model parameters, which no kernel of a step
+  // writes, read through the read-only path.
+  EVOSERVE_PDL_CONSTANT(map_ptr);
+  EVOSERVE_PDL_CONSTANT(multipliers_ptr);
+  EVOSERVE_PDL_CONSTANT(primes_ptr);
+  EVOSERVE_PDL_CONSTANT(starts_ptr);
   // Dependency wait: the step's ids, positions, offsets and history are read only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
   dsv41_engram_hash<EVOSERVE_LAYERS, EVOSERVE_NGRAM, EVOSERVE_HEADS,
