@@ -420,6 +420,12 @@ pub struct WeightKey {
     pub files: Vec<FileIdentity>,
     /// The element type of the retained bytes.
     pub dtype: DType,
+    /// The element type the checkpoint stores the weight's tensors in, which the load converts
+    /// to [`Self::dtype`]; the key's own element type for a weight no checkpoint tensor gives as
+    /// stored (one computed from several tensors or by a module). The files and tensors determine
+    /// it, so it is no part of the key's identity: its text ([`fmt::Display`]) and hash leave it
+    /// out.
+    pub stored: DType,
     /// The layout of the retained bytes.
     pub layout: Layout,
     /// The checkpoint tensors' names, each once, in the order the weight first holds them.
@@ -466,10 +472,32 @@ impl WeightKey {
         format!("{regions}{:?}", self.shape.dims())
     }
 
+    /// Whether the weight holds a checkpoint's BF16 values widened to F32, each tensor read as
+    /// stored: every BF16 value is an F32 value, so it holds the numbers a BF16 copy of the same
+    /// tensors holds, each in the upper half of its element.
+    pub fn widened(&self) -> bool {
+        self.provenance.is_none()
+            && self.files.len() == self.tensors.len()
+            && (self.stored, self.dtype) == (DType::BF16, DType::F32)
+    }
+
+    /// The element type whose values the weight holds: BF16 for a weight that widens a
+    /// checkpoint's BF16 ([`Self::widened`]), the weight's own element type otherwise. A weight
+    /// that narrows a checkpoint's wider element type holds that type's rounding, values no copy
+    /// of the wider type holds.
+    pub fn precision(&self) -> DType {
+        if self.widened() {
+            DType::BF16
+        } else {
+            self.dtype
+        }
+    }
+
     /// The digest of what determines the values of the logical tensor `tensor` the weight holds,
-    /// in the weight's element type: for a tensor read from a checkpoint, the identity of the
-    /// file that holds it, its name and the element type; for a weight computed from several
-    /// tensors or by a module, the whole identity of the key but its layout and regions.
+    /// in the element type of its values ([`Self::precision`]): for a tensor read from a
+    /// checkpoint, the identity of the file that holds it, its name and that element type; for a
+    /// weight computed from several tensors or by a module, the whole identity of the key but
+    /// its layout and regions.
     ///
     /// Two weights whose regions of a tensor have one fingerprint hold the same values at the
     /// same logical indices, whatever layout and parallel configuration each holds them in.
@@ -481,7 +509,7 @@ impl WeightKey {
         };
         text("hlse-weight-tensor");
         text(tensor);
-        text(ops::abi::name(self.dtype));
+        text(ops::abi::name(self.precision()));
 
         let read = self.provenance.is_none() && self.files.len() == self.tensors.len();
         match self.tensors.iter().position(|name| name == tensor) {

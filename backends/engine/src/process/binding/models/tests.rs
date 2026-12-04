@@ -119,6 +119,7 @@ fn key(directory: &Path, file: &str, tensor: &str) -> WeightKey {
     WeightKey {
         files: vec![identity],
         dtype: DType::F32,
+        stored: DType::F32,
         layout: Layout::ROW_MAJOR,
         tensors: vec![tensor.to_owned()],
         shape: Shape::from((ROWS, COLUMNS)),

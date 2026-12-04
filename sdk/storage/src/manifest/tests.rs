@@ -1336,6 +1336,8 @@ fn encoded(mut field: Field, group: &str) -> Field {
             shape: field.shape.clone(),
             strides: field.strides.clone(),
             logical: field.logical.clone(),
+            dtype: field.dtype.clone(),
+            element: field.element,
             parameters: serde_json::Value::Null,
         })),
     };

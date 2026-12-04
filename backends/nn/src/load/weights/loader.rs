@@ -158,6 +158,7 @@ impl<'a> WeightLoader<'a> {
         let key = WeightKey {
             files,
             dtype,
+            stored: source_dtype,
             layout,
             tensors: names.clone(),
             shape: shape.clone(),
@@ -315,6 +316,8 @@ impl<'a> WeightLoader<'a> {
         let key = WeightKey {
             files: self.identities(&names)?,
             dtype,
+            // Computed in FP32 from both tensors, so no checkpoint tensor gives it as stored.
+            stored: dtype,
             layout: Layout::ROW_MAJOR,
             // The logical name first: the double underscore marks a computed weight, so the key
             // is a region neither source names on its own.
@@ -654,6 +657,7 @@ fn computed_key(name: &str, dtype: DType, shape: &Shape) -> WeightKey {
     WeightKey {
         files: Vec::new(),
         dtype,
+        stored: dtype,
         layout: Layout::ROW_MAJOR,
         tensors: vec![name.to_owned()],
         shape: shape.clone(),
@@ -1221,6 +1225,7 @@ mod tests {
         let key = WeightKey {
             files: vec![file.clone(), file.clone()],
             dtype: DType::BF16,
+            stored: DType::BF16,
             layout: Layout::new(Rows::Shuffled { gated: true }, Tiles::BlockMajorK),
             tensors: vec!["up".to_owned(), "gate".to_owned()],
             shape: Shape::from((2, 64, 64)),

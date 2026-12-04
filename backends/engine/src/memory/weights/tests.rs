@@ -7,6 +7,7 @@ fn key(directory: &std::path::Path, file: &str, dtype: DType, tensor: &str) -> W
     WeightKey {
         files: vec![identity(directory, file)],
         dtype,
+        stored: dtype,
         layout: Layout::ROW_MAJOR,
         tensors: vec![tensor.to_owned()],
         shape: Shape::from((4, 8)),

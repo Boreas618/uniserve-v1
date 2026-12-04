@@ -33,7 +33,7 @@ pub const NAME: &str = "weights manifest";
 
 /// The version of the manifest the worker writes and reads; a manifest of
 /// another version names no storage.
-pub const VERSION: u64 = 8;
+pub const VERSION: u64 = 9;
 
 /// One retained storage of a manifest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
