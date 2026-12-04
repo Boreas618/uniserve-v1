@@ -306,11 +306,11 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_basic.rs",
-                old="""        let released = self.release_cells(request);
+                old="""        let emptied = self.release_cells(request);
         let ghost after_release = *self;
 
         // The request ends; none of its steps commits.""",
-                new="""        let released: Vec<(usize, usize)> = Vec::new();
+                new="""        let emptied: Vec<(usize, usize)> = Vec::new();
         let ghost after_release = *self;
 
         // The request ends; none of its steps commits.""",
@@ -568,8 +568,8 @@ HAZARDS: tuple[Hazard, ...] = (
         mutations=(
             Mutation(
                 rel_path=f"{CONTEXTS}/ops_admit.rs",
-                old="                self.narrow_overwritten(r, c, depths, &mut ok);",
-                new="                let _ = depths;",
+                old="            if ok[j] && self.snapshots_reach(r, depth) {",
+                new="            if ok[j] {",
             ),
         ),
         workload="tier",
