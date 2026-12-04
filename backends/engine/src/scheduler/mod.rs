@@ -228,8 +228,19 @@ enum Owed {
     Reply(Sender<u32>, u64),
     /// A shrinking drain's give-back or final shrink ([`Scheduler::give_back`]).
     Drain,
-    /// A bound's shrink toward it ([`Scheduler::approach_bounds`]).
-    Bound,
+    /// A bound's shrink toward it ([`Scheduler::approach_bounds`]); `evicts` when cached blocks
+    /// lay past the bound as it was asked, which the shrink evicts.
+    Bound { evicts: bool },
+}
+
+/// A `List` the scheduler submitted; the pool answers them in the order submitted.
+enum Listing {
+    /// The machine's, for an arrival: its answer is the catalogue the arrival maps
+    /// ([`Scheduler::listed`]).
+    Arrival(hlse_core::serving::List),
+    /// A bound's, after a shrink that may have evicted cached blocks the machine knows: its
+    /// answer has the machine forget the blocks the pool no longer holds ([`Scheduler::listed`]).
+    Shrunk,
 }
 
 /// The scheduler state for one data-parallel rank.
@@ -343,9 +354,9 @@ pub struct Scheduler {
     /// the class and position of the tail and its key. The copy's `Finish` names that number
     /// ([`Scheduler::copied`]).
     cloning: HashMap<u64, (OwnerId, u8, u32, storage::Key)>,
-    /// The `List`s the machine asked, in the order submitted: the pool answers each with the
-    /// blocks it holds, in that order ([`Scheduler::listed`]).
-    listing: std::collections::VecDeque<hlse_core::serving::List>,
+    /// The `List`s submitted, in that order: the pool answers each with the blocks it holds, in
+    /// the same order ([`Scheduler::listed`]).
+    listing: std::collections::VecDeque<Listing>,
     /// Reservations the pool placed while the scheduler was paused, given to the machine at
     /// `Resume`: their answer launches no batch before then.
     deferred_places: Vec<Grow>,
@@ -1819,7 +1830,10 @@ impl Scheduler {
                     self.respond_to_drain();
                 }
             }
-            Some(Owed::Bound) | None => {}
+            // The shrink evicted the cached blocks past the bound that only the cache held,
+            // which the machine still knows: a `List` has it forget them.
+            Some(Owed::Bound { evicts: true }) => self.relist_shrunk(),
+            Some(Owed::Bound { evicts: false }) | None => {}
         }
         self.bound_resized(arena, bytes);
     }

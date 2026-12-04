@@ -8,12 +8,18 @@ use proto::request::RequestId;
 use storage::Key;
 use storage::runtime::{self, Completion, OwnerId};
 
-use super::super::Scheduler;
+use super::super::{Listing, Scheduler};
 use super::{Loading, StoreEnd};
 
 impl Scheduler {
-    /// The pool's listing of the blocks it holds, the answer to the oldest `List` the machine
-    /// asked: the blocks usable in that list's group, each by the identity the scheduler names
+    /// The pool's listing of the blocks it holds, the answer to the oldest `List` submitted.
+    ///
+    /// A bound's listing ([`Listing::Shrunk`]) follows a shrink that evicted the cached blocks
+    /// past the arena's new end: each group's machine forgets the blocks the listing no longer
+    /// holds there ([`Scheduler::forget_unlisted`]), and no arrival is admitted by it.
+    ///
+    /// An arrival's listing is the machine's: the blocks usable in that list's group, each by the
+    /// identity the scheduler names
     /// its key by, its context and its key's form (a snapshot of an overwritten class, a tail
     /// where it holds fewer positions than a block, else by content or by prefix as its context
     /// is declared). A refusal lists nothing; the request is admitted either way.
@@ -25,8 +31,13 @@ impl Scheduler {
     /// `Reclaim` otherwise), without an eviction, as a map's miss forgets what it found gone.
     /// A block still committing is not yet listed and is kept.
     pub(super) fn listed(&mut self, completion: Completion) -> bool {
-        let Some(list) = self.listing.pop_front() else {
-            return false;
+        let list = match self.listing.pop_front() {
+            Some(Listing::Arrival(list)) => list,
+            Some(Listing::Shrunk) => {
+                self.forget_shrunk(completion);
+                return false;
+            }
+            None => return false,
         };
         let relist = std::mem::take(&mut self.relist);
         let mut blocks = Vec::new();
@@ -85,10 +96,42 @@ impl Scheduler {
         first
     }
 
+    /// A bound's listing ([`Listing::Shrunk`]): every group forgets the blocks the listing no
+    /// longer holds there ([`Self::forget_unlisted`]). A refusal lists nothing and forgets
+    /// nothing.
+    fn forget_shrunk(&mut self, completion: Completion) {
+        let Completion::Listing { keys } = completion else {
+            return;
+        };
+        for group in 0..self.groups.len() {
+            let bit = u32::try_from(group)
+                .ok()
+                .and_then(|group| 1u64.checked_shl(group))
+                .unwrap_or(0);
+            let held: HashSet<Key> = keys
+                .iter()
+                .filter(|(.., held, _)| held & bit != 0)
+                .map(|(key, ..)| *key)
+                .collect();
+            self.forget_unlisted(group, &held);
+        }
+        self.perform();
+    }
+
+    /// Asks the pool for its catalogue once a bound's shrink took the cached blocks past the
+    /// arena's new end that only the cache held: the machine still knows them, and the answer
+    /// has it forget them ([`Listing::Shrunk`]), so no reclaim asks the pool to evict a key it
+    /// no longer holds.
+    pub(in crate::scheduler) fn relist_shrunk(&mut self) {
+        self.pair.submit(runtime::Request::List);
+        self.listing.push_back(Listing::Shrunk);
+    }
+
     /// The machine forgets each block of group `group` it knows by an identity whose key the
     /// pool's listing does not hold there (`held`) and that no commit of this scheduler still
     /// waits for: its host copy is kept when the tier holds one (`Demote`), else it is reclaimed
-    /// (`Reclaim`), without an eviction of a key the pool no longer holds.
+    /// (`Reclaim`), without an eviction of a key the pool no longer holds. Another session's
+    /// evictions during a drain and a bound's shrink leave such blocks.
     fn forget_unlisted(&mut self, group: usize, held: &std::collections::HashSet<Key>) {
         let tier: std::collections::HashSet<hlse_core::key::Key> = self
             .serving
@@ -112,7 +155,7 @@ impl Scheduler {
             tracing::info!(
                 group,
                 forgotten = gone.len(),
-                "blocks the machine knows are no longer in the pool after a drain: the machine                  forgets them"
+                "blocks the machine knows are no longer in the pool: the machine forgets them"
             );
         }
         for (block, digest) in gone {
