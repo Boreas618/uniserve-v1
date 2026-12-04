@@ -21,9 +21,15 @@
 // the forward that launches the product (`core.rs` sizes them), so they lie in the memory that
 // forward's profile sizes and no two forwards share them. The module keeps only, for each device
 // of the process, its cuBLASLt handle and its matmul plans per `(m, n, k, groups, strides,
-// workspace)`, each built by the shape's first launch, which times up to 8 cuBLASLt heuristics to
-// pick the fastest Blackwell kernel (`DeviceState`). No lock is held across device work: a plan
-// is built with none and published under its device's lock.
+// workspace)`, each built by the shape's first launch (`DeviceState`). No lock is held across
+// device work: a plan is built with none and published under its device's lock.
+//
+// A plan's algorithm is agreed, not drawn: the module's selection table (`hlse_selections.h`,
+// `ops::selection`), which the loader hands the module before any launch, keeps one algorithm per
+// problem for every rank, thread, process and epoch of this module. A plan's build asks the table;
+// only when nothing is recorded does it measure up to 8 cuBLASLt heuristics on the call's own
+// data and propose the fastest, and the table answers with the first proposal recorded for the
+// problem, which every other rank then reads instead of its own measurement.
 //
 // A plan is built outside any capture: building it runs cuBLASLt's first matmuls of its
 // algorithms, which load the kernels they run and set their attributes, and those wait for the
@@ -40,6 +46,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -50,6 +57,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "hlse_selections.h"
 #include "mxfp8_gemm.h"
 
 #if !defined(HLSE_OUTPUT_TYPE) || !defined(HLSE_OUTPUT_BYTES)
@@ -235,6 +243,25 @@ struct Workspace {
   size_t bytes;
 };
 
+/// The table of this module's kernel selections, handed over by the loader through
+/// `hlse_selections` before any launch; it lives as long as the process.
+std::atomic<const hlse_selection_table*> selection_table{nullptr};
+
+/// A problem as the selection table keys it, beside this module's key (which states the output
+/// type): the cuBLASLt version, whose algorithms a recorded choice names, and the shape, strides
+/// and workspace of the products. Eight 64-bit words, so it holds no padding.
+struct Problem {
+  int64_t library;
+  int64_t groups;
+  int64_t m;
+  int64_t n;
+  int64_t k;
+  int64_t a_row_stride;
+  int64_t out_row_stride;
+  int64_t workspace_bytes;
+};
+static_assert(sizeof(Problem) == 8 * sizeof(int64_t), "a problem's bytes hold no padding");
+
 /// One shape's identity among a device's plans.
 struct PlanKey {
   int64_t groups;
@@ -311,8 +338,9 @@ cublasStatus_t describe(cublasLtMatmulDesc_t operation, const void* weight_scale
 }
 
 /// One shape's matmul: the operand layouts and the algorithm chosen for them, with the bytes of
-/// workspace it uses. Built once under the cache's lock and read-only afterwards, so concurrent
-/// calls share it without synchronization; the operation is each call's own (`describe`).
+/// workspace it uses. Built with no lock held, published by its device's state and read-only
+/// afterwards, so concurrent calls share it without synchronization; the operation is each call's
+/// own (`describe`).
 struct Plan {
   cublasLtMatrixLayout_t la = nullptr;
   cublasLtMatrixLayout_t lb = nullptr;
@@ -328,16 +356,87 @@ struct Plan {
   }
 };
 
+constexpr int kMaxHeur = 8;
+/// Timed samples of each candidate, each of `kReps` products; its time is their minimum, which
+/// work beside the measurement (another epoch's replays on the same GPU) can only raise.
+constexpr int kSamples = 5;
+constexpr int kReps = 3;
+
+/// Measures each candidate of `heur` that fits the workspace on the call's own operands and
+/// returns the index of the fastest: the smallest of its samples, the lower index on an exact
+/// tie; `first`, the first candidate that fits, when none could be timed; -1 with `error` set
+/// when the device fails. The candidates write the call's output with `beta = 0`, which the
+/// launch then computes again.
+int fastest(cublasLtHandle_t handle, const Plan* plan, cublasLtMatmulDesc_t operation,
+            const cublasLtMatmulHeuristicResult_t* heur, int returned, int first,
+            Workspace workspace, const void* sample_w, const void* sample_a, void* sample_out,
+            cudaStream_t stream, std::string* error) {
+  const float alpha = 1.0f;
+  const float beta = 0.0f;
+  auto enqueue = [&](const cublasLtMatmulHeuristicResult_t& candidate) {
+    return cublasLtMatmul(handle, operation, &alpha, sample_w, plan->la, sample_a, plan->lb,
+                          &beta, sample_out, plan->ld, sample_out, plan->ld, &candidate.algo,
+                          workspace.ptr, candidate.workspaceSize,
+                          stream) == CUBLAS_STATUS_SUCCESS;
+  };
+
+  cudaEvent_t e0 = nullptr, e1 = nullptr;
+  if (cudaEventCreate(&e0) != cudaSuccess || cudaEventCreate(&e1) != cudaSuccess) {
+    if (e0 != nullptr) cudaEventDestroy(e0);
+    if (e1 != nullptr) cudaEventDestroy(e1);
+    return first;
+  }
+  int best_idx = first;
+  float best_ms = 1e30f;
+  bool failed = false;
+  for (int h = 0; h < returned && !failed; ++h) {
+    if (heur[h].state != CUBLAS_STATUS_SUCCESS || heur[h].workspaceSize > workspace.bytes) {
+      continue;
+    }
+    // The first run outside the samples finishes cuBLASLt's lazy loading of the kernel.
+    if (!enqueue(heur[h])) continue;
+    float candidate_ms = 1e30f;
+    for (int sample = 0; sample < kSamples; ++sample) {
+      cudaEventRecord(e0, stream);
+      bool ran = true;
+      for (int it = 0; it < kReps && ran; ++it) {
+        ran = enqueue(heur[h]);
+      }
+      cudaEventRecord(e1, stream);
+      cudaError_t sync_err = cudaEventSynchronize(e1);
+      if (sync_err != cudaSuccess) {
+        *error = std::string("mxfp8_gemm heuristic timing failed: ") +
+                 cudaGetErrorString(sync_err);
+        failed = true;
+        break;
+      }
+      float ms = 1e30f;
+      if (ran && cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess) {
+        candidate_ms = std::min(candidate_ms, ms);
+      }
+    }
+    if (candidate_ms < best_ms) {
+      best_ms = candidate_ms;
+      best_idx = h;
+    }
+  }
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  return failed ? -1 : best_idx;
+}
+
 /// Builds the plan of the shape `key` on the calling thread's device, outside any capture: its
-/// operand layouts, and the fastest of the algorithms cuBLASLt's heuristic offers as timed on
-/// `stream` over the call's own operands (`sample_*`), whose output it overwrites (the only one
-/// offered when there is one).
+/// operand layouts, strided-batched when cuBLASLt has an algorithm for them, and the algorithm the
+/// selection table records for the problem, checked to run it. When the table records none, this
+/// call measures the candidates cuBLASLt's heuristic offers on `stream` over its own operands
+/// (`sample_*`), whose output it overwrites, and proposes the fastest; the table answers with the
+/// first proposal recorded, which may be another rank's.
 ///
 /// It takes no lock, so no other thread, of this device or another, waits for its device work.
 /// The timing waits only for the work on `stream` before it. Outside a capture the engine's
 /// first launch of a module is a rehearsal's, on a stream of its own that issues no collective
 /// (`Graphs::rehearse`), so the wait meets no other rank. Returns null with `error` set when
-/// cuBLASLt offers no algorithm for the shape or the timing fails.
+/// cuBLASLt offers no algorithm for the shape, the timing fails, or the table fails.
 std::unique_ptr<Plan> build_plan(
     const PlanKey& key,
     cublasLtHandle_t handle,
@@ -411,7 +510,6 @@ std::unique_ptr<Plan> build_plan(
     status = cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &workspace.bytes, sizeof(workspace.bytes));
   }
-  constexpr int kMaxHeur = 8;
   cublasLtMatmulHeuristicResult_t heur[kMaxHeur]{};
   int returned = 0;
   if (status == CUBLAS_STATUS_SUCCESS) {
@@ -440,67 +538,75 @@ std::unique_ptr<Plan> build_plan(
     return nullptr;
   }
 
-  // Time returned heuristics briefly once during warmup to select the fastest Blackwell kernel.
-  int best_idx = -1;
+  int first = -1;
   for (int h = 0; h < returned; ++h) {
     if (heur[h].state == CUBLAS_STATUS_SUCCESS && heur[h].workspaceSize <= workspace.bytes) {
-      best_idx = h;
+      first = h;
       break;
     }
   }
-  if (best_idx < 0) {
+  if (first < 0) {
     *error = "no valid cuBLASLt MXFP8 algorithm fits workspace";
     return nullptr;
   }
-  if (returned > 1 && sample_w != nullptr && sample_a != nullptr &&
-      sample_out != nullptr) {
-    float best_ms = 1e30f;
-    const float alpha = 1.0f;
-    const float beta = 0.0f;
-    cudaEvent_t e0 = nullptr, e1 = nullptr;
-    if (cudaEventCreate(&e0) == cudaSuccess && cudaEventCreate(&e1) == cudaSuccess) {
-      for (int h = 0; h < returned; ++h) {
-        if (heur[h].state != CUBLAS_STATUS_SUCCESS ||
-            heur[h].workspaceSize > workspace.bytes) {
-          continue;
-        }
-        cublasStatus_t ws_ok = cublasLtMatmul(
-            handle, &operation, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
-            sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
-            heur[h].workspaceSize, stream);
-        if (ws_ok != CUBLAS_STATUS_SUCCESS) continue;
-        cudaEventRecord(e0, stream);
-        cublasStatus_t run_ok = CUBLAS_STATUS_SUCCESS;
-        for (int it = 0; it < 3; ++it) {
-          run_ok = cublasLtMatmul(
-              handle, &operation, &alpha, sample_w, plan->la, sample_a, plan->lb, &beta,
-              sample_out, plan->ld, sample_out, plan->ld, &heur[h].algo, workspace.ptr,
-              heur[h].workspaceSize, stream);
-          if (run_ok != CUBLAS_STATUS_SUCCESS) break;
-        }
-        if (run_ok != CUBLAS_STATUS_SUCCESS) continue;
-        cudaEventRecord(e1, stream);
-        cudaError_t sync_err = cudaEventSynchronize(e1);
-        if (sync_err != cudaSuccess) {
-          if (e0 != nullptr) cudaEventDestroy(e0);
-          if (e1 != nullptr) cudaEventDestroy(e1);
-          *error = std::string("mxfp8_gemm heuristic timing failed: ") +
-                   cudaGetErrorString(sync_err);
-          return nullptr;
-        }
-        float ms = 1e30f;
-        if (cudaEventElapsedTime(&ms, e0, e1) == cudaSuccess && ms < best_ms) {
-          best_ms = ms;
-          best_idx = h;
-        }
+
+  // The algorithm is the one the selection table records for the problem. Only a problem it
+  // records nothing for is measured here; the table answers with the first proposal recorded.
+  const hlse_selection_table* table = selection_table.load(std::memory_order_acquire);
+  if (table == nullptr) {
+    *error = "no selection table is bound to the module (`hlse_selections`), which its "
+             "loader hands it before any launch";
+    return nullptr;
+  }
+  const Problem problem{static_cast<int64_t>(cublasLtGetVersion()),
+                        key.groups,
+                        key.m,
+                        key.n,
+                        key.k,
+                        key.a_row_stride,
+                        key.out_row_stride,
+                        key.workspace_bytes};
+  const auto* problem_bytes = reinterpret_cast<const uint8_t*>(&problem);
+  char message[HLSE_MESSAGE] = {};
+  cublasLtMatmulAlgo_t algorithm{};
+  const int found = table->find(table->handle, problem_bytes, sizeof(problem),
+                                reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm),
+                                message);
+  if (found < 0) {
+    *error = std::string("reading the selection of the MXFP8 product: ") + message;
+    return nullptr;
+  }
+  if (found == 0) {
+    int proposed = first;
+    if (returned > 1 && sample_w != nullptr && sample_a != nullptr && sample_out != nullptr) {
+      proposed = fastest(handle, plan.get(), &operation, heur, returned, first, workspace,
+                         sample_w, sample_a, sample_out, stream, error);
+      if (proposed < 0) {
+        return nullptr;
       }
     }
-    if (e0 != nullptr) cudaEventDestroy(e0);
-    if (e1 != nullptr) cudaEventDestroy(e1);
+    algorithm = heur[proposed].algo;
+    if (table->agree(table->handle, problem_bytes, sizeof(problem),
+                     reinterpret_cast<uint8_t*>(&algorithm), sizeof(algorithm), message) != 0) {
+      *error = std::string("agreeing on the selection of the MXFP8 product: ") + message;
+      return nullptr;
+    }
   }
 
-  plan->algo = heur[best_idx].algo;
-  plan->workspace_bytes = heur[best_idx].workspaceSize;
+  // A recorded algorithm is cuBLASLt's serialized description, which this cuBLASLt version (part
+  // of the problem) restores; cuBLASLt checks that it runs these products and states the
+  // workspace it takes.
+  cublasLtMatmulHeuristicResult_t checked{};
+  status = cublasLtMatmulAlgoCheck(handle, &operation, plan->la, plan->lb, plan->ld, plan->ld,
+                                   &algorithm, &checked);
+  if (status != CUBLAS_STATUS_SUCCESS || checked.state != CUBLAS_STATUS_SUCCESS ||
+      checked.workspaceSize > workspace.bytes) {
+    *error = std::string("the selected MXFP8 algorithm does not run this product: ") +
+             cublas_status(status != CUBLAS_STATUS_SUCCESS ? status : checked.state);
+    return nullptr;
+  }
+  plan->algo = algorithm;
+  plan->workspace_bytes = checked.workspaceSize;
   return plan;
 }
 
@@ -512,9 +618,9 @@ std::unique_ptr<Plan> build_plan(
 /// a thread that held a lock across its device's work while another rank's thread waited for
 /// that lock to issue its own launches would let the first rank's device work wait on a rank
 /// that cannot proceed. So the handle and each plan are made outside the lock and published
-/// under it: when two threads of the device make the same one at once (the warm-up's concurrent
-/// captures), the first published is kept and the other discarded, so every launch of a shape
-/// on the device uses one algorithm.
+/// under it: when two threads of the device make the same one at once, the first published is
+/// kept and the other discarded. Both carry the selection table's one algorithm for the problem,
+/// as does every other device's plan of it.
 class DeviceState {
  public:
   /// The device's handle, created by its first use, outside a capture: creating it is host
@@ -597,6 +703,17 @@ DeviceState* device_state(int device) {
 }
 
 }  // namespace
+
+// The loader hands the module its selection table once per load, before any launch
+// (`ops::selection`).
+extern "C" int32_t hlse_selections(const hlse_selection_table* table, void* stream) {
+  (void)stream;
+  if (table == nullptr) {
+    return 1;
+  }
+  selection_table.store(table, std::memory_order_release);
+  return 0;
+}
 
 extern "C" int hlse_launch(HlseMxfp8GemmCall* call, void* stream_ptr) {
   if (call == nullptr) return 1;

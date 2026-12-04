@@ -45,6 +45,10 @@ const LOCKS: &str = ".locks";
 /// The directory of the writable root that holds each compile job's log.
 const LOGS: &str = ".logs";
 
+/// The directory of a root that holds its modules' kernel selections ([`Cache::selection_roots`]);
+/// no key is spelled so, so it is never taken for a module.
+const SELECTIONS: &str = "selections";
+
 /// What a committed module's record states: what built it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Record {
@@ -87,6 +91,19 @@ impl Cache {
     /// The writable root.
     pub fn writable(&self) -> &Path {
         &self.writable
+    }
+
+    /// Where the kernel selections of this cache's modules are kept (`ops::selection`): the
+    /// directory `selections` of each read-only root, in their order, then the writable root's.
+    /// A selection belongs to the module whose key names its directory there, so a root that
+    /// ships a release's modules ships the choices measured for them as well.
+    pub fn selection_roots(&self) -> (Vec<PathBuf>, PathBuf) {
+        let read_only = self
+            .read_only
+            .iter()
+            .map(|root| root.join(SELECTIONS))
+            .collect();
+        (read_only, self.writable.join(SELECTIONS))
     }
 
     /// The directory of the committed module of `key`, in the first root that holds one whose

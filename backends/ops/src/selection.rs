@@ -1,0 +1,460 @@
+//! Kernel selections: the one choice every rank makes for a problem a native module solves
+//! with one of several equivalent kernels.
+//!
+//! A library such as cuBLASLt offers several algorithms for one product, and which is fastest is
+//! found only by running them. Measured on each rank and in each process, the choice would follow
+//! the timing noise of that run: the ranks of one group would run different algorithms behind
+//! one collective, each waiting for the slowest, and two processes of one build would compute
+//! with different numerics. A selection is therefore decided once and shared: a module that meets
+//! a problem asks the table first ([`find`]), measures its candidates only when no choice is
+//! recorded, and proposes its fastest ([`agree`]); the first proposal recorded for a problem is
+//! the choice, and every later proposal, by any rank, thread or process, is answered with it.
+//! This is the tuned-configuration practice of vLLM, SGLang and TensorRT's timing cache: a choice
+//! measured on one device and applied to every device of the model, keyed by what it was measured
+//! for. The ranks of one group are devices of one model running the same problem, so the rank
+//! that measures first measures for all of them.
+//!
+//! **Where a choice lives.** A choice is keyed by the module that asked (its compile key, which
+//! names its sources, constants, toolchain, GPU target and device model) and the module's own
+//! bytes of the problem, and kept in this process's table and, once the engine's start set the
+//! roots ([`set_roots`]), in a file of the compile cache's selection directory
+//! (`compile::Cache::selection_roots`): `<root>/<module key>/<problem in hexadecimal>`, holding
+//! the choice's bytes. A file is published by linking a complete one into place, which fails when
+//! another process linked first, so the first file published is the one every process reads.
+//! Every process of the host, and every later epoch of the deployment, reads the same choice, and
+//! a read-only root shipped with a release's modules carries the choices measured for them.
+//!
+//! **Lifetime.** The table lives as long as the process, and its files as long as the cache: a
+//! module unloaded and loaded again finds what it chose before. Nothing in the table is removed.
+//!
+//! **The module's side.** A native module that selects exports [`SELECTION_ENTRY`], which the
+//! loader calls once per load with the [`Table`] of the module's key ([`bind`]); the module keeps
+//! the pointer, which stays valid for the life of the process. Both functions are host work and
+//! may be called while the module's stream is capturing. A choice is opaque bytes to the table:
+//! the module states what it means and checks that a choice it reads still fits its problem.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void};
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
+
+use crate::abi::{self, MESSAGE};
+use crate::kernel::{Entry, Image};
+use crate::{Error, Result};
+
+/// The C entry a native module that selects exports:
+/// `int32_t hlse_selections(const hlse_selection_table* table, void* stream)`, called once
+/// per load with the table of the module's key and no stream.
+pub const SELECTION_ENTRY: &str = "hlse_selections";
+
+/// The table of a module's choices, as the module sees it, declared to the modules as
+/// `hlse_selection_table`.
+///
+/// The functions take the problem's bytes, the choice's size and a buffer of
+/// `choice_bytes` bytes, and `error`, a buffer of `HLSE_MESSAGE` bytes the message of a
+/// failure is written to.
+#[repr(C)]
+#[derive(abi::Layout)]
+pub struct Table {
+    /// What the functions below take as their first argument.
+    pub handle: *const c_void,
+    /// Writes the recorded choice of the problem into `choice` and returns 1, or returns 0 when
+    /// none is recorded; -1 when the record cannot be read or holds another size.
+    pub find: unsafe extern "C" fn(
+        handle: *const c_void,
+        problem: *const u8,
+        problem_bytes: i64,
+        choice: *mut u8,
+        choice_bytes: i64,
+        error: *mut c_char,
+    ) -> i32,
+    /// Proposes `choice` for the problem and overwrites it with the choice recorded for it: the
+    /// first proposal recorded, this one or another's. Returns 0, or -1 when the choice cannot
+    /// be recorded or read.
+    pub agree: unsafe extern "C" fn(
+        handle: *const c_void,
+        problem: *const u8,
+        problem_bytes: i64,
+        choice: *mut u8,
+        choice_bytes: i64,
+        error: *mut c_char,
+    ) -> i32,
+}
+
+// SAFETY: `handle` points at a module key the process never frees ([`bind`]); the functions read
+// it only.
+unsafe impl Send for Table {}
+// SAFETY: as above; the table itself is never written after it is made.
+unsafe impl Sync for Table {}
+
+/// The directories choices are read from and recorded in ([`set_roots`]).
+struct Roots {
+    /// Searched first, in their order, and never written.
+    read_only: Vec<PathBuf>,
+    /// Searched last; where a new choice is recorded.
+    writable: PathBuf,
+}
+
+/// The roots of the process, set once by the engine's start; a process with none (a tool, a
+/// test) keeps its choices in memory alone.
+static ROOTS: OnceLock<Roots> = OnceLock::new();
+
+/// Choices by module key and problem bytes.
+type Chosen = HashMap<(String, Vec<u8>), Vec<u8>>;
+
+/// The choices this process read or recorded. Its lock also orders this process's records of one
+/// problem, so two of its threads never both publish.
+static CHOSEN: Mutex<Option<Chosen>> = Mutex::new(None);
+
+/// The table handed to the modules of each key: made once per key and kept for the process's
+/// life, so a module may hold the pointer across every load of its library.
+static TABLES: Mutex<Option<HashMap<String, &'static Table>>> = Mutex::new(None);
+
+/// Sets the roots choices are read from and recorded in, `compile::Cache::selection_roots`: the
+/// engine's start sets them before it loads a module. A process sets them once; a later call
+/// keeps the first.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] when the writable root cannot be created.
+pub fn set_roots((read_only, writable): (Vec<PathBuf>, PathBuf)) -> Result<()> {
+    std::fs::create_dir_all(&writable).map_err(|error| io(&writable, &error))?;
+    let _ = ROOTS.set(Roots {
+        read_only,
+        writable,
+    });
+    Ok(())
+}
+
+/// The choice recorded for `problem` of the module `module`, `None` when none is.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] when a record exists and cannot be read.
+pub fn find(module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
+    let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let chosen = chosen.get_or_insert_with(HashMap::new);
+    recorded(chosen, module, problem)
+}
+
+/// Proposes `proposal` for `problem` of the module `module` and returns the choice: the first
+/// proposal recorded for it, in this process or, through the roots' files, in any.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] when the choice cannot be recorded or read.
+pub fn agree(module: &str, problem: &[u8], proposal: &[u8]) -> Result<Vec<u8>> {
+    let mut chosen = CHOSEN.lock().unwrap_or_else(PoisonError::into_inner);
+    let chosen = chosen.get_or_insert_with(HashMap::new);
+    if let Some(choice) = recorded(chosen, module, problem)? {
+        return Ok(choice);
+    }
+
+    let choice = match ROOTS.get() {
+        Some(roots) => publish(&roots.writable, module, problem, proposal)?,
+        None => proposal.to_vec(),
+    };
+    chosen.insert((module.to_owned(), problem.to_vec()), choice.clone());
+    Ok(choice)
+}
+
+/// Hands `image`, the native module published in `directory`, the table of its key (the
+/// directory's name) through its [`SELECTION_ENTRY`] when it exports one; a module that selects
+/// nothing exports none.
+///
+/// # Errors
+///
+/// [`Error::Metadata`] for a selecting module whose directory is named by no key;
+/// [`Error::Native`] when the entry refuses the table.
+pub(crate) fn bind(image: &Image, directory: &Path) -> Result<()> {
+    // SAFETY: probing for the entry reads the library's symbol table and calls nothing; a module
+    // that exports it declares it with `Entry`'s signature (`hlse_selections.h`).
+    let Ok(entry) = (unsafe { image.native_symbol::<Entry>(SELECTION_ENTRY) }) else {
+        return Ok(());
+    };
+    // A module is published in the directory its key names (`compile::Cache`).
+    let module = directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Metadata(format!("{} is named by no key", directory.display())))?;
+    let table = table(module);
+    // SAFETY: `table` lives for the process and has the layout the header declares; the entry
+    // records the pointer, issues no device work and takes no stream.
+    let status = unsafe {
+        entry(
+            std::ptr::from_ref(table).cast::<c_void>(),
+            std::ptr::null_mut(),
+        )
+    };
+    match status {
+        0 => Ok(()),
+        status => Err(Error::Native {
+            entry: SELECTION_ENTRY.to_owned(),
+            status,
+            message: None,
+        }),
+    }
+}
+
+/// The table of the module key `module`, made at its first load.
+fn table(module: &str) -> &'static Table {
+    let mut tables = TABLES.lock().unwrap_or_else(PoisonError::into_inner);
+    let tables = tables.get_or_insert_with(HashMap::new);
+    if let Some(table) = tables.get(module) {
+        return table;
+    }
+    // The key and its table are leaked: a module holds the pointer for as long as its library is
+    // loaded, which may be the whole process, and there is one per module key the process loads.
+    let key: &'static String = Box::leak(Box::new(module.to_owned()));
+    let table: &'static Table = Box::leak(Box::new(Table {
+        handle: std::ptr::from_ref(key).cast::<c_void>(),
+        find: find_entry,
+        agree: agree_entry,
+    }));
+    tables.insert(module.to_owned(), table);
+    table
+}
+
+/// The choice of `problem` this process holds, or the one a root records, which it then holds.
+fn recorded(chosen: &mut Chosen, module: &str, problem: &[u8]) -> Result<Option<Vec<u8>>> {
+    let key = (module.to_owned(), problem.to_vec());
+    if let Some(choice) = chosen.get(&key) {
+        return Ok(Some(choice.clone()));
+    }
+    let Some(roots) = ROOTS.get() else {
+        return Ok(None);
+    };
+    for root in roots
+        .read_only
+        .iter()
+        .chain(std::iter::once(&roots.writable))
+    {
+        let path = place(root, module, problem);
+        match std::fs::read(&path) {
+            Ok(choice) => {
+                chosen.insert(key, choice.clone());
+                return Ok(Some(choice));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io(&path, &error)),
+        }
+    }
+    Ok(None)
+}
+
+/// The file of `problem` of the module `module` under `root`.
+fn place(root: &Path, module: &str, problem: &[u8]) -> PathBuf {
+    let mut name = String::with_capacity(problem.len() * 2);
+    for byte in problem {
+        name.push_str(&format!("{byte:02x}"));
+    }
+    root.join(module).join(name)
+}
+
+/// Records `proposal` as the choice of `problem` in `root` unless a file there records one, and
+/// returns the recorded choice. The proposal is written whole into a file of this process and
+/// linked into place, which fails when another process linked first: the file linked first is
+/// the choice, and no reader finds a partial one.
+fn publish(root: &Path, module: &str, problem: &[u8], proposal: &[u8]) -> Result<Vec<u8>> {
+    static STAGED: AtomicU64 = AtomicU64::new(0);
+
+    let path = place(root, module, problem);
+    let directory = root.join(module);
+    std::fs::create_dir_all(&directory).map_err(|error| io(&directory, &error))?;
+    let staged = directory.join(format!(
+        ".staged-{}-{}",
+        std::process::id(),
+        STAGED.fetch_add(1, Ordering::Relaxed)
+    ));
+
+    let written = std::fs::File::create(&staged).and_then(|mut file| {
+        file.write_all(proposal)?;
+        file.sync_all()
+    });
+    let linked = written.and_then(|()| std::fs::hard_link(&staged, &path));
+    let _ = std::fs::remove_file(&staged);
+    match linked {
+        Ok(()) => Ok(proposal.to_vec()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            std::fs::read(&path).map_err(|error| io(&path, &error))
+        }
+        Err(error) => Err(io(&path, &error)),
+    }
+}
+
+fn io(path: &Path, error: &std::io::Error) -> Error {
+    Error::Metadata(format!("kernel selection {}: {error}", path.display()))
+}
+
+/// Writes `message` into a module's `HLSE_MESSAGE`-byte error buffer, cut to fit with its
+/// NUL.
+///
+/// # Safety
+///
+/// `error` is null or points at `MESSAGE` writable bytes.
+unsafe fn report(error: *mut c_char, message: &str) {
+    if error.is_null() {
+        return;
+    }
+    let bytes = message.as_bytes();
+    let length = bytes.len().min(MESSAGE - 1);
+    // SAFETY: `error` holds `MESSAGE` bytes (caller) and `length + 1 <= MESSAGE`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().cast::<c_char>(), error, length);
+        *error.add(length) = 0;
+    }
+}
+
+/// The module key and the problem a module's call names.
+///
+/// # Safety
+///
+/// `handle` is a table's handle ([`table`]) and `problem` points at `problem_bytes` bytes.
+unsafe fn arguments<'a>(
+    handle: *const c_void,
+    problem: *const u8,
+    problem_bytes: i64,
+) -> Option<(&'a str, &'a [u8])> {
+    let bytes = usize::try_from(problem_bytes).ok()?;
+    if handle.is_null() || problem.is_null() {
+        return None;
+    }
+    // SAFETY: `handle` points at a leaked `String` (caller), `problem` at `bytes` bytes.
+    unsafe {
+        Some((
+            (*handle.cast::<String>()).as_str(),
+            std::slice::from_raw_parts(problem, bytes),
+        ))
+    }
+}
+
+/// [`Table::find`].
+unsafe extern "C" fn find_entry(
+    handle: *const c_void,
+    problem: *const u8,
+    problem_bytes: i64,
+    choice: *mut u8,
+    choice_bytes: i64,
+    error: *mut c_char,
+) -> i32 {
+    // SAFETY: the module passes its table's handle and buffers of the sizes it states.
+    let Some((module, problem)) = (unsafe { arguments(handle, problem, problem_bytes) }) else {
+        // SAFETY: `error` holds `MESSAGE` bytes.
+        unsafe { report(error, "a selection names no problem") };
+        return -1;
+    };
+    match find(module, problem) {
+        Ok(None) => 0,
+        // SAFETY: `choice` holds `choice_bytes` bytes, `error` `MESSAGE`.
+        Ok(Some(found)) => unsafe { deliver(&found, choice, choice_bytes, error, 1) },
+        Err(failure) => {
+            // SAFETY: `error` holds `MESSAGE` bytes.
+            unsafe { report(error, &failure.to_string()) };
+            -1
+        }
+    }
+}
+
+/// [`Table::agree`].
+unsafe extern "C" fn agree_entry(
+    handle: *const c_void,
+    problem: *const u8,
+    problem_bytes: i64,
+    choice: *mut u8,
+    choice_bytes: i64,
+    error: *mut c_char,
+) -> i32 {
+    // SAFETY: the module passes its table's handle and buffers of the sizes it states.
+    let Some((module, problem)) = (unsafe { arguments(handle, problem, problem_bytes) }) else {
+        // SAFETY: `error` holds `MESSAGE` bytes.
+        unsafe { report(error, "a selection names no problem") };
+        return -1;
+    };
+    let Some(bytes) = usize::try_from(choice_bytes)
+        .ok()
+        .filter(|_| !choice.is_null())
+    else {
+        // SAFETY: `error` holds `MESSAGE` bytes.
+        unsafe { report(error, "a selection proposes no choice") };
+        return -1;
+    };
+    // SAFETY: `choice` holds `bytes` bytes (the module's buffer).
+    let proposal = unsafe { std::slice::from_raw_parts(choice, bytes) }.to_vec();
+    match agree(module, problem, &proposal) {
+        // SAFETY: `choice` holds `choice_bytes` bytes, `error` `MESSAGE`.
+        Ok(agreed) => unsafe { deliver(&agreed, choice, choice_bytes, error, 0) },
+        Err(failure) => {
+            // SAFETY: `error` holds `MESSAGE` bytes.
+            unsafe { report(error, &failure.to_string()) };
+            -1
+        }
+    }
+}
+
+/// Copies `recorded` into the module's `choice` buffer of `choice_bytes` bytes and returns
+/// `status`, or -1 when the record holds another size than the module's choice.
+///
+/// # Safety
+///
+/// `choice` points at `choice_bytes` writable bytes and `error` at `MESSAGE`.
+unsafe fn deliver(
+    recorded: &[u8],
+    choice: *mut u8,
+    choice_bytes: i64,
+    error: *mut c_char,
+    status: i32,
+) -> i32 {
+    if choice.is_null() || usize::try_from(choice_bytes).ok() != Some(recorded.len()) {
+        let message = format!(
+            "the recorded choice holds {} bytes, and the module's choice {choice_bytes}",
+            recorded.len()
+        );
+        // SAFETY: `error` holds `MESSAGE` bytes.
+        unsafe { report(error, &message) };
+        return -1;
+    }
+    // SAFETY: `choice` holds `recorded.len()` bytes (checked above).
+    unsafe { std::ptr::copy_nonoverlapping(recorded.as_ptr(), choice, recorded.len()) };
+    status
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first proposal of a problem is the choice every later proposal is answered with, and
+    /// another problem or another module is a choice of its own.
+    #[test]
+    fn the_first_proposal_is_every_proposers_choice() {
+        let module = "the-first-proposal-module";
+        assert_eq!(find(module, b"problem").unwrap(), None);
+
+        assert_eq!(agree(module, b"problem", b"fast").unwrap(), b"fast");
+        assert_eq!(agree(module, b"problem", b"slow").unwrap(), b"fast");
+        assert_eq!(find(module, b"problem").unwrap(), Some(b"fast".to_vec()));
+
+        assert_eq!(agree(module, b"other", b"slow").unwrap(), b"slow");
+        assert_eq!(
+            agree("another-module", b"problem", b"slow").unwrap(),
+            b"slow"
+        );
+    }
+
+    /// Threads that propose at once, as the ranks of one process do, all leave with one choice.
+    #[test]
+    fn concurrent_proposals_agree_on_one() {
+        let module = "the-concurrent-module";
+        let chosen: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let proposers: Vec<_> = (0u8..8)
+                .map(|rank| scope.spawn(move || agree(module, b"problem", &[rank]).unwrap()))
+                .collect();
+            proposers
+                .into_iter()
+                .map(|proposer| proposer.join().unwrap())
+                .collect()
+        });
+        assert!(chosen.iter().all(|choice| *choice == chosen[0]));
+    }
+}

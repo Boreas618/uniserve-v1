@@ -1,5 +1,6 @@
 //! C ABI header generation and layout-assertion verification for the shared headers read by
-//! compiled kernel modules (`hlse_abi.h`, `hlse_load.h`, `hlse_expert_exchange.h`).
+//! compiled kernel modules (`hlse_abi.h`, `hlse_load.h`, `hlse_selections.h`,
+//! `hlse_expert_exchange.h`).
 
 #![cfg(test)]
 
@@ -10,7 +11,7 @@ use cbindgen::{Builder, Config, DocumentationStyle, ItemType, Language, RenameRu
 use expect_test::{ExpectFile, expect_file};
 
 use ops::abi::Layout;
-use ops::{kernel, moe};
+use ops::{kernel, moe, selection};
 
 /// The committed header `$name` inside `backends/compile/python/kernels/src/hlse_kernels/include/`.
 macro_rules! committed {
@@ -210,6 +211,13 @@ fn headers() -> Vec<Header> {
              its files",
         )
         .structure::<kernel::LoadCall>("hlse_load_call"),
+        Header::new(
+            committed!("hlse_selections.h"),
+            "src/selection.rs",
+            "The table of a native module's kernel selections, which the loader hands a module \
+             that chooses among equivalent kernels",
+        )
+        .structure::<selection::Table>("hlse_selection_table"),
         Header::new(
             committed!("hlse_expert_exchange.h"),
             "src/moe/exchange/mod.rs",

@@ -27,6 +27,7 @@ mod media;
 pub mod microbatch;
 pub mod moe;
 pub mod offload;
+pub mod selection;
 mod sequence;
 mod sources;
 
