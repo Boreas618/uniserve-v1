@@ -1253,6 +1253,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+
+  // Issue this CTA's Q loads (16 heads x 512 BF16, 4 x 16 B per thread) right after the wait,
+  // so their latency overlaps the placement lookup and key resolution below; they depend only on
+  // the token and head group. They are converted (and RoPE'd) once the part is known to have work.
+  const __nv_bfloat16* q_base = q_ptr + (token * DSV41_HEADS + head_grp * 16) * DSV41_DIM;
+  const int q_c8 = tid & 63;
+  uint4 q_raw[4];
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int r = (it << 2) + (tid >> 6);
+    q_raw[it] = ld_g_u4(reinterpret_cast<const uint4*>(q_base + r * 512 + q_c8 * 8));
+  }
+
   if (warp == 0) {
     uint32_t a = smem_u32(s_tmem);
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 128;" : : "r"(a));
@@ -1341,18 +1354,15 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
           b_start + 1, win_blocks, win_len, win_start, n_entries, writes, listed, req_table,
           s_valid[1], s_held[1], tid - 64);
     }
-    const __nv_bfloat16* q_base = q_ptr + (token * DSV41_HEADS + head_grp * 16) * DSV41_DIM;
-    const int c8 = tid & 63;
-    const int tile = c8 >> 3;
-    const int c16 = c8 & 7;
+    const int tile = q_c8 >> 3;
+    const int c16 = q_c8 & 7;
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
       int r = (it << 2) + (tid >> 6);
-      uint4 b8 = ld_g_u4(reinterpret_cast<const uint4*>(q_base + r * 512 + c8 * 8));
 #if DSV41_ROPE_Q
-      uint4 h4 = q_bf16x8_to_fp16x8(b8, c8, s_cos, s_sin);
+      uint4 h4 = q_bf16x8_to_fp16x8(q_raw[it], q_c8, s_cos, s_sin);
 #else
-      uint4 h4 = q_bf16x8_to_fp16x8(b8, c8, nullptr, nullptr);
+      uint4 h4 = q_bf16x8_to_fp16x8(q_raw[it], q_c8, nullptr, nullptr);
 #endif
       *reinterpret_cast<uint4*>(s_q + tile * 2048 + sw128_off(r, c16)) = h4;
     }
