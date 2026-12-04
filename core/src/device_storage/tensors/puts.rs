@@ -57,7 +57,8 @@ pub(crate) open spec fn put_tensor_value(pre: DeviceStorageSpec, p: ProcId, id: 
 
 /// What checking the puts `given` of `p` (deployment `d`) in `sv` established: `ids[j]` is the
 /// id of `given[j]`, each once, each put fits an allocation `p` holds, an existing id is a
-/// read-only copy of `d` put read-only, an exclusive tensor is alone in its allocation, and
+/// read-only copy of `d` put read-only that `p` sees or a discarded epoch published, an
+/// exclusive tensor is alone in its allocation, and
 /// `named` lists each storage the puts name once.
 pub(crate) open spec fn puts_checked(
     sv: DeviceStorageSpec,
@@ -75,7 +76,8 @@ pub(crate) open spec fn puts_checked(
     &&& forall|j: int| 0 <= j < ids.len() && sv.tensors.contains_key(#[trigger] ids[j]) ==> (
         sv.tensors[ids[j]].access == TensorAccess::Shared
         && given[j].access == TensorAccess::Shared
-        && sv.tensors[ids[j]].publisher.0 == d)
+        && sv.tensors[ids[j]].publisher.0 == d
+        && (sv.sees(p, sv.tensors[ids[j]]) || sv.dropped(sv.tensors[ids[j]])))
     &&& forall|j: int, m: int|
         #![trigger given[j], given[m]]
         0 <= j < given.len() && 0 <= m < given.len() && j != m && given[j].storage == given[m].storage
@@ -105,7 +107,8 @@ pub(crate) proof fn lemma_puts_view(
         forall|id: TensorId| #[trigger] puts_view(pre, given).contains_key(id) && pre.tensors.contains_key(id) ==> (
             pre.tensors[id].access == TensorAccess::Shared
             && puts_view(pre, given)[id].access == TensorAccess::Shared
-            && pre.tensors[id].publisher.0 == pre.procs[p].identity.deployment),
+            && pre.tensors[id].publisher.0 == pre.procs[p].identity.deployment
+            && (pre.sees(p, pre.tensors[id]) || pre.dropped(pre.tensors[id]))),
         forall|id: TensorId, id2: TensorId|
             #[trigger] puts_view(pre, given).contains_key(id) && #[trigger] puts_view(pre, given).contains_key(id2) && id != id2
             && puts_view(pre, given)[id].access == TensorAccess::Private
@@ -134,7 +137,8 @@ pub(crate) proof fn lemma_puts_view(
     assert forall|id: TensorId| #[trigger] puts.contains_key(id) && pre.tensors.contains_key(id) implies (
         pre.tensors[id].access == TensorAccess::Shared
         && puts[id].access == TensorAccess::Shared
-        && pre.tensors[id].publisher.0 == pre.procs[p].identity.deployment) by {
+        && pre.tensors[id].publisher.0 == pre.procs[p].identity.deployment
+        && (pre.sees(p, pre.tensors[id]) || pre.dropped(pre.tensors[id]))) by {
         let j = lemma_seq_index(ids, id);
         assert(puts[ids[j]] == put_spec(given[j]));
         assert(pre.tensors.contains_key(ids[j]));
@@ -384,8 +388,9 @@ impl DeviceStorage {
 
     /// Checks the puts `tensors` of `p`, of deployment `d`: each lies in an allocation `p` holds
     /// and has not put yet, at its location and within its observed size; no id repeats; an id
-    /// that exists is a read-only copy of `d` put read-only again; an exclusive tensor is alone
-    /// in its allocation. Returns the ids in order and the storages the puts name, each once.
+    /// that exists is a read-only copy of `d` put read-only again, which `p` sees or a discarded
+    /// epoch published ([`Refusal::HiddenCopy`] otherwise); an exclusive tensor is alone in its
+    /// allocation. Returns the ids in order and the storages the puts name, each once.
     pub(crate) fn check_puts(&self, p: ProcId, d: DeploymentId, tensors: &Vec<Put>) -> (res: Result<(Vec<TensorId>, Vec<StorageId>), Refusal>)
         requires
             self.wf_struct(),
@@ -423,7 +428,8 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < i && sv.tensors.contains_key(#[trigger] ids@[j]) ==> (
                     sv.tensors[ids@[j]].access == TensorAccess::Shared
                     && tensors@[j].access == TensorAccess::Shared
-                    && sv.tensors[ids@[j]].publisher.0 == d),
+                    && sv.tensors[ids@[j]].publisher.0 == d
+                    && (sv.sees(p, sv.tensors[ids@[j]]) || sv.dropped(sv.tensors[ids@[j]]))),
                 forall|j: int, m: int|
                     #![trigger tensors@[j], tensors@[m]]
                     0 <= j < i && 0 <= m < i && j != m && tensors@[j].storage == tensors@[m].storage
@@ -469,6 +475,15 @@ impl DeviceStorage {
                     }
                     if existing.publisher.0 != d {
                         return Err(Refusal::ForeignDeployment);
+                    }
+                    proof {
+                        assert(self.tensors.map_view()[x].wf());
+                    }
+                    // A copy the caller does not see is taken over only once the epoch that
+                    // published it was discarded. An epoch held and not published reads its
+                    // copy: its retainers stay on the storage its processes map.
+                    if !self.sees(p, existing) && !self.dropped(existing) {
+                        return Err(Refusal::HiddenCopy);
                     }
                 }
                 None => {}
@@ -574,8 +589,8 @@ impl DeviceStorage {
 
     /// Puts tensor `x` of put `t` for `p` (retainer `ret`, publisher `(d, ep)`) in a ledger whose
     /// tensor `x` is as in `pre`: a new key lies in `t`'s storage; a read-only copy `p` does not
-    /// see takes `t`'s storage, range and record, and the storage it left is returned; a copy `p`
-    /// sees gains `ret` alone.
+    /// see, which a discarded epoch published ([`Self::check_puts`]), takes `t`'s storage, range
+    /// and record, and the storage it left is returned; a copy `p` sees gains `ret` alone.
     pub(crate) fn put_tensor(
         &mut self,
         x: TensorId,

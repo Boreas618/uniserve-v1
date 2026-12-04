@@ -408,6 +408,12 @@ impl DeviceStorageSpec {
             || !self.dep_of(t.publisher.0).private_epochs().contains(t.publisher.1))
     }
 
+    /// `Dropped(t)` in `DeviceStorage.tla`: the epoch that published `t` was discarded after a
+    /// rolled-back trial, so no process reads `t` as its epoch's own any more.
+    pub open spec fn dropped(self, t: SpecTensor) -> bool {
+        self.dep_of(t.publisher.0).discarded.contains(t.publisher.1)
+    }
+
     /// `Superseded(w, p)` in `DeviceStorage.tla`.
     pub open spec fn superseded(self, w: ProcId, p: ProcId) -> bool {
         ||| !self.is_held(w)

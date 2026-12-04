@@ -69,6 +69,14 @@ OneWriter == \A id \in Ids : Exists(id) => Cardinality({q \in ten[id].wrote : pr
 (* epoch (never left private in `disc`).                                    *)
 PublishedReadable == \A d \in Deployments : dep[d].pub \cap Private(d) = {}
 
+(* S2, copies kept: a copy that stays keeps the storage its retainers map. *)
+(* A put takes the place of a copy its caller does not see only when the   *)
+(* epoch that published it was discarded; a relocation keys what it moves  *)
+(* anew at the target's location and leaves a copy there in its storage.   *)
+CopyKeptStep ==
+    \A id \in Ids : (ten[id].on /\ ten'[id].on /\ ten'[id].sto # ten[id].sto) => Dropped(ten[id])
+CopyKept == [][CopyKeptStep]_vars
+
 (* S3 Handover: a restart in place hands over everything the server holds   *)
 (* (`HandsOver`), and what it hands over holds no reservation of a process  *)
 (* that ended: every reservation is a connected process's.                  *)

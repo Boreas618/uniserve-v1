@@ -1120,3 +1120,55 @@ fn a_discarded_epoch_cannot_be_reclaimed_under_the_same_claim_or_poison_publishe
         [Output::Done(Done::Claimed { claim: 2, .. })]
     ));
 }
+
+/// A successor epoch that publishes a key its deployment's serving epoch holds unpublished is
+/// refused: the serving epoch's processes map that copy, which keeps its storage, its retainer,
+/// and its count in the quota. The successor's own allocation stays its to free.
+#[test]
+fn a_put_that_meets_a_held_epochs_unpublished_copy_is_refused_and_frees_nothing() {
+    // Epoch 1 serves unpublished: process 10 put key 0 and maps its storage.
+    let mut m = claimed();
+    let served = put_shared(&mut m, 0..1, 32)[0];
+
+    // Its successor, epoch 2, is claimed beside it, and its process allocates a copy of key 0.
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 2,
+        retire: vec![],
+        secret: SECRET,
+    });
+    assert!(matches!(
+        outputs(&mut m)[..],
+        [Output::Done(Done::Claimed { deployment: 1, .. })]
+    ));
+    m.take(Input::LaunchProc {
+        proc_id: 20,
+        identity: ProcIdentity {
+            deployment: 1,
+            scope: 1,
+            generation: 2,
+        },
+        epoch: 2,
+        token: Some(SECRET),
+    });
+    m.take(Input::ConnectProc { proc_id: 20 });
+    assert_eq!(outputs(&mut m), vec![]);
+    let republished = allocate(&mut m, 20, 0, 32, 32).expect("granted");
+
+    m.take(Input::Put {
+        proc_id: 20,
+        tensors: vec![put(key(0), TensorAccess::Shared, republished, 0, 32)],
+    });
+
+    assert_eq!(
+        outputs(&mut m),
+        vec![Output::Refused {
+            reason: Refusal::HiddenCopy
+        }]
+    );
+    assert_eq!(m.tensor(key(0), 0).map(|t| t.storage), Some(served));
+    assert!(m.storage(served).is_some());
+    assert_eq!(m.quota(1, 0).storages, 64);
+}

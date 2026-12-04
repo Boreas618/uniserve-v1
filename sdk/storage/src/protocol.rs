@@ -358,8 +358,10 @@ pub enum Request {
     /// lie alone in their storage. A key names what a tensor's bytes are, and its storage where
     /// they lie: a key has at most one copy at each location. A read-only tensor already
     /// retained under the same key at the same location holds the same bytes: the put adds the
-    /// caller's scope to it and the server keeps the retained one. A named storage no tensor
-    /// lies in once the put is taken is freed.
+    /// caller's scope to it and the server keeps the retained one. A copy that an epoch of the
+    /// deployment claimed and not published put, of another epoch than the caller's, is that
+    /// epoch's alone: the put is refused, since that epoch's processes read the copy. A named
+    /// storage no tensor lies in once the put is taken is freed.
     Put {
         storages: Vec<u64>,
         tensors: Vec<TensorRecord>,

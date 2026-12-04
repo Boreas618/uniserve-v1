@@ -24,7 +24,8 @@ design="MC_Tasks:8 MC_Quota:32 MC_Restart:8 MC_Foreign:8 MC_Claims:48 MC_Moves:8
 hazards="
 MC_Tasks EarlyEnd TaskEnd
 MC_Quota ShrinkingLimit QuotaBound
-MC_Quota UnadmittedReplace QuotaBound
+MC_Quota UnadmittedReplace,HiddenReplace QuotaBound
+MC_Quota HiddenReplace CopyKept
 MC_Quota StaleAccess Scoped
 MC_Foreign ForeignRead Scoped
 MC_Restart KeptChildReservation ReservedLive

@@ -7,13 +7,13 @@ shipped machine by changing the guard the design puts against it, found verbatim
 shipped source, and the run shows the property of `properties/StorageSafety.tla` the
 change breaks. The workspace is never modified.
 
-  Thirteen hazards of the machine itself: a harness (`HARNESS_RS`) drives the machine
+  Fifteen hazards of the machine itself: a harness (`HARNESS_RS`) drives the machine
   through its public API only, as a backend does: it answers each output by consuming it
   (`Allocate::done`, `Move::done`, ...), records the size its allocator made each storage,
   and after every input checks on the machine's images the properties
-  `StorageSafety.tla` states: of steps, `Scoped` and `SessionScoped` (S2) and `Retired`
-  (S5); of states, `QuotaBound` (S1, every storage counted at the size its allocator made
-  it), `OneWriter` (S2), `ReservedLive` (S3) and `Layout`'s `WithinStorage`,
+  `StorageSafety.tla` states: of steps, `Scoped`, `SessionScoped` and `CopyKept` (S2) and
+  `Retired` (S5); of states, `QuotaBound` (S1, every storage counted at the size its
+  allocator made it), `OneWriter` (S2), `ReservedLive` (S3) and `Layout`'s `WithinStorage`,
   `OwnStorage`, `ExclusiveAlone` and `StorageHeld` (S8). It prints
   `VIOLATED:<property>` at the first property that fails. Each hazard has a scenario: the
   unchanged machine runs every scenario with no property violated; the changed machine
@@ -23,6 +23,8 @@ change breaks. The workspace is never modified.
     - `StatedAdmission`      -> `QuotaBound`    (an observed size without admission)
     - `UnadmittedReplace`    -> `QuotaBound`    (a replacing put into storage the quota
                                                  counts only at the size asked)
+    - `HiddenReplace`        -> `CopyKept`      (a put takes the place of a copy a held,
+                                                 unpublished epoch reads)
     - `StaleAccess`          -> `Scoped`        (a process of no current claim reserves)
     - `ForeignRead`          -> `Scoped`        (a process reads another deployment's copy)
     - `TrialVisible`         -> `Scoped`        (an epoch maps another epoch's trial copy)
@@ -166,7 +168,8 @@ HAZARDS: tuple[Hazard, ...] = (
         ),
     ),
     # The design's put names only an allocation its caller was granted at the size the
-    # allocator observed (`check_puts`); the change also takes one still being created.
+    # allocator observed (`check_puts`); the change also takes one still being created, here
+    # one that takes the place of a discarded epoch's copy a restore merged a retainer into.
     Hazard(
         "UnadmittedReplace",
         "QuotaBound",
@@ -177,6 +180,19 @@ HAZARDS: tuple[Hazard, ...] = (
                         StorageState::Allocated(StorageHolder::Proc(q)) => q == p,""",
                 """                    let held = match rec.state {
                         StorageState::Allocated(StorageHolder::Proc(q)) | StorageState::Allocating(StorageHolder::Proc(q)) => q == p,""",
+            ),
+        ),
+    ),
+    # A put takes the place of a copy its caller does not see only once the epoch that
+    # published it was discarded (`check_puts`); the change lets it take a held epoch's copy.
+    Hazard(
+        "HiddenReplace",
+        "CopyKept",
+        (
+            mutation(
+                "tensors/puts.rs",
+                "if !self.sees(p, existing) && !self.dropped(existing) {",
+                "if false && !self.sees(p, existing) && !self.dropped(existing) {",
             ),
         ),
     ),
