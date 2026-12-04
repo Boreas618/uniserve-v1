@@ -5,7 +5,7 @@
 //! use) selects, each into a bundle; `plan` and `list` show what a profile
 //! states; `compare` holds a GSM8K candidate to its reference; `check-change`,
 //! `check-faults` and `check-stop` compute the heavy cases' passes from bundles,
-//! and `check-case` the bar under every case study.
+//! and `check-case` the correctness bar of a timeline run against its control.
 //!
 //! `run` holds the host's measurement lock, the file `HLSE_MEASURE_LOCK`
 //! names, for the whole selection: one lock every benchmark launcher of the host
@@ -103,7 +103,7 @@ enum Command {
         #[arg(long)]
         result: Option<PathBuf>,
     },
-    /// The bar under every case study of a timeline run against its control:
+    /// The correctness bar of a timeline run against its control:
     /// writes `result.md` and `case.json` (every stream's longest gap) into the
     /// run's bundle and prints the report without the streams. Exits 2 when an
     /// item fails.

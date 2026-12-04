@@ -44,8 +44,7 @@
 /// assert!(running.into_iter().map(ended).next().is_none());
 /// ```
 ///
-/// The serving path does not run this machine yet: the engine launches its own batches
-/// (`defects.toml`).
+/// The serving path does not run this machine yet: the engine launches its own batches.
 ///
 /// [`Serving`]: hlse_core::serving::Serving
 /// [`Launch`]: hlse_core::serving::Launch
@@ -161,7 +160,7 @@ pub mod u12 {}
 /// ```
 ///
 /// The serving path does not run this machine yet: the engine's own tables publish what the
-/// engine states (`defects.toml`).
+/// engine states.
 ///
 /// [`Publish`]: hlse_core::serving::Publish
 pub mod u07 {}
@@ -183,8 +182,7 @@ pub mod u07 {}
 /// replaces, it is no start and ends the relaunch as failed, so the replica serves nothing (the
 /// daemon's test `a_relaunch_stated_at_the_launch_it_replaces_is_no_start`). That any other
 /// number is the launch the node actually started rests on the daemon's supervision, which
-/// allocates launch numbers to every start, the updater's and its own replacements' alike
-/// (`defects.toml`).
+/// allocates launch numbers to every start, the updater's and its own replacements' alike.
 ///
 /// ```
 /// use hlse_core::updater::{Input, Relaunch};
@@ -274,7 +272,7 @@ pub mod u14 {}
 /// the node never reaped the process. A drop guard would make every daemon's end with an effect in
 /// flight (its exit, or its exec handing the deployment over) a fault, and the proof of a reaping
 /// is the node's reply, a value of another process that no type of the core can certify; reporting
-/// each result as it was rests on the backend (`defects.toml`).
+/// each result as it was rests on the backend.
 ///
 /// ```
 /// use hlse_core::updater::{Input, Stop};

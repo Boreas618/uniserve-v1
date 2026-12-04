@@ -34,7 +34,6 @@ The source tree holds these third-party files; NOTICE carries their attributions
 | `packages/kernels/builtin-kernels/kernels/moe/sort_routing.cu` | Modified from TensorRT-LLM's `cpp/tensorrt_llm/kernels/moe/trtllmGen/routing/RoutingKernel.cuh`, Copyright (c) 2022-2026 NVIDIA CORPORATION | Apache-2.0 |
 | `packages/kernels/builtin-kernels/kernels/linear/nvfp4/nvfp4_gemm.py` | Modified from CUTLASS's CuTe DSL example `examples/python/CuTeDSL/blackwell/tutorial_gemm/nvfp4_gemm_0.py`, Copyright (c) 2025 - 2026 NVIDIA CORPORATION & AFFILIATES | BSD-3-Clause, whose text the file carries |
 | `packages/kernels/builtin-kernels/kernels/attention/tcgen05/unpaired-tile.patch` | A patch of FastVideo's `fastvideo-kernel/csrc/attention/block_sparse_kernel_blackwell.cuh`, which quotes its lines | Apache-2.0 |
-| `tools/cases/scripts/vendor/vllm-v0.34.0-toy_proxy_server.py` | vLLM v0.34.0's `tests/v1/kv_connector/nixl_integration/toy_proxy_server.py`, one line changed, Copyright contributors to the vLLM project | Apache-2.0 |
 
 Every other source file is HLSE's, Apache-2.0. A kernel source that implements a published method or launches a library it does not carry (FlashInfer's launch code, FlashAttention-4, DeepEP's kernels, FastVideo's attention) states that library in its header and builds against the pinned or installed copy, which the tables above list.
 

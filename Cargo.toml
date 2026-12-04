@@ -7,7 +7,7 @@
 #   sdk/       Cross-layer contracts and wire interfaces (`hlse`, `proto`, `service`, `storage`)
 #   backends/  Layer 2: Native runtime, execution, storage, kernel, and helper backends
 #   packages/  Layer 3: Sandboxed WebAssembly packages grouped by capability domain
-#   tools/     Evaluation, profiling, formal verification, and case studies
+#   tools/     Evaluation, profiling, formal verification, release checks, and benchmarks
 #   tests/     Test infrastructure, test-only packages, and standalone deployment fixtures
 
 [workspace]

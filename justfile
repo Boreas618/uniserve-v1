@@ -68,7 +68,7 @@ licenses:
 
 # The Python the repository maintains: the test suites and the tools' scripts (the formal
 # verification scripts keep their own style).
-python_sources := "tests tools/cases tools/ownership tools/naming tools/profile tools/release"
+python_sources := "tests tools/ownership tools/profile tools/release"
 
 [doc("Lint: fmt + clippy + ruff")]
 lint: fmt clippy

@@ -1,5 +1,5 @@
-//! `check-case`: the bar under every case study of the architecture documentation, for
-//! one timeline run of any serving system against its control run.
+//! `check-case`: the correctness bar of one timeline run of any serving system against its
+//! control run.
 //!
 //! The run is a bundle that kept every request's chunks, token ids, top
 //! logprobs and times: a timeline load, or a plain load of a prompt set (which

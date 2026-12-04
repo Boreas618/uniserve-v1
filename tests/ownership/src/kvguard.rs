@@ -10,7 +10,7 @@
 /// The context machine holds every request's positions and lends them to the rest of the base
 /// as a share: a scheduler reads a request's committed position through `&` and cannot move it
 /// (E0594). The serving path does not take its positions from this machine yet, so the
-/// defect's outcome on the serving path waits for it (`defects.toml`).
+/// defect's outcome on the serving path waits for it.
 ///
 /// ```compile_fail,E0594
 /// use hlse_core::Machine;

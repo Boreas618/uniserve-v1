@@ -36,11 +36,6 @@ own license:
   changes, and quotes lines of, its
   fastvideo-kernel/csrc/attention/block_sparse_kernel_blackwell.cuh.
 
-- vLLM (https://github.com/vllm-project/vllm), Copyright contributors to the
-  vLLM project: tools/cases/scripts/vendor/vllm-v0.34.0-toy_proxy_server.py
-  is vLLM v0.34.0's tests/v1/kv_connector/nixl_integration/toy_proxy_server.py
-  with one line changed, under the Apache License, Version 2.0.
-
 The third-party crates and Python distributions the programs of this product
 are built with or install, and their licenses, are listed in docs/licenses.md.
 

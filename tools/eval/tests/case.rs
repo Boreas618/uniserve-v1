@@ -1,6 +1,5 @@
-//! `check-case`'s pass and measures over recorded bundles: the bar under every
-//! case study computed from a run and its control as
-//! the driver writes them.
+//! `check-case`'s pass and measures over recorded bundles: the correctness bar
+//! computed from a run and its control as the driver writes them.
 
 #![cfg(test)]
 

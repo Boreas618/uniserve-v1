@@ -38,8 +38,8 @@ pytestmark = [
 NAME = "MiniMax-H3-OmniRef"
 SIZE = "1344x768"
 
-#: The MiniMax-H3 workloads of the evaluation guide.
-WORKLOADS = Path("docs", "minimax_h3", "evaluation", "workloads")
+#: The MiniMax-H3 workload manifests, by their path in the repository.
+WORKLOADS = Path("tests", "python", "e2e", "data", "minimax_h3")
 
 #: The latency workload's shapes the long requests take, as (prompt tokens,
 #: frames): 10 s and 5 s clips of 1000-token prompts.
