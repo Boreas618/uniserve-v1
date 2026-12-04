@@ -8,13 +8,18 @@
 //! CUDA driver version is older than the `cuda.h` the crate's bindings are
 //! generated from.
 //!
-//! A session touches only the GPUs it is asked about. It starts without attaching
-//! any GPU (`NVML_INIT_FLAG_NO_ATTACH`), and finds each GPU it is asked about by
-//! the PCI location the driver states for its UUID in `/proc/driver/nvidia/gpus`
+//! A session touches only the GPUs it is asked about. `nvmlInit_v2` initializes no
+//! GPU: NVML discovers and attaches each in the `nvmlDeviceGetHandleBy*` lookup that
+//! names it. A session finds each GPU it is asked about by the PCI location the
+//! driver states for its UUID in `/proc/driver/nvidia/gpus`
 //! (`nvmlDeviceGetHandleByPciBusId_v2`, which attaches that GPU alone), not by
 //! NVML's UUID lookup, which may attach every GPU it searches past. So a process
 //! that asks about the GPUs it was given opens no other GPU's device file, and
 //! one given none starts no session.
+//!
+//! The session does not start with `NVML_INIT_FLAG_NO_ATTACH`, which leaves the GPUs
+//! unattached for the lookups as well: `nvmlDeviceGetHandleByPciBusId_v2` then answers
+//! `NVML_ERROR_NOT_FOUND` for a GPU the driver lists.
 
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::sync::{Arc, OnceLock};
@@ -50,7 +55,7 @@ type ProcessQuery = unsafe extern "C" fn(NvmlDevice, *mut u32, *mut ProcessInfo)
 const ALL_LINKS: u32 = u32::MAX;
 
 struct Api {
-    init_with_flags: unsafe extern "C" fn(u32) -> NvmlReturn,
+    init: unsafe extern "C" fn() -> NvmlReturn,
     shutdown: unsafe extern "C" fn() -> NvmlReturn,
     error_string: unsafe extern "C" fn(NvmlReturn) -> *const c_char,
     cuda_driver_version: unsafe extern "C" fn(*mut i32) -> NvmlReturn,
@@ -83,7 +88,7 @@ fn api() -> Result<&'static Api> {
         // SAFETY: each signature matches the `nvml.h` prototype of the symbol.
         unsafe {
             Ok(Api {
-                init_with_flags: symbol(&library, "nvmlInitWithFlags")?,
+                init: symbol(&library, "nvmlInit_v2")?,
                 shutdown: symbol(&library, "nvmlShutdown")?,
                 error_string: symbol(&library, "nvmlErrorString")?,
                 cuda_driver_version: symbol(&library, "nvmlSystemGetCudaDriverVersion_v2")?,
@@ -189,8 +194,8 @@ pub struct Traffic {
 /// opens no device file.
 const DRIVER_GPUS: &str = "/proc/driver/nvidia/gpus";
 
-/// An initialized NVML session (`nvmlInitWithFlags` / `nvmlShutdown` on drop)
-/// that attaches each GPU only when asked about it (module documentation).
+/// An initialized NVML session (`nvmlInit_v2` / `nvmlShutdown` on drop) that
+/// attaches each GPU only when asked about it (module documentation).
 ///
 /// NVML is thread-safe, so the session is `Send + Sync`.
 ///
@@ -214,13 +219,10 @@ impl Nvml {
     /// crate's bindings are generated from.
     pub fn init() -> Result<Self> {
         let api = api()?;
-        // Attaching no GPU at the start: each is attached as the session is first asked about
-        // it ([`Self::device_by_uuid`]).
-        api.check(
-            // SAFETY: nvmlInitWithFlags takes its flags by value and is reference counted.
-            unsafe { (api.init_with_flags)(sys::NVML_INIT_FLAG_NO_ATTACH) },
-            "nvmlInitWithFlags",
-        )?;
+        // No GPU is attached at the start: each is attached by the lookup that first names it
+        // ([`Self::device_by_uuid`]).
+        // SAFETY: nvmlInit_v2 takes no arguments and is reference counted.
+        api.check(unsafe { (api.init)() }, "nvmlInit_v2")?;
         // The session exists from here on, so a refusal below shuts it down on the way out.
         let session = Self {
             api,
