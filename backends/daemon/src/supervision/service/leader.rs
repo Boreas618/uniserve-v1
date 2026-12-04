@@ -1181,7 +1181,11 @@ impl LeaderService {
         settings.directory = if host == self.host {
             String::new()
         } else {
-            match self.local.claims.endpoint() {
+            // The endpoint starts the leader's storage server when none serves yet, which takes
+            // longer than a member's lease lasts unrenewed: the members' heartbeats are renewed
+            // while it runs.
+            let claims = &mut self.local.claims;
+            match super::renewal::renewing(&mut self.members, || claims.endpoint()) {
                 Ok(endpoint) => endpoint.unwrap_or_default(),
                 Err(error) => {
                     tracing::warn!(
@@ -1412,7 +1416,13 @@ impl LeaderService {
         match target {
             None => self.stop_everywhere(owner, asker, request, &forwarded),
             Some(target) if target == self.host => {
-                let reply = self.local.reply(owner, asker, request);
+                // This node's own work may take longer than a member's lease lasts unrenewed
+                // (starting the storage server measures the host's transfer paths first): the
+                // members' heartbeats are renewed while it runs.
+                let local = &mut self.local;
+                let reply = super::renewal::renewing(&mut self.members, || {
+                    local.reply(owner, asker, request)
+                });
                 if let Some(Reply {
                     kind: Some(reply::Kind::Claimed(claimed)),
                     ..

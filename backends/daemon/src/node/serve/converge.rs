@@ -111,9 +111,18 @@ impl Node {
             return "the deployment does not serve: no change applies until it does".to_owned();
         };
         // Both images an exec may run, the submitted one and this one again, are made resident
-        // before the deployment stops for the exec ([`service::image::resident`]).
-        let prepared = service::image::resident(&image)
-            .with_context(|| format!("copying the image {} into memory", image.display()))
+        // before the deployment stops for the exec ([`service::image::resident`]). The submitted
+        // one is read from the file system on the blocking pool, however long its servers take,
+        // while the deployment serves and its leases are renewed on the service's own thread.
+        let copied = {
+            let image = image.clone();
+            tokio::task::spawn_blocking(move || service::image::resident(&image)).await
+        };
+        let prepared = copied
+            .map_err(anyhow::Error::from)
+            .and_then(|copied| {
+                copied.with_context(|| format!("copying the image {} into memory", image.display()))
+            })
             .and_then(|image| {
                 let own = service::image::resident_running()
                     .context("copying this daemon's own image into memory")?;

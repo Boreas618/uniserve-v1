@@ -221,8 +221,10 @@ async fn member_loop(
                         .context("resuming member daemon after idempotent exec")?;
                     continue;
                 }
-                let prepared =
-                    (|| -> Result<(OwnedFd, (OwnedFd, Option<compile::sysroot::Named>))> {
+                // The image is read from the file system, however long its servers take, while
+                // the member's lease goes on: its service loop has ended for the exec.
+                let prepared = state.beating(
+                    || -> Result<(OwnedFd, (OwnedFd, Option<compile::sysroot::Named>))> {
                         // The image is made resident before this member stops for the exec
                         // ([`service::image::resident`]), and the bytes checked are the copy's,
                         // which are the ones executed.
@@ -275,7 +277,8 @@ async fn member_loop(
                             }
                         };
                         Ok((new_image, backup))
-                    })();
+                    },
+                );
                 let (new_image, backup) = match prepared {
                     Ok(pair) => pair,
                     Err(error) => {
