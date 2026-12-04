@@ -1134,16 +1134,17 @@ impl Scheduler {
         }
         match (&request, completion) {
             (runtime::Request::Grow { .. }, Completion::Place { owner, blocks, .. }) => {
-                // The checkpoints the placement gave (an overwritten class's positions past its
-                // live page), which the request holds until a commit snapshots them.
+                // The overwritten classes' positions the placement gave: a live page, of which
+                // the machine never has a cell, and checkpoints, which the request holds until a
+                // commit snapshots them. A `Grow` answered `Shortage` placed none of them.
                 if let Some(entry) = self
                     .request_of(owner)
                     .and_then(|id| self.cache.get_mut(&id))
                 {
-                    entry.checkpoints.extend(
+                    entry.strays.extend(
                         blocks
                             .iter()
-                            .filter(|(class, at, _)| *at > 0 && self.overwritten.contains(class))
+                            .filter(|(class, ..)| self.overwritten.contains(class))
                             .map(|(class, at, _)| (*class, *at)),
                     );
                 }
@@ -1396,6 +1397,14 @@ impl Scheduler {
                         // checkpoint.
                         if let Some(entry) = self.cache.get_mut(&id) {
                             entry.restore = None;
+                            entry.strays.extend(
+                                tables
+                                    .iter()
+                                    .filter(|(class, at, _)| {
+                                        *at == 0 && self.overwritten.contains(class)
+                                    })
+                                    .map(|(class, at, _)| (*class, *at)),
+                            );
                         }
                         import.imported(Vec::new())
                     } else {

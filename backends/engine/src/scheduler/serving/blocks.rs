@@ -74,7 +74,7 @@ impl Scheduler {
             && let Some(entry) = self.cache.get_mut(&id)
         {
             for place in snapshots {
-                entry.checkpoints.remove(&place);
+                entry.strays.remove(&place);
             }
             entry.shared.extend(
                 publish
@@ -754,10 +754,11 @@ impl Scheduler {
                 }
             }
         }
-        // The checkpoints the machine releases leave the request's own; a preempted request
-        // also gives back those no commit snapshotted, and the live page of each overwritten
-        // context (position 0), of neither of which the machine has a cell: it computes its
-        // record again when it resumes, and its next `Grow` places the live page anew.
+        // The checkpoints the machine releases leave the request's strays; a preempted request
+        // also gives back every stray left, the checkpoints no commit snapshotted and the live
+        // pages the pool placed, of none of which the machine has a cell: it computes its record
+        // again when it resumes, and its next `Grow` places the live pages anew. A live page no
+        // placement gave (a `Grow` answered `Shortage`) is no stray, so no release names it.
         let released = self.cells(cells.iter().copied());
         let preempted = self.serving.preempted().contains(&id.0);
         if preempted {
@@ -773,17 +774,11 @@ impl Scheduler {
         let mut strays: Vec<(u8, u32)> = Vec::new();
         if let Some(entry) = self.cache.get_mut(&id) {
             for place in released {
-                entry.checkpoints.remove(&place);
+                entry.strays.remove(&place);
             }
             if preempted {
-                strays = std::mem::take(&mut entry.checkpoints).into_iter().collect();
+                strays = std::mem::take(&mut entry.strays).into_iter().collect();
             }
-        }
-        if preempted {
-            let mut live: Vec<(u8, u32)> =
-                self.overwritten.iter().map(|&class| (class, 0)).collect();
-            live.sort_unstable();
-            strays.splice(0..0, live);
         }
         let mut runs: Vec<(u8, u32, u32)> = strays
             .into_iter()
@@ -1067,12 +1062,14 @@ impl Scheduler {
 
         // Every position the request holds, by class: appended blocks through its committed
         // positions (a windowed context's from the first block its window still reads), and
-        // each overwritten context's live value.
+        // each overwritten context's live value the pool placed.
         let block = self.block_size.max(1);
         let mut tables: Vec<(u8, u32, u32)> = Vec::new();
         for (context, &class) in self.contexts.iter().enumerate() {
             if self.overwritten.contains(&class) {
-                tables.push((class, 0, 1));
+                if entry.strays.contains(&(class, 0)) {
+                    tables.push((class, 0, 1));
+                }
                 continue;
             }
             let window = self.windows.get(context).copied().unwrap_or(0);
@@ -1106,6 +1103,9 @@ impl Scheduler {
             entry.owner = Some((owner, group));
             entry.moving = true;
             entry.seen = false;
+            // The new owner holds nothing until its import lands; the old owner's strays are the
+            // lend's, released with it.
+            entry.strays.clear();
         }
         // The old owner, lent for the import, holds its slot row of the group it leaves until
         // the pool takes the import, which gives the lend back: the group counts it held until
@@ -1197,6 +1197,18 @@ impl Scheduler {
     /// A move's import on `owner` landed: commits every copied shared block under its key, or
     /// completes the move immediately if none were copied.
     pub(super) fn move_imported(&mut self, owner: OwnerId) {
+        // The import placed the live page of each overwritten context it named for the new
+        // owner, of which the machine has no cell.
+        let moving = &self.moving[&owner];
+        let live: Vec<(u8, u32)> = moving
+            .tables
+            .iter()
+            .filter(|(class, at, _)| *at == 0 && self.overwritten.contains(class))
+            .map(|(class, at, _)| (*class, *at))
+            .collect();
+        if let Some(entry) = self.cache.get_mut(&RequestId(moving.migrate.request())) {
+            entry.strays.extend(live);
+        }
         let commits: Vec<(u8, u32, Key)> = self.moving[&owner]
             .commits
             .iter()

@@ -14,7 +14,7 @@ use proto::request::FinishReason;
 use storage::Key;
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, BLOCK, Deployment, Harness, row_positions, token};
+use crate::harness::{A, BLOCK, Deployment, Harness, prompt, row_positions, token};
 
 /// The keys of every `Evict` the buffer pool took, in order.
 fn evicted(harness: &Harness) -> Vec<Key> {
@@ -957,4 +957,52 @@ fn concurrent_shortages_over_unheld_blocks_evict_once_in_batch_without_preemptin
         evict_requests.len(),
         total_evicted
     );
+}
+
+/// A request preempted before the pool placed its state's live page gives back only what it was
+/// granted. The third request maps the prefix the first published (its two blocks and the
+/// checkpoint of the overwritten context after them), and its first `Grow`, which would place the
+/// live page, is answered `Shortage` while the second request holds the room; it gives way. Every
+/// `Release` names positions its owner holds, so the pool accepts each one; every request runs to
+/// its end and the pool holds nothing once they have.
+#[test]
+fn a_request_preempted_before_its_live_page_is_placed_releases_only_what_it_holds() {
+    // Eight blocks of four positions per class, shared by an appended and an overwritten context.
+    let cache = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    let mut harness = Deployment::tokens().cache(&cache).kv_units(8).build();
+    let cached = harness.submit(token(1, 9, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(cached, FinishReason::MaxTokens));
+
+    let hogging = harness.submit(token(2, 9, 12));
+    let mut mapping = token(3, 10, 4);
+    mapping.prompt_token_ids = prompt(1, 9);
+    mapping.prompt_token_ids.extend(prompt(3, 1));
+    let mapping = harness.submit(mapping);
+    harness.settle(600);
+
+    let refused: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Release { .. })
+                && matches!(completion, Completion::Refused { .. })
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:?}");
+    assert!(shortages(&harness) > 0, "{}", harness.summary());
+    assert!(resumed(&mut harness) > 0, "a request gave way");
+    for (id, tokens) in [(hogging, 12), (mapping, 4)] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), tokens);
+    }
+    assert_eq!(harness.held(), 0);
+    assert!(harness.failure().is_none());
 }
