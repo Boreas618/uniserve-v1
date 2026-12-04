@@ -1550,6 +1550,10 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     HLSE_PDL_CONSTANT(q_norm_ptr);
     HLSE_PDL_CONSTANT(kv_norm_ptr);
     HLSE_PDL_CONSTANT(freq_ptr);
+    // Every thread releases the dependents right after its wait, before any work: the fused
+    // q-LoRA `wq_b` launched directly after it reads `q_kv` before its own wait, which this
+    // kernel's wait orders (`block_linear_sm100.cu`, op 14).
+    HLSE_PDL_TRIGGER_AFTER_WAIT();
     static constexpr bool YARN = (HLSE_YARN != 0);
     static constexpr int RATIO = HLSE_RATIO;
     const int64_t tok = blockIdx.x;
@@ -1582,7 +1586,10 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
     }
 
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
+    // The release follows at once, so the dependent's launch and its pre-wait work overlap this
+    // kernel's whole body; the dependent's own wait still waits for this grid to complete.
     DSV41_PDL_WAIT();
+    DSV41_PDL_RELEASE();
 
     if (warp < 5) {
         const int c8 = tid * 8;
@@ -1638,7 +1645,6 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
                 qr_scales_ptr[tok * 40 + c] = ec;
             }
         }
-        DSV41_PDL_RELEASE();
     } else {
         const int32_t slot = dsv41_ld_i32(slots_ptr + tok);
         if (slot >= 0) {
@@ -1738,7 +1744,6 @@ extern "C" __global__ void __launch_bounds__(224) split_q_kv_norm_commit_sm100(
                 *reinterpret_cast<float4*>(sc_dst + c8 + 4) = dsv41_ld_f32x4(pbase + 512 + c8 + 4);
             }
         }
-        DSV41_PDL_RELEASE();
     }
 }
 #endif

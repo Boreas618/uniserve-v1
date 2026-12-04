@@ -17,6 +17,9 @@ const BLOCK_LINEAR_SM100: Source = Source::Cuda {
         hlse::kernel_file!("block_linear_sm100.cu", "block_linear_sm100.cu"),
         // The Lamport data ring's layout, which op 6 stores into.
         hlse::kernel_file!("lamport_rings.cuh", "lamport_rings.cuh"),
+        // The split kernel launched directly before op 14, whose release after its wait the
+        // build verifies: op 14 reads `q_kv` before its own wait.
+        hlse::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
     ],
     module: "block_linear_sm100_build",
 };
@@ -1104,6 +1107,12 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
 operator! {
     /// Low-latency `wq_b` (`rows <= 8`, `depth == 1280`) with bit-exact q-LoRA RMSNorm + per-32
     /// MXFP8 quantization fused directly into the WarpSplitK kernel (`op=14`).
+    ///
+    /// The kernel reads `q_kv` and computes the whole projection before its dependency wait, so
+    /// the caller launches it directly after [`crate::kernels::SplitQKvNormCommit`]'s fused
+    /// kernel over the same `q_kv`, without compressed pools or swizzled scales: that kernel
+    /// releases its dependents only after its own wait, so `q_kv` is complete when this one
+    /// starts.
     BlockLinearQNorm, BlockLinearQNormArgs = "block_linear_qnorm" {
         q_kv: read,
         q_norm: read,

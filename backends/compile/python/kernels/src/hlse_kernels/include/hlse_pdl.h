@@ -41,8 +41,9 @@
 //
 // The check verifies the predecessor's statement on its PTX: every `griddepcontrol.launch_dependents`
 // of it is reached only through a `griddepcontrol.wait` on every path from its entry. A module
-// whose kernel names an upstream pointer is refused unless the module defines the named predecessor
-// and that verification holds. Which kernel the module's entry launches directly before which is
+// whose kernel names an upstream pointer is refused unless the module defines the named predecessor,
+// or its build states the predecessor's unit as another module's, with each variant's definitions
+// (`cuda.native`'s `predecessors`), and that verification holds. Which kernel the module's entry launches directly before which is
 // the declaration's to state; the check does not read the host's launch order. The data an
 // upstream pointer reaches is complete before the kernel starts, so the kernel may read it through
 // any path, the non-coherent one included; it writes it no more than any other pointer before its

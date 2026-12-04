@@ -41,7 +41,7 @@ use crate::kernels::{
     SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull, SelectTopkFullArgs,
     SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows, SplitQKvNormCommit,
     SplitQKvNormCommitArgs, start_compress, start_select_candidate_blocks_blkmax,
-    start_select_topk_candidates, start_select_topk_full_blkmax, start_split_q_kv_norm_commit,
+    start_select_topk_candidates, start_select_topk_full_blkmax,
     start_weights_proj,
 };
 use crate::linear::BlockScaled;
@@ -534,13 +534,18 @@ impl Attention {
         } else {
             Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8)
         };
-        // At 1-8 tokens on the layers without an indexer, nothing reads `qr` but `wq_b`, so `wq_b`
-        // normalizes and quantizes the q-LoRA rows of `q_kv` itself (BlockLinear op 14, the split's
-        // reduction tree and MXFP8 rounding, so `query` is the same bits) and follows `wq_kv`
-        // directly, while the split, started beside it, writes the window (and pool) KV rows; the
-        // attention that reads them follows the wait.
+        // At 1-8 tokens on the layers without an indexer or compressor, nothing reads `qr` but
+        // `wq_b`, so `wq_b` normalizes and quantizes the q-LoRA rows of `q_kv` itself (BlockLinear
+        // op 14, the split's reduction tree and MXFP8 rounding, so `query` is the same bits). The
+        // split, `wq_b` and the attention then form one chain on the forward's stream, each
+        // started by its predecessor's programmatic release: the split releases right after its
+        // wait, so `wq_b` reads `q_kv` and runs its whole projection while the split writes the
+        // window KV row, and `wq_b` releases right after its own wait, so the attention launches
+        // while `wq_b` stores. Each kernel's wait still waits for its predecessor's completion,
+        // so the attention reads the split's KV row and `wq_b`'s query.
         let q_norm_in_wq_b = sm100
             && self.indexer.is_none()
+            && compressor.is_none()
             && !swizzle_qr_scales
             && tokens <= 8
             && self.q_lora_rank == 1280
@@ -585,10 +590,8 @@ impl Attention {
                 pool_sc_plane,
             };
             if q_norm_in_wq_b {
-                let started = start_split_q_kv_norm_commit(split)?;
-                let query = self.wq_b.forward_qnorm(&q_kv, &self.q_norm, self.eps)?;
-                started.wait()?;
-                Some(query)
+                call::<SplitQKvNormCommit>(split)?;
+                Some(self.wq_b.forward_qnorm(&q_kv, &self.q_norm, self.eps)?)
             } else {
                 call::<SplitQKvNormCommit>(split)?;
                 None
@@ -597,9 +600,6 @@ impl Attention {
         drop(q_kv);
 
         let mut query = if let Some(query) = fused_query {
-            if let (Some(compressor), Some(projections)) = (compressor, &projections) {
-                launch_serial_compress(compressor, projections, batch, rotation, place)?;
-            }
             drop(projections);
             query.reshape(&[tokens, heads, dim])?
         } else if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {

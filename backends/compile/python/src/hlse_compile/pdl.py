@@ -34,9 +34,10 @@ pointer before its wait. The predecessor states that it releases its
 dependents after its wait (``HLSE_PDL_TRIGGER_AFTER_WAIT()``), and
 :func:`released` verifies that on its PTX. The compile driver refuses a
 module that declares an upstream pointer unless it defines the named
-predecessor with a verified statement (``cuda.Ordering``). Which kernel a
-module's entry launches directly before which is the declaration's to state:
-the check does not read the host's launch order.
+predecessor, or compiles another module's unit that does to PTX for the
+check (``cuda.objects``), with a verified statement (``cuda.Ordering``).
+Which kernel a module's entry launches directly before which is the
+declaration's to state: the check does not read the host's launch order.
 
 A kernel declares a pointer constant in its source, in its body, with
 ``HLSE_PDL_CONSTANT(parameter)`` for a pointer parameter or
