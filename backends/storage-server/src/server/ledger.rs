@@ -24,7 +24,7 @@
 //! with its deployment's buffer pool outside the ledger, is numbered from [`PARTS`] on, a range
 //! the ledger's numbers never reach.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::OwnedFd;
 
 use ::storage::protocol::{
@@ -41,6 +41,7 @@ use serde::{Deserialize, Serialize};
 pub(super) use evoserve_core::device_storage::{DeviceStorage, Input};
 
 use super::Server;
+use super::sessions::SegmentHolders;
 
 /// How many GPUs a host's ledger holds quotas on: the location numbers below it are GPUs, each
 /// given to a GPU's UUID as the server first sees it.
@@ -524,14 +525,48 @@ impl Server {
         }
     }
 
-    /// The KV cache segments of `deployment` whose storage the server still holds: those of
-    /// the storages its epochs retain, and of those a process allocated and has not put yet.
-    pub(super) fn retained_segments(&self, deployment: &str) -> BTreeSet<Segment> {
-        self.ledger
-            .list_storages()
-            .filter(|(_, storage)| self.names.deployment(storage.owner) == deployment)
-            .filter_map(|(id, _)| self.storages.get(id)?.record.segment)
-            .collect()
+    /// Who holds the memory of `deployment`'s buffer pool tables, as the ledger records it.
+    ///
+    /// Returns the live epochs, those the deployment's claim names and those with a session of
+    /// the pool still open or waiting for its engine's processes, whose ranks may still map what
+    /// they granted; and, for each KV cache segment whose storage the server still holds, the
+    /// epochs that hold it: those that retain its tensors, and the epoch of a process that
+    /// allocated it and has not put it yet. A segment's name says which epoch numbered it, not
+    /// which epoch holds its storage now: an epoch creates again the segments a predecessor gave
+    /// back under the predecessor's names.
+    pub(super) fn segment_holders(&mut self, deployment: &str) -> SegmentHolders {
+        let mut live = self.sessions.session_epochs(deployment);
+        let deployment_id = self.names.deployment_id(deployment);
+        if let Some(state) = self.ledger.deployment(deployment_id) {
+            live.extend(state.epochs.iter().copied());
+        }
+
+        let mut holders: BTreeMap<Segment, BTreeSet<u64>> = BTreeMap::new();
+        for (id, storage) in self.ledger.list_storages() {
+            if storage.owner != deployment_id {
+                continue;
+            }
+            let Some(segment) = self
+                .storages
+                .get(id)
+                .and_then(|backing| backing.record.segment)
+            else {
+                continue;
+            };
+            let epochs = holders.entry(segment).or_default();
+            for (key, location) in self.ledger.storage_tensors(*id) {
+                if let Some(tensor) = self.ledger.tensor(*key, *location) {
+                    epochs.extend(tensor.retainers.iter().map(|(_, _, epoch)| *epoch));
+                }
+            }
+            if let StorageState::Allocating(StorageHolder::Proc(holder))
+            | StorageState::Allocated(StorageHolder::Proc(holder)) = storage.state
+                && let Some(process) = self.ledger.proc(holder)
+            {
+                epochs.insert(process.epoch);
+            }
+        }
+        SegmentHolders { live, holders }
     }
 
     /// Starts the fence of process `kill` names: it is killed with its process group, and its
