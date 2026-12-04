@@ -1172,3 +1172,77 @@ fn a_put_that_meets_a_held_epochs_unpublished_copy_is_refused_and_frees_nothing(
     assert!(m.storage(served).is_some());
     assert_eq!(m.quota(1, 0).storages, 64);
 }
+
+/// A restore that meets, on the GPU, the copy of its key that an epoch held and not published put
+/// merges nothing into it: the copy fails and its target is freed, the trial's copy keeps its
+/// storage and retainers, and the restored epoch's copy stays in host storage.
+#[test]
+fn a_restore_that_meets_a_held_epochs_unpublished_copy_merges_nothing() {
+    // Epoch 1 puts key 0 on GPU 0 and offloads it to host storage.
+    let mut m = claimed();
+    put_shared(&mut m, 0..1, 32);
+    m.take(Input::Offload {
+        head: 1,
+        epoch: 1,
+        host: HOST,
+        tag: 5,
+    });
+    let Some(Output::Move(mv)) = outputs(&mut m).pop() else {
+        panic!("one copy to host storage")
+    };
+    let host = mv.target();
+    m.take(mv.done(32));
+    outputs(&mut m);
+
+    // Its successor, epoch 2, puts key 0 on GPU 0 while it is on trial.
+    m.take(Input::Claim {
+        head: 1,
+        claimant: 0,
+        scopes: vec![1],
+        epoch: 2,
+        retire: vec![],
+        secret: SECRET,
+    });
+    outputs(&mut m);
+    m.take(Input::LaunchProc {
+        proc_id: 20,
+        identity: ProcIdentity {
+            deployment: 1,
+            scope: 1,
+            generation: 2,
+        },
+        epoch: 2,
+        token: Some(SECRET),
+    });
+    m.take(Input::ConnectProc { proc_id: 20 });
+    let trial = allocate(&mut m, 20, 0, 32, 32).expect("granted");
+    m.take(Input::Put {
+        proc_id: 20,
+        tensors: vec![put(key(0), TensorAccess::Shared, trial, 0, 32)],
+    });
+    assert_eq!(outputs(&mut m), vec![Output::Done(Done::Put)]);
+    let retainers = m.tensor(key(0), 0).map(|t| t.retainers.clone());
+
+    m.take(Input::Restore {
+        head: 1,
+        epoch: 1,
+        tag: 6,
+    });
+    let Some(Output::Move(mv)) = outputs(&mut m).pop() else {
+        panic!("one copy back to the GPU")
+    };
+    let target = mv.target();
+    m.take(mv.done(32));
+
+    let out = outputs(&mut m);
+    assert!(out.contains(&Output::Refused {
+        reason: Refusal::HiddenCopy
+    }));
+    assert!(m.storage(target).is_none());
+    assert_eq!(
+        m.tensor(key(0), 0)
+            .map(|t| (t.storage, t.retainers.clone())),
+        Some((trial, retainers.unwrap()))
+    );
+    assert_eq!(m.tensor(key(0), HOST).map(|t| t.storage), Some(host));
+}

@@ -603,6 +603,67 @@ impl DeviceStorage {
         set_u64_contains(&self.deployments[d_idx].1.discarded, t.publisher.1)
     }
 
+    /// Whether every retainer of `t` reads `c` ([`DeviceStorageSpec::seen_by`]).
+    pub(crate) fn seen_by(&self, t: &TensorRecord, c: &TensorRecord) -> (res: bool)
+        requires
+            self.wf_struct(),
+            t.wf(),
+            c.wf(),
+        ensures
+            res == self.spec_view().seen_by(t.spec_view(), c.spec_view()),
+    {
+        if self.dropped(c) {
+            return true;
+        }
+        let d_idx = match self.find_dep(c.publisher.0) {
+            Some(idx) => idx,
+            None => {
+                proof {
+                    assert(self.spec_view().dep_of(c.publisher.0).private_epochs() =~= Set::empty());
+                }
+                return true;
+            }
+        };
+        let private = self.deployments[d_idx].1.private_epochs();
+        if !set_u64_contains(&private, c.publisher.1) {
+            return true;
+        }
+        let ghost hidden = !self.spec_view().dropped(c.spec_view())
+            && self.spec_view().dep_of(c.publisher.0).private_epochs().contains(c.publisher.1);
+        proof {
+            assert(hidden);
+        }
+        // The copy is private to its epoch: every retainer must be of that epoch.
+        let mut i: usize = 0;
+        while i < t.retainers.len()
+            invariant
+                hidden == (!self.spec_view().dropped(c.spec_view())
+                    && self.spec_view().dep_of(c.publisher.0).private_epochs().contains(c.publisher.1)),
+                hidden,
+                0 <= i <= t.retainers@.len(),
+                forall|j: int| 0 <= j < i ==> (#[trigger] t.retainers@[j]).2 == c.publisher.1,
+            decreases t.retainers@.len() - i,
+        {
+            if t.retainers[i].2 != c.publisher.1 {
+                proof {
+                    let r = t.retainers@[i as int];
+                    assert(t.retainers@.contains(r));
+                    assert(t.spec_view().retainers.contains(r));
+                    assert(!(forall|x: Retainer| #[trigger] t.spec_view().retainers.contains(x) ==> x.2 == c.publisher.1));
+                }
+                return false;
+            }
+            i += 1;
+        }
+        proof {
+            assert forall|r: Retainer| #[trigger] t.spec_view().retainers.contains(r) implies r.2 == c.publisher.1 by {
+                assert(t.retainers@.contains(r));
+                let j = choose|j: int| 0 <= j < t.retainers@.len() && t.retainers@[j] == r;
+            };
+        }
+        true
+    }
+
     pub(crate) fn superseded(&self, writer: ProcId, requester: ProcId) -> (res: bool)
         requires
             self.wf_struct(),

@@ -406,7 +406,8 @@ pub(super) fn refused(reason: Refusal, what: &str) -> (ErrorKind, String) {
         Refusal::HiddenCopy => (
             ErrorKind::Invalid,
             "an epoch of the deployment that is held and not published reads its copy of the \
-             key at the location; its successor maps that copy once the epoch is published",
+             key at the location; another epoch's put or move takes it or merges into it only \
+             once that epoch is published or discarded",
         ),
         Refusal::QuotaExceeded => (
             ErrorKind::Quota,

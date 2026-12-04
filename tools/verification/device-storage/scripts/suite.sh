@@ -26,6 +26,7 @@ MC_Tasks EarlyEnd TaskEnd
 MC_Quota ShrinkingLimit QuotaBound
 MC_Quota UnadmittedReplace,HiddenReplace QuotaBound
 MC_Quota HiddenReplace CopyKept
+MC_TrialMoves HiddenMerge MergeSeen
 MC_Quota StaleAccess Scoped
 MC_Foreign ForeignRead Scoped
 MC_Restart KeptChildReservation ReservedLive

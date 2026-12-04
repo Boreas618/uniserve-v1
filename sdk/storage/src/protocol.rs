@@ -326,7 +326,11 @@ pub enum Request {
     /// size on its GPU, admitted against the GPU's quota (refused, moving
     /// nothing, past the quota), and copies each storage there; then the
     /// tensors' copies lie on those GPUs again and the host copies are
-    /// released. Responded with `Moved` once every copy ended.
+    /// released. A key that already has a copy on the GPU keeps that copy,
+    /// which the restored epoch then retains; a copy that an epoch held and
+    /// not published put there is that epoch's alone, and the copy that would
+    /// merge into it fails, refused, until that epoch is published or
+    /// discarded. Responded with `Moved` once every copy ended.
     Restore { epoch: u64 },
     /// The copies of `keys` that exist at the locations `at` lists (at
     /// every location when `at` is empty), with their storages'

@@ -139,6 +139,10 @@ EarlyPublish == H("EarlyPublish")
 \* copy of an epoch held and not published moves to the caller's storage with its retainers, and
 \* the storage that epoch's processes read is released.
 HiddenReplace == H("HiddenReplace")
+\* A relocation merges a moved copy's retainers into the copy of its key at the target whatever
+\* epoch published that copy: the retainers of an epoch that does not see the copy, which an
+\* epoch held and not published put, come to lie on it.
+HiddenMerge == H("HiddenMerge")
 \* A head reclaims an epoch it previously discarded on trial under the same claim, and
 \* publishing does not clear it from `disc`, leaving the committed epoch permanently private.
 DiscardedReuse == H("DiscardedReuse")
@@ -201,6 +205,14 @@ Sees(p, t) ==
 (* `dropped`: the epoch that published a tensor was discarded after a      *)
 (* rolled-back trial, so no process reads the tensor as its epoch's own.   *)
 Dropped(t) == t.pub[2] \in dep[t.pub[1]].disc
+
+(* Every retainer of copy `t` reads copy `c` of its deployment: `c` is of  *)
+(* the retainer's epoch or of an epoch that is not private, or `c`'s epoch *)
+(* was discarded. A relocation merges `t` into `c` only then.              *)
+SeenBy(t, c) ==
+    \/ Dropped(c)
+    \/ c.pub[2] \notin Private(c.pub[1])
+    \/ \A r \in t.ret : r[3] = c.pub[2]
 
 Exists(id) == ten[id].on
 RetainedBy(id, d) == Exists(id) /\ \E r \in ten[id].ret : r[1] = d
@@ -712,8 +724,10 @@ MoveBegin(h, targets) ==
 (* A move's copy of `src` into `tgt`, `observed` bytes long, ended: each    *)
 (* copy in `src` is keyed anew by `tgt`'s location and lies in `tgt`; a key *)
 (* that has a copy there keeps that copy, which takes over this one's       *)
-(* retainers. `src` is freed, and `tgt` is retained at its observed size,   *)
-(* or freed when no copy moved into it.                                     *)
+(* retainers when they read it (`SeenBy`): the copy of an epoch held and    *)
+(* not published is that epoch's, and a move that would merge into it      *)
+(* fails. `src` is freed, and `tgt` is retained at its observed size, or    *)
+(* freed when no copy moved into it.                                        *)
 Relocate(src, tgt, observed) ==
     LET d == sto[tgt].dep
         l == sto[tgt].loc
@@ -735,6 +749,7 @@ Relocate(src, tgt, observed) ==
     /\ sto[src].size <= observed
     /\ \A id \in Ids : (moved(id) /\ Exists(there(id))) =>
           ((ten[there(id)].pub[1] = d \/ ForeignMerge) /\ ten[there(id)].acc = "ro")
+    /\ \A id \in Ids : (moved(id) /\ Exists(there(id))) => (SeenBy(ten[id], ten[there(id)]) \/ HiddenMerge)
     /\ Admits(d, l, IF kept THEN observed ELSE 0, sto[tgt].size)
     /\ ten' = tens1
     /\ sto' = [s \in Storages |->
