@@ -1,20 +1,22 @@
 """The gated delta rule's kernels on a GPU.
 
 The kernels are ``packages/kernels/builtin-kernels``' ``recurrent`` sources.
-The operator computes the rule by two algorithms, the recurrence and the
-chunked rule, and a row takes the one its own advance calls for
-(``gated_delta_rule.py``): a row's outputs and state are the same numbers
-whatever else its step holds and whichever form of the chunked rule's scan
-the step's memory selects. A request's state is a page of the device arena,
-named by its byte offset (``hlse::context::Field``): the kernels read and
-write exactly the pages a step's columns name, wherever they lie, and leave
-every other byte of the arena as it was.
+A packed step runs the chunked rule (``gdn_chunk.cu``) over every row, which
+solves a row of several new tokens in chunks and advances a row of one by the
+FP32 recurrence, so a row's outputs and state are the same numbers whatever
+else its step holds; a decode or a verification runs the recurrence
+(``gated_delta_rule.py``, ``gdn_cuda.cu``). A request's state is a page of the
+device arena, named by its byte offset (``hlse::context::Field``): the
+kernels read and write exactly the pages a step's columns name, wherever they
+lie, and leave every other byte of the arena as it was.
 
 These tests launch the Triton programs as the operator does, and the CUDA
-recurrence compiled by nvcc as its build states it, and compare bit for bit.
-The reference layout puts page ``i`` at ``i · page_bytes``, the layout of a
-pool of fixed-size blocks; the scattered layout puts the same pages in a
-permuted order at 256-byte-aligned offsets with gaps of noise between them.
+kernels compiled by nvcc as their builds state them, and compare bit for bit
+where the arithmetic is the same and against the rule in float64 where the
+chunked rule's 16-bit products round it. The reference layout puts page ``i``
+at ``i · page_bytes``, the layout of a pool of fixed-size blocks; the
+scattered layout puts the same pages in a permuted order at 256-byte-aligned
+offsets with gaps of noise between them.
 """
 
 from __future__ import annotations
@@ -51,18 +53,19 @@ KERNELS = (
 )
 SOURCE = KERNELS / "gated_delta_rule.py"
 CUDA_SOURCE = KERNELS / "gdn_cuda.cu"
+CHUNK_SOURCE = KERNELS / "gdn_chunk.cu"
 
 #: Qwen3.6's head widths, over a quarter of its heads (one tensor-parallel
 #: rank's share).
 KEY_HEADS, VALUE_HEADS, KEY_DIM, VALUE_DIM = 2, 4, 128, 128
 
-#: The chunk the operator solves together, and the block-doubling levels of
-#: its inverse.
-CHUNK, LEVELS = 64, 6
+#: The tokens the chunked rule solves together, and the value columns one of
+#: its CTAs owns; the norm's cluster joins a head's CTAs.
+CHUNK, BLOCK_V = 64, 32
 
-#: The recurrence takes every row: a step whose rows advance by one token at
-#: most.
-UNBOUNDED = 2**31 - 1
+#: The chunked rule's dynamic shared memory for 16-bit activations,
+#: ``sizeof(Shared)`` of ``gdn_chunk.cu`` as ``gdn_chunk_build.py`` states it.
+CHUNK_SHARED = 126976
 
 #: The alignment of every page in the arena (`hlse::context::PAGE_ALIGN`).
 PAGE_ALIGN = 256
@@ -290,101 +293,52 @@ def _activations(
 
 def _step(
     kernels: ModuleType,
+    chunked,
     inputs: dict[str, torch.Tensor],
     rows: list[Row],
-    two_stage: bool = False,
     span: int = 0,
     scattered: bool = True,
     dtype: torch.dtype = torch.float32,
+    value_rows: bool = False,
+    norm: bool = False,
 ) -> Step:
     """One step over ``rows``, launched as the operator launches it.
 
-    Both algorithms run over a packed step (``span`` zero), the chunked
-    rule's scan in its two-stage form when ``two_stage``; the recurrence alone
-    runs over a step of one stride, which lays every row's span of ``span``
-    tokens out whole and, above one token, keeps the state after each token
-    (a verification).
+    A packed step (``span`` zero) runs the chunked rule, with the gated norm
+    fused when ``norm``; a step of one stride runs the Triton recurrence,
+    which lays every row's span of ``span`` tokens out whole and, above one
+    token, keeps the state after each token (a verification).
     """
     columns = _columns(rows, span)
     tokens = int(columns["offsets"][-1])
     per_token = span > 1
     arena, live, kept, after = _layout(inputs, rows, tokens, scattered, dtype)
     before = arena.clone()
+    act = _activations(inputs, rows, span)
+    out = torch.empty(
+        tokens, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+
+    if span == 0:
+        module = chunked(norm, value_rows, dtype)
+        _chunk(module, act, inputs, columns, (live, kept), arena, out, norm)
+        return Step(out, arena, before, live, kept, [])
 
     live_t, kept_t = _pages(live), _pages(kept)
     token_t = _pages(after if per_token else [NO_PAGE] * tokens)
-    act = _activations(inputs, rows, span)
-    query, key, value = act["query"], act["key"], act["value"]
-    a, b = act["a"], act["b"]
-    a_log, dt_bias = inputs["a_log"], inputs["dt_bias"]
-    offsets, queries = columns["offsets"], columns["queries"]
-    lengths, checkpoints = columns["lengths"], columns["checkpoints"]
     # The programs address the whole arena in the state's element type.
     state = arena.view(dtype)
-
-    bf16 = {"dtype": torch.bfloat16, "device": "cuda"}
-    out = torch.empty(tokens, VALUE_HEADS, VALUE_DIM, **bf16)
-    row_stride, gate_stride = act["qkv"].stride(0), a.stride(0)
-    scale = KEY_DIM**-0.5
-    chunked = span == 0
-    recurrent_tokens = 1 if chunked else UNBOUNDED
-    rows_n = len(rows)
-    heads = {
-        "KEY_HEADS": KEY_HEADS,
-        "VALUE_HEADS": VALUE_HEADS,
-        "KEY_DIM": KEY_DIM,
-        "VALUE_DIM": VALUE_DIM,
-    }
-
-    if chunked:
-        max_chunks = -(-tokens // CHUNK) + 1
-        w = torch.empty(tokens, VALUE_HEADS, KEY_DIM, **bf16)
-        u = torch.empty(tokens, VALUE_HEADS, VALUE_DIM, **bf16)
-        gamma = torch.empty(
-            tokens, VALUE_HEADS, dtype=torch.float32, device="cuda"
-        )
-        kernels._gdn_chunk_prepare_kernel[(max_chunks, VALUE_HEADS, rows_n)](
-            key, value, a, b, a_log, dt_bias, offsets, queries, lengths,
-            live_t, w, u, gamma, row_stride, gate_stride, recurrent_tokens,
-            **heads, CHUNK=CHUNK, LEVELS=LEVELS, FAST_TF32=True, DOT_MODE=1,
-            num_warps=8,
-        )  # fmt: skip
-        if two_stage:
-            block = 64
-            grid = (VALUE_DIM // block, VALUE_HEADS, rows_n)
-            kernels._gdn_chunk_recurrence_kernel[grid](
-                query, key, w, u, gamma, offsets, queries, lengths, live_t,
-                checkpoints, kept_t, state, out, row_stride, scale,
-                recurrent_tokens, **heads, BLOCK=block, CHUNK=CHUNK,
-                VALUE_ROWS=False, DOT_MODE=1, num_warps=8,
-            )  # fmt: skip
-        else:
-            slots = tokens // CHUNK + 2 * rows_n
-            chunk_states = torch.empty(
-                slots, VALUE_HEADS, KEY_DIM, VALUE_DIM, **bf16
-            )
-            block = 32
-            grid = (VALUE_DIM // block, VALUE_HEADS, rows_n)
-            kernels._gdn_chunk_state_kernel[grid](
-                key, w, u, gamma, offsets, queries, lengths, live_t,
-                checkpoints, kept_t, state, chunk_states, row_stride,
-                recurrent_tokens, **heads, BLOCK=block, CHUNK=CHUNK,
-                VALUE_ROWS=False, DOT_MODE=1, num_warps=4, num_stages=3,
-            )  # fmt: skip
-            block = 64
-            grid = (max_chunks * (VALUE_DIM // block), VALUE_HEADS, rows_n)
-            kernels._gdn_chunk_output_kernel[grid](
-                query, key, u, gamma, chunk_states, offsets, queries, lengths,
-                live_t, out, row_stride, scale, recurrent_tokens, **heads,
-                BLOCK=block, CHUNK=CHUNK, DOT_MODE=1, num_warps=8,
-            )  # fmt: skip
-
+    row_stride, gate_stride = act["qkv"].stride(0), act["a"].stride(0)
     block = 64
-    kernels._gated_delta_rule_kernel[(VALUE_DIM // block, VALUE_HEADS, rows_n)](
-        query, key, value, a, b, a_log, dt_bias, offsets, queries, lengths,
-        live_t, checkpoints, kept_t, token_t, state, out, row_stride,
-        gate_stride, scale, int(per_token), recurrent_tokens, tokens, **heads,
-        BLOCK=block, VALUE_ROWS=False, num_warps=4,
+    grid = (VALUE_DIM // block, VALUE_HEADS, len(rows))
+    kernels._gated_delta_rule_kernel[grid](
+        act["query"], act["key"], act["value"], act["a"], act["b"],
+        inputs["a_log"], inputs["dt_bias"], columns["offsets"],
+        columns["queries"], columns["lengths"], live_t, columns["checkpoints"],
+        kept_t, token_t, state, out, row_stride, gate_stride, KEY_DIM**-0.5,
+        int(per_token), tokens, KEY_HEADS=KEY_HEADS, VALUE_HEADS=VALUE_HEADS,
+        KEY_DIM=KEY_DIM, VALUE_DIM=VALUE_DIM, BLOCK=block,
+        VALUE_ROWS=value_rows, num_warps=4,
     )  # fmt: skip
     torch.cuda.synchronize()
     return Step(out, arena, before, live, kept, after if per_token else [])
@@ -416,19 +370,20 @@ def _same_pages(left: Step, right: Step, dtype: torch.dtype) -> None:
     "dtype", [torch.float32, torch.bfloat16], ids=["f32", "bf16"]
 )
 @pytest.mark.parametrize(
-    ("rows", "two_stage", "span"),
+    ("rows", "span", "value_rows"),
     [
-        ([PROMPT, DECODE, PADDING], False, 0),
-        ([PROMPT, DECODE, PADDING], True, 0),
-        ([VERIFY, PADDING], False, 3),
+        ([PROMPT, DECODE, PADDING], 0, False),
+        ([PROMPT, DECODE, PADDING], 0, True),
+        ([VERIFY, PADDING], 3, False),
     ],
-    ids=["three-stage", "two-stage", "verification"],
+    ids=["packed", "packed-value-rows", "verification"],
 )
 def test_scattered_pages_compute_what_the_block_layout_does(
-    kernels, inputs, rows, two_stage, span, dtype
+    kernels, chunked, inputs, rows, span, value_rows, dtype
 ):
-    dense = _step(kernels, inputs, rows, two_stage, span, False, dtype)
-    scattered = _step(kernels, inputs, rows, two_stage, span, True, dtype)
+    step = (kernels, chunked, inputs, rows, span)
+    dense = _step(*step, False, dtype, value_rows)
+    scattered = _step(*step, True, dtype, value_rows)
 
     assert torch.equal(dense.out, scattered.out)
     _same_pages(dense, scattered, dtype)
@@ -439,17 +394,11 @@ def test_scattered_pages_compute_what_the_block_layout_does(
     assert torch.equal(padded, torch.zeros_like(padded))
 
 
-def test_the_two_scan_forms_compute_the_same_values(kernels, inputs):
-    three = _step(kernels, inputs, [PROMPT, DECODE], two_stage=False)
-    two = _step(kernels, inputs, [PROMPT, DECODE], two_stage=True)
-
-    assert torch.equal(three.out, two.out)
-    _same_pages(three, two, torch.float32)
-
-
-def test_a_prompt_computes_the_same_values_beside_a_decode(kernels, inputs):
-    alone = _step(kernels, inputs, [PROMPT])
-    mixed = _step(kernels, inputs, [PROMPT, DECODE])
+def test_a_prompt_computes_the_same_values_beside_a_decode(
+    kernels, chunked, inputs
+):
+    alone = _step(kernels, chunked, inputs, [PROMPT])
+    mixed = _step(kernels, chunked, inputs, [PROMPT, DECODE])
 
     assert torch.equal(alone.out, mixed.out[: PROMPT.count])
     for role in ("live", "kept"):
@@ -459,9 +408,11 @@ def test_a_prompt_computes_the_same_values_beside_a_decode(kernels, inputs):
         )
 
 
-def test_a_decode_computes_the_same_values_beside_a_prompt(kernels, inputs):
-    alone = _step(kernels, inputs, [DECODE], span=1)
-    mixed = _step(kernels, inputs, [PROMPT, DECODE])
+def test_a_one_token_row_computes_the_same_values_beside_a_prompt(
+    kernels, chunked, inputs
+):
+    alone = _step(kernels, chunked, inputs, [DECODE])
+    mixed = _step(kernels, chunked, inputs, [PROMPT, DECODE])
 
     assert torch.equal(alone.out, mixed.out[PROMPT.count :])
     assert torch.equal(
@@ -470,9 +421,123 @@ def test_a_decode_computes_the_same_values_beside_a_prompt(kernels, inputs):
     )
 
 
-def test_a_decode_computes_the_same_values_in_a_wider_stride(kernels, inputs):
-    alone = _step(kernels, inputs, [DECODE], span=1)
-    strided = _step(kernels, inputs, [DECODE], span=2)
+#: A position inside the chunk 128 .. 192 of the prompt's positions 70 .. 220.
+SPLIT = 150
+
+
+def test_a_checkpoint_inside_a_chunk_holds_what_a_step_ending_there_leaves(
+    kernels, chunked, inputs
+):
+    """A checkpoint at any position, and the step's numbers around it.
+
+    A row cuts its chunks at its checkpoint, so the prompt that keeps a
+    checkpoint at ``SPLIT`` computes what a step ending at ``SPLIT`` and the
+    step resuming from its page compute, bit for bit: the same chunks over the
+    same FP32 state.
+    """
+    whole = Row(count=PROMPT.count, end=PROMPT.end, state=0, checkpoint=SPLIT)
+    head = Row(count=SPLIT - (PROMPT.end - PROMPT.count), end=SPLIT, state=0)
+    one = _step(kernels, chunked, inputs, [whole])
+    first = _step(kernels, chunked, inputs, [head])
+
+    resumed = dict(inputs)
+    resumed["states"] = inputs["states"].clone()
+    left = first.page(first.live[0], torch.float32).view(torch.float32)
+    resumed["states"][3] = left.view(VALUE_HEADS, KEY_DIM, VALUE_DIM)
+    tail = Row(count=PROMPT.end - SPLIT, end=PROMPT.end, state=3)
+    second = _step(kernels, chunked, resumed, [tail])
+
+    assert torch.equal(
+        one.page(one.kept[0], torch.float32),
+        first.page(first.live[0], torch.float32),
+    )
+    assert torch.equal(one.out[: head.count], first.out)
+    assert torch.equal(one.out[head.count :], second.out)
+    assert torch.equal(
+        one.page(one.live[0], torch.float32),
+        second.page(second.live[0], torch.float32),
+    )
+
+
+#: The BF16 roundings one chunk's state and outputs pass through on the
+#: chunked rule's path (``gdn_chunk.cu``): q̂ and k̂, M, the inverse's 8 × 8
+#: blocks and the two intermediates of each of its three merges, T diag(β),
+#: the staged state, γ ⊙ K̂S and V − γ ⊙ K̂S, the two roundings of U, the
+#: scores and the output.
+CHUNK_ROUNDINGS = 18
+
+#: BF16's unit roundoff.
+BF16_UNIT = 2.0**-8
+
+
+def test_the_chunked_rule_computes_the_rule_within_its_bf16_roundings(
+    kernels, chunked, inputs
+):
+    """The prompt's outputs and state against the rule in float64.
+
+    The rule's step is non-expansive in the state, so the roundings of the
+    prompt's chunks add: by the probabilistic bound (``LAMBDA``) the state
+    stays within ``λ·√(n)·u`` of the float64 rule relative to the largest
+    ``‖S‖_F + ‖v‖₂`` a head reaches, and each head's outputs within the same
+    of their own norm, for ``n`` the BF16 roundings of all the prompt's
+    chunks and ``u`` BF16's unit roundoff.
+    """
+    step = _step(kernels, chunked, inputs, [PROMPT])
+    first = PROMPT.end - PROMPT.count
+    state, _, magnitude, outputs = _reference(
+        inputs, inputs["states"][0], first, PROMPT.end
+    )
+
+    chunks = -(-PROMPT.end // CHUNK) - first // CHUNK
+    bound = LAMBDA * (chunks * CHUNK_ROUNDINGS) ** 0.5 * BF16_UNIT
+    shape = (VALUE_HEADS, KEY_DIM, VALUE_DIM)
+    held = step.page(step.live[0], torch.float32).view(torch.float32)
+    error = (held.view(shape).double() - state).flatten(1).norm(dim=1)
+    assert (error / magnitude <= bound).all()
+
+    computed = step.out.double().transpose(0, 1).flatten(1)
+    expected = outputs.transpose(0, 1).flatten(1)
+    error = (computed - expected).norm(dim=1) / expected.norm(dim=1)
+    assert (error <= bound).all()
+
+
+def test_the_fused_norm_computes_the_gated_norm_of_the_outputs(
+    kernels, chunked, inputs
+):
+    """The chunked rule's fused norm, against the norm of its outputs.
+
+    The norm of ``gated_rms_norm.py`` over each head's columns, in FP32 on
+    the rounded outputs: the fused kernel sums a token's squares over its
+    cluster's CTAs in another order, which can move the BF16 result by one
+    unit in the last place. The state is the same either way.
+    """
+    rows = [PROMPT, DECODE, PADDING]
+    plain = _step(kernels, chunked, inputs, rows)
+    fused = _step(kernels, chunked, inputs, rows, norm=True)
+
+    o = plain.out.float()
+    z = _activations(inputs, rows, 0)["z"].float().view(o.shape)
+    variance = (o * o).mean(-1, keepdim=True)
+    normalized = o * torch.rsqrt(variance + 1e-6) * inputs["norm"].float()
+    expected = (normalized * torch.nn.functional.silu(z)).to(torch.bfloat16)
+
+    bf16_ulp = 2**-7
+    torch.testing.assert_close(
+        fused.out.float(),
+        expected.float(),
+        rtol=bf16_ulp,
+        atol=bf16_ulp * expected.float().abs().max().item(),
+    )
+    _same_pages(plain, fused, torch.float32)
+    padded = fused.out[PROMPT.count + DECODE.count :]
+    assert torch.equal(padded, torch.zeros_like(padded))
+
+
+def test_a_decode_computes_the_same_values_in_a_wider_stride(
+    kernels, chunked, inputs
+):
+    alone = _step(kernels, chunked, inputs, [DECODE], span=1)
+    strided = _step(kernels, chunked, inputs, [DECODE], span=2)
 
     assert torch.equal(alone.out[0], strided.out[0])
     assert torch.equal(
@@ -592,7 +657,6 @@ def _cuda_step(
         (act["a"].stride(0), ctypes.c_int32),
         (KEY_DIM**-0.5, ctypes.c_float),
         (int(per_token), ctypes.c_int32),
-        (UNBOUNDED, ctypes.c_int32),
         (tokens, ctypes.c_int32),
     ]
     fused = kernel == "gdn_recurrent_norm_kernel"
@@ -782,6 +846,104 @@ def _launch(
     torch.cuda.synchronize()
 
 
+@pytest.fixture(scope="module")
+def chunked(tmp_path_factory):
+    """The chunked rule's modules by norm, state layout and state type.
+
+    ``chunked(norm, value_rows, dtype)`` is the module of ``gdn_chunk.cu`` for
+    BF16 activations and a state of element type ``dtype``, compiled by nvcc
+    with the definitions its build states, once on first use.
+    """
+    from cuda.bindings import driver
+
+    directory = tmp_path_factory.mktemp("gdn_chunk")
+    modules: dict[tuple[bool, bool, torch.dtype], object] = {}
+
+    def module(norm: bool, value_rows: bool, dtype: torch.dtype) -> object:
+        key = (norm, value_rows, dtype)
+        if key in modules:
+            return modules[key]
+
+        cubin = directory / f"chunk_{len(modules)}.cubin"
+        definitions = {
+            "HLSE_DTYPE": 1,
+            "HLSE_STATE_DTYPE": CUDA_TYPES[dtype],
+            "HLSE_KEY_HEADS": KEY_HEADS,
+            "HLSE_VALUE_HEADS": VALUE_HEADS,
+            "HLSE_VALUE_DIM": VALUE_DIM,
+            "HLSE_VALUE_ROWS": int(value_rows),
+            "HLSE_NORM": int(norm),
+        }
+        _nvcc(CHUNK_SOURCE, cubin, definitions)
+        torch.zeros(1, device="cuda")
+        loaded = _checked(driver.cuModuleLoadData(cubin.read_bytes()))
+        modules[key] = loaded
+        return loaded
+
+    yield module
+    for loaded in modules.values():
+        _checked(driver.cuModuleUnload(loaded))
+
+
+def _chunk(
+    module,
+    act: dict[str, torch.Tensor],
+    inputs: dict[str, torch.Tensor],
+    columns: dict[str, torch.Tensor],
+    pages: tuple[list[int], list[int]],
+    arena: torch.Tensor,
+    out: torch.Tensor,
+    norm: bool,
+) -> None:
+    """Launches the chunked rule of ``module`` over a packed step.
+
+    ``pages`` are each row's page and checkpoint page; with ``norm`` the
+    kernel applies the gated norm (SiLU gate, Qwen3.6's) to its outputs, a
+    head's CTAs one cluster.
+    """
+    pointer, i32, f32 = ctypes.c_void_p, ctypes.c_int32, ctypes.c_float
+    live, kept = pages
+    arguments = [
+        (act["query"], pointer),
+        (act["key"], pointer),
+        (act["value"], pointer),
+        (act["a"], pointer),
+        (act["b"], pointer),
+        (inputs["a_log"], pointer),
+        (inputs["dt_bias"], pointer),
+        (columns["offsets"], pointer),
+        (columns["queries"], pointer),
+        (columns["lengths"], pointer),
+        (_pages(live), pointer),
+        (columns["checkpoints"], pointer),
+        (_pages(kept), pointer),
+        (arena, pointer),
+        (out, pointer),
+        (act["qkv"].stride(0), i32),
+        (act["a"].stride(0), i32),
+        (KEY_DIM**-0.5, f32),
+        (out.shape[0], i32),
+    ]
+    if norm:
+        arguments += [
+            (act["z"], pointer),
+            (inputs["norm"], pointer),
+            (act["z"].stride(0), i32),
+            (1e-6, f32),
+            (0, i32),
+        ]
+    blocks = VALUE_DIM // BLOCK_V
+    _launch(
+        module,
+        "gdn_chunk_kernel",
+        (blocks, VALUE_HEADS, len(live)),
+        128,
+        arguments,
+        blocks if norm else 1,
+        shared=CHUNK_SHARED,
+    )
+
+
 def _windows(
     rows: list[Row], tokens: int
 ) -> tuple[torch.Tensor, list[int], list[int], list[int]]:
@@ -897,7 +1059,6 @@ def _fusion_step(
             (act["a"].stride(0), i32),
             (KEY_DIM**-0.5, f32),
             (int(per_token), i32),
-            (UNBOUNDED, i32),
             (tokens, i32),
             *norm,
         ]
@@ -933,7 +1094,6 @@ def _fusion_step(
         (KEY_DIM**-0.5, f32),
         (int(per_token), i32),
         (int(per_token), i32),
-        (UNBOUNDED, i32),
         (tokens, i32),
         *norm,
     ]
@@ -1066,7 +1226,7 @@ def long_inputs() -> dict[str, torch.Tensor]:
 
 def _reference(
     inputs: dict[str, torch.Tensor], state: torch.Tensor, first: int, last: int
-) -> tuple[torch.Tensor, dict[int, torch.Tensor], torch.Tensor]:
+) -> tuple[torch.Tensor, dict[int, torch.Tensor], torch.Tensor, torch.Tensor]:
     """The rule over tokens ``first .. last`` from ``state`` in float64.
 
     Computes the formula of ``gated_delta_rule.py`` on the BF16 inputs the
@@ -1074,9 +1234,10 @@ def _reference(
 
     Returns:
         The state after the last token, the state after each token count of
-        ``MEASURED`` (counted from ``first``), and the largest
-        ``‖S‖_F + ‖v‖₂`` of each head over the tokens: the magnitude the
-        state's rounding errors are relative to.
+        ``MEASURED`` (counted from ``first``), the largest ``‖S‖_F + ‖v‖₂``
+        of each head over the tokens (the magnitude the state's rounding
+        errors are relative to), and each token's outputs,
+        ``[tokens, value_heads, value_dim]``.
     """
     keys = KEY_HEADS * KEY_DIM
     group = VALUE_HEADS // KEY_HEADS
@@ -1086,6 +1247,7 @@ def _reference(
 
     state = state.double().clone()
     measured = {}
+    outputs = []
     magnitude = torch.zeros(VALUE_HEADS, dtype=torch.float64, device="cuda")
     for token in range(first, last):
         row = inputs["qkv"][token].double()
@@ -1104,69 +1266,40 @@ def _reference(
         recalled = torch.einsum("hk,hkv->hv", k, state)
         delta = (v - recalled) * beta[:, None]
         state = state + k[:, :, None] * delta[:, None, :]
+        outputs.append(torch.einsum("hk,hkv->hv", q, state))
 
         magnitude = torch.maximum(
             magnitude, state.flatten(1).norm(dim=1) + v.norm(dim=1)
         )
         if token + 1 - first in MEASURED:
             measured[token + 1 - first] = state.clone()
-    return state, measured, magnitude
+    return state, measured, magnitude, torch.stack(outputs)
 
 
 def _prompt_step(
-    kernels, inputs, arena: torch.Tensor, dtype, start: int, count: int
+    chunked, inputs, arena: torch.Tensor, dtype, start: int, count: int
 ) -> None:
-    """One prompt step of ``count`` tokens from position ``start`` on the
-    chunked rule's three stages, as the operator launches them, continuing
-    from and writing the arena's one page.
-    """  # noqa: D205
+    """One prompt step of ``count`` tokens from position ``start``.
+
+    The chunked rule, as the operator launches it, continuing from and writing
+    the arena's one page.
+    """
     keys = KEY_HEADS * KEY_DIM
     qkv = inputs["qkv"][start : start + count]
-    a = inputs["a"][start : start + count]
-    b = inputs["b"][start : start + count]
-    query, key, value = (
-        qkv[:, :keys],
-        qkv[:, keys : 2 * keys],
-        qkv[:, 2 * keys :],
-    )
-    columns = _columns([Row(count=count, end=start + count, state=0)], 0)
-    offsets, queries = columns["offsets"], columns["queries"]
-    lengths, checkpoints = columns["lengths"], columns["checkpoints"]
-    live, kept = _pages([0]), _pages([NO_PAGE])
-    state = arena.view(dtype)
-    heads = {
-        "KEY_HEADS": KEY_HEADS,
-        "VALUE_HEADS": VALUE_HEADS,
-        "KEY_DIM": KEY_DIM,
-        "VALUE_DIM": VALUE_DIM,
+    act = {
+        "qkv": qkv,
+        "query": qkv[:, :keys],
+        "key": qkv[:, keys : 2 * keys],
+        "value": qkv[:, 2 * keys :],
+        "a": inputs["a"][start : start + count],
+        "b": inputs["b"][start : start + count],
     }
-    bf16 = {"dtype": torch.bfloat16, "device": "cuda"}
-    row_stride, gate_stride = qkv.stride(0), a.stride(0)
-
-    max_chunks = -(-count // CHUNK) + 1
-    w = torch.empty(count, VALUE_HEADS, KEY_DIM, **bf16)
-    u = torch.empty(count, VALUE_HEADS, VALUE_DIM, **bf16)
-    gamma = torch.empty(count, VALUE_HEADS, dtype=torch.float32, device="cuda")
-    kernels._gdn_chunk_prepare_kernel[(max_chunks, VALUE_HEADS, 1)](
-        key, value, a, b, inputs["a_log"], inputs["dt_bias"], offsets,
-        queries, lengths, live, w, u, gamma, row_stride, gate_stride, 1,
-        **heads, CHUNK=CHUNK, LEVELS=LEVELS, FAST_TF32=True, DOT_MODE=1,
-        num_warps=8,
-    )  # fmt: skip
-    slots = count // CHUNK + 2
-    chunk_states = torch.empty(slots, VALUE_HEADS, KEY_DIM, VALUE_DIM, **bf16)
-    kernels._gdn_chunk_state_kernel[(VALUE_DIM // 32, VALUE_HEADS, 1)](
-        key, w, u, gamma, offsets, queries, lengths, live, checkpoints, kept,
-        state, chunk_states, row_stride, 1, **heads, BLOCK=32, CHUNK=CHUNK,
-        VALUE_ROWS=False, DOT_MODE=1, num_warps=4, num_stages=3,
-    )  # fmt: skip
-    out = torch.empty(count, VALUE_HEADS, VALUE_DIM, **bf16)
-    grid = (max_chunks * (VALUE_DIM // 64), VALUE_HEADS, 1)
-    kernels._gdn_chunk_output_kernel[grid](
-        query, key, u, gamma, chunk_states, offsets, queries, lengths, live,
-        out, row_stride, KEY_DIM**-0.5, 1, **heads, BLOCK=64, CHUNK=CHUNK,
-        DOT_MODE=1, num_warps=8,
-    )  # fmt: skip
+    columns = _columns([Row(count=count, end=start + count, state=0)], 0)
+    out = torch.empty(
+        count, VALUE_HEADS, VALUE_DIM, dtype=torch.bfloat16, device="cuda"
+    )
+    module = chunked(False, False, dtype)
+    _chunk(module, act, inputs, columns, ([0], [NO_PAGE]), arena, out, False)
 
 
 def _decode_step(
@@ -1198,7 +1331,6 @@ def _decode_step(
         (a.stride(0), ctypes.c_int32),
         (KEY_DIM**-0.5, ctypes.c_float),
         (0, ctypes.c_int32),
-        (UNBOUNDED, ctypes.c_int32),
         (1, ctypes.c_int32),
     ]
     function = _checked(
@@ -1218,7 +1350,7 @@ def _decode_step(
     torch.cuda.synchronize()
 
 
-def _long_request(kernels, recurrence, inputs, dtype):
+def _long_request(chunked, recurrence, inputs, dtype):
     """The request's prompt and decode with its state stored in ``dtype``.
 
     Returns:
@@ -1237,7 +1369,7 @@ def _long_request(kernels, recurrence, inputs, dtype):
 
     for step in range(PROMPT_STEPS):
         start = step * PROMPT_STEP_TOKENS
-        _prompt_step(kernels, inputs, arena, dtype, start, PROMPT_STEP_TOKENS)
+        _prompt_step(chunked, inputs, arena, dtype, start, PROMPT_STEP_TOKENS)
     torch.cuda.synchronize()
     prompted = page()
 
@@ -1251,7 +1383,7 @@ def _long_request(kernels, recurrence, inputs, dtype):
 
 
 def test_an_fp32_state_tracks_the_float64_rule_where_a_bf16_one_drifts(
-    kernels, recurrence, long_inputs
+    chunked, recurrence, long_inputs
 ):
     """The state a long request's decode keeps, against the rule in float64.
 
@@ -1273,12 +1405,12 @@ def test_an_fp32_state_tracks_the_float64_rule_where_a_bf16_one_drifts(
     first = PROMPT_STEPS * PROMPT_STEP_TOKENS
     last = first + DECODE_TOKENS
     zero = torch.zeros(VALUE_HEADS, KEY_DIM, VALUE_DIM, device="cuda")
-    prompted, _, _ = _reference(long_inputs, zero, 0, first)
+    prompted, _, _, _ = _reference(long_inputs, zero, 0, first)
 
     errors = {}
     for dtype in (torch.float32, torch.bfloat16):
-        state, measured = _long_request(kernels, recurrence, long_inputs, dtype)
-        _, reference, magnitude = _reference(long_inputs, state, first, last)
+        state, measured = _long_request(chunked, recurrence, long_inputs, dtype)
+        _, reference, magnitude, _ = _reference(long_inputs, state, first, last)
         prompt_error = (state - prompted).flatten(1).norm(dim=1)
         print(
             f"{dtype}: prompt of {first} tokens, ‖ΔS‖_F / ‖S‖_F a head "
@@ -1492,7 +1624,6 @@ def test_fused_qwen36_tp4_bs64_smem_matches_reg(tmp_path, state_dtype):
                 (kd**-0.5, f32),
                 (1, i32),
                 (1, i32),
-                (UNBOUNDED, i32),
                 (tokens, i32),
                 (z, pointer),
                 (nw, pointer),
@@ -1696,7 +1827,6 @@ def test_fused_single_chunk_and_khead_match_two_programs(
                 (KEY_DIM**-0.5, f32),
                 (int(per_token), i32),
                 (int(per_token), i32),
-                (UNBOUNDED, i32),
                 (tokens, i32),
                 (act["z"], pointer),
                 (inputs["norm"], pointer),

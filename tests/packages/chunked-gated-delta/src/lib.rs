@@ -1,6 +1,8 @@
-//! The gated delta rule's prompt steps in chunks (`chunked_gated_delta.py`): a kernel registered
-//! at `gated_delta_rule/prefill`, so a step that computes several tokens of a request launches it
-//! and a decode step keeps the kernel it had.
+//! The gated delta layer's prompt steps with the rule in chunks (`chunked_gated_delta.py`): a
+//! kernel registered at `gated_delta_conv/prefill`, so a step that computes several tokens of a
+//! request launches it and a decode step keeps the kernel it had. It convolves the projections and
+//! applies the gated output norm through the operators' own calls ([`CausalConv1d`],
+//! [`GatedRmsNorm`]) and solves the rule between them with its own program.
 //!
 //! The program traverses a request's new tokens in chunks of `chunk` tokens aligned to absolute
 //! positions and solves each chunk at once in its WY representation, the inverse of its unit
@@ -10,10 +12,13 @@
 
 use hlse::compute::{self, Arg, Constant, Grid, Source, Value};
 use hlse::context;
-use hlse::kernel::Kernel;
+use hlse::kernel::{Kernel, call};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, register};
-use layers::ops::{GatedDeltaRule, GatedDeltaRuleArgs, MATRICES, TensorExt, axes};
+use layers::ops::{
+    CausalConv1d, CausalConv1dArgs, GatedDelta, GatedDeltaArgs, GatedDeltaRuleArgs, GatedRmsNorm,
+    GatedRmsNormArgs, MATRICES, TensorExt, axes,
+};
 
 /// The kernel's source: the Triton function `_chunked_gated_delta_kernel` of the module
 /// `chunked_gated_delta`.
@@ -29,14 +34,14 @@ const SOURCE: Source = Source::Triton {
 /// The value columns one program owns of a head's state.
 const BLOCK: usize = 64;
 
-/// The gated delta rule of prompt steps, a request's tokens solved `chunk` at a time.
+/// The gated delta layer of prompt steps, a request's tokens solved `chunk` at a time.
 pub struct ChunkedGatedDelta {
     /// Tokens one chunk solves at once: a power of two of at least sixteen, a tensor-core
     /// product's least extent.
     pub chunk: usize,
 }
 
-/// Registers [`ChunkedGatedDelta`] for the prompt steps of `gated_delta_rule`, in chunks of
+/// Registers [`ChunkedGatedDelta`] for the prompt steps of `gated_delta_conv`, in chunks of
 /// `chunk` tokens.
 ///
 /// # Panics
@@ -48,7 +53,7 @@ pub fn register(chunk: usize) {
         "the gated delta rule is solved in chunks of a power of two of at least sixteen tokens, \
          not {chunk}"
     );
-    register::kernel::<GatedDeltaRule>("prefill", ChunkedGatedDelta { chunk });
+    register::kernel::<GatedDelta>("prefill", ChunkedGatedDelta { chunk });
 }
 
 /// Triton's name of a pointer to elements of `dtype`, aligned: every operand is a contiguous
@@ -77,8 +82,79 @@ const INTEGER: Value = Value::Type {
     aligned: false,
 };
 
-impl Kernel<GatedDeltaRule> for ChunkedGatedDelta {
-    fn launch(&self, arguments: GatedDeltaRuleArgs<'_>) -> Result<()> {
+impl Kernel<GatedDelta> for ChunkedGatedDelta {
+    fn launch(&self, a: GatedDeltaArgs<'_>) -> Result<()> {
+        let dtype = a.qkv.dtype();
+        let [tokens, channels] = a.qkv.shape()[..] else {
+            return Err(Error::new(format!(
+                "gated_delta_conv over projections of {:?}: [tokens, channels] expected",
+                a.qkv.shape()
+            )));
+        };
+        let key_width = a.key_heads * a.key_dim;
+        if a.key_dim == 0
+            || a.value_dim == 0
+            || channels != 2 * key_width + a.value_heads * a.value_dim
+        {
+            return Err(Error::new(format!(
+                "projections of {channels} channels for {} key heads of {} and {} value heads of \
+                 {}",
+                a.key_heads, a.key_dim, a.value_heads, a.value_dim
+            )));
+        }
+
+        // The convolved projections: each token's query, key and value heads, one row.
+        let mut mixed = Tensor::temporary(&[tokens, channels], dtype);
+        call::<CausalConv1d>(CausalConv1dArgs {
+            x: a.qkv,
+            weight: a.conv_weight,
+            silu: true,
+            dilation: 1,
+            past: a.past,
+            present: &mut *a.present,
+            layer: a.layer,
+            out: &mut mixed,
+        })?;
+        let heads = |first: usize, count: usize, dim: usize| -> Result<Tensor> {
+            mixed
+                .reshape(&[tokens, channels / dim, dim])?
+                .narrow(1, first / dim, count)
+        };
+        let query = heads(0, a.key_heads, a.key_dim)?;
+        let key = heads(key_width, a.key_heads, a.key_dim)?;
+        let value = heads(2 * key_width, a.value_heads, a.value_dim)?;
+
+        let mut core = Tensor::temporary(&[tokens, a.value_heads, a.value_dim], dtype);
+        self.rule(GatedDeltaRuleArgs {
+            query: &query,
+            key: &key,
+            value: &value,
+            a: a.a,
+            b: a.b,
+            a_log: a.a_log,
+            dt_bias: a.dt_bias,
+            axes: a.axes,
+            past: a.past,
+            present: a.present,
+            layer: a.layer,
+            out: &mut core,
+        })?;
+
+        call::<GatedRmsNorm>(GatedRmsNormArgs {
+            x: &core,
+            gate: a.gate,
+            weight: a.norm_weight,
+            eps: a.eps,
+            sigmoid: a.sigmoid_gate,
+            out: a.out,
+        })
+    }
+}
+
+impl ChunkedGatedDelta {
+    /// The rule over the convolved heads by the package's program, reading and writing the
+    /// layer's state through the field the base lends.
+    fn rule(&self, arguments: GatedDeltaRuleArgs<'_>) -> Result<()> {
         let GatedDeltaRuleArgs {
             query,
             key,

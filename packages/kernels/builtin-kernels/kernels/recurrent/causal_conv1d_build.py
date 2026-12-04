@@ -52,7 +52,7 @@ def compile(request):
             "x_row_stride": "i32",
             "per_token": "i32",
         }
-    elif kernel_name == "causal_conv1d_prefill_out":
+    elif kernel_name == "causal_conv1d_prefill":
         warps = 4
         signature = {
             "x_ptr": ptr_ty,
@@ -62,25 +62,13 @@ def compile(request):
             "queries_ptr": "*i32",
             "seq_lens_ptr": "*i32",
             "pages_ptr": "*i64",
-            "state_ptr": ptr_ty,
-            "channels": "i32",
-            "x_row_stride": "i32",
-            "rows": "i32",
-            "tokens": "i32",
-        }
-    elif kernel_name == "causal_conv1d_prefill_state":
-        warps = 8
-        signature = {
-            "x_ptr": ptr_ty,
-            "offsets_ptr": "*i32",
-            "queries_ptr": "*i32",
-            "seq_lens_ptr": "*i32",
-            "pages_ptr": "*i64",
             "checkpoints_ptr": "*i32",
             "checkpoint_pages_ptr": "*i64",
             "state_ptr": ptr_ty,
             "channels": "i32",
             "x_row_stride": "i32",
+            "rows": "i32",
+            "tokens": "i32",
         }
     else:
         raise SystemExit(f"unknown causal_conv1d kernel {kernel_name!r}")

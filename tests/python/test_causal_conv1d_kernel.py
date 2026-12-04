@@ -8,10 +8,13 @@ channel, is a page of the device arena named by its byte offset
 step's columns name, wherever they lie, and leave every other byte of the
 arena as it was.
 
-Each test launches one program over the same step twice, once with the pages
-at ``i · page_stride``, the layout of a pool of fixed-size blocks, and once
-with the same pages in a permuted order at 256-byte-aligned offsets with gaps
-of noise between them, and compares the two bit for bit.
+Each layout test launches one program over the same step twice, once with the
+pages at ``i · page_stride``, the layout of a pool of fixed-size blocks, and
+once with the same pages in a permuted order at 256-byte-aligned offsets with
+gaps of noise between them, and compares the two bit for bit. The
+token-parallel prefill computes every output and window as the one-pass
+program does, bit for bit, wherever a request's first token falls in its
+tiles.
 """
 
 from __future__ import annotations
@@ -87,6 +90,10 @@ PROMPT = Row(count=150, end=220, state=0, checkpoint=192)
 DECODE = Row(count=1, end=301, state=1)
 PADDING = Row(count=1, end=40, state=None)
 VERIFY = Row(count=3, end=303, state=2, checkpoint=302)
+
+#: A request whose 63 tokens end one short of the prefill's first 64-token
+#: tile, so the next request's first token is that tile's last.
+EDGE = Row(count=63, end=100, state=3)
 
 
 @dataclass
@@ -397,8 +404,9 @@ def _launch(module, name: str, grid: tuple, threads: int, arguments: list):
 def _cuda(module, step: Step, ops: dict, prefill: bool) -> None:
     """Launches the CUDA programs over a step, as the operator does.
 
-    A packed step takes the token-parallel prefill when ``prefill``, and the
-    one-pass program otherwise.
+    A packed step takes the token-parallel prefill when ``prefill``, which
+    also writes each request's window and checkpoint window, and the one-pass
+    program otherwise.
     """
     pointer, i32 = ctypes.c_void_p, ctypes.c_int32
     x, weight, state = ops["x"], ops["weight"], ops["state"]
@@ -409,18 +417,13 @@ def _cuda(module, step: Step, ops: dict, prefill: bool) -> None:
     rows, tokens = ops["rows"], ops["tokens"]
 
     if prefill:
-        outputs = [(x, pointer), (weight, pointer), (step.out, pointer)]
-        outputs += [*columns, (ops["pages"], pointer), (state, pointer)]
-        outputs += [*strides, (rows, i32), (tokens, i32)]
+        prefill = [(x, pointer), (weight, pointer), (step.out, pointer)]
+        prefill += [*columns, (ops["pages"], pointer)]
+        prefill += [(ops["checkpoints"], pointer)]
+        prefill += [(ops["checkpoint_pages"], pointer), (state, pointer)]
+        prefill += [*strides, (rows, i32), (tokens, i32)]
         grid = (-(-CHANNELS // 128), -(-tokens // 64), 1)
-        _launch(module, "causal_conv1d_prefill_out", grid, 128, outputs)
-
-        windows = [(x, pointer), *columns, (ops["pages"], pointer)]
-        windows += [(ops["checkpoints"], pointer)]
-        windows += [(ops["checkpoint_pages"], pointer), (state, pointer)]
-        windows += strides
-        grid = (-(-CHANNELS // 256), rows, 1)
-        _launch(module, "causal_conv1d_prefill_state", grid, 256, windows)
+        _launch(module, "causal_conv1d_prefill", grid, 128, prefill)
         return
 
     short = [(x, pointer), (weight, pointer), (step.out, pointer), *columns]
@@ -455,3 +458,34 @@ def test_the_cuda_programs_over_scattered_pages_match_the_block_layout(
         results.append(step)
 
     _same(*results)
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_the_prefill_computes_what_the_one_pass_program_does(
+    cuda_programs, inputs, shape
+):
+    """The token-parallel prefill's outputs and windows, bit for bit.
+
+    The tile that holds a request's first token reads its old window and
+    writes the new one; here the prompt's first token is the last of the
+    first tile, so its first outputs lie in the next tile, whose own outputs
+    start after them.
+    """
+    width, dilation = shape
+    history = (width - 1) * dilation
+    module = cuda_programs(width, dilation)
+    results = []
+    for prefill in (False, True):
+        step, ops = _step(
+            inputs, [EDGE, PROMPT, DECODE, PADDING], 0, history, True
+        )
+        ops["weight"] = inputs["weight"][:, :width].contiguous()
+        _cuda(module, step, ops, prefill)
+        results.append(step)
+
+    one_pass, prefilled = results
+    assert torch.equal(prefilled.out, one_pass.out)
+    for offset in one_pass.named:
+        if offset >= 0:
+            assert torch.equal(prefilled.page(offset), one_pass.page(offset))
+    assert prefilled.untouched()
