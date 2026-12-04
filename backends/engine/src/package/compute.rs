@@ -160,9 +160,11 @@ pub(crate) enum Reach {
 /// A kernel of [`Reach::Rank`] takes no operand in a symmetric buffer
 /// ([`platform::Lease::symmetric`]): the other ranks read and write that memory, so a kernel
 /// that takes it meets them and is issued as a collective of their axis, which a rehearsal skips
-/// and an eager forward meets them on the host for. Issued as a rank's own work, it would run
-/// where no other rank meets it (a rehearsal, whose ranks are not in step) and wait on its device
-/// for ranks that never arrive. The refusal comes before anything is issued, at the first launch
+/// and an eager forward meets them on the host for. A skipped launch leaves the forward's
+/// temporaries it would have been the first to write zero-filled, so the kernels after it read
+/// defined values, and lent memory untouched ([`ops::collective::issue`]). Issued as a rank's
+/// own work, it would run where no other rank meets it (a rehearsal, whose ranks are not in step)
+/// and wait on its device for ranks that never arrive. The refusal comes before anything is issued, at the first launch
 /// on a device that takes such an operand (a meta operand carries no lease).
 pub(crate) fn launch(
     module: &Module,
