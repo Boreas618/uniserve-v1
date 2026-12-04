@@ -365,6 +365,11 @@ __global__ __launch_bounds__(128, MinCTAs) void sparse_attention_fp8_kernel(cons
         int softmax_head = threadIdx.x / 16, softmax_lane = threadIdx.x % 16;
         float tile_scale = sm.value_scale_max;
         if (softmax_head < HEADS) {
+            // A head's softmax is one half-warp, so its shuffles name only that half's lanes: with
+            // an odd head count the other half of the last warp skips this branch, and a shuffle
+            // naming it would wait for lanes that never arrive while they wait at the block's
+            // barrier.
+            const unsigned half = 0xffffu << (threadIdx.x & 16);
             int head = softmax_head, token = softmax_lane * 4;
             float key_scale = sm.key_scale[tile * 16 + softmax_lane];
             float value_scale = sm.value_scale[tile * 16 + softmax_lane] / tile_scale;
@@ -378,7 +383,7 @@ __global__ __launch_bounds__(128, MinCTAs) void sparse_attention_fp8_kernel(cons
             }
             #pragma unroll
             for (int delta = 8; delta; delta >>= 1)
-                current = fmaxf(current, __shfl_xor_sync(0xffffffff, current, delta, 16));
+                current = fmaxf(current, __shfl_xor_sync(half, current, delta, 16));
             current = fmaxf(sm.maximum[head], current);
             float alpha = __expf(sm.maximum[head] - current);
             #pragma unroll
@@ -386,7 +391,7 @@ __global__ __launch_bounds__(128, MinCTAs) void sparse_attention_fp8_kernel(cons
             float total = (values4[0] + values4[1]) + (values4[2] + values4[3]);
             #pragma unroll
             for (int delta = 8; delta; delta >>= 1)
-                total += __shfl_xor_sync(0xffffffff, total, delta, 16);
+                total += __shfl_xor_sync(half, total, delta, 16);
             __nv_fp8x4_e4m3 packed(make_float4(values4[0] * value_scale * 448.f,
                 values4[1] * value_scale * 448.f, values4[2] * value_scale * 448.f,
                 values4[3] * value_scale * 448.f));
@@ -700,6 +705,9 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
         float tile_scale = sm.tile_scale[tile];
         int head = threadIdx.x / 16, softmax_lane = threadIdx.x % 16;
         if (head < HEADS) {
+            // A head is one half-warp; its shuffles name only that half's lanes (see
+            // `sparse_attention_fp8_kernel`).
+            const unsigned half = 0xffffu << (threadIdx.x & 16);
             // Eight positions a thread (two groups), a head's 128 over 16 lanes.
             int token = softmax_lane * 8;
             float values[8], current = -CUDART_INF_F;
@@ -711,7 +719,7 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
             }
             #pragma unroll
             for (int delta = 8; delta; delta >>= 1)
-                current = fmaxf(current, __shfl_xor_sync(0xffffffff, current, delta, 16));
+                current = fmaxf(current, __shfl_xor_sync(half, current, delta, 16));
             current = fmaxf(sm.maximum[head], current);
             float alpha = __expf(sm.maximum[head] - current);
             #pragma unroll
@@ -720,7 +728,7 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
                         + ((values[4] + values[5]) + (values[6] + values[7]));
             #pragma unroll
             for (int delta = 8; delta; delta >>= 1)
-                total += __shfl_xor_sync(0xffffffff, total, delta, 16);
+                total += __shfl_xor_sync(half, total, delta, 16);
             // The probabilities times each group's value scale over the tile's largest, in the
             // E4M3 range.
             float low = sm.value_scale[tile * 32 + token / 4] / tile_scale * 448.f;
