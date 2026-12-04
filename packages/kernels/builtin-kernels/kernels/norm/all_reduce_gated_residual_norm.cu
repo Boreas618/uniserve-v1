@@ -939,6 +939,11 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_lamport_bf16(
   const int32_t pin_col = valid_col ? col : 0;
   const uint32_t pw_pin = ld_const_u32_volatile(post_weight + pin_col);
   pdl_wait_pin_u32(pw_pin, post_weight);
+#if __CUDA_ARCH__ >= 900
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 
   const int64_t br_idx = static_cast<int64_t>(bid) * row_u4 + tid;
   const int64_t sh_lane_idx = (rows + static_cast<int64_t>(bid)) * row_u4 + tid;
@@ -1136,9 +1141,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_lamport_bf16(
                  ::"l"(lstate + 1), "l"(seq + 1ULL)
                  : "memory");
   }
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Path 2: Zero-barrier 3-ring Peer-Unicast BT Two-Shot All-Reduce + GatedResidualNorm.
@@ -1531,6 +1533,9 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_oneshot_bf16(
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -1589,10 +1594,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_oneshot_bf16(
       __syncthreads();
     }
   }
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Path 3: Unified Two-Shot NVSwitch scatter-reduce + all-gather + GatedResidualNorm for all
@@ -1657,6 +1658,9 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_twoshot_w32_bf16(
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -1748,10 +1752,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_grn_twoshot_w32_bf16(
                    : "memory");
     }
   }
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 namespace {

@@ -378,6 +378,10 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (is_q) {
@@ -562,10 +566,6 @@ __device__ __forceinline__ void rope_kv_stage_256_warp(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Coherent RoPE factor preload helper for `head_dim == 128`, 32 lanes/head (4 elements/lane).
@@ -848,6 +848,10 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (slot_idx < tokens) {
@@ -993,10 +997,6 @@ __device__ __forceinline__ void rope_kv_stage_128_warp(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Coherent RoPE factor preload helper for `head_dim == 128`, 16 lanes/head (8 elements/lane).
@@ -1184,6 +1184,10 @@ __device__ __forceinline__ void rope_kv_stage_128_v16_warp(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (slot_idx < tokens) {
@@ -1342,10 +1346,6 @@ __device__ __forceinline__ void rope_kv_stage_128_v16_warp(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 struct LayerCacheSlice {
@@ -1450,6 +1450,10 @@ __device__ __forceinline__ void rope_kv_write_multi_128_warp(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (slot_idx < tokens) {
@@ -1531,10 +1535,6 @@ __device__ __forceinline__ void rope_kv_write_multi_128_warp(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // High-throughput multi-layer `head_dim == 128` 16-lane/head (8 elements/lane, 2 tokens/warp)
@@ -1601,6 +1601,10 @@ __device__ __forceinline__ void rope_kv_write_multi_128_v16_warp(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (slot_idx < tokens) {
@@ -1691,10 +1695,6 @@ __device__ __forceinline__ void rope_kv_write_multi_128_v16_warp(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 template <int kWarps>
@@ -1717,6 +1717,10 @@ __device__ __forceinline__ void unstage_bf16_impl(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (active) {
@@ -1753,10 +1757,6 @@ __device__ __forceinline__ void unstage_bf16_impl(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 template <int kWarps>
@@ -1783,6 +1783,10 @@ __device__ __forceinline__ void gated_scatter_bf16_impl(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (active) {
@@ -1843,10 +1847,6 @@ __device__ __forceinline__ void gated_scatter_bf16_impl(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace
@@ -1980,6 +1980,10 @@ extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_bf16(
     // `cos`/`sin` and Q/K/V are produced within the step and become visible only after the wait.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (head_idx < q_heads) {
@@ -2008,9 +2012,6 @@ extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_bf16(
                         dst_row[c] = zero;
                     }
                 }
-#if __CUDA_ARCH__ >= 900
-                asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
                 return;
             }
             src_tok = row * span + (place - shift);
@@ -2033,9 +2034,6 @@ extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_bf16(
             eps,
             lane,
             s_norm);
-#if __CUDA_ARCH__ >= 900
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
         return;
     }
 
@@ -2044,9 +2042,6 @@ extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_bf16(
     const int32_t slot =
         static_cast<int32_t>(ld_global_u32(launder_global_addr(slots + slot_idx)));
     if (slot < 0) {
-#if __CUDA_ARCH__ >= 900
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
         return;
     }
     const int32_t page_of = slot / page;
@@ -2093,9 +2088,6 @@ extern "C" __global__ void __launch_bounds__(32) hlse_rope_kv_stage_bf16(
         key_written[page_of] = 1;
         value_written[page_of] = 1;
     }
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Grid: `(tokens, ceil(width / 256), 1)`, Block: `32` threads (1 warp, 8 elements/lane).
@@ -2646,6 +2638,10 @@ extern "C" __global__ void __launch_bounds__(128) hlse_unstage_inplace_bf16(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (active) {
@@ -2686,8 +2682,4 @@ extern "C" __global__ void __launch_bounds__(128) hlse_unstage_inplace_bf16(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }

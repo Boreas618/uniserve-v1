@@ -222,6 +222,9 @@ __global__ void __launch_bounds__(512) hlse_ar_oneshot_f32(
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -267,10 +270,6 @@ __global__ void __launch_bounds__(512) hlse_ar_oneshot_f32(
                  : "l"(m + v * 4));
     d[v] = make_float4(x0, y0, z0, w0);
   }
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 __global__ void __launch_bounds__(512) hlse_ar_oneshot_bf16(
@@ -293,6 +292,9 @@ __global__ void __launch_bounds__(512) hlse_ar_oneshot_bf16(
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -338,10 +340,6 @@ __global__ void __launch_bounds__(512) hlse_ar_oneshot_bf16(
                  : "l"(m + v * 4));
     d[v] = make_uint4(a0, b0, c0, d0);
   }
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 template <bool kBf16>
@@ -364,6 +362,9 @@ __global__ void __launch_bounds__(512) hlse_ar_twoshot(
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -399,10 +400,6 @@ __global__ void __launch_bounds__(512) hlse_ar_twoshot(
 
   copy_u4_256(reinterpret_cast<uint4*>(dst_ptr), u4, n_u4, bid, tid,
               static_cast<int32_t>(gridDim.x));
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 namespace {
@@ -644,6 +641,9 @@ __global__ void __launch_bounds__(kBtThreads, 1) hlse_ar_lamport_bf16(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   uint64_t seq;
@@ -732,10 +732,6 @@ __global__ void __launch_bounds__(kBtThreads, 1) hlse_ar_lamport_bf16(
                    : "memory");
     }
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Zero-barrier 3-ring Peer-Unicast BT Two-Shot BF16 All-Reduce (`bytes <= 8 MiB`, `NRanks` in
@@ -762,6 +758,9 @@ __global__ void __launch_bounds__(kBtThreads) hlse_ar_bt_twoshot_bf16(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   uint64_t seq;
@@ -848,10 +847,6 @@ __global__ void __launch_bounds__(kBtThreads) hlse_ar_bt_twoshot_bf16(
                    : "memory");
     }
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 int sms_count() {

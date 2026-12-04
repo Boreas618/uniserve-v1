@@ -238,6 +238,9 @@ __device__ __forceinline__ void compute_cta_best(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   float best_v[kRowGroups][2];
@@ -430,11 +433,6 @@ __global__ void __launch_bounds__(kLocalThreads, 3) hlse_lm_head_argmax_local_ke
       }
     }
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Multi-rank fused PDL `lm_head` + L2 `atomicMax` + 3-ring NVSwitch Lamport argmax.
@@ -623,11 +621,6 @@ __global__ void __launch_bounds__(kLamportThreads, 4) hlse_lm_head_argmax_lampor
                  :: "l"(lstate + 1), "l"(seq + 1ULL)
                  : "memory");
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 int refuse(hlse_lm_head_argmax_call* call, const char* message) {

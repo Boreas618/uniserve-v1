@@ -353,14 +353,15 @@ dspark_markov_tma_kernel(
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   // `tcgen05.alloc` also stays below it.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 
   if (bid >= n_tiles) {
     if (tid < rows_i32) {
       const int64_t out_off = (static_cast<int64_t>(tid) * parts + bid) * 2;
       *reinterpret_cast<uint2*>(partial_ptr + out_off) = make_uint2(0xFF800000u, 0xFFFFFFFFu);
     }
-    __syncthreads();
-    asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
     return;
   }
 
@@ -652,8 +653,6 @@ dspark_markov_tma_kernel(
     const int64_t out_off = (static_cast<int64_t>(tid) * parts + bid) * 2;
     *reinterpret_cast<uint2*>(partial_ptr + out_off) = make_uint2(__float_as_uint(bv), bi);
   }
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 #else
   (void)w_tmap;
   (void)markov_embed_ptr;
@@ -690,6 +689,9 @@ __global__ void __launch_bounds__(128) dspark_markov_reduce_parts_kernel(
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 
   const uint2* __restrict__ row_part =
       reinterpret_cast<const uint2*>(partial_ptr + row * parts * 2);
@@ -737,8 +739,6 @@ __global__ void __launch_bounds__(128) dspark_markov_reduce_parts_kernel(
           make_uint2(__float_as_uint(rv), ri);
     }
   }
-  __syncthreads();
-  asm volatile("griddepcontrol.launch_dependents;" : : : "memory");
 }
 
 int32_t fail_markov(hlse_dspark_markov_call* call, const char* msg) {

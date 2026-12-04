@@ -11,7 +11,7 @@
 //
 // PDL contract: `gathered` is produced within the step (`all_gather`), so no loads or stores occur
 // before `griddepcontrol.wait`, `gathered` is not `__restrict__`, and `launch_dependents` fires
-// after all stores complete.
+// directly after the wait.
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -236,6 +236,9 @@ __device__ __forceinline__ void vocab_unpad_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   if (col < copy_elems) {
@@ -253,10 +256,6 @@ __device__ __forceinline__ void vocab_unpad_impl(
       }
     }
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace

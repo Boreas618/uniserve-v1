@@ -281,6 +281,9 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_all_gather_rms_norm_bf16
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -392,10 +395,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_all_gather_rms_norm_bf16
                    : "memory");
     }
   }
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Zero-barrier 3-ring Lamport NVSwitch all-gather + RMSNorm (`Fill::Bits16(0x8000)`):
@@ -430,6 +429,9 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_all_gather_rms_norm_lamp
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = ld_global_u64(launder_addr(lamport_state + 0));
@@ -596,10 +598,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_all_gather_rms_norm_lamp
                    : "memory");
     }
   }
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 namespace {

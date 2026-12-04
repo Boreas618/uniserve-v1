@@ -211,6 +211,9 @@ __device__ __forceinline__ void routes_up_gate(
     // depend on `ids`, so the kernel touches global memory only after it.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
     hidden = launder_ptr(hidden);
     ids = launder_ptr(ids);
@@ -298,9 +301,6 @@ __device__ __forceinline__ void routes_up_gate(
             gated[static_cast<int64_t>(route) * intermediate + col] =
                 Element<T>::narrow(silu_g * up_acc);
         }
-#if __CUDA_ARCH__ >= 900
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
         return;
     }
 
@@ -373,9 +373,6 @@ __device__ __forceinline__ void routes_up_gate(
         gated[static_cast<int64_t>(route) * intermediate + col] =
             Element<T>::narrow(silu_g * up_acc);
     }
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 /// The second product of every route, weighted and summed over each token's routes in route
@@ -430,6 +427,9 @@ __device__ __forceinline__ void routes_down(
     HLSE_PDL_CONSTANT(down);
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
     for (int32_t i = threadIdx.x; i < total_g_vecs; i += 256) {
         s_gated[i] = g_base[i];
@@ -517,9 +517,6 @@ __device__ __forceinline__ void routes_down(
         if (lane16 == 0) {
             out[static_cast<int64_t>(token) * hidden_size + h] = Element<T>::narrow(total);
         }
-#if __CUDA_ARCH__ >= 900
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
         return;
     }
 
@@ -545,9 +542,6 @@ __device__ __forceinline__ void routes_down(
     if (lane16 == 0) {
         out[static_cast<int64_t>(token) * hidden_size + h] = Element<T>::narrow(total);
     }
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // The per-route products' entries, one for each element type of the stacks and activations.
@@ -681,6 +675,9 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf1
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
     gated = launder_ptr(gated);
     ids = launder_ptr(ids);
@@ -766,9 +763,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf1
         if (lane16 == 0) {
             out[static_cast<int64_t>(token) * hidden_size + h] = __float2bfloat16(total);
         }
-#if __CUDA_ARCH__ >= 900
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
         return;
     }
 
@@ -857,9 +851,6 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf1
         if (lane16 == 0) {
             out[static_cast<int64_t>(token) * hidden_size + h] = __float2bfloat16(total);
         }
-#if __CUDA_ARCH__ >= 900
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
         return;
     }
 
@@ -1003,7 +994,4 @@ extern "C" __global__ void __launch_bounds__(256, 4) hlse_routes_down_shared_bf1
     if (lane16 == 0) {
         out[static_cast<int64_t>(token) * hidden_size + h] = __float2bfloat16(total);
     }
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }

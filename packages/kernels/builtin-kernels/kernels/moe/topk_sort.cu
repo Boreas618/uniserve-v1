@@ -128,6 +128,9 @@ __device__ __forceinline__ void topk_sort_cluster_bf16_impl(
   // the expert map, the live count and every output buffer are read or written after it.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   const int32_t live_tok = hlse_route::live_rows(live, tokens);
@@ -287,10 +290,6 @@ __device__ __forceinline__ void topk_sort_cluster_bf16_impl(
   }
 
   cluster_barrier_wait();
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 }  // namespace

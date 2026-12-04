@@ -32,6 +32,9 @@ __device__ __forceinline__ void rotary_1d_f32_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   if (idx < total) {
@@ -46,10 +49,6 @@ __device__ __forceinline__ void rotary_1d_f32_impl(
     cosine[idx] = c * scale;
     sine[idx] = s * scale;
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace

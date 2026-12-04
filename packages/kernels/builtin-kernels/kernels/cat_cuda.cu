@@ -27,6 +27,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_cat2_last_axis_u128(
     // Before `griddepcontrol.wait` this grid touches no memory: both inputs are produced within
     // the step, and `out` may still be in use by a predecessor until the wait returns.
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
     int64_t vec_idx = tile * 256 + static_cast<int64_t>(threadIdx.x);
     int64_t left_v = left_bytes >> 4;
@@ -51,6 +54,4 @@ extern "C" __global__ void __launch_bounds__(256) hlse_cat2_last_axis_u128(
             }
         }
     }
-
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }

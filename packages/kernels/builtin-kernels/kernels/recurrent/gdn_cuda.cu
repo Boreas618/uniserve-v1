@@ -273,6 +273,10 @@ extern "C" __global__ void gdn_recurrent_kernel(
   // and `out` and the state pages may still be in use by a predecessor until then.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   // Packed prefill buckets may pad `tokens` past `offsets_ptr[rows]`; zero those tail slots
@@ -455,12 +459,6 @@ extern "C" __global__ void gdn_recurrent_kernel(
         }
       }
     }
-
-    // Release downstream `gated_rms_norm` once all token outputs are written, overlapping state
-    // writeback when `!already_live`.
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
     // When a verification step aliases its final token's state page to the live `page`,
     // the loop above has already written the post-step state directly to `live_off`.
     const bool already_live =
@@ -697,12 +695,6 @@ extern "C" __global__ void gdn_recurrent_kernel(
         }
       }
     }
-
-    // Release downstream `gated_rms_norm` once all token outputs are written, overlapping live
-    // state writeback when `!already_live`.
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
     const bool already_live =
         (per_token != 0) && (token_pages_ptr[static_cast<int64_t>(first + count - 1)] == page);
     if (!already_live) {
@@ -725,8 +717,8 @@ extern "C" __global__ void gdn_recurrent_kernel(
 // Owns the full `V = 128` row of one `(head, request)` pair in one 256-thread (8-warp) CTA:
 // 32 lanes x 4 V-elements = 128 V-elements per warp, 16 K-rows per warp (`64` FP32 state
 // registers/thread, zero spills, no pre-loop barrier), zero-bank-conflict `float4` shared
-// reductions, and deferred final-token `MATRICES` (`checkpoint` / `per_token` / `live`)
-// writebacks after `griddepcontrol.launch_dependents` so `out_proj` starts immediately via PDL.
+// reductions, and final-token `MATRICES` (`checkpoint` / `per_token` / `live`) writebacks after
+// the outputs.
 //
 // Grid: (1, VALUE_HEADS, rows), Block: (256, 1, 1).
 extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
@@ -793,6 +785,10 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     // and `out` and the state pages may still be in use by a predecessor until then.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     // Zero any tail padding tokens past `offsets_ptr[rows]` so outputs remain deterministic.
@@ -1023,13 +1019,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
         }
       }
     }
-
-    // Ensure warps 0..3 finish writing `out_ptr` before releasing downstream `out_proj` GEMM,
-    // overlapping final-token `MATRICES` (`checkpoint` / `per_token` / `live`) writebacks via PDL.
-    __syncthreads();
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 
     state_t* const head_base = state_ptr + static_cast<int64_t>(head) * kKeyDim * kValueDim;
 
@@ -1268,6 +1257,10 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     // Zero any tail padding tokens past `offsets_ptr[rows]` so outputs remain deterministic.
@@ -2108,13 +2101,11 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
       }
     }
 
-    // Release downstream `out_proj` GEMM before final-token `WINDOW` + `MATRICES` state writebacks.
+    // Bring the CTA together after the last token: the final-token `WINDOW` + `MATRICES`
+    // writebacks below read state that other threads left in shared memory.
     if constexpr (kClusterV == 1) {
       __syncthreads();
     }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 
     const int32_t last_tok_i32 = first + count - 1;
     const int64_t c_page = s_conv_page;
@@ -2388,6 +2379,10 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     // Zero any tail padding tokens past `offsets_ptr[rows]`.
@@ -2928,10 +2923,6 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
         __syncthreads();
       }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-      asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
-
       const bool live_cs = (HLSE_STATE_DTYPE == 0) && (gridDim.z >= 16u);
       const int64_t last_tb = s_pages[2 + count - 1];
       const int64_t ckpt_page = (s_meta[2] == s_meta[3]) ? checkpoint_pages_ptr[row] : -1;
@@ -3265,9 +3256,6 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
     }
 
     if constexpr (kClusterV == 1) __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 
     const int32_t last_tok_i32 = first + count - 1;
     const int64_t c_page = s_pages[1];
@@ -3476,6 +3464,10 @@ gdn_conv_recurrent_norm_khead_kernel(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     // Zero tail padding tokens past `offsets_ptr[rows]` for both value heads.
@@ -3754,12 +3746,6 @@ gdn_conv_recurrent_norm_khead_kernel(
                 from_f32((x_v * inv_rms * nw_val) * gated);
           }
         }
-        if (lh == 1) {
-          __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-          asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
-        }
         const int64_t cs_pages[2] = {
             (ckpt_page >= 0 && ckpt_page != live_p && ckpt_page != last_tb) ? ckpt_page : -1,
             (last_tb >= 0 && last_tb != live_p) ? last_tb : -1,
@@ -3990,12 +3976,6 @@ gdn_conv_recurrent_norm_khead_kernel(
             out_ptr[(tok * kValueHeads + head) * kValueDim + idx] = from_f32((x_v * inv_rms * nw_val) * gated);
           }
         }
-      }
-      if (lh == 1) {
-        __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
       }
       const int64_t cs_pages[2] = {
           (ckpt_page >= 0 && ckpt_page != live_p && ckpt_page != last_tb) ? ckpt_page : -1,

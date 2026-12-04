@@ -104,6 +104,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_shared_expert_small_bf16(
     // every access to them follows it.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     // Cooperatively compute gated activations `silu(gate) * up` into shared memory.
@@ -189,9 +192,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_shared_expert_small_bf16(
             }
         }
     }
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 __device__ __forceinline__ void cp_async_cg_16(void* smem_ptr, const void* gmem_ptr) {
@@ -380,6 +380,9 @@ __device__ __forceinline__ void shared_expert_mma_impl(
     // activations, the router gate and `target` are produced in the step and are accessed after it.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (tid < kBM) {
@@ -505,9 +508,6 @@ __device__ __forceinline__ void shared_expert_mma_impl(
             }
         }
     }
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Narrow-batch (`8 < tokens <= 32`) 32x16x64 4-warp BF16 Tensor-Core fused shared expert.
@@ -772,6 +772,9 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
     // the step and are read after it.
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (tid < kBM) {
@@ -977,10 +980,6 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
                     *reinterpret_cast<const uint32_t*>(&lo),
                     *reinterpret_cast<const uint32_t*>(&hi));
             }
-            __syncthreads();
-#if __CUDA_ARCH__ >= 900
-            asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
             return;
         }
     }
@@ -1075,10 +1074,6 @@ __device__ __forceinline__ void combine_shared_expert_mma_impl(
             out2[static_cast<int64_t>(m) * n_u32 + col_u32] = *reinterpret_cast<const uint32_t*>(&packed);
         }
     }
-    __syncthreads();
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace
@@ -1302,6 +1297,11 @@ __device__ __forceinline__ void combine_normed_impl(
     const uint4 norm_pin =
         combine_ld_const_u4_volatile(reinterpret_cast<const uint4*>(norm + pin_col));
     combine_pdl_wait_pin_u4(norm_pin, norm);
+#if __CUDA_ARCH__ >= 900
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
 
     if (token < tokens) {
         // Record only a 32-bit `slot` across the compute loop (0 extra register pressure).
@@ -1528,10 +1528,6 @@ __device__ __forceinline__ void combine_normed_impl(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace
@@ -1682,15 +1678,14 @@ extern "C" __global__ void __launch_bounds__(256) hlse_mxfp8_rows_bf16(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     mxfp8_encode_vec8_bf16(
         x, codes, scales, row, col, columns, static_cast<int64_t>(x_stride),
         row < rows && col < columns);
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Fused 1-launch Blackwell PDL routing sort + BF16 -> MXFP8 row encoder (`grid = 1 + tokens`,
@@ -1764,6 +1759,9 @@ extern "C" __global__ void __launch_bounds__(1024) hlse_sort_mxfp8_bf16(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (blockIdx.x == 0) {
@@ -2137,11 +2135,6 @@ extern "C" __global__ void __launch_bounds__(1024) hlse_sort_mxfp8_bf16(
             }
         }
     }
-
-    __syncthreads();
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Vectorized 128-bit Blackwell PDL BF16 element-wise `relu(x)^2` (8 BF16 elements per thread,
@@ -2157,16 +2150,15 @@ extern "C" __global__ void __launch_bounds__(256) hlse_relu2_bf16(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (elem + 8 <= elements) {
         const uint4 v = *reinterpret_cast<const uint4*>(x + elem);
         *reinterpret_cast<uint4*>(out + elem) = relu2_u4(v);
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Vectorized 128-bit Blackwell PDL BF16 gated SiLU (`bf16_rn(silu(gate) * up)`): 8 BF16 elements
@@ -2191,6 +2183,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_silu_mul_bf16(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (row < rows && col < cols) {
@@ -2218,8 +2213,4 @@ extern "C" __global__ void __launch_bounds__(256) hlse_silu_mul_bf16(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }

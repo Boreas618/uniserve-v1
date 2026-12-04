@@ -179,6 +179,9 @@ __global__ void swizzle_a_scale_kernel(
   const int total = groups * per_g;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   mxfp8_pdl_wait();
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  mxfp8_pdl_trigger();
   if (idx < total) {
     const int g = idx / per_g;
     const int rem = idx - g * per_g;
@@ -191,10 +194,6 @@ __global__ void swizzle_a_scale_kernel(
     }
     const size_t out_off = static_cast<size_t>(g) * per_g + sf_swizzle_idx(r, c, k_sf_pad >> 2);
     dst[out_off] = val;
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    mxfp8_pdl_trigger();
   }
 }
 
@@ -213,6 +212,9 @@ __global__ void swizzle_a_scale_u32_kernel(
   const int total4 = groups * per_g4;
   const int idx = blockIdx.x * blockDim.x + threadIdx.x;
   mxfp8_pdl_wait();
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  mxfp8_pdl_trigger();
   if (idx < total4) {
     const int g = idx / per_g4;
     const int rem = idx - g * per_g4;
@@ -230,10 +232,6 @@ __global__ void swizzle_a_scale_u32_kernel(
                             (static_cast<size_t>(r_tile) * k_sf4 + c4) * 128ULL +
                             (static_cast<size_t>(r_in_32) * 4ULL + r_sub);
     dst[out_off4] = val;
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    mxfp8_pdl_trigger();
   }
 }
 
@@ -781,7 +779,7 @@ extern "C" int hlse_launch(HlseMxfp8GemmCall* call, void* stream_ptr) {
                           ((reinterpret_cast<uintptr_t>(call->swizzled_a_scale) & 3u) == 0);
     const int threads = 256;
     // Programmatic dependent launch (sm_90+): the swizzle waits on `griddepcontrol.wait` for
-    // its producer's writes and triggers the matmul's launch once its block has stored.
+    // its producer's writes and releases the matmul's launch directly after that wait.
     const bool use_pdl = (cc_major >= 9);
     cudaLaunchAttribute pdl_attr{};
     pdl_attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
