@@ -477,6 +477,11 @@ impl Context {
         self.allocator.peak()
     }
 
+    /// The furthest byte of the region the forward since the last [`Context::reset`] reached.
+    pub fn reached(&self) -> u64 {
+        self.allocator.reached()
+    }
+
     /// The furthest byte of the input buffer any forward reached.
     pub fn input_peak(&self) -> u64 {
         self.state().input_peak

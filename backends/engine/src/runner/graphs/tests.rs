@@ -620,6 +620,27 @@ fn a_forward_s_shadow_region_holds_its_largest_call_s_shadow_outputs() {
 }
 
 #[test]
+fn a_rehearsal_region_holds_the_forwards_of_the_buckets_it_rehearses_alone() {
+    let writes = Writes::new(1);
+    writes.graphs.profile_run(&writes).unwrap();
+    let four = writes.graphs.rehearsal_peak(&[Bucket::decode(4, true)]);
+    let two = writes.graphs.rehearsal_peak(&[Bucket::decode(2, true)]);
+
+    // The widest bucket's forward is the furthest any profiled forward reached: a region for it
+    // is the runner's whole peak.
+    assert_eq!(four, writes.graphs.peak());
+    assert_eq!(writes.graphs.rehearsal_peak(&writes.buckets()), four);
+
+    // Rehearsing two rows alone needs no room for the four-row forward: its fill writes 4096
+    // bytes fewer, and none of its tensors is larger.
+    assert!(
+        two + 4096 <= four,
+        "{two} bytes for two rows against {four} for four"
+    );
+    assert_eq!(writes.graphs.rehearsal_peak(&[]), 0);
+}
+
+#[test]
 fn a_capture_records_the_profile_run_s_launches_and_the_forward_s_input_copies() {
     let (runner, _) = captured();
 

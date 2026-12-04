@@ -28,7 +28,8 @@ type ImagePairs = Vec<(Arc<ops::Image>, Arc<ops::Image>)>;
 type Templates = (Box<dyn Recording>, Vec<Arc<ops::Image>>, ImagePairs);
 
 /// The rehearsal region of a runner's standing update room (`docs/configuration.md`): device
-/// memory as large as the runner's region, which a rehearsal of a bucket on the capture thread
+/// memory sized for the captured buckets of the generation it was made for
+/// ([`Graphs::rehearsal_peak`]), which a rehearsal of a bucket on the capture thread
 /// ([`Graphs::rehearse`]) computes in, its input tensors at its start and its allocations after
 /// them. A rehearsal takes the region's turn for its whole use and returns it only once the device
 /// passed what it issued there, so no two rehearsals compute in it at once.
@@ -63,10 +64,12 @@ pub(super) struct Cuda {
     /// Recorded on the stream behind each replay and eager forward: what a reader of the
     /// outputs waits on.
     pub(super) done: Event,
-    /// The device memory rehearsals of these graphs' buckets run in, a region as large as the
-    /// runner's: made by the first [`Graphs::rehearsal`] of the graphs and shared by every graphs
-    /// made from them so. Held for as long as any of them, so no generation allocates or
-    /// releases it beside the serving graphs. `None` until the first such graphs are made.
+    /// The device memory rehearsals of these graphs' buckets run in, sized for the captured
+    /// buckets of the generation it was made for ([`Graphs::rehearsal_peak`]): made by the first
+    /// [`Graphs::rehearsal`] of the graphs and shared by every graphs made from them so, and by
+    /// the graphs of a shape whose rehearsals it holds ([`Graphs::over`]). Held for as long as
+    /// any of them, so no generation that rehearses within it allocates or releases it beside
+    /// the serving graphs. `None` until the first such graphs are made.
     pub(super) rehearsal: RefCell<Option<Arc<RehearsalRegion>>>,
     /// The runner's expert load, which the launching context lends its forwards, once it was
     /// given its routed layers ([`Graphs::set_expert_load`]).
@@ -112,6 +115,10 @@ pub(super) struct State {
     /// The values area of a slot that holds the copies of each profiled bucket's forward at any
     /// offsets ([`input_bound`]).
     pub(super) inputs: HashMap<Bucket, u64>,
+    /// The furthest byte of the allocator's region each profiled bucket's forward reached: what
+    /// a rehearsal of the bucket allocates in the rehearsal region after the input tensors
+    /// ([`Graphs::rehearsal_peak`]).
+    pub(super) peaks: HashMap<Bucket, u64>,
     /// The furthest bytes of the allocator's region and of the input buffer the forwards of a
     /// profile pass these graphs adopted reached ([`Graphs::adopt_profiles`]).
     pub(super) adopted: (u64, u64),
@@ -1757,6 +1764,7 @@ impl State {
             written_layouts: std::collections::HashSet::new(),
             shadows: HashMap::new(),
             inputs: HashMap::new(),
+            peaks: HashMap::new(),
             adopted: (0, 0),
             graphs: HashMap::new(),
             uses: HashMap::new(),
