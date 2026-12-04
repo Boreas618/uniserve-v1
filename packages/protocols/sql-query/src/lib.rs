@@ -14,8 +14,8 @@ use hlse::request::{Action, Request};
 use serde_json::{Map, Value, json};
 
 pub use engine::{
-    EventRow, Histogram, Snapshot, StatRow, TableProvider, event_columns, execute, execute_at,
-    execute_statement,
+    EventRow, Histogram, Rows, Snapshot, StatRow, TableProvider, event_columns, execute,
+    execute_at, execute_statement,
 };
 use parser::{Expr, SelectItem, SelectStmt, Statement};
 
@@ -99,10 +99,11 @@ pub fn extract_sql(req: &http::Request) -> Result<String, http::Response> {
     }
 }
 
-fn rows_response(rows: Vec<Value>) -> http::Response {
+/// The `200` response whose body is `rows` as a JSON array of objects.
+fn rows_response(rows: Rows) -> http::Response {
     http::Response::new(200)
         .header("content-type", "application/json")
-        .body(Value::Array(rows).to_string().into_bytes())
+        .body(rows.into_json_array())
 }
 
 /// Whether `req` asks for its rows as server-sent events (HTML Living Standard, "Server-sent
@@ -175,8 +176,8 @@ pub fn notify(request: &Request, snapshot: &Snapshot) -> hlse::handler::Response
         Ok(rows) if rows.is_empty() => hlse::handler::Response::more(Vec::new()),
         Ok(rows) => {
             let mut message = Vec::new();
-            let rows = Value::Array(rows).to_string();
-            http::sse::event(&mut message, None, Some(&last.to_string()), rows.as_bytes());
+            let rows = rows.into_json_array();
+            http::sse::event(&mut message, None, Some(&last.to_string()), &rows);
             hlse::handler::Response::more(http::encode_chunk(&message))
         }
         Err(error) => notify_failed(&error),
@@ -447,9 +448,24 @@ mod tests {
         base.run(call)
     }
 
-    /// `sql` over `snapshot` as the endpoint executes it, `now()` reading the base's clock.
+    /// The rows of a result as the response's body states them, a JSON array of objects.
+    fn values(rows: Rows) -> Vec<Value> {
+        serde_json::from_slice(&rows.into_json_array()).expect("a JSON array")
+    }
+
+    /// The rows of `sql` over `snapshot` as the endpoint executes it, `now()` reading the
+    /// base's clock.
     fn execute(sql: &str, snapshot: &Snapshot) -> Result<Vec<Value>, String> {
-        on_clock(|| super::execute(sql, snapshot))
+        on_clock(|| super::execute(sql, snapshot)).map(values)
+    }
+
+    /// The rows of `sql` over `tables` with `now()` pinned to `now_ns`.
+    fn execute_at(
+        sql: &str,
+        tables: &dyn TableProvider,
+        now_ns: i64,
+    ) -> Result<Vec<Value>, String> {
+        super::execute_at(sql, tables, now_ns).map(values)
     }
 
     /// A subscription's response to `snapshot`, its statement's `now()` reading the base's clock.

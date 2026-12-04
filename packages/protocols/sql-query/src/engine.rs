@@ -311,26 +311,19 @@ fn now_nanos() -> i64 {
     i64::try_from(hlse::time::Instant::now().as_nanos()).unwrap_or(i64::MAX)
 }
 
-/// Executes a read-only SQL query over `snapshot` and returns JSON row objects.
-pub fn execute(sql: &str, tables: &dyn TableProvider) -> Result<Vec<Value>, String> {
+/// Executes a read-only SQL query over `tables` and returns its rows ([`Rows`]).
+pub fn execute(sql: &str, tables: &dyn TableProvider) -> Result<Rows, String> {
     execute_at(sql, tables, now_nanos())
 }
 
-/// Executes a pre-parsed read-only SQL [`Statement`] over `snapshot`.
-pub fn execute_statement(
-    stmt: &Statement,
-    tables: &dyn TableProvider,
-) -> Result<Vec<Value>, String> {
+/// Executes a pre-parsed read-only SQL [`Statement`] over `tables`.
+pub fn execute_statement(stmt: &Statement, tables: &dyn TableProvider) -> Result<Rows, String> {
     execute_statement_at(stmt, tables, now_nanos())
 }
 
-/// Executes a read-only SQL query over `snapshot` with `now()` pinned to `now_ns` (nanoseconds
+/// Executes a read-only SQL query over `tables` with `now()` pinned to `now_ns` (nanoseconds
 /// since the Unix epoch).
-pub fn execute_at(
-    sql: &str,
-    tables: &dyn TableProvider,
-    now_ns: i64,
-) -> Result<Vec<Value>, String> {
+pub fn execute_at(sql: &str, tables: &dyn TableProvider, now_ns: i64) -> Result<Rows, String> {
     let stmt = parse(sql)?;
     execute_statement_at(&stmt, tables, now_ns)
 }
@@ -340,11 +333,20 @@ pub fn execute_statement_at(
     stmt: &Statement,
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Vec<Value>, String> {
+) -> Result<Rows, String> {
+    let listed = |listed: Vec<Value>| {
+        let mut rows = Rows::default();
+        for row in &listed {
+            rows.push(row)?;
+        }
+        Ok(rows)
+    };
     match stmt {
-        Statement::ShowTables => Ok(vec![json!({"table": "stats"}), json!({"table": "events"})]),
+        Statement::ShowTables => {
+            listed(vec![json!({"table": "stats"}), json!({"table": "events"})])
+        }
         Statement::ShowColumns(table) => match table.to_ascii_lowercase().as_str() {
-            "stats" => Ok(vec![
+            "stats" => listed(vec![
                 json!({"column": "time", "type": "Timestamp(Nanosecond, UTC)"}),
                 json!({"column": "name", "type": "Utf8"}),
                 json!({"column": "labels", "type": "Map<Utf8, Utf8>"}),
@@ -352,7 +354,7 @@ pub fn execute_statement_at(
                 json!({"column": "histogram", "type": "Struct"}),
                 json!({"column": "revision", "type": "UInt64"}),
             ]),
-            "events" => Ok(vec![
+            "events" => listed(vec![
                 json!({"column": "time", "type": "Timestamp(Nanosecond, UTC)"}),
                 json!({"column": "kind", "type": "Utf8"}),
                 json!({"column": "labels", "type": "Map<Utf8, Utf8>"}),
@@ -380,14 +382,172 @@ fn has_aggregate(expr: &Expr) -> bool {
     }
 }
 
+/// A statement's result: its rows, each rendered as its JSON object as soon as the statement
+/// produces it, back to back as the elements of one JSON array. A result holds its rows' text
+/// alone, never a tree of values per row (which takes several times the text's bytes), so a
+/// statement answers any result whose text fits in its instance's memory.
+#[derive(Debug)]
+pub struct Rows {
+    /// `[`, then the rows' objects separated by `,`: the array [`Rows::into_json_array`] closes.
+    text: Vec<u8>,
+    /// Where each row's object starts in `text`; the row ends before the next row's separator,
+    /// or at the end of `text` for the last row.
+    starts: Vec<usize>,
+}
+
+impl Default for Rows {
+    fn default() -> Self {
+        Self {
+            text: vec![b'['],
+            starts: Vec::new(),
+        }
+    }
+}
+
+impl Rows {
+    /// The number of rows.
+    pub fn len(&self) -> usize {
+        self.starts.len()
+    }
+
+    /// Whether the result has no row.
+    pub fn is_empty(&self) -> bool {
+        self.starts.is_empty()
+    }
+
+    /// Appends `row` as the result's last row.
+    ///
+    /// # Errors
+    ///
+    /// Why `row` has no JSON rendering.
+    pub fn push(&mut self, row: &impl Serialize) -> Result<(), String> {
+        if !self.starts.is_empty() {
+            self.text.push(b',');
+        }
+        self.starts.push(self.text.len());
+        serde_json::to_writer(&mut self.text, row).map_err(|error| error.to_string())
+    }
+
+    /// The JSON object of row `index`.
+    fn row(&self, index: usize) -> &[u8] {
+        let end = self
+            .starts
+            .get(index + 1)
+            .map_or(self.text.len(), |next| next - 1);
+        &self.text[self.starts[index]..end]
+    }
+
+    /// The value of the first column of the first row, null when there is no row or the row has
+    /// no column: what a scalar subquery evaluates to.
+    fn first_value(&self) -> Result<Value, String> {
+        if self.is_empty() {
+            return Ok(Value::Null);
+        }
+        let row: Map<String, Value> =
+            serde_json::from_slice(self.row(0)).map_err(|error| error.to_string())?;
+        Ok(row.into_values().next().unwrap_or(Value::Null))
+    }
+
+    /// The first `count` rows alone.
+    fn truncate(&mut self, count: usize) {
+        if let Some(&start) = self.starts.get(count) {
+            // The separator before row `count` goes with it.
+            self.text.truncate(start - 1);
+            self.starts.truncate(count);
+        }
+    }
+
+    /// The rows in the order `order` lists their indices.
+    fn reordered(&self, order: &[usize]) -> Rows {
+        let mut rows = Rows {
+            text: Vec::with_capacity(self.text.len()),
+            starts: Vec::with_capacity(order.len()),
+        };
+        rows.text.push(b'[');
+        for &index in order {
+            if !rows.starts.is_empty() {
+                rows.text.push(b',');
+            }
+            rows.starts.push(rows.text.len());
+            rows.text.extend_from_slice(self.row(index));
+        }
+        rows
+    }
+
+    /// The rows as one JSON array of objects, the response body of a statement, made from the
+    /// result's own text without a copy.
+    pub fn into_json_array(mut self) -> Vec<u8> {
+        self.text.push(b']');
+        self.text
+    }
+}
+
+/// One row of a statement, as its projection produced it, before it is rendered into the result.
 struct ProjectedRow {
+    /// The row's columns by name, in projection order: the object the result renders.
     output: Map<String, Value>,
-    /// Values in SELECT projection order so `ORDER BY <1-based ordinal>` is independent of
-    /// `Map`'s alphabetical key order.
+    /// The row's values in projection order, which an `ORDER BY` ordinal reads (empty when no
+    /// item of the order is an ordinal).
     cols: Vec<Value>,
-    /// Underlying source row merged with projected columns/aliases so `ORDER BY` can reference
-    /// both unprojected table columns (e.g. `ORDER BY revision`) and projected aliases.
+    /// The source row with the projected columns over it, which an `ORDER BY` expression reads,
+    /// so it can name an unprojected column (`ORDER BY revision`) or a projected alias (empty when
+    /// no item of the order is an expression).
     order_ctx: Map<String, Value>,
+}
+
+/// The `ORDER BY` items of a statement: each item's 1-based column ordinal when it is one, its
+/// expression with its scalar subqueries resolved, and whether it sorts descending.
+type OrderItems = [(Option<i64>, Expr, bool)];
+
+/// The values `row` sorts by under `order_by`, one per item, computed once as the row is
+/// produced: an ordinal reads the row's column of that ordinal, an expression is evaluated over
+/// the row's order context, and either is null where the row has no such value or the
+/// expression fails.
+fn order_keys(
+    order_by: &OrderItems,
+    row: &ProjectedRow,
+    tables: &dyn TableProvider,
+    now_ns: i64,
+) -> Vec<Value> {
+    order_by
+        .iter()
+        .map(|(ordinal, expr, _)| match *ordinal {
+            Some(ordinal) => usize::try_from(ordinal - 1)
+                .ok()
+                .and_then(|index| row.cols.get(index))
+                .cloned()
+                .unwrap_or(Value::Null),
+            None => eval_scalar(expr, &row.order_ctx, tables, now_ns).unwrap_or(Value::Null),
+        })
+        .collect()
+}
+
+/// The rows of a statement as it produces them: each is rendered into the result at once, and
+/// keeps only the values its `ORDER BY` sorts it by.
+struct Produced<'a> {
+    rows: Rows,
+    /// Each row's sort values ([`order_keys`]), empty when the statement has no order.
+    keys: Vec<Vec<Value>>,
+    /// The number of columns of the first row, which an `ORDER BY` ordinal may name.
+    first_width: Option<usize>,
+    order_by: &'a OrderItems,
+}
+
+impl Produced<'_> {
+    /// Renders `row` into the result and keeps its sort values.
+    fn push(
+        &mut self,
+        row: &ProjectedRow,
+        tables: &dyn TableProvider,
+        now_ns: i64,
+    ) -> Result<(), String> {
+        self.first_width.get_or_insert(row.cols.len());
+        if !self.order_by.is_empty() {
+            self.keys
+                .push(order_keys(self.order_by, row, tables, now_ns));
+        }
+        self.rows.push(&row.output)
+    }
 }
 
 fn wildcard_columns(from: Option<&str>) -> &'static [&'static str] {
@@ -425,15 +585,7 @@ fn eval_scalar_subquery(
     tables: &dyn TableProvider,
     now_ns: i64,
 ) -> Result<Value, String> {
-    let rows = exec_select(sub, tables, now_ns)?;
-    Ok(rows
-        .into_iter()
-        .next()
-        .and_then(|v| match v {
-            Value::Object(map) => map.into_values().next(),
-            other => Some(other),
-        })
-        .unwrap_or(Value::Null))
+    exec_select(sub, tables, now_ns)?.first_value()
 }
 
 fn value_to_expr(value: Value) -> Expr {
@@ -536,7 +688,7 @@ fn exec_select(
     select: &SelectStmt,
     tables: &dyn TableProvider,
     now_ns: i64,
-) -> Result<Vec<Value>, String> {
+) -> Result<Rows, String> {
     // Evaluate all uncorrelated scalar subqueries once up front (including nested ones, since
     // each inner `exec_select` runs the same pass) before scanning `raw_rows`.
     let filter = select
@@ -604,11 +756,17 @@ fn exec_select(
     }
 
     // One scan of the table: each row the filter keeps folds into its group's aggregates, or is
-    // projected, as it is read; no row is kept beyond what the result needs.
+    // projected and rendered into the result, as it is read; no row is kept beyond its text and
+    // the values its order sorts it by.
     // Groups by their key's bytes, which order as the key's text does.
     let mut groups: BTreeMap<Vec<u8>, Group> = BTreeMap::new();
     let mut key = Vec::new();
-    let mut projected: Vec<ProjectedRow> = Vec::new();
+    let mut produced = Produced {
+        rows: Rows::default(),
+        keys: Vec::new(),
+        first_width: None,
+        order_by: &order_by,
+    };
     // What the result's order reads of each row it keeps.
     let ordinals = order_by.iter().any(|(ordinal, _, _)| ordinal.is_some());
     let expressions = order_by.iter().any(|(ordinal, _, _)| ordinal.is_none());
@@ -618,7 +776,7 @@ fn exec_select(
         .flatten();
     {
         let mut accept = |row: Map<String, Value>| -> Result<(), String> {
-            if enough.is_some_and(|limit| projected.len() >= limit) {
+            if enough.is_some_and(|limit| produced.rows.len() >= limit) {
                 return Ok(());
             }
             let keep = match &filter {
@@ -629,7 +787,7 @@ fn exec_select(
                 return Ok(());
             }
             if !is_grouped {
-                projected.push(project(
+                let projected = project(
                     &row,
                     &projection,
                     select.from.as_deref(),
@@ -637,8 +795,8 @@ fn exec_select(
                     now_ns,
                     ordinals,
                     expressions,
-                )?);
-                return Ok(());
+                )?;
+                return produced.push(&projected, tables, now_ns);
             }
             // The group's key: the JSON text of each `GROUP BY` value, read in place from the
             // row, separated by U+001F, written into one buffer that every row reuses.
@@ -710,13 +868,24 @@ fn exec_select(
             for (k, v) in &obj {
                 order_ctx.insert(k.clone(), v.clone());
             }
-            projected.push(ProjectedRow {
-                output: obj,
-                cols,
-                order_ctx,
-            });
+            produced.push(
+                &ProjectedRow {
+                    output: obj,
+                    cols,
+                    order_ctx,
+                },
+                tables,
+                now_ns,
+            )?;
         }
     }
+
+    let Produced {
+        mut rows,
+        keys,
+        first_width,
+        ..
+    } = produced;
 
     if !order_by.is_empty() {
         for (ordinal, _, _) in &order_by {
@@ -726,31 +895,21 @@ fn exec_select(
                 }
                 let col_idx = usize::try_from(ordinal - 1)
                     .map_err(|_| format!("ORDER BY ordinal {ordinal} out of range"))?;
-                if let Some(first) = projected.first()
-                    && col_idx >= first.cols.len()
+                if let Some(width) = first_width
+                    && col_idx >= width
                 {
                     return Err(format!(
-                        "ORDER BY ordinal {ordinal} out of range (query projects {} columns)",
-                        first.cols.len()
+                        "ORDER BY ordinal {ordinal} out of range (query projects {width} columns)"
                     ));
                 }
             }
         }
-        projected.sort_by(|a, b| {
-            for (ordinal, expr, desc) in &order_by {
-                let (va, vb) = if let Some(ordinal) = *ordinal {
-                    let idx = usize::try_from(ordinal - 1).unwrap_or(usize::MAX);
-                    (
-                        a.cols.get(idx).cloned().unwrap_or(Value::Null),
-                        b.cols.get(idx).cloned().unwrap_or(Value::Null),
-                    )
-                } else {
-                    (
-                        eval_scalar(expr, &a.order_ctx, tables, now_ns).unwrap_or(Value::Null),
-                        eval_scalar(expr, &b.order_ctx, tables, now_ns).unwrap_or(Value::Null),
-                    )
-                };
-                let ord = compare_values(&va, &vb);
+        // A stable sort of the rows' indices by their sort values, item by item; the rows'
+        // text is then laid out once in that order.
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by(|&a, &b| {
+            for (index, (_, _, desc)) in order_by.iter().enumerate() {
+                let ord = compare_values(&keys[a][index], &keys[b][index]);
                 let ord = if *desc { ord.reverse() } else { ord };
                 if ord != Ordering::Equal {
                     return ord;
@@ -758,13 +917,17 @@ fn exec_select(
             }
             Ordering::Equal
         });
+        if let Some(limit) = select.limit {
+            order.truncate(limit);
+        }
+        rows = rows.reordered(&order);
     }
 
     if let Some(limit) = select.limit {
-        projected.truncate(limit);
+        rows.truncate(limit);
     }
 
-    Ok(projected.into_iter().map(|r| Value::Object(r.output)).collect())
+    Ok(rows)
 }
 
 fn default_col_name(expr: &Expr, idx: usize) -> String {
@@ -837,10 +1000,10 @@ pub(crate) fn extract_column_literals(filter: Option<&Expr>, column: &str) -> Op
 
 /// The projection of one row of an ungrouped statement.
 ///
-/// A result holds every row it projects until it is sorted and written, so a row keeps what its
-/// `ORDER BY` reads alone: its columns in projection order when an item is an ordinal
-/// (`ordinals`), and its source row with the projected aliases when an item is an expression
-/// (`expressions`).
+/// Besides its output, the row carries what its `ORDER BY` reads, from which its sort values are
+/// taken before it is rendered and dropped ([`order_keys`]): its columns in projection order when
+/// an item is an ordinal (`ordinals`), and its source row with the projected aliases when an item
+/// is an expression (`expressions`).
 fn project(
     row: &Map<String, Value>,
     projection: &[SelectItem],

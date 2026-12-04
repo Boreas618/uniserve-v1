@@ -187,3 +187,115 @@ fn http_api_wasm_handler_serves_health_models_chat_metrics_and_sql_over_connecti
         other => panic!("expected /admin/query reply, got {other:?}"),
     }
 }
+
+/// The spans a decode point at 64 concurrent requests leaves in the observation store over the
+/// minute a profile reads (`/admin/query` over `events`, the rows of `kind = 'span'` whose `end`
+/// lies in the point's window), answered whole by the `sql-query` handler inside its instance's
+/// memory (`registry::Budget::MODEL`): about a million rows, some 170 MB of JSON. Half are a
+/// daemon's spans of a request, half a worker rank's spans of a batch, as the server records them.
+#[test]
+fn a_statement_answers_the_spans_of_a_decode_point_at_64_concurrent_requests() {
+    /// The spans in the statement's window, and the spans before it, which it filters out.
+    const IN_WINDOW: u64 = 1_000_000;
+    const BEFORE: u64 = 50_000;
+    /// The window's first nanosecond (CLOCK_REALTIME), and each span's length.
+    const FROM: u64 = 1_796_418_934_000_000_000;
+    const SPAN_NS: u64 = 2_500_000;
+
+    /// The `events` row of span `index`, ending `SPAN_NS` after it starts, in the batch schema
+    /// the daemon's cursor reads (`proto::FETCH_MAX_BYTES`).
+    fn span(index: u64) -> String {
+        let start = FROM - BEFORE * 1_000 + index * 1_000;
+        let end = start + SPAN_NS;
+        if index.is_multiple_of(2) {
+            format!(
+                r#"{{"id":{index},"time":{end},"kind":"span","labels":{{"process":"daemon"}},"fields":{{"end":"{end}","request":"{}","stage":"send","start":"{start}"}},"revision":1}}"#,
+                21_081_964_413_000 + index % 64
+            )
+        } else {
+            format!(
+                r#"{{"id":{index},"time":{end},"kind":"span","labels":{{"process":"worker","rank":"{}","scheduler":"0"}},"fields":{{"batch":"{}","end":"{end}","stage":"prepare","start":"{start}"}},"revision":1}}"#,
+                index % 4,
+                index / 8
+            )
+        }
+    }
+
+    // The daemon's side of each cursor: the next rows from where the cursor stopped, a message of
+    // rows at most, then none.
+    let positions = std::sync::Mutex::new(std::collections::HashMap::<u32, u64>::new());
+    let fetch = move |table: &str, cursor: u32, _kinds: &[String]| {
+        assert_eq!(table, "events");
+        let mut positions = positions.lock().unwrap();
+        let next = positions.entry(cursor).or_insert(0);
+        let mut batch = String::from("[");
+        let mut rows = 0;
+        while *next < BEFORE + IN_WINDOW
+            && rows < proto::FETCH_MAX_ROWS
+            && batch.len() + 512 < proto::FETCH_MAX_BYTES
+        {
+            if rows > 0 {
+                batch.push(',');
+            }
+            batch.push_str(&span(*next));
+            *next += 1;
+            rows += 1;
+        }
+        batch.push(']');
+        Ok(batch.into_bytes())
+    };
+    let mut host = HandlerHost::new(
+        registry::tree_builtins().expect("the built-in packages build"),
+        None,
+        "/",
+        HandlerContext {
+            fetch: Some(std::sync::Arc::new(fetch)),
+            ..HandlerContext::default()
+        },
+    )
+    .expect("instantiate HandlerHost over hlse-builtins");
+
+    // The statement a profile of the point sends (`tools/profile`'s span query).
+    // The window ends at the last span's end.
+    let to = FROM + (IN_WINDOW - 1) * 1_000 + SPAN_NS;
+    let sql = format!(
+        "SELECT labels['process'] AS process, labels['scheduler'] AS scheduler, labels['rank'] AS rank, \
+         fields['stage'] AS stage, fields['request'] AS request, fields['batch'] AS batch, \
+         fields['start'] AS start, fields['end'] AS end \
+         FROM events WHERE kind = 'span' \
+         AND CAST(fields['end'] AS BIGINT) >= {} AND CAST(fields['end'] AS BIGINT) <= {to}",
+        FROM + SPAN_NS
+    );
+    let request = format!(
+        "POST /admin/query HTTP/1.1\r\nHost: admin\r\nContent-Length: {}\r\n\r\n{sql}",
+        sql.len()
+    );
+    let bytes = match host
+        .accept(request.as_bytes())
+        .expect("accept /admin/query")
+    {
+        AcceptedFrame::Reply { bytes, .. } => bytes,
+        other => panic!("expected /admin/query reply, got {other:?}"),
+    };
+
+    let split = bytes
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("a response head");
+    let head = std::str::from_utf8(&bytes[..split]).unwrap();
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    let rows: Vec<serde_json::Map<String, serde_json::Value>> =
+        serde_json::from_slice(&bytes[split + 4..]).expect("a JSON array of rows");
+    assert_eq!(rows.len() as u64, IN_WINDOW);
+
+    // The first row is the window's first span, a daemon's; the last its last, a worker's.
+    let first = &rows[0];
+    assert_eq!(first["process"], "daemon");
+    assert_eq!(first["scheduler"], serde_json::Value::Null);
+    assert_eq!(first["stage"], "send");
+    assert_eq!(first["start"], FROM.to_string());
+    let last = &rows[rows.len() - 1];
+    assert_eq!(last["process"], "worker");
+    assert_eq!(last["rank"], ((BEFORE + IN_WINDOW - 1) % 4).to_string());
+    assert_eq!(last["end"], to.to_string());
+}
