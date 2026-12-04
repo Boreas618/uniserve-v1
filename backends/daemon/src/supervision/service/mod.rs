@@ -10,10 +10,14 @@
 //!
 //! One thread does all of it. It blocks until something it can act on
 //! happens: a connection's bytes or close, a listener's pending connection,
-//! a supervised process's exit (each process's pidfd turns readable), or the
-//! service's waker, which every other thread fires once it passed the thread
-//! work (a command, a request, an ended preparation, a stop). No request
-//! waits behind another node's, and nothing is observed by a clock.
+//! a supervised process's exit (each process's pidfd turns readable), the end
+//! of the node's Storage Server start, or the service's waker, which every
+//! other thread fires once it passed the thread work (a command, a request, an
+//! ended preparation, a stop). The Storage Server's start (its bind, the host's
+//! transfer calibration and its construction) runs on a thread of its own, and
+//! the claims that need it wait for it while this thread answers heartbeats and
+//! connections. No request waits behind another node's, and nothing is
+//! observed by a clock.
 //!
 //! Every connection of the leader's process socket is known by the identity
 //! the service gives it when it accepts it, which never changes; what the
@@ -94,6 +98,11 @@ pub(crate) struct Local {
     /// Cached end-sorted span snapshots so multi-page `Spans` queries read the daemon and
     /// Storage Server rings once instead of on every page.
     pub(crate) span_pager: service::span::Pager,
+    /// The claims of this node that await its Storage Server's start, in arrival order, each
+    /// with whom it is served for, who asked and its request's id: they are made once the server
+    /// serves, or refused with why it did not start ([`Local::settled`]). Empty but while the
+    /// server starts, which no exec of the daemon passes ([`ClaimHolder::handoff`]).
+    awaiting: Vec<(Owner, Asker, u64, process::Claim)>,
 }
 
 impl Local {
@@ -109,6 +118,7 @@ impl Local {
             claims,
             address,
             span_pager: service::span::Pager::new(),
+            awaiting: Vec::new(),
         }
     }
 
@@ -194,7 +204,8 @@ impl Local {
     /// report goes to its asker.
     ///
     /// `None` for a stop, which is replied to once the processes it ended were reaped: its reply
-    /// then comes from [`Supervisor::stopped`].
+    /// then comes from [`Supervisor::stopped`]. `None` too for a claim while this node's Storage
+    /// Server starts: its reply then comes from [`Local::settled`].
     fn reply(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
         let mut reply = Reply {
             id: request.id,
@@ -221,14 +232,13 @@ impl Local {
                     Err(error) => reply.error = error,
                 }
             }
-            Some(request::Kind::Claim(claim)) => match self.claims.claim(owner.claimant(), claim) {
-                Ok(claimed) => {
-                    // What the claim retired or stopped naming keeps no GPU of the deployment
-                    // from here on. A claim that failed records nothing, so whatever the server
-                    // ended before its failure keeps its GPUs held until a later claim or the
-                    // daemon's stop: held longer, never shared.
-                    self.supervisor.storage_claimed(owner.claimant(), claim);
-                    reply.kind = Some(reply::Kind::Claimed(claimed));
+            Some(request::Kind::Claim(claim)) => match self.claims.admit(claim) {
+                Ok(true) => self.claim(owner, claim, &mut reply),
+                // The server's start runs off this thread, which serves on meanwhile.
+                Ok(false) => {
+                    self.awaiting
+                        .push((owner, asker, request.id, claim.clone()));
+                    return None;
                 }
                 Err(error) => reply.error = format!("{error:#}"),
             },
@@ -350,10 +360,52 @@ impl Local {
         Some(reply)
     }
 
+    /// Makes `claim`, which [`ClaimHolder::admit`] admitted, for `owner` at this node's serving
+    /// Storage Server, stating the outcome in `reply`.
+    fn claim(&mut self, owner: Owner, claim: &process::Claim, reply: &mut Reply) {
+        match self.claims.claim(owner.claimant(), claim) {
+            Ok(claimed) => {
+                // What the claim retired or stopped naming keeps no GPU of the deployment from
+                // here on. A claim that failed records nothing, so whatever the server ended
+                // before its failure keeps its GPUs held until a later claim or the daemon's
+                // stop: held longer, never shared.
+                self.supervisor.storage_claimed(owner.claimant(), claim);
+                reply.kind = Some(reply::Kind::Claimed(claimed));
+            }
+            Err(error) => reply.error = format!("{error:#}"),
+        }
+    }
+
+    /// The replies to the claims that awaited this node's Storage Server, once its start ended:
+    /// each claim is made now that the server serves, in arrival order, or refused with why it
+    /// did not start. None while the start runs or none ran.
+    fn settled(&mut self) -> Vec<(Asker, Reply)> {
+        let Some(started) = self.claims.settle() else {
+            return Vec::new();
+        };
+        let awaiting = std::mem::take(&mut self.awaiting);
+        awaiting
+            .into_iter()
+            .map(|(owner, asker, id, claim)| {
+                let mut reply = Reply {
+                    id,
+                    ..Reply::default()
+                };
+                match &started {
+                    Ok(()) => self.claim(owner, &claim, &mut reply),
+                    Err(error) => reply.error.clone_from(error),
+                }
+                (asker, reply)
+            })
+            .collect()
+    }
+
     /// The descriptors whose readiness this node's part acts on: one per supervised process,
-    /// readable once it exited.
+    /// readable once it exited, and the Storage Server's start, readable once it ended.
     fn descriptors(&self) -> impl Iterator<Item = RawFd> + '_ {
-        self.supervisor.exit_descriptors()
+        self.supervisor
+            .exit_descriptors()
+            .chain(self.claims.descriptor())
     }
 }
 
@@ -1157,6 +1209,11 @@ pub(crate) struct LeaderService {
     in_doubt: Vec<InDoubt>,
     /// The requests awaiting the join of the node they name, in arrival order.
     held: Vec<Held>,
+    /// The requests for another node that name this node's Storage Server as that node's cluster
+    /// directory ([`LeaderService::directs`]), each with whom it is served for and who asked,
+    /// awaiting the server's start, in arrival order. Empty but while the server starts, which no
+    /// exec of the daemon passes.
+    directing: Vec<(Owner, Asker, Request)>,
     updater: Updater,
     /// Active planned leader handover, if one is in progress.
     handover: Option<ActiveHandover>,
@@ -1309,13 +1366,9 @@ pub(crate) fn serve_member(
                 })) => {
                     let asker = Asker::of_wire(connection);
                     let reply = match Owner::try_from(owner) {
-                        // A preparation is responded to once it ends, below. This node's own
-                        // work may take longer than its lease lasts unrenewed (starting the
-                        // storage server measures the host's transfer paths first): the lease's
-                        // heartbeats go on while it runs.
-                        Ok(owner) => renewal::beating(&mut leader, &mut lease, || {
-                            local.reply(owner, asker, &request)
-                        }),
+                        // A preparation is responded to once it ends, below; a claim while
+                        // this node's Storage Server starts, once the start ended.
+                        Ok(owner) => local.reply(owner, asker, &request),
                         Err(error) => Some(failed(&request, error)),
                     };
                     if let Some(reply) = reply {
@@ -1500,7 +1553,14 @@ pub(crate) fn serve_member(
                 })),
             })?;
         }
-        for (asker, reply) in local.supervisor.stopped() {
+        // The claims that awaited this node's Storage Server, whose start ended: the start runs
+        // off this loop, which beats meanwhile.
+        for (asker, reply) in local
+            .supervisor
+            .stopped()
+            .into_iter()
+            .chain(local.settled())
+        {
             leader.deliver(&FromMember {
                 kind: Some(from_member::Kind::Replied(Replied {
                     connection: asker.wire(),

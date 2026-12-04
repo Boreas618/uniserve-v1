@@ -6,6 +6,13 @@
 //! creates no CUDA context. It starts when the node first needs it, with the settings the
 //! deployment states, and ends with the daemon, which releases what it held.
 //!
+//! The start runs on a thread of its own ([`ClaimHolder::begin`]): binding the socket, reading or
+//! measuring the host's transfer calibration and building the server take seconds to minutes,
+//! and the daemon's service thread answers the leader's or the members' heartbeats and its
+//! connections meanwhile. A request that needs the server (a claim, or the leader's cluster
+//! directory endpoint) waits for the start's end ([`ClaimHolder::settle`]) without blocking the
+//! service thread, which then answers it.
+//!
 //! An engine asks every node's daemon to claim the deployment before a worker starts there
 //! (`Claim`): the daemon claims the scopes the engine's epoch places on the node and holds the
 //! claim's client (`storage::ClaimClient`) for as long as it runs. The claim therefore outlives
@@ -29,11 +36,58 @@
 //! the epochs it retires released their storage: an epoch started again at a
 //! rollback claims, and its workers then map its weights where they were.
 
-use std::os::fd::OwnedFd;
+use std::io::Read as _;
+use std::os::fd::{AsRawFd as _, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 
 use anyhow::Context as _;
 use proto::process::{Claim, Claimed, WeightsKept};
+
+/// A start of the deployment's storage server on a thread of its own: the bind of its socket,
+/// the transfer calibration its children take (the record its settings name, or the host's,
+/// measured first when the host has none current) and the server's construction.
+struct Starting {
+    /// The thread that starts the server; `None` once joined.
+    thread: Option<std::thread::JoinHandle<anyhow::Result<storage_server::Storage>>>,
+    /// Readable, at its end of stream, once the start ended: the thread holds the pair's other
+    /// end, which closes as the thread's start returns or unwinds. Non-blocking.
+    ended: UnixStream,
+}
+
+impl Starting {
+    /// Whether the start ended: its thread closed its end of the pair, so joining it waits for
+    /// nothing but the thread's exit.
+    fn ended(&self) -> bool {
+        let mut byte = [0_u8; 1];
+        match (&self.ended).read(&mut byte) {
+            Ok(0) => true,
+            // The thread writes nothing: anything else is a read that would block.
+            Ok(_) | Err(_) => false,
+        }
+    }
+
+    /// The server the start built, or why it failed.
+    fn join(&mut self) -> anyhow::Result<storage_server::Storage> {
+        let thread = self
+            .thread
+            .take()
+            .context("the storage server's start was joined already")?;
+        thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("the storage server's start panicked"))?
+    }
+}
+
+impl Drop for Starting {
+    /// A daemon that ends while its storage server starts waits for the start and ends the server
+    /// it built: the server never outlives the holder of its socket.
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 
 /// The deployment's storage server on this node, the settings it serves with, and the
 /// deployment's claim at it.
@@ -56,8 +110,15 @@ pub(crate) struct ClaimHolder {
     /// ([`Self::settings`]): the ones the server serves with, or, when they differ in a setting
     /// it takes only at its start, the ones it serves with after the daemon's next exec.
     settings: storage::Settings,
-    /// The storage server, once the node needed it.
+    /// The storage server, once it serves.
     storage: Option<storage_server::Storage>,
+    /// The server's start while it runs, until the service thread settles it.
+    starting: Option<Starting>,
+    /// Whether the deployment stated new settings while the server started: it takes them once
+    /// it serves ([`Self::settle`]).
+    restated: bool,
+    /// Why the server's last start failed, until another begins.
+    failure: Option<String>,
     /// The claim, with the `host:port` other nodes reach the server at (empty when they
     /// cannot), as its engines are told; `None` until an engine claimed the node.
     claim: Option<(storage::ClaimClient, String)>,
@@ -107,6 +168,9 @@ impl ClaimHolder {
             address,
             settings,
             storage: None,
+            starting: None,
+            restated: false,
+            failure: None,
             claim: None,
             peer_secret: None,
             stated: None,
@@ -181,40 +245,131 @@ impl ClaimHolder {
         })
     }
 
-    /// Starts the deployment's storage server on this node with [`Self::settings`] when it has
-    /// none yet, and returns its readiness record.
+    /// Whether the deployment's storage server serves on this node.
+    pub(crate) fn serving(&self) -> bool {
+        self.storage.is_some()
+    }
+
+    /// Whether the storage server's start runs and the service thread has not settled it.
+    pub(crate) fn starting(&self) -> bool {
+        self.starting.is_some()
+    }
+
+    /// The descriptor the service thread waits on while the server starts, readable once the
+    /// start ended ([`Self::settle`]).
+    pub(crate) fn descriptor(&self) -> Option<RawFd> {
+        self.starting
+            .as_ref()
+            .map(|starting| starting.ended.as_raw_fd())
+    }
+
+    /// Begins the start of the deployment's storage server on this node with [`Self::settings`]
+    /// on a thread of its own, unless it serves or starts already. The caller's thread goes on at
+    /// once; it settles the start once [`Self::descriptor`] turns readable.
     ///
     /// # Errors
     ///
-    /// Fails when the server cannot be started: its socket is another process's, or it cannot
-    /// be bound.
-    fn serve(&mut self) -> anyhow::Result<storage::Readiness> {
-        if let Some(storage) = &self.storage {
-            return Ok(storage.record().clone());
+    /// Fails when the socket's path cannot be found or the start's thread cannot be made; the
+    /// start's own failure is [`Self::settle`]'s.
+    pub(crate) fn begin(&mut self) -> anyhow::Result<()> {
+        if self.storage.is_some() || self.starting.is_some() {
+            return Ok(());
         }
         let socket = self.socket()?;
-        let mut prefix = service::logging::arguments();
-        prefix.push(storage::SERVICE.to_owned());
-        let program = storage_server::Program::running(prefix)
-            .context("opening this daemon's image for the storage server's children")?;
-        let storage =
-            storage_server::Storage::serve(&socket, &self.node, self.settings.clone(), program)
-                .with_context(|| format!("starting the storage server of {}", self.deployment))?;
-        tracing::info!(
-            deployment = %self.deployment,
-            socket = %socket.display(),
-            "the daemon serves the deployment's storage"
-        );
-        let record = storage.record().clone();
-        self.storage = Some(storage);
-        Ok(record)
+        let node = self.node.clone();
+        let settings = self.settings.clone();
+        let deployment = self.deployment.clone();
+        let (ended, signal) = UnixStream::pair().context("making the storage start's wake pair")?;
+        ended
+            .set_nonblocking(true)
+            .context("making the storage start's wake pair non-blocking")?;
+
+        let thread = std::thread::Builder::new()
+            .name("storage-start".to_owned())
+            .spawn(move || {
+                // Dropped last, as the start returns or unwinds: its close wakes the service
+                // thread.
+                let _signal = signal;
+                let mut prefix = service::logging::arguments();
+                prefix.push(storage::SERVICE.to_owned());
+                let program = storage_server::Program::running(prefix)
+                    .context("opening this daemon's image for the storage server's children")?;
+                storage_server::Storage::serve(&socket, &node, settings, program)
+                    .with_context(|| format!("starting the storage server of {deployment}"))
+            })
+            .context("starting the storage server's start thread")?;
+
+        tracing::info!(deployment = %self.deployment, "the deployment's storage server starts");
+        self.starting = Some(Starting {
+            thread: Some(thread),
+            ended,
+        });
+        self.restated = false;
+        self.failure = None;
+        Ok(())
+    }
+
+    /// Settles the storage server's start once it ended: the server serves from now on, with
+    /// the settings the deployment stated while it started, or the start failed, why being
+    /// returned and kept ([`Self::record`]) until another start begins. `None` while no start
+    /// ended.
+    pub(crate) fn settle(&mut self) -> Option<Result<(), String>> {
+        if !self.starting.as_ref()?.ended() {
+            return None;
+        }
+        let mut starting = self.starting.take()?;
+
+        match starting.join() {
+            Ok(storage) => {
+                tracing::info!(
+                    deployment = %self.deployment,
+                    "the daemon serves the deployment's storage"
+                );
+                self.storage = Some(storage);
+                if std::mem::take(&mut self.restated)
+                    && let Err(error) = self.apply()
+                {
+                    tracing::warn!(
+                        deployment = %self.deployment,
+                        error = format!("{error:#}"),
+                        "the storage server serves without the settings stated during its start"
+                    );
+                }
+                Some(Ok(()))
+            }
+            Err(error) => {
+                let error = format!("{error:#}");
+                tracing::warn!(deployment = %self.deployment, %error, "the storage server did not start");
+                self.failure = Some(error.clone());
+                Some(Err(error))
+            }
+        }
+    }
+
+    /// The readiness record of the server that serves.
+    ///
+    /// # Errors
+    ///
+    /// Fails when no server serves: its start failed (naming why), or has not ended.
+    fn record(&self) -> anyhow::Result<storage::Readiness> {
+        match (&self.storage, &self.failure) {
+            (Some(storage), _) => Ok(storage.record().clone()),
+            (None, Some(failure)) => anyhow::bail!(
+                "the storage server of {} did not start: {failure}",
+                self.deployment
+            ),
+            (None, None) => anyhow::bail!(
+                "the storage server of {} does not serve yet",
+                self.deployment
+            ),
+        }
     }
 
     /// Has the storage server of `deployment` serve with `settings` from now on, as the
     /// deployment states them anew: a server that serves takes every setting it reads when it
     /// acts at once; settings it takes only at its start are its settings after the daemon's
     /// next exec, which passes it on with them ([`Self::handoff`]); a server this node starts
-    /// later starts with them.
+    /// later starts with them, and one that starts now takes them once it serves.
     ///
     /// # Errors
     ///
@@ -231,6 +386,20 @@ impl ClaimHolder {
             self.deployment
         );
         self.settings = settings;
+        if self.starting.is_some() {
+            self.restated = true;
+            return Ok(());
+        }
+        self.apply()
+    }
+
+    /// Has the server that serves take [`Self::settings`]: at once the settings it reads when it
+    /// acts, across the daemon's next exec the ones it takes only at its start.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the server cannot be reached or cannot take the settings.
+    fn apply(&mut self) -> anyhow::Result<()> {
         let Some(storage) = &self.storage else {
             return Ok(());
         };
@@ -289,17 +458,17 @@ impl ClaimHolder {
             .with_context(|| format!("connecting to the Storage Server at {}", socket.display()))
     }
 
-    /// The TCP endpoint (`host:port`) other nodes reach this node's Storage Server at, starting
-    /// the server with the deployment's settings when none serves and admitting the deployment's
-    /// peer secret so remote peers (such as member nodes reporting to the leader's cluster
-    /// directory when no engine runs on the leader) can connect; `None` when it accepts no
-    /// other hosts.
+    /// The TCP endpoint (`host:port`) other nodes reach this node's serving Storage Server at,
+    /// admitting the deployment's peer secret so remote peers (such as member nodes reporting to
+    /// the leader's cluster directory when no engine runs on the leader) can connect; `None` when
+    /// it accepts no other hosts. A caller that needs it first has the server start
+    /// ([`Self::begin`]) and waits for its start to settle.
     ///
     /// # Errors
     ///
-    /// Fails when the server cannot be started, claimed, or told the peer secret.
+    /// Fails when no server serves, or it cannot be claimed or told the peer secret.
     pub(crate) fn endpoint(&mut self) -> anyhow::Result<Option<String>> {
-        let record = self.serve()?;
+        let record = self.record()?;
         let tcp = self.tcp(&record);
         if tcp.is_empty() {
             return Ok(None);
@@ -386,15 +555,48 @@ impl ClaimHolder {
         }
     }
 
-    /// Claims the deployment for `claim`'s epoch at its Storage Server on this node as
-    /// `claimant`, starting the server when the node has none; a claimant that claimed the same
-    /// scopes and retires nothing keeps the claim held. Either way the epoch's weights an
-    /// offload left in host storage return to their GPUs first.
+    /// Prepares `claim`, a claim of the deployment for an epoch on this node: the first claim
+    /// states the settings the node's storage server starts with, and a node whose server does
+    /// not serve begins its start ([`Self::begin`]). Returns whether the server serves, so the
+    /// claim is made now ([`Self::claim`]); otherwise it is made once the start settled.
     ///
     /// # Errors
     ///
-    /// Fails when the claim names another deployment than this daemon's, the server cannot be
-    /// started or reached, or it refuses the claim because another head of the deployment
+    /// Fails when the claim names another deployment than this daemon's, states settings that do
+    /// not read, or the server's start cannot begin.
+    pub(crate) fn admit(&mut self, claim: &Claim) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            claim.deployment == self.deployment,
+            "this node's daemon serves deployment {}, not {}",
+            self.deployment,
+            claim.deployment
+        );
+        // The settings of the node's first claim are the server's, as a start under way already
+        // took the first claim's.
+        if self.claim.is_none()
+            && self.starting.is_none()
+            && let Some(stated) = &claim.storage
+        {
+            self.settings = storage::Settings::try_from(stated)
+                .map_err(anyhow::Error::msg)
+                .context("reading the claim's Storage Server settings")?;
+        }
+        if self.storage.is_some() {
+            return Ok(true);
+        }
+        self.begin()?;
+        Ok(false)
+    }
+
+    /// Claims the deployment for `claim`'s epoch at its serving Storage Server on this node as
+    /// `claimant` (the claim [`Self::admit`] admitted); a claimant that claimed the same scopes
+    /// and retires nothing keeps the claim held. Either way the epoch's weights an offload left
+    /// in host storage return to their GPUs first.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the claim names another deployment than this daemon's, no server serves, the
+    /// server cannot be reached, or it refuses the claim because another head of the deployment
     /// holds it.
     pub(crate) fn claim(
         &mut self,
@@ -419,12 +621,7 @@ impl ClaimHolder {
             .collect();
 
         if self.claim.is_none() {
-            if let Some(stated) = &claim.storage {
-                self.settings = storage::Settings::try_from(stated)
-                    .map_err(anyhow::Error::msg)
-                    .context("reading the claim's Storage Server settings")?;
-            }
-            let record = self.serve()?;
+            let record = self.record()?;
             let client =
                 storage::ClaimClient::connect(&socket, &claim.deployment).with_context(|| {
                     format!("connecting to the storage server at {}", socket.display())
@@ -699,9 +896,15 @@ impl ClaimHolder {
     ///
     /// # Errors
     ///
-    /// Fails when the claiming connection has unread messages, or the server cannot pass
-    /// itself on.
+    /// Fails, changing nothing, while the server starts: the claims that await it are this
+    /// image's to answer. Fails also when the claiming connection has unread messages, or the
+    /// server cannot pass itself on.
     pub(crate) fn handoff(&mut self) -> anyhow::Result<(Handoff, Vec<OwnedFd>)> {
+        anyhow::ensure!(
+            self.starting.is_none(),
+            "the storage server of {} starts: the daemon passes it on once it serves",
+            self.deployment
+        );
         let mut descriptors = Vec::new();
         let claim = match self.claim.take() {
             Some((client, tcp)) => {
@@ -883,6 +1086,24 @@ mod tests {
             Some([127, 0, 0, 1].into()),
             settings,
         );
+        // The server starts on a thread of its own; the endpoint is the served server's.
+        assert!(
+            holder.endpoint().is_err(),
+            "no server serves before its start"
+        );
+        holder.begin().unwrap();
+        let started = loop {
+            if let Some(started) = holder.settle() {
+                break started;
+            }
+            let mut descriptors: Vec<_> = holder
+                .descriptor()
+                .map(service::readable_fd)
+                .into_iter()
+                .collect();
+            service::wait_ready(&mut descriptors, Some(std::time::Duration::from_secs(1))).unwrap();
+        };
+        started.unwrap();
         let endpoint = holder.endpoint().unwrap().expect("peer TCP endpoint");
         assert!(endpoint.starts_with("127.0.0.1:"), "{endpoint}");
         let secret = holder.current_peer_secret().expect("peer secret issued");

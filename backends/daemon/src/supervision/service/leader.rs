@@ -42,6 +42,7 @@ pub(crate) fn serve_leader(
             spawning: HashMap::new(),
             in_doubt: Vec::new(),
             held: Vec::new(),
+            directing: Vec::new(),
             updater,
             handover: None,
             next_member_exec: 1,
@@ -155,6 +156,7 @@ impl LeaderService {
             self.close(connection);
         }
 
+        self.serve_started();
         self.serve_members();
         self.settle_expired();
 
@@ -1176,16 +1178,14 @@ impl LeaderService {
     /// Has `settings`, the Storage Server settings of the node of `host`, name the cluster
     /// directory's server (`storage::ServerSettings::directory`): none on the leader's node,
     /// whose server holds the directory, and the leader's server's TCP endpoint on every other.
-    /// A leader whose server accepts no other hosts leaves every node to its own directory.
+    /// The server serves by then, its start having run off this thread ([`Self::route`]); a
+    /// leader whose server did not start, or accepts no other hosts, leaves every node to its own
+    /// directory.
     fn direct(&mut self, host: &str, settings: &mut proto::process::StorageSettings) {
         settings.directory = if host == self.host {
             String::new()
         } else {
-            // The endpoint starts the leader's storage server when none serves yet, which takes
-            // longer than a member's lease lasts unrenewed: the members' heartbeats are renewed
-            // while it runs.
-            let claims = &mut self.local.claims;
-            match super::renewal::renewing(&mut self.members, || claims.endpoint()) {
+            match self.local.claims.endpoint() {
                 Ok(endpoint) => endpoint.unwrap_or_default(),
                 Err(error) => {
                     tracing::warn!(
@@ -1364,6 +1364,37 @@ impl LeaderService {
         }
     }
 
+    /// Answers what awaited this node's Storage Server once its start ended: the claims of this
+    /// node ([`Local::settled`]), and the requests whose node's cluster directory it is
+    /// ([`Self::directing`]), which go to their nodes now, naming its endpoint, or naming none
+    /// when it did not start.
+    fn serve_started(&mut self) {
+        for (asker, reply) in self.local.settled() {
+            self.record_claimed(&reply);
+            self.deliver(asker, reply);
+        }
+        if self.local.claims.starting() {
+            return;
+        }
+        for (owner, asker, request) in std::mem::take(&mut self.directing) {
+            if let Some(reply) = self.dispatch(owner, asker, &request) {
+                self.deliver(asker, reply);
+            }
+        }
+    }
+
+    /// Whether `request` goes to another node with Storage Server settings that name this node's
+    /// server as that node's cluster directory ([`Self::direct`]).
+    fn directs(&self, request: &Request) -> bool {
+        match &request.kind {
+            Some(request::Kind::Claim(claim)) => claim.host != self.host,
+            Some(request::Kind::ConfigureStorage(configure)) => {
+                configure.storage.is_some() && configure.host != self.host
+            }
+            _ => false,
+        }
+    }
+
     /// Routes one request, served for `owner` as `asker` asked: served here for this node,
     /// forwarded to the node's daemon otherwise, whose reply comes back later. A stop applies to
     /// every node and gets its reply once every node replied to it: it waits in `stops` for this
@@ -1400,6 +1431,28 @@ impl LeaderService {
             });
             return None;
         }
+        // A request that names this node's Storage Server as its node's cluster directory waits
+        // while the server starts, which runs off this thread: the service answers the members'
+        // heartbeats and its connections meanwhile. One whose start cannot begin goes on now,
+        // naming no directory ([`Self::direct`]).
+        if self.directs(request) && !self.local.claims.serving() {
+            match self.local.claims.begin() {
+                Ok(()) => {
+                    self.directing.push((owner, asker, request.clone()));
+                    return None;
+                }
+                Err(error) => tracing::warn!(
+                    error = format!("{error:#}"),
+                    "the leader's Storage Server cannot start"
+                ),
+            }
+        }
+        self.dispatch(owner, asker, request)
+    }
+
+    /// Routes `request` as [`Self::route`] does once it awaits nothing: states it for its node,
+    /// then serves it here, forwards it to its node's daemon, or serves it on every node.
+    fn dispatch(&mut self, owner: Owner, asker: Asker, request: &Request) -> Option<Reply> {
         let stated = match self.stated(request) {
             Ok(stated) => stated,
             Err(refused) => return Some(refused),
@@ -1416,20 +1469,9 @@ impl LeaderService {
         match target {
             None => self.stop_everywhere(owner, asker, request, &forwarded),
             Some(target) if target == self.host => {
-                // This node's own work may take longer than a member's lease lasts unrenewed
-                // (starting the storage server measures the host's transfer paths first): the
-                // members' heartbeats are renewed while it runs.
-                let local = &mut self.local;
-                let reply = super::renewal::renewing(&mut self.members, || {
-                    local.reply(owner, asker, request)
-                });
-                if let Some(Reply {
-                    kind: Some(reply::Kind::Claimed(claimed)),
-                    ..
-                }) = &reply
-                    && !claimed.tcp.is_empty()
-                {
-                    self.record_storage_tcp(0, &claimed.tcp);
+                let reply = self.local.reply(owner, asker, request);
+                if let Some(reply) = &reply {
+                    self.record_claimed(reply);
                 }
                 reply
             }
@@ -1455,6 +1497,16 @@ impl LeaderService {
                     format!("no daemon of the deployment runs on host {target}"),
                 )),
             },
+        }
+    }
+
+    /// Records the TCP endpoint of this node's Storage Server that `reply`, this node's reply to
+    /// a claim, states.
+    fn record_claimed(&mut self, reply: &Reply) {
+        if let Some(reply::Kind::Claimed(claimed)) = &reply.kind
+            && !claimed.tcp.is_empty()
+        {
+            self.record_storage_tcp(0, &claimed.tcp);
         }
     }
 

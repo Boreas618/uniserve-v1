@@ -2,11 +2,11 @@
 //!
 //! The service thread serves the node's part of the deployment ([`super::Local`]) itself, and
 //! some of that work takes as long as the node's state and load make it, which no lease term
-//! bounds: starting the deployment's storage server (its transfer calibration measures the
-//! host's paths first), a claim that starts it, and an exec's handoff of the storage server,
+//! bounds: reading the image an exec runs next, and an exec's handoff of the storage server,
 //! where the image that executes waits until the server has nothing in flight and writes its
 //! state ([`Local::hand_over`]) and the next image restores that state before its service goes
-//! on ([`Local::adopt`]). The leases of the deployment's members ([`crate::supervision::lease`])
+//! on ([`Local::adopt`]). The storage server's start is not among them: it runs on a thread of
+//! its own while the service thread serves on ([`crate::supervision::claims::ClaimHolder`]). The leases of the deployment's members ([`crate::supervision::lease`])
 //! run on meanwhile: a member whose heartbeats go unrenewed for a third of the term ends every
 //! process it runs. So while the service thread waits for such work on a node that holds or
 //! grants leases, it runs the work on a thread of its own and goes on with the leases alone: the
