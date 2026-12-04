@@ -1,6 +1,6 @@
 //! The model: open, declare, next, forward (target backbone + optional DSpark speculative drafter).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use evoserve::compute::Started;
 use layers::nn::{Embedding, HyperStreams, RmsNorm, SinkhornConfig, sample};
@@ -10,7 +10,7 @@ use layers::step::{VERIFY, greedy, next_step};
 
 use crate::attention::{Attention, Layout, Lent, MARK, PLANE_FIELDS, PLANES, Rope};
 use crate::config::Config;
-use crate::dspark::{Dspark, TARGET_LAYERS};
+use crate::dspark::{Captures, Dspark, TARGET_LAYERS};
 use crate::engram::{Engram, EngramPlan, Hashing};
 use crate::hyper::{Connection, NormQuant, Partial, Spread, Streams};
 use crate::kernels::ENGRAM_LATE_LEAD;
@@ -402,8 +402,14 @@ impl Model for DeepseekV41 {
             None => None,
         };
 
-        // The inputs of the drafter's target layers, each in its capture slot.
-        let mut captured: [Option<Tensor>; TARGET_LAYERS] = Default::default();
+        // The inputs of the drafter's target layers, each in its capture slot, and `main_proj`'s
+        // MXFP8 input, whose third of each capture is quantized as soon as it is captured.
+        let held: [OnceCell<Tensor>; TARGET_LAYERS] = Default::default();
+        let mut main_input = match &self.dspark {
+            Some(dspark) => dspark.main_input(ids.len())?,
+            None => None,
+        };
+        let mut captured = Captures::new(&held, main_input.as_mut());
         let mut pre = None;
         let mut pre_input = None;
         let mut final_normalized = None;
@@ -452,7 +458,7 @@ impl Model for DeepseekV41 {
                     &self.streams,
                     &mut step,
                 )?;
-                self.maybe_capture(reduce_at, cur_h, &mut captured);
+                self.maybe_capture(reduce_at, cur_h, &mut captured)?;
                 lookup_started.wait()?;
                 attn
             };
@@ -615,8 +621,9 @@ impl Model for DeepseekV41 {
             batch.contexts.drafter.as_mut().ok_or_else(|| {
                 Error::new("DSpark drafter enabled without lent `drafter` context")
             })?;
-        let main_x = dspark.combine_hidden(&captured)?;
-        drop(captured);
+        captured.finish()?;
+        let main_x = dspark.combine_hidden(&held, main_input.as_ref())?;
+        drop((held, main_input));
 
         if is_verify {
             let tokens = ids.len();
@@ -732,13 +739,14 @@ impl DeepseekV41 {
         &self,
         layer_id: usize,
         cur_h: Tensor,
-        captured: &mut [Option<Tensor>; TARGET_LAYERS],
-    ) {
+        captured: &mut Captures<'_>,
+    ) -> Result<()> {
         if let Some(dspark) = &self.dspark
             && let Some(slot) = dspark.target_layers.slot(layer_id)
         {
-            captured[slot] = Some(cur_h);
+            captured.capture(slot, cur_h)?;
         }
+        Ok(())
     }
 
     fn apply_block_out(
@@ -772,7 +780,7 @@ impl DeepseekV41 {
         pre: &mut Option<Spread>,
         pre_input: &mut Option<NormQuant>,
         final_normalized: &mut Option<Tensor>,
-        captured: &mut [Option<Tensor>; TARGET_LAYERS],
+        captured: &mut Captures<'_>,
         step: &mut Step<'_>,
     ) -> Result<()> {
         let tail = self.block_tail(layer_id);
@@ -788,7 +796,7 @@ impl DeepseekV41 {
             &self.streams,
             step,
         )?;
-        self.maybe_capture(layer_id, cur_h, captured);
+        self.maybe_capture(layer_id, cur_h, captured)?;
         Self::apply_block_out(out, h, pre, pre_input, final_normalized);
         Ok(())
     }
