@@ -718,10 +718,10 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
         // are (`w_scale_block_n == 0`).
         let arranged = a.groups * n.next_multiple_of(128) * k_sf.next_multiple_of(4);
         let w_scale_block_n = if a.w_scale.shape().len() == 1 {
-            if w_scale_rows != arranged || a.w_scale.dtype() != DType::U8 {
+            if w_scale_rows != arranged || a.w_scale.dtype() != DType::E8m0 {
                 return Err(Error::new(format!(
                     "mxfp8_gemm arranged 1D w_scale mismatch: got [{w_scale_rows}] ({}), expected \
-                     [{arranged}] (u8)",
+                     [{arranged}] (e8m0)",
                     a.w_scale.dtype().name()
                 )));
             }
@@ -742,9 +742,9 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
         let a_scale_shape = a.a_scale.shape();
         let a_scale_stride = if a_scale_shape.len() == 1 {
             let expected = a.groups * m.next_multiple_of(128) * k_sf.next_multiple_of(4);
-            if a_scale_shape[0] != expected || a.a_scale.dtype() != DType::U8 {
+            if a_scale_shape[0] != expected || a.a_scale.dtype() != DType::E8m0 {
                 return Err(Error::new(format!(
-                    "mxfp8_gemm pre-swizzled 1D a_scale mismatch: got {:?} ({}), expected [{expected}] (u8)",
+                    "mxfp8_gemm pre-swizzled 1D a_scale mismatch: got {:?} ({}), expected [{expected}] (e8m0)",
                     a_scale_shape,
                     a.a_scale.dtype().name()
                 )));
@@ -753,10 +753,10 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
         } else {
             if rows(&a_scale_shape) != m
                 || a.a_scale.width() != a.groups * k_sf
-                || a.a_scale.dtype() != DType::U8
+                || a.a_scale.dtype() != DType::E8m0
             {
                 return Err(Error::new(format!(
-                    "mxfp8_gemm a_scale mismatch: got {:?} ({}), expected [{m}, {}] (u8)",
+                    "mxfp8_gemm a_scale mismatch: got {:?} ({}), expected [{m}, {}] (e8m0)",
                     a_scale_shape,
                     a.a_scale.dtype().name(),
                     a.groups * k_sf
@@ -784,14 +784,14 @@ impl Kernel<Mxfp8Gemm> for BuiltinMxfp8Gemm {
         let scale_columns = (k / 32).next_multiple_of(4);
         let mut swizzled_a_scale = Tensor::temporary(
             &[a.groups * m.next_multiple_of(128) * scale_columns],
-            DType::U8,
+            DType::E8m0,
         );
         let mut swizzled_w_scale = Tensor::temporary(
             &[match w_scale_block_n {
                 0 => 1,
                 _ => a.groups * n.next_multiple_of(128) * scale_columns,
             }],
-            DType::U8,
+            DType::E8m0,
         );
         let mut workspace = Tensor::temporary(&[CUBLAS_WORKSPACE], DType::U8);
 
