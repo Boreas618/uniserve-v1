@@ -1,5 +1,6 @@
 //! NVML bindings (`libnvidia-ml.so.1`): per-process and device storage usage,
-//! and which processes a device lists.
+//! which processes a device lists, the host's devices, and each device's
+//! kernel utilization samples and PCIe and NVLink traffic counters.
 //!
 //! NVML is a management library and creates no CUDA context, so a process
 //! that holds no context, such as the Storage Server, queries it too. It ships
@@ -36,6 +37,10 @@ const NVML_VALUE_NOT_AVAILABLE: u64 = sys::NVML_VALUE_NOT_AVAILABLE as u64;
 /// The signature of NVML's `_v3` process queries.
 type ProcessQuery = unsafe extern "C" fn(NvmlDevice, *mut u32, *mut ProcessInfo) -> NvmlReturn;
 
+/// `nvmlFieldValue_t.scopeId` for the NVLink throughput fields: the sum over every link of the
+/// device, as `nvml.h` documents `UINT_MAX` for them.
+const ALL_LINKS: u32 = u32::MAX;
+
 struct Api {
     init: unsafe extern "C" fn() -> NvmlReturn,
     shutdown: unsafe extern "C" fn() -> NvmlReturn,
@@ -45,6 +50,18 @@ struct Api {
     compute_processes: ProcessQuery,
     graphics_processes: ProcessQuery,
     memory_info: unsafe extern "C" fn(NvmlDevice, *mut sys::nvmlMemory_v2_t) -> NvmlReturn,
+    device_count: unsafe extern "C" fn(*mut u32) -> NvmlReturn,
+    device_by_index: unsafe extern "C" fn(u32, *mut NvmlDevice) -> NvmlReturn,
+    device_uuid: unsafe extern "C" fn(NvmlDevice, *mut c_char, u32) -> NvmlReturn,
+    field_values: unsafe extern "C" fn(NvmlDevice, i32, *mut sys::nvmlFieldValue_t) -> NvmlReturn,
+    samples: unsafe extern "C" fn(
+        NvmlDevice,
+        sys::nvmlSamplingType_t,
+        u64,
+        *mut sys::nvmlValueType_t,
+        *mut u32,
+        *mut sys::nvmlSample_t,
+    ) -> NvmlReturn,
     // Declared last: the library outlives every copied function pointer.
     _library: Library,
 }
@@ -69,6 +86,11 @@ fn api() -> Result<&'static Api> {
                 compute_processes: symbol(&library, "nvmlDeviceGetComputeRunningProcesses_v3")?,
                 graphics_processes: symbol(&library, "nvmlDeviceGetGraphicsRunningProcesses_v3")?,
                 memory_info: symbol(&library, "nvmlDeviceGetMemoryInfo_v2")?,
+                device_count: symbol(&library, "nvmlDeviceGetCount_v2")?,
+                device_by_index: symbol(&library, "nvmlDeviceGetHandleByIndex_v2")?,
+                device_uuid: symbol(&library, "nvmlDeviceGetUUID")?,
+                field_values: symbol(&library, "nvmlDeviceGetFieldValues")?,
+                samples: symbol(&library, "nvmlDeviceGetSamples")?,
                 _library: library,
             })
         }
@@ -141,6 +163,23 @@ pub struct NvmlMemory {
     pub reserved: u64,
     pub free: u64,
     pub used: u64,
+}
+
+/// The traffic a device has moved since its counters started, in bytes, each counter `None`
+/// where the device has none (NVML reports the field unsupported, as on a GPU without NVLink).
+/// A counter may wrap, so two readings are compared by their wrapping difference.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    /// Bytes the device sent over PCIe (`NVML_FI_DEV_PCIE_COUNT_TX_BYTES`).
+    pub pcie_tx: Option<u64>,
+    /// Bytes the device received over PCIe (`NVML_FI_DEV_PCIE_COUNT_RX_BYTES`).
+    pub pcie_rx: Option<u64>,
+    /// Data bytes the device sent over all of its NVLink links
+    /// (`NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX`, which NVML counts in KiB).
+    pub nvlink_tx: Option<u64>,
+    /// Data bytes the device received over all of its NVLink links
+    /// (`NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX`, in KiB).
+    pub nvlink_rx: Option<u64>,
 }
 
 /// An initialized NVML session (`nvmlInit` / `nvmlShutdown` on drop).
@@ -243,19 +282,6 @@ impl Nvml {
         Ok(false)
     }
 
-    /// Whether no compute or graphics process holds a context on `device`.
-    /// The Storage Server measures its transfer calibration only on idle
-    /// devices, so no other process's work skews the timings.
-    pub fn is_idle(&self, device: DeviceId) -> Result<bool> {
-        let handle = self.device(device)?;
-        for query in [self.api.compute_processes, self.api.graphics_processes] {
-            if !self.processes(query, handle)?.is_empty() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    }
-
     /// The processes one of NVML's `_v3` queries lists for `handle`.
     fn processes(&self, query: ProcessQuery, handle: NvmlDevice) -> Result<Vec<ProcessInfo>> {
         let call = "nvmlDevice*RunningProcesses_v3";
@@ -279,7 +305,166 @@ impl Nvml {
 
     /// Total, reserved, free and used storage of `device`.
     pub fn memory_info(&self, device: DeviceId) -> Result<NvmlMemory> {
-        let handle = self.device(device)?;
+        self.memory_info_of(self.device(device)?)
+    }
+
+    /// Total, reserved, free and used storage of the physical device `uuid` names, which this
+    /// process need not see.
+    pub fn storage_of(&self, uuid: DeviceUuid) -> Result<NvmlMemory> {
+        self.memory_info_of(self.device_by_uuid(uuid)?)
+    }
+
+    /// Every GPU of the host, by UUID, in NVML's order: the physical devices, whatever
+    /// `CUDA_VISIBLE_DEVICES` shows this process.
+    pub fn devices(&self) -> Result<Vec<DeviceUuid>> {
+        let mut count = 0;
+        self.api.check(
+            // SAFETY: NVML writes one unsigned int to the local `count`.
+            unsafe { (self.api.device_count)(&mut count) },
+            "nvmlDeviceGetCount_v2",
+        )?;
+        (0..count)
+            .map(|index| {
+                let mut handle = std::ptr::null_mut();
+                self.api.check(
+                    // SAFETY: NVML validates the index and writes one handle to `handle`.
+                    unsafe { (self.api.device_by_index)(index, &mut handle) },
+                    "nvmlDeviceGetHandleByIndex_v2",
+                )?;
+                let mut text = [0 as c_char; sys::NVML_DEVICE_UUID_V2_BUFFER_SIZE as usize];
+                self.api.check(
+                    // SAFETY: the buffer holds the length passed; NVML writes a NUL-terminated
+                    // identifier no longer than `NVML_DEVICE_UUID_V2_BUFFER_SIZE`.
+                    unsafe { (self.api.device_uuid)(handle, text.as_mut_ptr(), text.len() as u32) },
+                    "nvmlDeviceGetUUID",
+                )?;
+                // SAFETY: NVML NUL-terminated the identifier within the buffer.
+                let text = unsafe { CStr::from_ptr(text.as_ptr()) };
+                text.to_str()
+                    .map_err(|_| Error::invalid("NVML stated a non-UTF-8 device UUID"))?
+                    .parse()
+            })
+            .collect()
+    }
+
+    /// The PCIe and NVLink traffic counters of the physical device `uuid` names, read together
+    /// (`nvmlDeviceGetFieldValues`).
+    pub fn traffic(&self, uuid: DeviceUuid) -> Result<Traffic> {
+        let handle = self.device_by_uuid(uuid)?;
+        let field = |id: u32, scope: u32| sys::nvmlFieldValue_t {
+            fieldId: id,
+            scopeId: scope,
+            ..Default::default()
+        };
+        let mut fields = [
+            field(sys::NVML_FI_DEV_PCIE_COUNT_TX_BYTES, 0),
+            field(sys::NVML_FI_DEV_PCIE_COUNT_RX_BYTES, 0),
+            field(sys::NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX, ALL_LINKS),
+            field(sys::NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX, ALL_LINKS),
+        ];
+        self.api.check(
+            // SAFETY: the array holds the count passed, each entry naming its field; NVML fills
+            // each entry's return code, type and value.
+            unsafe { (self.api.field_values)(handle, fields.len() as i32, fields.as_mut_ptr()) },
+            "nvmlDeviceGetFieldValues",
+        )?;
+        let [pcie_tx, pcie_rx, nvlink_tx, nvlink_rx] = fields.map(|value| self.counter(&value));
+        let kib = |counter: Option<u64>| counter.map(|kib| kib.wrapping_mul(1024));
+        Ok(Traffic {
+            pcie_tx: pcie_tx?,
+            pcie_rx: pcie_rx?,
+            nvlink_tx: kib(nvlink_tx?),
+            nvlink_rx: kib(nvlink_rx?),
+        })
+    }
+
+    /// A counter's reading from its field value: `None` when the device has no such counter.
+    fn counter(&self, value: &sys::nvmlFieldValue_t) -> Result<Option<u64>> {
+        if value.nvmlReturn == sys::NVML_ERROR_NOT_SUPPORTED {
+            return Ok(None);
+        }
+        self.api
+            .check(value.nvmlReturn, "nvmlDeviceGetFieldValues")?;
+        // SAFETY: NVML stated the union's member by `valueType` and returned it with success.
+        let reading = unsafe {
+            match value.valueType {
+                sys::NVML_VALUE_TYPE_UNSIGNED_LONG_LONG => value.value.ullVal,
+                // `unsigned long` is 64 bits on the LP64 hosts the crate runs on.
+                sys::NVML_VALUE_TYPE_UNSIGNED_LONG => value.value.ulVal,
+                sys::NVML_VALUE_TYPE_UNSIGNED_INT => u64::from(value.value.uiVal),
+                sys::NVML_VALUE_TYPE_SIGNED_LONG_LONG => value.value.sllVal as u64,
+                other => {
+                    return Err(Error::invalid(format!(
+                        "NVML stated field {} as a value of type {other}, which counts nothing",
+                        value.fieldId
+                    )));
+                }
+            }
+        };
+        Ok(Some(reading))
+    }
+
+    /// The highest kernel utilization, in percent of the sample's period, that NVML sampled on the
+    /// physical device `uuid` names after `since` (`nvmlDeviceGetSamples`,
+    /// `NVML_GPU_UTILIZATION_SAMPLES`); `None` while NVML holds no sample taken after it.
+    pub fn utilization_since(
+        &self,
+        uuid: DeviceUuid,
+        since: std::time::SystemTime,
+    ) -> Result<Option<u32>> {
+        let handle = self.device_by_uuid(uuid)?;
+        // NVML's timestamps are the host's clock in microseconds since the epoch.
+        let since = since
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX)
+            });
+        let call = "nvmlDeviceGetSamples";
+        let mut kind = sys::NVML_VALUE_TYPE_UNSIGNED_INT;
+        let mut count = 0;
+        // SAFETY: with no buffer NVML writes the number of samples it holds to `count`.
+        let status = unsafe {
+            (self.api.samples)(
+                handle,
+                sys::NVML_GPU_UTILIZATION_SAMPLES,
+                since,
+                &mut kind,
+                &mut count,
+                std::ptr::null_mut(),
+            )
+        };
+        if status == sys::NVML_ERROR_NOT_FOUND {
+            return Ok(None);
+        }
+        self.api.check(status, call)?;
+        let mut samples = vec![sys::nvmlSample_t::default(); count as usize];
+        // SAFETY: the buffer holds `count` samples; NVML writes at most that many and stores the
+        // number written in `count`.
+        let status = unsafe {
+            (self.api.samples)(
+                handle,
+                sys::NVML_GPU_UTILIZATION_SAMPLES,
+                since,
+                &mut kind,
+                &mut count,
+                samples.as_mut_ptr(),
+            )
+        };
+        if status == sys::NVML_ERROR_NOT_FOUND {
+            return Ok(None);
+        }
+        self.api.check(status, call)?;
+        samples.truncate(count as usize);
+        Ok(samples
+            .iter()
+            .filter(|sample| sample.timeStamp > since)
+            // SAFETY: NVML returns utilization samples as unsigned ints (`nvmlDeviceGetSamples`).
+            .map(|sample| unsafe { sample.sampleValue.uiVal })
+            .max())
+    }
+
+    /// Total, reserved, free and used storage of the device NVML names by `handle`.
+    fn memory_info_of(&self, handle: NvmlDevice) -> Result<NvmlMemory> {
         let mut storage = sys::nvmlMemory_v2_t {
             version: NVML_MEMORY_V2,
             ..Default::default()

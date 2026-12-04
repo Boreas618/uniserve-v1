@@ -31,6 +31,18 @@
 //! copy paths the measurement brought up. The storage the Transfer Server maps later belongs to
 //! its owners (NVML attributes an imported allocation to no importer).
 //!
+//! Each timing's storage on a GPU is created only when it fits in the device storage free there
+//! (NVML), checked before the timing creates any ([`quiet::Room`]): a measurement never takes
+//! storage a deployment serving on the GPU may grow into, and one that does not fit names the GPU.
+//!
+//! The Storage Server records the host's own record with `--when-quiet`: the step measures only
+//! when the paths it times are quiet before its first copy, writes the record only when they are
+//! still quiet after its last, and writes its verdict for the server ([`quiet`]). Its copies then
+//! last at most twice the serial wire time of its chunk timings ([`quiet::bound`]), about 1.6 s on
+//! four GPUs and 6 s on eight at the default method (8 timed copies of 1 ms chunks): a serving
+//! deployment's steps are disturbed for at most that long, and the step stops copies that run
+//! past it.
+//!
 //! On request it also times copies from another host into each end here:
 //!
 //! - **Fabric** (`--fabric`): copies into each GPU from another GPU's allocation imported by its
@@ -59,6 +71,7 @@ use platform::{
     Nvml, PeerMapping, PrimaryContext, ShareableHandle, Stream,
 };
 
+use super::quiet::{self, Measured, Room, Stop, Verdict};
 use super::{Calibration, Cost, LinkCost, Method, RemoteCost, RemotePath};
 use crate::Error;
 use crate::transfer::devices::{Gpu, Gpus};
@@ -103,18 +116,17 @@ pub struct Arguments {
     /// Transfer Engine (`docs/mooncake.md`) and a usable RDMA port.
     #[arg(long)]
     pub mooncake_reads: bool,
-    /// Time nothing while a process holds a context on a GPU the step would time, as NVML lists
-    /// the GPUs' compute and graphics processes, and end with status [`BUSY`] without writing;
-    /// on a host whose driver shows no GPU, time host storage alone. The Storage Server measures
-    /// the host's own record so (`Calibration::host`), so that the record states uncontended
-    /// paths; on a busy host it times the paths again with bounded copies, without the flag.
-    #[arg(long, conflicts_with = "host_only")]
-    pub when_idle: bool,
+    /// Measure only while the paths the step times are quiet, and write the record only when they
+    /// are still quiet after the measurement, as NVML reads the GPUs' activity ([`quiet`]); write
+    /// what the measurement came to at `--verdict`. On a host whose driver shows no GPU, time host
+    /// storage alone. The Storage Server records the host's own record so
+    /// (`Calibration::host`), so that the record states uncontended paths.
+    #[arg(long, conflicts_with = "host_only", requires = "verdict")]
+    pub when_quiet: bool,
+    /// Where `--when-quiet` writes its verdict (JSON, [`Verdict`]).
+    #[arg(long, value_name = "PATH", requires = "when_quiet")]
+    pub verdict: Option<PathBuf>,
 }
-
-/// The status the step ends with when `--when-idle` found a process on a GPU it would time
-/// (`EX_TEMPFAIL`): the host is busy, and the step wrote nothing.
-pub const BUSY: i32 = 75;
 
 /// Runs the step: calibrates the host as `arguments` state and writes the record to its output.
 ///
@@ -123,24 +135,59 @@ pub const BUSY: i32 = 75;
 /// Fails when a path cannot be timed or the record cannot be written.
 pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
     let mut arguments = arguments.clone();
-    if arguments.when_idle {
-        match occupancy()? {
-            Occupancy::Idle => {}
-            Occupancy::NoGpu => arguments.host_only = true,
-            Occupancy::Held(gpus) => {
-                tracing::warn!(
-                    gpus = ?gpus,
-                    "a process holds a context on a GPU the step would time: timing nothing"
-                );
-                std::process::exit(BUSY);
-            }
-        }
+    let shown = if arguments.host_only {
+        None
+    } else {
+        Gpus::shown().ok().filter(|gpus| !gpus.is_empty())
+    };
+    // A recording on a host whose driver shows no GPU (or cannot be loaded) times host storage
+    // alone; any other measurement asked for GPUs fails without them ([`calibrate`]).
+    if shown.is_none() && arguments.when_quiet {
+        arguments.host_only = true;
     }
     let arguments = &arguments;
-    let calibration = calibrate(arguments)?;
-    calibration
-        .write(&arguments.output)
-        .with_context(|| format!("writing {}", arguments.output.display()))?;
+    let nvml = shown.as_ref().map(|_| Nvml::init()).transpose()?;
+    let room = nvml.as_ref().map(|nvml| Room::new(nvml));
+    let calibration = match (&arguments.verdict, &nvml, &shown) {
+        (Some(verdict), Some(nvml), Some(gpus)) => {
+            let timed: Vec<platform::DeviceUuid> = gpus
+                .iter()
+                .map(|gpu| platform::DeviceUuid(gpu.uuid))
+                .collect();
+            let per_path = arguments
+                .sample_mib
+                .saturating_mul(1 << 20)
+                .saturating_mul(u64::from(arguments.samples) + 1);
+            let decided = quiet::record(nvml, &timed, per_path, &arguments.output, |room| {
+                calibrate(arguments, Some(room), true)
+            })?;
+            write_verdict(verdict, &decided)?;
+            match decided {
+                Verdict::Recorded { .. } => Calibration::read(&arguments.output)?,
+                other => {
+                    tracing::warn!(verdict = ?other, "the host's own record is not written");
+                    return Ok(());
+                }
+            }
+        }
+        _ => {
+            let measured =
+                calibrate(arguments, room.as_ref(), false).map_err(|stop| match stop {
+                    Stop::Refused(refusal) => anyhow::anyhow!("{refusal}"),
+                    Stop::Overran { .. } => unreachable!("only a recording bounds its copies"),
+                    Stop::Failed(error) => error.into(),
+                })?;
+            measured
+                .calibration
+                .write(&arguments.output)
+                .with_context(|| format!("writing {}", arguments.output.display()))?;
+            if let Some(verdict) = &arguments.verdict {
+                let copy_ms = u64::try_from(measured.copies.as_millis()).unwrap_or(u64::MAX);
+                write_verdict(verdict, &Verdict::Recorded { copy_ms })?;
+            }
+            measured.calibration
+        }
+    };
     for measured in &calibration.links {
         tracing::info!(
             source = %crate::transfer::storage_name(&measured.link.source),
@@ -171,50 +218,33 @@ pub fn run(arguments: &Arguments) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Whether a process holds a context on a GPU the driver shows.
-enum Occupancy {
-    Idle,
-    /// The driver shows no GPU (or cannot be loaded): there is none to time.
-    NoGpu,
-    /// The GPUs, by UUID, NVML lists a compute or graphics process on.
-    Held(Vec<String>),
+/// Writes `verdict` as JSON to `path` for the server that started the step.
+fn write_verdict(path: &std::path::Path, verdict: &Verdict) -> anyhow::Result<()> {
+    let document = serde_json::to_vec(verdict).context("serializing the verdict")?;
+    std::fs::write(path, document).with_context(|| format!("writing {}", path.display()))
 }
 
-/// Whether the GPUs the driver shows are idle: no compute or graphics process holds a context on
-/// any (NVML). This process holds none yet: the driver is loaded but no context retained.
-fn occupancy() -> Result<Occupancy, Error> {
-    let gpus = match Gpus::shown() {
-        Ok(gpus) if !gpus.is_empty() => gpus,
-        _ => return Ok(Occupancy::NoGpu),
-    };
-    let nvml = Nvml::init()?;
-    let mut busy = Vec::new();
-    for gpu in gpus.iter() {
-        if !nvml.is_idle(gpu.device)? {
-            busy.push(platform::DeviceUuid(gpu.uuid).to_string());
-        }
-    }
-    Ok(if busy.is_empty() {
-        Occupancy::Idle
-    } else {
-        Occupancy::Held(busy)
-    })
-}
-
-/// The calibration of this host as `arguments` state, checked; the process holds no CUDA
-/// context when it returns.
+/// The calibration of this host as `arguments` state, checked, and how long its copies took; the
+/// process holds no CUDA context when it returns. Each timing's device storage is created only
+/// once `room` finds it fits on every GPU (none on a host-only measurement); `bounded` stops the
+/// copies once they pass their bound ([`quiet::bound`]).
 ///
 /// # Errors
 ///
-/// Fails when the driver shows no GPU (without `--host-only`), a path cannot be timed, or the
-/// record does not hold together.
-pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
+/// [`Stop::Refused`] naming the GPU a timing's storage does not fit on, [`Stop::Overran`], or
+/// [`Stop::Failed`] when the driver shows no GPU (without `--host-only`), a path cannot be timed,
+/// or the record does not hold together.
+pub fn calibrate(
+    arguments: &Arguments,
+    room: Option<&Room<'_>>,
+    bounded: bool,
+) -> Result<Measured, Stop> {
     let method = Method {
         chunk_us: arguments.chunk_us,
         sample_bytes: arguments.sample_mib << 20,
         samples: arguments.samples,
     };
-    let timing = Timing::of(method)?;
+    let chunk = Duration::from_micros(arguments.chunk_us);
     let gpus = if arguments.host_only {
         Gpus::of(&[])?
     } else {
@@ -224,8 +254,16 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
         return Err(Error::Calibration(
             "step finds no GPU the driver shows: calibrate host storage alone with --host-only"
                 .into(),
-        ));
+        )
+        .into());
     }
+    let fits = |needs: Vec<(platform::DeviceUuid, u64)>| match room {
+        Some(room) => room.fits(&needs),
+        None if gpus.is_empty() => Ok(()),
+        None => Err(Stop::Failed(Error::Calibration(
+            "step times GPUs without checking their free device storage".into(),
+        ))),
+    };
 
     // The contexts are held through the measurement and until their storage is measured,
     // whatever objects of the measurement live in them.
@@ -234,15 +272,34 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
         .map(|gpu| PrimaryContext::retain(gpu.device))
         .collect::<Result<Vec<_>, _>>()?;
 
+    // The paths from other hosts timed beside the links and ends: a fabric copy into each GPU
+    // from each other GPU, and a READ into host storage and each GPU per transport.
+    let count = gpus.iter().count();
+    let mut extra = 0;
+    if arguments.fabric {
+        extra += count * count.saturating_sub(1).max(1);
+    }
+    for timed in [arguments.reads, arguments.mooncake_reads] {
+        if timed {
+            extra += count + 1;
+        }
+    }
+    let mut timing = Timing::of(method)?;
+    if bounded {
+        timing.bound = Some(quiet::bound(count, method.samples, chunk, extra));
+    }
+
     // First each link with the method's sample, which sizes the chunks the Transfer Server cuts
     // its copies over the link into; then every path again with copies of those chunks, so a
     // link's rate is the rate its chunks copy at, which the Transfer Server paces the link to.
+    fits(Scratch::needs(&gpus, &timing, false, false)?)?;
+    timing.started = Some(Instant::now());
     let probe = {
         let scratch = Scratch::of(&gpus, &timing)?;
         timing.links(&gpus, &scratch)?
     };
-    let chunk = Duration::from_micros(arguments.chunk_us);
     let timing = timing.chunked(&probe, chunk);
+    fits(Scratch::needs(&gpus, &timing, true, arguments.fabric)?)?;
     let links;
     let ends;
     let mut remote = Vec::new();
@@ -267,6 +324,9 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
             remote.extend(timing.remote_reads(Transport::Mooncake, &gpus, &scratch)?);
         }
     }
+    let copies = timing
+        .started
+        .map_or(Duration::ZERO, |started| started.elapsed());
     // The measurement's storage is released before the contexts are measured.
     platform::reclaim::flush()?;
     let contexts = context_bytes(&gpus)?;
@@ -282,7 +342,10 @@ pub fn calibrate(arguments: &Arguments) -> Result<Calibration, Error> {
         remote,
     };
     calibration.check().map_err(Error::Calibration)?;
-    Ok(calibration)
+    Ok(Measured {
+        calibration,
+        copies,
+    })
 }
 
 /// The device storage NVML attributes to this process on each of `gpus`, whose contexts the
@@ -342,23 +405,63 @@ impl Scratch {
     fn of(gpus: &Gpus, timing: &Timing) -> Result<Vec<Self>, Error> {
         gpus.iter()
             .map(|gpu| {
-                let device = LinkEnd::Device { gpu: gpu.uuid };
-                let largest = |touches: &dyn Fn(&Link) -> bool| {
-                    timing
-                        .sizes
-                        .iter()
-                        .filter(|(link, _)| touches(link))
-                        .map(|(_, bytes)| *bytes)
-                        .max()
-                        .unwrap_or(0)
-                        .max(timing.sample)
-                };
-                let bytes = largest(&|link| link.source == device || link.destination == device);
-                let host = largest(&|link| {
-                    (link.source == LinkEnd::Host && link.destination == device)
-                        || (link.source == device && link.destination == LinkEnd::Host)
-                });
+                let (bytes, host) = Self::sizes(gpu, timing);
                 Self::new(gpu, bytes, host)
+            })
+            .collect()
+    }
+
+    /// The bytes of each of `gpu`'s two device allocations and of its host buffer for every copy
+    /// `timing` makes of the GPU's storage and of host storage on its NUMA node.
+    fn sizes(gpu: &Gpu, timing: &Timing) -> (usize, usize) {
+        let device = LinkEnd::Device { gpu: gpu.uuid };
+        let largest = |touches: &dyn Fn(&Link) -> bool| {
+            timing
+                .sizes
+                .iter()
+                .filter(|(link, _)| touches(link))
+                .map(|(_, bytes)| *bytes)
+                .max()
+                .unwrap_or(0)
+                .max(timing.sample)
+        };
+        let bytes = largest(&|link| link.source == device || link.destination == device);
+        let host = largest(&|link| {
+            (link.source == LinkEnd::Host && link.destination == device)
+                || (link.source == device && link.destination == LinkEnd::Host)
+        });
+        (bytes, host)
+    }
+
+    /// The device storage a timing of `timing` creates on each of `gpus` at most at once, each
+    /// allocation rounded up to the GPU's granularity: its scratch's two allocations, and with
+    /// `ends` a storage of its own for each GPU that copies into it ([`Timing::ends`]), and with
+    /// `fabric` the allocation each GPU exports for the fabric copies ([`Timing::fabric`]).
+    fn needs(
+        gpus: &Gpus,
+        timing: &Timing,
+        ends: bool,
+        fabric: bool,
+    ) -> Result<Vec<(platform::DeviceUuid, u64)>, Error> {
+        gpus.iter()
+            .map(|gpu| {
+                let granularity = DeviceAllocation::granularity(gpu.device)?.max(1);
+                let rounded = |bytes: usize| bytes.next_multiple_of(granularity) as u64;
+                let (bytes, _) = Self::sizes(gpu, timing);
+                let mut needed = 2 * rounded(bytes);
+                if ends {
+                    let device = LinkEnd::Device { gpu: gpu.uuid };
+                    for peer in gpus.iter() {
+                        if peer.device != gpu.device && peer.readers.contains(&gpu.device) {
+                            let peer = LinkEnd::Device { gpu: peer.uuid };
+                            needed += rounded(timing.bytes(&peer, &device));
+                        }
+                    }
+                }
+                if fabric {
+                    needed += rounded(timing.sample);
+                }
+                Ok((platform::DeviceUuid(gpu.uuid), needed))
             })
             .collect()
     }
@@ -393,8 +496,8 @@ impl Scratch {
     }
 }
 
-/// How each path is timed: the method's sample and copies, the host's page, and the bytes of
-/// the copies of each link within the host once its chunks are sized.
+/// How each path is timed: the method's sample and copies, the host's page, the bytes of the
+/// copies of each link within the host once its chunks are sized, and the bound of the copies.
 struct Timing {
     method: Method,
     /// The bytes of one timed copy of a path no chunk size states.
@@ -404,6 +507,11 @@ struct Timing {
     /// The bytes of one timed copy over each link within the host: the chunk the Transfer
     /// Server cuts the link's copies into; empty before the links' first timing.
     sizes: BTreeMap<Link, usize>,
+    /// The longest the copies may take from their start ([`quiet::bound`]); unbounded when
+    /// `None`.
+    bound: Option<Duration>,
+    /// When the first copy started.
+    started: Option<Instant>,
 }
 
 impl Timing {
@@ -424,7 +532,21 @@ impl Timing {
             sample,
             page,
             sizes: BTreeMap::new(),
+            bound: None,
+            started: None,
         })
+    }
+
+    /// Stops the measurement once its copies passed their bound: checked before each timing, so
+    /// the copies outlast the bound by one timing at most.
+    fn due(&self) -> Result<(), Stop> {
+        if let (Some(bound), Some(started)) = (self.bound, self.started) {
+            let copies = started.elapsed();
+            if copies > bound {
+                return Err(Stop::Overran { copies, bound });
+            }
+        }
+        Ok(())
     }
 
     /// This timing with each link of `probe` timed by copies of the chunk the Transfer Server
@@ -448,6 +570,8 @@ impl Timing {
             sample: self.sample,
             page: self.page,
             sizes,
+            bound: self.bound,
+            started: self.started,
         }
     }
 
@@ -463,7 +587,7 @@ impl Timing {
     /// Each link within the host and its cost: host storage to itself, and for each GPU its
     /// own storage, host storage into it, every GPU whose copy engines it reaches into it, and
     /// it into host storage.
-    fn links(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<LinkCost>, Error> {
+    fn links(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<LinkCost>, Stop> {
         let mut links = vec![LinkCost {
             link: Link {
                 source: LinkEnd::Host,
@@ -483,7 +607,7 @@ impl Timing {
                     },
                     cost,
                 });
-                Ok::<(), Error>(())
+                Ok::<(), Stop>(())
             };
             let into = own.destination.lease();
             timed(device(gpu), device(gpu), &into, &own.source.lease())?;
@@ -506,7 +630,7 @@ impl Timing {
     }
 
     /// The least of `samples` timings of `copy`, which returns how long it took.
-    fn least(&self, mut copy: impl FnMut() -> Result<Duration, Error>) -> Result<Duration, Error> {
+    fn least(&self, mut copy: impl FnMut() -> Result<Duration, Stop>) -> Result<Duration, Stop> {
         let mut least = Duration::MAX;
         for _ in 0..self.method.samples {
             least = least.min(copy()?);
@@ -526,7 +650,8 @@ impl Timing {
         destination: &Lease,
         source: &Lease,
         bytes: usize,
-    ) -> Result<Cost, Error> {
+    ) -> Result<Cost, Stop> {
+        self.due()?;
         let timing = EventFlags {
             timing: true,
             ..EventFlags::default()
@@ -566,7 +691,7 @@ impl Timing {
     /// storage's egress into and ingress from every GPU of `gpus`, and each GPU's egress into
     /// every other GPU that reaches it and ingress from every GPU it reaches; and each end's
     /// duplex, both sets of copies at once; none without GPUs.
-    fn ends(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<EndBandwidth>, Error> {
+    fn ends(&self, gpus: &Gpus, scratch: &[Scratch]) -> Result<Vec<EndBandwidth>, Stop> {
         let mut ends = Vec::new();
         if gpus.is_empty() {
             return Ok(ends);
@@ -629,7 +754,8 @@ impl Timing {
                 return Err(Error::Calibration(format!(
                     "{} reaches its peers in one direction only",
                     platform::DeviceUuid(gpu.uuid)
-                )));
+                ))
+                .into());
             }
             let leaving: Vec<Concurrent<'_>> = receivers
                 .iter()
@@ -681,7 +807,8 @@ impl Timing {
     ///
     /// Each copy's leases are gathered per stream in one [`Issued`], which the drain waits for,
     /// so the timed stretch records no point between submissions.
-    fn concurrent(&self, copies: &[Concurrent<'_>]) -> Result<u64, Error> {
+    fn concurrent(&self, copies: &[Concurrent<'_>]) -> Result<u64, Stop> {
+        self.due()?;
         let slices = copies
             .iter()
             .map(|copy| {
@@ -723,7 +850,8 @@ impl Timing {
     }
 
     /// The cost of the CPU's copies of `bytes` between two host buffers.
-    fn host_to_host(&self, bytes: usize) -> Result<Cost, Error> {
+    fn host_to_host(&self, bytes: usize) -> Result<Cost, Stop> {
+        self.due()?;
         let sample = bytes.max(self.page);
         let source = HostMap::new(&host_buffer(None, sample)?, sample, true)?;
         let destination = HostMap::new(&host_buffer(None, sample)?, sample, true)?;
@@ -753,7 +881,7 @@ impl Timing {
     /// The cost of copies into `gpu`'s scratch (`own`) from an allocation of another GPU of
     /// `gpus` imported on `gpu` by its fabric handle: the slowest over every other GPU, or over
     /// `gpu` itself on a host of one GPU.
-    fn fabric(&self, gpus: &Gpus, gpu: &Gpu, own: &Scratch) -> Result<Cost, Error> {
+    fn fabric(&self, gpus: &Gpus, gpu: &Gpu, own: &Scratch) -> Result<Cost, Stop> {
         let mut exporters: Vec<&Gpu> = gpus
             .iter()
             .filter(|other| other.device != gpu.device)
@@ -768,7 +896,8 @@ impl Timing {
                 return Err(Error::Calibration(format!(
                     "step finds that {} exports no fabric handle: calibrate without --fabric",
                     platform::DeviceUuid(exporter.uuid)
-                )));
+                ))
+                .into());
             };
             let import =
                 PeerMapping::import(gpu.device, &ShareableHandle::Fabric(handle), exported.len())?;
@@ -795,7 +924,7 @@ impl Timing {
                 None => cost,
             });
         }
-        slowest.ok_or_else(|| Error::Calibration("step timed no fabric copy".into()))
+        slowest.ok_or_else(|| Error::Calibration("step timed no fabric copy".into()).into())
     }
 
     /// The cost of RDMA READs over `transport` (NIXL or Mooncake Transfer Engine) into host
@@ -806,7 +935,7 @@ impl Timing {
         transport: Transport,
         gpus: &Gpus,
         scratch: &[Scratch],
-    ) -> Result<Vec<RemoteCost>, Error> {
+    ) -> Result<Vec<RemoteCost>, Stop> {
         // Backing host buffers are declared before `pair` so `pair`'s source registrations
         // deregister before the host mappings unmap.
         let host_source = HostMap::new(&host_buffer(None, self.sample)?, self.sample, true)?;
@@ -853,7 +982,8 @@ impl Timing {
             // `registration` drops, and nothing in Rust references its bytes.
             let registration = unsafe { pair.register_reader(kind, address, self.sample) }?;
             let destination_region = registration.region();
-            let read = |len: usize| -> Result<Duration, Error> {
+            let read = |len: usize| -> Result<Duration, Stop> {
+                self.due()?;
                 let started = Instant::now();
                 pair.read(&peer, source_region, destination_region, len)?
                     .wait(started, CALIBRATION_WAIT_TIMEOUT)?;
@@ -877,11 +1007,12 @@ impl Timing {
     }
 
     /// The rate of the method's timed copies of `bytes` each, which took `seconds`.
-    fn rate(&self, seconds: f64, bytes: usize) -> Result<u64, Error> {
+    fn rate(&self, seconds: f64, bytes: usize) -> Result<u64, Stop> {
         if seconds <= 0.0 {
             return Err(Error::Calibration(
                 "step timed copies that took no measurable time: time larger samples".into(),
-            ));
+            )
+            .into());
         }
         let bytes = bytes as f64 * f64::from(self.method.samples);
         Ok((bytes / seconds) as u64)

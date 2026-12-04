@@ -194,12 +194,27 @@ const CUDA: Library = Library {
     ],
 };
 
-/// `nvml.h`: the device and process queries of the crate's NVML session.
+/// `nvml.h`: the device, process, sample and field-value queries of the crate's NVML session.
 const NVML: Library = Library {
     headers: &["nvml.h"],
     families: &[PkgFamily::Cuda],
-    types: &["nvmlReturn_t", "nvmlProcessInfo_t", "nvmlMemory_v2_t"],
-    constants: &["NVML_VALUE_NOT_AVAILABLE"],
+    types: &[
+        "nvmlReturn_t",
+        "nvmlProcessInfo_t",
+        "nvmlMemory_v2_t",
+        "nvmlFieldValue_t",
+        "nvmlSample_t",
+        "nvmlSamplingType_t",
+        "nvmlValueType_t",
+    ],
+    constants: &[
+        "NVML_VALUE_NOT_AVAILABLE",
+        "NVML_DEVICE_UUID_V2_BUFFER_SIZE",
+        "NVML_FI_DEV_PCIE_COUNT_TX_BYTES",
+        "NVML_FI_DEV_PCIE_COUNT_RX_BYTES",
+        "NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX",
+        "NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX",
+    ],
 };
 
 /// `nccl.h`: the communicator configuration, rendezvous token and type codes.

@@ -71,6 +71,31 @@ impl fmt::Display for DeviceUuid {
     }
 }
 
+impl std::str::FromStr for DeviceUuid {
+    type Err = Error;
+
+    /// Parses NVML's identifier of a physical device, `GPU-` and 32 hexadecimal digits in any
+    /// grouping by `-`, as `nvmlDeviceGetUUID` states it and `Display` writes it.
+    fn from_str(text: &str) -> Result<Self> {
+        let invalid = || Error::invalid(format!("{text:?} is no GPU UUID"));
+        let digits: Vec<u8> = text
+            .strip_prefix("GPU-")
+            .ok_or_else(invalid)?
+            .bytes()
+            .filter(|&byte| byte != b'-')
+            .collect();
+        if digits.len() != 32 {
+            return Err(invalid());
+        }
+        let mut uuid = [0; 16];
+        for (byte, pair) in uuid.iter_mut().zip(digits.chunks(2)) {
+            let pair = std::str::from_utf8(pair).map_err(|_| invalid())?;
+            *byte = u8::from_str_radix(pair, 16).map_err(|_| invalid())?;
+        }
+        Ok(Self(uuid))
+    }
+}
+
 impl DeviceId {
     /// The number of devices visible to this process: zero when the driver shows it none (it
     /// initializes with `CUDA_ERROR_NO_DEVICE` then, as when `CUDA_VISIBLE_DEVICES` names no
@@ -301,13 +326,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn uuids_format_as_nvml_identifiers() {
+    fn uuids_format_and_parse_as_nvml_identifiers() {
         let uuid = DeviceUuid([
             0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab,
             0xcd, 0xef,
         ]);
 
         assert_eq!(uuid.to_string(), "GPU-12345678-9abc-def0-0123-456789abcdef");
+        assert_eq!(uuid.to_string().parse::<DeviceUuid>().unwrap(), uuid);
+        for refused in ["12345678-9abc-def0-0123-456789abcdef", "GPU-1234", "GPU-zz"] {
+            assert!(refused.parse::<DeviceUuid>().is_err(), "{refused} parsed");
+        }
     }
 }
 

@@ -212,14 +212,13 @@ fn a_server_without_a_calibration_derives_within_a_gpu() {
     assert_eq!(held, [&contents[..256], &contents[1024..1280]].concat());
 }
 
-/// A server whose settings name no calibration uses the host's own record. While a process
-/// holds a context on a GPU, it writes no record: it measures the host with bounded copies, and
-/// its Transfer Server copies by that measurement, which its listing states. Once the GPUs are
-/// idle, the next start measures the host into the record, and the start after reads it as it
-/// is.
+/// A server whose settings name no calibration uses the host's own record, recorded when its
+/// paths are quiet: a context another process holds on the GPU does no work there, so it keeps
+/// nothing from being written, and the Transfer Server copies by the record, which its listing
+/// states. The start after reads the record as it is.
 #[test]
 #[ignore = "requires a CUDA device"]
-fn a_server_naming_no_calibration_writes_the_host_record_on_idle_gpus_alone() {
+fn a_server_naming_no_calibration_records_the_host_beside_an_idle_context() {
     use storage_server::transfer::Calibration;
     use storage_server::transfer::calibration::FORMAT;
 
@@ -241,58 +240,45 @@ fn a_server_naming_no_calibration_writes_the_host_record_on_idle_gpus_alone() {
         )
         .unwrap()
     };
-    let stated = |socket: &std::path::Path| {
-        let mut operator = ::storage::Client::connect(socket, ::storage::Role::Operator).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(60);
-        loop {
-            if let Some(transfer) = operator.list().unwrap().transfer
-                && !transfer.links.is_empty()
-            {
-                return transfer;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "no Transfer Server stated its links"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let rate = |transfer: &::storage::protocol::TransferListing,
-                source: &LinkEnd,
-                destination: &LinkEnd| {
-        transfer
-            .links
-            .iter()
-            .find(|measured| {
-                measured.link.source == *source && measured.link.destination == *destination
-            })
-            .map(|measured| measured.bytes_per_second)
-    };
 
-    // Busy: this process holds a context on the GPU.
-    {
-        let _held = platform::PrimaryContext::retain(device).unwrap();
-        let children = children(&record);
-        assert!(!record.exists(), "a busy host was timed");
-        let server = Running::with_children(Some(children));
-        let transfer = stated(&server.socket);
-        for (source, destination) in [(&gpu, &gpu), (&LinkEnd::Host, &gpu), (&gpu, &LinkEnd::Host)]
-        {
-            assert!(rate(&transfer, source, destination).is_some_and(|rate| rate > 0));
-        }
-        assert!(!transfer.ends.is_empty());
-    }
-    platform::reclaim::flush().unwrap();
-
-    // Idle: the next start measures the host.
+    // This process holds a context on the GPU and runs nothing there.
+    let held = platform::PrimaryContext::retain(device).unwrap();
     let measuring = children(&record);
     let measured = Calibration::read(&record).unwrap();
     assert_eq!(measured.format, FORMAT);
     let server = Running::with_children(Some(measuring));
-    let transfer = stated(&server.socket);
-    assert!(rate(&transfer, &LinkEnd::Host, &gpu).is_some_and(|rate| rate > 0));
-    assert!(!transfer.ends.is_empty());
+    let mut operator =
+        ::storage::Client::connect(&server.socket, ::storage::Role::Operator).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let transfer = loop {
+        if let Some(transfer) = operator.list().unwrap().transfer
+            && !transfer.links.is_empty()
+        {
+            break transfer;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no Transfer Server stated its links"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    for (source, destination) in [(&gpu, &gpu), (&LinkEnd::Host, &gpu), (&gpu, &LinkEnd::Host)] {
+        let link = ::storage::protocol::Link {
+            source: source.clone(),
+            destination: destination.clone(),
+        };
+        let stated = transfer
+            .links
+            .iter()
+            .find(|listed| listed.link == link)
+            .map(|listed| listed.bytes_per_second);
+        assert_eq!(
+            stated,
+            measured.link(&link).map(|cost| cost.bytes_per_second)
+        );
+    }
     drop(server);
+    drop(held);
 
     // The start after reads the record as it is.
     let written = std::fs::read(&record).unwrap();
