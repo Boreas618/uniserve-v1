@@ -2294,6 +2294,122 @@ __global__ void __launch_bounds__(320, 2) dsv41_bt_fused_320(
   }
 }
 
+// Streaming 128-bit FP32x4 global load (16-byte aligned), evict-first like `ld_global_cs_f32x8`.
+__device__ __forceinline__ float4 ld_global_cs_f32x4(const float* p) {
+  float4 v;
+  asm volatile("ld.global.cs.v4.f32 {%0,%1,%2,%3}, [%4];"
+               : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+               : "l"(p)
+               : "memory");
+  return v;
+}
+
+// Four-element form of `ld_f32x8_as_bf16_u4_rc<true, kMaxRoutes>`: element `col * 4 + i` of row
+// `row` is `((f + r_0) + r_1) + ... + r_{top-1}` in FP32, in exactly that order, then one RN
+// rounding to BF16, so each element has the same bits as the eight-element read gives it. Every
+// route's load is issued before the ordered adds; the adds alone fix the order. Returns the four
+// BF16 values packed low element first, as two `bf16x2` words.
+__device__ __forceinline__ uint2 ld_f32x4_as_bf16_u2_routed(
+    const float* f32_ptr, const float* routes_ptr, int32_t top, int64_t row, int col) {
+  constexpr int64_t kRowF32 = 5120;
+  const int64_t offset = static_cast<int64_t>(col) * 4;
+
+  float4 acc = ld_global_cs_f32x4(f32_ptr + row * kRowF32 + offset);
+
+  const float* q = routes_ptr + row * static_cast<int64_t>(top) * kRowF32 + offset;
+  float4 r[kMaxRoutes];
+#pragma unroll
+  for (int k = 0; k < kMaxRoutes; ++k) {
+    if (k < top) {
+      r[k] = ld_global_cs_f32x4(q + static_cast<int64_t>(k) * kRowF32);
+    }
+  }
+#pragma unroll
+  for (int k = 0; k < kMaxRoutes; ++k) {
+    if (k < top) {
+      acc.x += r[k].x;
+      acc.y += r[k].y;
+      acc.z += r[k].z;
+      acc.w += r[k].w;
+    }
+  }
+
+  __nv_bfloat162 out2[2];
+  out2[0] = __floats2bfloat162_rn(acc.x, acc.y);
+  out2[1] = __floats2bfloat162_rn(acc.z, acc.w);
+  return *reinterpret_cast<const uint2*>(out2);
+}
+
+// First kernel of the MoE post's two-kernel form at `rows <= 8`: the routed finalize and publish
+// (sgl-nvidia-mega's `_QuadFinalizePublishDeviceKernel` shape: `rows * 10` CTAs of 128 threads,
+// one four-element fragment per thread, 1280 fragments per row). Each thread sums the FP32 shared
+// output `f` and the token's `top` FP32 routed rows in the order and with the single BF16 rounding
+// of `ld_f32x8_as_bf16_u4_rc` (the one-kernel consumer's input load), scrubs `-0`, and stores the
+// result into this rank's lane of the Lamport data ring twice:
+//   - `multimem.st` through the multicast window, which reaches every peer's copy of the lane;
+//   - a plain store into the rank's own copy of the lane, which `dsv41_lamport_mhc_consumer` in
+//     its collecting form (`HasRoutes && !SelfPublish`) reads after its `griddepcontrol.wait`.
+//     The multicast's loopback lands on the same bytes with the same bits, so the order of the two
+//     writes cannot change the value; nothing polls a rank's own lane, so it carries no sentinel.
+// Block 0 hands the ring sequence to the consumer through `lstate[8]`, as every separate publisher
+// does. Dependents launch right after the wait so the consumer's prologue overlaps this grid; the
+// consumer's own wait still waits for the whole grid.
+template <int NRanks>
+__global__ void __launch_bounds__(128)
+dsv41_lamport_routed_publish(
+    const float* __restrict__ f_ptr,
+    const float* __restrict__ routes_ptr,
+    int32_t top,
+    void* __restrict__ uc_lamport_base,
+    void* __restrict__ mc_lamport_base,
+    uint64_t* __restrict__ lstate,
+    int64_t rank) {
+  constexpr int kThreads = 128;
+  constexpr int kCtasPerRow = (5120 / 4) / kThreads;  // 10
+  constexpr int64_t kLlLaneU4 = (kBtInBytes / NRanks) >> 4;
+  constexpr int64_t kRowU4 = 5120 / 8;  // 640
+
+  const int64_t tok = static_cast<int64_t>(blockIdx.x) / kCtasPerRow;
+  const int quad = static_cast<int>(blockIdx.x % kCtasPerRow) * kThreads +
+                   static_cast<int>(threadIdx.x);  // 0..1279
+
+  // Address-only L2 prefetch of the shared output (one 128-byte line per eight threads).
+  if ((threadIdx.x & 7) == 0) {
+    asm volatile("prefetch.global.L2 [%0];" : : "l"(f_ptr + tok * 5120 + quad * 4));
+  }
+
+  // Dependency wait: the shared output, the routed rows and `lstate` are written by this step.
+  asm volatile("griddepcontrol.wait;" ::: "memory");
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+
+  uint64_t seq;
+  asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(seq) : "l"(lstate + 1));
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" : : "l"(lstate + 8), "l"(seq) : "memory");
+  }
+
+  const uint2 raw = ld_f32x4_as_bf16_u2_routed(f_ptr, routes_ptr, top, tok, quad);
+  const uint32_t w0 = scrub_neg_zero_bf16x2(raw.x);
+  const uint32_t w1 = scrub_neg_zero_bf16x2(raw.y);
+
+  // Byte offset of this fragment in the rank's lane: row `tok` (640 16-byte units), then 8 bytes
+  // per four-element fragment, the layout the consumer reads as `lane + tok * 640 + frag`.
+  const int64_t slot_bytes = static_cast<int64_t>(seq % 3ULL) * kDataSlotBytes;
+  const int64_t lane_bytes = (rank * kLlLaneU4 + tok * kRowU4) * 16 + static_cast<int64_t>(quad) * 8;
+  char* mc_dst = static_cast<char*>(mc_lamport_base) + slot_bytes + lane_bytes;
+  char* uc_dst = static_cast<char*>(uc_lamport_base) + slot_bytes + lane_bytes;
+  asm volatile("multimem.st.relaxed.sys.global.v2.bf16x2 [%0], {%1,%2};"
+               :
+               : "l"(mc_dst), "r"(w0), "r"(w1)
+               : "memory");
+  asm volatile("st.global.v2.b32 [%0], {%1,%2};" : : "l"(uc_dst), "r"(w0), "r"(w1) : "memory");
+}
+
+// `HasRoutes && SelfPublish`: the one-kernel MoE post sums the routed rows at its input load and
+// publishes them itself. `HasRoutes && !SelfPublish`: the collecting consumer that follows
+// `dsv41_lamport_routed_publish`, reading its own row from its own lane of the data ring; its
+// values are those of the one-kernel form bit for bit (same `x_self`, same peers, same reduction,
+// post, RMSNorm and quantization).
 template <int NRanks, bool WriteHOut, bool DoQuant, bool ReducedInput, bool SelfPublish, int ClusterY = 5, bool HasRoutes = false>
 __global__ void __cluster_dims__(1, ClusterY, 1)
     __launch_bounds__(640 / ClusterY, ((640 / ClusterY) <= 160) ? 4 : 1)
@@ -2318,7 +2434,9 @@ dsv41_lamport_mhc_consumer(
   // Model parameters, read before the dependency wait: no kernel of a step writes them.
   HLSE_PDL_CONSTANT(gamma_ptr);
   static_assert(!(ReducedInput && SelfPublish), "ReducedInput cannot self-publish");
-  static_assert(!(HasRoutes && !SelfPublish), "HasRoutes requires SelfPublish");
+  static_assert(!(HasRoutes && ReducedInput), "HasRoutes takes the routed rows, not a reduced input");
+  // The collecting form: `dsv41_lamport_routed_publish` summed and published this rank's row.
+  constexpr bool kCollect = HasRoutes && !SelfPublish;
   static_assert(ClusterY == 10 || ClusterY == 5 || ClusterY == 4 || ClusterY == 2,
                 "ClusterY must divide 640 into warp-aligned blocks (10->64, 5->128, 4->160, 2->320)");
   constexpr int kBlockThreads = 640 / ClusterY;
@@ -2372,7 +2490,7 @@ dsv41_lamport_mhc_consumer(
   if (tid == 0) {
     asm volatile("prefetch.global.L2 [%0];" : : "l"(weights_ptr + tok * 24));
   }
-  if constexpr (HasRoutes) {
+  if constexpr (HasRoutes && SelfPublish) {
     if ((tid & 3) == 0) {
       asm volatile("prefetch.global.L2 [%0];"
                    :
@@ -2461,7 +2579,12 @@ dsv41_lamport_mhc_consumer(
   } else {
     // Poll ONLY peer lanes (`[0, 4 MiB)`) and read local `f_ptr` directly from L2 (zero NVSwitch
     // self-loopback wait, 25% less polling & cleaning, 100% disjoint from BT Stage-2 `[4, 8 MiB)`).
-    if constexpr (!SelfPublish) {
+    if constexpr (kCollect) {
+      // The publisher's plain store of this rank's row (already scrubbed), visible after the
+      // dependency wait; `f_ptr` was consumed by the publisher.
+      (void)f_is_f32;
+      x_self = ld_global_cs_u4(uc_slot + rank * kLlLaneU4 + idx);
+    } else if constexpr (!SelfPublish) {
       if (f_is_f32) {
         x_self = scrub_neg_zero_u4(ld_f32x8_as_bf16_u4_rc<false, 1>(
             reinterpret_cast<const float*>(f_ptr), nullptr, 0, tok, frag));
@@ -3711,6 +3834,34 @@ cudaError_t dispatch_hc_mode(
   //    All four tiers support `kFlagSkipPublish` (`wo_b` `op=6` pre-published `lstate[8]`, `!HasRoutes`).
   constexpr int64_t kLlMaxRows = (kBtInBytes / NRanks) / (5120LL * 2LL);
   const bool skip_publish = (flags & static_cast<int32_t>(kFlagSkipPublish)) != 0;
+
+  // 0) The MoE post at `rows <= 8` (one decode request is 4 rows) runs as two kernels:
+  //    `dsv41_lamport_routed_publish` (`rows * 10` CTAs of 128 threads) sums the routed
+  //    rows and publishes, then the collecting consumer (`(rows, 5)` clusters of 128 threads)
+  //    reduces, posts, normalizes and quantizes. The consumer launches while the finalize runs,
+  //    so its cluster setup and residual loads overlap it; every value matches the one-kernel
+  //    form bit for bit.
+  if constexpr (DoNorm && HasRoutes) {
+    if (!skip_publish && call->rows_or_count <= 8LL && call->rows_or_count <= kLlMaxRows &&
+        call->rows_or_count * 10LL <= static_cast<int64_t>(sms)) {
+      constexpr auto publish = &dsv41_lamport_routed_publish<NRanks>;
+      ensure_kernel_attrs<publish>(false);
+      const cudaError_t st = launch_pdl(
+          publish, dim3(rows_u * 10u, 1u, 1u), dim3(128u, 1u, 1u), stream,
+          static_cast<const float*>(f), routes, top, uc_base, mc_base, lstate, call->rank);
+      if (st != cudaSuccess) {
+        return st;
+      }
+      constexpr auto consume =
+          &dsv41_lamport_mhc_consumer<NRanks, WriteHOut, DoQuant, false, false, 5, true>;
+      ensure_kernel_attrs<consume>(false);
+      return launch_pdl_cluster<5>(
+          consume, dim3(rows_u, 5u, 1u), dim3(128u, 1u, 1u), stream,
+          f, routes, top, res, w, g, ho, xo, co, so, uc_base, mc_base, lstate, call->rank,
+          call->rows_or_count, call->eps, flags);
+    }
+  }
+
   if (call->rows_or_count <= 14LL && call->rows_or_count <= kLlMaxRows &&
       call->rows_or_count * 10LL <= static_cast<int64_t>(sms) &&
       call->rows_or_count * 10LL <= static_cast<int64_t>(kArrivalStride)) {
