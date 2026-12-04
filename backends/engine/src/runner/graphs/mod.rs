@@ -42,10 +42,12 @@
 //! (`Runner::capturer`): graphs **beside** the runner's ([`Graphs::beside`]), whose context
 //! launches on a capture stream with an allocator over the runner's region, so a capture records
 //! the addresses a capture of the runner would; and a **rehearsal**'s ([`Graphs::rehearsal`]),
-//! whose input tensors and allocator region are a device allocation as large as the runner's
-//! region, made once and shared by every rehearsal's graphs of the runner: the rehearsal region
-//! of the standing update room, so no generation allocates or releases it beside the serving
-//! graphs.
+//! whose input tensors and allocator region are a device allocation sized for the forwards of
+//! the runner's captured buckets, the only ones a rehearsal runs ([`Graphs::rehearsal_peak`]),
+//! made once and shared by every rehearsal's graphs of the runner: the rehearsal region of the
+//! standing update room, so no generation that rehearses within it allocates or releases it
+//! beside the serving graphs. A generation whose captured buckets outgrow it states a region of
+//! its own in what it takes beside serving before it rehearses ([`Graphs::over`]).
 //!
 //! ## Memory
 //!
@@ -146,6 +148,8 @@ pub struct Profiles {
     written_layouts: std::collections::HashSet<(DType, usize)>,
     shadows: std::collections::HashMap<Bucket, u64>,
     inputs: std::collections::HashMap<Bucket, u64>,
+    /// The furthest byte of the allocator's region each profiled bucket's forward reached.
+    peaks: std::collections::HashMap<Bucket, u64>,
     /// The furthest byte of the allocator's region a profiled forward reached.
     peak: u64,
     /// The furthest byte of the input buffer a profiled forward reached.
@@ -464,11 +468,11 @@ impl Graphs {
     }
 
     /// Graphs of a rehearsal, for the rehearsal instance of the runner's forward
-    /// (`Runner::capturer`): their input tensors and allocator region are a device allocation as
-    /// large as the runner's region, which the first rehearsal's graphs of these graphs make and
-    /// every later one shares, held for as long as any of them (the rehearsal region of the
-    /// standing update room, `docs/configuration.md`), and each rehearsal runs under a rehearsal
-    /// context
+    /// (`Runner::capturer`): their input tensors and allocator region are the runner's rehearsal
+    /// region, which the first rehearsal's graphs of these graphs make, sized for `captured`, the
+    /// buckets the runner captures and so rehearses ([`Graphs::rehearsal_peak`]), and every later
+    /// one shares, held for as long as any of them (the rehearsal region of the standing update
+    /// room, `docs/configuration.md`). Each rehearsal runs under a rehearsal context
     /// ([`ops::Context::rehearsal`]) on the runner's stream, between its replays (module
     /// documentation). Graphs that hold no device give graphs that hold none, whose rehearsals
     /// run nothing.
@@ -477,7 +481,7 @@ impl Graphs {
     ///
     /// When the stream, a group's side stream, the page-locked input buffer or the rehearsal's
     /// device memory cannot be created.
-    pub fn rehearsal(&self) -> Result<Self> {
+    pub fn rehearsal(&self, captured: &[Bucket]) -> Result<Self> {
         let Some(cuda) = &self.device else {
             return self.beside();
         };
@@ -488,7 +492,7 @@ impl Graphs {
         let stream = cuda.stream.clone();
         let buffer = InputBuffer::pinned(cuda.stream.device(), self.inputs, values, 1)?;
 
-        let memory = self.rehearsal_region()?;
+        let memory = self.rehearsal_region(captured)?;
         let rehearsing = Self::build_cuda(
             cuda.launching.beside(stream.clone())?,
             stream,
@@ -516,27 +520,86 @@ impl Graphs {
     }
 
     /// The runner's rehearsal region (`update::RehearsalRegion`): made once, by the first
-    /// rehearsal's graphs of these graphs (the worker's, before its warm-up), and
-    /// shared by every later one, so no generation allocates or releases it beside the serving
-    /// graphs (the standing update room's rehearsal region, `docs/configuration.md`).
+    /// rehearsal's graphs of these graphs (the worker's, before its warm-up), as large as a
+    /// rehearsal of any bucket of `captured` needs ([`Graphs::rehearsal_peak`]), and shared by
+    /// every later one, so no generation that rehearses within it allocates or releases it beside
+    /// the serving graphs (the standing update room's rehearsal region,
+    /// `docs/configuration.md`). Graphs of a shape hold theirs from [`Graphs::over`] on.
+    ///
+    /// The region holds what the rehearsals run, the captured buckets' forwards, and not the
+    /// runner's region, which is sized for the widest step the deployment's options allow: a
+    /// generation whose buckets outgrow it states a larger one in what it takes beside serving
+    /// before it rehearses (`Worker::measure`, `Worker::profile`).
     ///
     /// # Errors
     ///
     /// Graphs that hold no device, or memory that cannot be allocated.
-    fn rehearsal_region(&self) -> Result<Arc<update::RehearsalRegion>> {
+    fn rehearsal_region(&self, captured: &[Bucket]) -> Result<Arc<update::RehearsalRegion>> {
         let cuda = self.cuda()?;
         let mut held = cuda.rehearsal.borrow_mut();
         if let Some(region) = held.as_ref() {
             return Ok(Arc::clone(region));
         }
 
+        let bytes = self.rehearsal_peak(captured);
         let region = Arc::new(update::RehearsalRegion::new(
             cuda.stream.device(),
-            usize::try_from(cuda.region.bytes())
+            usize::try_from(bytes)
                 .map_err(|_| Error::Invalid("a region past the address space".into()))?,
         )?);
+        tracing::info!(
+            device = ?cuda.stream.device(),
+            bytes,
+            region = cuda.region.bytes(),
+            buckets = captured.len(),
+            "the runner's rehearsal region holds its captured buckets"
+        );
         *held = Some(Arc::clone(&region));
         Ok(region)
+    }
+
+    /// The bytes of rehearsal region a rehearsal of any bucket of `captured` computes in
+    /// ([`Graphs::rehearse`]): one alignment unit for an unaligned start, the input tensors, and
+    /// the furthest byte of the allocator's region the profiled forward of any of them reached.
+    /// A bucket these graphs hold no profile of counts as the furthest any profiled forward
+    /// reached ([`Graphs::peak`]). Zero for no bucket.
+    pub fn rehearsal_peak(&self, captured: &[Bucket]) -> u64 {
+        if captured.is_empty() {
+            return 0;
+        }
+
+        let state = self.state.borrow();
+        let (adopted, _) = state.adopted;
+        let furthest = adopted.max(self.profile.peak());
+        let reached = captured
+            .iter()
+            .map(|bucket| state.peaks.get(bucket).copied().unwrap_or(furthest))
+            .max()
+            .unwrap_or(0);
+
+        ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + reached
+    }
+
+    /// The bytes of the rehearsal region these graphs hold ([`Graphs::rehearsal`]); zero while
+    /// they hold none, and for graphs that hold no device.
+    pub(crate) fn rehearsal_bytes(&self) -> u64 {
+        self.device.as_ref().map_or(0, |cuda| {
+            cuda.rehearsal
+                .borrow()
+                .as_ref()
+                .map_or(0, |held| held.memory.len() as u64)
+        })
+    }
+
+    /// Whether the rehearsal region these graphs hold holds a rehearsal of a forward that reached
+    /// `peak` bytes of the allocator's region ([`Graphs::forward_launches`]), after their input
+    /// tensors; every forward does for graphs that hold no device, whose rehearsals run nothing.
+    pub(crate) fn rehearses(&self, peak: u64) -> bool {
+        if self.device.is_none() {
+            return true;
+        }
+
+        ALIGNMENT + self.inputs.next_multiple_of(ALIGNMENT) + peak <= self.rehearsal_bytes()
     }
 
     /// Graphs of another shape of the runner, in these graphs' place (`Runner::reshape`): a
@@ -545,7 +608,9 @@ impl Graphs {
     /// the same stream, through the same groups, expert exchange and expert load, under
     /// `kernels`, the generation's; `inputs` is the bytes of the shape's input tensors, which lie
     /// at the start of `region`, the allocator's region following them, and `values` and the
-    /// input buffer are as [`Graphs::new`] takes them.
+    /// input buffer are as [`Graphs::new`] takes them. `rehearsal` is the bytes of rehearsal
+    /// region the rehearsals of the shape's captured buckets compute in, as its measure stated
+    /// them ([`Graphs::rehearsal_peak`]); zero for graphs that rehearse nothing.
     ///
     /// `region` is these graphs' own when it is `None`: the two shapes' graphs replay on one
     /// stream, in turn, so they address one region as two generations' graphs of a bucket do.
@@ -556,14 +621,14 @@ impl Graphs {
     ///
     /// # Errors
     ///
-    /// When the region cannot hold the input tensors, or the page-locked input buffer cannot be
-    /// allocated.
+    /// When the region cannot hold the input tensors, or the page-locked input buffer or the
+    /// shape's own rehearsal region cannot be allocated.
     pub fn over(
         &self,
         kernels: Arc<Generation>,
         region: Option<Lease>,
         inputs: u64,
-        values: u64,
+        (values, rehearsal): (u64, u64),
     ) -> Result<Self> {
         let Some(cuda) = &self.device else {
             return self.measuring(kernels, inputs);
@@ -577,15 +642,26 @@ impl Graphs {
         launching.set_kernels(Arc::clone(&kernels));
 
         // The runner's rehearsal region, held from the worker's start, is the standing update
-        // room's: graphs whose region it can hold rehearse in it, so a generation of another
-        // shape allocates no rehearsal memory beside serving. Only graphs whose region outgrows
-        // it make a rehearsal region of their own, at their first rehearsal.
-        let standing = cuda
+        // room's: a shape whose rehearsals it holds rehearses in it, so it allocates no
+        // rehearsal memory beside serving. A shape whose captured buckets outgrow it takes a
+        // rehearsal region of its own, which its measure counted in what the generation takes
+        // beside serving (`Worker::measure`), and which serves the generations after it once
+        // the shape commits.
+        let held = cuda
             .rehearsal
             .borrow()
             .as_ref()
-            .filter(|held| held.memory.len() as u64 >= region.bytes())
+            .filter(|held| held.memory.len() as u64 >= rehearsal)
             .map(Arc::clone);
+        let standing = match held {
+            Some(held) => Some(held),
+            None if rehearsal > 0 => Some(Arc::new(update::RehearsalRegion::new(
+                cuda.stream.device(),
+                usize::try_from(rehearsal)
+                    .map_err(|_| Error::Invalid("a region past the address space".into()))?,
+            )?)),
+            None => None,
+        };
         let device = Self::build_cuda(
             launching,
             cuda.stream.clone(),
@@ -824,8 +900,9 @@ impl Graphs {
         let copies = self.profile.take_input_copies();
         forward?;
         let written = self.profile.take_written_layouts();
+        let reached = self.profile.reached();
 
-        self.keep_profile(bucket, &table, &copies, shadow);
+        self.keep_profile(bucket, (&table, &copies), (shadow, reached));
         self.state.borrow_mut().written_layouts.extend(written);
         Ok(table)
     }
@@ -841,6 +918,7 @@ impl Graphs {
             written_layouts: state.written_layouts.clone(),
             shadows: state.shadows.clone(),
             inputs: state.inputs.clone(),
+            peaks: state.peaks.clone(),
             peak: peak.max(self.profile.peak()),
             input_peak: input_peak.max(self.profile.input_peak()),
         }
@@ -888,15 +966,28 @@ impl Graphs {
                 .iter()
                 .map(|(bucket, bound)| (bucket.clone(), *bound)),
         );
+        state.peaks.extend(
+            profiles
+                .peaks
+                .iter()
+                .map(|(bucket, reached)| (bucket.clone(), *reached)),
+        );
     }
 
-    /// Keeps `bucket`'s profile: its launch table, the most one compared call of it carves and the
-    /// bound of its input copies.
-    fn keep_profile(&self, bucket: &Bucket, table: &Table, copies: &Copies, shadow: u64) {
+    /// Keeps `bucket`'s profile: its launch table, the bound of its input copies, the most one
+    /// compared call of it carves (`shadow`) and the furthest byte of the allocator's region its
+    /// forward reached (`reached`).
+    fn keep_profile(
+        &self,
+        bucket: &Bucket,
+        (table, copies): (&Table, &Copies),
+        (shadow, reached): (u64, u64),
+    ) {
         let mut state = self.state.borrow_mut();
         state.profiles.insert(bucket.clone(), table.clone());
         state.shadows.insert(bucket.clone(), shadow);
         state.inputs.insert(bucket.clone(), input_bound(copies));
+        state.peaks.insert(bucket.clone(), reached);
     }
 
     /// What `bucket`'s forward under `kernels` launches over the runner's region ([`Launches`]),
@@ -938,14 +1029,16 @@ impl Graphs {
         context.set_expert_load(self.preparing.expert_load());
         let (table, prints, copies, shadow) = self.meta_forward(&context, runner, bucket, true)?;
         let written = context.take_written_layouts();
-        self.keep_profile(bucket, &table, &copies, shadow);
+        // The context ran this one forward: its peak is the bucket's.
+        let reached = context.peak();
+        self.keep_profile(bucket, (&table, &copies), (shadow, reached));
         self.state.borrow_mut().written_layouts.extend(written);
         let launches = Launches {
             table,
             prints,
             copies,
         };
-        Ok((launches, context.peak()))
+        Ok((launches, reached))
     }
 
     /// Whether a forward that reached `peak` bytes of the allocator's region ([`Graphs::forward_launches`])
@@ -1350,8 +1443,9 @@ impl Graphs {
     /// work here. Returns once the stream ran the forward. Graphs that hold no device run
     /// nothing.
     ///
-    /// The memory is the allocation these graphs hold ([`Graphs::rehearsal`]), a region as large
-    /// as the runner's, so a rehearsal writes no tensor a replay reads. It is zeroed before each
+    /// The memory is the allocation these graphs hold ([`Graphs::rehearsal`]), sized for the
+    /// captured buckets' forwards and apart from the runner's region, so a rehearsal writes no
+    /// tensor a replay reads. It is zeroed before each
     /// rehearsal, so a value a collective would have written reads as zero, which every index a
     /// kernel reads keeps within its bounds.
     ///

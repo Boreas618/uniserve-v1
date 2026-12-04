@@ -477,7 +477,7 @@ fn instances(runner: &dyn Runner) -> Result<(Box<dyn Forward>, Box<dyn Forward>)
     let graphs = runner.graphs();
     Ok((
         runner.capturer(graphs.beside()?)?,
-        runner.capturer(graphs.rehearsal()?)?,
+        runner.capturer(graphs.rehearsal(&runner.buckets())?)?,
     ))
 }
 

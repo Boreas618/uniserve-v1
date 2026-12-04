@@ -698,8 +698,8 @@ fn remodel(
     }
     tracing::info!(
         generation,
-        "the generation's model outgrows a runner's region or input slots: its runners compute \
-         it in shapes of their own"
+        "the generation's model outgrows a runner's region, input slots or rehearsal region: its \
+         runners compute it in shapes of their own"
     );
     drop(profiles);
     binding
@@ -1025,9 +1025,10 @@ fn shaped_keys(
 
 /// What each worker prepares of a generation of `options` whose shapes `shapes` measured: the
 /// options, and for each runner the region its shape computes in with the bytes of a replay's
-/// input values. A shape whose peak its runner's region holds computes there; any other in a
-/// region of its own, which `binding` maps on the runner's device for `generation` until the
-/// generation commits, which replaces the runner's region with it, or is given back.
+/// input values and of the rehearsal region its captured buckets rehearse in. A shape whose
+/// peak its runner's region holds computes there; any other in a region of its own, which
+/// `binding` maps on the runner's device for `generation` until the generation commits, which
+/// replaces the runner's region with it, or is given back.
 ///
 /// # Errors
 ///
@@ -1044,7 +1045,7 @@ fn regions(
         let mut regions = Vec::with_capacity(measured.len());
         for (index, shape) in measured.iter().enumerate() {
             let Some(shape) = shape else {
-                regions.push((None, 0));
+                regions.push((None, 0, 0));
                 continue;
             };
             let region = if shape.peak > shape.region {
@@ -1066,7 +1067,7 @@ fn regions(
             } else {
                 None
             };
-            regions.push((region, shape.values));
+            regions.push((region, shape.values, shape.rehearsal));
         }
         reshapes.push(Some(Arc::new(Reshape {
             options: options.runners.clone(),

@@ -345,7 +345,7 @@ fn capture_costs_beside_serving_steps() -> TestResult {
 
     // The warm-up, as the capture thread runs it.
     let capture = runner.capturer(runner.graphs.beside()?)?;
-    let rehearsal = runner.capturer(runner.graphs.rehearsal()?)?;
+    let rehearsal = runner.capturer(runner.graphs.rehearsal(&runner.buckets())?)?;
     for bucket in runner.buckets() {
         let (examination, examined, rehearsed, graph) =
             capture_bucket((&*capture, &*rehearsal), &bucket, None, None, &serving)?;
@@ -494,10 +494,10 @@ fn print_steps(phase: &str, alone: &mut [Duration], beside: &mut [Duration]) {
     );
 }
 
-/// A runner's rehearsals run in one region as large as the runner's, made with the first
-/// rehearsal's graphs and shared by every later one: neither a rehearsal nor the rehearsal's
-/// graphs a later generation makes allocate device memory beside the serving graphs (the rehearsal
-/// region of the standing update room).
+/// A runner's rehearsals run in one region sized for its captured buckets' forwards, made with
+/// the first rehearsal's graphs and shared by every later one: neither a rehearsal nor the
+/// rehearsal's graphs a later generation makes allocate device memory beside the serving graphs
+/// (the rehearsal region of the standing update room).
 #[test]
 #[ignore = "requires a GPU"]
 fn a_runner_s_rehearsals_share_one_region_made_with_the_first() -> TestResult {
@@ -526,12 +526,14 @@ fn a_runner_s_rehearsals_share_one_region_made_with_the_first() -> TestResult {
         )?,
     };
     runner.graphs.profile_run(&runner)?;
-    let bucket = runner.buckets()[0].clone();
+    let captured = runner.buckets();
+    let bucket = captured[0].clone();
+    let rehearsed = runner.graphs.rehearsal_peak(&captured);
     let free = || stream.device().memory_info().map(|memory| memory.free);
 
     // The first rehearsal's graphs make the region, and a rehearsal runs in it.
     let before = free()?;
-    let first = runner.capturer(runner.graphs.rehearsal()?)?;
+    let first = runner.capturer(runner.graphs.rehearsal(&captured)?)?;
     let made = before.saturating_sub(free()?);
     first.graphs().rehearse(&*first, &bucket, &serving)?;
 
@@ -541,19 +543,19 @@ fn a_runner_s_rehearsals_share_one_region_made_with_the_first() -> TestResult {
     let _beside = runner.capturer(runner.graphs.beside()?)?;
     let context = before.saturating_sub(free()?);
     let before = free()?;
-    let later = runner.capturer(runner.graphs.rehearsal()?)?;
+    let later = runner.capturer(runner.graphs.rehearsal(&captured)?)?;
     later.graphs().rehearse(&*later, &bucket, &serving)?;
     let shared = before.saturating_sub(free()?);
 
     assert!(
-        made >= shared + bytes as u64,
+        made >= shared + rehearsed,
         "the first rehearsal's graphs took {made} bytes, a later one's {shared}, for a \
-         {bytes}-byte region"
+         {rehearsed}-byte region"
     );
     assert!(
-        shared < context + bytes as u64,
+        shared < context + rehearsed,
         "a later rehearsal's graphs took {shared} bytes beside {context} for graphs beside the \
-         runner's and a {bytes}-byte region"
+         runner's and a {rehearsed}-byte region"
     );
     Ok(())
 }

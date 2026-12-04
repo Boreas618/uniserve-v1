@@ -1485,7 +1485,8 @@ impl Thread {
             .reshaped()
             .ok_or(Error::State("a runner that reshaped holds no shape"))?;
         let capture = runner.reshaped_capturer(graphs.beside()?)?;
-        let rehearsal = runner.reshaped_capturer(graphs.rehearsal()?)?;
+        // The shape's graphs hold the rehearsal region its measure sized (`Graphs::over`).
+        let rehearsal = runner.reshaped_capturer(graphs.rehearsal(&capture.buckets())?)?;
         let sent = capture
             .buckets()
             .into_iter()

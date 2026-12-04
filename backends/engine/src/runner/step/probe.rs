@@ -241,7 +241,8 @@ impl StepRunner {
     /// The runner of `model`, a candidate generation's, over this runner's stream, slot state,
     /// cache, communicators and expert union, computing under `kernels` in `region` (this
     /// runner's region for `None`) with input slots of `values` bytes, its graphs adopting
-    /// `profiles` ([`StepRunner::profile_shadow_model`]). It owns the slot state's device writes,
+    /// `profiles` ([`StepRunner::profile_shadow_model`]); its probe steps run eagerly, so its
+    /// graphs rehearse nothing and take no rehearsal region. It owns the slot state's device writes,
     /// as this runner does, so it starts its own probe slots and may replace this runner once
     /// the candidate commits.
     ///
@@ -258,7 +259,7 @@ impl StepRunner {
     ) -> Result<Box<Self>> {
         let graphs = self
             .graphs
-            .over(kernels, region, self.graphs.inputs_bytes(), values)?;
+            .over(kernels, region, self.graphs.inputs_bytes(), (values, 0))?;
         graphs.adopt_profiles(profiles);
         let mut runner = self.remodeled(model, graphs)?;
         // A remodeled instance reads the slot state and writes none of it from the host; the

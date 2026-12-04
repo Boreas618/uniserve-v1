@@ -577,6 +577,12 @@ impl Allocator {
         self.lock().peak
     }
 
+    /// The furthest byte of the region the forward since the last reset reached: what that
+    /// forward alone needs of the region, where [`Allocator::peak`] is the most any forward did.
+    pub fn reached(&self) -> u64 {
+        self.lock().reached
+    }
+
     /// The bytes of the region below which blocks are in use or free: zero when every tensor
     /// allocated since the reset has been dropped.
     pub fn used(&self) -> u64 {

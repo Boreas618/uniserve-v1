@@ -988,7 +988,8 @@ impl Runner for StepRunner {
 
     /// Prepares the shape of `options` for generation `number`, whose kernels are `kernels`,
     /// beside the serving one: its graphs over `region` (the runner's own when `None`) with an
-    /// input buffer of `values` bytes a slot ([`Graphs::over`]), and every storage of the shape
+    /// input buffer of `values` bytes a slot, rehearsing in `rehearsal` bytes of rehearsal
+    /// region ([`Graphs::over`]), and every storage of the shape
     /// that differs from the serving one's allocated on the runner's device. The shape computes
     /// with `model` when the generation loads one, else with the serving model.
     ///
@@ -1000,7 +1001,7 @@ impl Runner for StepRunner {
         number: u64,
         (options, model): (&GraphOptions, Option<&crate::runner::model::Model>),
         kernels: Arc<ops::Generation>,
-        (region, values): (Option<platform::Lease>, u64),
+        (region, values, rehearsal): (Option<platform::Lease>, u64, u64),
     ) -> Result<bool> {
         if self.prepared.is_some() || self.kept.is_some() {
             return Err(Error::State(
@@ -1013,7 +1014,8 @@ impl Runner for StepRunner {
         };
         let model = Arc::clone(model);
         let shape = self.shape(options, &model, true, |inputs| {
-            self.graphs.over(kernels, region, inputs, values)
+            self.graphs
+                .over(kernels, region, inputs, (values, rehearsal))
         })?;
         self.prepared = Some((number, shape));
         Ok(true)
@@ -1065,7 +1067,11 @@ impl Runner for StepRunner {
         };
 
         let capture: Box<dyn Forward> = self.remodeled(model, self.graphs.beside()?)?;
-        let rehearsal: Box<dyn Forward> = self.remodeled(model, self.graphs.rehearsal()?)?;
+        // The rehearsal region is the runner's standing one, made at the worker's start for the
+        // buckets it captures; a model whose buckets outgrow it computes in a shape of its own.
+        let captured = Forward::buckets(self);
+        let rehearsal: Box<dyn Forward> =
+            self.remodeled(model, self.graphs.rehearsal(&captured)?)?;
         Ok(Some((capture, rehearsal)))
     }
 

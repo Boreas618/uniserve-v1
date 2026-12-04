@@ -351,8 +351,9 @@ pub trait Runner: Forward {
 
     /// Prepares the runner's shape under `options` for kernel generation `number`, whose
     /// kernels are `kernels`, beside the serving shape: its graphs over the given region (the
-    /// runner's own for `None`) with input slots of the given value bytes
-    /// ([`Graphs::over`]), and what else of it differs, allocated. Every bucket of the shape is
+    /// runner's own for `None`) with input slots of the given value bytes, rehearsing in a
+    /// rehearsal region of the given bytes ([`Graphs::over`]), and what else of it differs,
+    /// allocated. Every bucket of the shape is
     /// then captured for its graphs ([`Runner::reshaped`], [`Runner::reshaped_capturer`]).
     /// Returns whether the runner prepared a shape: `false` for one whose computation no option
     /// shapes, which takes the generation in its graphs ([`Graphs::prepare`]). The options come
@@ -367,7 +368,7 @@ pub trait Runner: Forward {
         number: u64,
         options: (&GraphOptions, Option<&model::Model>),
         kernels: std::sync::Arc<ops::Generation>,
-        region: (Option<platform::Lease>, u64),
+        region: (Option<platform::Lease>, u64, u64),
     ) -> Result<bool> {
         let _ = (number, options, kernels, region);
         Ok(false)
