@@ -21,9 +21,16 @@
 // the forward that launches the product (`core.rs` sizes them), so they lie in the memory that
 // forward's profile sizes and no two forwards share them. The module keeps only, for each device
 // of the process, its cuBLASLt handle and its matmul plans per `(m, n, k, groups, strides,
-// workspace)`, whose first build, outside a capture, times up to 8 cuBLASLt heuristics to pick the
-// fastest Blackwell kernel (`DeviceState`). No lock is held across device work: a plan is built
-// with none and published under its device's lock.
+// workspace)`, each built by the shape's first launch, which times up to 8 cuBLASLt heuristics to
+// pick the fastest Blackwell kernel (`DeviceState`). No lock is held across device work: a plan
+// is built with none and published under its device's lock.
+//
+// A plan is built outside any capture: building it runs cuBLASLt's first matmuls of its
+// algorithms, which load the kernels they run and set their attributes, and those wait for the
+// device under a lock of the whole process, where other ranks' threads of the process would
+// queue behind it. The engine rehearses every bucket before it captures any (the warm-up's turns,
+// `worker/capture.rs`), so a capture finds every plan of its shapes built. A capture that meets a
+// shape with no plan fails, naming the shape, rather than build one there.
 //
 // A plan is immutable once built and shared by every thread that launches its shape on its
 // device; the operation descriptor, which carries the call's scale pointers, is each call's own
@@ -321,9 +328,10 @@ struct Plan {
   }
 };
 
-/// Builds the plan of the shape `key` on the calling thread's device: its operand layouts, and the
-/// algorithm cuBLASLt's heuristic offers first or, outside a capture, the fastest of its offers
-/// as timed on `stream` over the call's own operands (`sample_*`), whose output it overwrites.
+/// Builds the plan of the shape `key` on the calling thread's device, outside any capture: its
+/// operand layouts, and the fastest of the algorithms cuBLASLt's heuristic offers as timed on
+/// `stream` over the call's own operands (`sample_*`), whose output it overwrites (the only one
+/// offered when there is one).
 ///
 /// It takes no lock, so no other thread, of this device or another, waits for its device work.
 /// The timing waits only for the work on `stream` before it. Outside a capture the engine's
@@ -340,7 +348,6 @@ std::unique_ptr<Plan> build_plan(
     const void* sample_wsf,
     const void* sample_asf,
     cudaStream_t stream,
-    bool capturing,
     std::string* error) {
   auto plan = std::make_unique<Plan>();
   // The building call's own operation, over its sample scales, for the heuristic and the timing.
@@ -445,7 +452,7 @@ std::unique_ptr<Plan> build_plan(
     *error = "no valid cuBLASLt MXFP8 algorithm fits workspace";
     return nullptr;
   }
-  if (!capturing && returned > 1 && sample_w != nullptr && sample_a != nullptr &&
+  if (returned > 1 && sample_w != nullptr && sample_a != nullptr &&
       sample_out != nullptr) {
     float best_ms = 1e30f;
     const float alpha = 1.0f;
@@ -727,10 +734,20 @@ extern "C" int evoserve_launch(EvoserveMxfp8GemmCall* call, void* stream_ptr) {
                      call->k,              call->a_row_stride, call->out_row_stride,
                      call->workspace_bytes};
   Plan* plan = state->find(pkey);
+  if (plan == nullptr && capturing) {
+    return fail(call,
+                "no MXFP8 GEMM plan was built for m=%lld n=%lld k=%lld groups=%lld "
+                "a_row_stride=%lld out_row_stride=%lld workspace=%lld on device %d before this "
+                "capture: a plan is built by the shape's first launch outside a capture",
+                static_cast<long long>(call->m), static_cast<long long>(call->n),
+                static_cast<long long>(call->k), static_cast<long long>(call->groups),
+                static_cast<long long>(call->a_row_stride),
+                static_cast<long long>(call->out_row_stride),
+                static_cast<long long>(call->workspace_bytes), device);
+  }
   if (plan == nullptr) {
     std::unique_ptr<Plan> built = build_plan(pkey, handle, workspace, call->weight, call->codes,
-                                             call->out, w_scale_swz, a_scale_swz, stream,
-                                             capturing, &error);
+                                             call->out, w_scale_swz, a_scale_swz, stream, &error);
     if (built != nullptr) {
       plan = state->publish(pkey, std::move(built));
     }

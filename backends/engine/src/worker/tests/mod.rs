@@ -831,7 +831,7 @@ fn warm_up_captures_every_bucket_largest_first_on_the_capture_thread() {
 
     // The warm-up hands the buckets to the capture thread; a batch submitted meanwhile is the
     // worker's alone.
-    let warm_up = worker.warm_up().unwrap();
+    let warm_up = worker.warm_up(crate::worker::Turn::alone()).unwrap();
     output_of(&warm_up);
     assert_eq!(
         captures(&log),
@@ -856,7 +856,7 @@ fn warm_up_captures_every_bucket_largest_first_on_the_capture_thread() {
         .unwrap();
     assert_eq!(captured, [3, 3]);
 
-    output_of(&worker.warm_up().unwrap());
+    output_of(&worker.warm_up(crate::worker::Turn::alone()).unwrap());
     assert_eq!(captures(&log).len(), 6);
 
     output_of(&worker.submit(1, batch(1, "decode", 2)).unwrap());
@@ -867,7 +867,7 @@ fn warm_up_captures_every_bucket_largest_first_on_the_capture_thread() {
 fn a_generation_is_prepared_switched_to_and_committed_on_every_runner_between_batches() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
-    output_of(&worker.warm_up().unwrap());
+    output_of(&worker.warm_up(crate::worker::Turn::alone()).unwrap());
     lock(&log).clear();
 
     // The preparation captures every bucket beside the serving graphs, which serve meanwhile.
@@ -912,7 +912,7 @@ fn a_generation_is_prepared_switched_to_and_committed_on_every_runner_between_ba
 fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a"], &log);
-    output_of(&worker.warm_up().unwrap());
+    output_of(&worker.warm_up(crate::worker::Turn::alone()).unwrap());
 
     // The switch of a bucket submitted with the preparation, before any capture could be
     // installed, is refused.
@@ -964,7 +964,7 @@ fn buckets_become_ready_in_order_and_switch_ahead_of_the_others() {
 fn a_generation_is_rolled_back_prepared_or_on_trial() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
-    output_of(&worker.warm_up().unwrap());
+    output_of(&worker.warm_up(crate::worker::Turn::alone()).unwrap());
 
     // Prepared and never switched to: its graphs go, a wait for it fails, and the next update
     // starts from the serving generation.
@@ -1009,7 +1009,7 @@ fn a_generation_is_rolled_back_prepared_or_on_trial() {
 fn a_switch_before_every_capture_was_installed_holds_the_buckets_still_captured() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
-    output_of(&worker.warm_up().unwrap());
+    output_of(&worker.warm_up(crate::worker::Turn::alone()).unwrap());
 
     // The preparation begins, and the switch is taken before the capture thread gave back any
     // bucket.
@@ -1062,7 +1062,7 @@ fn a_switch_before_every_capture_was_installed_holds_the_buckets_still_captured(
 fn a_preparation_that_keeps_every_graph_captures_nothing() {
     let log = Log::default();
     let (worker, kernels) = worker(&["a", "b"], &log);
-    output_of(&worker.warm_up().unwrap());
+    output_of(&worker.warm_up(crate::worker::Turn::alone()).unwrap());
     lock(&log).clear();
 
     output_of(
