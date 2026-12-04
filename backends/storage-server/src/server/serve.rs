@@ -247,6 +247,8 @@ impl Server {
                 writer: tensor
                     .writer
                     .and_then(|writer| self.peers.get(&writer).map(|(pid, _)| *pid)),
+                publisher: tensor.publisher.1,
+                private: self.private_epoch(tensor.publisher.0, tensor.publisher.1),
             });
         }
         tensors.sort_by(|left, right| left.name.cmp(&right.name));

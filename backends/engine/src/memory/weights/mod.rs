@@ -1053,8 +1053,8 @@ impl WeightStore {
     /// the quota and the device leave now do not hold it. `weights` are `(key, writable,
     /// length)` in a load's order, as a meta load of the same model states them
     /// ([`MetaWeights::into_loads`](crate::memory::reload::MetaWeights::into_loads)); what the
-    /// load takes is [`Self::added_bytes`] of those the Storage Server does not retain on this
-    /// GPU yet, each key counted once. Returns the bytes asked for, 0 when none were.
+    /// load takes is [`Self::added_bytes`] of those the Storage Server retains nowhere this rank's
+    /// epoch maps, each key counted once. Returns the bytes asked for, 0 when none were.
     ///
     /// A start beside a serving epoch whose load is not asked for at once asks for each
     /// allocation the quota refuses (`Self::allocate`), and each ask waits for the serving engines'
@@ -1078,7 +1078,16 @@ impl WeightStore {
             .call("listing the storages the server retains", |client| {
                 client.list()
             })?;
-        let retained: BTreeSet<Key> = listing.tensors.iter().map(|tensor| tensor.key).collect();
+        // Only what this rank's epoch maps is a weight the load does not add: a weight an epoch
+        // private to the server retains is granted to that epoch alone, and the load publishes
+        // it again beside it (`storage::protocol::TensorListing::maps_in`).
+        let epoch = self.client.epoch();
+        let retained: BTreeSet<Key> = listing
+            .tensors
+            .iter()
+            .filter(|tensor| tensor.maps_in(epoch))
+            .map(|tensor| tensor.key)
+            .collect();
 
         let added = unretained(weights, &retained, |key| self.key(key));
         let bytes = self.added_bytes(&added);

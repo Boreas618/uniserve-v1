@@ -724,6 +724,25 @@ pub struct TensorListing {
     /// The process id of the tensor's writer, for an exclusive tensor that
     /// has one.
     pub writer: Option<i32>,
+    /// The epoch of its deployment that published the tensor (from version 48).
+    #[serde(default)]
+    pub publisher: u64,
+    /// Whether the publishing epoch is private to the server: claimed and not published yet, or
+    /// discarded. A get grants such a tensor to that epoch's processes alone, so no other epoch
+    /// maps it ([`Self::maps_in`]). False in a listing of a server before version 48, which
+    /// states no publication.
+    #[serde(default)]
+    pub private: bool,
+}
+
+impl TensorListing {
+    /// Whether a process of `epoch` of the tensor's deployment maps the tensor: whether the
+    /// server's get grants it to that process. An epoch maps what it published itself and what
+    /// every epoch that is not private published, so a listing names more tensors than an epoch
+    /// may map, and what an epoch counts as retained for its own use is what it maps.
+    pub fn maps_in(&self, epoch: u64) -> bool {
+        !self.private || self.publisher == epoch
+    }
 }
 
 /// Storage bytes one scope of one epoch holds on one location.

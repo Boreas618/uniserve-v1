@@ -421,6 +421,55 @@ async fn engines_of_another_build_than_the_daemons_image_are_an_epoch() {
     );
 }
 
+/// A committed epoch a world serves is published at every host of its world, as an epoch update
+/// does before it starts its targets, so the targets map the weights it retains; an epoch on
+/// trial is its commit's to publish and is left as it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_committed_serving_epoch_is_published_on_its_worlds_hosts() {
+    let supervision = crate::test_support::Supervision::serve(|_| Ok(()));
+    let directory = tempfile::tempdir().unwrap();
+    let leader = crate::test_support::scripted_leader();
+    let config = leader.serving_config();
+    let host = crate::config::leader_host(&config);
+    let control = EngineControl::new(
+        &directory.path().join("requests.sock"),
+        supervision.endpoint.to_string(),
+        host.clone(),
+        "deployment".to_owned(),
+    )
+    .unwrap();
+    let engine_config = crate::config::engine_config(&config).unwrap();
+    let record = |status| crate::epoch::EpochRecord {
+        config: engine_config.clone(),
+        previous: None,
+        status,
+        generation: Some(1),
+    };
+    let epochs = leader.epochs();
+    epochs.record(1, record(proto::admin::EpochState::Serving));
+    epochs.record(2, record(proto::admin::EpochState::Trial));
+    let served = move |epoch| proto::config::EngineArgs {
+        epoch,
+        ..proto::config::EngineArgs::new(engine_config.clone())
+    };
+
+    let published = tokio::task::spawn_blocking(move || {
+        (
+            super::super::replica::publish_committed(&control, &epochs, &served(1)).unwrap(),
+            super::super::replica::publish_committed(&control, &epochs, &served(2)).unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(published, (true, false));
+    let publications: Vec<_> = supervision
+        .publications()
+        .into_iter()
+        .map(|publish| (publish.host, publish.deployment, publish.epochs))
+        .collect();
+    assert_eq!(publications, [(host, "deployment".to_owned(), vec![1])]);
+}
+
 /// `weight_peers_for` is empty for an in-place update on the same host and lists every other
 /// serving host's Storage Server TCP endpoint (sorted, deduplicated) for a cross-host target.
 #[test]

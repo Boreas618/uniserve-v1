@@ -225,8 +225,11 @@ use crate::runtime::{Open, Opened};
 /// ([`TransferListing::task_ns`]). In version 47 the Transfer Server reports, and a listing states,
 /// the rate of READs from another host into each end of the host its calibration timed
 /// ([`ReadBandwidth`], [`TransferListing::reads`]), at which a copy manifest copies weights from
-/// another host's GPUs. Version 39 is the oldest spoken.
-pub const VERSIONS: service::Versions = service::Versions::new(39, 47);
+/// another host's GPUs. In version 48 a listing states the epoch that published each tensor and
+/// whether that epoch is private to the server ([`TensorListing::publisher`],
+/// [`TensorListing::private`]), so a worker counts as retained only what its own epoch maps.
+/// Version 39 is the oldest spoken.
+pub const VERSIONS: service::Versions = service::Versions::new(39, 48);
 
 /// The bytes of a peer's live exposures on one host beyond which the peer exposes nothing more
 /// until one of them ends, unless it has none live ([`Request::Expose`]): the bound of the

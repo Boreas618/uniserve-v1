@@ -625,8 +625,8 @@ impl Leader {
         }
     }
 
-    /// Whether the serving epoch's engines run another build than this daemon's image starts
-    /// with its sysroot.
+    /// Whether the serving epoch's engines run another build than the engines this daemon's
+    /// image starts (`compile::sysroot::engine_build`).
     pub(crate) fn runs_other_build(&self) -> bool {
         self.epochs
             .serving()
@@ -1057,6 +1057,29 @@ impl Leader {
                 serving.number()
             )));
         }
+
+        // The target's engines map the weights the serving epochs retain only where those
+        // epochs are published: each committed epoch a replica serves is published on its
+        // world's hosts before any target engine starts, whichever image started or adopted
+        // the world ([`super::replica::publish_committed`]). A host that refuses fails the
+        // update before it starts anything, rather than leaving its targets to publish every
+        // weight again beside the serving ones.
+        let served: Vec<_> = replicas
+            .iter()
+            .filter_map(|replica| replica.served())
+            .collect();
+        let (publishing, epochs) = (Arc::clone(&control), Arc::clone(&self.epochs));
+        tokio::task::spawn_blocking(move || {
+            served.iter().try_for_each(|served| {
+                super::replica::publish_committed(&publishing, &epochs, served)
+                    .map(drop)
+                    .with_context(|| format!("publishing serving epoch {}", served.epoch))
+            })
+        })
+        .await
+        .map_err(|error| UpdateError::Failed(anyhow::anyhow!("{error}")))?
+        .map_err(refused)?;
+
         let target_epoch = self.epochs.allocate_epoch(serving.number());
 
         let engine = prepare_engine(

@@ -1978,6 +1978,8 @@ mod tests {
                 shape: vec![4096],
                 access: Sharing::Private,
                 writer: None,
+                publisher: 3,
+                private: false,
             });
         }
         let listing = storage::Listing {

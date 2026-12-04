@@ -108,13 +108,15 @@ pub(crate) fn unsupervised(engine: u64) -> EngineProcess {
 
 /// The daemon's process socket as a test plays it, at a socket of a directory of its own: it
 /// welcomes every connection and responds to each stop of an engine process once `stop` returned
-/// for its launch number, with the error `stop` returns, if any, and holds every claim it is
-/// asked for ([`Self::claims`]). Every other request is responded to with an error.
+/// for its launch number, with the error `stop` returns, if any, holds every claim it is asked
+/// for ([`Self::claims`]) and publishes every epoch it is asked to ([`Self::publications`]).
+/// Every other request is responded to with an error.
 pub(crate) struct Supervision {
     pub(crate) processes: ProcessSocket,
     /// The process socket's endpoint, as an engine control names it.
     pub(crate) endpoint: service::Endpoint,
     claims: Arc<std::sync::Mutex<Vec<proto::process::Claim>>>,
+    publications: Arc<std::sync::Mutex<Vec<proto::process::PublishEpochs>>>,
     _directory: tempfile::TempDir,
 }
 
@@ -127,6 +129,8 @@ impl Supervision {
         let listener = std::os::unix::net::UnixListener::bind(&path).expect("a process socket");
         let claims = Arc::new(std::sync::Mutex::new(Vec::new()));
         let held = Arc::clone(&claims);
+        let publications = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let published = Arc::clone(&publications);
         std::thread::Builder::new()
             .name("test-supervision".into())
             .spawn(move || {
@@ -172,9 +176,16 @@ impl Supervision {
                                 responded.kind =
                                     Some(reply::Kind::Claimed(proto::process::Claimed::default()));
                             }
+                            Some(request::Kind::PublishEpochs(publish)) => {
+                                service::lock(&published).push(publish);
+                                responded.kind = Some(reply::Kind::EpochsPublished(
+                                    proto::process::EpochsPublished {},
+                                ));
+                            }
                             _ => {
                                 responded.error =
-                                    "the test serves stops and claims alone".to_owned();
+                                    "the test serves stops, claims and publications alone"
+                                        .to_owned();
                             }
                         }
                         let message = proto::process::Downstream {
@@ -191,6 +202,7 @@ impl Supervision {
             processes: ProcessSocket::new(service::Endpoint::unix(&path), "test".to_owned()),
             endpoint: service::Endpoint::unix(&path),
             claims,
+            publications,
             _directory: directory,
         }
     }
@@ -198,6 +210,11 @@ impl Supervision {
     /// Every claim the socket was asked for, in order.
     pub(crate) fn claims(&self) -> Vec<proto::process::Claim> {
         service::lock(&self.claims).clone()
+    }
+
+    /// Every publication of epochs the socket was asked for, in order.
+    pub(crate) fn publications(&self) -> Vec<proto::process::PublishEpochs> {
+        service::lock(&self.publications).clone()
     }
 }
 
