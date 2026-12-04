@@ -562,3 +562,51 @@ fn a_closed_peer_ends_a_receive() {
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     assert!(started.elapsed() < Duration::from_secs(30));
 }
+
+/// A selective take removes only the frames it selects, in order, and leaves every other frame,
+/// and a frame that has not arrived whole, to the connection's reader, also across a handoff; a
+/// closed peer with nothing left to take ends the take with the close.
+#[test]
+fn a_selective_take_leaves_the_other_frames_in_order() {
+    let (left, right) = UnixStream::pair().unwrap();
+    let mut sender = Connection::new(left.try_clone().unwrap()).unwrap();
+    let mut receiver = Connection::new(right).unwrap();
+    let beat = |line: &Line| line.0.starts_with("beat");
+
+    sender.send(&Line("beat 1".into())).unwrap();
+    sender.send(&Line("reply".into())).unwrap();
+    sender.send(&Line("beat 2".into())).unwrap();
+    let partial = frame_of(&Line("beat 3".into()));
+    (&left)
+        .write_all(&partial[..frame::HEADER_BYTES + 2])
+        .unwrap();
+
+    assert_eq!(
+        receiver.try_take(beat).unwrap(),
+        [Line("beat 1".into()), Line("beat 2".into())]
+    );
+    assert!(receiver.try_take(beat).unwrap().is_empty());
+
+    let mut resumed = Connection::resume(receiver.hand_over().unwrap()).unwrap();
+    (&left)
+        .write_all(&partial[frame::HEADER_BYTES + 2..])
+        .unwrap();
+    assert_eq!(receive::<Line>(&mut resumed).unwrap(), Line("reply".into()));
+    assert_eq!(
+        receive::<Line>(&mut resumed).unwrap(),
+        Line("beat 3".into())
+    );
+
+    drop(sender);
+    drop(left);
+    let error = loop {
+        match resumed.try_take(beat) {
+            Ok(taken) => {
+                assert!(taken.is_empty());
+                resumed.wait(TIMEOUT).ok();
+            }
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
+}

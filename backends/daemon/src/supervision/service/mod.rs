@@ -55,6 +55,7 @@ use crate::supervision::{Greeting, Start};
 
 mod handoff;
 mod leader;
+mod renewal;
 
 pub(crate) use handoff::{
     ConnectionHandoff, Ended, LocalHandoff, Passed, Refused, ServiceHandoff, resume,
@@ -990,7 +991,12 @@ impl MemberState {
             });
         }
         let mut descriptors = Vec::new();
-        let local = match self.local.hand_over(&mut descriptors) {
+        // The storage server drains before it passes on, however long that takes: the lease is
+        // held on meanwhile.
+        let handed = renewal::beating(&mut self.leader, &mut self.lease, || {
+            self.local.hand_over(&mut descriptors)
+        });
+        let local = match handed {
             Ok(handed) => handed,
             Err(error) => {
                 return Err(MemberHandOverError {
@@ -1033,13 +1039,17 @@ impl MemberState {
             ServiceHandoff::Member {
                 leader,
                 version,
-                lease,
+                mut lease,
                 local,
             } => {
-                let leader = leader.resume(leader_fd)?;
+                let mut leader = leader.resume(leader_fd)?;
                 let mut rest: std::vec::IntoIter<OwnedFd> =
                     descriptors.collect::<Vec<_>>().into_iter();
-                let local = Local::adopt(host, *local, &mut rest, &[])?;
+                // The storage server's state is restored before the service goes on, however
+                // long that takes: the lease is held on meanwhile.
+                let local = renewal::beating(&mut leader, &mut lease, || {
+                    Local::adopt(host, *local, &mut rest, &[])
+                })?;
                 Ok(Self {
                     local,
                     leader,
@@ -1238,7 +1248,12 @@ pub(crate) fn serve_member(
         // on: a round writes what it still had to write.
         if stop.handoff() && leader.passes_on() {
             let mut descriptors = Vec::new();
-            let local = match local.hand_over(&mut descriptors) {
+            // The storage server drains before it passes on, however long that takes: the lease
+            // is held on meanwhile.
+            let handed = renewal::beating(&mut leader, &mut lease, || {
+                local.hand_over(&mut descriptors)
+            });
+            let local = match handed {
                 Ok(handed) => handed,
                 Err(error) => {
                     return Ok(Ended::Refused(Refused {
