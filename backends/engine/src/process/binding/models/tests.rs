@@ -215,6 +215,7 @@ impl Bench {
             worker: Weak::new(),
             device,
             fraction: 0.5,
+            lent: 0.0,
             client: Arc::clone(&client),
             weights: Arc::clone(&weights),
             cache: None,

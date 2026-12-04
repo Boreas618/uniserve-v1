@@ -612,6 +612,7 @@ pub fn run(launch: EngineArgs) -> Result<()> {
                 state: wire::EngineState::Failed as i32,
                 info: None,
                 error: format!("{error:#}"),
+                held: false,
             };
             let _ = daemon::send(&mut requests, from_engine::Kind::State(failed), None);
             return Err(error);
@@ -1133,6 +1134,9 @@ pub(crate) struct MainProcess {
     /// start, while it is parked, or during a drain; applied once a promotion makes the engine
     /// serve.
     grow: bool,
+    /// The lend an epoch update's target kept past its admission (`epoch::Lend`), which a grow
+    /// returns once its predecessor's storage is retired; the operations thread clears it then.
+    lend: Arc<std::sync::Mutex<Option<epoch::Lend>>>,
     operations: Sender<Job>,
     /// Persistent worker thread pool for high-frequency `HandleBytes` and `FormatEvents` RPCs,
     /// avoiding per-RPC OS thread creation and stack mmap/munmap overhead.
@@ -1324,6 +1328,7 @@ impl MainProcess {
             recompute: false,
             warmed: false,
             grow: false,
+            lend: Arc::new(std::sync::Mutex::new(None)),
             operations,
             work_pool,
             admin_pool,
@@ -2887,6 +2892,7 @@ impl MainProcess {
             state: wire::EngineState::Draining as i32,
             info: None,
             error: String::new(),
+            held: false,
         }));
         let Some(engine) = self.engine.as_ref() else {
             return;
@@ -3051,7 +3057,7 @@ impl MainProcess {
         let Some(engine) = self.engine.as_mut() else {
             return;
         };
-        engine.settle = None;
+        let settle = engine.settle.take();
         if let Err(error) = settled {
             let reason = format!("settling the target's memory: {error:#}");
             return self.fail(
@@ -3059,7 +3065,11 @@ impl MainProcess {
                 lifecycle::fault(proto::process::FaultKind::Promote, reason, None),
             );
         }
+        *lock(&self.lend) = settle.and_then(|settle| settle.kept_lend());
         if matches!(self.lifecycle, Lifecycle::Serving) {
+            // The target admits: it states that it serves without its hold, which the update's
+            // trial waits for before it commits.
+            self.announce(false);
             // A standby's sandbox is no target's: the target's shadow starts once it settled.
             self.spawn_shadow();
         }
@@ -4351,7 +4361,23 @@ impl MainProcess {
                 return;
             }
         };
+        let lend = Arc::clone(&self.lend);
+        let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
+            // A lend the target kept past its admission returns first, once its predecessor's
+            // storage is retired; until then the cache grows only within its share.
+            let kept = lock(&lend).clone();
+            if let Some(kept) = kept {
+                match epoch::return_lend(&schedulers, &head, &binding, &kept, wait) {
+                    Ok(true) => *lock(&lend) = None,
+                    Ok(false) => {}
+                    Err(error) => tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "the target keeps the lend: its KV cache did not give back its tail past \
+                         its share, and the next grow tries again"
+                    ),
+                }
+            }
             if let Err(error) = epoch::grow(&schedulers, &head, &binding) {
                 tracing::warn!(error = %format!("{error:#}"), "growing the cache failed");
             }

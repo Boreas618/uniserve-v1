@@ -211,6 +211,12 @@ message State {
   EngineInfo info = 2;
   // Why the engine failed, when it did.
   string error = 3;
+  // With `ENGINE_STATE_SERVING`: the engine serves with its schedulers held
+  // and admits no request yet. An epoch update's target serves so from its
+  // promotion until it settled its memory once its predecessor exited, and
+  // states `Serving` again without it once it admits. Stated only on a link
+  // that agreed on `LEND` or later.
+  bool held = 4;
 }
 
 // Where an engine is in its life, as it announces it on every request link.
@@ -1248,6 +1254,12 @@ message ResizeCache {
   // worker group's own share by its id, for a group that states one.
   double deployment_fraction = 14;
   map<string, double> group_fractions = 15;
+  // For a fraction change: the fraction of each GPU an epoch update lends
+  // the deployment's quota beside the shares, which the quota's stated limit
+  // includes and the KV cache never grows into; zero once the update ended.
+  // Sent only on a link that agreed on `LEND` or later: an earlier link is
+  // sent the shares with the lend added.
+  double lent = 16;
 }
 
 message DeviceBytes {

@@ -276,6 +276,13 @@ pub(crate) fn held_elsewhere(quota: &Quota, epoch: u64) -> u64 {
         .bytes(|reservation| !reservation.epochs.is_empty() && !reservation.epochs.contains(&epoch))
 }
 
+/// The bytes of the quota whose reservations `epoch` takes part in: what it holds alone and what
+/// it holds with other epochs (the KV segments two epochs of one layout share). Zero once the
+/// claim that retires the epoch released its storage.
+pub(crate) fn held_by(quota: &Quota, epoch: u64) -> u64 {
+    quota.bytes(|reservation| reservation.epochs.contains(&epoch))
+}
+
 /// The bytes the processes of `epoch` alone still hold of the quota: their `Item::Process` and
 /// `Item::GraphPool` reservations, which the Storage Server keeps until each process exited and
 /// no GPU lists it (`docs/admin.md`, "The KV cache's storage and the weights").

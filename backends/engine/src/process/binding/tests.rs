@@ -398,15 +398,18 @@ fn settling() -> Arc<crate::process::epoch::Settle> {
         arena: None,
         room: Arc::new(crate::memory::room::NoRoom),
         abandoned: std::sync::atomic::AtomicBool::new(false),
+        keeps_lend: std::sync::atomic::AtomicBool::new(false),
     })
 }
 
 /// A peer of an epoch update's target whose GPU its predecessor's processes hold for the first
 /// `polls` reads (`PredecessorGpus`), calling `polled` at each of them, and whose ranks then
-/// settle: they state their fraction, instantiate their graphs, need no room, reserve their warm
-/// process and hold every segment they have room for.
+/// settle: they instantiate their graphs, need no room, reserve their warm process and hold every
+/// segment they have room for, and their KV cache holds `owed` bytes past its share beside the
+/// rest, which the lend covers until it is given back.
 fn successor_peer(
     polls: usize,
+    owed: u64,
     polled: impl Fn(usize) + Send + 'static,
 ) -> impl Fn(&DataOperation) -> OperatedReply + Send + 'static {
     let read = Mutex::new(0_usize);
@@ -426,15 +429,25 @@ fn successor_peer(
         | DataOperation::ReserveServing => OperatedReply::Unit,
         DataOperation::WarmRooms { .. } => OperatedReply::WarmRooms(Vec::new()),
         DataOperation::FittingSegments { .. } => OperatedReply::Reach(Some(SegmentReach::of(1, 0))),
+        DataOperation::DeviceRooms { .. } => OperatedReply::DeviceRooms(vec![(
+            [7; 16],
+            crate::memory::room::Room {
+                quota: 0,
+                quota_deficit: owed,
+                free: 1 << 30,
+                elsewhere: 0,
+            },
+            1 << 20,
+        )]),
         other => panic!("the peer was sent {other:?}"),
     }
 }
 
-/// An epoch update's target instantiates no graph, states no fraction and reserves nothing while
-/// any process of its predecessor holds memory on any of its GPUs, a peer's included: its first
-/// operation past the predecessor's reads is the return of the lent fraction, then the
-/// instantiation, then the warm processes' room and reservation, and the KV cache past its
-/// fewest segments last.
+/// An epoch update's target instantiates no graph and reserves nothing while any process of its
+/// predecessor holds memory on any of its GPUs, a peer's included: its first operation past the
+/// predecessor's reads is the instantiation, then the warm processes' room and reservation under
+/// the limit it started with, its share with the lend; and once its KV cache fits its share,
+/// it states that share alone, returning the lend, and keeps none.
 #[test]
 fn a_target_instantiates_its_graphs_only_once_its_predecessor_exited() {
     const GROUP: GroupId = GroupId(0);
@@ -443,7 +456,7 @@ fn a_target_instantiates_its_graphs_only_once_its_predecessor_exited() {
     let settle = settling();
 
     let operated = over(
-        vec![peer(1, vec![GROUP], successor_peer(3, |_| {}))],
+        vec![peer(1, vec![GROUP], successor_peer(3, 0, |_| {}))],
         |binding| {
             let exited = crate::process::epoch::settle(&head, binding, &settle).unwrap();
             assert!(exited.is_some());
@@ -458,20 +471,54 @@ fn a_target_instantiates_its_graphs_only_once_its_predecessor_exited() {
     // Three reads found the predecessor's processes; the fourth found none.
     assert_eq!(reads, 4, "{operated:?}");
     assert_eq!(
-        operated[reads..reads + 2],
-        [
-            DataOperation::SetFractions {
-                fractions: [(1, 0.5)].into()
-            },
-            DataOperation::InstantiateGraphs,
-        ],
+        operated[reads],
+        DataOperation::InstantiateGraphs,
         "{operated:?}"
     );
     assert!(
-        matches!(operated[reads + 2], DataOperation::WarmRooms { .. })
-            && operated[reads + 3] == DataOperation::ReserveServing,
+        matches!(operated[reads + 1], DataOperation::WarmRooms { .. })
+            && operated[reads + 2] == DataOperation::ReserveServing,
         "{operated:?}"
     );
+    assert_eq!(
+        operated.last(),
+        Some(&DataOperation::SetFractions {
+            fractions: [(1, 0.5)].into(),
+            lent: 0.0,
+        }),
+        "{operated:?}"
+    );
+    assert!(settle.kept_lend().is_none());
+}
+
+/// A target whose KV cache holds more than its own share beside its warm processes (a cache its
+/// predecessor sized beside a smaller process) admits with the lend: it states no share without
+/// it, since a give-back frees nothing of the quota while its predecessor's epoch shares the
+/// segments, and keeps the lend for the first grow after that epoch is retired.
+#[test]
+fn a_target_whose_cache_passes_its_share_keeps_the_lend() {
+    const GROUP: GroupId = GroupId(0);
+    let server = testkit::serving::StorageServer::start();
+    let head = target_head(&server);
+    let settle = settling();
+
+    let operated = over(
+        vec![peer(1, vec![GROUP], successor_peer(0, 8 << 20, |_| {}))],
+        |binding| {
+            let exited = crate::process::epoch::settle(&head, binding, &settle).unwrap();
+            assert!(exited.is_some());
+        },
+    );
+
+    assert!(
+        !operated[0]
+            .iter()
+            .any(|operation| matches!(operation, DataOperation::SetFractions { .. })),
+        "{:?}",
+        operated[0]
+    );
+    let lend = settle.kept_lend().expect("the target keeps the lend");
+    assert_eq!((lend.predecessor, lend.fractions), (1, [(1, 0.5)].into()));
 }
 
 /// A target drained or ended while its predecessor still holds its GPUs (a rollback, a stop)
@@ -489,7 +536,7 @@ fn an_abandoned_target_settles_nothing() {
         vec![peer(
             1,
             vec![GROUP],
-            successor_peer(usize::MAX, move |read| {
+            successor_peer(usize::MAX, 0, move |read| {
                 if read == 2 {
                     abandoning.abandon();
                 }

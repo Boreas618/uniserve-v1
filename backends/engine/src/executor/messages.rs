@@ -281,14 +281,17 @@ pub enum DataOperation {
     UpdateRoom {
         options: Option<proto::config::GraphOptions>,
     },
-    /// Responds to the bytes each GPU's quota limit of the peer falls by under `fractions`, every
-    /// rank's share of its GPU by the rank's number (`WeightBinding::lowered_limits`).
+    /// Responds to the bytes the part of each GPU's quota limit of the peer that its KV cache may
+    /// fill falls by under `fractions`, every rank's share of its GPU by the rank's number
+    /// (`WeightBinding::lowered_limits`).
     LoweredLimits {
         fractions: std::collections::BTreeMap<u32, f64>,
     },
-    /// Takes `fractions` as every rank's share of its GPU (`WeightBinding::set_fractions`).
+    /// Takes `fractions` as every rank's share of its GPU and `lent` as the fraction an epoch
+    /// update lends the quota beside it (`WeightBinding::set_fractions`).
     SetFractions {
         fractions: std::collections::BTreeMap<u32, f64>,
+        lent: f64,
     },
     /// Runs an operation the daemon commands on every rank beside the batches. Responds to the
     /// peer's ranks' [`RankReports`].

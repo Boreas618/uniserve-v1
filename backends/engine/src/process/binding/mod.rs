@@ -236,8 +236,14 @@ pub(crate) struct Rank {
     /// The rank's device.
     pub device: DeviceId,
     /// The fraction of the device its epoch's quota of the GPU is limited to, which a
-    /// reservation states with it (`WorkerGroupConfig::device_fraction`).
+    /// reservation states with it (`WorkerGroupConfig::device_fraction`), with `lent` added.
     pub fraction: f64,
+    /// The part of `fraction` an epoch update lends the deployment's quota beside the share of
+    /// the device the deployment states: the serving engine's while the update raised its limit,
+    /// a target's from its start until it returned the lend. The warm processes and the graph
+    /// pools may take it; the KV cache never grows into it ([`cache_room`]), so the serving
+    /// cache keeps its size through an update and the lend can be returned.
+    pub lent: f64,
     /// The rank's Storage Server client.
     pub client: Arc<StorageClient>,
     /// The weights the rank serves from, which a second load publishes beside.
@@ -599,6 +605,29 @@ fn room_of(rank: &Rank) -> Result<Room> {
     Ok(Room::of(&quota, free, rank.client.epoch()))
 }
 
+/// The room `rank`'s KV cache may take on its device: the quota's room ([`room_of`]) without the
+/// bytes of the limit an epoch update lends (`Rank::lent`), which the cache never grows into.
+/// A cache that holds more than the share leaves shows the excess as `Room::quota_deficit`:
+/// what it gives back before the lend can be returned.
+///
+/// # Errors
+///
+/// When the rank's quota or device cannot be read.
+fn cache_room(rank: &Rank) -> Result<Room> {
+    let room = room_of(rank)?;
+    if rank.lent <= 0.0 {
+        return Ok(room);
+    }
+    let total = rank.device.memory_info()?.total;
+    Ok(room.lending(lent_bytes(total, rank.fraction, rank.lent)))
+}
+
+/// The bytes of a quota limit of `fraction` of a device of `total` bytes that the `lent` part of
+/// it holds: the limit less the limit of the share beside the lend.
+fn lent_bytes(total: u64, fraction: f64, lent: f64) -> u64 {
+    quota_limit(total, fraction).saturating_sub(quota_limit(total, (fraction - lent).max(0.0)))
+}
+
 /// The pools of a process's ranks on one device, and the bytes a measurement of the process adds
 /// to NVML's figure there: those ranks' communicators' that NVML attributes to no process, their
 /// process-owned writable tables and their standing update rooms' graphs part
@@ -892,10 +921,12 @@ impl WeightBinding {
         Ok(rooms)
     }
 
-    /// The bytes each GPU's quota limit falls by when every rank's share of its GPU becomes
-    /// `fractions`'s, by the rank's number, of this process's ranks then every peer's: the room
-    /// the KV cache must leave on the GPU before the lower limit is reserved under
-    /// ([`Self::set_fractions`]). A GPU whose limit does not fall is not named.
+    /// The bytes the part of each GPU's quota limit the KV cache may fill falls by when every
+    /// rank's share of its GPU becomes `fractions`'s, by the rank's number, of this process's
+    /// ranks then every peer's: the room the KV cache must leave on the GPU ([`cache_room`])
+    /// before the lower limit is reserved under ([`Self::set_fractions`]). The lend beside the
+    /// share (`Rank::lent`) is none of the cache's, so a lend that ends with the share unchanged
+    /// names no GPU. A GPU whose share does not fall is not named.
     ///
     /// # Errors
     ///
@@ -937,8 +968,8 @@ impl WeightBinding {
             let rank = lock(rank);
             let fraction = share(fractions, rank.rank)?;
             let total = rank.device.memory_info()?.total;
-            let fall =
-                quota_limit(total, rank.fraction).saturating_sub(quota_limit(total, fraction));
+            let held = (rank.fraction - rank.lent).max(0.0);
+            let fall = quota_limit(total, held).saturating_sub(quota_limit(total, fraction));
             if fall > 0 {
                 lowered.insert(rank.device.uuid()?.0, fall);
             }
@@ -946,21 +977,23 @@ impl WeightBinding {
         Ok(lowered)
     }
 
-    /// Every rank's share of its GPU from now on, `fractions`'s by the rank's number, this
-    /// process's ranks then every peer's: each rank's reservation and its graph pools' reservations
-    /// restate the limit of the new share, which the Storage Server holds the GPU's quota to.
-    /// The caller gave back first what the lower limit leaves no room for
-    /// ([`Self::lowered_limits`]).
+    /// Every rank's share of its GPU from now on, `fractions`'s by the rank's number, and the
+    /// fraction `lent` an epoch update lends the quota beside it (`Rank::lent`, zero once the
+    /// update ended), this process's ranks then every peer's: each rank's reservation and its
+    /// graph pools' reservations restate the limit of the share with the lend, which the Storage
+    /// Server holds the GPU's quota to. The caller gave back first what the lower limit leaves
+    /// no room for ([`Self::lowered_limits`]).
     ///
     /// # Errors
     ///
     /// The quota's refusal of a rank's reservation under the new limit, or a rank whose device
     /// cannot be read, here or on a peer's host.
-    pub(crate) fn set_fractions(&self, fractions: &BTreeMap<u32, f64>) -> Result<()> {
+    pub(crate) fn set_fractions(&self, fractions: &BTreeMap<u32, f64>, lent: f64) -> Result<()> {
         let responses = self.ask_peers(None, || DataOperation::SetFractions {
             fractions: fractions.clone(),
+            lent,
         })?;
-        let here = self.set_fractions_here(fractions);
+        let here = self.set_fractions_here(fractions, lent);
         both(here, expect_unit(responses))?;
         Ok(())
     }
@@ -970,11 +1003,18 @@ impl WeightBinding {
     /// # Errors
     ///
     /// As [`Self::set_fractions`].
-    pub(super) fn set_fractions_here(&self, fractions: &BTreeMap<u32, f64>) -> Result<()> {
+    pub(super) fn set_fractions_here(
+        &self,
+        fractions: &BTreeMap<u32, f64>,
+        lent: f64,
+    ) -> Result<()> {
         let reserved = lock(&self.reserved).clone();
         for (index, rank) in self.ranks.iter().enumerate() {
             let mut rank = lock(rank);
-            rank.fraction = share(fractions, rank.rank)?;
+            let held = share(fractions, rank.rank)?;
+            // A lend past the whole device is what the device holds beside the share.
+            rank.fraction = (held + lent.max(0.0)).min(1.0);
+            rank.lent = rank.fraction - held;
             let total = rank.device.memory_info()?.total;
             lock(&rank.graphs).set_limit(quota_limit(total, rank.fraction));
             if let Some(reservation) = reserved.get(index) {
@@ -1805,8 +1845,8 @@ impl WeightBinding {
             Op::LoweredLimits { fractions } => {
                 service::msgpack::encode(&self.lowered_here(&fractions)?)
             }
-            Op::SetFractions { fractions } => {
-                service::msgpack::encode(&self.set_fractions_here(&fractions)?)
+            Op::SetFractions { fractions, lent } => {
+                service::msgpack::encode(&self.set_fractions_here(&fractions, lent)?)
             }
             Op::Sleep => service::msgpack::encode(&self.sleep()?),
             Op::SuspendGraphs => service::msgpack::encode(&self.suspend_graphs()?),

@@ -805,10 +805,11 @@ pub(crate) fn start(
             arena,
             room: Arc::clone(&room),
             abandoned: std::sync::atomic::AtomicBool::new(false),
+            keeps_lend: std::sync::atomic::AtomicBool::new(false),
         })),
         None => {
             if !standby(launch) {
-                epoch::settle_warm(&mut head, &binding, room.as_ref(), arena)?;
+                epoch::settle_warm(&mut head, &binding, (room.as_ref(), true), arena)?;
             }
             None
         }
