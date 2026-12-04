@@ -27,13 +27,13 @@ use crate::hyper::Partial;
 pub use crate::hyper::RoutedSum;
 use crate::kernels::{
     Align, AlignArgs, Combine, CombineArgs, ExpertDown, ExpertDownAccum, ExpertDownAccumArgs,
-    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, ROUTER_RECORD_TOKENS, Route,
-    RouteArgs, RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs,
-    SharedDownCombine, SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine,
-    SharedOverlapCombineArgs, SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant,
-    SwigluQuantArgs, routed_record_len, router_is_overlapped, router_route_align_is_overlapped,
-    router_scratch, shared_down_is_overlapped, shared_is_overlapped, start_router,
-    start_shared_down, start_shared_expert, supports_routed_experts, supports_sm100_moe,
+    ExpertDownArgs, ExpertUp, ExpertUpArgs, Grouping, ROUTER_PARTIALS, Route, RouteArgs,
+    RoutedExperts, RoutedExpertsArgs, RouterOverlap, RouterOverlapArgs, SharedDownCombine,
+    SharedDownCombineArgs, SharedOverlapArgs, SharedOverlapCombine, SharedOverlapCombineArgs,
+    SharedUpSwigluQuant, SharedUpSwigluQuantArgs, SwigluQuant, SwigluQuantArgs, routed_record_len,
+    router_is_overlapped, router_records, router_route_align_is_overlapped, router_scratch,
+    shared_down_is_overlapped, shared_is_overlapped, start_router, start_shared_down,
+    start_shared_expert, supports_routed_experts, supports_sm100_moe,
 };
 use crate::linear::BlockScaled;
 
@@ -501,9 +501,7 @@ impl Experts {
         // (`phase = 7`, upstream's gate_route slot), so the chain's GEMM1 follows the router
         // directly. `aligned` then holds that record instead of the tile layout.
         let record_in_router = routed_chain
-            && tokens <= ROUTER_RECORD_TOKENS
-            && hidden == 5120
-            && matches!(experts, 128 | 384)
+            && router_records(tokens, hidden, experts, top, held)
             && (overlap_router || (overlap_route_align && self.gate.dtype() == DType::Bf16));
         if record_in_router {
             aligned = Tensor::temporary(&[routed_record_len(tokens, top, held)], DType::I32);
