@@ -86,7 +86,7 @@ pub mod process {
 /// The engine's other interfaces have windows of their own, each agreed at that interface's
 /// hello: the Storage Server's protocol (`storage::protocol::VERSIONS`) at the Storage Server,
 /// the buffer pool's runtime interface (`storage::runtime::VERSIONS`) when a session opens.
-pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, LEADER_EXEC);
+pub const ENGINE_INTERFACE: service::Versions = service::Versions::new(FETCH, STEP_EVENTS);
 
 /// The version of the engine interface in which the handler of an admin request reads the
 /// observation store's tables through cursors, a message of rows at a time (`Fetch`,
@@ -275,6 +275,14 @@ pub const LISTENERS: u32 = 40;
 /// its lease runs out a third of the lease after the exec began unless the next image renewed it
 /// by then.
 pub const LEADER_EXEC: u32 = 41;
+
+/// The version of the engine interface in which an engine writes the events one scheduler output
+/// produced for one request as one frame (`request::wire::from_engine::Kind::Events`), which the
+/// daemon hands that request's consumer as one unit: a decode step's tokens, their scores and a
+/// terminal that follows them reach the response together, and the response formats them as one
+/// event. An engine whose request link agreed on an earlier version writes each event as a frame
+/// of its own (`Kind::Event`), which the daemon takes as a unit of one event.
+pub const STEP_EVENTS: u32 = 42;
 
 /// The version of the engine interface a peer of the window `spoken` agrees on with a peer
 /// whose hello states `oldest` and `newest` ([`process::Hello`], [`request::wire::Hello`]): the

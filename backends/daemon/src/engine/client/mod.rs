@@ -4,7 +4,9 @@
 //! An [`EngineClient`] holds the connection to an engine process that has
 //! reported itself ready. Its reader thread files every frame the engine
 //! sends: a request's acceptance and events go to the request's
-//! [`EventStream`], an artifact's descriptor is mapped into its event, each
+//! [`EventStream`], the events of one frame as one unit (a step's tokens
+//! with their scores and the terminal after them), an artifact's descriptor
+//! is mapped into its event, each
 //! scheduler's statistics go to the client's statistics sink, and the
 //! engine's state changes to the client's state.
 //!
@@ -60,7 +62,9 @@ impl StateSeeds {
 
 /// A request in flight, as the reader files its frames.
 struct Pending {
-    events: mpsc::UnboundedSender<Event>,
+    /// The request's events, each item the events of one engine frame: one unit, which its
+    /// consumer takes together ([`EventStream::same_step`]).
+    events: mpsc::UnboundedSender<Vec<Event>>,
     /// Sent the request's admission once the engine accepts it, or `None`
     /// when the request ends first.
     accepted: Option<oneshot::Sender<Option<Admission>>>,
@@ -358,6 +362,17 @@ impl EngineClient {
         self.interface
     }
 
+    /// Whether the engine writes each request's step as one frame ([`proto::STEP_EVENTS`]): an
+    /// engine whose link agreed on an earlier version writes each event as a frame of its own. A
+    /// client made without a hello speaks this build's newest version. The earlier links are the
+    /// window's ([`proto::ENGINE_INTERFACE`]): a daemon that moved to a new image serves on with
+    /// the engines an earlier image started, in the version their hellos agreed. This check and
+    /// the handling it selects leave when the window's oldest version passes
+    /// [`proto::STEP_EVENTS`].
+    fn writes_steps(&self) -> bool {
+        self.interface.is_none_or(|version| version >= proto::STEP_EVENTS)
+    }
+
     /// The client of an engine whose hello stated that it runs build `build`.
     #[must_use]
     pub(super) fn built(mut self, build: &str) -> Self {
@@ -520,6 +535,8 @@ impl EngineClient {
             id,
             engine: None,
             events: receiver,
+            step: std::collections::VecDeque::new(),
+            stepped: self.writes_steps(),
             shared: Arc::clone(&self.shared),
             consumed: 0,
             reported: 0,
@@ -533,10 +550,10 @@ impl EngineClient {
             Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => file(
                 &self.shared,
                 id,
-                Event::Rejected {
+                vec![Event::Rejected {
                     kind: RejectionKind::Invalid,
                     message: format!("the engine's connection refused the request: {error}"),
-                },
+                }],
             ),
             // A failed connection is its reader's to report: it ends every request in flight,
             // this one included, as the link's end decides (`end_link`).
@@ -605,6 +622,8 @@ impl EngineClient {
             id: request,
             engine: Some(engine),
             events: receiver,
+            step: std::collections::VecDeque::new(),
+            stepped: self.writes_steps(),
             shared: Arc::clone(&self.shared),
             consumed,
             reported: consumed,
@@ -1116,7 +1135,10 @@ fn handle_frame(
             append_artifact_part(artifact_transfer, &part)
         }
         Some(from_engine::Kind::Event(event)) => {
-            file_event_frame(shared, event, descriptors, artifact_transfer)
+            file_events_frame(shared, vec![event], descriptors, artifact_transfer)
+        }
+        Some(from_engine::Kind::Events(wire::Events { events })) => {
+            file_events_frame(shared, events, descriptors, artifact_transfer)
         }
         Some(from_engine::Kind::Accepted(accepted)) => {
             file_accepted(shared, accepted);
@@ -1169,40 +1191,73 @@ fn append_artifact_part(
     received.map_err(|error| format!("receiving an artifact failed: {error}"))
 }
 
-/// Resolves any local or remote artifact media attached to `event` and files it.
+/// Resolves the local or remote artifact media attached to the frame of `events`, the events of
+/// one request's unit ([`proto::STEP_EVENTS`]; one event on an earlier link), into the frame's
+/// `Artifact` event, and files the events as one unit.
 ///
 /// # Errors
 ///
-/// Fails when the parts of a remote artifact do not make it, or are not followed by its event.
-fn file_event_frame(
+/// Fails when the parts of a remote artifact do not make it or are not followed by their event,
+/// when the frame carries more than one artifact, and when its events name more than one request.
+fn file_events_frame(
     shared: &Shared,
-    event: wire::Event,
+    events: Vec<wire::Event>,
     mut descriptors: Vec<std::os::fd::OwnedFd>,
     artifact_transfer: &mut Option<MediaReceiver>,
 ) -> Result<(), String> {
-    let media = match (&event.kind, artifact_transfer.take()) {
-        (Some(wire::event::Kind::Artifact(artifact)), Some(transfer)) => {
-            match transfer.finish(artifact.bytes) {
-                Ok(media) => Some(Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
-                Err(error) => return Err(format!("receiving an artifact failed: {error}")),
-            }
-        }
-        (Some(wire::event::Kind::Artifact(artifact)), None) => descriptors
-            .pop()
-            .and_then(|descriptor| {
-                MappedMedia::map(descriptor, artifact.bytes)
-                    .inspect_err(|error| {
-                        tracing::error!(%error, "an artifact does not map");
+    let artifacts = events
+        .iter()
+        .filter(|event| matches!(event.kind, Some(wire::event::Kind::Artifact(_))))
+        .count();
+    if artifacts > 1 {
+        return Err(format!("a frame carried {artifacts} artifacts"));
+    }
+    let mut transfer = artifact_transfer.take();
+    if transfer.is_some() && artifacts == 0 {
+        return Err("artifact parts were not followed by their event".to_owned());
+    }
+
+    let mut unit: Option<(RequestId, Vec<Event>)> = None;
+    for event in events {
+        let media = match &event.kind {
+            Some(wire::event::Kind::Artifact(artifact)) => match transfer.take() {
+                Some(transfer) => match transfer.finish(artifact.bytes) {
+                    Ok(media) => Some(Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
+                    Err(error) => return Err(format!("receiving an artifact failed: {error}")),
+                },
+                None => descriptors
+                    .pop()
+                    .and_then(|descriptor| {
+                        MappedMedia::map(descriptor, artifact.bytes)
+                            .inspect_err(|error| {
+                                tracing::error!(%error, "an artifact does not map");
+                            })
+                            .ok()
                     })
-                    .ok()
-            })
-            .map(|media| Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
-        (_, Some(_)) => return Err("artifact parts were not followed by their event".to_owned()),
-        (_, None) => None,
-    };
-    match Event::from_wire(event, media) {
-        Ok((id, event)) => file(shared, id, event),
-        Err(error) => tracing::error!(%error, "the engine sent an unreadable event"),
+                    .map(|media| Arc::new(media) as Arc<dyn proto::request::ArtifactMedia>),
+            },
+            _ => None,
+        };
+        let (id, event) = match Event::from_wire(event, media) {
+            Ok(decoded) => decoded,
+            Err(error) => {
+                tracing::error!(%error, "the engine sent an unreadable event");
+                continue;
+            }
+        };
+        match &mut unit {
+            Some((named, events)) if *named == id => events.push(event),
+            Some((named, _)) => {
+                return Err(format!(
+                    "a frame's events named requests {} and {}",
+                    named.0, id.0
+                ));
+            }
+            None => unit = Some((id, vec![event])),
+        }
+    }
+    if let Some((id, events)) = unit {
+        file(shared, id, events);
     }
     Ok(())
 }
@@ -1382,7 +1437,7 @@ fn end_link(shared: &Shared, ended: &str, processes: &ProcessSocket, engine: u64
                 ),
             },
         };
-        let _ = request.events.send(event);
+        let _ = request.events.send(vec![event]);
     }
     shared.ended.send_replace(Some(gone));
 }
@@ -1422,10 +1477,10 @@ fn stop_process(processes: &ProcessSocket, engine: u64, ended: &str) -> Result<(
     }
 }
 
-/// Hands one event to its request's stream; a terminal event ends the
-/// request.
-fn file(shared: &Shared, id: RequestId, event: Event) {
-    let terminal = event.is_terminal();
+/// Hands `events`, one unit of the request's events, to its request's stream
+/// as one item; a terminal event ends the request.
+fn file(shared: &Shared, id: RequestId, events: Vec<Event>) {
+    let terminal = events.iter().any(Event::is_terminal);
     let mut requests = lock(&shared.requests);
     let Some(pending) = requests.pending.get_mut(&id) else {
         return;
@@ -1435,7 +1490,7 @@ fn file(shared: &Shared, id: RequestId, event: Event) {
     if let Some(responder) = pending.accepted.take() {
         let _ = responder.send(None);
     }
-    let _ = pending.events.send(event);
+    let _ = pending.events.send(events);
     if terminal {
         requests.pending.remove(&id);
         if requests.pending.is_empty() {
@@ -1459,6 +1514,13 @@ const REPORT_EVERY: u64 = EVENT_WINDOW as u64 / 2;
 
 /// One request's events, as the engine sends them.
 ///
+/// The engine sends a request's events in units: the events one scheduler
+/// output produced for it, a decode step's tokens with their scores and a
+/// terminal that follows them ([`proto::STEP_EVENTS`]). The stream hands its
+/// consumer one event at a time ([`Self::recv`]) and says which events came
+/// with the last one it handed out ([`Self::same_step`]), so a consumer
+/// formats each step as it came, never splitting it and never joining two.
+///
 /// The stream reports to the engine how many events its consumer took, which
 /// lets the engine send more ([`EVENT_WINDOW`]). Dropping the stream before
 /// its terminal event cancels the request.
@@ -1470,7 +1532,13 @@ pub struct EventStream {
     /// its private cache pages are kept under; `None` for a request the
     /// engine did not admit.
     engine: Option<RequestId>,
-    events: mpsc::UnboundedReceiver<Event>,
+    events: mpsc::UnboundedReceiver<Vec<Event>>,
+    /// The events of the unit the last received event came with that the consumer has not taken
+    /// yet.
+    step: std::collections::VecDeque<Event>,
+    /// Whether the engine writes each step of the request as one unit ([`proto::STEP_EVENTS`]);
+    /// an engine of an earlier version writes every event as a unit of its own.
+    stepped: bool,
     /// The engine's connection.
     shared: Arc<Shared>,
     /// Events received, and the count last reported to the engine.
@@ -1521,29 +1589,27 @@ impl EventStream {
         self.open = false;
     }
 
-    /// Receives the next event; `None` once the request ended.
+    /// Receives the next event: the next of the unit the last one came with, else the first of
+    /// the next unit; `None` once the request ended.
     pub async fn recv(&mut self) -> Option<Event> {
-        let event = self.events.recv().await;
-        match &event {
-            Some(event) => self.observe(event),
-            None => self.finish(),
-        }
-        event
+        std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
 
-    /// Receives the next event if one is already buffered in the stream channel without blocking.
-    pub fn try_recv(&mut self) -> Option<Event> {
-        match self.events.try_recv() {
-            Ok(event) => {
-                self.observe(&event);
-                Some(event)
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                self.finish();
-                None
-            }
-            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+    /// The next event of the unit the last received event came with, without waiting; `None`
+    /// once the unit was taken whole, whatever units arrived after it.
+    ///
+    /// An engine of a version before [`proto::STEP_EVENTS`] states no step: its events are each a
+    /// unit, and the step is, as near as its link tells, the events already received.
+    pub fn same_step(&mut self) -> Option<Event> {
+        if self.step.is_empty()
+            && !self.stepped
+            && let Ok(unit) = self.events.try_recv()
+        {
+            self.step = unit.into();
         }
+        let event = self.step.pop_front()?;
+        self.observe(&event);
+        Some(event)
     }
 
     /// Polls the next event, registering `cx`'s waker; the same stream
@@ -1552,12 +1618,18 @@ impl EventStream {
     /// A response driven from a poll loop reads its request's events one at a
     /// time this way: it must not hold a future across a pause.
     pub fn poll_recv(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<Option<Event>> {
-        let event = std::task::ready!(self.events.poll_recv(cx));
-        match &event {
-            Some(event) => self.observe(event),
-            None => self.finish(),
+        loop {
+            if let Some(event) = self.same_step() {
+                return std::task::Poll::Ready(Some(event));
+            }
+            match std::task::ready!(self.events.poll_recv(cx)) {
+                Some(unit) => self.step = unit.into(),
+                None => {
+                    self.finish();
+                    return std::task::Poll::Ready(None);
+                }
+            }
         }
-        std::task::Poll::Ready(event)
     }
 
     /// Counts a received event, reports consumption to the engine, and

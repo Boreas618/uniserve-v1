@@ -90,23 +90,11 @@ impl Choices {
         }
     }
 
-    /// The next event of choice `choice`'s stream, waiting for it; `None` once it ended.
-    pub(crate) async fn recv_from(&mut self, choice: u32) -> Option<Event> {
+    /// The next event of the step choice `choice`'s last event came with
+    /// (`RequestEvents::same_step`), without waiting; `None` once that step was taken whole.
+    pub(crate) fn same_step(&mut self, choice: u32) -> Option<Event> {
         let index = usize::try_from(choice).ok()?;
-        let event = self.choices.get_mut(index)?.events.as_mut()?.recv().await;
-        match event {
-            Some(event) => Some(self.deliver(index, event).1),
-            None => {
-                self.ended(index);
-                None
-            }
-        }
-    }
-
-    /// An event choice `choice`'s stream already holds, without waiting.
-    pub(crate) fn try_recv(&mut self, choice: u32) -> Option<Event> {
-        let index = usize::try_from(choice).ok()?;
-        let event = self.choices.get_mut(index)?.events.as_mut()?.try_recv()?;
+        let event = self.choices.get_mut(index)?.events.as_mut()?.same_step()?;
         Some(self.deliver(index, event).1)
     }
 

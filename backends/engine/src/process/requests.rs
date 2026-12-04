@@ -59,9 +59,13 @@ pub(crate) struct RequestStream {
     scheduler: usize,
     /// The events written for it so far: the position a takeover names and a consumer reports.
     sent: u64,
-    /// The events past the last position its consumer reported consumed, each at its position
-    /// with the artifact bytes it travels with: positions `sent - kept.len() + 1 ..= sent`.
-    kept: VecDeque<(u64, wire::Event, Media)>,
+    /// The units written for it so far ([`MainProcess::events`]): the number of the unit the
+    /// next recorded event belongs to.
+    units: u64,
+    /// The events past the last position its consumer reported consumed, each at its position,
+    /// with the unit it was written in and the artifact bytes it travels with: positions
+    /// `sent - kept.len() + 1 ..= sent`.
+    kept: VecDeque<(u64, u64, wire::Event, Media)>,
 }
 
 impl RequestStream {
@@ -73,6 +77,7 @@ impl RequestStream {
             local,
             scheduler,
             sent: 0,
+            units: 0,
             kept: VecDeque::new(),
         }
     }
@@ -112,11 +117,17 @@ impl RequestStream {
         self.sent - self.kept.len() as u64
     }
 
-    /// Records the next event written for the request; returns its position.
+    /// Records the next event written for the request, in the unit being written; returns its
+    /// position.
     pub(crate) fn record(&mut self, event: wire::Event, media: Media) -> u64 {
         self.sent += 1;
-        self.kept.push_back((self.sent, event, media));
+        self.kept.push_back((self.sent, self.units, event, media));
         self.sent
+    }
+
+    /// Ends the unit being written: the events recorded next belong to the next one.
+    pub(crate) fn seal(&mut self) {
+        self.units += 1;
     }
 
     /// The consumer took `events` of the request's events in all: the ones it took are dropped
@@ -128,9 +139,10 @@ impl RequestStream {
         taken
     }
 
-    /// The events a takeover from position `from` replays: every event past it; or why it is
-    /// refused, when the events between it and the journal's oldest were dropped.
-    pub(crate) fn replay(&self, from: u64) -> Result<Vec<(wire::Event, Media)>, String> {
+    /// The events a takeover from position `from` replays: every event past it, in the units
+    /// they were written in; or why it is refused, when the events between it and the journal's
+    /// oldest were dropped.
+    pub(crate) fn replay(&self, from: u64) -> Result<Vec<Vec<(wire::Event, Media)>>, String> {
         let consumed = self.consumed();
         if from < consumed {
             return Err(format!(
@@ -141,12 +153,18 @@ impl RequestStream {
             ));
         }
 
-        Ok(self
-            .kept
-            .iter()
-            .filter(|(position, _, _)| *position > from)
-            .map(|(_, event, media)| (event.clone(), media.clone()))
-            .collect())
+        let mut units: Vec<Vec<(wire::Event, Media)>> = Vec::new();
+        let mut last = None;
+        for (_, unit, event, media) in self.kept.iter().filter(|(position, ..)| *position > from) {
+            if last != Some(*unit) {
+                units.push(Vec::new());
+                last = Some(*unit);
+            }
+            if let Some(events) = units.last_mut() {
+                events.push((event.clone(), media.clone()));
+            }
+        }
+        Ok(units)
     }
 }
 
@@ -443,11 +461,10 @@ impl MainProcess {
                     let (previous, scheduler, taken) = stream.rebind(front, local, from);
                     self.named.remove(&previous);
                     self.named.insert((front, local), id);
-                    for (mut event, media) in replay {
-                        // The journal holds the events as the previous front read them.
-                        event.request = local.0;
-                        self.send(front, from_engine::Kind::Event(event), media.as_ref());
+                    for unit in replay {
+                        self.write_unit(front, local, unit);
                     }
+                    self.flush_front(front);
                     self.return_credit(id, scheduler, taken);
                     tracing::info!(request = id.0, front, from, "a request was taken over");
                 }
@@ -465,11 +482,11 @@ impl MainProcess {
         if let Some(stream) = self.finished.get(&id) {
             match stream.replay(from) {
                 Ok(replay) => {
-                    let replayed = replay.len();
-                    for (mut event, media) in replay {
-                        event.request = local.0;
-                        self.send(front, from_engine::Kind::Event(event), media.as_ref());
+                    let replayed: usize = replay.iter().map(Vec::len).sum();
+                    for unit in replay {
+                        self.write_unit(front, local, unit);
                     }
+                    self.flush_front(front);
                     tracing::info!(
                         request = id.0,
                         front,
@@ -496,50 +513,112 @@ impl MainProcess {
         );
     }
 
-    /// The events of one output of a scheduler (`Output::Events`), in order: each written to its
-    /// request's stream's front and kept for a takeover; a terminal event ends its stream. They
-    /// are written together, each front flushed once after the last, so the daemon reads the
-    /// events of one step at once.
+    /// The events of one output of a scheduler (`Output::Events`): each request's events of the
+    /// output, in the order the scheduler produced them, are one unit, written to its stream's
+    /// front as one frame ([`Self::write_unit`]) and kept for a takeover; a terminal event ends
+    /// its stream, and its unit with it. The units are written together, each front flushed once
+    /// after the last, so the daemon reads the events of one step at once, and hands each
+    /// request's consumer its step's events together.
     pub(super) fn events(&mut self, events: Vec<(RequestId, Event)>) {
-        let mut written: Vec<usize> = Vec::new();
+        // Each request's events of the output, the requests in the order their first event came.
+        let mut units: Vec<(RequestId, Vec<Event>)> = Vec::new();
+        let mut index: std::collections::HashMap<RequestId, usize> =
+            std::collections::HashMap::new();
         for (id, event) in events {
-            let terminal = event.is_terminal();
+            match index.get(&id) {
+                Some(&at) => units[at].1.push(event),
+                None => {
+                    index.insert(id, units.len());
+                    units.push((id, vec![event]));
+                }
+            }
+        }
+
+        let mut written: Vec<usize> = Vec::new();
+        for (id, events) in units {
             let Some(stream) = self.streams.get_mut(&id) else {
                 tracing::debug!(request = id.0, "an event of a request with no stream");
                 continue;
             };
-            // A timeline shows when each event leaves for its daemon, with its request as the
-            // payload.
-            let name = if terminal {
-                c"hlse.process.terminal"
-            } else {
-                c"hlse.process.event"
-            };
-            let _range = crate::profiling::ranges::range(name, Some(id.0));
-            let (event, media) = event.to_wire(stream.local());
-            stream.record(event.clone(), media.clone());
-            let front = stream.front();
-            if terminal {
-                let local = stream.local();
-                if let Some(done) = self.streams.remove(&id) {
-                    const FINISHED_JOURNAL_CAP: usize = 4096;
-                    self.finished.insert(id, done);
-                    self.finished_order.push_back(id);
-                    while self.finished_order.len() > FINISHED_JOURNAL_CAP {
-                        if let Some(oldest) = self.finished_order.pop_front() {
-                            self.finished.remove(&oldest);
-                        }
+            let (front, local) = (stream.front(), stream.local());
+            let mut unit = Vec::with_capacity(events.len());
+            let mut ended = false;
+            for event in events {
+                if ended {
+                    // A request's stream ends with its terminal event: nothing follows it.
+                    tracing::debug!(request = id.0, "an event after its request's terminal");
+                    continue;
+                }
+                ended = event.is_terminal();
+                // A timeline shows when each event leaves for its daemon, with its request as the
+                // payload.
+                let name = if ended {
+                    c"hlse.process.terminal"
+                } else {
+                    c"hlse.process.event"
+                };
+                let _range = crate::profiling::ranges::range(name, Some(id.0));
+                let (event, media) = event.to_wire(local);
+                stream.record(event.clone(), media.clone());
+                unit.push((event, media));
+            }
+            stream.seal();
+            if ended && let Some(done) = self.streams.remove(&id) {
+                const FINISHED_JOURNAL_CAP: usize = 4096;
+                self.finished.insert(id, done);
+                self.finished_order.push_back(id);
+                while self.finished_order.len() > FINISHED_JOURNAL_CAP {
+                    if let Some(oldest) = self.finished_order.pop_front() {
+                        self.finished.remove(&oldest);
                     }
                 }
                 self.named.remove(&(front, local));
             }
-            self.queue(front, from_engine::Kind::Event(event), media.as_ref());
+            self.write_unit(front, local, unit);
             if !written.contains(&front) {
                 written.push(front);
             }
         }
         for front in written {
             self.flush_front(front);
+        }
+    }
+
+    /// Queues one unit of a request's events for front `front`, each naming the request by
+    /// `local`, the identity that front gives it. On a link that agreed on
+    /// [`proto::STEP_EVENTS`] the unit is one `Events` frame, which the daemon hands the request's
+    /// consumer whole; a frame carries one artifact at most, so a unit of two is written as one
+    /// frame per artifact. On an earlier link each event is a frame of its own: a daemon serves on
+    /// with an engine an earlier image started in the version its hello agreed, and a sender uses
+    /// a version's additions only on a link that agreed on it ([`proto::ENGINE_INTERFACE`]). That
+    /// branch leaves when the window's oldest version passes [`proto::STEP_EVENTS`].
+    fn write_unit(&mut self, front: usize, local: RequestId, unit: Vec<(wire::Event, Media)>) {
+        if self.agreed.0 < proto::STEP_EVENTS {
+            for (mut event, media) in unit {
+                event.request = local.0;
+                self.queue(front, from_engine::Kind::Event(event), media.as_ref());
+            }
+            return;
+        }
+
+        let mut frame: Vec<wire::Event> = Vec::with_capacity(unit.len());
+        let mut carried: Media = None;
+        for (mut event, media) in unit {
+            // A journal's event names the request as the front that first read it did.
+            event.request = local.0;
+            if media.is_some() && carried.is_some() {
+                let events = std::mem::take(&mut frame);
+                let kind = from_engine::Kind::Events(wire::Events { events });
+                self.queue(front, kind, carried.take().as_ref());
+            }
+            if media.is_some() {
+                carried = media;
+            }
+            frame.push(event);
+        }
+        if !frame.is_empty() {
+            let kind = from_engine::Kind::Events(wire::Events { events: frame });
+            self.queue(front, kind, carried.as_ref());
         }
     }
 
@@ -681,9 +760,10 @@ mod tests {
         stream
     }
 
-    fn messages(replay: Vec<(wire::Event, Media)>) -> Vec<String> {
+    fn messages(replay: Vec<Vec<(wire::Event, Media)>>) -> Vec<String> {
         replay
             .into_iter()
+            .flatten()
             .map(|(event, _)| match event.kind {
                 Some(wire::event::Kind::Error(failed)) => failed.message,
                 other => panic!("an event that was not written: {other:?}"),
@@ -701,6 +781,33 @@ mod tests {
             ["1", "2", "3", "4", "5"]
         );
         assert!(stream.replay(5).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_takeover_replays_the_events_in_the_units_they_were_written_in() {
+        let mut stream = RequestStream::new(0, RequestId(9), 0);
+        for message in ["1", "2", "3"] {
+            stream.record(event(message), None);
+        }
+        stream.seal();
+        stream.record(event("4"), None);
+        stream.seal();
+
+        let units = |replay: Vec<Vec<(wire::Event, Media)>>| -> Vec<Vec<String>> {
+            replay
+                .into_iter()
+                .map(|unit| messages(vec![unit]))
+                .collect()
+        };
+        assert_eq!(
+            units(stream.replay(0).unwrap()),
+            [vec!["1", "2", "3"], vec!["4"]]
+        );
+        // A position inside a unit replays the rest of that unit as one.
+        assert_eq!(
+            units(stream.replay(1).unwrap()),
+            [vec!["2", "3"], vec!["4"]]
+        );
     }
 
     #[test]
@@ -968,10 +1075,18 @@ mod tests {
                 {
                     "stopped"
                 }
-                Some(from_engine::Kind::Event(wire::Event {
-                    kind: Some(wire::event::Kind::Migratable(lost)),
-                    ..
-                })) if lost.cause == proto::request::wire::MigrationCause::Loss as i32 => "lost",
+                // The request's unit: its loss alone.
+                Some(from_engine::Kind::Events(wire::Events { events }))
+                    if matches!(
+                        events.as_slice(),
+                        [wire::Event {
+                            kind: Some(wire::event::Kind::Migratable(lost)),
+                            ..
+                        }] if lost.cause == proto::request::wire::MigrationCause::Loss as i32
+                    ) =>
+                {
+                    "lost"
+                }
                 // What else the engine states as it ends (its metrics) orders nothing here.
                 _ => continue,
             });
