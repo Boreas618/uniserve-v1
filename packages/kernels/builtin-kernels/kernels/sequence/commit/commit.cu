@@ -149,6 +149,9 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint32_t* fields = rows + row * kFields;
@@ -322,10 +325,6 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
       }
     }
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 extern "C" __global__ void __launch_bounds__(kDistThreads, 4) hlse_commit_distributions(
@@ -345,6 +344,9 @@ extern "C" __global__ void __launch_bounds__(kDistThreads, 4) hlse_commit_distri
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint32_t* fields = rows + row * kFields;
@@ -384,8 +386,4 @@ extern "C" __global__ void __launch_bounds__(kDistThreads, 4) hlse_commit_distri
       }
     }
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }

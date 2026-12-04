@@ -148,6 +148,10 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   HLSE_PDL_CONSTANT(weight_ptr);
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+
+  // Release the dependents as soon as this grid's own wait returns: they become resident and load
+  // their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const int32_t first = offsets_ptr[row];
@@ -194,8 +198,7 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
 
     if (count <= 4) {
       // Decode / speculative verify fast path (`count in 1..4`): compute and store every
-      // `out_ptr` output FIRST, release downstream `gdn_recurrent_norm_kernel` via Blackwell PDL,
-      // and overlap all `WINDOW` state writebacks (`per_token` / `checkpoint` / `live`) with GDN.
+      // `out_ptr` output, then write back the `WINDOW` states (`per_token` / `checkpoint` / `live`).
       float xs[4];
       if (in_bounds) {
         float hs0 = h0;
@@ -215,10 +218,6 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
           }
         }
       }
-      __syncthreads();
-#if __CUDA_ARCH__ >= 900
-      asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
       if (!in_bounds) return;
       for (int32_t i = 0; i < count; ++i) {
         const int64_t tok = static_cast<int64_t>(first + i);
@@ -291,10 +290,6 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
         st[2 * channels + ch] = from_f32(h2);
       }
     }
-    __syncthreads();
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
     return;
   }
 

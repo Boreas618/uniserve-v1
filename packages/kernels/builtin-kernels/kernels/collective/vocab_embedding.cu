@@ -355,6 +355,9 @@ __global__ void __launch_bounds__(kThreads) hlse_vocab_embedding_kernel(
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = state_ptr[0] + 1ULL;
@@ -445,10 +448,6 @@ __global__ void __launch_bounds__(kThreads) hlse_vocab_embedding_kernel(
   copy_u4_256(
       reinterpret_cast<uint4*>(out_ptr), reinterpret_cast<const uint4*>(uc_buf),
       total_u4, bid, tid, static_cast<int32_t>(gridDim.x));
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Zero-barrier 3-ring Lamport sparse-owner NVSwitch vocabulary-parallel embedding:
@@ -486,6 +485,9 @@ __global__ void __launch_bounds__(kThreads) hlse_vocab_embedding_lamport_kernel(
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const uint64_t seq = ld_global_u64(launder_addr(lamport_state + 0));
@@ -637,10 +639,6 @@ __global__ void __launch_bounds__(kThreads) hlse_vocab_embedding_lamport_kernel(
                    : "memory");
     }
   }
-
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 namespace {

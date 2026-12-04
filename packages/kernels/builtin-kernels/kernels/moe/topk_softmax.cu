@@ -145,6 +145,9 @@ extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
 
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   // When `renormalize != 0`, the full-row softmax normalizer `Z = sum_i exp(x_i - m)` cancels
@@ -374,12 +377,6 @@ extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
       ids[static_cast<int64_t>(row) * top + lane] = mapped ? map[my_expert] : my_expert;
       weights[static_cast<int64_t>(row) * top + lane] = weight;
     }
-    __syncwarp();
-    // Release downstream MoE routing/GEMM once `ids` and `weights` are written, overlapping the
-    // optional expert-load counter atomics via Blackwell PDL.
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
     if (lane < top && load != nullptr && (live == nullptr || row < live[0])) {
       if (my_expert >= 0 && my_expert < experts) {
         atomicAdd(load + my_expert, 1ull);
@@ -498,7 +495,4 @@ extern "C" __global__ void hlse_topk_softmax(const void* scores, int score_kind,
   if (load != nullptr && named && (live == nullptr || row < live[0])) {
     atomicAdd(load + expert, 1ull);
   }
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }

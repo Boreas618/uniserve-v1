@@ -310,6 +310,9 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   const int64_t row = static_cast<int64_t>(blockIdx.x);
@@ -561,8 +564,4 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
   if (tid == 0) {
     refused[row] = s_refused;
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }

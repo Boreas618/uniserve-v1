@@ -60,6 +60,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_relu2_bf16_to_bf16(
     int64_t input_row_stride) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t col =
@@ -93,9 +96,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_relu2_bf16_to_bf16(
       }
     }
   }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Step-produced `input` (strided FP32 slice) is intentionally not `__restrict__` so `ptxas` emits
@@ -111,6 +111,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_relu2_f32_to_bf16(
     int64_t input_row_stride) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
   const int32_t row = static_cast<int32_t>(blockIdx.x);
   const int32_t col =
@@ -143,9 +146,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_relu2_f32_to_bf16(
       }
     }
   }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 extern "C" int hlse_launch(HlseActLinearCall* call, void* stream) {

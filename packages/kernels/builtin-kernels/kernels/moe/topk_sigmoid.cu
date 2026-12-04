@@ -112,6 +112,9 @@ hlse_topk_sigmoid(const void* scores, int score_kind, int64_t row_stride, int ro
   // returning, so its completion implies all earlier kernels of the step have completed.
 #if __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   if (row < rows) {
@@ -260,7 +263,4 @@ hlse_topk_sigmoid(const void* scores, int score_kind, int64_t row_stride, int ro
       }
     }
   }
-#if __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }

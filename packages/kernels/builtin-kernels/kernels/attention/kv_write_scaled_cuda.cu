@@ -26,7 +26,8 @@
 //
 // PDL contract: every input may be step-produced, so the kernel reads and writes nothing before
 // `griddepcontrol.wait`, uses ordinary coherent loads (no `const __restrict__`), and signals
-// `griddepcontrol.launch_dependents` after all writes complete.
+// `griddepcontrol.launch_dependents` directly after that wait: a dependent's own wait still returns
+// only once this grid has completed and its cache writes are visible.
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -168,6 +169,10 @@ __device__ __forceinline__ void kv_write_scaled_impl(
   // Wait for any predecessor on the stream before reading step-produced slots or KV projections.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
+
+  // Release the dependents as soon as this grid's own wait returns: they become resident and load
+  // their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
 #endif
 
   const int32_t tid = static_cast<int32_t>(threadIdx.x);
@@ -414,11 +419,6 @@ __device__ __forceinline__ void kv_write_scaled_impl(
       written[page_of] = 1u;
     }
   }
-
-  __syncthreads();
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;\n" ::: "memory");
-#endif
 }
 
 }  // namespace

@@ -67,6 +67,9 @@ __device__ __forceinline__ void pdl_wait() {
 #endif
 }
 
+/// Releases the dependents. Every kernel here calls it directly after `pdl_wait`: the dependents
+/// become resident and load their weights while this grid runs; their own wait still orders every
+/// read of what it writes.
 __device__ __forceinline__ void pdl_trigger() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
@@ -402,6 +405,7 @@ __global__ void __launch_bounds__(kSmallThreads)
   }
   __syncthreads();
   pdl_wait();
+  pdl_trigger();
 
   const int64_t expanded = call.tokens * call.top;
   const int64_t live = live_routes(call);
@@ -527,9 +531,6 @@ __global__ void __launch_bounds__(kSmallThreads)
       call.expanded_to_permuted[tid] = (tid < live) ? -1 : -2;
     }
   }
-
-  __syncthreads();
-  pdl_trigger();
 }
 
 /// A whole batch of at most `kChunk` routes.
@@ -549,6 +550,7 @@ __global__ void __launch_bounds__(kThreads) sort_block_kernel(hlse_moe_sort_call
   zero_warp_counts(warp_counts, wc_elems);
   __syncthreads();
   pdl_wait();
+  pdl_trigger();
 
   const int64_t live = live_routes(call);
   if (local_experts <= 256) {
@@ -705,9 +707,6 @@ __global__ void __launch_bounds__(kThreads) sort_block_kernel(hlse_moe_sort_call
     write_tiles(call, totals, starts);
     place_chunk(call, 0, past, live, warp_counts, starts, tile_tokens);
   }
-  // Every warp must finish placing its routes before signaling dependent `gate_up`.
-  __syncthreads();
-  pdl_trigger();
 }
 
 /// The chunk `blockIdx.x` owns, as `[first, past)`.
@@ -732,13 +731,12 @@ __global__ void __launch_bounds__(kThreads) sort_count_kernel(hlse_moe_sort_call
   zero_warp_counts(warp_counts, wc_elems);
   __syncthreads();
   pdl_wait();
+  pdl_trigger();
 
   count_chunk(call, first, past, live_routes(call), warp_counts, totals, /*prezeroed=*/true);
   for (int expert = threadIdx.x; expert < local_experts; expert += blockDim.x) {
     call.expanded_to_permuted[first + expert] = totals[expert];
   }
-  __syncthreads();
-  pdl_trigger();
 }
 
 /// The second: turns each chunk's counts into its first row in each expert, and writes the tiles.
@@ -750,6 +748,7 @@ __global__ void __launch_bounds__(kThreads) sort_tiles_kernel(hlse_moe_sort_call
   int32_t* bases = totals + local_experts;
 
   pdl_wait();
+  pdl_trigger();
   for (int expert = threadIdx.x; expert < local_experts; expert += blockDim.x) {
     int32_t running = 0;
     for (int chunk = 0; chunk < chunks; ++chunk) {
@@ -769,8 +768,6 @@ __global__ void __launch_bounds__(kThreads) sort_tiles_kernel(hlse_moe_sort_call
       call.expanded_to_permuted[chunk * kChunk + expert] += first_row;
     }
   }
-  __syncthreads();
-  pdl_trigger();
 }
 
 /// The third: each chunk reads its row before it overwrites the routes that row sits in.
@@ -788,6 +785,7 @@ __global__ void __launch_bounds__(kThreads) sort_place_kernel(hlse_moe_sort_call
   zero_warp_counts(warp_counts, wc_elems);
   __syncthreads();
   pdl_wait();
+  pdl_trigger();
 
   for (int expert = threadIdx.x; expert < local_experts; expert += blockDim.x) {
     starts[expert] = call.expanded_to_permuted[first + expert];
@@ -795,8 +793,6 @@ __global__ void __launch_bounds__(kThreads) sort_place_kernel(hlse_moe_sort_call
   const int64_t live = live_routes(call);
   count_chunk(call, first, past, live, warp_counts, totals, /*prezeroed=*/true);
   place_chunk(call, first, past, live, warp_counts, starts);
-  __syncthreads();
-  pdl_trigger();
 }
 
 }  // namespace

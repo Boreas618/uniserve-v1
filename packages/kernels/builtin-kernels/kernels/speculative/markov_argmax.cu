@@ -137,6 +137,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_markov_local_argmax(
   uint32_t best_i = 0xFFFFFFFFu;
 
   HLSE_PDL_WAIT();
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  HLSE_PDL_RELEASE();
 
   const int64_t vec_cols = valid_cols >> 2;
   const float4* __restrict__ b4 = reinterpret_cast<const float4*>(base_row);
@@ -161,7 +164,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_markov_local_argmax(
   }
 
   cta_reduce_and_store_pair(best_v, best_i, tid, out_best + row * 2);
-  HLSE_PDL_RELEASE();
 }
 
 // Grid: (rows, parts, 1), Block: (256, 1, 1).
@@ -192,6 +194,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_markov_local_argmax_part(
   uint32_t best_i = 0xFFFFFFFFu;
 
   HLSE_PDL_WAIT();
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  HLSE_PDL_RELEASE();
 
   const float4* __restrict__ b4 = reinterpret_cast<const float4*>(base_row);
   const float4* __restrict__ m4 = reinterpret_cast<const float4*>(mk_row);
@@ -217,7 +222,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_markov_local_argmax_part(
   }
 
   cta_reduce_and_store_pair(best_v, best_i, tid, out_partial + (row * parts + part) * 2);
-  HLSE_PDL_RELEASE();
 }
 
 // Grid: (rows, 1, 1), Block: (32, 1, 1).
@@ -233,6 +237,9 @@ extern "C" __global__ void __launch_bounds__(32) hlse_markov_reduce_parts(
   uint32_t best_i = 0xFFFFFFFFu;
 
   HLSE_PDL_WAIT();
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  HLSE_PDL_RELEASE();
 
   const int32_t* __restrict__ row_part = partial_best + row * parts * 2;
   for (int64_t p = lane; p < parts; p += 32) {
@@ -256,5 +263,4 @@ extern "C" __global__ void __launch_bounds__(32) hlse_markov_reduce_parts(
     out_best[row * 2 + 0] = static_cast<int32_t>(__float_as_uint(best_v));
     out_best[row * 2 + 1] = static_cast<int32_t>(best_i);
   }
-  HLSE_PDL_RELEASE();
 }

@@ -272,6 +272,9 @@ __device__ __forceinline__ void gated_residual_norm_impl(
     }
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (row < rows) {
@@ -350,10 +353,6 @@ __device__ __forceinline__ void gated_residual_norm_impl(
             *reinterpret_cast<uint4*>(next + row_off) = pack_bf16x8_grn(out_f);
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // High-occupancy 2-chunk 16-warp variant (`columns <= 8192`, `num_rows > 148`): keeps register
@@ -409,6 +408,9 @@ __device__ __forceinline__ void gated_residual_norm_chunked_impl(
     }
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     if (row < rows) {
@@ -540,10 +542,6 @@ __device__ __forceinline__ void gated_residual_norm_chunked_impl(
             }
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace

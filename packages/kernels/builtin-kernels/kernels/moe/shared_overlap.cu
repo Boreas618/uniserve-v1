@@ -441,6 +441,9 @@ extern "C" __global__ void __launch_bounds__(64) hlse_combine_add_f32_bf16(
   // which makes the writes of every preceding kernel of the step visible.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   const float4* sh4 = reinterpret_cast<const float4*>(shared_out);
@@ -500,7 +503,4 @@ extern "C" __global__ void __launch_bounds__(64) hlse_combine_add_f32_bf16(
   }
 
   out_u4[static_cast<int64_t>(m) * n_u4 + col_u4] = pack_f32x8_to_bf16(acc);
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }

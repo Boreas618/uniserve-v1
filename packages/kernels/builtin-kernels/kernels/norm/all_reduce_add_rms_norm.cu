@@ -361,6 +361,14 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_narrow_bf16(
     // be in use by a predecessor until then.
     pdl_wait_pin_u4(wv, weight_ptr);
 
+    // When this grid leaves >50% of SMs idle (`gridDim.x <= 64`, e.g. BS=1/8/16), release the
+    // dependents as soon as this grid's own wait returns, so they launch onto idle SMs and load
+    // their weights during the NVSwitch flight and RMSNorm; their wait still orders every read of
+    // what this grid writes. Larger grids release at exit to avoid SM contention during polling.
+    if (gridDim.x <= 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+
     const uint64_t arrive_inc =
         (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
                    : 1ULL;
@@ -426,14 +434,6 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_narrow_bf16(
         } else {
             x_self = poll_self_lamport_u4(uc_slot + rank * kLaneU4 + idx);
         }
-    }
-    // When this grid leaves >50% of SMs idle (`gridDim.x <= 64`, e.g. BS=1/8/16), release
-    // downstream PDL kernels immediately after `multimem.st` so they launch onto idle SMs and
-    // prefetch immutable weights during NVSwitch flight + RMSNorm (remaining blocked at their
-    // `griddepcontrol.wait` until every CTA here exits). Larger grids wait until exit to avoid
-    // SM contention during polling.
-    if (gridDim.x <= 64u) {
-        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     }
     const uint4 rv = (active && (!has_src || src_ptr != residual_ptr))
                          ? res_u4[idx]
@@ -587,8 +587,8 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_narrow_bf16(
                      : "memory");
     }
 
-    // Release downstream kernels via Blackwell PDL once both `out_u4` and `lstate` are issued
-    // (small grids `gridDim.x <= 64` already released dependents right after `multimem.st`).
+    // Larger grids release the dependents only at exit, so they do not contend for SMs with this
+    // grid's polling (small grids `gridDim.x <= 64` released them right after the wait).
     if (gridDim.x > 64u) {
         asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
     }
@@ -651,6 +651,15 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_multirow2_bf
     // written within the step and become visible only after the wait, and every output may still
     // be in use by a predecessor until then.
     pdl_wait_pin_u4(wv, weight_ptr);
+#if __CUDA_ARCH__ >= 900
+    // A grid that leaves most SMs idle (`gridDim.x <= 64`) releases the dependents as soon as
+    // its own wait returns, so they land on idle SMs and load their weights while it runs; their
+    // wait still orders every read of what it writes. Larger grids release at exit so the
+    // dependents do not contend for SMs with this grid's polling.
+    if (gridDim.x <= 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+#endif
 
     const bool has_src = (src_ptr != nullptr);
     const bool distinct_res = (!has_src) || (src_ptr != residual_ptr);
@@ -988,7 +997,12 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_multirow2_bf
                      : "memory");
     }
 
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#if __CUDA_ARCH__ >= 900
+    // Larger grids release the dependents only at exit (see the release after the wait).
+    if (gridDim.x > 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+#endif
 }
 
 // 2-row-pipelined multi-row zero-barrier 3-ring Multimem Lamport BF16 All-Reduce + AddRmsNorm
@@ -1041,6 +1055,15 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_multirow_pip
     // written within the step and become visible only after the wait, and every output may still
     // be in use by a predecessor until then.
     pdl_wait_pin_u4(wv, weight_ptr);
+#if __CUDA_ARCH__ >= 900
+    // A grid that leaves most SMs idle (`gridDim.x <= 64`) releases the dependents as soon as
+    // its own wait returns, so they land on idle SMs and load their weights while it runs; their
+    // wait still orders every read of what it writes. Larger grids release at exit so the
+    // dependents do not contend for SMs with this grid's polling.
+    if (gridDim.x <= 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+#endif
 
     // Load the first two residual rows ahead of the Lamport exchange.
     const bool has_src = (src_ptr != nullptr);
@@ -1308,7 +1331,12 @@ __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_lamport_multirow_pip
                      : "memory");
     }
 
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#if __CUDA_ARCH__ >= 900
+    // Larger grids release the dependents only at exit (see the release after the wait).
+    if (gridDim.x > 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+#endif
 }
 
 // Fused 1-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`bytes <= 2 MiB`,
@@ -1361,6 +1389,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_n
     // within the step and become visible only after the wait, and every output may still
     // be in use by a predecessor until then.
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
     // Load the local sequence counter and this CTA's first residual vector together.
     const uint64_t seq = state_ptr[0] + 1ULL;
@@ -1534,8 +1565,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_n
             out_u4[row_base + tid] = ov;
         }
     }
-
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 // General wide 1-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`bytes <= 2 MiB`,
@@ -1570,6 +1599,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_b
     // and the module's sequence state are written within the step and become visible only after
     // the wait, and every output may still be in use by a predecessor until then.
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
     const uint64_t seq = state_ptr[0] + 1ULL;
     void* uc_buf = (seq & 1ULL) ? uc_buf1 : uc_buf0;
@@ -1673,8 +1705,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_oneshot_b
             }
         }
     }
-
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 // Fused 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`2 MiB < bytes <= 24 MiB`,
@@ -1708,6 +1738,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_twoshot_w
     // and the module's sequence state are written within the step and become visible only after
     // the wait, and every output may still be in use by a predecessor until then.
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
     const uint64_t seq = state_ptr[0] + 1ULL;
 
@@ -1826,8 +1859,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_twoshot_w
             }
         }
     }
-
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 // General wide 2-shot NVSwitch `multimem` BF16 All-Reduce + AddRmsNorm (`2 MiB < bytes <= 24 MiB`,
@@ -1860,6 +1891,9 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_twoshot_b
     // and the module's sequence state are written within the step and become visible only after
     // the wait, and every output may still be in use by a predecessor until then.
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
     const uint64_t seq = state_ptr[0] + 1ULL;
 
@@ -1996,8 +2030,6 @@ extern "C" __global__ void __launch_bounds__(256) hlse_ar_add_rms_norm_twoshot_b
             }
         }
     }
-
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
 // Wide (`2048 < hidden <= 8192`) 1024-thread helpers for Ergo-DSpark and other wide-hidden models.
@@ -2127,6 +2159,15 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_add_rms_norm_lamport_
     uint4 wv = active ? ld_const_u4_volatile(w_u4 + tid) : make_uint4(0u, 0u, 0u, 0u);
 
     pdl_wait_pin_u4(wv, weight_ptr);
+#if __CUDA_ARCH__ >= 900
+    // A grid that leaves most SMs idle (`gridDim.x <= 64`) releases the dependents as soon as
+    // its own wait returns, so they land on idle SMs and load their weights while it runs; their
+    // wait still orders every read of what it writes. Larger grids release at exit so the
+    // dependents do not contend for SMs with this grid's polling.
+    if (gridDim.x <= 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
+#endif
 
     const uint64_t arrive_inc =
         (bid == 0) ? (static_cast<uint64_t>(arrival_stride - static_cast<int32_t>(gridDim.x)) + 1ULL)
@@ -2287,7 +2328,10 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_add_rms_norm_lamport_
     }
 
 #if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    // Larger grids release the dependents only at exit (see the release after the wait).
+    if (gridDim.x > 64u) {
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+    }
 #endif
 }
 
@@ -2387,6 +2431,9 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_add_rms_norm_twoshot_
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     const uint64_t seq = state_ptr[0] + 1ULL;
@@ -2514,10 +2561,6 @@ __global__ void __launch_bounds__(kWideThreads, 1) hlse_ar_add_rms_norm_twoshot_
                          : "memory");
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // 3-ring zero-barrier Peer-Unicast BT Two-Shot (`Fill::Bits16(0x8000)`, 3 x 20 MiB = 60 MiB):

@@ -870,6 +870,9 @@ __global__ void __launch_bounds__(kThreads) hlse_all_reduce_argmax_pairs_lamport
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
   uint64_t init_done;
@@ -955,9 +958,6 @@ __global__ void __launch_bounds__(kThreads) hlse_all_reduce_argmax_pairs_lamport
                  :: "l"(lstate + 1), "l"(seq + 1ULL)
                  : "memory");
   }
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 int refuse(hlse_all_reduce_argmax_call* call, const char* message) {

@@ -250,6 +250,9 @@ __device__ __forceinline__ void gemv_bf16_impl(
         // A dependent launch may start while earlier kernels of the step still run; the wait makes
         // all their writes visible. Before it the kernel reads only `weight` (immutable).
         asm volatile("griddepcontrol.wait;" ::: "memory");
+        // Release the dependents as soon as this grid's own wait returns: they become resident and
+        // load their weights while it runs; their wait still orders every read of what it writes.
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 
         auto accum_tile16 = [&](int32_t col, const bf16x16_raw& w_packed) {
             if constexpr (kM == 1) {
@@ -315,6 +318,9 @@ __device__ __forceinline__ void gemv_bf16_impl(
         // kernel, so both are accessed after it.
 #if __CUDA_ARCH__ >= 900
         asm volatile("griddepcontrol.wait;" ::: "memory");
+        // Release the dependents as soon as this grid's own wait returns: they become resident and
+        // load their weights while it runs; their wait still orders every read of what it writes.
+        asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
         auto accum_tile = [&](int32_t col, uint4 w_packed) {
@@ -398,10 +404,6 @@ __device__ __forceinline__ void gemv_bf16_impl(
                 __float2bfloat16_rn(sum * alpha);
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 // Zero-SMEM-mainloop, 2-stage register ping-pong BF16 warp-MMA GEMM for `1 <= m <= 8`.
@@ -485,6 +487,9 @@ __device__ __forceinline__ void gemm_lowm8_bf16_impl(
 
 #if __CUDA_ARCH__ >= 900
     asm volatile("griddepcontrol.wait;" ::: "memory");
+    // Release the dependents as soon as this grid's own wait returns: they become resident and
+    // load their weights while it runs; their wait still orders every read of what it writes.
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
 
     const __nv_bfloat16* x_cur = launder_ptr(input);
@@ -555,10 +560,6 @@ __device__ __forceinline__ void gemm_lowm8_bf16_impl(
                 __float2bfloat16_rn(sum * alpha);
         }
     }
-
-#if __CUDA_ARCH__ >= 900
-    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 }  // namespace
