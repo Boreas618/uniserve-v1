@@ -139,13 +139,12 @@ cudaError_t set_attributes() {
         {(const void*)sparse_attention_kernel, int(sizeof(AttentionShared)), false},
         // The radix selector's cluster launches, up to 16 blocks a cluster
         // (`radix::launch_select_range`, sharded and unsharded).
-        {(const void*)radix::select_kernel<1, true, false, false>, 0, true},
-        {(const void*)radix::select_kernel<2, true, false, false>, 0, true},
-        {(const void*)radix::select_kernel<4, true, false, false>, 0, true},
-        {(const void*)radix::select_kernel<4, true, true, false>, 0, true},
-        {(const void*)radix::select_kernel<1, true, false, true>, 0, true},
-        {(const void*)radix::select_kernel<2, true, false, true>, 0, true},
-        {(const void*)radix::select_kernel<4, true, false, true>, 0, true},
+        {(const void*)radix::select_kernel<1, false>, 0, true},
+        {(const void*)radix::select_kernel<2, false>, 0, true},
+        {(const void*)radix::select_kernel<4, false>, 0, true},
+        {(const void*)radix::select_kernel<1, true>, 0, true},
+        {(const void*)radix::select_kernel<2, true>, 0, true},
+        {(const void*)radix::select_kernel<4, true>, 0, true},
         // The output projection's all-reduced products (`collective`).
         {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<128, 64, 3>,
             int(sizeof(o_proj_fused::Shared<128, 64, 3>)), false},

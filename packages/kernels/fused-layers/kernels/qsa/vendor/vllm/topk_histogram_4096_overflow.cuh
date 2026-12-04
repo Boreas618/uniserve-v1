@@ -235,7 +235,37 @@ __device__ void exact_topk_rescan(const float* __restrict__ scores,
           });
     }
   } else {
-    scan_scores<BlockSize, VecSize>(scores, length, collect);
+    // Keys above the pivot take their places in any order (the caller orders the selection).
+    // Keys equal to it go to the lowest indices: the row is read in tiles of BlockSize
+    // consecutive indices, each equal key's place being the count of equal keys before it, so the
+    // selection is the same on every run (the upstream rescan gives them out in atomic order).
+    scan_scores<BlockSize, VecSize>(scores, length, [&](uint32_t idx, float score) {
+      if (convert_to_uint32_v2(score) > pivot) {
+        const uint32_t pos = atomicAdd(&smem->output_counter, 1);
+        output[pos] = static_cast<int32_t>(idx);
+      }
+    });
+    const uint32_t lane = tx % kWarpSize;
+    const uint32_t warp = tx / kWarpSize;
+    uint32_t taken = 0;
+    for (uint32_t base = 0; base < length && taken < equal_count; base += BlockSize) {
+      const uint32_t idx = base + tx;
+      const bool equal = idx < length && convert_to_uint32_v2(scores[idx]) == pivot;
+      const uint32_t ballot = __ballot_sync(0xFFFFFFFFu, equal);
+      if (lane == 0) smem->warp_sum[warp] = __popc(ballot);
+      __syncthreads();
+      uint32_t before = __popc(ballot & ((1u << lane) - 1u)), total = 0;
+      for (uint32_t w = 0; w < BlockSize / kWarpSize; ++w) {
+        const uint32_t count = smem->warp_sum[w];
+        before += w < warp ? count : 0;
+        total += count;
+      }
+      if (equal && taken + before < equal_count) {
+        output[equal_base + taken + before] = static_cast<int32_t>(idx);
+      }
+      taken += total;
+      __syncthreads();
+    }
   }
   __syncthreads();
 }
