@@ -105,6 +105,10 @@ pub(crate) struct ProcessUse {
     pub measured: u64,
     /// The bytes the process's reservation charges in the GPU's quota now.
     pub charged: u64,
+    /// The growth part of the standing update rooms of the process's ranks on the GPU
+    /// (`Rank::growth_reserve`), which the reservation holds beside what the process measures
+    /// once an update ended.
+    pub standing: u64,
 }
 
 impl ProcessUse {
@@ -112,6 +116,19 @@ impl ProcessUse {
     /// must make before the reservation is raised to the measured figure. Zero within it.
     pub(crate) fn growth(&self) -> u64 {
         self.measured.saturating_sub(self.charged)
+    }
+
+    /// What the process's reservation charges once an update ended: what it measures with the
+    /// growth part of its standing update room, which the next update takes.
+    pub(crate) fn settled(&self) -> u64 {
+        self.measured.saturating_add(self.standing)
+    }
+
+    /// The bytes by which the settled figure passes what the reservation charges now: the room
+    /// the GPU's quota must make before the reservation is raised to it, once an update ended.
+    /// Zero when the reservation falls or stays.
+    pub(crate) fn settle_raise(&self) -> u64 {
+        self.settled().saturating_sub(self.charged)
     }
 }
 
@@ -248,6 +265,27 @@ mod tests {
             fewest(&regions, 700, (64, 100), (10, 1, 1_000)),
             3_000 + 500 + 700 + 64 * 100
         );
+    }
+
+    /// Once an update ended, a process charges what it measures with its standing growth part:
+    /// a process that holds more than it charges asks its GPU's quota for the rise alone, and
+    /// one that holds less asks nothing, its reservation falling at the boundary.
+    #[test]
+    fn a_process_past_its_reservation_after_an_update_asks_for_the_rise() {
+        let grown = ProcessUse {
+            gpu: [0; 16],
+            measured: 8_539_602_944,
+            charged: 8_569_147_872,
+            standing: 31_642_080,
+        };
+        assert_eq!(grown.settled(), 8_571_245_024);
+        assert_eq!(grown.settle_raise(), 2_097_152);
+
+        let released = ProcessUse {
+            measured: 8_400_000_000,
+            ..grown
+        };
+        assert_eq!(released.settle_raise(), 0);
     }
 
     /// The ask is the room the quota holds now and what the start lacks, together.

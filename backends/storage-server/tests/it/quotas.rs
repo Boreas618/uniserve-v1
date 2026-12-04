@@ -946,26 +946,7 @@ fn a_quota_states_the_room_of_the_other_hosts_stagings() {
 #[test]
 fn a_gpus_quota_keeps_the_transfer_context_room_while_the_transfer_server_restarts() {
     const CONTEXT: u64 = 300;
-
-    // The stand-in Transfer Server reports no context of its own: the figure is the host's
-    // calibration's, which the server launches every Transfer Server with.
-    let mut calibration = crate::transfer::calibration(crate::transfer::Paths::HOST);
-    calibration.gpus.push(::storage::protocol::ContextBytes {
-        gpu: GPU,
-        bytes: CONTEXT,
-    });
-    let settings = ::storage::ServerSettings::default();
-    let children = storage_server::Children {
-        program: crate::server::stand_in_program(),
-        node: crate::server::NODE.to_owned(),
-        connector: None,
-        transfer: storage_server::transfer::Options::of(
-            &settings,
-            crate::server::NODE,
-            calibration,
-        ),
-    };
-    let server = Running::with_children(Some(children));
+    let server = with_context(CONTEXT);
 
     let mut head = head(&server.socket);
     let claim = head
@@ -1005,4 +986,70 @@ fn a_gpus_quota_keeps_the_transfer_context_room_while_the_transfer_server_restar
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert_eq!(quota_of(&mut head).transfer_context, CONTEXT);
+}
+
+/// A server whose stand-in Transfer Server holds no CUDA context of its own on `GPU`, whose
+/// context the host's calibration states at `bytes`: the figure the server launches every
+/// Transfer Server with, and the room every quota of the GPU keeps for it.
+fn with_context(bytes: u64) -> Running {
+    let mut calibration = crate::transfer::calibration(crate::transfer::Paths::HOST);
+    calibration
+        .gpus
+        .push(::storage::protocol::ContextBytes { gpu: GPU, bytes });
+    let settings = ::storage::ServerSettings::default();
+    let children = storage_server::Children {
+        program: crate::server::stand_in_program(),
+        node: crate::server::NODE.to_owned(),
+        connector: None,
+        transfer: storage_server::transfer::Options::of(
+            &settings,
+            crate::server::NODE,
+            calibration,
+        ),
+    };
+    Running::with_children(Some(children))
+}
+
+/// A worker's reservation that would raise its quota into the room of the Transfer Server's
+/// unheld CUDA context is refused, as an allocation that would is, and the quota keeps what it
+/// held; a raise that leaves the context its room is admitted, and so is a reservation that
+/// gives quota back while the quota leaves the context less than its room.
+#[test]
+fn a_reservation_raise_into_the_unheld_context_s_room_is_refused() {
+    const CONTEXT: u64 = 300;
+    let server = with_context(CONTEXT);
+
+    let mut head = head(&server.socket);
+    let claim = head
+        .claim(Claimant::Head, 1, vec![scope("text", 0)], Vec::new())
+        .unwrap();
+    head.publish(vec![1]).unwrap();
+    let mut worker = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    worker
+        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 100)])
+        .unwrap();
+
+    // 400 bytes leave the context's 300 within the limit of 700; 450 would leave it 250.
+    worker
+        .reserve(GPU, 1000, Some(700), vec![(Item::Process, 400)])
+        .unwrap();
+    assert_eq!(
+        server_error(worker.reserve(GPU, 1000, Some(700), vec![(Item::Process, 450)])),
+        ErrorKind::Quota
+    );
+    let quota = quota_of(&mut head);
+    assert_eq!((quota.limit, quota.usage()), (Some(700), 400));
+    assert_eq!(quota.transfer_context, CONTEXT);
+
+    // A smaller limit leaves the context less than its room beside the 380 bytes the process
+    // falls to: the fall is admitted within the limit, and a rise from it is refused.
+    worker
+        .reserve(GPU, 1000, Some(600), vec![(Item::Process, 380)])
+        .unwrap();
+    assert_eq!(
+        server_error(worker.reserve(GPU, 1000, Some(600), vec![(Item::Process, 390)])),
+        ErrorKind::Quota
+    );
+    let quota = quota_of(&mut head);
+    assert_eq!((quota.limit, quota.usage()), (Some(600), 380));
 }

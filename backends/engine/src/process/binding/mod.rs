@@ -1222,6 +1222,7 @@ impl WeightBinding {
                     gpu: device.uuid()?.0,
                     measured,
                     charged: reservation.process,
+                    standing: reservation.growth,
                 })
             })
             .collect()
@@ -1276,15 +1277,19 @@ impl WeightBinding {
         Ok(())
     }
 
-    /// Sets this process's `Item::Process` on each device of its ranks to what it measures now
+    /// Lowers this process's `Item::Process` on each device of its ranks to what it measures now
     /// with the growth part of its ranks' standing update rooms there, which the next update
-    /// takes: at a quiescent batch boundary after a generation's commit, rollback or discard,
-    /// once the superseded generation's releases are flushed (`generation::reclaim_local`, which
-    /// every process of the epoch runs on its own ranks). The reservation falls by what those
-    /// releases freed, and the KV cache grows into the quota it gives back once the update
-    /// ended. A process that measures more than it reserved (storage it allocated after the
-    /// generation's preparation charged it) asks the quota for that, which refuses it past the
-    /// limit.
+    /// takes, where that figure is below what it charges: at a quiescent batch boundary after a
+    /// generation's commit, rollback or discard, once the superseded generation's releases are
+    /// flushed (`generation::reclaim_local`, which every process of the epoch runs on its own
+    /// ranks). The reservation falls by what those releases freed, and the KV cache grows into
+    /// the quota it gives back once the update ended.
+    ///
+    /// A device whose figure passes what the process charges (storage the process allocated
+    /// after the generation's preparation charged it) is not raised here: the quota's room for
+    /// the raise is made by the KV cache's tail once the boundary ended, and only then is the
+    /// reservation raised (`crate::process::operations::settle_raises`), so the raise never
+    /// takes the room the quota keeps for the Transfer Server's context.
     ///
     /// # Errors
     ///
@@ -1293,6 +1298,9 @@ impl WeightBinding {
         let processes: BTreeMap<[u8; 16], u64> = self
             .measure_reserved()?
             .into_iter()
+            .filter(|(_, reservation, measured)| {
+                measured.saturating_add(reservation.growth) < reservation.process
+            })
             .map(|(device, reservation, measured)| {
                 Ok((
                     device.uuid()?.0,

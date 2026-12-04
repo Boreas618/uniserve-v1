@@ -317,6 +317,59 @@ pub(crate) fn charge_process(binding: &WeightBinding, grown: &[ProcessUse]) -> R
     })
 }
 
+/// Raises each process's `Item::Process` to what it settles at once a generation update ended
+/// (its commit, rollback or discard released the superseded storages at a batch boundary):
+/// what the process measures with the growth part of its standing update room
+/// ([`ProcessUse::settled`]), on every GPU where that passes what the reservation charges, this
+/// process's and every peer's. The boundary lowered every reservation that falls
+/// (`WeightBinding::settle_process`); a rise is storage the process keeps past the update, which
+/// the GPU's quota holds from the KV cache: its tail segments are given back first, as a
+/// `ResizeCache { MakeRoom }` gives them ([`make_room`], the blocks the yield evicts demoted to
+/// the host tier), until each GPU's quota has room for the rise beside the Transfer Server's
+/// headroom, and only then is the reservation raised. Runs on the operations thread, after the
+/// boundary and before the update's grow, which grows the cache into what remains.
+///
+/// # Errors
+///
+/// As [`make_room`], when the cache cannot give the room back, or the quota's refusal of the
+/// raise; the reservations stand as the boundary left them.
+pub(crate) fn settle_raises(
+    schedulers: &[Sender<Message>],
+    head: &Mutex<StorageClient>,
+    binding: &WeightBinding,
+    wait: Duration,
+) -> Result<()> {
+    let raised: Vec<ProcessUse> = binding
+        .process_use()?
+        .into_iter()
+        .filter(|process| process.settle_raise() > 0)
+        .collect();
+    if raised.is_empty() {
+        return Ok(());
+    }
+    tracing::info!(
+        ?raised,
+        "the processes keep storage past the update's end: the KV cache gives their GPUs' quotas \
+         the room before their reservations rise"
+    );
+
+    // The room each GPU's quota must have beside what it reserves: the rise, not yet reserved.
+    let rises: BTreeMap<[u8; 16], u64> = raised
+        .iter()
+        .map(|process| (process.gpu, process.settle_raise()))
+        .collect();
+    make_room(schedulers, head, binding, (0, &rises), true, wait)
+        .context("making room in the GPUs' quotas for the processes' storage past the update")?;
+
+    let settled: BTreeMap<[u8; 16], u64> = raised
+        .iter()
+        .map(|process| (process.gpu, process.settled()))
+        .collect();
+    binding
+        .charge_process(&settled)
+        .context("raising the processes' reservations to what they hold past the update")
+}
+
 /// Lowers every rank's share of its GPU to `fractions`'s, by the rank's number
 /// (`ResizeCache { Fraction }`, `mem_fraction_static` lowered): each GPU's cache gives back its
 /// tail segments, the blocks the shrink evicts demoted to the host tier first, until the GPU's

@@ -978,6 +978,31 @@ fn format_video(
     )))
 }
 
+/// Raises the processes' reservations to what they hold past the end of the update of
+/// `generation`, the room made by the KV cache first ([`operations::settle_raises`]), on the
+/// operations thread once the update's boundary ended. A process of no session head of its own
+/// (a peer's) is raised by its scheduler node's. A raise that fails leaves the reservations as
+/// the boundary set them, which the next generation's preparation charges again
+/// ([`operations::charge_process`]); the update itself has ended and stands.
+fn settle_raises(
+    schedulers: &[Sender<crate::scheduler::Message>],
+    head: Option<&std::sync::Mutex<crate::memory::client::StorageClient>>,
+    binding: &binding::WeightBinding,
+    wait: Duration,
+    generation: u64,
+) {
+    let Some(head) = head else {
+        return;
+    };
+    if let Err(error) = operations::settle_raises(schedulers, head, binding, wait) {
+        tracing::warn!(
+            generation,
+            error = format!("{error:#}"),
+            "the processes' reservations did not rise to what they hold past the update"
+        );
+    }
+}
+
 /// Refuses a launch that states no epoch or host, or a world whose inherited sockets disagree
 /// with the role it states, by name rather than at the claim or the first collective.
 fn check(launch: &EngineArgs) -> Result<()> {
@@ -3794,6 +3819,8 @@ impl MainProcess {
         let schedulers = engine.inboxes();
         let workers = engine.workers.clone();
         let binding = Arc::clone(&engine.binding);
+        let head = engine.head.clone();
+        let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
             if let Err(error) = generation::discard(&workers, &binding, generation) {
                 tracing::warn!(generation, %error, "a discarded generation was not released");
@@ -3801,6 +3828,7 @@ impl MainProcess {
             if let Err(error) = generation::reclaim_at_boundary(&schedulers, &workers, &binding) {
                 tracing::warn!(generation, %error, "boundary reclamation after discard failed");
             }
+            settle_raises(&schedulers, head.as_deref(), &binding, wait, generation);
             Completed::Noop
         }));
         self.grow_after_update();
@@ -3980,6 +4008,8 @@ impl MainProcess {
         // Generation numbers are the daemon's, so it is not the trial's number less one.
         let kept = self.kept.unwrap_or(self.generation);
         let updating = self.updating;
+        let head = engine.head.clone();
+        let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
             // The trial's buckets after its hottest group switch before the commit; a switch
             // that failed ends the trial in a rollback instead.
@@ -3996,6 +4026,9 @@ impl MainProcess {
                     ((generation, kept), kept_numerics),
                     limits.as_ref(),
                 );
+                if rolled.is_ok() {
+                    settle_raises(&schedulers, head.as_deref(), &binding, wait, generation);
+                }
                 return Completed::RolledBack {
                     update: updating,
                     kept,
@@ -4010,6 +4043,9 @@ impl MainProcess {
                 generation,
                 renumbered,
             );
+            if committed.is_ok() {
+                settle_raises(&schedulers, head.as_deref(), &binding, wait, generation);
+            }
             Completed::Committed {
                 generation,
                 result: committed,
@@ -4123,6 +4159,8 @@ impl MainProcess {
             switching.stop();
         }
         let updating = self.updating;
+        let head = engine.head.clone();
+        let wait = self.launch.engine_config.worker.compare_timeout;
         self.serial(Box::new(move || {
             let rolled = generation::rollback(
                 &schedulers,
@@ -4132,6 +4170,9 @@ impl MainProcess {
                 ((generation, kept), kept_numerics),
                 limits.as_ref(),
             );
+            if rolled.is_ok() {
+                settle_raises(&schedulers, head.as_deref(), &binding, wait, generation);
+            }
             if let Some(Err(error)) = switching.map(generation::Switching::finish) {
                 tracing::info!(generation, %error, "the trial's buckets stopped switching");
             }

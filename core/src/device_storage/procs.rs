@@ -4,10 +4,14 @@
 use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
+use crate::machine::Machine;
+
+#[cfg(verus_keep_ghost)]
 use super::actions::*;
 #[cfg(verus_keep_ghost)]
 use super::ledger::*;
 use super::ops::*;
+use super::queries::Quota;
 use super::retention::*;
 use super::spec::*;
 use super::types::*;
@@ -1009,6 +1013,77 @@ impl DeviceStorage {
             lemma_step_reserve_preserves(pre_s, post_s, proc_id, gpu, g_lim, g_items);
             lemma_effects_quiet(pre_s, post_s, appended(old(self).queued(), self.queued()));
         }
+    }
+
+    /// The deployment of `proc_id` and its quota on `gpu` as `Input::Reserve { proc_id, gpu,
+    /// limit, items }` would leave it, computed as [`Self::do_reserve`] weighs it against the
+    /// limit: the limit the reservation states with the others, and the usage once the
+    /// process's items are set and what a lost process of its scope and epoch left for them is
+    /// taken over. A backend weighs it against room the ledger does not count before it asks
+    /// for the reservation. `None` when the machine refuses the reservation before it weighs the
+    /// quota: repeated items, or a process that is unknown or no longer current. Changes
+    /// nothing.
+    pub fn reserve_quota(
+        &self,
+        proc_id: ProcId,
+        gpu: LocationId,
+        limit: Option<u64>,
+        items_in: &Vec<(ItemId, u64)>,
+    ) -> (res: Option<(DeploymentId, Quota)>)
+        requires
+            self.inv(),
+    {
+        proof {
+            self.lemma_inv();
+        }
+        if items_repeat(items_in) {
+            return None;
+        }
+        let items = clone_items(items_in);
+        if !self.is_connected(proc_id) || !self.is_current(proc_id) {
+            return None;
+        }
+        let p_idx = match self.find_proc(proc_id) {
+            Some(i) => i,
+            None => return None,
+        };
+        let d = self.procs[p_idx].1.identity.deployment;
+        let scope = self.procs[p_idx].1.identity.scope;
+        let ep = self.procs[p_idx].1.epoch;
+        let retainer: Retainer = (d, scope, ep);
+
+        // The same candidate state `do_reserve` weighs, built by the same functions.
+        let limits1 = Self::build_reserve_limits(&self.limits, d, gpu, ep, limit);
+        let new_res = Self::apply_slot_vec(&self.procs[p_idx].1.reservations, gpu, &items);
+        let procs1 = Self::clone_procs_with_res(&self.procs, p_idx, new_res);
+        let lost1 = Self::build_reserve_lost(&self.lost, retainer, gpu, &items);
+
+        let ghost cand_spec = DeviceStorageSpec {
+            limits: Self::spec_limits_map(limits1@),
+            procs: Self::spec_procs_map(procs1@),
+            lost: Self::spec_lost_map(lost1@),
+            ..self.spec_view()
+        };
+        proof {
+            let pre_s = self.spec_view();
+            assert(Self::spec_limits_map(self.limits@) =~= pre_s.limits);
+            assert(Self::spec_procs_map(self.procs@) =~= pre_s.procs);
+            assert(Self::spec_lost_map(self.lost@) =~= pre_s.lost);
+            assert(pre_s.deployments.contains_key(d)) by {
+                if !pre_s.deployments.contains_key(d) {
+                    assert(pre_s.dep_of(d).claim == 0);
+                }
+            };
+            assert(cand_spec.proc_inv());
+            assert(cand_spec.dep_and_quota_inv());
+        }
+
+        Some((d, Quota {
+            limit: Self::limit_in(&limits1, d, gpu),
+            storages: self.storage_bytes_of(d, gpu),
+            reservations: Self::worker_bytes_checked(&procs1, &lost1, Ghost(cand_spec), d, gpu),
+            transfer: Self::ts_bytes_checked(&self.ts_reservations, Ghost(self.spec_view()), gpu),
+        }))
     }
 
     pub(crate) fn do_ts_reserve(&mut self, gpu: LocationId, items_in: &Vec<(ItemId, u64)>)
