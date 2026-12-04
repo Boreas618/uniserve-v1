@@ -11,8 +11,9 @@
 //!                        completes group b of `ratio` tokens
 //!               s[n]  = Σ_h relu(q_idx[h] · key[n])          for the groups complete before
 //!                                                            the token is counted in
-//!               sel   = the tokens of the best `budget / ratio` groups, then the tokens of
-//!                       the token's own unfinished group
+//!               sel   = the tokens of the best `budget / ratio` groups (the lower group of
+//!                       equal scores) in ascending group order, then the tokens of the
+//!                       token's own unfinished group
 //! attention     o = Σ_{n ∈ sel} softmax(q · k_n · head_dim^-½) · v_n
 //! output        o_proj(o ⊙ sigmoid(gate))
 //! ```
@@ -22,8 +23,9 @@
 //! rotary coordinates in an overwritten context, from which a group whose first tokens an
 //! earlier step saw is pooled. The ring holds `capacity` rows at `position mod capacity`.
 //!
-//! A token's selection is `budget + ratio − 1` positions: the tokens of its groups in rank
-//! order, then its unfinished group's, with `−1` where it has fewer.
+//! A token's selection is `budget + ratio − 1` positions: the tokens of its kept groups in
+//! ascending group order, then its unfinished group's, then `−1` where it has fewer, the layout
+//! the fused layer's selectors write.
 //!
 //! Over a tensor split a rank holds its share of the query heads with their gates and of
 //! `o_proj`'s columns, whose partial products the group sums, and the key/value heads its query
@@ -580,6 +582,7 @@ impl Attention {
         let (mut values, mut best) = (Tensor::unbound(), Tensor::unbound());
         call::<TopK>(TopKArgs {
             scores: &scores,
+            lengths: &visible_groups,
             k: kept_groups,
             values: &mut values,
             ids: &mut best,
@@ -588,62 +591,53 @@ impl Attention {
         // The ids are below `i32::MAX`, so their U32 bits read as the I32 the columns below are.
         let best = best.view_as(DType::I32)?;
 
-        // The tokens of the selected groups, in rank order; a token that sees fewer groups than
-        // it may keep names none past them.
-        let rank = position
-            .arange(kept_groups, DType::I32)?
-            .reshape(&[1, kept_groups, 1])?;
-        let member_of = position
-            .arange(ratio, DType::I32)?
-            .reshape(&[1, 1, ratio])?;
+        // The selection, `[tokens, selection]`: the tokens of the kept groups in ascending group
+        // order, then the token's own unfinished group from its first token to the token, then
+        // none, as the fused layer's selectors lay it out. Column `c` below `ratio · kept` is
+        // member `c mod ratio` of the `c / ratio`-th kept group; the tail follows at once.
+        let span = self.selection;
+        let column = position.arange(span, DType::I32)?.reshape(&[1, span])?;
         let selected = visible
             .scalar(Minimum, kept_groups as f32)?
-            .reshape(&[tokens, 1, 1])?;
-        let named = rank
-            .binary(&selected, Lt)?
-            .broadcast_as(&[tokens, kept_groups, ratio])?;
-        let group_tokens = best
-            .reshape(&[tokens, kept_groups, 1])?
-            .binary(&ratio_i.reshape(&[1, 1, 1])?, Mul)?
-            .binary(&member_of, Add)?;
-        let nothing = none.reshape(&[tokens, 1, 1])?;
-        let group_tokens = named
-            .where_cond(
-                &group_tokens,
-                &nothing.broadcast_as(&[tokens, kept_groups, ratio])?,
-            )?
-            .reshape(&[tokens, kept_groups * ratio])?;
+            .reshape(&[tokens, 1])?;
+        let expanded = selected.binary(&ratio_i, Mul)?;
 
-        // The token's own unfinished group: the positions from its first token to the token's.
-        let tail = position
-            .arange(ratio - 1, DType::I32)?
-            .reshape(&[1, ratio - 1])?;
-        let tail_tokens = visible
+        // Each column's kept group, read from the row's `best` (a column past the kept groups
+        // reads the last one, which the masks below never take).
+        let rank = column
+            .binary(&ratio_i, Div)?
+            .scalar(Minimum, (kept_groups - 1) as f32)?;
+        let flat = token
+            .reshape(&[tokens, 1])?
+            .binary(&constant(kept_groups)?, Mul)?
+            .binary(&rank, Add)?
+            .reshape(&[tokens * span])?
+            .to_dtype(DType::U32)?;
+        let grouped = best
+            .reshape(&[tokens * kept_groups])?
+            .take(&flat, 0)?
+            .reshape(&[tokens, span])?
+            .binary(&ratio_i, Mul)?
+            .binary(&column.binary(&ratio_i, Remainder)?, Add)?;
+
+        // The unfinished group's tokens: `ratio · visible + (c − ratio · kept)` while that offset
+        // is below the group's `partial` tokens.
+        let offset = column.binary(&expanded, Sub)?;
+        let tail = visible
             .binary(&ratio_i, Mul)?
             .reshape(&[tokens, 1])?
-            .binary(&tail, Add)?;
-        let tail_tokens = tail
-            .binary(&partial.reshape(&[tokens, 1])?, Lt)?
-            .where_cond(
-                &tail_tokens,
-                &int(-1, position)?.broadcast_as(&[tokens, ratio - 1])?,
-            )?;
+            .binary(&offset, Add)?;
+        let in_tail = offset
+            .scalar(Ge, 0.0)?
+            .binary(&offset.binary(&partial.reshape(&[tokens, 1])?, Lt)?, Mul)?;
+        let none = int(-1, position)?.broadcast_as(&[tokens, span])?;
+        let tail = in_tail.where_cond(&tail, &none)?;
 
-        // A cache of fewer groups than a token may keep leaves the columns past them empty.
-        let unfilled = (self.block_topk - kept_groups) * ratio;
-        let empty;
-        let mut parts = vec![&group_tokens];
-        if unfilled > 0 {
-            empty = int(-1, position)?.broadcast_as(&[tokens, unfilled])?;
-            parts.push(&empty);
-        }
-        parts.push(&tail_tokens);
-
-        // The tokens side by side, as selections of the selection's width whatever their count:
-        // the attention addresses a token's selection from the tensor's first element.
-        concat(&parts, 1)?
+        column
+            .binary(&expanded, Lt)?
+            .where_cond(&grouped, &tail)?
             .contiguous()?
-            .reshape(&[tokens, self.selection])
+            .reshape(&[tokens, span])
     }
 }
 

@@ -142,14 +142,15 @@ pub(crate) const KV_WRITE_SCALED_CUDA: Source = Source::Cuda {
     module: "kv_write_scaled_build",
 };
 
-/// `index_scores`'s program: one program per block of a token's score row.
+/// `index_scores`'s program: one program per block of columns of a tile of tokens.
 const INDEX_SCORES: Source = Source::Triton {
     files: &[kernel_file!("index_scores.py", "attention/index_scores.py")],
     module: "index_scores",
     kernel: "_index_scores_kernel",
 };
 
-/// `indexed_attention`'s program: one program per (query head, token).
+/// `indexed_attention`'s program over a BF16, FP16 or FP32 cache: one program per (query head,
+/// token).
 const INDEXED_ATTENTION: Source = Source::Triton {
     files: &[kernel_file!(
         "indexed_attention.py",
@@ -157,6 +158,16 @@ const INDEXED_ATTENTION: Source = Source::Triton {
     )],
     module: "indexed_attention",
     kernel: "_indexed_attention_kernel",
+};
+
+/// `indexed_attention`'s program over an E4M3 cache: one program per (key/value head, token).
+const INDEXED_ATTENTION_SCALED: Source = Source::Triton {
+    files: &[kernel_file!(
+        "indexed_attention_scaled.py",
+        "attention/indexed_attention_scaled.py"
+    )],
+    module: "indexed_attention_scaled",
+    kernel: "_indexed_attention_scaled_kernel",
 };
 
 /// The element types trtllm-gen's library holds dense kernels for, a cache of the queries' own.
@@ -198,9 +209,23 @@ const STAGE_BLOCK: usize = 1024;
 /// The warps of the indexer's programs.
 const INDEXED_WARPS: i64 = 4;
 
-/// The elements of an indexer program's widest FP32 tile (a block of keys or of cached rows),
-/// which bounds its rows for a wide head so that the tile stays in registers.
+/// The product rows of one `index_scores` program: its tile's tokens times their padded heads.
+const INDEX_SCORE_ROWS: usize = 128;
+
+/// The index-key groups one `index_scores` program scores.
+const INDEX_SCORE_COLUMNS: usize = 64;
+
+/// The elements of the widest FP32 tile of `indexed_attention`'s program over a BF16, FP16 or
+/// FP32 cache (a block of cached rows), which bounds its rows for a wide head so that the tile
+/// stays in registers.
 const INDEXED_TILE_ELEMENTS: usize = 8192;
+
+/// The selection entries one tile of `indexed_attention`'s online softmax over an E4M3 cache
+/// takes, its warps and the tiles its loads run ahead: vLLM's sparse GQA kernel's configuration
+/// for prompt batches (`_select_config` with `use_prefill_config`, `num_stages = 2`).
+const INDEXED_TILE: usize = 32;
+const INDEXED_ATTENTION_WARPS: i64 = 1;
+const INDEXED_STAGES: i64 = 2;
 
 /// The phase of a trtllm-gen call, as `paged_attention.h` numbers it (`hlse_phase`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2788,8 +2813,11 @@ impl Kernel<GatedScatter> for BuiltinGatedScatter {
 }
 
 /// The scores of the index keys each token may select among: `[tokens, max_pages · groups]`
-/// FP32, entry `g` of a row the score of its request's group `g`, `Σ_h relu(q[t, h] · key[g])`
-/// in FP32, and `−inf` from the token's visible count on.
+/// FP32, entry `g` of a row the score of its request's group `g`, `Σ_h relu(q[t, h] · key[g])`,
+/// and `−inf` from the token's visible count on. The products are MMAs of the queries' and keys'
+/// type accumulated in FP32 (FP32 operands multiply in FP32), as vLLM's prompt logits kernel for
+/// this indexer computes them; a tile of consecutive tokens of one request shares each load of
+/// its keys.
 ///
 /// Group `g` of a request is row `g mod groups` of block `tables[entry[t], g / groups]` of the
 /// layer's [`INDEX_KEYS`], `[blocks, groups, width]`: a view of the device arena whose blocks lie
@@ -2826,8 +2854,15 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
 
         let columns = max_pages * groups;
         let mut out = Tensor::temporary(&[tokens, columns], DType::F32);
+        if tokens == 0 {
+            *a.out = out;
+            return Ok(());
+        }
         let width_pad = padded(width);
-        let block = indexed_rows(width_pad, 64);
+        // A program's tokens: their heads fill the rows of one product's tile.
+        let heads_pad = heads.next_power_of_two();
+        let tile = (INDEX_SCORE_ROWS / heads_pad).max(1);
+        let ieee = a.query.dtype() == DType::F32 || keys.blocks.dtype() == DType::F32;
         let module = compute::module(
             INDEX_SCORES,
             &[
@@ -2837,20 +2872,27 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
                 ("rows", I32_PTR_UNALIGNED),
                 ("visible", I32_PTR_UNALIGNED),
                 ("out", F32_PTR_UNALIGNED),
+                ("tokens", I32_ARG),
                 ("max_pages", I32_ARG),
                 ("page_stride", I64_ARG),
                 ("HEADS", Value::from(heads)),
-                ("HEADS_PAD", Value::from(padded(heads))),
+                ("HEADS_PAD", Value::from(heads_pad)),
                 ("WIDTH", Value::from(width)),
                 ("WIDTH_PAD", Value::from(width_pad)),
                 ("GROUPS", Value::from(groups)),
-                ("BLOCK", Value::from(block)),
+                ("TOKENS", Value::from(tile)),
+                ("BLOCK", Value::from(INDEX_SCORE_COLUMNS)),
+                ("IEEE", Value::Bool(ieee)),
                 ("num_warps", Value::Integer(INDEXED_WARPS)),
             ],
         )?;
         compute::launch(
             &module,
-            Grid::new([columns.div_ceil(block), tokens, 1]),
+            Grid::new([
+                columns.div_ceil(INDEX_SCORE_COLUMNS),
+                tokens.div_ceil(tile),
+                1,
+            ]),
             &mut [
                 Arg::Read(a.query),
                 Arg::Read(&keys.blocks),
@@ -2858,6 +2900,7 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
                 Arg::Read(a.entry),
                 Arg::Read(a.visible),
                 Arg::Write(&mut out),
+                Arg::from(tokens),
                 Arg::from(max_pages),
                 Arg::from(stride),
             ],
@@ -2872,10 +2915,24 @@ impl Kernel<IndexScores> for BuiltinIndexScores {
 ///
 /// Position `n` of a token's request is row `n mod page` of block `tables[entry[t], n / page]`;
 /// a negative entry of the selection names none, and a token that names none receives zeros.
-/// The scores (times `scale`), the softmax and the sum are FP32; each probability is rounded
-/// into the cache's element type before it multiplies its value, and the output rounds once. An
-/// E4M3 cache reads each row as its codes times its block's scale (the lent `scales`, as the
-/// write keeps them), its probabilities FP32.
+///
+/// Over a BF16, FP16 or FP32 cache ([`INDEXED_ATTENTION`]) one program takes one query head of a
+/// token: the scores (times `scale`), the softmax and the sum are FP32; each normalized
+/// probability is rounded into the cache's element type before it multiplies its value, so the
+/// program visits the selection twice, once for the maximum and normaliser and once for the sum;
+/// the output rounds once.
+///
+/// Over an E4M3 cache ([`INDEXED_ATTENTION_SCALED`]), which reads each row as its codes times its
+/// block's scale (the lent `scales`, as the write keeps them), one program takes a token's query
+/// heads of one key/value head, which read the same rows, and visits the selection in its order
+/// in tiles of [`INDEXED_TILE`] entries with an online softmax: the scores are MMAs of the
+/// queries' type (the codes converted exactly into it; FP32 queries multiply in FP32) accumulated
+/// in FP32, times `scale` and the key scale; the running maximum and normaliser are FP32; each
+/// tile's FP32 probabilities, times their blocks' value scales, multiply the codes in FP32; the
+/// output rounds once. The scores' operand and accumulation types are those of vLLM's sparse GQA
+/// kernel for Qwen's sparse attention; its weighted sum rounds the probabilities to FP16, which
+/// this one does not. No probability is rounded here: an E4M3 cache's values are its codes times
+/// a scale, a type no probability is rounded into.
 struct BuiltinIndexedAttention;
 
 impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
@@ -2915,19 +2972,13 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 values.blocks.strides()
             )));
         }
-        // An E4M3 cache's block scales; a dense cache reads none, and its launch states null
-        // pointers for them, which its program never reads.
+        // An E4M3 cache's block scales: such a cache is attended by its own program, a dense
+        // cache by the program that rounds the probabilities into its type.
         let scaled = scale_of(NAME, "keys", &keys)?.is_some();
         if scale_of(NAME, "values", &values)?.is_some() != scaled {
             return Err(Error::new(format!(
                 "{NAME}: keys and values of one cache, scaled alike"
             )));
-        }
-        fn scale_pointer(scales: &Tensor, scaled: bool) -> Arg<'_> {
-            match scaled {
-                true => Arg::Read(scales),
-                false => Arg::from(0),
-            }
         }
         let max_pages = indexed_table(NAME, &keys, a.entry, tokens)?;
         let [selected, columns] = a.selection.shape()[..] else {
@@ -2947,8 +2998,55 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
         let dtype = a.query.dtype();
         let mut out = Tensor::temporary(&[tokens, heads, head_dim], dtype);
         let dim_pad = padded(head_dim);
+        if !scaled {
+            let module = compute::module(
+                INDEXED_ATTENTION,
+                &[
+                    ("query", ptr_unaligned(dtype)),
+                    ("key", ptr_unaligned(cache)),
+                    ("value", ptr_unaligned(cache)),
+                    ("page_table", I32_PTR_UNALIGNED),
+                    ("rows", I32_PTR_UNALIGNED),
+                    ("selection", I32_PTR_UNALIGNED),
+                    ("out", ptr_unaligned(dtype)),
+                    ("max_pages", I32_ARG),
+                    ("columns", I32_ARG),
+                    ("page_stride", I64_ARG),
+                    ("scale", F32_ARG),
+                    ("HEADS", Value::from(heads)),
+                    ("KV_HEADS", Value::from(kv_heads)),
+                    ("HEAD_DIM", Value::from(head_dim)),
+                    ("DIM_PAD", Value::from(dim_pad)),
+                    ("PAGE", Value::from(page)),
+                    ("BLOCK_N", Value::from(indexed_rows(dim_pad, 64))),
+                    ("num_warps", Value::Integer(INDEXED_WARPS)),
+                ],
+            )?;
+            compute::launch(
+                &module,
+                Grid::new([heads, tokens, 1]),
+                &mut [
+                    Arg::Read(a.query),
+                    Arg::Read(&keys.blocks),
+                    Arg::Read(&values.blocks),
+                    Arg::Read(&keys.tables),
+                    Arg::Read(a.entry),
+                    Arg::Read(a.selection),
+                    Arg::Write(&mut out),
+                    Arg::from(max_pages),
+                    Arg::from(columns),
+                    Arg::from(stride),
+                    Arg::from(a.scale),
+                ],
+            )?;
+            *a.out = out;
+            return Ok(());
+        }
+
+        // A key/value head's query heads, padded to a power of two of at least eight rows.
+        let group_pad = (heads / kv_heads).next_power_of_two().max(8);
         let module = compute::module(
-            INDEXED_ATTENTION,
+            INDEXED_ATTENTION_SCALED,
             &[
                 ("query", ptr_unaligned(dtype)),
                 ("key", ptr_unaligned(cache)),
@@ -2967,21 +3065,22 @@ impl Kernel<IndexedAttention> for BuiltinIndexedAttention {
                 ("KV_HEADS", Value::from(kv_heads)),
                 ("HEAD_DIM", Value::from(head_dim)),
                 ("DIM_PAD", Value::from(dim_pad)),
+                ("BLOCK_M", Value::from(group_pad)),
                 ("PAGE", Value::from(page)),
-                ("BLOCK_N", Value::from(indexed_rows(dim_pad, 64))),
-                ("SCALED", Value::Bool(scaled)),
-                ("num_warps", Value::Integer(INDEXED_WARPS)),
+                ("BLOCK_N", Value::from(INDEXED_TILE)),
+                ("STAGES", Value::Integer(INDEXED_STAGES)),
+                ("num_warps", Value::Integer(INDEXED_ATTENTION_WARPS)),
             ],
         )?;
         compute::launch(
             &module,
-            Grid::new([heads, tokens, 1]),
+            Grid::new([kv_heads, tokens, 1]),
             &mut [
                 Arg::Read(a.query),
                 Arg::Read(&keys.blocks),
                 Arg::Read(&values.blocks),
-                scale_pointer(&keys.scales, scaled),
-                scale_pointer(&values.scales, scaled),
+                Arg::Read(&keys.scales),
+                Arg::Read(&values.scales),
                 Arg::Read(&keys.tables),
                 Arg::Read(a.entry),
                 Arg::Read(a.selection),
