@@ -540,7 +540,7 @@ mod tests {
                 })),
             },
             crate::process::Report {
-                kind: Some(Kind::Committed(crate::process::Committed {})),
+                kind: Some(Kind::Committed(crate::process::Committed::default())),
             },
             crate::process::Report {
                 kind: Some(Kind::RolledBack(crate::process::RolledBack::default())),

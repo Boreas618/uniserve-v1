@@ -947,7 +947,14 @@ message Warming {
   string step = 2;
 }
 
-message Committed {}
+// The commit's job ended: the generation the trial kept is released on every
+// worker of the engine, and the engine takes the next update's prepare.
+message Committed {
+  // The number of the update whose commit it ends (`proto::UPDATE_TAGS`). 0 on
+  // a connection of an earlier version, whose engine reports it at the same
+  // point: it is taken as the commit's in flight.
+  uint64 update = 1;
+}
 
 message RolledBack {
   string reason = 1;

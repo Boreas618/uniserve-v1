@@ -31,24 +31,35 @@
 //! | From | Message | To | Report |
 //! | --- | --- | --- | --- |
 //! | `Steady`, serving | `Prepare` | `Preparing(n)`, `n` one past the generation that executes | — |
+//! | `Committing(n)` | `Prepare` | unchanged; the prepare waits for the commit's end and is taken then | — |
 //! | any other | `Prepare` | unchanged | `PrepareFailed` |
 //! | `Preparing(n)` | the preparation ended | `Prepared(n)` | `Prepared` |
 //! | `Preparing(n)` | the preparation failed | `Steady` | `PrepareFailed` |
 //! | `Prepared(n)`, serving | `Switch(n)` | `Trial(n)`; the switch is queued at a batch boundary | `Switched` once it ran |
 //! | any other | `Switch` | unchanged | `PrepareFailed` |
 //! | `Trial(n)` | the switch failed | `Steady`, the previous generation executing | `RolledBack` |
-//! | `Trial(n)` | `Commit` | `Steady` | `Committed` |
+//! | `Trial(n)` | `Commit` | `Committing(n)`; the commit is queued on the operations thread | — |
+//! | `Committing(n)` | the commit ended | `Steady` | `Committed` |
+//! | `Committing(n)` | `Commit` | unchanged | — : the commit in flight responds |
 //! | `Steady` | `Commit` | `Steady` | `Committed` again |
 //! | `Preparing(n)`, `Prepared(n)` | `Commit` | unchanged | `RolledBack`: nothing is on trial |
 //! | `Trial(n)`, not draining | `Rollback`, or a failure that is not process-fatal | `Steady`, on the kept generation | `RolledBack` |
 //! | `Trial(n)`, draining | `Rollback` | unchanged | `Fault` |
 //! | `Trial(n)`, draining | a failure that is not process-fatal | unchanged | the failure's own |
 //! | `Preparing(n)`, `Prepared(n)` | `Rollback`, `Drain` | `Steady`, the update discarded | `RolledBack` |
-//! | `Steady` | `Rollback` | `Steady` | `RolledBack` again |
+//! | `Steady`, `Committing(n)` | `Rollback` | unchanged | `RolledBack` again |
 //!
 //! A switch moves the update to `Trial` when it is accepted rather than when it ran: it runs on
 //! the operations thread, which serializes every job that pauses the schedulers, so a commit or a
 //! rollback accepted after it runs after it.
+//!
+//! A commit is `Committing` until its job on the operations thread ended: the job waits for the
+//! trial's last buckets to switch, then releases the generation the trial kept on every worker
+//! (its model, its graphs, its regions), and only its end makes the committed generation the
+//! sandbox's baseline and the source of the next generation's kernels. A generation prepared
+//! before that end would find the kept generation's model still held on every runner, so the
+//! next update's `Prepare` waits for the commit's end and is taken then, whatever that end is
+//! (`waits_for_commit`, `commit_ended`).
 //!
 //! A scheduler's `Resume` ends its drain as well as its pause, so no job that pauses the
 //! schedulers starts while the engine drains ([`Lifecycle::boundary_refusal`]): the drain itself
@@ -92,6 +103,9 @@ pub(crate) enum Update {
     Prepared(u64),
     /// The generation executes, or its switch is queued, and the previous one is kept.
     Trial(u64),
+    /// The generation executes and is committed; the commit's job, which releases the generation
+    /// the trial kept, still runs on the operations thread.
+    Committing(u64),
 }
 
 impl Lifecycle {
@@ -270,6 +284,17 @@ pub(crate) fn prepare(
     Ok(generation)
 }
 
+/// The generation whose commit a `Prepare` arriving now waits for: the update is `Committing`,
+/// and its commit still releases the generation the trial kept, which a preparation would find
+/// held. The caller keeps the prepare and takes it once the commit ended ([`commit_ended`]).
+/// `None` when a prepare is taken at once.
+pub(crate) fn waits_for_commit(update: Update) -> Option<u64> {
+    match update {
+        Update::Committing(generation) => Some(generation),
+        Update::Steady | Update::Preparing(_) | Update::Prepared(_) | Update::Trial(_) => None,
+    }
+}
+
 /// What a `Prepare` of a newer update does with what an ended update left on the engine.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stale {
@@ -299,7 +324,8 @@ pub(crate) fn superseded(update: &mut Update, in_flight: u64, next: u64) -> Opti
             Some(Stale::Discard(generation))
         }
         Update::Trial(_) => Some(Stale::Commit),
-        Update::Steady => None,
+        // A commit in flight is the ended update's own; the prepare waits for it.
+        Update::Steady | Update::Committing(_) => None,
     }
 }
 
@@ -349,7 +375,7 @@ pub(crate) fn switch(
             "a switch to generation {generation}, while generation {preparing} is still being \
              prepared"
         ),
-        Update::Steady | Update::Trial(_) => format!(
+        Update::Steady | Update::Trial(_) | Update::Committing(_) => format!(
             "a switch to generation {generation}, which this engine prepared nothing for: the \
              preparation failed or never arrived"
         ),
@@ -367,22 +393,35 @@ pub(crate) fn switch_failed(update: &mut Update, generation: u64) -> bool {
     true
 }
 
-/// `Commit`: the generation on trial, which is committed; otherwise the report that responds at
-/// once: `Committed` again when nothing is on trial and nothing is in flight, and a `RolledBack`
-/// stating that nothing is on trial while a generation is prepared or being prepared, which waits
-/// on for its switch.
-pub(crate) fn commit(update: &mut Update, executing: u64) -> Result<u64, Report> {
+/// `Commit`: the generation on trial, which is committing until its job ended ([`commit_ended`]);
+/// `None` while that generation's commit is in flight already, whose end responds. Otherwise the
+/// report that responds at once: `Committed` again when nothing is on trial and nothing is in
+/// flight, and a `RolledBack` stating that nothing is on trial while a generation is prepared or
+/// being prepared, which waits on for its switch.
+pub(crate) fn commit(update: &mut Update, executing: u64) -> Result<Option<u64>, Report> {
     match *update {
         Update::Trial(generation) => {
-            *update = Update::Steady;
-            Ok(generation)
+            *update = Update::Committing(generation);
+            Ok(Some(generation))
         }
+        Update::Committing(_) => Ok(None),
         Update::Steady => Err(committed()),
         Update::Preparing(generation) | Update::Prepared(generation) => Err(rolled_back(format!(
             "the commit names generation {generation}, which is not on trial: generation \
              {executing} executes"
         ))),
     }
+}
+
+/// The commit in flight ended, committed or turned into a rollback by a switch that failed before
+/// it: the engine is steady again, and a prepare that waited for it is taken now. The generation
+/// that was committing; `None` when no commit was in flight.
+pub(crate) fn commit_ended(update: &mut Update) -> Option<u64> {
+    let Update::Committing(generation) = *update else {
+        return None;
+    };
+    *update = Update::Steady;
+    Some(generation)
 }
 
 /// `Rollback` of an engine in `lifecycle`: the generation left, and whether it executed (a switch
@@ -407,7 +446,8 @@ pub(crate) fn rollback(
             (generation, true)
         }
         Update::Preparing(generation) | Update::Prepared(generation) => (generation, false),
-        Update::Steady => return Err(rolled_back(reason.to_owned())),
+        // A committed generation is not rolled back: what the command asks for holds already.
+        Update::Steady | Update::Committing(_) => return Err(rolled_back(reason.to_owned())),
     };
     *update = Update::Steady;
     Ok(left)
@@ -435,7 +475,7 @@ pub(crate) fn discarded_by_drain(update: &mut Update) -> Option<u64> {
             *update = Update::Steady;
             Some(generation)
         }
-        Update::Steady | Update::Trial(_) => None,
+        Update::Steady | Update::Trial(_) | Update::Committing(_) => None,
     }
 }
 
@@ -500,13 +540,16 @@ pub(crate) fn prepare_failed(reason: String) -> Report {
 }
 
 /// `report` naming update `update` when it is a report a generation command causes (`Prepared`,
-/// `PrepareFailed`, `Switched`, `RolledBack`) and names none yet (`proto::UPDATE_TAGS`); any
-/// other report as it is.
+/// `PrepareFailed`, `Switched`, `Committed`, `RolledBack`) and names none yet
+/// (`proto::UPDATE_TAGS`); any other report as it is.
 pub(crate) fn tagged(mut report: Report, update: u64) -> Report {
     match report.kind.as_mut() {
         Some(report::Kind::Prepared(prepared)) if prepared.update == 0 => prepared.update = update,
         Some(report::Kind::PrepareFailed(failed)) if failed.update == 0 => failed.update = update,
         Some(report::Kind::Switched(switched)) if switched.update == 0 => switched.update = update,
+        Some(report::Kind::Committed(committed)) if committed.update == 0 => {
+            committed.update = update;
+        }
         Some(report::Kind::RolledBack(rolled)) if rolled.update == 0 => rolled.update = update,
         _ => {}
     }
@@ -515,7 +558,7 @@ pub(crate) fn tagged(mut report: Report, update: u64) -> Report {
 
 /// `Committed`.
 pub(crate) fn committed() -> Report {
-    report(report::Kind::Committed(proto::process::Committed {}))
+    report(report::Kind::Committed(proto::process::Committed::default()))
 }
 
 /// `RolledBack` for `reason`.
@@ -747,8 +790,45 @@ mod tests {
         assert_eq!(switch(Lifecycle::Serving, &mut update, 2), Ok(()));
         assert_eq!(update, Update::Trial(2));
 
-        assert_eq!(commit(&mut update, 2), Ok(2));
+        assert_eq!(commit(&mut update, 2), Ok(Some(2)));
+        assert_eq!(update, Update::Committing(2));
+        assert_eq!(commit_ended(&mut update), Some(2));
         assert_eq!(update, Update::Steady);
+    }
+
+    /// The next update's prepare that arrives while the commit's job still releases the kept
+    /// generation waits for that job: it neither prepares beside the kept generation nor is
+    /// refused, and once the commit ended it prepares the generation after the committed one.
+    #[test]
+    fn a_prepare_during_a_commit_waits_for_the_commit_to_end() {
+        let mut update = on_trial();
+        assert_eq!(commit(&mut update, 2), Ok(Some(2)));
+
+        // The prepare of update 2 neither supersedes the commit of update 1 nor begins.
+        assert_eq!(superseded(&mut update, 1, 2), None);
+        assert_eq!(waits_for_commit(update), Some(2));
+        assert_eq!(update, Update::Committing(2));
+
+        // The commit in flight answers a repeated commit, and nothing else changes it: no switch
+        // finds a prepared generation, no rollback or fault returns to the released one, and a
+        // drain keeps it.
+        assert_eq!(commit(&mut update, 2), Ok(None));
+        assert!(switch(Lifecycle::Serving, &mut update, 3).is_err());
+        let report = rollback(Lifecycle::Serving, &mut update, "late").expect_err("rolled back");
+        assert!(matches!(kind(&report), report::Kind::RolledBack(_)));
+        assert_eq!(fault_on_trial(Lifecycle::Serving, &mut update), None);
+        assert_eq!(discarded_by_drain(&mut update), None);
+        assert_eq!(update, Update::Committing(2));
+
+        // The commit's end takes the waiting prepare.
+        assert_eq!(commit_ended(&mut update), Some(2));
+        assert_eq!(waits_for_commit(update), None);
+        assert_eq!(prepare(Lifecycle::Serving, &mut update, 2, 3), Ok(3));
+        assert_eq!(update, Update::Preparing(3));
+
+        // Only a commit in flight ends.
+        assert_eq!(commit_ended(&mut update), None);
+        assert_eq!(update, Update::Preparing(3));
     }
 
     #[test]
@@ -806,14 +886,16 @@ mod tests {
     }
 
     /// An engine on trial whose commit did not reach it takes the next update's prepare: the
-    /// trial is committed first, and the next generation prepares past it.
+    /// trial is committed first, and the next generation prepares past it once that commit ended.
     #[test]
     fn a_newer_update_commits_a_trial_its_commit_did_not_reach() {
         let mut update = Update::Trial(2);
         assert_eq!(superseded(&mut update, 1, 2), Some(Stale::Commit));
         assert_eq!(update, Update::Trial(2));
-        assert_eq!(commit(&mut update, 2), Ok(2));
-        assert_eq!(update, Update::Steady);
+        assert_eq!(commit(&mut update, 2), Ok(Some(2)));
+        // The newer prepare waits for that commit's end.
+        assert_eq!(waits_for_commit(update), Some(2));
+        assert_eq!(commit_ended(&mut update), Some(2));
         assert_eq!(prepare(Lifecycle::Serving, &mut update, 2, 0), Ok(3));
         assert_eq!(update, Update::Preparing(3));
     }

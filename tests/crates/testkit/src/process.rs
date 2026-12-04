@@ -39,8 +39,8 @@ pub struct Engine {
     received: Vec<command::Kind>,
     /// Why its next `Prepare` fails, when armed.
     prepare_refusal: Option<String>,
-    /// The acknowledgements of `Promote` and `Drain` it took effect for and
-    /// has not sent yet, while it withholds them.
+    /// The acknowledgements of `Promote`, `Drain` and `Commit` it took effect
+    /// for and has not sent yet, while it withholds them.
     withheld: Option<Vec<Report>>,
     /// What its `Parked` states of the regions its start opened (`Parked.shares_regions`).
     shares_regions: Option<bool>,
@@ -143,9 +143,9 @@ impl Engine {
         self.opens = opens;
     }
 
-    /// The engine's acknowledgements of `Promote` and `Drain` wait until
-    /// [`Engine::release`]: the commands take effect, and the reports are
-    /// late.
+    /// The engine's acknowledgements of `Promote`, `Drain` and `Commit` wait
+    /// until [`Engine::release`]: the commands take effect, and the reports
+    /// are late (a commit whose release of the kept generation is slow).
     pub fn withhold(&mut self) {
         self.withheld.get_or_insert_with(Vec::new);
     }
@@ -239,9 +239,11 @@ impl Engine {
                     update: switch.update,
                 }))]
             }
-            command::Kind::Commit(_) => {
+            command::Kind::Commit(commit) => {
                 self.kept = None;
-                vec![report(report::Kind::Committed(process::Committed {}))]
+                self.acknowledge(report(report::Kind::Committed(process::Committed {
+                    update: commit.update,
+                })))
             }
             command::Kind::Rollback(rollback) => {
                 self.update = rollback.update;

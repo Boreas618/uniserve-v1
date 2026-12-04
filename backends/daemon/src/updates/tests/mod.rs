@@ -495,6 +495,74 @@ fn a_generation_update_serves_on_trial_and_a_commit_keeps_it() {
     assert_eq!(deployment.status()["phase"], "committed");
 }
 
+/// A generation update converges only once every engine its commit reached released the
+/// generation its trial kept and reported `Committed`: until then it stays in flight in its
+/// committed phase, unsettled, and a change waits for it; then it leaves the flight, and the next
+/// update's prepare reaches the engines.
+#[test]
+fn a_generation_update_converges_once_every_engine_released_what_it_kept() {
+    use futures::FutureExt as _;
+
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.generation(1, 2, LONG);
+    deployment.apply(update);
+    assert_eq!(deployment.entered(), ["preparing", "switching", "trial"]);
+
+    // The second engine's release of the kept generation is slow: its `Committed` is late.
+    deployment.engines.engine(SECOND).withhold();
+    deployment.updater.commit().expect("an update is on trial");
+    deployment.run();
+    assert_eq!(deployment.entered(), ["committed"]);
+    assert_eq!(
+        names(&deployment.engines.received(SECOND)),
+        ["prepare", "switch", "commit"]
+    );
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Committed)));
+    let mut settled = Box::pin(deployment.updater.settled(1));
+    let mut waiting = Box::pin(deployment.updater.committed_ended());
+    assert!(
+        (&mut settled).now_or_never().is_none(),
+        "settled while an engine still releases what the update kept"
+    );
+    assert!(
+        (&mut waiting).now_or_never().is_none(),
+        "a change began while an engine still releases what the update kept"
+    );
+
+    for report in deployment.engines.engine(SECOND).release() {
+        deployment.engines.report(SECOND, report);
+    }
+    deployment.engines.run(&deployment.updater, BUILD);
+    assert_eq!(deployment.updater.in_flight(), None);
+    assert_eq!(settled.now_or_never(), Some(Some(Phase::Committed)));
+    assert!(matches!(waiting.now_or_never(), Some(Ok(()))));
+
+    // The next update prepares on both engines.
+    let next = deployment.generation(2, 1, LONG);
+    deployment.apply(next);
+    assert_eq!(
+        names(&deployment.engines.received(PREVIOUS)),
+        ["prepare", "switch", "commit", "prepare", "switch"]
+    );
+}
+
+/// An engine that exits before it reported its commit's end releases nothing more: the update
+/// leaves the flight without it.
+#[test]
+fn an_engine_that_exits_during_its_commit_is_awaited_no_more() {
+    let mut deployment = Deployment::new(Refusals::default());
+    let update = deployment.generation(1, 2, LONG);
+    deployment.apply(update);
+    deployment.engines.engine(SECOND).withhold();
+    deployment.updater.commit().expect("an update is on trial");
+    deployment.run();
+    assert_eq!(deployment.updater.in_flight(), Some((1, Phase::Committed)));
+
+    deployment.engines.exit(HOST, SECOND, "signal: 9 (SIGKILL)");
+    deployment.run();
+    assert_eq!(deployment.updater.in_flight(), None);
+}
+
 /// An update's end stays known however many updates end after it: a rolled-back update is
 /// still read as rolled back once seventeen later updates ended, so neither a revision's converge
 /// nor a follower decides from an end that is gone.
