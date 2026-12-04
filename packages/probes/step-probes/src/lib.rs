@@ -6,29 +6,15 @@
 //!
 //! | Probe | Function | Metric | Type | Observation |
 //! | --- | --- | --- | --- | --- |
-//! | `queue_length` | `Schedule::pick` | `num_requests_running`, `num_requests_waiting` | gauge | The queue the step's schedule read |
 //! | `steps` | `Runner::run` | `iteration_tokens_total` | histogram | The tokens of each batch a step ran |
 //!
-//! A deployment's package registered at `queue_length` or `steps` covers the built-in one, as at
-//! every key.
+//! A deployment's package registered at `steps` covers the built-in one, as at every key.
+//!
+//! vLLM's queue gauges, `num_requests_running` and `num_requests_waiting`, are no step's
+//! observation: the daemon sets them from each scheduler's report, which leaves every report
+//! period whether or not a step ran, so an idle scheduler reads none running.
 
 use hlse::prelude::*;
-
-/// The running and waiting requests of every step.
-pub struct QueueLength;
-
-impl Probe for QueueLength {
-    fn enabled(&self, function: &Function) -> bool {
-        function.is("Schedule::pick")
-    }
-
-    fn on_close(&mut self, span: &Span) {
-        let queue = span.queue();
-
-        gauge!("num_requests_running").set(queue.running().count());
-        gauge!("num_requests_waiting").set(queue.waiting().count());
-    }
-}
 
 /// The tokens of every batch.
 pub struct Steps;
@@ -43,8 +29,7 @@ impl Probe for Steps {
     }
 }
 
-/// Registers both probes.
+/// Registers the probe.
 pub fn register() {
-    register::probe("queue_length", QueueLength);
     register::probe("steps", Steps);
 }

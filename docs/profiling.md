@@ -81,8 +81,9 @@ The request and step probes are built-in packages, always attached to interface 
 | | | `request_inference_time_seconds` | histogram | The end since the admission |
 | | | `request_prompt_tokens`, `request_generation_tokens` | histogram | The prompt's and the generated tokens |
 | | | `request_success_total` | counter | One per request that ended |
-| `step-probes`, `queue_length` | `Schedule::pick` | `num_requests_running`, `num_requests_waiting` | gauge | The queue each step decided over |
 | `step-probes`, `steps` | `Runner::run` | `iteration_tokens_total` | histogram | The tokens of each batch |
+
+vLLM's queue gauges, `num_requests_running` and `num_requests_waiting`, are set by the daemon from each scheduler's statistics, labelled by `replica` and `scheduler`: they state the requests running and waiting as each report leaves, so an idle scheduler reads none running rather than the queue of the last step it took.
 
 A request the client abandons, or one that fails, writes no end; `hlse_requests_total{finish_reason}` counts every request's finish reason.
 
@@ -92,7 +93,7 @@ The probes run on a thread of their own, which no step and no response waits for
 
 ### The reference probes
 
-`packages/probes/latency` registers `latency` (the same rule as the built-in one, which it covers), `queue_length` (which covers the built-in one) and `kernel_time` (`kernel_seconds{kernel}`, the device time of every launch of every kernel). `packages/controllers/agreement` registers `agreement`, an update's judge: it attaches to `Model::forward` and counts the positions the two sides of a verification computed (`compared_tokens_total`), those where the side being judged chose another token (`differing_tokens_total`), and of those the ones that are no near tie (`departed_tokens_total`): a differing choice is a near tie when each side's token is among the other side's five most likely tokens at that position, vLLM's rule (`check_logprobs_close`), since a kernel that is not batch-invariant may move a choice there. It judges the generation updates made after it is attached: while one prepares, the engine's shadow sandbox computes its probe steps whole with the serving generation and with the generation being prepared over the same inputs ([admin](admin.md#the-shadow-sandbox)), and the probe counts the tokens each side chose at every probe row.
+`packages/probes/latency` registers `latency` (the same rule as the built-in one, which it covers) and `kernel_time` (`kernel_seconds{kernel}`, the device time of every launch of every kernel). `packages/controllers/agreement` registers `agreement`, an update's judge: it attaches to `Model::forward` and counts the positions the two sides of a verification computed (`compared_tokens_total`), those where the side being judged chose another token (`differing_tokens_total`), and of those the ones that are no near tie (`departed_tokens_total`): a differing choice is a near tie when each side's token is among the other side's five most likely tokens at that position, vLLM's rule (`check_logprobs_close`), since a kernel that is not batch-invariant may move a choice there. It judges the generation updates made after it is attached: while one prepares, the engine's shadow sandbox computes its probe steps whole with the serving generation and with the generation being prepared over the same inputs ([admin](admin.md#the-shadow-sandbox)), and the probe counts the tokens each side chose at every probe row.
 
 ### Probe points on the device
 

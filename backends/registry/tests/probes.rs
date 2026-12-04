@@ -10,9 +10,7 @@
 
 use registry::{Budget, Closed, Kind, Record, Runtime, Sample, Unread, close_probe};
 use hlse::probe::{Batch, Function, Probe, Work};
-use hlse::request::{Request, RequestId};
-use hlse::schedule::{Group, Queue};
-use hlse::time::Instant;
+use hlse::request::RequestId;
 
 const MS: u64 = 1_000_000;
 
@@ -126,28 +124,6 @@ mod step_probes {
     }
 
     #[test]
-    fn a_pick_states_the_running_and_waiting_requests() {
-        let mut probes = runtime();
-        let request = |id| Request::new(RequestId(id), None);
-        let mut pick = Closed::new(Function::new("Schedule::pick", false), 0, 1_000, 3);
-        pick.queue = Some(Queue::new(
-            vec![request(1)],
-            vec![request(2), request(3)],
-            vec![Group::new(0, 4096, Vec::new())],
-            Instant::from_nanos(0),
-        ));
-        probes.close(pick).expect("closes");
-
-        assert_eq!(
-            probes.take(),
-            [
-                sample(Kind::Gauge, "num_requests_running", 1.0),
-                sample(Kind::Gauge, "num_requests_waiting", 2.0),
-            ]
-        );
-    }
-
-    #[test]
     fn a_run_states_its_batch_s_tokens() {
         let mut probes = runtime();
         let work = |request, tokens| Work {
@@ -163,7 +139,7 @@ mod step_probes {
 }
 
 mod latency {
-    use ::latency::{KernelTime, Latency, QueueLength};
+    use ::latency::{KernelTime, Latency};
 
     use super::*;
 
@@ -175,7 +151,6 @@ mod latency {
             registry::kernel_function("gemm"),
         ];
         assert!(Latency.enabled(&functions[0]));
-        assert!(QueueLength.enabled(&functions[1]));
         assert!(KernelTime.enabled(&functions[2]));
         assert!(!KernelTime.enabled(&functions[0]));
 
