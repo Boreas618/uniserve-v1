@@ -220,7 +220,8 @@ struct Drain {
 /// What the `Resized` of a `Resize` the scheduler submitted is owed to.
 enum Owed {
     /// A `Message::Resize`'s reply: the units the arena reached; with the bytes the resize asked
-    /// for, which a shrink the pool took short holds the arena to ([`Scheduler::hold_shrink`]).
+    /// for, past which, and past the bytes the allocator was given, a shrink the pool took short
+    /// holds the allocator ([`Scheduler::hold_shrink`]).
     Reply(Sender<u32>, u64),
     /// A shrinking drain's give-back or final shrink ([`Scheduler::give_back`]).
     Drain,
@@ -1736,9 +1737,9 @@ impl Scheduler {
     /// The `Resized` of the first unanswered `Resize` of `arena`, which takes `bytes`: a
     /// `Message::Resize`'s reply is the units they hold; a shrinking drain's resize is reported as
     /// `Output::Shrunk` with those units, so the engine withdraws the segments past them as the
-    /// drain gives memory back. Every `Resized` states the arena's bytes to its bound, which it
-    /// may have reached.
-    fn resized(&mut self, arena: u32, bytes: u64) {
+    /// drain gives memory back. `given` is the bytes the allocator was given before the answer.
+    /// Every `Resized` states the arena's bytes to its bound, which it may have reached.
+    fn resized(&mut self, arena: u32, bytes: u64, given: u64) {
         let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
         let units = u32::try_from(bytes / part).unwrap_or(u32::MAX);
         let owed = self
@@ -1749,11 +1750,17 @@ impl Scheduler {
         match owed {
             Some(Owed::Reply(reply, asked)) => {
                 let _ = reply.send(units);
-                // A shrink the pool took short: a page its ledger holds reaches past the bytes
-                // asked for. The allocator places nothing past them until the arena reaches
-                // them, as the places past them come free.
-                if bytes > asked && self.context_arenas().contains(&arena) {
-                    self.hold_shrink(arena, asked);
+                // A shrink the pool took short, because a page its ledger holds reaches past the
+                // bytes asked for, leaves the allocator the room it was given: this engine's
+                // requests keep growing within it, and their pages past the asked bytes leave as
+                // they end. Room past both was never this engine's to place in: a target that
+                // shares the region grew it into segments only the target's ranks map, and a
+                // rollback's promotion asks for no more than this engine's own. The allocator is
+                // held below those units, and the region shrinks off them once their pages are
+                // gone.
+                let kept = asked.max(given);
+                if bytes > kept && self.context_arenas().contains(&arena) {
+                    self.hold_shrink(arena, kept);
                     return;
                 }
             }

@@ -582,8 +582,9 @@ fn whole(
 /// an update abandoned before its switch leaves them as they were. A rollback's promotion of the
 /// engine the target succeeded resizes them to that engine's sizes again, a region of the KV
 /// planes to no more than the segments the engine's ranks map ([`grow_regions`]). A shrink that
-/// stops short of the pages the arena's ledger still holds goes on in the scheduler as they come
-/// free, its allocator placing no page past the units asked for meanwhile.
+/// stops short of the pages the arena's ledger still holds leaves the engine's allocator the room
+/// it was given before, or the units asked for when more, and none past them: the region shrinks
+/// off the units past them in the scheduler as their pages come free.
 ///
 /// # Errors
 ///

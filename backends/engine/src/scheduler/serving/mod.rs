@@ -1484,8 +1484,11 @@ impl Scheduler {
                 self.respond_to_drain();
             }
             (runtime::Request::Resize { arena, .. }, Completion::Resized { bytes }) => {
+                // The bytes the allocator was given before this answer, which a shrink the pool
+                // takes short keeps ([`Scheduler::resized`]).
+                let given = self.allocator.bytes(*arena);
                 self.allocator.resized(*arena, bytes);
-                self.resized(*arena, bytes);
+                self.resized(*arena, bytes, given);
             }
             (_, Completion::Refused { cause }) => {
                 tracing::warn!(?request, ?cause, "the buffer pool refused a request");

@@ -576,7 +576,7 @@ impl Scheduler {
             );
             // A bound outstanding on the group's arenas returns their room to the request at its
             // deadline at the latest ([`Scheduler::expire_bounds`]): the request waits for it.
-            if alone && decoding && !self.bounded_until_due(index) {
+            if alone && decoding && !self.bounded(index) {
                 self.end_at_capacity(id);
                 return;
             }

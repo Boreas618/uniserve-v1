@@ -27,6 +27,13 @@
 //! bound, and a request short of pages while one is outstanding is relieved within it, or waits
 //! for it to end.
 //!
+//! A `Resize` the pool takes short holds the allocator the same way, with no deadline and no one
+//! to answer ([`Scheduler::hold_shrink`]), when the region reaches past the room the allocator
+//! was given and the bytes asked for: the units past them hold another engine's pages, and the
+//! hold keeps this engine's allocator off them until the region shrinks off them. Every page and
+//! cached block of this engine lies within such a hold, so it evicts nothing, changes no
+//! admission and takes no room from a request.
+//!
 //! The reply ([`Bounded`]) comes at the `Resized` that states the region holds no more than the
 //! bound; at the deadline the caller states, with the region left at the quota it holds and the
 //! pages past the bound counted; or when a drain or a later `Resize` or `Bound` of the region ends
@@ -96,32 +103,42 @@ impl Scheduler {
         if self.context_arenas().contains(&arena) {
             self.pair.submit(runtime::Request::Lease { arena });
         }
-        self.begin_bound(arena, bytes, (Some(deadline), Some(reply)), true);
+        self.begin_bound(arena, bytes, deadline, reply);
     }
 
-    /// The `Resize` of arena `arena` to `bytes`, a shrink, was answered with more bytes than
-    /// that: a page the pool's ledger holds reaches past them. The arena is bounded to `bytes`
-    /// until it reaches them, with no deadline and no one to answer: the allocator places no page
-    /// past them from now on, and the resize is asked again as places come free, as a bound's
-    /// is. A region shrinks this way when a promotion leaves it fewer units than the arena held,
-    /// such as a rollback's, whose engine maps none of the units past its own segments; the bytes
-    /// the `Resized` stated must never reach the allocator unbounded. A later `Resize` or `Bound`
-    /// of the region, or a drain, ends the bound.
+    /// The `Resize` of arena `arena` was answered with more bytes than `bytes`, the most this
+    /// engine's allocator may place pages within: the bytes it asked for, or those it was given
+    /// before when more ([`Scheduler::resized`]). The pages past `bytes` are none of this
+    /// engine's, since it never placed a page there, but another engine's that shares the region
+    /// (a target's, which grew the region into segments only its own ranks map). The allocator is
+    /// bounded to `bytes`, which holds every page and cached block of this engine, so the bound
+    /// takes no room from a request, evicts nothing and changes no admission; the resize is
+    /// asked again as places come free, so that the region leaves the units past `bytes` once
+    /// their pages are gone. A later `Resize` or `Bound` of the region, or a drain, ends it.
     pub(in crate::scheduler) fn hold_shrink(&mut self, arena: u32, bytes: u64) {
         self.end_bounds(Some(arena));
-        // The refused resize is asked again only once places were freed since.
-        self.begin_bound(arena, bytes, (None, None), false);
+        self.allocator.bound(arena, Some(bytes));
+        // The pool has just refused the shrink: it is asked again once places were freed since.
+        self.bounds.push(Bound {
+            arena,
+            bytes,
+            deadline: None,
+            reply: None,
+            freed: false,
+            evicted: true,
+            mapping: BTreeSet::new(),
+        });
     }
 
-    /// Bounds the allocator of arena `arena` to `bytes` and moves the bound toward its region
-    /// ([`Self::approach_bounds`]); `freed` states whether a `Resize` to it may be asked before
-    /// the pool frees a place.
+    /// Bounds the allocator of arena `arena` to `bytes` for a `Message::Bound` answered on
+    /// `reply`, at `deadline` at the latest, and moves the bound toward its region
+    /// ([`Self::approach_bounds`]).
     fn begin_bound(
         &mut self,
         arena: u32,
         bytes: u64,
-        (deadline, reply): (Option<Instant>, Option<Sender<Bounded>>),
-        freed: bool,
+        deadline: Instant,
+        reply: Sender<Bounded>,
     ) {
         self.allocator.bound(arena, Some(bytes));
 
@@ -133,9 +150,9 @@ impl Scheduler {
         self.bounds.push(Bound {
             arena,
             bytes,
-            deadline,
-            reply,
-            freed,
+            deadline: Some(deadline),
+            reply: Some(reply),
+            freed: true,
             evicted: true,
             mapping,
         });
@@ -255,20 +272,12 @@ impl Scheduler {
         }
     }
 
-    /// Whether an arena group `index` takes context pages from has a bound outstanding: its
-    /// admissions read no cached block, which may lie past the bound.
+    /// Whether an arena group `index` takes context pages from has a `Message::Bound`
+    /// outstanding: its admissions read no cached block, which may lie past the bound, and a
+    /// lone decoding request short of pages waits for the bound's room. A held shrink
+    /// ([`Self::hold_shrink`]) counts for neither: every page and cached block of this engine
+    /// lies within it, and it takes no room from a request.
     pub(super) fn bounded(&self, index: usize) -> bool {
-        self.group_bound(index, |_| true)
-    }
-
-    /// Whether an arena group `index` takes context pages from has a bound outstanding that
-    /// returns its room by a deadline ([`Self::expire_bounds`]); a held shrink has none.
-    pub(super) fn bounded_until_due(&self, index: usize) -> bool {
-        self.group_bound(index, |bound| bound.deadline.is_some())
-    }
-
-    /// Whether an arena group `index` takes context pages from has a bound `counts` holds.
-    fn group_bound(&self, index: usize, counts: impl Fn(&Bound) -> bool) -> bool {
         let Some(group) = self.groups.get(index) else {
             return false;
         };
@@ -277,7 +286,7 @@ impl Scheduler {
                 let arena = self.arena(region);
                 self.bounds
                     .iter()
-                    .any(|bound| bound.arena == arena && counts(bound))
+                    .any(|bound| bound.arena == arena && bound.reply.is_some())
             })
         })
     }
