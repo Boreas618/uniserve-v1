@@ -143,11 +143,21 @@ pub(super) struct Deployment {
     /// names, the segments the predecessor gave back. An entry with no granter here was granted
     /// by no live epoch.
     granted: BTreeMap<(String, Segment), u64>,
+    /// The entries, by the region they were granted through and their segment, whose storage
+    /// this host's ledger held for the granting epoch at the grant: the entries this host can
+    /// judge unheld once that storage is gone. A grant for ranks on other hosts alone names
+    /// storage only their ledgers hold.
+    seen: BTreeSet<(String, Segment)>,
 }
 
 /// The granter of each entry of a pool's tables, by the region it was granted through and the
 /// entry's segment, as an exec hands it over ([`Deployment::granters`]).
 pub(in crate::server) type Granters = Vec<((String, Segment), u64)>;
+
+/// The entries of a pool's tables whose storage this host's ledger held at their grant, by the
+/// region they were granted through and their segment, as an exec hands them over
+/// ([`Deployment::seen`]).
+pub(in crate::server) type Seen = Vec<(String, Segment)>;
 
 /// One segment a session's head grants its pool's memory space ([`Deployment::grant`]).
 #[derive(Clone, Copy, Debug)]
@@ -401,6 +411,7 @@ impl Deployment {
             ledger: Ledger::new(),
             retiring: BTreeSet::new(),
             granted: BTreeMap::new(),
+            seen: BTreeSet::new(),
         }
     }
 
@@ -1023,7 +1034,8 @@ impl Deployment {
     }
 
     /// Grants `grant` to the memory space of the region `region` ([`BufferPool::grant_segment`])
-    /// and records its epoch as the entry's granter.
+    /// and records its epoch as the entry's granter, and whether this host's ledger holds the
+    /// granting epoch's storage for it.
     ///
     /// Entries in the way of the grant, of the same segment or over any of its units, that
     /// nothing live holds leave the space first ([`Self::orphaned`]): an engine that ended without
@@ -1050,6 +1062,7 @@ impl Deployment {
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
 
         let end = first.saturating_add(units);
+        let sees = self.sees(number, holders);
         let in_way: Vec<Segment> = self
             .pool
             .segments_of(number)
@@ -1059,7 +1072,7 @@ impl Deployment {
                 other == segment || (from < end && first < from.saturating_add(count))
             })
             .map(|&(other, _, _)| other)
-            .filter(|&other| self.orphaned(region, other, holders, Some(epoch)))
+            .filter(|&other| self.orphaned((region, sees), other, holders, Some(epoch)))
             .collect();
         for other in in_way {
             self.reclaim_entry(deployment, region, other);
@@ -1070,7 +1083,15 @@ impl Deployment {
         let input = || Input::Grant(region.to_owned(), segment, first, units, granted.clone());
         self.watch.acted(deployment, input);
         if granted.is_ok() {
-            self.granted.insert((region.to_owned(), segment), epoch);
+            let entry = (region.to_owned(), segment);
+            let held_here = holders
+                .holders
+                .get(&segment)
+                .is_some_and(|epochs| epochs.contains(&epoch));
+            if held_here {
+                self.seen.insert(entry.clone());
+            }
+            self.granted.insert(entry, epoch);
         }
         granted
     }
@@ -1090,23 +1111,47 @@ impl Deployment {
         let input = || Input::Withdraw(region.to_owned(), segment, withdrawn.clone());
         self.watch.acted(deployment, input);
         if withdrawn.is_ok() {
-            self.granted.remove(&(region.to_owned(), segment));
+            let entry = (region.to_owned(), segment);
+            self.granted.remove(&entry);
+            self.seen.remove(&entry);
         }
         withdrawn
     }
 
-    /// Whether nothing live holds the entry `segment` of the region `region`'s table: no live
-    /// epoch of `holders` granted it, and no live epoch other than `except` holds storage for its
-    /// segment. Such an entry states memory that nothing backs, or that only an epoch about to
-    /// grant it again backs, and its units must not reach a block.
+    /// Whether this host's ledger sees the storage of the region numbered `number`: it holds
+    /// storage for an entry of the region's table. Every rank that maps a region holds its part
+    /// of each entry's segment, so a host with a rank of the region sees the storage of every
+    /// entry something holds; a host whose ledger holds none of them has no rank of the region,
+    /// and the region's storage lies in other hosts' ledgers.
+    fn sees(&self, number: u8, holders: &SegmentHolders) -> bool {
+        self.pool
+            .segments_of(number)
+            .iter()
+            .any(|(segment, _, _)| holders.holders.contains_key(segment))
+    }
+
+    /// Whether nothing live holds the entry `segment` of the region `region`'s table, `sees`
+    /// telling whether this host's ledger sees the region's storage ([`Self::sees`]).
+    ///
+    /// Nothing live holds it when no live epoch of `holders` granted it, no live epoch other than
+    /// `except` holds storage for its segment, and this host can tell: its ledger held the
+    /// granting epoch's storage for the entry at the grant, or it sees the region's storage now.
+    /// Such an entry states memory that nothing backs, or that only an epoch about to grant it
+    /// again backs, and its units must not reach a block. An entry whose storage only other
+    /// hosts' ledgers could hold is never judged unheld here, whether or not its granter is
+    /// known.
     fn orphaned(
         &self,
-        region: &str,
+        (region, sees): (&str, bool),
         segment: Segment,
         holders: &SegmentHolders,
         except: Option<u64>,
     ) -> bool {
-        let granter = self.granted.get(&(region.to_owned(), segment));
+        let entry = (region.to_owned(), segment);
+        if !sees && !self.seen.contains(&entry) {
+            return false;
+        }
+        let granter = self.granted.get(&entry);
         let granted_live = granter.is_some_and(|epoch| holders.live.contains(epoch));
         let held_live = holders.holders.get(&segment).is_some_and(|epochs| {
             epochs
@@ -1158,13 +1203,14 @@ impl Deployment {
             if region.is_empty() {
                 return;
             }
+            let sees = self.sees(number, holders);
             let stale: Vec<Segment> = self
                 .pool
                 .segments_of(number)
                 .iter()
                 .rev()
                 .map(|&(segment, _, _)| segment)
-                .filter(|&segment| self.orphaned(&region, segment, holders, None))
+                .filter(|&segment| self.orphaned((&region, sees), segment, holders, None))
                 .collect();
             for segment in stale {
                 self.reclaim_entry(deployment, &region, segment);
@@ -1183,6 +1229,18 @@ impl Deployment {
     /// Takes the granters a predecessor image handed over ([`Self::granters`]).
     pub(super) fn resume_granters(&mut self, granters: Granters) {
         self.granted = granters.into_iter().collect();
+    }
+
+    /// The entries whose storage this host's ledger held at their grant, as an exec hands them
+    /// over.
+    pub(super) fn seen(&self) -> Seen {
+        self.seen.iter().cloned().collect()
+    }
+
+    /// Takes the entries a predecessor image handed over as seen at their grant
+    /// ([`Self::seen`]).
+    pub(super) fn resume_seen(&mut self, seen: Seen) {
+        self.seen = seen.into_iter().collect();
     }
 
     /// Opens an engine's session with this deployment's pool ([`BufferPool::admit`]) and creates a

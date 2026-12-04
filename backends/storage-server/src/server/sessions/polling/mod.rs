@@ -92,7 +92,7 @@ use crate::buffer_pool::serde_image::PoolOwned;
 use crate::buffer_pool::{ClientId, LentBlocks, QueueId, Revoke};
 use crate::timer::monotonic;
 
-pub(super) use self::deployment::{Copy, Granters, HostPart, Notice};
+pub(super) use self::deployment::{Copy, Granters, HostPart, Notice, Seen};
 pub(in crate::server) use self::deployment::{Grant, SegmentHolders};
 
 /// Work the main loop sends the thread, run with the thread's state.
@@ -442,6 +442,26 @@ impl Pools {
         for (deployment, granted) in granters {
             if let Some(hosted) = self.deployments.get_mut(&deployment) {
                 hosted.resume_granters(granted);
+            }
+        }
+    }
+
+    /// The entries of every deployment's pool tables whose storage this host's ledger held at
+    /// their grant ([`Deployment::seen`]), which an exec passes on beside the pools' images.
+    pub(super) fn seen(&self) -> Vec<(String, Seen)> {
+        self.deployments
+            .iter()
+            .map(|(deployment, hosted)| (deployment.clone(), hosted.seen()))
+            .collect()
+    }
+
+    /// Takes the entries a predecessor image passed on as seen at their grant
+    /// ([`Self::seen`]). An entry passed on without that record is judged by whether this host
+    /// sees its region's storage.
+    pub(super) fn resume_seen(&mut self, seen: Vec<(String, Seen)>) {
+        for (deployment, entries) in seen {
+            if let Some(hosted) = self.deployments.get_mut(&deployment) {
+                hosted.resume_seen(entries);
             }
         }
     }

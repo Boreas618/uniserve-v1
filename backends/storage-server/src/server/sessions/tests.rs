@@ -1,12 +1,14 @@
 //! The host tiers' share of the host's memory: which host regions keep their parts when no
 //! session names them, and which retire, as the sessions and their buffer pool decide it. The
 //! host's memory is the room each case states ([`Sessions::fit_host_tiers`]); the parts are
-//! numbers, of storages the main loop would hold.
+//! numbers, of storages the main loop would hold. Which pool table entries nothing live holds
+//! after an exec takes the pools over, as the sessions decide it from what the ledger records.
 
 use storage::ServerSettings;
+use storage::protocol::Segment;
 use storage::runtime::{Class, Context, Group, GroupId, Medium, Open, Region, VERSIONS};
 
-use super::{Engine, Sessions, StorageId};
+use super::{Engine, SegmentHolders, Sessions, StorageId};
 
 const DEPLOYMENT: &str = "deployment";
 
@@ -171,4 +173,96 @@ fn the_tiers_beyond_their_share_retire_the_oldest_unnamed_region_and_keep_a_name
             .unwrap(),
         Ok((UNITS, 40))
     );
+}
+
+/// The layout of the pool takeover case below: its arena's units are the ranks' segments, which
+/// the head grants once its ranks created them, so the session asks for none of them.
+fn segmented_layout() -> Open {
+    let mut open = layout(1, "host");
+    open.regions[0].units = 0;
+    open.regions[0].limit = 8;
+    open
+}
+
+/// The segment `ordinal` of epoch 1's numbering.
+fn segment(ordinal: u32) -> Segment {
+    Segment { epoch: 1, ordinal }
+}
+
+/// What the server's ledger records as holding the pool tables' memory: epoch 1 is live and
+/// holds storage for `held`.
+fn held_by_epoch_1(held: &[u32]) -> SegmentHolders {
+    SegmentHolders {
+        live: [1].into(),
+        holders: held
+            .iter()
+            .map(|&ordinal| (segment(ordinal), [1].into()))
+            .collect(),
+    }
+}
+
+/// A Storage Server whose predecessor image recorded no granters takes over two pools: one of a
+/// deployment whose ranks lie on another host, whose segments this host's ledger never held, and
+/// one of a deployment whose ranks lie here, of which an engine that ended left one entry behind.
+/// The first pool's entries stay, held for all this host can tell; the second's orphan leaves
+/// while the entry its live epoch holds stays.
+#[test]
+fn a_takeover_without_granters_reclaims_only_entries_whose_storage_this_host_sees() {
+    let mut sessions = Sessions::new(&ServerSettings::default()).unwrap();
+    let (remote, local) = ("remote", "local");
+    let region = "units 1";
+    for (id, deployment) in [(1, remote), (2, local)] {
+        sessions
+            .open_pool(id, (deployment, 1, 1), &segmented_layout())
+            .unwrap();
+    }
+
+    // Both heads grant two segments; only the local deployment's are this host's storage.
+    for (id, deployment, holders) in [
+        (1, remote, held_by_epoch_1(&[])),
+        (2, local, held_by_epoch_1(&[0, 1])),
+    ] {
+        for (ordinal, first) in [(0, 0), (1, 4)] {
+            sessions
+                .grant(
+                    id,
+                    (deployment, 1),
+                    region,
+                    segment(ordinal),
+                    (first, 4),
+                    holders.clone(),
+                )
+                .unwrap();
+        }
+    }
+
+    // The next image takes the pools over from a predecessor that recorded no granters.
+    let (mut handoff, queues) = sessions.hand_over().unwrap();
+    handoff.granters.clear();
+    handoff.seen.clear();
+    let mut sessions = Sessions::resume(handoff, queues, &ServerSettings::default()).unwrap();
+
+    // This host's ledger holds none of the remote deployment's storage, and only the local
+    // deployment's first segment: the local engine's second segment ended without its withdrawal.
+    sessions.reclaim(remote, held_by_epoch_1(&[]));
+    sessions.reclaim(local, held_by_epoch_1(&[0]));
+
+    for ordinal in [1, 0] {
+        sessions
+            .withdraw(1, (remote, 1), region, segment(ordinal))
+            .unwrap();
+    }
+    let refusal = sessions
+        .withdraw(2, (local, 1), region, segment(1))
+        .err()
+        .map(|(_, message)| message);
+    assert!(
+        refusal
+            .as_deref()
+            .is_some_and(|message| message.ends_with("segment 1/1 is not in the table")),
+        "the orphan stayed: {refusal:?}"
+    );
+    sessions
+        .withdraw(2, (local, 1), region, segment(0))
+        .unwrap();
 }

@@ -92,9 +92,9 @@ mod handoff;
 mod hosts;
 mod imports;
 mod polling;
-use polling::Granters;
 use polling::Notice;
 pub(in crate::server) use polling::{Grant, SegmentHolders};
+use polling::{Granters, Seen};
 #[cfg(test)]
 mod tests;
 
@@ -360,6 +360,11 @@ pub(crate) struct SessionsHandoff {
     /// one has no granter: no live epoch granted it.
     #[serde(default)]
     granters: Vec<(String, Granters)>,
+    /// Per deployment, the entries of its pool's tables whose storage this host's ledger held at
+    /// their grant (`polling::Deployment::grant`). An entry passed on without that record is
+    /// judged by whether this host sees its region's storage.
+    #[serde(default)]
+    seen: Vec<(String, Seen)>,
     /// The quarantined tasks, each by its deployment, its queue pair and its request's number.
     #[serde(default)]
     quarantined: Vec<(String, QueueId, u64)>,
@@ -641,7 +646,7 @@ impl Sessions {
             self.quarantine(running);
         }
         self.lost_here.clear();
-        let granters = self.thread.call(|pools| pools.granters())?;
+        let (granters, seen) = self.thread.call(|pools| (pools.granters(), pools.seen()))?;
         let (image, descriptors) = self.thread.call(|pools| pools.hand_over())??;
         let handoff = SessionsHandoff {
             image,
@@ -656,6 +661,7 @@ impl Sessions {
             rolled: std::mem::take(&mut self.rolled).into_iter().collect(),
             versions: std::mem::take(&mut self.versions).into_iter().collect(),
             granters,
+            seen,
             quarantined: std::mem::take(&mut self.quarantined)
                 .into_keys()
                 .map(|(deployment, (queue, request))| (deployment, queue, request.0))
@@ -685,10 +691,11 @@ impl Sessions {
         let limits = crate::buffer_pool::limits(settings);
         let thread = polling::Thread::start(limits, image)?;
         let mut sessions = Self::with(thread, settings)?;
-        let granters = handoff.granters;
-        sessions
-            .thread
-            .call(move |pools| pools.resume_granters(granters))?;
+        let (granters, seen) = (handoff.granters, handoff.seen);
+        sessions.thread.call(move |pools| {
+            pools.resume_granters(granters);
+            pools.resume_seen(seen);
+        })?;
         sessions.open = handoff.open.into_iter().collect();
         sessions.hosts = handoff.hosts.into_iter().collect();
         sessions.part_bytes = handoff.part_bytes.into_iter().collect();
