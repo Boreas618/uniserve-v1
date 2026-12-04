@@ -843,7 +843,9 @@ pub enum Request {
     },
     List,
     /// The quota of arena `arena` changed: it takes `bytes`, which it does when it grows, and when
-    /// it shrinks once no page it holds reaches past them (`Completion::Resized`).
+    /// it shrinks once no page it holds reaches past them (`Completion::Resized`). A shrink first
+    /// evicts the cached blocks with a page past `bytes` that nothing but the cache holds: the
+    /// asking queue pair's ranks map no unit past them.
     Resize {
         arena: u32,
         bytes: u64,

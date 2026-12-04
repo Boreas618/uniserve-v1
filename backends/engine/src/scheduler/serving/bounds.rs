@@ -32,7 +32,10 @@
 //! was given and the bytes asked for: the units past them hold another engine's pages, and the
 //! hold keeps this engine's allocator off them until the region shrinks off them. Every page and
 //! cached block of this engine lies within such a hold, so it evicts nothing, changes no
-//! admission and takes no room from a request.
+//! admission and takes no room from a request. The pool evicted the cached blocks past the asked
+//! bytes that only its cache held as it took the shrink (`Request::Resize`), so no admission maps
+//! one; the pages past them that something still holds leave as their holders let go, each
+//! `Freed` asking the shrink again.
 //!
 //! The reply ([`Bounded`]) comes at the `Resized` that states the region holds no more than the
 //! bound; at the deadline the caller states, with the region left at the quota it holds and the
