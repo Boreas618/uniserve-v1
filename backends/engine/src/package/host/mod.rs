@@ -263,26 +263,28 @@ pub(crate) fn declared_fields(context: &hlse::context::Context) -> Vec<StateFiel
         .collect()
 }
 
+/// A package's element type of the tensor library's element type, the inverse of [`element`].
+pub(crate) fn package_element(dtype: DType) -> Result<hlse::tensor::DType, String> {
+    match dtype {
+        DType::BF16 => Ok(hlse::tensor::DType::Bf16),
+        DType::F16 => Ok(hlse::tensor::DType::F16),
+        DType::F32 => Ok(hlse::tensor::DType::F32),
+        DType::F8E4M3 => Ok(hlse::tensor::DType::Fp8),
+        DType::I32 => Ok(hlse::tensor::DType::I32),
+        DType::I64 => Ok(hlse::tensor::DType::I64),
+        DType::U32 => Ok(hlse::tensor::DType::U32),
+        DType::U8 => Ok(hlse::tensor::DType::U8),
+        DType::I16 => Ok(hlse::tensor::DType::I16),
+        DType::F64 => Ok(hlse::tensor::DType::F64),
+        other => Err(format!(
+            "{other:?} has no element type at the module boundary"
+        )),
+    }
+}
+
 /// The boundary code of an element type.
 pub(crate) fn code(dtype: DType) -> Result<u32, String> {
-    let named = match dtype {
-        DType::BF16 => hlse::tensor::DType::Bf16,
-        DType::F16 => hlse::tensor::DType::F16,
-        DType::F32 => hlse::tensor::DType::F32,
-        DType::F8E4M3 => hlse::tensor::DType::Fp8,
-        DType::I32 => hlse::tensor::DType::I32,
-        DType::I64 => hlse::tensor::DType::I64,
-        DType::U32 => hlse::tensor::DType::U32,
-        DType::U8 => hlse::tensor::DType::U8,
-        DType::I16 => hlse::tensor::DType::I16,
-        DType::F64 => hlse::tensor::DType::F64,
-        other => {
-            return Err(format!(
-                "{other:?} has no element type at the module boundary"
-            ));
-        }
-    };
-    Ok(abi::dtype_code(named))
+    package_element(dtype).map(abi::dtype_code)
 }
 
 /// Row-major contiguous element strides for `shape`.

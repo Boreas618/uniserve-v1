@@ -310,31 +310,6 @@ impl Op for CommitEntries {
     type Args<'a> = CommitEntriesArgs;
 }
 
-/// The arguments of `kept_entries`, in the order of `hlse::progress::KeptEntriesArgs`.
-#[derive(Clone, ops::Args)]
-#[listed]
-pub struct KeptEntriesArgs {
-    /// One layer's pages of an appended context's field, `[units, page, ..extents]` in the element
-    /// type the cache stores it in: read for its shape and type only.
-    pub pages: Operand,
-    /// `[1, ..extents]` in the element type the field's rows are written from: read for its type
-    /// only.
-    pub rows: Operand,
-    /// `[1]` u8: 1 when the field's writer keeps a verification's drafts in the step's entries
-    /// (`commit_entries`), 0 when it writes them final.
-    #[written]
-    pub kept: Operand,
-}
-
-/// Whether the writer of an appended context's field keeps a verification's drafts.
-pub struct KeptEntries;
-
-impl Op for KeptEntries {
-    const NAME: &'static str = "kept_entries";
-
-    type Args<'a> = KeptEntriesArgs;
-}
-
 #[cfg(test)]
 mod tests {
     use platform::DevicePtr;

@@ -95,11 +95,13 @@
 //! [`Outputs::commit`]: crate::model::Outputs::commit
 //! [`Outputs::propose`]: crate::model::Outputs::propose
 
+use serde::{Deserialize, Serialize};
+
 use crate::Result;
 pub use crate::boundary::{Acceptance, Drafting, Rule};
 use crate::compute::Arg;
-use crate::kernel::{Op, listed};
-use crate::tensor::Tensor;
+use crate::kernel::{Op, Query, listed};
+use crate::tensor::{DType, Tensor};
 
 /// The operator the base calls at every step's start: a step's inputs from the requests'
 /// progress (module documentation). Its built-in kernel is a package's like any other, so a
@@ -809,51 +811,37 @@ impl Op for CommitEntries {
     }
 }
 
-/// Writes whether the writer of an appended context's field keeps a verification's drafts in the
-/// step's entries for [`CommitEntries`] (`kept[0] = 1`), or writes them final where they lie
-/// (`0`). The writer decides this from the field's pages, the element type of the rows it writes
-/// and the rank's kernels alone, the same for every step, so the base asks once for each
-/// appended context that stores a field in E4M3, before its first step: for a context whose
-/// writer keeps none, it allocates no step entries and calls no [`CommitEntries`], and
-/// [`CompactEntries`] moves the field's entries as it moves the others'.
+/// Whether the writer of an appended context's field keeps a verification's drafts in the step's
+/// entries for [`CommitEntries`] (`true`), or writes them final where they lie (`false`). The
+/// writer decides this from the field's element type, page and extents, the element type of the
+/// rows it writes and the rank's kernels alone, the same for every step, so the base asks once
+/// for each appended context that stores a field in E4M3, when it builds the step runner and
+/// before its first step: for a context whose writer keeps none, it allocates no step entries and
+/// calls no [`CommitEntries`], and [`CompactEntries`] moves the field's entries as it moves the
+/// others'.
 ///
 /// The package that registers the field's writer (the paged-attention kernels' `KvWrite`)
-/// answers it.
+/// answers it ([`crate::register::answer`]), on the host with the selector its write takes: the
+/// answer is a value the base keeps with the runner, so asking it launches nothing.
 pub struct KeptEntries;
 
-/// The arguments of [`KeptEntries`].
-pub struct KeptEntriesArgs<'a> {
-    /// One layer's pages of the field, `[units, page, ..extents]` in the element type the cache
-    /// stores it in: read for its shape and type only.
-    pub pages: &'a Tensor,
-    /// `[1, ..extents]` in the element type the field's rows are written from: read for its type
-    /// only.
-    pub rows: &'a Tensor,
-    /// `[1]` U8, written: 1 when the writer keeps a verification's drafts, 0 when it writes them
-    /// final.
-    pub kept: &'a mut Tensor,
+/// The arguments of [`KeptEntries`]: what the base's layout of the field states.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptEntriesArgs {
+    /// The element type the cache stores the field in.
+    pub cache: DType,
+    /// The element type of the rows the writer writes into the field (the model's activations).
+    pub rows: DType,
+    /// The entries of the field one page holds.
+    pub page: usize,
+    /// The extents of one entry of the field, `[..heads, head_dim]` for a key or value plane.
+    pub extents: Vec<usize>,
 }
 
-impl Op for KeptEntries {
+impl Query for KeptEntries {
     const NAME: &'static str = "kept_entries";
-    type Args<'a> = KeptEntriesArgs<'a>;
-
-    fn arguments<'a>(arguments: &'a mut KeptEntriesArgs<'_>) -> Vec<Arg<'a>> {
-        vec![
-            Arg::Read(arguments.pages),
-            Arg::Read(arguments.rows),
-            Arg::Write(arguments.kept),
-        ]
-    }
-
-    fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<KeptEntriesArgs<'a>> {
-        let [pages, rows, kept] = listed(Self::NAME, arguments)?;
-        Ok(KeptEntriesArgs {
-            pages: pages.read()?,
-            rows: rows.read()?,
-            kept: kept.write()?,
-        })
-    }
+    type Args = KeptEntriesArgs;
+    type Answer = bool;
 }
 
 /// Judges which proposed tokens of a verification step stand, by [`AcceptArgs::rule`]: over

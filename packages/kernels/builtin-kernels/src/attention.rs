@@ -37,7 +37,7 @@
 
 use hlse::compute::{self, Arg, Constant, File, Grid, Source, Value};
 use hlse::context::{self, Pages};
-use hlse::kernel::Kernel;
+use hlse::kernel::{Answer, Kernel};
 use hlse::progress::{KeptEntries, KeptEntriesArgs};
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
@@ -50,7 +50,7 @@ use layers::ops::{
 
 use crate::triton::{
     F32_ARG, F32_PTR_UNALIGNED, I32_ARG, I32_PTR, I32_PTR_UNALIGNED, I64_ARG, abi_dtype_name,
-    contiguous_strides, copy, fill, native_dtype_code, ptr, ptr_unaligned,
+    contiguous_strides, copy, native_dtype_code, ptr, ptr_unaligned,
 };
 
 /// The paged programs' source: a decode program and a prefill program of one module.
@@ -1560,45 +1560,26 @@ impl Kernel<KvWrite> for BuiltinKvWrite {
 /// Whether [`write`] under `tactic` keeps a verification's drafts in the step's entries
 /// ([`KeptEntries`]): it does for every E4M3 cache it writes with per-page scales, and keeps none
 /// for one it writes at unit scale (trtllm-gen's cache, whose drafts are final as written) or
-/// for a 16- or 32-bit cache. The same selector as the write's, from the field's pages (their
-/// element type, page and head extent) and the element type of the rows written into them.
+/// for a 16- or 32-bit cache. The same selector as the write's, over the field's element type,
+/// page and head extent and the element type of the rows written into it, decided on the host.
 struct BuiltinKeptEntries {
     tactic: AttentionTactic,
 }
 
-impl Kernel<KeptEntries> for BuiltinKeptEntries {
-    fn launch(&self, a: KeptEntriesArgs<'_>) -> Result<()> {
-        const NAME: &str = "kept_entries";
-
-        let shape = a.pages.shape();
-        let (page, head_dim) = match shape.as_slice() {
-            [_, page, .., head_dim] => (*page, *head_dim),
-            _ => {
-                return Err(Error::new(format!(
-                    "{NAME}: pages {shape:?}, [units, page, ..extents] expected"
-                )));
-            }
+impl Answer<KeptEntries> for BuiltinKeptEntries {
+    fn answer(&self, a: KeptEntriesArgs) -> Result<bool> {
+        let Some(&head_dim) = a.extents.last() else {
+            return Err(Error::new(
+                "kept_entries: a field of no extents, [..heads, head_dim] expected",
+            ));
         };
-        if a.kept.shape() != [1] || a.kept.dtype() != DType::U8 {
-            return Err(Error::new(format!(
-                "{NAME}: kept {:?} {:?}, [1] u8 expected",
-                a.kept.shape(),
-                a.kept.dtype()
-            )));
+        if a.cache != DType::Fp8 {
+            return Ok(false);
         }
 
-        let cache = a.pages.dtype();
         let (capability, _) = compute::properties()?.capability;
-        let unit = trtllm_unit_fp8(
-            self.tactic,
-            capability,
-            a.rows.dtype(),
-            cache,
-            head_dim,
-            page,
-        );
-        let kept = cache == DType::Fp8 && !unit;
-        fill(a.kept, f32::from(u8::from(kept)))
+        let unit = trtllm_unit_fp8(self.tactic, capability, a.rows, a.cache, head_dim, a.page);
+        Ok(!unit)
     }
 }
 
@@ -3028,7 +3009,7 @@ pub(crate) fn register() {
 /// `main` calls it to choose the tactic: its module's registration covers the built-in one.
 pub fn register_paged_attention(tactic: AttentionTactic) {
     register::kernel::<KvWrite>("", BuiltinKvWrite { tactic });
-    register::kernel::<KeptEntries>("", BuiltinKeptEntries { tactic });
+    register::answer::<KeptEntries>("", BuiltinKeptEntries { tactic });
     register::kernel::<PagedAttention>("", BuiltinPagedAttention { tactic });
     register::kernel::<StagedAttention>("", BuiltinStagedAttention { tactic });
     register::kernel::<RopeKvStage>("", BuiltinRopeKvStage { tactic });

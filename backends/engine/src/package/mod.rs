@@ -53,8 +53,8 @@ use crate::memory::pool::Blocks;
 use crate::memory::pool::View;
 use crate::modules::kernels::StageCache;
 use crate::runner::model::Sampling;
-pub(crate) use host::element;
 use host::{Files, Overwritten, Replaced, ShapeHost, TensorHost};
+pub(crate) use host::{element, package_element};
 use shapes::{
     COMPUTE_LOGITS, FORWARD, MODEL, NO_REQUESTS, NO_WORKSPACE, OPEN, ProbedShapes, lend_checkpoint,
     refused,
@@ -1643,6 +1643,16 @@ impl PackageModel {
     /// model enters (`ops::packages::enter`).
     pub fn packages(&self) -> Arc<dyn ops::Packages> {
         Arc::clone(&self.kernels) as Arc<dyn ops::Packages>
+    }
+
+    /// The answer of the model's packages to the query `Q`, decided on the host by the answer
+    /// registered at the most specific path covering `Q::NAME` (`hlse::kernel::Answer`).
+    ///
+    /// # Errors
+    ///
+    /// No package answers `Q`, or the answer's refusal.
+    pub fn answer<Q: hlse::kernel::Query>(&self, arguments: &Q::Args) -> nn::Result<Q::Answer> {
+        self.kernels.answer::<Q>(arguments).map_err(refused)
     }
 }
 
