@@ -77,6 +77,15 @@ CopyKeptStep ==
     \A id \in Ids : (ten[id].on /\ ten'[id].on /\ ten'[id].sto # ten[id].sto) => Dropped(ten[id])
 CopyKept == [][CopyKeptStep]_vars
 
+(* S2, merges seen: a retainer a relocation carries onto a copy that       *)
+(* stays is of an epoch that reads that copy (`SeenBy`): the copy of an    *)
+(* epoch held and not published gains no other epoch's retainer.          *)
+MergeSeenStep ==
+    \A id \in Ids : (ten[id].on /\ ten'[id].on) =>
+        \A r \in ten'[id].ret \ ten[id].ret :
+            Carried(id, r) => SeenBy([ten[id] EXCEPT !.ret = {r}], ten[id])
+MergeSeen == [][MergeSeenStep]_vars
+
 (* S3 Handover: a restart in place hands over everything the server holds   *)
 (* (`HandsOver`), and what it hands over holds no reservation of a process  *)
 (* that ended: every reservation is a connected process's.                  *)

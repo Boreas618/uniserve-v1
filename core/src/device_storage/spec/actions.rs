@@ -1398,8 +1398,9 @@ pub open spec fn spec_relocated(
 
 /// `Relocate(src, tgt, observed)` in `DeviceStorage.tla`: a move's copy of `source` into
 /// `target`, `observed` bytes long, ended. The copies in `source` lie in `target` from then on
-/// (`spec_relocated`); `source` is freed, and `target` is retained at its observed size, or freed
-/// when no copy moved into it.
+/// (`spec_relocated`), a copy merging into one of its key already at the location only when its
+/// retainers read that copy (`seen_by`); `source` is freed, and `target` is retained at its
+/// observed size, or freed when no copy moved into it.
 pub open spec fn spec_relocate(
     pre: DeviceStorageSpec,
     post: DeviceStorageSpec,
@@ -1420,7 +1421,8 @@ pub open spec fn spec_relocate(
         &&& forall|id: (TensorKey, LocationId)| #[trigger] pre.tensors.contains_key(id)
             && pre.tensors[id].storage == source && pre.tensors.contains_key(spec_moved_id(id, loc)) ==> (
                 pre.tensors[spec_moved_id(id, loc)].publisher.0 == d
-                && pre.tensors[spec_moved_id(id, loc)].access == TensorAccess::Shared)
+                && pre.tensors[spec_moved_id(id, loc)].access == TensorAccess::Shared
+                && pre.seen_by(pre.tensors[id], pre.tensors[spec_moved_id(id, loc)]))
         &&& post.tensors == spec_relocated(pre, source, target, loc)
         &&& post.storages == {
             let rest = pre.storages.remove(source);

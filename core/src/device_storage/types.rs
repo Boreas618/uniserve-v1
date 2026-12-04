@@ -759,9 +759,10 @@ pub enum Refusal {
     ForeignDeployment,
     StorageExists,
     ExclusivePutExists,
-    /// A put names a key whose copy at the location an epoch the caller does not see published,
-    /// and that epoch is held and not discarded: its processes read that copy, which stays
-    /// theirs.
+    /// A put, or a move's copy that would merge into the copy of its key at the location, meets
+    /// a copy that an epoch held and not discarded published, which the caller's epoch (the
+    /// moved copy's retainers' epochs) does not see: that epoch's processes read the copy, which
+    /// stays theirs.
     HiddenCopy,
     QuotaExceeded,
     NotStandby,

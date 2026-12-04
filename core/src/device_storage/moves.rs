@@ -526,7 +526,8 @@ pub(crate) open spec fn relocation_ok(
     &&& forall|x: TensorId| #[trigger] ids.contains(x) <==> (pre.tensors.contains_key(x) && pre.tensors[x].storage == source)
     &&& forall|x: TensorId| #[trigger] ids.contains(x) && pre.tensors.contains_key(spec_moved_id(x, loc)) ==> (
         pre.tensors[spec_moved_id(x, loc)].publisher.0 == d
-        && pre.tensors[spec_moved_id(x, loc)].access == TensorAccess::Shared)
+        && pre.tensors[spec_moved_id(x, loc)].access == TensorAccess::Shared
+        && pre.seen_by(pre.tensors[x], pre.tensors[spec_moved_id(x, loc)]))
     &&& moves <==> exists|x: TensorId| #[trigger] ids.contains(x) && !pre.tensors.contains_key(spec_moved_id(x, loc))
     &&& moves ==> pre.storage_bytes(d, loc) - tsize + observed <= u64::MAX
     &&& moves && pre.gpu_locations.contains(loc) ==> forall|e: EpochId|
@@ -1143,7 +1144,8 @@ impl DeviceStorage {
                 forall|j: int| 0 <= j < i ==> pre.tensors[#[trigger] ids@[j]].access == TensorAccess::Shared,
                 forall|j: int| 0 <= j < i && pre.tensors.contains_key(spec_moved_id(#[trigger] ids@[j], loc)) ==> (
                     pre.tensors[spec_moved_id(ids@[j], loc)].publisher.0 == d
-                    && pre.tensors[spec_moved_id(ids@[j], loc)].access == TensorAccess::Shared),
+                    && pre.tensors[spec_moved_id(ids@[j], loc)].access == TensorAccess::Shared
+                    && pre.seen_by(pre.tensors[ids@[j]], pre.tensors[spec_moved_id(ids@[j], loc)])),
                 moves <==> exists|j: int| 0 <= j < i && !pre.tensors.contains_key(spec_moved_id(#[trigger] ids@[j], loc)),
             decreases ids@.len() - i,
         {
@@ -1152,11 +1154,12 @@ impl DeviceStorage {
                 assert(ids@.contains(x));
                 assert(self.tensors.map_view().dom() =~= self.tensors.dom_spec());
             }
-            match self.tensors.get(&x) {
+            let t = match self.tensors.get(&x) {
                 Some(t) => {
                     if !matches!(t.access, TensorAccess::Shared) {
                         return Err(Refusal::ExclusivePutExists);
                     }
+                    t
                 }
                 None => {
                     proof {
@@ -1164,7 +1167,7 @@ impl DeviceStorage {
                     }
                     return Err(Refusal::NotAllocated);
                 }
-            }
+            };
             let z = (x.0, loc);
             match self.tensors.get(&z) {
                 Some(c) => {
@@ -1173,6 +1176,16 @@ impl DeviceStorage {
                     }
                     if c.publisher.0 != d {
                         return Err(Refusal::ForeignDeployment);
+                    }
+                    proof {
+                        assert(self.tensors.map_view()[x].wf());
+                        assert(self.tensors.map_view()[z].wf());
+                    }
+                    // A copy merges into the copy of its key at the location only when its
+                    // retainers read that copy. An epoch held and not published reads its
+                    // copy alone: the move fails and its target is freed.
+                    if !self.seen_by(t, c) {
+                        return Err(Refusal::HiddenCopy);
                     }
                 }
                 None => {
@@ -1206,7 +1219,8 @@ impl DeviceStorage {
             assert(spec_movable(pre, d, source));
             assert forall|x: TensorId| #[trigger] ids@.contains(x) && pre.tensors.contains_key(spec_moved_id(x, loc)) implies (
                 pre.tensors[spec_moved_id(x, loc)].publisher.0 == d
-                && pre.tensors[spec_moved_id(x, loc)].access == TensorAccess::Shared) by {
+                && pre.tensors[spec_moved_id(x, loc)].access == TensorAccess::Shared
+                && pre.seen_by(pre.tensors[x], pre.tensors[spec_moved_id(x, loc)])) by {
                 let j = choose|j: int| 0 <= j < ids@.len() && ids@[j] == x;
             };
             if moves {
@@ -1598,7 +1612,8 @@ pub(crate) proof fn lemma_move_completed(
     assert forall|id: TensorId| #[trigger] pre.tensors.contains_key(id) && pre.tensors[id].storage == source
         && pre.tensors.contains_key(spec_moved_id(id, loc)) implies (
             pre.tensors[spec_moved_id(id, loc)].publisher.0 == d
-            && pre.tensors[spec_moved_id(id, loc)].access == TensorAccess::Shared) by {
+            && pre.tensors[spec_moved_id(id, loc)].access == TensorAccess::Shared
+            && pre.seen_by(pre.tensors[id], pre.tensors[spec_moved_id(id, loc)])) by {
         assert(ids.contains(id));
     };
 }

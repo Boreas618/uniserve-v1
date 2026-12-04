@@ -271,6 +271,18 @@ fn check_step(before: &Image, after: &Image, token: Option<Option<u128>>) {
             if !granted && !carried {
                 violated("Scoped", format!("retainer {r:?} of {:?} at {}", id.0, id.1));
             }
+            // MergeSeen: a retainer carried onto a copy that stays is of an epoch that reads it.
+            if let Some(p) = prev.filter(|_| carried) {
+                let (d, e) = p.publisher;
+                let dep = before.deployments.iter().find(|(x, _)| *x == d).map(|(_, dep)| dep);
+                let dropped = dep.is_some_and(|dep| dep.discarded.contains(&e));
+                let private = dep.is_some_and(|dep| {
+                    (dep.epochs.contains(&e) && !dep.published.contains(&e)) || dep.discarded.contains(&e)
+                });
+                if !dropped && private && r.2 != e {
+                    violated("MergeSeen", format!("retainer {r:?} merged into {:?} at {}, private to epoch {e}", id.0, id.1));
+                }
+            }
         }
         if let Some(w) = t.writer {
             if prev.map_or(true, |p| p.writer != Some(w)) && !grant_ok(before, w, t) {
@@ -362,12 +374,56 @@ fn stated_admission() {
 
 /// A put in place of a discarded epoch's copy, into an allocation whose allocator has not
 /// reported the size it made: the design puts only into an allocation granted at its observed
-/// size, so a put never brings storage the quota counts at the size asked. The served epoch 1
-/// offloads its copy, its trial epoch 2 puts the key on the GPU, the restore merges epoch 1's
-/// retainer into that copy, and the rollback discards epoch 2, which leaves the copy to epoch
-/// 1, which does not see it. Epoch 1's put takes its place; the allocator made two bytes of the
-/// one asked, and the quota then admits a further allocation past the limit of two.
+/// size, so a put never brings storage the quota counts at the size asked. Epoch 1 publishes
+/// its copy, which epoch 2 reads; epoch 1 is retired, claimed again on trial and rolled back,
+/// which leaves its copy, discarded, to epoch 2, which no longer sees it. Epoch 2's put takes
+/// its place; the allocator made two bytes of the one asked, and the quota then admits a
+/// further allocation past the limit of two.
 fn unadmitted_replace() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.publish(1, vec![1]);
+    r.launch(1, 1, 1, 1, Some(11));
+    let s1 = r.storage(1, GPU, 1);
+    r.put(1, 1, TensorAccess::Shared, s1);
+    r.claim(1, 2, vec![], 11);
+    r.launch(2, 1, 2, 2, Some(11));
+    r.get(2, 1, GetMode::Read);
+    r.claim(1, 2, vec![1], 11);
+    r.claim(1, 1, vec![], 11);
+    r.claim(1, 2, vec![1], 11);
+    premise(
+        r.tensor(1, GPU).is_some_and(|t| t.publisher == (1, 1) && t.retainers.iter().all(|x| x.2 == 2)),
+        "the discarded epoch 1's copy holds epoch 2's retainer alone",
+    );
+
+    r.reserve(2, Some(2), vec![]);
+    let s2 = r.allocate(2, GPU, 1);
+    premise(s2.is_some(), "epoch 2's allocation of one byte is admitted");
+    let s2 = s2.unwrap();
+    r.put(2, 1, TensorAccess::Shared, s2);
+    r.made(s2, 2);
+    r.allocate(2, GPU, 1);
+}
+
+/// A put of epoch 2 in place of the copy epoch 1, held and not published, put and reads.
+fn hidden_replace() {
+    let mut r = Rig::new();
+    r.head(1, 1);
+    r.claim(1, 1, vec![], 11);
+    r.claim(1, 2, vec![], 11);
+    r.launch(1, 1, 1, 1, Some(11));
+    r.launch(2, 1, 2, 2, Some(11));
+    let s1 = r.storage(1, GPU, 1);
+    r.put(1, 1, TensorAccess::Shared, s1);
+    let s2 = r.storage(2, GPU, 1);
+    r.put(2, 1, TensorAccess::Shared, s2);
+}
+
+/// Epoch 1's weights, offloaded to host storage, are restored onto the GPU, where its trial
+/// epoch 2 put the key: the restore would merge epoch 1's retainer into epoch 2's copy.
+fn hidden_merge() {
     let mut r = Rig::new();
     r.head(1, 1);
     r.claim(1, 1, vec![], 11);
@@ -385,38 +441,12 @@ fn unadmitted_replace() {
     r.launch(2, 1, 2, 2, Some(11));
     let s2 = r.storage(2, GPU, 1);
     r.put(2, 1, TensorAccess::Shared, s2);
+    premise(r.tensor(1, GPU).is_some_and(|t| t.publisher == (1, 2)), "epoch 2 holds the GPU copy");
     r.take(Input::Restore { head: 1, epoch: 1, tag: 8 });
     premise(r.moves.len() == 1, "the restore copies epoch 1's host storage");
     let (target, mv) = r.moves.pop_first().unwrap();
     r.made.insert(target, 1);
     r.take(mv.done(1));
-    r.claim(1, 1, vec![2], 11);
-    premise(
-        r.tensor(1, GPU).is_some_and(|t| t.publisher == (1, 2) && t.retainers.iter().any(|x| x.2 == 1)),
-        "the discarded epoch 2's copy holds epoch 1's retainer",
-    );
-
-    r.reserve(1, Some(2), vec![]);
-    let s3 = r.allocate(1, GPU, 1);
-    premise(s3.is_some(), "epoch 1's allocation of one byte is admitted");
-    let s3 = s3.unwrap();
-    r.put(1, 1, TensorAccess::Shared, s3);
-    r.made(s3, 2);
-    r.allocate(1, GPU, 1);
-}
-
-/// A put of epoch 2 in place of the copy epoch 1, held and not published, put and reads.
-fn hidden_replace() {
-    let mut r = Rig::new();
-    r.head(1, 1);
-    r.claim(1, 1, vec![], 11);
-    r.claim(1, 2, vec![], 11);
-    r.launch(1, 1, 1, 1, Some(11));
-    r.launch(2, 1, 2, 2, Some(11));
-    let s1 = r.storage(1, GPU, 1);
-    r.put(1, 1, TensorAccess::Shared, s1);
-    let s2 = r.storage(2, GPU, 1);
-    r.put(2, 1, TensorAccess::Shared, s2);
 }
 
 /// A process that stated no token reserves.
@@ -560,12 +590,13 @@ fn discarded_reuse() {
 }
 
 fn main() {
-    let scenarios: [(&str, fn()); 15] = [
+    let scenarios: [(&str, fn()); 16] = [
         ("ShrinkingLimit", shrinking_limit),
         ("NoAdmission", no_admission),
         ("StatedAdmission", stated_admission),
         ("UnadmittedReplace", unadmitted_replace),
         ("HiddenReplace", hidden_replace),
+        ("HiddenMerge", hidden_merge),
         ("StaleAccess", stale_access),
         ("ForeignRead", foreign_read),
         ("TrialVisible", trial_visible),

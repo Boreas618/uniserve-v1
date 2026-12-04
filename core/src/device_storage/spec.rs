@@ -414,6 +414,15 @@ impl DeviceStorageSpec {
         self.dep_of(t.publisher.0).discarded.contains(t.publisher.1)
     }
 
+    /// `SeenBy(t, c)` in `DeviceStorage.tla`: every retainer of `t` reads copy `c` of its
+    /// deployment, because `c` is of the retainer's epoch or of an epoch that is not private, or
+    /// the epoch that published `c` was discarded. A relocation merges `t` into `c` only then.
+    pub open spec fn seen_by(self, t: SpecTensor, c: SpecTensor) -> bool {
+        ||| self.dropped(c)
+        ||| !self.dep_of(c.publisher.0).private_epochs().contains(c.publisher.1)
+        ||| forall|r: Retainer| #[trigger] t.retainers.contains(r) ==> r.2 == c.publisher.1
+    }
+
     /// `Superseded(w, p)` in `DeviceStorage.tla`.
     pub open spec fn superseded(self, w: ProcId, p: ProcId) -> bool {
         ||| !self.is_held(w)

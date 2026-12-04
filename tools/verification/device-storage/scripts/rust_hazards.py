@@ -7,12 +7,12 @@ shipped machine by changing the guard the design puts against it, found verbatim
 shipped source, and the run shows the property of `properties/StorageSafety.tla` the
 change breaks. The workspace is never modified.
 
-  Fifteen hazards of the machine itself: a harness (`HARNESS_RS`) drives the machine
+  Sixteen hazards of the machine itself: a harness (`HARNESS_RS`) drives the machine
   through its public API only, as a backend does: it answers each output by consuming it
   (`Allocate::done`, `Move::done`, ...), records the size its allocator made each storage,
   and after every input checks on the machine's images the properties
-  `StorageSafety.tla` states: of steps, `Scoped`, `SessionScoped` and `CopyKept` (S2) and
-  `Retired` (S5); of states, `QuotaBound` (S1, every storage counted at the size its
+  `StorageSafety.tla` states: of steps, `Scoped`, `SessionScoped`, `CopyKept` and
+  `MergeSeen` (S2) and `Retired` (S5); of states, `QuotaBound` (S1, every storage counted at the size its
   allocator made it), `OneWriter` (S2), `ReservedLive` (S3) and `Layout`'s `WithinStorage`,
   `OwnStorage`, `ExclusiveAlone` and `StorageHeld` (S8). It prints
   `VIOLATED:<property>` at the first property that fails. Each hazard has a scenario: the
@@ -25,6 +25,8 @@ change breaks. The workspace is never modified.
                                                  counts only at the size asked)
     - `HiddenReplace`        -> `CopyKept`      (a put takes the place of a copy a held,
                                                  unpublished epoch reads)
+    - `HiddenMerge`          -> `MergeSeen`     (a restore merges a retainer into a copy
+                                                 a held, unpublished epoch reads)
     - `StaleAccess`          -> `Scoped`        (a process of no current claim reserves)
     - `ForeignRead`          -> `Scoped`        (a process reads another deployment's copy)
     - `TrialVisible`         -> `Scoped`        (an epoch maps another epoch's trial copy)
@@ -169,7 +171,7 @@ HAZARDS: tuple[Hazard, ...] = (
     ),
     # The design's put names only an allocation its caller was granted at the size the
     # allocator observed (`check_puts`); the change also takes one still being created, here
-    # one that takes the place of a discarded epoch's copy a restore merged a retainer into.
+    # one that takes the place of a discarded epoch's copy another epoch still retains.
     Hazard(
         "UnadmittedReplace",
         "QuotaBound",
@@ -180,6 +182,20 @@ HAZARDS: tuple[Hazard, ...] = (
                         StorageState::Allocated(StorageHolder::Proc(q)) => q == p,""",
                 """                    let held = match rec.state {
                         StorageState::Allocated(StorageHolder::Proc(q)) | StorageState::Allocating(StorageHolder::Proc(q)) => q == p,""",
+            ),
+        ),
+    ),
+    # A relocation merges a copy into the copy of its key at the location only when its
+    # retainers read that copy (`relocation`); the change lets a restore merge the served
+    # epoch's retainer into its trial's copy.
+    Hazard(
+        "HiddenMerge",
+        "MergeSeen",
+        (
+            mutation(
+                "moves.rs",
+                "if !self.seen_by(t, c) {",
+                "if false && !self.seen_by(t, c) {",
             ),
         ),
     ),
