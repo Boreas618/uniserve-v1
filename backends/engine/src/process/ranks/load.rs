@@ -426,6 +426,7 @@ impl LoadedRank {
             worker: Arc::downgrade(worker),
             device,
             fraction,
+            lent: self.model_runner.lent().min(fraction),
             client: Arc::clone(client),
             weights: Arc::clone(store),
             cache,

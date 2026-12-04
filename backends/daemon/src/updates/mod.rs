@@ -1453,6 +1453,14 @@ impl Updater {
         self.origin.checked_add(Duration::from_nanos(ends_ns))
     }
 
+    /// How long update `number`'s trial runs, while it stands on trial.
+    pub(crate) fn trial_length(&self, number: u64) -> Option<Duration> {
+        let state = self.lock();
+        let snapshot = state.core.snapshot()?;
+        (snapshot.number == number && snapshot.stage == core::Stage::Trial)
+            .then(|| Duration::from_nanos(snapshot.trial_ns))
+    }
+
     /// Commits update `number` once its trial reached its end with nothing rolling it back.
     pub(crate) fn conclude(&self, number: u64) {
         let mut state = self.lock();

@@ -305,6 +305,7 @@ pub(crate) fn scripted_client_with(
                     ) {
                         let draining = wire::State {
                             state: wire::EngineState::Draining as i32,
+                            held: false,
                             info: None,
                             error: String::new(),
                         };
@@ -395,6 +396,7 @@ pub(crate) fn scripted_client_with(
                     })) => {
                         let stopped = wire::State {
                             state: wire::EngineState::Stopped as i32,
+                            held: false,
                             info: None,
                             error: String::new(),
                         };

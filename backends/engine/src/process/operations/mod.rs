@@ -370,30 +370,34 @@ pub(crate) fn settle_raises(
         .context("raising the processes' reservations to what they hold past the update")
 }
 
-/// Lowers every rank's share of its GPU to `fractions`'s, by the rank's number
-/// (`ResizeCache { Fraction }`, `mem_fraction_static` lowered): each GPU's cache gives back its
-/// tail segments, the blocks the shrink evicts demoted to the host tier first, until the GPU's
-/// usage fits the lower limit ([`make_room`], whose requests are waited for within `wait`), and
-/// every rank then reserves under it. A share that does not fall gives nothing back.
+/// Sets every rank's share of its GPU to `fractions`'s, by the rank's number, and the fraction
+/// an epoch update lends the quota beside it to `lent` (`ResizeCache { Fraction }`): each GPU's
+/// cache gives back its tail segments until it fits the part of the new limit the cache may
+/// fill, the lend aside ([`make_room`], whose requests are waited for within `wait`; with
+/// `demote` the blocks the shrink evicts are stored to the host tier first and the requests that
+/// hold the tail give way), and every rank then reserves under the share with the lend. A share
+/// that does not fall gives nothing back, and neither does a lend that grows or ends: the cache
+/// never took any of it.
 ///
 /// # Errors
 ///
 /// As [`make_room`], with nothing changed, when the cache cannot give back enough; the quota's
-/// refusal of the lower limit.
-pub(crate) fn lower_fractions(
+/// refusal of the new limit.
+pub(crate) fn set_shares(
     schedulers: &[Sender<Message>],
     head: &Mutex<StorageClient>,
     binding: &WeightBinding,
-    fractions: &BTreeMap<u32, f64>,
+    (fractions, lent): (&BTreeMap<u32, f64>, f64),
+    demote: bool,
     wait: Duration,
 ) -> Result<()> {
     let lowered = binding.lowered_limits(fractions)?;
     if !lowered.is_empty() {
-        make_room(schedulers, head, binding, (0, &lowered), true, wait)?;
+        make_room(schedulers, head, binding, (0, &lowered), demote, wait)?;
     }
     binding
-        .set_fractions(fractions)
-        .context("reserving under the lower shares of the GPUs")
+        .set_fractions(fractions, lent)
+        .context("reserving under the shares of the GPUs")
 }
 
 /// Flushes the cache (`flush`, `docs/admin.md`, Operations): at one boundary every scheduler

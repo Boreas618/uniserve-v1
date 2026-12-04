@@ -615,8 +615,15 @@ impl ModelRunner {
         // the device memory outside the quota, which both epochs then divide; its own share, which
         // its division numbers its cache from, stays the deployment's.
         let device = WorkerGroupConfig::device_fraction(groups, &group.ranks[position], deployment)
-            + super::model::lent(&self.launch);
+            + self.lent();
         Ok((group.fraction(deployment), device.min(1.0)))
+    }
+
+    /// The part of the device fraction [`Self::fractions`] states that the leader lends an epoch
+    /// update's target beside its predecessor ([`super::model::lent`]): the target's warm process
+    /// and graph pools may take it, its KV cache never does (`binding::Rank::lent`).
+    pub(crate) fn lent(&self) -> f64 {
+        super::model::lent(&self.launch)
     }
 }
 

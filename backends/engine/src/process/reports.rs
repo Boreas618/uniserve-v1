@@ -43,9 +43,22 @@ impl MainProcess {
             state: self.lifecycle.state() as i32,
             info,
             error: String::new(),
+            held: self.held(),
         };
         tracing::info!(state = ?self.lifecycle.state(), "stating what this engine is");
         self.broadcast(&from_engine::Kind::State(state));
+    }
+
+    /// Whether the engine serves with its schedulers held: an epoch update's target from its
+    /// promotion until it settled its memory (`epoch::settle`), stated on a link that agreed on
+    /// `proto::LEND` or later, which no earlier link can carry.
+    fn held(&self) -> bool {
+        matches!(self.lifecycle, super::Lifecycle::Serving)
+            && self.agreed.0 >= proto::LEND
+            && self
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.settle.is_some())
     }
 
     /// What the daemon records of this engine: the limits every request is checked against, its
@@ -266,6 +279,7 @@ impl MainProcess {
             state: wire::EngineState::Failed as i32,
             info: None,
             error: reason.clone(),
+            held: false,
         }));
         self.lose();
         self.report(report);
@@ -885,6 +899,7 @@ impl MainProcess {
             state: self.lifecycle.state() as i32,
             info: self.announced.clone(),
             error: String::new(),
+            held: self.held(),
         };
         self.send(front, from_engine::Kind::State(state), None);
         tracing::info!(daemon = address, front, "a daemon attached to this engine");
@@ -975,14 +990,21 @@ impl MainProcess {
                 })
             }
             Ok(wire::CacheChange::Fraction) => {
-                let (config, fractions) = match lowered_shares(&self.launch.engine_config, resize) {
-                    Ok(lowered) => lowered,
-                    Err(error) => return self.operated(front, id, Err(error)),
-                };
+                let (config, fractions, lent) =
+                    match lowered_shares(&self.launch.engine_config, resize) {
+                        Ok(lowered) => lowered,
+                        Err(error) => return self.operated(front, id, Err(error)),
+                    };
                 let wait = self.launch.engine_config.worker.compare_timeout;
                 Box::new(move || {
-                    let lowered =
-                        operations::lower_fractions(&schedulers, &head, &binding, &fractions, wait);
+                    let lowered = operations::set_shares(
+                        &schedulers,
+                        &head,
+                        &binding,
+                        (&fractions, lent),
+                        true,
+                        wait,
+                    );
                     Completed::FractionsLowered {
                         front,
                         id,
@@ -1000,21 +1022,30 @@ impl MainProcess {
     }
 }
 
-/// The engine configuration `resize` lowers the shares of the GPUs of, and every deployment
-/// rank's share of its GPU under it, by the rank's number (`WorkerGroupConfig::device_fraction`):
-/// the deployment's `mem_fraction_static` and each group's own share the command states.
+/// The engine configuration `resize` sets the shares of the GPUs of, every deployment rank's
+/// share of its GPU under it, by the rank's number (`WorkerGroupConfig::device_fraction`), and
+/// the fraction of each GPU an epoch update lends the quota beside the shares
+/// (`ResizeCache::lent`): the deployment's `mem_fraction_static` and each group's own share the
+/// command states. The configuration states the shares alone, which a relaunch divides by: the
+/// lend is the update's, never the deployment's.
 ///
 /// # Errors
 ///
-/// A share that is no fraction of a GPU, or a rank the configuration's groups do not place.
+/// A share that is no fraction of a GPU, a lend that is none, or a rank the configuration's
+/// groups do not place.
 pub(super) fn lowered_shares(
     config: &proto::config::EngineConfig,
     resize: &wire::ResizeCache,
-) -> Result<(proto::config::EngineConfig, BTreeMap<u32, f64>)> {
+) -> Result<(proto::config::EngineConfig, BTreeMap<u32, f64>, f64)> {
     let share = |fraction: f64| fraction.is_finite() && fraction > 0.0 && fraction <= 1.0;
     anyhow::ensure!(
         share(resize.deployment_fraction) && resize.group_fractions.values().copied().all(share),
         "the shares of the GPUs must be fractions in (0, 1]"
+    );
+    anyhow::ensure!(
+        resize.lent.is_finite() && (0.0..1.0).contains(&resize.lent),
+        "the fraction an update lends must lie in [0, 1), not {}",
+        resize.lent
     );
     let mut lowered = config.clone();
     lowered.mem_fraction_static = resize.deployment_fraction;
@@ -1024,7 +1055,7 @@ pub(super) fn lowered_shares(
         }
     }
     let fractions = device_fractions(&lowered)?;
-    Ok((lowered, fractions))
+    Ok((lowered, fractions, resize.lent))
 }
 
 /// The fraction of its GPU each rank of `config` states as its quota limit, by rank: its group's

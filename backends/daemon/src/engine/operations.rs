@@ -35,9 +35,11 @@ impl EngineClient {
             EngineOp::ReadTargetLost => self.read_target_lost().await,
             EngineOp::ResizeCache(change) => self.resize_cache(change).await,
             EngineOp::ReserveStorage(devices) => self.reserve_storage(devices).await,
-            EngineOp::LowerFractions { deployment, groups } => {
-                self.lower_fractions(deployment, groups).await
-            }
+            EngineOp::LowerFractions {
+                deployment,
+                groups,
+                lent,
+            } => self.lower_fractions(deployment, groups, lent).await,
             EngineOp::HandleBytes {
                 connection,
                 input,
@@ -550,17 +552,37 @@ impl EngineClient {
         .map(|_| EngineReply::Empty)
     }
 
+    /// States the engine's shares of its GPUs (`deployment`, each group's in `groups`) and the
+    /// fraction an epoch update lends its quota beside them (`lent`). An engine whose link agreed
+    /// on a version before [`proto::LEND`] knows no lend: it is sent the shares with the lend
+    /// added, as every share was raised before. That branch leaves when the window's oldest
+    /// version passes [`proto::LEND`].
     async fn lower_fractions(
         &self,
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
+        lent: f64,
     ) -> Result<EngineReply, String> {
+        let separate = self
+            .interface()
+            .is_none_or(|version| version >= proto::LEND);
+        let (deployment, groups, lent) = if separate {
+            (deployment, groups, lent)
+        } else {
+            let raised = |share: f64| (share + lent).min(1.0);
+            let groups = groups
+                .into_iter()
+                .map(|(group, share)| (group, raised(share)))
+                .collect();
+            (raised(deployment), groups, 0.0)
+        };
         self.ask(move |id| {
             wire::engine_command::Kind::ResizeCache(wire::ResizeCache {
                 id,
                 change: wire::CacheChange::Fraction as i32,
                 deployment_fraction: deployment,
                 group_fractions: groups.into_iter().collect(),
+                lent,
                 ..wire::ResizeCache::default()
             })
         })

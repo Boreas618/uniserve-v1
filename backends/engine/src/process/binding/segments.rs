@@ -572,6 +572,31 @@ impl WeightBinding {
         Ok(gpus)
     }
 
+    /// Whether epoch `epoch` still takes part in any reservation of the quota of a GPU of this
+    /// process's ranks (`division::held_by`): until the claim that retires it, the KV segments it
+    /// shares with its successor count in the quota however few of them the successor maps. The
+    /// claim retires an epoch on every host at once, so a scheduler node reads its own GPUs.
+    ///
+    /// # Errors
+    ///
+    /// When a rank's quota cannot be read.
+    pub(crate) fn holds_storage_of(&self, epoch: u64) -> Result<bool> {
+        let mut devices: BTreeMap<DeviceId, Arc<StorageClient>> = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            devices
+                .entry(rank.device)
+                .or_insert_with(|| Arc::clone(&rank.client));
+        }
+        for (device, client) in devices {
+            let (quota, _) = client.usage(device)?;
+            if division::held_by(&quota, epoch) > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The room each GPU of the ranks that hold `regions` (each region's worker groups and
     /// number), this process's then every peer's, must hold beside everything it reserves for the
     /// process's warm process to fit beside the start's segments: one [`DeviceRoom`] per GPU whose
@@ -617,14 +642,23 @@ impl WeightBinding {
                 .entry(rank.device)
                 .or_insert_with(|| Arc::clone(&rank.client));
         }
+        // The growth parts of the standing update rooms of each device's ranks, which the
+        // process's reservation holds beside what it measures (`Self::reserve_serving`): the
+        // room asked for is the room the reservation takes.
+        let mut growths: BTreeMap<DeviceId, u64> = BTreeMap::new();
+        for rank in &self.ranks {
+            let rank = lock(rank);
+            *growths.entry(rank.device).or_default() += rank.growth_reserve.bytes();
+        }
 
         let nvml = Nvml::init()?;
         let pools = self.device_pools();
         let mut rooms = Vec::new();
         for (device, client) in devices {
             let (graphs, unattributed) = pools.get(&device).cloned().unwrap_or_default();
-            // The warm process, its graphs instantiated.
-            let process = measure(&nvml, device, &graphs, unattributed)?;
+            // The warm process, its graphs instantiated, with its growth part: what it reserves.
+            let process = measure(&nvml, device, &graphs, unattributed)?
+                .saturating_add(growths.get(&device).copied().unwrap_or(0));
             let (quota, _) = client.usage(device)?;
             let lacking = division::excess(&quota, client.epoch(), process)?;
             if lacking == 0 {
@@ -727,7 +761,7 @@ impl WeightBinding {
                 continue;
             };
 
-            facts.push((rank.device.uuid()?.0, room_of(&rank)?, table, unit_bytes));
+            facts.push((rank.device.uuid()?.0, cache_room(&rank)?, table, unit_bytes));
         }
         Ok(facts)
     }

@@ -167,6 +167,20 @@ impl Room {
         let free = self.free.saturating_add(given_back);
         bytes <= quota.min(free)
     }
+
+    /// This room without `lent` bytes of the quota's limit: the room of what an epoch update
+    /// lends the quota beside the deployment's share is none of the KV cache's. Usage past the
+    /// share then shows as `quota_deficit`, which a give-back covers before the lend returns.
+    #[must_use]
+    pub(crate) fn lending(self, lent: u64) -> Self {
+        Self {
+            quota: self.quota.saturating_sub(lent),
+            quota_deficit: self
+                .quota_deficit
+                .saturating_add(lent.saturating_sub(self.quota)),
+            ..self
+        }
+    }
 }
 
 /// What a rank responds of an expert commit.
@@ -286,6 +300,31 @@ mod tests {
             ..grown
         };
         assert_eq!(released.settle_raise(), 0);
+    }
+
+    /// The KV cache never takes what an epoch update lends the quota: a quota whose room is
+    /// all lend holds no segment, and a cache that holds part of the lend owes it back before
+    /// any segment fits again.
+    #[test]
+    fn the_cache_holds_nothing_of_a_lend() {
+        let room = Room {
+            quota: 3_000,
+            quota_deficit: 0,
+            free: 10_000,
+            elsewhere: 0,
+        };
+
+        // A lend of 2,000 leaves the cache 1,000 of the quota's 3,000.
+        let lent = room.lending(2_000);
+        assert!(lent.holds(1_000, 0));
+        assert!(!lent.holds(1_001, 0));
+
+        // A lend of 5,000 past the quota's room of 3,000: the cache holds 2,000 of it, which a
+        // give-back of 2,000 returns before even one more byte fits.
+        let owed = room.lending(5_000);
+        assert_eq!((owed.quota, owed.quota_deficit), (0, 2_000));
+        assert!(owed.holds(0, 2_000));
+        assert!(!owed.holds(1, 2_000));
     }
 
     /// The ask is the room the quota holds now and what the start lacks, together.

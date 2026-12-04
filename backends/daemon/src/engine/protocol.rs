@@ -65,10 +65,13 @@ pub enum EngineOp {
     ResizeCache(wire::CacheChange),
     /// Gives back the tail of the KV cache until the quota of each named GPU holds its bytes.
     ReserveStorage(std::collections::BTreeMap<storage::manifest::Gpu, u64>),
-    /// Lowers every rank's GPU share to `deployment` and per-group shares.
+    /// Sets every rank's GPU share to `deployment` and per-group shares, and the fraction of
+    /// each GPU an epoch update lends the quota beside them (`lent`, zero outside an update),
+    /// which the engine's KV cache never grows into.
     LowerFractions {
         deployment: f64,
         groups: std::collections::BTreeMap<String, f64>,
+        lent: f64,
     },
     /// Forwards raw connection bytes to the engine's wasm protocol `Handler`. `store` is the
     /// observation store whose tables the handler fetches through cursors (`wire::Fetch`): the ones

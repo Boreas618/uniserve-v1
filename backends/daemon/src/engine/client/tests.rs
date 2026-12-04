@@ -294,6 +294,7 @@ fn faulting(
 fn undefined_state() -> wire::from_engine::Kind {
     wire::from_engine::Kind::State(wire::State {
         state: 99,
+        held: false,
         info: None,
         error: String::new(),
     })
@@ -421,6 +422,7 @@ async fn an_engine_that_states_its_failure_has_ended_only_once_its_process_was_r
     *lock(&process) = Some(std::thread::spawn(move || {
         let failed = wire::State {
             state: wire::EngineState::Failed as i32,
+            held: false,
             info: None,
             error: "a fatal worker error".to_owned(),
         };
@@ -599,6 +601,7 @@ async fn the_page_seeds_an_engine_states_again_replace_the_ones_it_started_with(
     let info = engine_info();
     let switched = wire::State {
         state: wire::EngineState::Serving as i32,
+        held: false,
         info: Some(wire::EngineInfo {
             limits: Some((&info.limits).into()),
             schedulers: info.schedulers,
@@ -1364,4 +1367,88 @@ async fn an_earlier_engine_s_step_is_the_events_already_received() {
     };
     assert!(matches!(second, Event::TextToken { id: 2, .. }));
     drop(stepping.join().unwrap());
+}
+
+/// The fractions an engine is sent for an epoch update's lend, as `engine` receives them over a
+/// client that agreed on `version` (`None`: this build's newest): the deployment's share, and
+/// the lend the command states.
+async fn stated_shares(version: Option<u32>) -> (f64, f64) {
+    let supervision = Supervision::serve(|_| Ok(()));
+    let (client, mut engine) = linked(supervised(7, &supervision));
+    let client = match version {
+        Some(version) => client.speaking(version),
+        None => client,
+    };
+    let answering = std::thread::spawn(move || {
+        let (frame, _) = engine.recv_next_with::<wire::ToEngine>().unwrap();
+        let Some(to_engine::Kind::Engine(wire::EngineCommand {
+            kind: Some(wire::engine_command::Kind::ResizeCache(resize)),
+        })) = frame.kind
+        else {
+            panic!("the engine receives ResizeCache, not {frame:?}");
+        };
+        engine
+            .deliver(&wire::FromEngine {
+                kind: Some(from_engine::Kind::Operated(wire::Operated {
+                    id: resize.id,
+                    error: String::new(),
+                    reports: None,
+                })),
+            })
+            .unwrap();
+        (resize.deployment_fraction, resize.lent)
+    });
+    client
+        .operate(EngineOp::LowerFractions {
+            deployment: 0.85,
+            groups: std::collections::BTreeMap::new(),
+            lent: 0.125,
+        })
+        .await
+        .unwrap();
+    answering.join().unwrap()
+}
+
+/// An engine of `LEND` or later is sent its share and the update's lend apart, so its KV cache
+/// keeps to the share; an earlier engine, which knows no lend, is sent the share with the lend
+/// added, as every raise was stated before.
+#[tokio::test]
+async fn a_lend_is_stated_apart_only_to_an_engine_that_knows_it() {
+    assert_eq!(stated_shares(None).await, (0.85, 0.125));
+    assert_eq!(stated_shares(Some(proto::STEP_EVENTS)).await, (0.975, 0.0));
+}
+
+/// An engine that serves with its schedulers held (an epoch update's target before it settled)
+/// is seen held until it states that it serves without the hold; any other state holds nothing.
+#[tokio::test]
+async fn a_target_is_held_until_it_states_that_it_admits() {
+    let supervision = Supervision::serve(|_| Ok(()));
+    let (client, mut engine) = linked(supervised(7, &supervision));
+    let mut held = client.held();
+    assert!(!*held.borrow_and_update());
+
+    let serving = |held: bool| wire::FromEngine {
+        kind: Some(from_engine::Kind::State(wire::State {
+            state: wire::EngineState::Serving as i32,
+            held,
+            ..wire::State::default()
+        })),
+    };
+    let within = std::time::Duration::from_secs(10);
+
+    engine.deliver(&serving(true)).unwrap();
+    tokio::time::timeout(within, held.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(*held.borrow_and_update());
+    assert_eq!(client.state(), EngineState::Serving);
+
+    engine.deliver(&serving(false)).unwrap();
+    tokio::time::timeout(within, held.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!*held.borrow_and_update());
+    assert_eq!(client.state(), EngineState::Serving);
 }

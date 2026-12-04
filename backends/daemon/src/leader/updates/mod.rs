@@ -1252,10 +1252,12 @@ impl Leader {
         let target_layouts: Vec<_> = configs.iter().map(EngineConfig::layout).collect();
 
         // The targets load, divide and warm up beside the serving epoch in the device memory
-        // outside the quota, which the update lends the quota until each target's predecessor
-        // exited: each target states its own fraction with the lent one, and the serving engines
-        // are raised to it below. A target settles in its own fraction once its predecessor
-        // exited (`Predecessor::lent`); a rollback lowers the serving engines again.
+        // outside the quota, which the update lends the quota: each target states its own
+        // fraction with the lent one (`Predecessor::lent`), and the serving engines state the
+        // lend beside their shares below. No KV cache grows into a lend. A target settles once
+        // its predecessor exited and returns the lend once its cache fits its own share, at its
+        // settle or at its first grow after the commit retired its predecessor's storage; a
+        // rollback ends the serving engines' lend again.
         let target_fraction = engine
             .parallel
             .worker_groups
@@ -1295,7 +1297,7 @@ impl Leader {
             epoch = target_epoch,
             lent,
             "the update lends the quota this fraction of each GPU, which its devices hold free \
-             outside every quota, until each target's predecessor exited"
+             outside every quota, until each target's KV cache fits its own share"
         );
 
         let mut launches = Vec::new();
@@ -1355,12 +1357,13 @@ impl Leader {
         record.previous = None;
         record.generation = None;
 
-        // Each moved serving replica states the target's fraction with the lent one, as its
-        // targets do, so the Storage Server's quota bound (`QuotaBound`), whose limit is the
-        // least any epoch states, holds the targets beside the serving epoch. Every path out of
-        // the update but its commit states the serving fractions again (`follow_epoch`); a
-        // commit retires the serving epoch's statement, and each target stated its own once its
-        // predecessor exited.
+        // Each moved serving replica states the lend beside its shares, so its limit reaches the
+        // target's fraction with the lent one, as its targets state it, and the Storage Server's
+        // quota bound (`QuotaBound`), whose limit is the least any epoch states, holds the
+        // targets beside the serving epoch; its KV cache keeps to its shares (`ResizeCache::lent`).
+        // Every path out of the update but its commit ends the serving lend again
+        // (`follow_epoch`); a commit retires the serving epoch's statement, and each target
+        // returns its own lend once its KV cache fits its share.
         let mut raised_fractions = Vec::new();
         for &index in &moved {
             let Some(replica) = replicas.get(index) else {
@@ -1377,10 +1380,12 @@ impl Leader {
                 .iter()
                 .filter_map(|group| Some((group.id.0.clone(), group.mem_fraction_static?)))
                 .collect();
+            // The serving engine keeps its shares, which its KV cache fills, and states the lend
+            // beside them: the most any of its shares must rise by to reach its target's share
+            // with the update's lend, which its cache never grows into.
             let raised_dep = prev_dep.max((engine.mem_fraction_static + lent).min(1.0));
-            let mut raised_groups = prev_groups.clone();
-            let mut any_raised = raised_dep > prev_dep;
-            for (group_id, frac) in &mut raised_groups {
+            let mut serving_lent = raised_dep - prev_dep;
+            for (group_id, frac) in &prev_groups {
                 let target_group_frac = engine
                     .parallel
                     .worker_groups
@@ -1389,16 +1394,14 @@ impl Leader {
                     .and_then(|g| g.mem_fraction_static)
                     .unwrap_or(engine.mem_fraction_static);
                 let target_group_frac = (target_group_frac + lent).min(1.0);
-                if target_group_frac > *frac {
-                    *frac = target_group_frac;
-                    any_raised = true;
-                }
+                serving_lent = serving_lent.max(target_group_frac - frac);
             }
-            if any_raised {
+            if serving_lent > 0.0 {
                 client
                     .operate(EngineOp::LowerFractions {
-                        deployment: raised_dep,
-                        groups: raised_groups,
+                        deployment: prev_dep,
+                        groups: prev_groups.clone(),
+                        lent: serving_lent,
                     })
                     .await
                     .map_err(|error| {
@@ -1408,9 +1411,10 @@ impl Leader {
                     })?;
                 info!(
                     replica = replica.ordinal(),
-                    previous = prev_dep,
-                    raised = raised_dep,
-                    "raised serving replica GPU quota fraction ahead of epoch update"
+                    share = prev_dep,
+                    lent = serving_lent,
+                    "the serving replica states the update's lend beside its share, which its KV \
+                     cache keeps to"
                 );
                 raised_fractions.push((index, prev_dep, prev_groups));
             }
@@ -1526,6 +1530,7 @@ impl Leader {
                             .operate(EngineOp::LowerFractions {
                                 deployment: prev_dep,
                                 groups: prev_groups,
+                                lent: 0.0,
                             })
                             .await;
                     }

@@ -275,6 +275,7 @@ fn an_update_target_world_welcomes_its_peer_while_its_scheduler_node_starts() {
 fn parked() -> wire::State {
     wire::State {
         state: wire::EngineState::Parked as i32,
+        held: false,
         info: Some(wire::EngineInfo {
             limits: Some(wire::GenerationLimits::default()),
             schedulers: 1,

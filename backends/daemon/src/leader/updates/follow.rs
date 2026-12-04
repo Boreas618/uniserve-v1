@@ -136,6 +136,7 @@ impl Replica {
                 .operate(EngineOp::LowerFractions {
                     deployment,
                     groups: groups.clone(),
+                    lent: 0.0,
                 })
                 .await
                 .map_err(|error| {
@@ -185,15 +186,16 @@ impl Replica {
         }
     }
 
-    /// Waits for the next thing an update's follower acts on: the update's next phase, or the
-    /// end of its trial, which commits it. The controllers judge the trial apart from its
-    /// followers (`updates::controllers`).
+    /// Waits for the next thing an update's follower acts on: the update's next phase, or
+    /// `ends`, when its trial may end, which commits it (`None` while nothing may end it: an
+    /// update not on trial, or one whose targets do not all admit yet). The controllers judge
+    /// the trial apart from its followers (`updates::controllers`).
     async fn next_phase(
         updater: &crate::updates::Updater,
         number: u64,
         phases: &mut watch::Receiver<Option<(u64, Phase)>>,
+        ends: Option<Instant>,
     ) -> Option<Phase> {
-        let ends = updater.ends(number);
         let expiry = async {
             match ends {
                 Some(ends) => tokio::time::sleep_until(ends.into()).await,
@@ -276,7 +278,7 @@ impl Replica {
                 Some(Phase::RolledBack | Phase::Abandoned) | None => return,
                 Some(Phase::Preparing | Phase::Switching | Phase::Trial) => {}
             }
-            phase = Self::next_phase(updater, number, &mut phases).await;
+            phase = Self::next_phase(updater, number, &mut phases, updater.ends(number)).await;
         }
     }
 
@@ -362,6 +364,7 @@ impl Replicas {
                             .operate(EngineOp::LowerFractions {
                                 deployment: prev_dep,
                                 groups: prev_groups,
+                                lent: 0.0,
                             })
                             .await;
                     }
@@ -518,7 +521,12 @@ impl Replicas {
                     }
                 }
                 () = updater.relaunch_wanted() => {}
-                next = Replica::next_phase(updater, number, &mut phases) => {
+                next = Replica::next_phase(
+                    updater,
+                    number,
+                    &mut phases,
+                    updater.ends(number),
+                ) => {
                     phase = next;
                 }
             }
@@ -657,6 +665,10 @@ impl Replicas {
             before.iter().map(|(client, _)| client.clone()).collect();
         let mut relaunched: Vec<Option<Result<Vec<u64>, String>>> = vec![None; previous.len()];
         let mut returned = false;
+        // When every target was first seen admitting: a target serves from its promotion with its
+        // schedulers held until it settled its memory once its predecessor exited, and the trial
+        // judges, and its end commits, only targets that admit (`trial_end`).
+        let mut admitted: Option<Instant> = None;
         let mut phase = updater.phase_of(number);
         while phase.is_some_and(|phase| !phase.ended()) {
             if phase == Some(Phase::Trial) && !began {
@@ -840,6 +852,24 @@ impl Replicas {
                     updater.done(|now_ns| revoke.revoked(now_ns));
                 }
             }
+            // The holds are read after their receivers are made, so a target that admits between
+            // the read and the wait below wakes it.
+            let mut holds: Vec<watch::Receiver<bool>> =
+                clients.iter().map(|client| client.held()).collect();
+            let admits = holds.iter_mut().all(|held| !*held.borrow_and_update());
+            admitted = match (admits, admitted) {
+                (true, Some(at)) => Some(at),
+                (true, None) => {
+                    info!(epoch, "every target of the update admits");
+                    Some(Instant::now())
+                }
+                (false, _) => None,
+            };
+            let ends = if returned {
+                updater.ends(number)
+            } else {
+                trial_end(updater.ends(number), admitted, updater.trial_length(number))
+            };
             tokio::select! {
                 changed = served.changed() => {
                     if changed.is_err() {
@@ -853,7 +883,8 @@ impl Replicas {
                         break;
                     }
                 }
-                next = Replica::next_phase(updater, number, &mut phases) => phase = next,
+                () = any_change(&mut holds), if !admits => {}
+                next = Replica::next_phase(updater, number, &mut phases, ends) => phase = next,
             }
         }
 
@@ -878,5 +909,68 @@ impl Replicas {
         for replica in active {
             replica.leave_update(true);
         }
+    }
+}
+
+/// When an epoch update on trial may commit: at the trial's end (`ends`) once every target
+/// admits, and not before a whole trial (`length`) has passed since they all admitted
+/// (`admitted`); `None` while a target still serves with its schedulers held, which no time ends.
+/// A target admits once it settled its memory after its predecessor's exit, which the trial's
+/// start (that predecessor's drain) precedes: an update that committed before then would report
+/// convergence for a target that admits nothing yet, and leave a target that fails to settle
+/// nothing to roll back to.
+fn trial_end(
+    ends: Option<Instant>,
+    admitted: Option<Instant>,
+    length: Option<Duration>,
+) -> Option<Instant> {
+    let admitted = admitted?;
+    let judged = length.map_or(admitted, |length| admitted + length);
+    ends.map(|ends| ends.max(judged))
+}
+
+/// Resolves once any of `holds` changes; never for none, or for one whose engine's client ended,
+/// which the engine's own end reports.
+async fn any_change(holds: &mut [watch::Receiver<bool>]) {
+    if holds.is_empty() {
+        return std::future::pending().await;
+    }
+    let changes = holds.iter_mut().map(|held| Box::pin(held.changed()));
+    let (changed, _, _) = futures::future::select_all(changes).await;
+    if changed.is_err() {
+        std::future::pending::<()>().await;
+    }
+}
+
+#[cfg(test)]
+mod trial_tests {
+    use std::time::{Duration, Instant};
+
+    use super::trial_end;
+
+    /// An update on trial commits only once every target admits, and then no sooner than a
+    /// whole trial after they did: a trial whose end passed while a target still held its
+    /// schedulers ends a trial's length after the admission instead.
+    #[test]
+    fn a_trial_ends_only_a_whole_trial_after_every_target_admits() {
+        let start = Instant::now();
+        let length = Duration::from_secs(5);
+        let ends = start + length;
+
+        // A target that still holds its schedulers: no end, however long the trial ran.
+        assert_eq!(trial_end(Some(ends), None, Some(length)), None);
+
+        // Every target admitted at the trial's start: the trial's own end.
+        assert_eq!(trial_end(Some(ends), Some(start), Some(length)), Some(ends));
+
+        // Every target admitted three seconds after the trial's end: a whole trial after that.
+        let late = ends + Duration::from_secs(3);
+        assert_eq!(
+            trial_end(Some(ends), Some(late), Some(length)),
+            Some(late + length)
+        );
+
+        // An update not on trial has no end to wait for.
+        assert_eq!(trial_end(None, Some(start), Some(length)), None);
     }
 }
