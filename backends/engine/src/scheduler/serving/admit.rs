@@ -208,7 +208,7 @@ impl Scheduler {
 
     /// Whether the waiting requests contend for the groups' slots: some slot is free, and fewer
     /// are free than requests wait. Which of them take the slots is then the schedule's choice,
-    /// as a waiting request's admission is (`docs/configuration.md`, "Schedules"): taking them
+    /// as a waiting request's admission is (`docs/configuration.md`, "Schedule"): taking them
     /// in arrival order would serve a schedule that orders waiting requests otherwise (shortest
     /// first, by priority) in arrival order whenever the slots bind. With no slot free nothing can
     /// enter, and the waiting requests are not lent; with a slot for every one, each enters at

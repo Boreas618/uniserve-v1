@@ -416,8 +416,8 @@ def test_block_bindings_on_two_hosts_release_cancelled_requests(
 
     Its worker groups lie on all eight devices, four on each host: a product
     its ranks on one host write and its ranks on the other read is copied
-    between the hosts by the reading host's Storage Server
-    (docs/minimax_h3/minimax_h3.md, Two hosts). The second host's daemon
+    between the hosts by the reading host's Storage Server. The second
+    host's daemon
     joins this host's leader and runs the ranks placed on its devices.
     """  # noqa: D205
     shapes = (SHORT, LONG)
@@ -455,8 +455,8 @@ def test_replicas_on_two_hosts_serve_complete_media(
 
     Each Ulysses4 replica, with its text encoder and decoders, lies on one
     host, so no block's group spans the hosts' main processes, and the
-    server places each request's work on the replicas of one host
-    (docs/minimax_h3/minimax_h3.md, Two hosts). Twice as many concurrent
+    server places each request's work on the replicas of one host. Twice
+    as many concurrent
     requests as the deployment admits reach both hosts' replicas, and each
     response is complete media.
     """

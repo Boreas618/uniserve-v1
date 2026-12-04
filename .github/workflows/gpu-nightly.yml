@@ -9,7 +9,7 @@ name: Nightly GPU suites
 # packages register, rustup, and nasm for the media component's build, which
 # the environment installs (`--extra media`) for the video cases. The cases
 # serve released checkpoints by Hugging Face repository and pinned revision
-# from the runner's Hugging Face cache (docs/testing.md).
+# from the runner's Hugging Face cache (tests/support/src/hlse_testing/assets.py).
 
 on:
   schedule:

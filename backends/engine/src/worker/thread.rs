@@ -234,7 +234,7 @@ impl Thread {
             }
 
             // A timeline shows each turn's host work beside the kernels it issues, under the
-            // batch it belongs to (`docs/profiling.md`); the range closes with the turn.
+            // batch it belongs to; the range closes with the turn.
             let range = profiling::ranges::range(job.range(), job.batch().map(|batch| batch.id.0));
             let turn = self.turn(job, started.saturating_duration_since(submitted));
             drop(range);

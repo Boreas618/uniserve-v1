@@ -10,7 +10,7 @@
 //! device memory go through the driver's batched calls (`cuMemcpyBatchAsync_v2`,
 //! `cuMemcpy3DBatchAsync_v2`): a batched call with a host end, page-locked or pageable, read in
 //! stream order or during the call, loses the device's context in a serving engine on GB200 with
-//! libcuda 580.82.07 (docs/known-issues.md, "Batched copies with a host end"), so a copy with a
+//! libcuda 580.82.07, so a copy with a
 //! page-locked end is submitted with a call of its own.
 
 mod pitched;

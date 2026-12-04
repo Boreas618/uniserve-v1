@@ -626,8 +626,7 @@ pub(crate) fn start(
     })?;
 
     // CUPTI accepts one subscriber per process, and what it observes begins at the subscription,
-    // so a process that serves on devices subscribes before it loads a module
-    // (`docs/profiling.md`).
+    // so a process that serves on devices subscribes before it loads a module.
     if !meta {
         crate::profiling::counters::subscribe();
     }

@@ -735,7 +735,7 @@ pub fn engine_config(config: &Config) -> anyhow::Result<proto::config::EngineCon
 /// `moe_config.expert_parallel` and no dedicated expert group) whose ranks lie on several hosts.
 ///
 /// The schedulers' workers exchange every routed layer's tokens over NVLink peers
-/// (`docs/expert_parallelism.md`), so the union runs in one engine process on one host, which
+/// (`ops::collective::expert_exchange`), so the union runs in one engine process on one host, which
 /// holds every member: a host's engine refuses a share of the union. Refused here, the
 /// deployment or the update names the layout before any process starts, rather than failing
 /// once its engines meet.

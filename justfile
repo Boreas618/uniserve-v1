@@ -9,8 +9,8 @@
 set positional-arguments
 
 # A Python command, in the repository's environment with the extras of the
-# development tools and the tests (docs/testing.md), which uv
-# first brings up to date with the lockfile.
+# development tools and the tests, which uv first brings up to date with the
+# lockfile.
 uv_run := "uv run --locked --extra dev --extra test"
 
 # Where a GPU suite writes what a run leaves: pytest's temporary directory,
@@ -79,7 +79,7 @@ lint: fmt clippy
 test-python-fast *pytest:
     {{ uv_run }} pytest -m "unit and not gpu" "$@"
 
-# The built-in kernel package's device checks (docs/testing.md): the tests that
+# The built-in kernel package's device checks: the tests that
 # launch its programs through PyTorch in the repository's environment, then the
 # ones that compile them through the compile environment's own drivers, in an
 # environment of the compile lock and its test group (`.venv-test`) apart from
@@ -92,7 +92,7 @@ test-python-kernels:
         --project backends/compile/python --group test pytest -m gpu backends/compile/python/tests
 
 # One pytest-xdist worker per GPU the run may lease, each case on the GPUs it
-# leases (docs/testing.md). pytest makes its temporary directory, but not the
+# leases (tests/python/e2e/conftest.py). pytest makes its temporary directory, but not the
 # directories above it.
 [doc("End-to-end Python tests (GPU); arguments go to pytest, such as a module")]
 test-python-gpu *pytest:
@@ -102,7 +102,7 @@ test-python-gpu *pytest:
 
 # Every deployment runs `hlse` under memcheck (tests/python/sanitizer/hlse),
 # its engines included, with more of each device left free
-# (tests/python/sanitizer/options.toml) and every wait stretched (docs/testing.md).
+# (tests/python/sanitizer/options.toml) and every wait stretched (`--time-scale`).
 [doc("The missing-state tests (GPU) under compute-sanitizer's memcheck; arguments go to pytest")]
 test-python-sanitizer *pytest:
     {{ just_executable() }} e2e="{{ e2e }}" test-python-gpu --hlse tests/python/sanitizer/hlse --time-scale 20 \

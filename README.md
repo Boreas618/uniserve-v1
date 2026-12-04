@@ -41,7 +41,7 @@ Every core machine also carries:
 | Media component (optional) | `hlse-media`, for video generation and its audio and video inputs (image inputs need none): a package of its own under the GPL-3.0-or-later, whose build compiles FFmpeg 8.1.2 and libx264 from source (a C compiler, `make`, `nasm` on x86-64) ([backends/media/README.md](backends/media/README.md)) |
 | Build tools | `rustup` (toolchain and `wasm32-unknown-unknown` pinned by `rust-toolchain.toml`), `libclang` ≥ 18, `uv`, Python 3.12 (for kernel compilation and Python tests) |
 
-For multi-host RDMA KV transfers, see [docs/nixl.md](docs/nixl.md) and [docs/mooncake.md](docs/mooncake.md).
+For multi-host RDMA KV transfers, each host needs the NIXL and UCX packages, or Mooncake for Mooncake transfers and Mooncake Store ([docs/configuration.md](docs/configuration.md), `storage_config` and `kv_cache_config`).
 
 ## Installation
 
@@ -144,7 +144,7 @@ curl --fail-with-body --max-time 600 \
   --output forest.mp4
 ```
 
-The published multi-GPU layouts under `configs/minimax_h3/` (see [docs/minimax_h3/minimax_h3.md](docs/minimax_h3/minimax_h3.md) for deployment sizing, precision, and two-host setup) are packages of a checkout, which name the packages beside them by relative paths: serve one where it lies (`hlse serve configs/minimax_h3/ulysses8`, with its `admin_config` set), or state its options in a package of your own as above.
+The published multi-GPU layouts under `configs/minimax_h3/` are packages of a checkout, which name the packages beside them by relative paths: serve one where it lies (`hlse serve configs/minimax_h3/ulysses8`, with its `admin_config` set), or state its options in a package of your own as above.
 
 ## HTTP and Admin API
 
@@ -171,7 +171,7 @@ just test-python-gpu                                    # GPU e2e suite (1 xdist
 VERUS_THREADS=16 tools/verification/scripts/verus_core.sh  # In-place Verus verification of core/
 ```
 
-For benchmarking and reproducible quality/resilience evaluation, build `hlse-eval` ([docs/testing.md](docs/testing.md), [docs/minimax_h3/evaluation.md](docs/minimax_h3/evaluation.md)):
+For benchmarking and reproducible quality evaluation, build `hlse-eval`:
 
 ```bash
 cargo build --release -p eval
@@ -226,16 +226,9 @@ docs/                   User and architecture documentation
 | Document | Topic |
 | --- | --- |
 | [docs/architecture.md](docs/architecture.md) | Three-layer architecture, processes, request path, epochs, and transfers |
-| [docs/ownership.md](docs/ownership.md) | The ownership model of the base and its plugins, its enforcement, verified guarantees, and measured cost |
 | [docs/configuration.md](docs/configuration.md) | Deployment packages, option tree, schedules, runners, handlers, and controllers |
-| [docs/admin.md](docs/admin.md) | Live updates, daemon `exec`, revisions, and `/admin/query` SQL observability |
-| [docs/profiling.md](docs/profiling.md) | Built-in probes, `hlse stats`, and native/timeline profiling |
-| [docs/testing.md](docs/testing.md) | Test suites, GPU leasing, sanitizer runs, and fixtures |
+| [docs/admin.md](docs/admin.md) | Live updates, daemon `exec`, revisions, `/admin/query` SQL observability, request timelines and `hlse stats` |
 | [docs/licenses.md](docs/licenses.md) | What each distribution contains under which license, third-party code, the license policy and inventory |
-| [docs/expert_parallelism.md](docs/expert_parallelism.md) | Data-parallel attention and expert-parallel MoE serving |
-| [docs/nixl.md](docs/nixl.md), [docs/mooncake.md](docs/mooncake.md) | Multi-host RDMA and Mooncake KV transfer tiers |
-| [docs/minimax_h3/minimax_h3.md](docs/minimax_h3/minimax_h3.md) | FastH3 / MiniMax-H3 video deployment and evaluation guides |
-| [docs/qwen3_moe/](docs/qwen3_moe/) | Qwen3-MoE serving and quality confirmation |
 | [tools/verification/README.md](tools/verification/README.md) | Formal verification matrix (Verus, TLAPS, TLC ↔ Rust, assumption composition) |
 
 ## License

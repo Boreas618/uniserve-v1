@@ -1,5 +1,5 @@
 //! A deployment's `span` events as one trace in the Trace Event Format, which
-//! the Perfetto UI opens (`docs/profiling.md`).
+//! the Perfetto UI opens (`docs/admin.md`, Observation).
 //!
 //! The engine-side timeline writes every host stage as a row of the observation store's `events` table with `kind = 'span'`:
 //! labels `process` (`daemon`, `handler`, `scheduler`, `worker`, `storage`), an engine's

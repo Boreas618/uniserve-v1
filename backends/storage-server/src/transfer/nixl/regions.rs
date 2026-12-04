@@ -30,7 +30,7 @@ pub(crate) enum Access {
     ReadWrite,
     /// Reads alone, local and remote: a source mapped read-only, which
     /// peers can READ but never write. NIXL's UCX backend registers it so
-    /// in the NIXL and UCX packages with read-only registration (`docs/nixl.md`);
+    /// in the NIXL and UCX packages with read-only registration (`RELEASE`);
     /// others ask for write access, which a read-only mapping of host storage
     /// refuses.
     Read,

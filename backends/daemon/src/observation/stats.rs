@@ -639,7 +639,7 @@ impl Table {
     ///
     /// Omits `hlse_expert_tokens_total`: on MoE models (e.g. 40 layers x 256 experts =
     /// 10,240 series) that per-expert routing counter is a high-cardinality SQL profiling
-    /// series (`docs/profiling.md`, queried through `/admin/query` over the `stats` table),
+    /// series (queried through `/admin/query` over the `stats` table, `docs/admin.md`),
     /// not a low-cardinality Prometheus scrape metric.
     pub(crate) fn prometheus_rows<'a>(
         &'a self,

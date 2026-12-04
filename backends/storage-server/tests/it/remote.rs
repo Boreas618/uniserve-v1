@@ -10,8 +10,9 @@
 //!
 //! The failure test needs no GPU and no NIXL: every failure happens before
 //! a READ. The READ tests need a CUDA device, a usable RDMA port and the NIXL
-//! package (`docs/nixl.md`): their Transfer Servers copy on this process's
-//! GPUs, calibrated with READs from another host, and their agents take RDMA
+//! package (`docs/configuration.md`, `storage_config`): their Transfer
+//! Servers copy on this process's GPUs, calibrated with READs from another
+//! host, and their agents take RDMA
 //! alone (`nixl_transports = "rdma"`: `rc` between processes, `cuda_copy`
 //! within one), so the bytes cross the network adapter as they do between
 //! hosts, not CUDA IPC or shared memory. Run them with

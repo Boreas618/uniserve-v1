@@ -1,5 +1,5 @@
 //! Observability of an engine's devices: NVTX ranges, CUPTI's always-on counters, and the probe
-//! points on the device (`docs/profiling.md`).
+//! points on the device.
 //!
 //! - [`ranges`]: the `hlse.worker` NVTX ranges of the worker's host phases, switched at run
 //!   time.

@@ -1,5 +1,5 @@
 //! CUPTI's record of every kernel the process's ranks run, written to a file while
-//! `profiling_config.kernel_records` names a directory (`docs/profiling.md`, Kernel records).
+//! `profiling_config.kernel_records` names a directory (`docs/configuration.md`).
 //!
 //! The always-on counters ([`super::counters`]) enable CUPTI's kernel records and hold the record
 //! of each graph launch as a whole, under which a graph's kernels have no record of their own.

@@ -1,4 +1,4 @@
-//! The scheduler's stages of a request's timeline (`service::span`, `docs/profiling.md`): a
+//! The scheduler's stages of a request's timeline (`service::span`): a
 //! request's admission and each growth of its pages for a step, each answer to the buffer pool's
 //! questions to the allocator, and for each batch the call of the schedule that decided it, its
 //! placement, its formation, the application of its outputs, and a membership record of each

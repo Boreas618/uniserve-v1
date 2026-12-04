@@ -15,7 +15,7 @@ rounding of its FP32 result into the output's type.
 
 The tests run in the compile environment, whose drivers and locked Triton
 they compile with, on a host with a data-center Blackwell GPU
-(``just test-python-kernels``, ``docs/testing.md``).
+(``just test-python-kernels``).
 """
 
 from __future__ import annotations

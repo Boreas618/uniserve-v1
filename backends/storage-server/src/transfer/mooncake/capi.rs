@@ -8,7 +8,7 @@
 //! `uint64_t`, and every other call returns an `int`, 0 on success and a negative code of
 //! `include/error.h` otherwise. A library of another release whose entry points differ in
 //! arguments would be misread, so the Mooncake package that provides the library is the release
-//! these bindings state (`docs/mooncake.md`).
+//! these bindings state (`docs/configuration.md`, `storage_config`).
 
 use std::ffi::{c_char, c_int, c_void};
 

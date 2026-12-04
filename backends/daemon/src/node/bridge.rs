@@ -68,7 +68,7 @@ struct Call {
     /// spend this one deadline. The admin socket's requests have none.
     deadline: Option<tokio::time::Instant>,
     /// The trace id the daemon gave the request the bytes may complete, which the engine's
-    /// handling of them and every request it lowers name (`docs/profiling.md`).
+    /// handling of them and every request it lowers name (`service::span`).
     trace: u64,
 }
 

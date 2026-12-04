@@ -21,7 +21,7 @@
 //! Server needs no NIXL installation, no binary links NIXL, and a process that creates no agent
 //! (every process but a Transfer Server that READs from or is read by another host) never loads
 //! it. A registration for reads alone ([`Access::Read`]) needs the read-only registration of the
-//! NIXL and UCX packages `docs/nixl.md` names.
+//! NIXL and UCX packages of `RELEASE`.
 
 mod agent;
 mod capi;

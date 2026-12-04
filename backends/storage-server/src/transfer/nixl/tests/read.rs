@@ -6,8 +6,8 @@
 //! Each case runs with the transports UCX selects by itself, or limited to RDMA
 //! ([`Transports::Rdma`]: `rc` between agents, `cuda_copy` within one), so that the bytes cross
 //! the network adapter as a READ from another host does. Every case needs the NIXL package
-//! (`docs/nixl.md`), a CUDA device ([`device`]) and a usable RDMA port, which the agents' backend
-//! names from the kernel's port states; run them with
+//! (`transfer::nixl::RELEASE`), a CUDA device ([`device`]) and a usable RDMA port, which the
+//! agents' backend names from the kernel's port states; run them with
 //! `cargo test -p storage-server --lib transfer::nixl -- --ignored`.
 
 use std::os::fd::AsFd;

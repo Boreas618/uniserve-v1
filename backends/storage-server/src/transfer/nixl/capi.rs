@@ -8,7 +8,7 @@
 //! library allocates and frees, and every function returns a status. A
 //! library of another release whose entry points differ in arguments would
 //! be misread, so the NIXL package that provides the library is the release
-//! these bindings state ([`super::RELEASE`], `docs/nixl.md`).
+//! these bindings state ([`super::RELEASE`]).
 
 use std::ffi::{c_char, c_int, c_void};
 
