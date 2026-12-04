@@ -15,7 +15,10 @@
 //   packed slabs; `w2` `[held, 5120, 288]` FP4 and `w2_scales` `[held, 5120, 18]` UE8M0.
 // - `record` (I32, `4 + 2 * cta_words + 8 * ctas`), `permuted` (`[tokens * top]` I32),
 //   `h` (`[8 * ctas, 640]` FP8) and `h_scales` (`8 * ctas * 20` rounded up to 128 rows):
-//   the chain's scratch, written before it is read.
+//   the chain's scratch, written before it is read. A null `permuted` means the route record
+//   is already in `record`, written by the router's one-cluster gate_route (upstream's gate_route
+//   slot: the same Build over the same ids at 1-8 rows), so the chain launches no route kernel
+//   and GEMM1 follows the router directly.
 // - `out` `[tokens * top, 5120]` FP32: route `token * top + k`'s row, `w * bf16(h W2^T)`.
 // `ctas = filled + (slots - filled) / 8` with `slots = tokens * top`, `filled = min(held,
 // slots)`: the most 8-row tiles any routing of the slots makes (upstream's `max_ctas`).
@@ -183,7 +186,7 @@ extern "C" int32_t evoserve_launch(evoserve_routed_experts_call* call, void* raw
   if (call->codes_ptr == nullptr || call->scales_ptr == nullptr || call->routes_ptr == nullptr ||
       call->w13_ptr == nullptr || call->w13_scales_ptr == nullptr || call->w2_ptr == nullptr ||
       call->w2_scales_ptr == nullptr || call->record_ptr == nullptr ||
-      call->permuted_ptr == nullptr || call->h_ptr == nullptr || call->h_scales_ptr == nullptr ||
+      call->h_ptr == nullptr || call->h_scales_ptr == nullptr ||
       call->out_ptr == nullptr) {
     return fail(call, "null operand pointer");
   }
@@ -268,7 +271,11 @@ extern "C" int32_t evoserve_launch(evoserve_routed_experts_call* call, void* raw
   int* record = static_cast<int*>(call->record_ptr);
   int* permuted = static_cast<int*>(call->permuted_ptr);
   const int first = static_cast<int>(call->first);
-  if (rows <= kRouteRows && rows * top <= 64) {
+  if (permuted == nullptr) {
+    if (rows > kRouteRows) {
+      return fail(call, "a route record built by the router covers at most 8 rows");
+    }
+  } else if (rows <= kRouteRows && rows * top <= 64) {
     err = launch_pdl(
         dsv41_routed_expert_route, dim3(1), 64, 0, stream, routes, 2 * top, permuted, record,
         static_cast<unsigned int*>(nullptr), rows, top, held, first);
