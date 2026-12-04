@@ -16,6 +16,8 @@ use hlse::progress::{
 use hlse::tensor::{DType, Tensor};
 use hlse::{Error, Result, kernel_file, register};
 
+use crate::triton::row_major;
+
 const PREPARE_INPUTS: Source = Source::Cuda {
     files: &[
         kernel_file!("build.py", "sequence/progress/prepare_inputs_build.py"),
@@ -57,17 +59,6 @@ fn refused(operator: &str, reason: String) -> Error {
     Error::new(format!("{operator}: {reason}"))
 }
 
-/// Whether `tensor` is row-major contiguous.
-fn contiguous(tensor: &Tensor) -> bool {
-    let mut stride = 1;
-    let mut contiguous = true;
-    for (dim, held) in tensor.shape().iter().zip(tensor.strides()).rev() {
-        contiguous &= *dim == 1 || held == stride;
-        stride *= dim;
-    }
-    contiguous
-}
-
 /// Refuses `tensor`, the operand `name` of `operator`, unless it is contiguous `shape` of `dtype`,
 /// a `None` extent matching any.
 fn operand(
@@ -83,7 +74,7 @@ fn operand(
             .iter()
             .zip(shape)
             .all(|(dim, expected)| expected.is_none_or(|expected| expected == *dim));
-    if tensor.dtype() != dtype || !shaped || !contiguous(tensor) {
+    if tensor.dtype() != dtype || !shaped || !row_major(&tensor.shape(), &tensor.strides()) {
         return Err(refused(
             operator,
             format!(

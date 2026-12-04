@@ -8,7 +8,7 @@ use hlse::kernel::Kernel;
 use hlse::tensor::DType;
 use hlse::{Error, Result, kernel_file, register};
 
-use crate::triton::contiguous_strides;
+use crate::triton::row_major;
 
 const COPY_PAGES: Source = Source::Cuda {
     files: &[
@@ -57,7 +57,9 @@ impl Kernel<CopyPages> for CopyPagesCuda {
             ("page sizes", args.bytes, DType::I64, vec![fields]),
         ];
         for (name, tensor, dtype, shape) in columns {
-            let contiguous = tensor.strides() == contiguous_strides(&shape);
+            // The kernel addresses `[fields, rows]` row-major, which an axis of one element at any
+            // stride is (one receiving row's transposed pages).
+            let contiguous = row_major(&tensor.shape(), &tensor.strides());
             if tensor.dtype() != dtype || tensor.shape() != shape || !contiguous {
                 return Err(refused(format!(
                     "the {name} are {} {:?}, contiguous {} {shape:?} expected",

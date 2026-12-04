@@ -116,6 +116,20 @@ pub(crate) const fn row_warps(tile: usize) -> i64 {
     if tile >= 2048 { 8 } else { 4 }
 }
 
+/// Whether elements of `shape` at `strides` follow each other in row-major order, as the tensor
+/// library states contiguity: an axis of one element is never stepped over, so it may carry any
+/// stride (a transposed `[1, n]` view is the contiguous `[n, 1]`).
+pub(crate) fn row_major(shape: &[usize], strides: &[usize]) -> bool {
+    let mut expected = 1;
+    for (&extent, &stride) in shape.iter().zip(strides).rev() {
+        if extent != 1 && stride != expected {
+            return false;
+        }
+        expected *= extent;
+    }
+    shape.len() == strides.len()
+}
+
 /// Row-major contiguous strides for `shape`.
 pub(crate) fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
     let mut strides = vec![1usize; shape.len()];
