@@ -14,3 +14,37 @@ pub(crate) struct CacheTable {
     /// The segments `[0, held)` that exist; the others were given back.
     pub held: u32,
 }
+
+/// What the ranks of one KV region hold of their arenas and have room for, every count of
+/// segments from each arena's first: a grow has every rank hold the same segments, those before
+/// one count between `fewest` and `reach` (`WeightBinding::grow_segments`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SegmentReach {
+    /// The fewest segments any rank holds; the head has granted no more than these.
+    pub fewest: u32,
+    /// The most segments any rank holds.
+    pub most: u32,
+    /// The fewest segments any rank holds once it created again the given-back segments its
+    /// GPU's quota and its device have room for, never fewer than it holds.
+    pub reach: u32,
+}
+
+impl SegmentReach {
+    /// One rank's: it holds `held` segments and has room for `fits` more.
+    pub(crate) fn of(held: u32, fits: u32) -> Self {
+        Self {
+            fewest: held,
+            most: held,
+            reach: held.saturating_add(fits),
+        }
+    }
+
+    /// The reach of the ranks of `self` and of `other` together.
+    pub(crate) fn join(self, other: Self) -> Self {
+        Self {
+            fewest: self.fewest.min(other.fewest),
+            most: self.most.max(other.most),
+            reach: self.reach.min(other.reach),
+        }
+    }
+}
