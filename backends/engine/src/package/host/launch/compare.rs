@@ -3,9 +3,13 @@
 use std::sync::{Arc, Mutex};
 
 use registry::{Argument, Handles, Koid, ObjectEntry, koid};
-use tensor::{DType, Device, Shape, Tensor};
+use tensor::{DType, Device, Tensor};
 
-use super::super::{Overwritten, PlaneSnapshot, Slot, TensorHost};
+use super::super::{Overwritten, Slot, TensorHost, slot_ref};
+
+/// The extents a call states of what it writes ([`TensorHost::module_extents`]), with the handles
+/// of the tensors it writes, in the order its arguments state them.
+type Stated = (Vec<u32>, Box<dyn ops::Extents>);
 
 /// The device copies between the state of each of `pages` in `arena`, the field's 1-D view of
 /// the device arena, `elements` wide from the page's byte offset, and row `i` of `snapshot`,
@@ -63,42 +67,6 @@ fn tensor_span(tensor: &Tensor, offset: u64, bytes: u64) -> Result<platform::Lea
         .map_err(|error| error.to_string())
 }
 
-/// Copies `slots` rows of `row_elems` elements between `plane` and contiguous `snapshot` rows:
-/// into `snapshot` when `gather` is true, back into `plane` otherwise.
-fn plane_row_copies(
-    plane: &Tensor,
-    slots: &[usize],
-    snapshot: &Tensor,
-    row_elems: usize,
-    gather: bool,
-    stream: &platform::Stream,
-) -> Result<(), String> {
-    if slots.is_empty() || row_elems == 0 {
-        return Ok(());
-    }
-    let width = ops::abi::bytes(plane.dtype())
-        .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?
-        as usize;
-    let row_bytes = (row_elems * width) as u64;
-    // `slot < total_rows` was verified by `active_plane_slots`, and `snapshot` holds
-    // `slots.len()` contiguous rows.
-    let mut copies = platform::CopyBatch::new();
-    for (i, &slot) in slots.iter().enumerate() {
-        let plane_row = tensor_span(plane, slot as u64 * row_bytes, row_bytes)?;
-        let snapshot_row = tensor_span(snapshot, i as u64 * row_bytes, row_bytes)?;
-        let (destination, source) = if gather {
-            (snapshot_row, plane_row)
-        } else {
-            (plane_row, snapshot_row)
-        };
-        copies
-            .push(destination, source)
-            .map_err(|error| error.to_string())?;
-    }
-    drop(copies.submit(stream).map_err(|error| error.to_string())?);
-    Ok(())
-}
-
 impl TensorHost {
     fn state_elements(
         overwritten: &[Overwritten],
@@ -143,8 +111,8 @@ impl TensorHost {
         elements: usize,
         stream: &platform::Stream,
     ) -> Result<Tensor, String> {
-        let snapshot =
-            ops::empty((pages.len(), elements), arena.dtype()).map_err(|error| error.to_string())?;
+        let snapshot = ops::empty((pages.len(), elements), arena.dtype())
+            .map_err(|error| error.to_string())?;
         // Every source is one page's state inside the arena and every destination a row of the
         // snapshot allocated above, disjoint from one another, read and written in stream order
         // behind the forward's work on `stream`.
@@ -169,6 +137,10 @@ impl TensorHost {
         Ok(())
     }
 
+    /// The rows of an index-key plane of `total_rows` rows the step's tokens write: each token's
+    /// cache slot of `slots` (`[tokens]` u32, read to the host on `stream`) over the plane's
+    /// `ratio` positions a row, each row once, a slot that names none or no row of the plane
+    /// left out.
     fn active_plane_slots(
         slots: &Tensor,
         ratio: usize,
@@ -201,28 +173,6 @@ impl TensorHost {
         unique.sort_unstable();
         unique.dedup();
         Ok(unique)
-    }
-
-    fn gather_plane_rows(
-        plane: &Tensor,
-        slots: &[usize],
-        row_elems: usize,
-        stream: &platform::Stream,
-    ) -> Result<Tensor, String> {
-        let snapshot = ops::empty(Shape::from(vec![slots.len(), row_elems]), plane.dtype())
-            .map_err(|error| error.to_string())?;
-        plane_row_copies(plane, slots, &snapshot, row_elems, true, stream)?;
-        Ok(snapshot)
-    }
-
-    fn scatter_plane_rows(
-        plane: &Tensor,
-        slots: &[usize],
-        snapshot: &Tensor,
-        row_elems: usize,
-        stream: &platform::Stream,
-    ) -> Result<(), String> {
-        plane_row_copies(plane, slots, snapshot, row_elems, false, stream)
     }
 
     /// Snapshots every overwritten-context page the kernel may write while a diagnostic forward
@@ -305,51 +255,54 @@ impl TensorHost {
         active && (self.reruns() || self.has_replaced(key))
     }
 
+    /// Lends the candidate of a compared call what it writes in place of the tensors at
+    /// `written` (`ops::Comparison::lend`): a tensor the call writes whole is bound to a shadow
+    /// output carved from the comparison's region, which the candidate writes instead; a tensor
+    /// the call writes part of stays bound, and the comparison keeps its parts. The parts of a
+    /// tensor are the spans `parts` states for its handle, which the call's arguments name
+    /// (`ops::Extents`), or, for an index-key plane, the rows the step's tokens address. A
+    /// clobbered tensor is lent and restored as every written one, and compared as none.
+    ///
+    /// # Errors
+    ///
+    /// Outside a diagnostic forward, or what reading the plane's slots or the comparison's lend
+    /// fails with.
     pub(crate) fn lend_compare(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
         (written, clobbered): (&[u32], &[u32]),
+        parts: &[(u32, Vec<ops::Span>)],
     ) -> Result<(), String> {
         let (comparison, stream) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
-        self.saved_planes.clear();
         let written = &self.outputs(handles, written);
-        // A clobbered tensor is lent and restored as every written one, and compared as none.
         let results: Vec<bool> = written
             .iter()
             .map(|handle| !clobbered.contains(handle))
             .collect();
         let mut operands = Vec::with_capacity(written.len());
+        let mut spans = Vec::with_capacity(written.len());
         let mut to_bind: Vec<(usize, u32, Tensor)> = Vec::new();
 
         for (index, &handle) in written.iter().enumerate() {
             let tensor = self.storage(handles, handle)?;
-            if let Some((slots_tensor, ratio)) =
-                koid(handles, handle).and_then(|of| self.index_planes.get(&of).cloned())
-                && tensor.is_contiguous()
-                && let Some(&row_elems) = tensor.dims().last()
-                && row_elems > 0
-            {
-                let total_rows = tensor.elem_count() / row_elems;
-                let slots = Self::active_plane_slots(&slots_tensor, ratio, total_rows, &stream)?;
-                let pre = Self::gather_plane_rows(&tensor, &slots, row_elems, &stream)?;
-                operands.push(ops::operand(&pre).map_err(|error| error.to_string())?);
-                self.saved_planes.push(PlaneSnapshot {
-                    handle,
-                    plane: tensor,
-                    slots,
-                    row_elems,
-                    pre,
-                    candidate: None,
-                });
-                continue;
-            }
+            let stated = parts
+                .iter()
+                .find(|(part, _)| *part == handle)
+                .map(|(_, spans)| spans.clone());
+            let held = match stated {
+                Some(spans) => Some(spans),
+                None => self.plane_spans(handles, handle, &tensor, &stream)?,
+            };
             operands.push(ops::operand(&tensor).map_err(|error| error.to_string())?);
-            to_bind.push((index, handle, tensor));
+            if held.is_none() {
+                to_bind.push((index, handle, tensor));
+            }
+            spans.push(held);
         }
 
         let outputs = ops::comparison::lock(&comparison)
-            .lend(&operands, &results, &stream)
+            .lend(&operands, &spans, &results, &stream)
             .map_err(|error| error.to_string())?;
 
         for (index, handle, tensor) in to_bind {
@@ -368,6 +321,219 @@ impl TensorHost {
         Ok(())
     }
 
+    /// The spans a compared call writes of each tensor at `written`, the handles of its written
+    /// tensors in the order its arguments state them, as `extents` names them from the arguments'
+    /// values (`ops::comparison::spans`); none for a call that states no extents.
+    ///
+    /// # Errors
+    ///
+    /// Outside a diagnostic forward, what reading the arguments' values fails with, or extents
+    /// of another count of tensors than `written`.
+    pub(crate) fn parts(
+        written: &[u32],
+        extents: Option<&dyn ops::Extents>,
+    ) -> Result<Vec<(u32, Vec<ops::Span>)>, String> {
+        let Some(extents) = extents else {
+            return Ok(Vec::new());
+        };
+        let (_, stream) = ops::comparison::current()
+            .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
+        let spans = ops::comparison::spans(extents, &stream).map_err(|error| error.to_string())?;
+        if spans.len() != written.len() {
+            return Err(format!(
+                "the call states the spans of {} tensors and writes {}",
+                spans.len(),
+                written.len()
+            ));
+        }
+        Ok(written.iter().copied().zip(spans).collect())
+    }
+
+    /// What a module's own call at `key` over `arguments` writes of its tensors, when it calls an
+    /// operator of the base whose call writes part of them (`ops::kernel::module_extents`): the
+    /// call's extents, with the handles of the tensors it writes in the order its arguments
+    /// state them; `None` for a call of any other operator, which may write every element.
+    ///
+    /// # Errors
+    ///
+    /// A tensor of the call no kernel wrote yet, or arguments of another list than the
+    /// operator's.
+    fn module_extents(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        key: &str,
+        arguments: &[Argument],
+    ) -> Result<Option<Stated>, String> {
+        let Some(extents) = ops::kernel::module_extents(key) else {
+            return Ok(None);
+        };
+
+        // The call's tensors as the operands the base's operator takes, in argument order.
+        let operand = |handle: u32| {
+            self.tensor(handles, handle)
+                .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
+        };
+        let operands = arguments
+            .iter()
+            .map(|argument| match argument {
+                Argument::Read(handle) | Argument::Write(handle) | Argument::Clobber(handle) => {
+                    operand(*handle).map(Some)
+                }
+                _ => Ok(None),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let listed = arguments
+            .iter()
+            .zip(&operands)
+            .map(|(argument, operand)| match (argument, operand) {
+                (Argument::Read(_), Some(operand)) => Ok(ops::Argument::Read(operand)),
+                (Argument::Write(_) | Argument::Clobber(_), Some(operand)) => {
+                    Ok(ops::Argument::Write(operand))
+                }
+                (Argument::Integer(value), _) => Ok(ops::Argument::Integer(*value)),
+                (Argument::Float(value), _) => Ok(ops::Argument::Float(*value)),
+                (Argument::Text(text), _) => Ok(ops::Argument::Text(text.clone())),
+                _ => Err(format!(
+                    "the call at `{key}` passes an object no operator of the base takes"
+                )),
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let extents = extents(&listed).map_err(|error| error.to_string())?;
+
+        let written = arguments
+            .iter()
+            .filter_map(|argument| match argument {
+                Argument::Write(handle) | Argument::Clobber(handle) => Some(*handle),
+                _ => None,
+            })
+            .collect();
+        Ok(Some((written, extents)))
+    }
+
+    /// Lends the candidate of a module's own compared call at `key` over `arguments` what it
+    /// writes in place of the tensors at `written` ([`Self::lend_compare`]): a call of an
+    /// operator of the base that writes part of its tensors is compared on the parts its
+    /// arguments name ([`Self::module_extents`]), every other call on its whole tensors.
+    ///
+    /// # Errors
+    ///
+    /// What stating the call's parts or the lend fails with.
+    pub(crate) fn lend_module(
+        &mut self,
+        handles: &mut Handles<ObjectEntry>,
+        (key, arguments): (&str, &[Argument]),
+        (written, clobbered): (&[u32], &[u32]),
+    ) -> Result<(), String> {
+        let parts = match self.module_extents(handles, key, arguments)? {
+            Some((tensors, extents)) => Self::parts(&tensors, Some(&*extents))?,
+            None => Vec::new(),
+        };
+        self.lend_compare(handles, (written, clobbered), &parts)
+    }
+
+    /// What a comparison of the call at `key` over `arguments`, which writes the tensors at
+    /// `written`, carves from the comparison's region (`ops::comparison::bytes`), from their
+    /// shapes alone, which a profile's meta forward states as a device's does: each tensor lent
+    /// whole, but a tensor the call writes part of, of which the comparison keeps at most the
+    /// bound its arguments state ([`Self::module_extents`]), and an index-key plane, of which it
+    /// keeps at most one row a token of the step ([`Self::plane_spans`]). The present halves of
+    /// the step's contexts are not lent, and take none.
+    pub(crate) fn shadow_bytes(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        (key, arguments): (&str, &[Argument]),
+        written: &[u32],
+    ) -> u64 {
+        // A call whose arguments the base's operator does not take is lent whole, as its
+        // comparison refuses it before carving anything.
+        let bounds: Vec<(u32, u64)> = match self.module_extents(handles, key, arguments) {
+            Ok(Some((tensors, extents))) => tensors.into_iter().zip(extents.bounds()).collect(),
+            Ok(None) | Err(_) => Vec::new(),
+        };
+        let stated = |handle: u32| {
+            bounds
+                .iter()
+                .find(|(tensor, _)| *tensor == handle)
+                .map(|&(_, bound)| bound)
+        };
+
+        let mut lent = Vec::new();
+        for handle in self.outputs(handles, written) {
+            let (elements, dtype, bound) = match slot_ref(handles, handle) {
+                Some(Slot::Declared { shape, dtype }) => (shape.iter().product(), *dtype, None),
+                _ => match self.tensor(handles, handle) {
+                    Ok(tensor) => (
+                        tensor.elem_count(),
+                        tensor.dtype(),
+                        stated(handle).or_else(|| self.plane_bound(handles, handle, tensor)),
+                    ),
+                    Err(_) => continue,
+                },
+            };
+            // A tensor of elements of no whole-byte size is never lent.
+            if let Some(width) = ops::abi::bytes(dtype) {
+                lent.push((elements as u64 * width, bound));
+            }
+        }
+        ops::comparison::bytes(lent)
+    }
+
+    /// The most bytes a comparison keeps of the index-key plane at `handle`: one row of `plane`
+    /// a token of the step; `None` for a tensor that is no index-key plane, or one not
+    /// contiguous, which is lent whole.
+    fn plane_bound(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        handle: u32,
+        plane: &Tensor,
+    ) -> Option<u64> {
+        let (slots, _) = koid(handles, handle).and_then(|of| self.index_planes.get(&of))?;
+        let row_elems = *plane.dims().last()?;
+        let width = ops::abi::bytes(plane.dtype())?;
+        (plane.is_contiguous() && row_elems > 0)
+            .then(|| slots.elem_count() as u64 * row_elems as u64 * width)
+    }
+
+    /// The rows of the index-key plane at `handle` the step's tokens write, as spans of `plane`
+    /// (one row each, the plane's last axis wide); `None` for a tensor that is no index-key
+    /// plane, or one not contiguous, whose writes are not known by row.
+    fn plane_spans(
+        &self,
+        handles: &Handles<ObjectEntry>,
+        handle: u32,
+        plane: &Tensor,
+        stream: &platform::Stream,
+    ) -> Result<Option<Vec<ops::Span>>, String> {
+        let Some((slots, ratio)) =
+            koid(handles, handle).and_then(|of| self.index_planes.get(&of).cloned())
+        else {
+            return Ok(None);
+        };
+        let Some(&row_elems) = plane.dims().last() else {
+            return Ok(None);
+        };
+        if !plane.is_contiguous() || row_elems == 0 {
+            return Ok(None);
+        }
+        let width = ops::abi::bytes(plane.dtype())
+            .ok_or_else(|| format!("plane dtype {:?} has no whole-byte width", plane.dtype()))?;
+        let row_bytes = row_elems as u64 * width;
+        let rows = Self::active_plane_slots(&slots, ratio, plane.elem_count() / row_elems, stream)?;
+        let spans = rows.into_iter().map(|row| ops::Span {
+            at: row as u64 * row_bytes,
+            bytes: row_bytes,
+        });
+        Ok(Some(ops::Span::merged(spans.collect())))
+    }
+
+    /// Ends the candidate of a compared call: the tensors at `written` as the candidate left
+    /// them are taken as its outputs (`ops::Comparison::candidate`), which writes the kept parts
+    /// of a tensor written in part back, and every tensor bound to a shadow output is bound
+    /// again, so the reference runs over the tensors the call found.
+    ///
+    /// # Errors
+    ///
+    /// What the comparison's copies or a rebinding fail with.
     pub(crate) fn restore_compare(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -383,29 +549,9 @@ impl TensorHost {
             }
         }
         if let Some((comparison, stream)) = ops::comparison::current() {
-            for snap in &mut self.saved_planes {
-                let cand =
-                    Self::gather_plane_rows(&snap.plane, &snap.slots, snap.row_elems, &stream)?;
-                Self::scatter_plane_rows(
-                    &snap.plane,
-                    &snap.slots,
-                    &snap.pre,
-                    snap.row_elems,
-                    &stream,
-                )?;
-                snap.candidate = Some(cand);
-            }
             let left = written
                 .iter()
                 .map(|&handle| {
-                    if let Some(cand) = self
-                        .saved_planes
-                        .iter()
-                        .find(|entry| entry.handle == handle)
-                        .and_then(|entry| entry.candidate.as_ref())
-                    {
-                        return ops::operand(cand).map_err(|error| error.to_string());
-                    }
                     self.tensor(handles, handle)
                         .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
                 })
@@ -443,7 +589,6 @@ impl TensorHost {
     ) -> Result<(), String> {
         let (comparison, _) = ops::comparison::current()
             .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
-        self.saved_planes.clear();
 
         if self.launch_replaced(handles, key, arguments)?.is_none() {
             return Err(format!("no replaced reference kernel covers `{key}`"));
@@ -512,7 +657,6 @@ impl TensorHost {
             .ok_or_else(|| "a call is compared outside a diagnostic forward".to_owned())?;
         reference?;
         if let Err(reason) = candidate {
-            self.saved_planes.clear();
             ops::comparison::lock(&comparison).refuse(key, &reason);
             return Ok(None);
         }
@@ -521,7 +665,8 @@ impl TensorHost {
             .map(Some)
     }
 
-    /// Collects the reference operands and keeps temporary snapshots alive for [`DeferredCompare`].
+    /// Collects the reference operands, the tensors at `written` as the reference left them, for
+    /// [`DeferredCompare`].
     fn prepare_compare_written(
         &mut self,
         handles: &mut Handles<ObjectEntry>,
@@ -530,56 +675,42 @@ impl TensorHost {
         written: &[u32],
         (comparison, stream): &(Arc<Mutex<ops::Comparison>>, platform::Stream),
     ) -> Result<DeferredCompare, String> {
-        let saved_planes = std::mem::take(&mut self.saved_planes);
-        let mut ref_snapshots: Vec<Tensor> = Vec::new();
-        let mut references = Vec::with_capacity(written.len());
-        for &handle in written {
-            if let Some(saved) = saved_planes.iter().find(|entry| entry.handle == handle) {
-                let snap =
-                    Self::gather_plane_rows(&saved.plane, &saved.slots, saved.row_elems, stream)?;
-                references.push(ops::operand(&snap).map_err(|error| error.to_string())?);
-                ref_snapshots.push(snap);
-            } else {
-                let tensor = self.tensor(handles, handle)?;
-                references.push(ops::operand(tensor).map_err(|error| error.to_string())?);
-            }
-        }
+        let references = written
+            .iter()
+            .map(|&handle| {
+                self.tensor(handles, handle)
+                    .and_then(|tensor| ops::operand(tensor).map_err(|error| error.to_string()))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(DeferredCompare {
             comparison: Arc::clone(comparison),
             key: key.to_owned(),
             reference: reference.to_owned(),
             references,
             stream: stream.clone(),
-            _ref_snapshots: ref_snapshots,
-            _saved_planes: saved_planes,
         })
     }
 }
 
-/// Prepared operands and snapshots for a post-call `ops::comparison::compare` invocation,
-/// executed after releasing `Kernels` locks and re-entrancy tracking.
+/// Prepared operands for a post-call `ops::comparison::compare` invocation, executed after
+/// releasing `Kernels` locks and re-entrancy tracking.
 pub(crate) struct DeferredCompare {
     comparison: Arc<Mutex<ops::Comparison>>,
     key: String,
     reference: String,
     references: Vec<ops::Operand>,
     stream: platform::Stream,
-    _ref_snapshots: Vec<Tensor>,
-    _saved_planes: Vec<PlaneSnapshot>,
 }
 
 impl DeferredCompare {
     pub(crate) fn run(self) -> Result<(), String> {
-        let result = ops::comparison::compare(
+        ops::comparison::compare(
             &self.comparison,
             &self.key,
             &self.reference,
             &self.references,
             &self.stream,
         )
-        .map_err(|error| error.to_string());
-        drop(self._ref_snapshots);
-        drop(self._saved_planes);
-        result
+        .map_err(|error| error.to_string())
     }
 }

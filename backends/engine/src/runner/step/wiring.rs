@@ -194,6 +194,12 @@ fn state(
     let counts = StepRunner::step_counts(config, true);
 
     let bytes: Vec<i64> = layout.fields.iter().map(|page| page.bytes as i64).collect();
+    let page = layout
+        .fields
+        .iter()
+        .map(|page| page.bytes)
+        .max()
+        .unwrap_or(0);
     // The mapped step pages the spare pages lie in: the shape's spare segment's, or the arena's.
     let steps = match &pages {
         Some(pages) => pages.steps(),
@@ -244,6 +250,7 @@ fn state(
         table,
         aligns,
         bytes,
+        page,
         spares,
         steps,
         constants: storage,

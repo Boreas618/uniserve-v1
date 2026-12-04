@@ -14,9 +14,8 @@
 //! `commit` compacted to a prefix of its row. The progress is the worker's: `ops` names it,
 //! allocates nothing and keeps nothing.
 
-use crate::Op;
-use crate::Operand;
-use crate::kernel::{Argument, Listed};
+use crate::kernel::{Argument, Listed, elements};
+use crate::{Extents, Op, Operand, Span};
 
 /// A tensor a call reads, or writes where its field is `#[written]`, when the caller lends one:
 /// it crosses as the tensor, or as the integer 0 that names no handle, which the package's
@@ -246,8 +245,12 @@ impl Op for Commit {
 }
 
 /// The arguments of `compact_entries`, in the order of `hlse::progress::CompactEntriesArgs`.
+///
+/// A call writes, of each view, at most the entries of the slots its moves write: the entry of
+/// slot `slots[v][into[t]]` for each step token `t` whose move writes one ([`Extents`]).
 #[derive(Clone, ops::Args)]
 #[listed]
+#[extents]
 pub struct CompactEntriesArgs {
     /// The fields of every layer of every appended context, each a `[units, page, entry]` view
     /// whose entry of cache slot `unit · page + offset` is unit-strided: moved in place.
@@ -262,6 +265,72 @@ pub struct CompactEntriesArgs {
     pub into: Operand,
     /// `[tokens]` i32: the step token index each move reads ([`CommitArgs::cache_from`]).
     pub from: Operand,
+}
+
+impl Extents for CompactEntriesArgs {
+    /// One entry of each view a token of the step: no more than its tokens' entries.
+    fn bounds(&self) -> Vec<u64> {
+        let tokens = self.into.numel();
+        self.views
+            .iter()
+            .map(|view| match (view.dims(), crate::abi::bytes(view.dtype)) {
+                (&[units, page, entry], Some(width)) => {
+                    let slots = (units as u64).saturating_mul(page as u64);
+                    tokens.min(slots) * entry as u64 * width
+                }
+                _ => crate::kernel::whole_bytes(view).unwrap_or(0),
+            })
+            .collect()
+    }
+
+    /// The entries of each view the kernel may write: for every step token `t` whose target
+    /// `into[t]` names a token of the step, the entry of the slot `slots[v][into[t]]` names, when
+    /// it names one inside the view (`hlse::progress::CompactEntries`). A token whose row moves
+    /// nothing is counted all the same: its entry is compared unchanged on both sides.
+    fn spans(
+        &self,
+        read: &mut dyn FnMut(&Operand) -> crate::Result<Vec<u8>>,
+    ) -> crate::Result<Vec<Vec<Span>>> {
+        let into: Vec<i32> = elements::<4>(&read(&self.into)?)
+            .map(i32::from_ne_bytes)
+            .collect();
+        let tokens = into.len();
+        let targets: Vec<usize> = into
+            .into_iter()
+            .filter_map(|target| usize::try_from(target).ok())
+            .filter(|&target| target < tokens)
+            .collect();
+
+        let mut spans = Vec::with_capacity(self.views.len());
+        for (view, slots) in self.views.iter().zip(&self.slots) {
+            let (&[units, page, entry], &[unit_stride, slot_stride, _]) =
+                (view.dims(), view.strides())
+            else {
+                return Err(crate::Error::Shape(format!(
+                    "a view compact_entries moves the entries of is [units, page, entry], not {:?}",
+                    view.dims()
+                )));
+            };
+            let width = crate::abi::bytes(view.dtype).ok_or_else(|| {
+                crate::Error::Shape("a view of no whole-byte elements".to_owned())
+            })?;
+            let slots: Vec<u32> = elements::<4>(&read(slots)?)
+                .map(u32::from_ne_bytes)
+                .collect();
+            let [units, page, entry, unit_stride, slot_stride] =
+                [units, page, entry, unit_stride, slot_stride].map(|extent| extent as u64);
+            let written = targets.iter().filter_map(|&target| {
+                let slot = u64::from(*slots.get(target)?);
+                let unit = slot.checked_div(page)?;
+                (slot != u64::from(u32::MAX) && unit < units).then(|| Span {
+                    at: (unit * unit_stride + slot % page * slot_stride) * width,
+                    bytes: entry * width,
+                })
+            });
+            spans.push(Span::merged(written.collect()));
+        }
+        Ok(spans)
+    }
 }
 
 /// Move the cache entries of the paths `commit` compacted in every appended context, each row's
@@ -347,5 +416,52 @@ mod tests {
         };
         assert_eq!(read.ptr().address(), 0x1000);
         assert_eq!(written.ptr().address(), 0x1000);
+    }
+
+    /// A compaction writes, of each view, the entry of the slot each move's target names in the
+    /// view's layer, at the view's own strides; a target that names no token of the step, a slot
+    /// that names none and a slot past the view's units write nothing.
+    #[test]
+    fn a_compaction_writes_the_entries_its_targets_name() {
+        let at = |address: u64, dtype, dims: &[u64]| {
+            Operand::meta(DevicePtr::from_address(address), dtype, dims)
+        };
+        // Four units of two slots, each entry three BF16 elements, a unit 16 elements apart.
+        let view = Operand::meta_strided(
+            DevicePtr::from_address(0x10_000),
+            DType::BF16,
+            &[4, 2, 3],
+            &[16, 3, 1],
+        );
+        let arguments = CompactEntriesArgs {
+            views: vec![view],
+            slots: vec![at(0x1000, DType::U32, &[5])],
+            rows: at(0x2000, DType::U32, &[1, 6]),
+            into: at(0x3000, DType::I32, &[5]),
+            from: at(0x4000, DType::I32, &[5]),
+        };
+        let slots: [u32; 5] = [7, 3, u32::MAX, 8, 0];
+        let into: [i32; 5] = [-1, 1, 2, 3, 9];
+
+        let spans = arguments
+            .spans(&mut |operand: &Operand| {
+                Ok(match operand.ptr().address() {
+                    0x1000 => slots.iter().flat_map(|slot| slot.to_ne_bytes()).collect(),
+                    0x3000 => into.iter().flat_map(|token| token.to_ne_bytes()).collect(),
+                    address => panic!("the compaction's spans read the operand at {address:#x}"),
+                })
+            })
+            .unwrap();
+
+        // Token 1 targets slot 3 (unit 1, offset 1); token 2's slot names none; token 3's slot 8
+        // lies past the view's four units; token 4's target names no token of the step.
+        assert_eq!(
+            spans,
+            [vec![Span {
+                at: (16 + 3) * 2,
+                bytes: 3 * 2
+            }]]
+        );
+        assert_eq!(arguments.bounds(), [5 * 3 * 2]);
     }
 }

@@ -256,7 +256,12 @@ impl Forward for Products {
     }
 
     fn eager_buckets(&self) -> Vec<Bucket> {
-        vec![Bucket::step("decode", engine::batch::StepMode::DECODE_GREEDY, 1, 1)]
+        vec![Bucket::step(
+            "decode",
+            engine::batch::StepMode::DECODE_GREEDY,
+            1,
+            1,
+        )]
     }
 
     fn forward(&self, _bucket: &Bucket) -> Result<Vec<Tensor>> {
@@ -287,6 +292,7 @@ impl Forward for Products {
                 Argument::Integer(0),
                 Argument::Write(written),
             ],
+            None,
         )?;
         Ok(vec![out])
     }

@@ -22,7 +22,8 @@ pub(crate) use self::model::{
     ModelRunner, beside, graph_buckets, host_threads, members, read_checkpoint, standby,
 };
 pub(crate) use self::open::{
-    Place, Placing, bind, capacities, open_ranks, open_shadow_ranks, served, spawn,
+    Place, Placing, bind, capacities, open_ranks, open_shadow_ranks, served, shadow_comparison,
+    spawn,
 };
 pub(crate) use self::text::Keys;
 

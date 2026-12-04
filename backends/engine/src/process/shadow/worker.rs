@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use half::{bf16, f16};
-use platform::{Allocator, Budget, Device, DeviceId, DeviceRange, Lender, PoolKind, Stream};
+use platform::{DeviceId, Stream};
 use proto::config::{GraphOptions, ShadowBounds};
 use tensor::{DType, Tensor};
 
@@ -45,16 +45,6 @@ use super::{ShadowFrame, ShadowRequest, ShadowSpec, VerifyOutcome, read_frame, w
 /// little more computes in a region of the same size.
 const REGION_HEADROOM: usize = 32 * 1024 * 1024;
 
-/// A budget that reserves whatever is asked: the sandbox's own allocations of a diagnosis lie
-/// outside every quota, in what the serving engine leaves of the device.
-struct Unbounded;
-
-impl Budget for Unbounded {
-    fn reserve(&self, _: DeviceId, _: PoolKind, _: u64) -> platform::Result<()> {
-        Ok(())
-    }
-}
-
 /// One rank of the sandbox.
 struct ShadowRank {
     model_runner: ModelRunner,
@@ -66,6 +56,9 @@ struct ShadowRank {
     /// The memory the runner's region lies in, kept as long as the runner addresses it.
     region: Arc<Storage>,
     region_bytes: usize,
+    /// The memory a per-operator comparison carves its shadow outputs from, allocated with the
+    /// rank (`crate::process::ranks::shadow_comparison`) and kept as long as the rank serves.
+    comparison: Arc<Storage>,
     model: Arc<PackageModel>,
     runner: StepRunner,
     kernels: Arc<ops::Generation>,
@@ -216,12 +209,31 @@ fn remodel_rank(
         "a shadow rank opened, profiled and compiled the candidate"
     );
 
+    // A compared call of the replacing runner carves its shadow outputs from the rank's
+    // comparison region, or from one of the candidate's own when its probe steps carve more.
+    let graphs = Forward::graphs(&*runner);
+    let comparison = if graphs.shadow_peak(buckets) > rank.comparison.bytes() as u64 {
+        let (comparison, bytes) =
+            crate::process::ranks::shadow_comparison(rank.device, graphs, buckets)
+                .map_err(|error| Failure::poisoned(format!("{error:#}")))?;
+        tracing::info!(
+            generation,
+            rank = index,
+            comparison_bytes = bytes,
+            "the candidate's runner holds a comparison region of its own"
+        );
+        Some(comparison)
+    } else {
+        None
+    };
+
     let changed = changed_paths(&rank.keys, &keys);
     Ok(Candidate {
         kernels,
         keys,
         changed,
         replacement: Some((opened.model, *runner, region, order)),
+        comparison,
         opens: opened.opens,
     })
 }
@@ -339,6 +351,10 @@ struct Candidate {
     keys: Keys,
     changed: Vec<String>,
     replacement: Option<Replacement>,
+    /// The comparison region of a replacing runner whose probe steps carve more per compared
+    /// call than the rank's region holds, allocated with the candidate's runner; `None` when the
+    /// rank's region holds them.
+    comparison: Option<Arc<Storage>>,
     /// How many times the rank opened a model to make the candidate, meta opens included.
     opens: u64,
 }
@@ -886,7 +902,7 @@ impl Session {
         let vocabulary = loaded[0].text()?.model.vocabulary();
         let text = tokenize_probe_passages(loaded[0].model_runner.checkpoint(), vocabulary);
         let plan = ProbePlan::build(&shape, (page, &text));
-        let memories = open_shadow_ranks(&mut loaded, &plan.pages)?;
+        let memories = open_shadow_ranks(&mut loaded, &plan.pages, &plan.buckets)?;
         debug_assert_eq!(plan.buckets.len(), probe_buckets);
         tracing::info!(
             steps = plan.steps.len(),
@@ -920,6 +936,7 @@ impl Session {
                 tables,
                 region: memory.region,
                 region_bytes: memory.region_bytes,
+                comparison: memory.comparison,
                 model: text.model,
                 runner,
                 kernels: rank.kernels,
@@ -1134,6 +1151,7 @@ impl Session {
                                 keys: relabeled(&rank.keys, &replaced),
                                 changed: replaced_paths(&rank.keys, &replaced),
                                 replacement: None,
+                                comparison: None,
                                 opens: 0,
                             })
                         },
@@ -1401,6 +1419,9 @@ impl Session {
                     rank.region = region;
                     rank.region_bytes = bytes;
                 }
+                if let Some(comparison) = candidate.comparison {
+                    rank.comparison = comparison;
+                }
                 rank.store.commit_tables();
                 // The weights only the replaced model read are given back with it.
                 let released = weights_beside(&rank.serving, &order);
@@ -1562,18 +1583,13 @@ fn compare_rank(
     plan: &ProbePlan,
     (step, slots): (usize, &[u32]),
 ) -> Result<ops::Compared> {
-    let bytes = (Forward::graphs(&rank.runner).shadow_peak() as usize).max(16 * 1024 * 1024);
-    let device = Device::new(rank.device)?;
-    let mut allocator = Allocator::new(&device, &[], Arc::new(Unbounded))?;
-    allocator.reserve(PoolKind::Scratch, bytes)?;
-    let buffer = allocator.allocate(PoolKind::Scratch, bytes)?;
-    let range = DeviceRange::from(&buffer);
-    // Keep the scratch allocator mapped until the final `Lease` of `range` drops (normally at the
-    // end of `compare_rank`, or automatically when any surviving lease ends).
-    let lender = Lender::keeping(Mutex::new(allocator));
-    // SAFETY: `lender` retains the `Allocator` owning `range`'s `PoolKind::Scratch` pool until
-    // every derived `Lease` drops, and `allocator` is never mutated or freed while leased.
-    let region = unsafe { lender.lease(range) };
+    // The candidate's comparison region, or else the rank's, which it holds from its opening:
+    // the comparison allocates nothing of its own.
+    let region = candidate
+        .comparison
+        .as_ref()
+        .unwrap_or(&rank.comparison)
+        .lease();
     let comparison = Arc::new(Mutex::new(ops::Comparison::new(region)));
 
     rank.watch.phase("comparing the changed operators");

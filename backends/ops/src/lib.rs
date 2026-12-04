@@ -73,9 +73,9 @@ pub use context::{
     Context, ContextGuard, Generation, Group, InputCopy, Member, StepBarrier, clone_templates,
     has_build, retarget, set_build, set_sources,
 };
-pub use dispatch::{begin_call, call, end_call};
+pub use dispatch::{begin_call, call, end_call, recording};
 pub use kernel::{
-    Args, Argument, Arguments, CubinMetadata, Entry, Image, LaunchGrid, Listed, LoadCall,
-    NativeCall, NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Packages, Replacement,
+    Args, Argument, Arguments, CubinMetadata, Entry, Extents, Image, LaunchGrid, Listed, LoadCall,
+    NativeCall, NativeEntry, NativeMetadata, Op, Operand, PACKAGE, Packages, Replacement, Span,
 };
 pub use ops_derive::Args;

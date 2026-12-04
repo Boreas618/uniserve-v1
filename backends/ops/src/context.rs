@@ -531,8 +531,9 @@ impl Context {
     ///
     /// `bytes` is what the shadow outputs of the call take when an update compares it
     /// ([`crate::comparison::bytes`]): the tensors it writes ([`crate::Args::written`]), each from
-    /// a 256-byte boundary. A
-    /// graph break's entry, and a call of a deployment module's kernel, states zero.
+    /// a 256-byte boundary, or twice the bound of what it writes of a tensor it writes part of
+    /// ([`crate::Extents::bounds`]). A graph break's entry states zero, and a call of a package's
+    /// module kernel what its host states ([`crate::end_call`]).
     ///
     /// Execution starts and takes a table outside the forward it records, so a profiler range
     /// lies wholly inside or wholly outside the recording.

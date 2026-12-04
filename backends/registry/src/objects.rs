@@ -201,9 +201,35 @@ pub trait OperatorBackend: Send + 'static {
         Ok(())
     }
 
-    /// Marks the end of a registered module kernel call at `key` (`path`).
-    fn end_call(&mut self, _key: &str, _path: &str) -> std::result::Result<(), String> {
+    /// Marks the end of a registered module kernel call at `key` (`path`), whose comparison's
+    /// shadow outputs take `shadow` bytes ([`OperatorBackend::shadow_bytes`]).
+    fn end_call(
+        &mut self,
+        _key: &str,
+        _path: &str,
+        _shadow: u64,
+    ) -> std::result::Result<(), String> {
         Ok(())
+    }
+
+    /// Whether the calls made now are recorded with what their comparison's shadow outputs take:
+    /// the registry then states each module kernel call's written tensors
+    /// ([`OperatorBackend::shadow_bytes`]) before it launches.
+    fn records(&mut self) -> bool {
+        false
+    }
+
+    /// The bytes a comparison of the call at `key` over `arguments`, which writes the tensors at
+    /// `written`, carves for their shadow outputs, which a profile records to size the
+    /// comparison's region.
+    fn shadow_bytes(
+        &mut self,
+        _handles: &Handles<ObjectEntry>,
+        _key: &str,
+        _arguments: &[Argument],
+        _written: &[u32],
+    ) -> u64 {
+        0
     }
 
     /// Whether calls at `key` run paired shadow comparison during an update.
@@ -211,12 +237,14 @@ pub trait OperatorBackend: Send + 'static {
         false
     }
 
-    /// Binds shadow outputs in place of `written`, every tensor the call may write, before the
-    /// candidate side runs; `clobbered`, those among them the call overwrites as scratch, are
+    /// Binds shadow outputs in place of `written`, every tensor the call at `key` over
+    /// `arguments` may write, before the candidate side runs, or keeps the parts of them the
+    /// call's arguments name; `clobbered`, those among them the call overwrites as scratch, are
     /// no part of its result and are not compared.
     fn lend(
         &mut self,
         _handles: &mut Handles<ObjectEntry>,
+        (_key, _arguments): (&str, &[Argument]),
         (_written, _clobbered): (&[u32], &[u32]),
     ) -> std::result::Result<(), String> {
         Err("this host does not compare updates".to_owned())

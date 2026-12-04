@@ -11,7 +11,8 @@
 //! deployment's parallel shape. What it holds of its own is small: the serving epoch's weights
 //! mapped read-only from the Storage Server, an arena in its own memory that holds the blocks of
 //! its probe slots, which it places itself as the buffer pool would ([`super::ranks::probe_placement`]), one
-//! region per rank, and no CUDA graph.
+//! region per rank, one comparison region per rank that a per-operator comparison carves its
+//! shadow outputs from ([`super::ranks::shadow_comparison`]), and no CUDA graph.
 //!
 //! The sandbox computes a fixed probe suite ([`probes::ProbePlan`]) of the serving generation once, at
 //! its start, and keeps its outputs as the baseline: prompts with partial tiles, decodes of one

@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context as _, Result, bail};
-use platform::Stream;
+use platform::{DeviceId, Stream};
 use proto::config::WorkerGroupConfig;
 use storage::QueuePair;
 use storage::runtime::{Group, GroupId, Open, Opened, Segments};
@@ -21,6 +21,7 @@ use crate::memory::pool::host_pages::HostParts;
 use crate::memory::pool::{CacheRegions, KvCacheMemory, Placement};
 use crate::memory::tables::BlockTables;
 use crate::process::binding::{self, Served};
+use crate::runner::buckets::Bucket;
 use crate::runner::graphs::{Graphs, LaunchBarrier};
 use crate::runner::media::{Captures, MediaRunner};
 use crate::runner::step::StepRunner;
@@ -1017,6 +1018,9 @@ pub(crate) struct ShadowRankMemory {
     pub(crate) region: Arc<crate::memory::allocation::Storage>,
     /// The bytes of `region`.
     pub(crate) region_bytes: usize,
+    /// The memory a per-operator comparison carves its compared calls' shadow outputs from
+    /// ([`shadow_comparison`]).
+    pub(crate) comparison: Arc<crate::memory::allocation::Storage>,
     /// The stream the runner computes on.
     pub(crate) stream: Stream,
 }
@@ -1032,23 +1036,26 @@ const SHADOW_UNIT: u64 = crate::memory::pool::layout::MAX_ALIGN;
 /// Opens every rank loaded onto [`super::Backing::Shadow`], each on a thread of its own: an arena
 /// in this process's own memory (no segment of the Storage Server, no share of the GPU's quota)
 /// that holds the blocks of the probe slots, slot `s` taking `probe[s - 1]` pages
-/// (`crate::process::shadow::probe_placement`), and its runner over that arena in a region of
-/// its own, with its rank's communicators, expert union and content context, which takes the
-/// launch tables of its profile pass. Its forwards run eagerly: nothing is captured.
+/// (`crate::process::shadow::probe_placement`), its runner over that arena in a region of its
+/// own, and a comparison region the per-operator comparisons of the probe steps of `buckets` carve
+/// from ([`shadow_comparison`]),
+/// with its rank's communicators, expert union and content context, which takes the launch
+/// tables of its profile pass. Its forwards run eagerly: nothing is captured.
 ///
 /// # Errors
 ///
-/// What allocating the arena, the region or the runner fails with.
+/// What allocating the arena, the regions or the runner fails with.
 pub(crate) fn open_shadow_ranks(
     ranks: &mut [LoadedRank],
     probe: &[u32],
+    buckets: &[Bucket],
 ) -> Result<Vec<ShadowRankMemory>> {
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(ranks.len());
         for (index, rank) in ranks.iter_mut().enumerate() {
             let handle = std::thread::Builder::new()
                 .name(format!("shadow-open-{index}"))
-                .spawn_scoped(scope, move || open_shadow_rank(rank, probe))
+                .spawn_scoped(scope, move || open_shadow_rank(rank, probe, buckets))
                 .context("starting a shadow rank's opening")?;
             handles.push(handle);
         }
@@ -1064,7 +1071,11 @@ pub(crate) fn open_shadow_ranks(
 }
 
 /// One rank of [`open_shadow_ranks`].
-fn open_shadow_rank(rank: &mut LoadedRank, probe: &[u32]) -> Result<ShadowRankMemory> {
+fn open_shadow_rank(
+    rank: &mut LoadedRank,
+    probe: &[u32],
+    buckets: &[Bucket],
+) -> Result<ShadowRankMemory> {
     let device = rank.device()?;
     let LoadedRank {
         model_runner,
@@ -1144,6 +1155,14 @@ fn open_shadow_rank(rank: &mut LoadedRank, probe: &[u32]) -> Result<ShadowRankMe
     }
     runner.set_partitionings(model_runner.partitionings(&text.block_axes));
     crate::runner::Forward::graphs(&runner).adopt_profiles(&text.profiles);
+    let (comparison, comparison_bytes) =
+        shadow_comparison(device, crate::runner::Forward::graphs(&runner), buckets)?;
+    tracing::info!(
+        device = device.0,
+        region_bytes,
+        comparison_bytes,
+        "the shadow rank holds its region and its comparison region"
+    );
 
     text.config = config;
     text.cache = cache;
@@ -1151,8 +1170,37 @@ fn open_shadow_rank(rank: &mut LoadedRank, probe: &[u32]) -> Result<ShadowRankMe
     Ok(ShadowRankMemory {
         region,
         region_bytes,
+        comparison,
         stream,
     })
+}
+
+/// The least bytes a shadow rank's comparison region holds, whatever its profiles state.
+const SHADOW_COMPARISON_FLOOR: usize = 16 * 1024 * 1024;
+
+/// The comparison region of a shadow rank whose runner computes with `graphs`, and its bytes: the
+/// most one compared call of the profiled probe step of any of `buckets` carves
+/// ([`Graphs::shadow_peak`]), allocated when the rank opens (or its runner is replaced), outside
+/// the GPU's quota as the rank's region is, so a per-operator comparison computes in memory the
+/// sandbox already holds rather than allocating at comparison time.
+///
+/// # Errors
+///
+/// What allocating the region fails with: a sandbox that cannot hold its comparison region fails
+/// as it opens.
+pub(crate) fn shadow_comparison(
+    device: DeviceId,
+    graphs: &Graphs,
+    buckets: &[Bucket],
+) -> Result<(Arc<crate::memory::allocation::Storage>, usize)> {
+    let bytes = usize::try_from(graphs.shadow_peak(buckets))
+        .context("a shadow rank's comparison region exceeds the address space")?
+        .max(SHADOW_COMPARISON_FLOOR)
+        .next_multiple_of(2 * 1024 * 1024);
+    let region = crate::memory::allocation::Storage::linear(device, bytes).with_context(|| {
+        format!("allocating the shadow rank's comparison region of {bytes} bytes")
+    })?;
+    Ok((region, bytes))
 }
 
 /// Joins what another rank of a group states into `group`, the group's statement: the group

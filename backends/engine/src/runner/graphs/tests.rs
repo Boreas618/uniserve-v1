@@ -609,14 +609,20 @@ fn a_forward_s_shadow_region_holds_its_largest_call_s_shadow_outputs() {
     const DIFFERENCES: u64 = 4096 * 8;
     let writes = Writes::new(2);
     writes.graphs.profile_run(&writes).unwrap();
-    assert_eq!(writes.graphs.shadow_peak(), DIFFERENCES + 8192);
+    assert_eq!(
+        writes.graphs.shadow_peak(&writes.buckets()),
+        DIFFERENCES + 8192
+    );
 
     // A per-operator comparison compares each call as both kernels ran it, so twenty
     // normalizations of four rows, 10240 bytes in all, take the region no more than one of them
     // does.
     let writes = Writes::new(20);
     writes.graphs.profile_run(&writes).unwrap();
-    assert_eq!(writes.graphs.shadow_peak(), DIFFERENCES + 8192);
+    assert_eq!(
+        writes.graphs.shadow_peak(&writes.buckets()),
+        DIFFERENCES + 8192
+    );
 }
 
 #[test]

@@ -31,8 +31,8 @@ use crate::memory::pool::Blocks;
 use crate::memory::pool::View;
 use crate::runner::model::Sampling;
 
-pub(crate) use files::Files;
 pub(crate) use backends::tensor_objects;
+pub(crate) use files::Files;
 pub(crate) use launch::DeferredCompare;
 pub(crate) use shape::ShapeHost;
 
@@ -324,11 +324,7 @@ impl StoredRead {
 
     /// Cache key for this read in [`TensorHost::opened`], converted to `pinned` when it states a
     /// type and arranged in `layout`.
-    pub(super) fn key(
-        &self,
-        pinned: Option<DType>,
-        layout: hlse::checkpoint::Layout,
-    ) -> String {
+    pub(super) fn key(&self, pinned: Option<DType>, layout: hlse::checkpoint::Layout) -> String {
         let mut key = self.name();
         if let Some(dtype) = pinned {
             key = format!("{key} as {dtype:?}");
@@ -376,16 +372,6 @@ pub(super) type BridgedArguments = (Vec<Argument>, Vec<(u32, u32, bool)>);
 
 /// The method of the `Kernel` interface that launches a kernel of a module on an argument list.
 pub(crate) const LAUNCH_ARGUMENTS: u32 = 1;
-
-/// Active-row snapshot of an `index_keys` plane kept for one compared call.
-pub(super) struct PlaneSnapshot {
-    pub(super) handle: u32,
-    pub(super) plane: Tensor,
-    pub(super) slots: Vec<usize>,
-    pub(super) row_elems: usize,
-    pub(super) pre: Tensor,
-    pub(super) candidate: Option<Tensor>,
-}
 
 /// The name `open` keeps a checkpoint tensor's read under.
 pub(super) fn opened_key(name: &str, axis: u32, split: Split) -> String {
@@ -597,7 +583,6 @@ pub(crate) struct TensorHost {
     saved: Vec<(Tensor, Vec<u64>, Tensor)>,
     /// The slots of each index-key field lent to the step in progress, by the field's identity.
     index_planes: HashMap<Koid, (Tensor, usize)>,
-    saved_planes: Vec<PlaneSnapshot>,
     replaced: Option<Weak<dyn Replaced>>,
     /// The identity of the present half of the context whose rows the step keeps, and the
     /// handle of the tensor the model copied into it.
@@ -645,7 +630,6 @@ impl TensorHost {
             lent: Vec::new(),
             saved: Vec::new(),
             index_planes: HashMap::new(),
-            saved_planes: Vec::new(),
             replaced: None,
             rows: None,
             bracketed: Vec::new(),
@@ -945,7 +929,6 @@ impl TensorHost {
         self.state = None;
         self.overwritten.clear();
         self.index_planes.clear();
-        self.saved_planes.clear();
         self.rows = None;
         handles.end_call();
     }

@@ -472,7 +472,7 @@ fn compared_module(
     let lent = {
         let (handles, operators) = caller.data_mut().objects.handles_and_operators();
         match operators {
-            Some(operators) => operators.lend(handles, (&written, &clobbered)),
+            Some(operators) => operators.lend(handles, (key, arguments), (&written, &clobbered)),
             None => return Ok(Err("this host does not compare updates".to_owned())),
         }
     };
@@ -777,6 +777,33 @@ fn call(
                 return Ok(failed(&mut caller, error));
             }
             let same_instance = entry.origin == caller_origin;
+
+            // A profile records what a comparison of the call carves for the tensors it may
+            // write, read from its arguments before it launches.
+            let records = has_operators
+                && caller
+                    .data_mut()
+                    .objects
+                    .operators_mut()
+                    .is_some_and(|operators| operators.records());
+            let shadow = match records {
+                true => {
+                    let (arguments, _) = decode_arguments(&mut caller, &memory, entries, count)?;
+                    let written: Vec<u32> = arguments
+                        .iter()
+                        .filter_map(|argument| match argument {
+                            Argument::Write(handle) | Argument::Clobber(handle) => Some(*handle),
+                            _ => None,
+                        })
+                        .collect();
+                    let (handles, operators) = caller.data_mut().objects.handles_and_operators();
+                    operators.map_or(0, |operators| {
+                        operators.shadow_bytes(handles, key, &arguments, &written)
+                    })
+                }
+                false => 0,
+            };
+
             let compares = has_operators
                 && caller
                     .data_mut()
@@ -817,7 +844,9 @@ fn call(
                     .data_mut()
                     .objects
                     .operators_mut()
-                    .map_or(Ok(()), |operators| operators.end_call(key, path_str))
+                    .map_or(Ok(()), |operators| {
+                        operators.end_call(key, path_str, shadow)
+                    })
             } else {
                 Ok(())
             };
