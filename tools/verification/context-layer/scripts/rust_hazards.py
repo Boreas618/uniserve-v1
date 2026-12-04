@@ -417,6 +417,38 @@ HAZARDS: tuple[Hazard, ...] = (
         verus=("contexts::ops_reserve", "*Contexts::withdraw"),
     ),
     Hazard(
+        name="CommitReleasesUnplaced",
+        prop="CommitReleasesHeld",
+        # A commit that lands before the pool answers a later reservation
+        # releases only the emptied blocks below the lowest watermark of the
+        # unplaced steps, which the pool holds whatever it answers; the others
+        # wait for its answer.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_reserve.rs",
+                old="""                k * b >= marks[c]""",
+                new="""                false""",
+            ),
+        ),
+        verus=("contexts::ops_reserve", "split_emptied"),
+    ),
+    Hazard(
+        name="DiscardReleasesUnplaced",
+        prop="DiscardReleasesHeld",
+        # A request that ends while the pool has not answered its newest
+        # reservations releases only the blocks below the lowest watermark of
+        # the unplaced steps; the others the pool gives up if it answers short
+        # and frees with the owner's table otherwise.
+        mutations=(
+            Mutation(
+                rel_path=f"{CONTEXTS}/ops_basic.rs",
+                old="""            split_emptied(emptied, &marks, &self.decls, b, Ghost(pre), Ghost(p))""",
+                new="""            (emptied, Vec::new())""",
+            ),
+        ),
+        verus=("contexts::ops_basic", "*Contexts::discard"),
+    ),
+    Hazard(
         name="ForgetRunning",
         prop="Released",
         # Only an ended request's slot is forgotten.

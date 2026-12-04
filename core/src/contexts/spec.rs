@@ -1958,6 +1958,56 @@ pub open(crate) spec fn commit_dropped(pre: Contexts, p: Request, c: int, k: int
     &&& (k * (pre.block_size as int) >= commit_reserved(pre, p, c) || commit_passed(pre, p, c, k))
 }
 
+/// The position in context `c` from which a commit or a discard of running request `p` leaves
+/// the private blocks it empties to the pool's answer (`Contexts.tla` `PoolHolds`): the lowest
+/// watermark of the steps the pool has not placed (`spec_short_mark`); past every position when
+/// the pool placed every step. The pool holds every private block starting below it whatever it
+/// answers; one at or past it only an unplaced reservation made private, and the pool holds it
+/// only until it answers that reservation's `Grow`, giving it up if it answers short.
+pub open(crate) spec fn unplaced_mark(pre: Contexts, p: Request, c: int) -> int {
+    if (spec_placed_count(p.steps@) as int) < p.steps@.len() {
+        spec_short_mark(pre, p, c)
+    } else {
+        usize::MAX as int
+    }
+}
+
+/// `marks` holds each context's `unplaced_mark` for `p`. Opaque, so that a commit carries the
+/// marks it reads before its walk without unfolding their quantifier in the walk.
+#[verifier::opaque]
+pub open(crate) spec fn unplaced_marked(pre: Contexts, p: Request, marks: Seq<usize>) -> bool {
+    &&& marks.len() == pre.decls@.len()
+    &&& forall|c: int| 0 <= c < marks.len() ==> #[trigger] marks[c] as int == unplaced_mark(pre, p, c)
+}
+
+/// Cell `(c, k)` a commit or a discard of `p` empties is one only an unplaced reservation made
+/// private: a block of an appended context starting at or past `unplaced_mark`. It is listed
+/// `dropped`, never `released`.
+pub open(crate) spec fn unplaced_only(pre: Contexts, p: Request, c: int, k: int) -> bool {
+    &&& 0 <= c < pre.decls@.len()
+    &&& pre.decls@[c].kind == Kind::Append
+    &&& k * (pre.block_size as int) >= unplaced_mark(pre, p, c)
+}
+
+/// The split of the cells `emptied` a commit or a discard of `p` empties into those it hands
+/// back to the pool (`released`) and those it leaves to the pool's answer to an unplaced
+/// reservation (`dropped`): every emptied cell is in exactly one of them, those only an unplaced
+/// reservation made private dropped. Opaque, so that a commit's walk does not unfold the
+/// partition's quantifiers over every sequence it holds.
+#[verifier::opaque]
+pub open(crate) spec fn unplaced_split(
+    pre: Contexts,
+    p: Request,
+    emptied: Seq<(usize, usize)>,
+    released: Seq<(usize, usize)>,
+    dropped: Seq<(usize, usize)>,
+) -> bool {
+    &&& forall|x: (usize, usize)| #[trigger] released.contains(x)
+        <==> (emptied.contains(x) && !unplaced_only(pre, p, x.0 as int, x.1 as int))
+    &&& forall|x: (usize, usize)| #[trigger] dropped.contains(x)
+        <==> (emptied.contains(x) && unplaced_only(pre, p, x.0 as int, x.1 as int))
+}
+
 pub open(crate) spec fn commit_unheld(pre: Contexts, p: Request, c: int, k: int) -> bool {
     &&& pre.decls@[c].kind == Kind::Append
     &&& p.tab@[c]@[k] is Shared

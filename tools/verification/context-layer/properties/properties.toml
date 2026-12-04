@@ -202,14 +202,15 @@ id = "C19"
 name = "ShortHeld"
 module = "ContextSafety"
 kind = "safety"
-formulas = ["UnplacedOwn", "ShortReleasesHeld", "WithdrawReleasesHeld"]
-states = "The private blocks of a running request at or past the lowest watermark of its unplaced reservations are exactly those they made private, so a shortage releases only blocks the pool holds and drops, without a release, the blocks the pool gave up when it answered short, and a withdrawal releases at once only blocks the pool holds whatever it answers and leaves to the pool's answer the blocks only an unplaced reservation made private"
-violated_by = ["ShortReleasesUnplaced", "WithdrawReleasesUnplaced"]
+formulas = ["UnplacedOwn", "ShortReleasesHeld", "WithdrawReleasesHeld", "CommitReleasesHeld", "DiscardReleasesHeld"]
+states = "The private blocks of a running request at or past the lowest watermark of its unplaced reservations are exactly those they made private, so a shortage releases only blocks the pool holds and drops, without a release, the blocks the pool gave up when it answered short, a withdrawal releases at once only blocks the pool holds whatever it answers and leaves to the pool's answer the blocks only an unplaced reservation made private, and so does a commit that lands before the pool answers a later reservation, while a request that ends before that answer never releases those blocks"
+violated_by = ["ShortReleasesUnplaced", "WithdrawReleasesUnplaced", "CommitReleasesUnplaced", "DiscardReleasesUnplaced"]
 status = "checked"
-configurations = ["MC_Mtp"]
-not_proved = """Checked by TLC in a complete search of MC_Mtp (the configuration with a drafter's `ahead` and \
-two steps in flight, log.md entries 26 and 28), and in Verus for the shipped partition (`trim_request`'s \
-ensures); not part of IndInv, so TLAPS does not prove it."""
+configurations = ["MC_Mtp", "MC_MtpLong"]
+not_proved = """Checked by TLC in complete searches of MC_Mtp (the configuration with a drafter's `ahead` and \
+two steps in flight, log.md entries 26 and 28) and MC_MtpLong (a record long enough that a commit lands \
+before the pool answers the reservation behind it or the request ends first, log.md entry 29), and in Verus for the shipped partitions (`trim_request`'s \
+and `split_emptied`'s ensures, which `land` and `discard` use); not part of IndInv, so TLAPS does not prove it."""
 verus = "core/src/contexts/ops_reserve.rs::trim_request"
 
 [[property]]

@@ -68,8 +68,8 @@ pub(crate) struct Drained {
     pub(crate) picked: Vec<(usize, usize, Vec<(usize, usize)>)>,
     /// Whether a shared block was reclaimed or demoted.
     pub(crate) reclaimed: bool,
-    /// The cells a `Withdrawn` left unreleased (`dropped`): only a reservation the pool had not
-    /// placed reserved them.
+    /// The cells a `Withdrawn` or a `Committed` left unreleased (`dropped`): only a reservation
+    /// the pool had not placed reserved them, and the pool holds them until it answers it.
     pub(crate) dropped: Vec<(usize, usize)>,
 }
 
@@ -329,7 +329,7 @@ impl Serving {
                 Some(CtxOutput::Picked { base, top, reserve, .. }) => {
                     drained.picked.push((base, top, reserve));
                 },
-                Some(CtxOutput::Committed { published, released, .. }) => {
+                Some(CtxOutput::Committed { published, released, dropped, .. }) => {
                     // Every block and snapshot the commit took goes to the pool's commit under
                     // its key, duplicates of blocks the group holds included: the pool keeps
                     // whichever copy it still holds, and a duplicate block stays the request's
@@ -338,9 +338,16 @@ impl Serving {
                     if published.len() > 0 {
                         self.emit(Output::Publish(Publish { request: id, slot, group, blocks: published, tokens: None }));
                     }
+                    // Only the cells whose pages the pool holds whatever it answers are released.
+                    // The commit can land before the pool's answer to the request's unplaced
+                    // reservation is read: the cells only that reservation made private
+                    // (`dropped`) the pool gave up if it answered short, so a release of them
+                    // would name positions its table does not hold; the caller keeps them until
+                    // the answer.
                     if released.len() > 0 {
                         self.emit(Output::Release(Release { request: id, slot, group, cells: released }));
                     }
+                    drained.dropped = dropped;
                 },
                 Some(CtxOutput::Withdrawn { released, dropped, .. }) => {
                     // A withdrawn step never launched: nothing on the device writes its cells.
@@ -354,6 +361,9 @@ impl Serving {
                     drained.dropped = dropped;
                 },
                 Some(CtxOutput::Discarded { released, .. }) => {
+                    // The cells only an unplaced reservation made private (`dropped`) are never
+                    // released: the pool gives them up if it answers that reservation short, and
+                    // frees them with the owner's table when the ended request is forgotten.
                     if rows > 0 {
                         let mut k: usize = 0;
                         while k < released.len()
@@ -536,6 +546,55 @@ impl Serving {
             },
             None => {},
         }
+    }
+
+    /// Adds `cells` to the cells the request in `slot` keeps for the pool's answer to its
+    /// unplaced reservation ([`Entry::held`]).
+    fn keep_held(&mut self, slot: usize, cells: Vec<(usize, usize)>)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
+                #[trigger] final(self).entries@[s] == old(self).entries@[s],
+    {
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                let mut cells = cells;
+                e.held.append(&mut cells);
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+    }
+
+    /// Takes the cells the request in `slot` keeps for the pool's answer to its unplaced
+    /// reservation ([`Entry::held`]), leaving it none.
+    fn take_held(&mut self, slot: usize) -> (cells: Vec<(usize, usize)>)
+        requires
+            old(self).wf(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).wf(),
+            Self::spec_same_machines(*old(self), *final(self)),
+            spec_same_marks(*old(self), *final(self)),
+            final(self).entries@.len() == old(self).entries@.len(),
+            forall|s: int| 0 <= s < old(self).entries@.len() && s != slot ==>
+                #[trigger] final(self).entries@[s] == old(self).entries@[s],
+    {
+        let mut cells: Vec<(usize, usize)> = Vec::new();
+        match self.take_entry(slot) {
+            Some(mut e) => {
+                core::mem::swap(&mut cells, &mut e.held);
+                self.put_entry(slot, Some(e));
+            },
+            None => {},
+        }
+        cells
     }
 
     /// Sets whether a lending drain holds the request in `slot` for its lend.
@@ -851,6 +910,31 @@ impl Serving {
                     return Err(format!("ended request {} is still scheduled", e.id));
                 }
                 continue;
+            }
+            // The cells a commit left to the pool's answer to the request's unplaced
+            // reservation: that reservation is still the request's newest step, so no step
+            // reserved any of them again, and the release a placed answer gives frees no cell
+            // the request holds.
+            if !e.held.is_empty() {
+                let awaiting = e.reserved
+                    && context.state == RequestState::Running
+                    && context.steps.last().is_some_and(|step| !step.placed);
+                if !awaiting {
+                    return Err(format!(
+                        "request {} keeps cells for the answer to a reservation it no longer awaits",
+                        e.id
+                    ));
+                }
+                for &(c, k) in &e.held {
+                    if context.tab.get(c).and_then(|row| row.get(k))
+                        != Some(&crate::contexts::Cell::Empty)
+                    {
+                        return Err(format!(
+                            "request {} holds cell ({c}, {k}) it keeps for the pool's answer",
+                            e.id
+                        ));
+                    }
+                }
             }
             if context.state == RequestState::Waiting {
                 // Preempted: it holds nothing anywhere and reaches no position.

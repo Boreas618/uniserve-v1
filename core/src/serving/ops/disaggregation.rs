@@ -421,8 +421,11 @@ impl Serving {
             assert(r0.rec_pos == c0.n);
         }
 
-        // `Contexts`: what the other host computed lands, publishing what it filled.
-        let landed = self.land_row(slot, request, group, 0, &tokens, Ghost(pre), Ghost(c1));
+        // `Contexts`: what the other host computed lands, publishing what it filled. The import
+        // is the request's only step and the pool placed it, so the commit leaves no cell to an
+        // answer of the pool (its `dropped` is empty).
+        let mut dropped: Vec<(usize, usize)> = Vec::new();
+        let landed = self.land_row(slot, request, group, 0, &tokens, &mut dropped, Ghost(pre), Ghost(c1));
         let (n, m, length) = match landed {
             Some(landed) => landed,
             None => {

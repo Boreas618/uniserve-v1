@@ -787,6 +787,44 @@ WithdrawKept(r) == SubSeq(steps[r], 1, Len(steps[r]) - 1)
 WithdrawReleased(r) == TrimReleased(r, WithdrawKept(r), "WithdrawReleasesUnplaced" \in Hazards)
 WithdrawDropped(r) == TrimDropped(r, WithdrawKept(r), "WithdrawReleasesUnplaced" \in Hazards)
 
+\* What `Commit(r)` hands back of the private blocks it empties. A commit can
+\* land before the pool answers a later reservation, and the positions it keeps
+\* can lower that reservation's watermark: the blocks it then empties at or
+\* past `ShortMark` only an unplaced reservation made private, and they wait
+\* for the pool's answer like a withdrawal's. Every other emptied block, and
+\* every one when every step is placed, the pool holds whatever it answers and
+\* the commit releases. `CommitReleasesUnplaced` releases every emptied block
+\* at once, which the pool refuses when it already answered short.
+CommitGone(r, c, k) == c \in Appended /\ tab[r][c][k] = Own /\ tab'[r][c][k] = None
+CommitReleased(r) ==
+    {x \in Contexts \X Indices :
+        /\ CommitGone(r, x[1], x[2])
+        /\ PoolHolds(r, x[1], x[2]) \/ "CommitReleasesUnplaced" \in Hazards}
+CommitDropped(r) ==
+    {x \in Contexts \X Indices :
+        /\ CommitGone(r, x[1], x[2])
+        /\ ~PoolHolds(r, x[1], x[2])
+        /\ "CommitReleasesUnplaced" \notin Hazards}
+
+\* What `Discard(r)` hands back of the private blocks it empties. A request
+\* can end while the pool has not answered its newest reservations: the blocks
+\* at or past `ShortMark` only those reservations made private, the pool gives
+\* them up if it answers short and otherwise frees them with the owner's table
+\* when the request is forgotten, so they are never released. Every other
+\* private block the pool holds whatever it answers, and the discard releases
+\* it. `DiscardReleasesUnplaced` releases every private block, which the pool
+\* refuses when it already answered short.
+DiscardGone(r, c, k) == c \in Appended /\ tab[r][c][k] = Own
+DiscardReleased(r) ==
+    {x \in Contexts \X Indices :
+        /\ DiscardGone(r, x[1], x[2])
+        /\ PoolHolds(r, x[1], x[2]) \/ "DiscardReleasesUnplaced" \in Hazards}
+DiscardDropped(r) ==
+    {x \in Contexts \X Indices :
+        /\ DiscardGone(r, x[1], x[2])
+        /\ ~PoolHolds(r, x[1], x[2])
+        /\ "DiscardReleasesUnplaced" \notin Hazards}
+
 (***************************************************************************)
 (* What else happens to a request's contexts.                              *)
 (***************************************************************************)

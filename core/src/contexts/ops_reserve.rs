@@ -1563,6 +1563,218 @@ fn low_mark(steps: &Vec<Step>, lo: usize, ahead: usize, Ghost(max_len): Ghost<us
     m
 }
 
+/// Each context's `unplaced_mark` for running request `req` of slot `r` of `s`: the lowest
+/// watermark of its steps the pool has not placed, past every position when it placed every
+/// one. A commit or a discard of `req` lists the private blocks it empties at or past it as
+/// `dropped`.
+pub(crate) fn unplaced_marks(
+    req: &Request,
+    decls: &Vec<ContextDecl>,
+    Ghost(s): Ghost<Contexts>,
+    Ghost(r): Ghost<int>,
+) -> (marks: Vec<usize>)
+    requires
+        s.state_wf(),
+        0 <= r < s.reqs@.len(),
+        s.reqs@[r].state == RequestState::Running,
+        *req == s.reqs@[r],
+        decls@ == s.decls@,
+    ensures
+        unplaced_marked(s, *req, marks@),
+{
+    let ghost p = *req;
+    proof {
+        lemma_step_inv(s);
+        assert(step_body(s, p));
+        lemma_placed_count_props(p.steps@);
+        // Every step past the placed prefix is an unplaced reservation within the length limit.
+        assert forall|j: int| spec_placed_count(p.steps@) as int <= j < p.steps@.len() implies
+            (#[trigger] p.steps@[j]).bound <= p.steps@[j].asked && p.steps@[j].asked <= s.max_len
+        by {
+            assert(step_entry(s, p, j));
+        };
+    }
+    let unplaced = placed_count(&req.steps);
+    let any = unplaced < req.steps.len();
+    let mut marks: Vec<usize> = Vec::new();
+    let mut c: usize = 0;
+    while c < decls.len()
+        invariant
+            c <= decls@.len(),
+            marks@.len() == c,
+            decls@ == s.decls@,
+            *req == p,
+            unplaced as nat == spec_placed_count(p.steps@),
+            any == ((unplaced as int) < p.steps@.len()),
+            forall|j: int| unplaced <= j < p.steps@.len() ==>
+                (#[trigger] p.steps@[j]).bound <= p.steps@[j].asked && p.steps@[j].asked <= s.max_len,
+            s.config_wf(),
+            forall|c2: int| 0 <= c2 < c ==> #[trigger] marks@[c2] as int == unplaced_mark(s, p, c2),
+        decreases decls@.len() - c,
+    {
+        let mark = if any {
+            proof {
+                assert(s.decl_ok(s.decls@[c as int]));
+            }
+            low_mark(&req.steps, unplaced, decls[c].ahead, Ghost(s.max_len))
+        } else {
+            usize::MAX
+        };
+        marks.push(mark);
+        c = c + 1;
+    }
+    proof {
+        reveal(unplaced_marked);
+    }
+    marks
+}
+
+/// A block index past `usize::MAX / b` starts past every position.
+proof fn lemma_past_every_position(k: int, b: int)
+    requires
+        b >= 1,
+        k > (usize::MAX as int) / b,
+    ensures
+        k * b > usize::MAX as int,
+{
+    let m = usize::MAX as int;
+    assert(m == (m / b) * b + m % b) by {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(m, b);
+    };
+    assert(m % b < b) by {
+        vstd::arithmetic::div_mod::lemma_mod_bound(m, b);
+    };
+    assert(k * b >= (m / b + 1) * b) by (nonlinear_arith)
+        requires
+            k >= m / b + 1,
+            b >= 1,
+    ;
+    assert((m / b + 1) * b == (m / b) * b + b) by (nonlinear_arith);
+}
+
+/// A block index up to `usize::MAX / b` starts at a position a `usize` holds.
+proof fn lemma_within_every_position(k: int, b: int)
+    requires
+        b >= 1,
+        0 <= k <= (usize::MAX as int) / b,
+    ensures
+        k * b <= usize::MAX as int,
+{
+    let m = usize::MAX as int;
+    assert(m == (m / b) * b + m % b) by {
+        vstd::arithmetic::div_mod::lemma_fundamental_div_mod(m, b);
+    };
+    assert(m % b >= 0) by {
+        vstd::arithmetic::div_mod::lemma_mod_bound(m, b);
+    };
+    assert(k * b <= (m / b) * b) by (nonlinear_arith)
+        requires
+            k <= m / b,
+            b >= 1,
+    ;
+}
+
+/// Splits the cells `emptied` a commit or a discard of request `p` (of `pre`) empties at each
+/// context's mark (`marks`, its `unplaced_mark`): a block of an appended context starting at or
+/// past it only an unplaced reservation made private, and the pool holds it only until it
+/// answers that reservation's `Grow`, so it is `dropped`; every other cell the pool holds
+/// whatever it answers, and is `released`. Returns `(released, dropped)`.
+pub(crate) fn split_emptied(
+    emptied: Vec<(usize, usize)>,
+    marks: &Vec<usize>,
+    decls: &Vec<ContextDecl>,
+    b: usize,
+    Ghost(pre): Ghost<Contexts>,
+    Ghost(p): Ghost<Request>,
+) -> (res: (Vec<(usize, usize)>, Vec<(usize, usize)>))
+    requires
+        b >= 1,
+        b == pre.block_size,
+        decls@ == pre.decls@,
+        unplaced_marked(pre, p, marks@),
+    ensures
+        unplaced_split(pre, p, emptied@, res.0@, res.1@),
+{
+    proof {
+        reveal(unplaced_marked);
+    }
+    let ghost all = emptied@;
+    let mut released: Vec<(usize, usize)> = Vec::new();
+    let mut dropped: Vec<(usize, usize)> = Vec::new();
+    let mut i: usize = 0;
+    while i < emptied.len()
+        invariant
+            b >= 1,
+            b == pre.block_size,
+            decls@ == pre.decls@,
+            marks@.len() == decls@.len(),
+            forall|c: int| 0 <= c < marks@.len() ==> #[trigger] marks@[c] as int == unplaced_mark(pre, p, c),
+            emptied@ == all,
+            i <= all.len(),
+            forall|x: (usize, usize)| #[trigger] released@.contains(x)
+                <==> (all.subrange(0, i as int).contains(x) && !unplaced_only(pre, p, x.0 as int, x.1 as int)),
+            forall|x: (usize, usize)| #[trigger] dropped@.contains(x)
+                <==> (all.subrange(0, i as int).contains(x) && unplaced_only(pre, p, x.0 as int, x.1 as int)),
+        decreases all.len() - i,
+    {
+        let (c, k) = emptied[i];
+        // Whether block `k` of an appended context `c` starts at or past the context's mark,
+        // without overflow: an index past `usize::MAX / b` starts past every position.
+        let held = if c < decls.len() && matches!(decls[c].kind, Kind::Append) {
+            proof {
+                assert(marks@[c as int] as int == unplaced_mark(pre, p, c as int));
+            }
+            if k > usize::MAX / b {
+                proof {
+                    lemma_past_every_position(k as int, b as int);
+                }
+                true
+            } else {
+                proof {
+                    lemma_within_every_position(k as int, b as int);
+                }
+                k * b >= marks[c]
+            }
+        } else {
+            false
+        };
+        proof {
+            assert(held == unplaced_only(pre, p, c as int, k as int));
+        }
+        let ghost rel0 = released@;
+        let ghost drop0 = dropped@;
+        let ghost seen = all.subrange(0, i as int);
+        let ghost next = all.subrange(0, i as int + 1);
+        proof {
+            assert(next =~= seen.push((c, k)));
+            assert forall|x: (usize, usize)| next.contains(x) <==> (seen.contains(x) || x == (c, k)) by {
+                lemma_push_contains(seen, (c, k), x);
+            };
+        }
+        if held {
+            dropped.push((c, k));
+            proof {
+                assert forall|x: (usize, usize)| #[trigger] dropped@.contains(x) <==> (drop0.contains(x) || x == (c, k)) by {
+                    lemma_push_contains(drop0, (c, k), x);
+                };
+            }
+        } else {
+            released.push((c, k));
+            proof {
+                assert forall|x: (usize, usize)| #[trigger] released@.contains(x) <==> (rel0.contains(x) || x == (c, k)) by {
+                    lemma_push_contains(rel0, (c, k), x);
+                };
+            }
+        }
+        i = i + 1;
+    }
+    proof {
+        assert(all.subrange(0, all.len() as int) =~= all);
+        reveal(unplaced_split);
+    }
+    (released, dropped)
+}
+
 /// Empties every private cell of `row` (blocks of `b` positions) at a block starting in
 /// `end .. limit`, adding `(c, index)` to `released` for each block starting before `mark` and
 /// to `dropped` for each one starting at or past it. Visits only the blocks from the one holding

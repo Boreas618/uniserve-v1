@@ -115,8 +115,10 @@ fn a_failed_import_computes_the_prompt_here() {
     assert!(told(&out).is_empty());
 }
 
-/// P/D: a request cancelled while its positions are copied in is told so at once, but its cells
-/// are released, and it is forgotten, only once the copy ended: until then the pool writes them.
+/// P/D: a request cancelled while its positions are copied in is told so at once, and forgotten
+/// only once the copy ended: until then the pool writes its cells. They are never released: the
+/// pool enters an import's blocks in the owner's table only when every page was copied, and frees
+/// them with the owner's table when the request is forgotten.
 #[test]
 fn a_request_cancelled_while_importing_releases_its_cells_once_the_copy_ended() {
     let mut s = serving(2);
@@ -132,7 +134,7 @@ fn a_request_cancelled_while_importing_releases_its_cells_once_the_copy_ended() 
 
     s.take(import.imported(Vec::new()));
     let out = settled(&mut s);
-    assert!(contains(&out, |o| matches!(o, Output::Release(_))));
+    assert!(!contains(&out, |o| matches!(o, Output::Release(_))));
     assert!(contains(
         &out,
         |o| matches!(o, Output::Forget(f) if f.request() == 1)

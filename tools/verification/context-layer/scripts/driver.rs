@@ -230,19 +230,21 @@ fn canon(o: Output) -> Output {
             published.sort_by_key(|(c, k, _)| (*c, *k));
             Output::TailKept { request, tokens, published }
         }
-        Output::Committed { request, committed_pos, done, mut published, mut released } => {
+        Output::Committed { request, committed_pos, done, mut published, mut released, mut dropped } => {
             published.sort_by_key(|(c, k, _)| (*c, *k));
             released.sort();
-            Output::Committed { request, committed_pos, done, published, released }
+            dropped.sort();
+            Output::Committed { request, committed_pos, done, published, released, dropped }
         }
         Output::Withdrawn { request, steps, mut released, mut dropped } => {
             released.sort();
             dropped.sort();
             Output::Withdrawn { request, steps, released, dropped }
         }
-        Output::Discarded { request, mut released } => {
+        Output::Discarded { request, mut released, mut dropped } => {
             released.sort();
-            Output::Discarded { request, released }
+            dropped.sort();
+            Output::Discarded { request, released, dropped }
         }
         Output::Preempted { request, mut released } => {
             released.sort();
@@ -625,6 +627,12 @@ impl Driver {
         }
         assert_eq!(gained, post.shared, "{ctx}: the driver's Commit disagrees with TLC's catalogue");
 
+        // What the unplaced reservations grew the pool holds only once it places them, and gives
+        // up if it answers short: those cells are dropped, every other one emptied is released.
+        let unplaced = steps.iter().position(|t| !t.placed).unwrap_or(steps.len());
+        let grown = |c: usize, k: usize| steps[unplaced..].iter().any(|t| t.grew[c].contains(&k));
+        let (dropped, released): (Vec<_>, Vec<_>) = released.into_iter().partition(|(c, k)| grown(*c, *k));
+
         let out = Output::Committed {
             request: self.slot[r],
             committed_pos: s.m,
@@ -634,6 +642,7 @@ impl Driver {
                 .map(|(c, k, key)| (*c, *k, BlockKey::stated(key.ver, key.ctx, key.form, self.digest(key))))
                 .collect(),
             released,
+            dropped,
         };
         // The contexts the driver lists: those TLA took at a crossed boundary; at none, every
         // overwritten context, as the serving machine lists them on every commit (TLA's `listed`
@@ -745,11 +754,12 @@ impl Driver {
                 self.note("rejected", s0.top > pre.rec[r].len() && s0.m < s0.top);
                 self.note("window", window);
                 let got = self.expect(Input::Commit { request: s, snapshots }, vec![want], ctx);
-                let Output::Committed { published, released, done, .. } = &got[0] else { unreachable!() };
+                let Output::Committed { published, released, dropped, done, .. } = &got[0] else { unreachable!() };
                 self.note("published", !published.is_empty());
                 self.note("deduplicated", duplicated);
                 self.note("snapshot", snapped);
                 self.note("released", !released.is_empty());
+                self.note("commitDropped", !dropped.is_empty());
                 self.note("ended", *done);
                 for (c, k, bk) in published {
                     let (_, _, key) = keys.iter().find(|(c2, k2, _)| c2 == c && k2 == k).expect("published cell");
@@ -786,8 +796,15 @@ impl Driver {
             }
             "Discard" => {
                 let (r, s) = (r.unwrap(), s.unwrap());
-                let released = self.held(pre, r);
-                self.expect(Input::Discard { request: s }, vec![Output::Discarded { request: s, released }], ctx);
+                // What the unplaced reservations grew the pool gives up if it answers short and
+                // frees with the owner's table otherwise: those cells are dropped, every other
+                // one the request held is released (all of them when every step is placed).
+                let unplaced = pre.steps[r].iter().position(|t| !t.placed).unwrap_or(pre.steps[r].len());
+                let grown = |c: usize, k: usize| pre.steps[r][unplaced..].iter().any(|t| t.grew[c].contains(&k));
+                let (dropped, released): (Vec<_>, Vec<_>) =
+                    self.held(pre, r).into_iter().partition(|(c, k)| grown(*c, *k));
+                self.note("discardDropped", !dropped.is_empty());
+                self.expect(Input::Discard { request: s }, vec![Output::Discarded { request: s, released, dropped }], ctx);
                 self.asked[r].clear();
             }
             "Withdraw" => {

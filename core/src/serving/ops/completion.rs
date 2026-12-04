@@ -705,7 +705,8 @@ impl Serving {
         };
 
         // `Contexts`: the oldest step ran on the device and lands.
-        let landed = self.land_row(slot, request, group, rows - 1, &tokens, Ghost(pre), Ghost(c0));
+        let mut held: Vec<(usize, usize)> = Vec::new();
+        let landed = self.land_row(slot, request, group, rows - 1, &tokens, &mut held, Ghost(pre), Ghost(c0));
         let (n, m, length) = match landed {
             Some(landed) => landed,
             None => {
@@ -747,6 +748,16 @@ impl Serving {
             assert(self.spec_link(slot as int, spec_lag(l2, slot as int)));
             lemma_conclude(pre, *self, slot as int, request, l2);
         }
+        // The cells the commit left to the pool's answer to the request's unplaced reservation
+        // stay with the request until that answer ([`Entry::held`]). A request the commit ended
+        // forgets them with it: its owner's detachment frees them.
+        if held.len() > 0 {
+            let ghost before = *self;
+            self.keep_held(slot, held);
+            proof {
+                lemma_same_marks(before, *self, l.remove(slot as int));
+            }
+        }
         self.ask_next(slot);
     }
 
@@ -755,7 +766,9 @@ impl Serving {
     /// and lands. `Some((n, m, length))` when both inputs were taken and the step committed
     /// positions `n .. m` within its bound: `length` when the record reached the length limit
     /// and the request ended, else the request's committed positions and record are the step's.
-    /// `None` when either was refused.
+    /// `None` when either was refused. `dropped` receives the cells the commit emptied that only
+    /// the request's unplaced reservation made private (`Committed`'s `dropped`), which wait for
+    /// the pool's answer to it.
     pub(super) fn land_row(
         &mut self,
         slot: usize,
@@ -763,6 +776,7 @@ impl Serving {
         group: GroupId,
         rows: usize,
         tokens: &Vec<Token>,
+        dropped: &mut Vec<(usize, usize)>,
         Ghost(pre): Ghost<Serving>,
         Ghost(c0): Ghost<CtxRequest>,
     ) -> (res: Option<(usize, usize, bool)>)
@@ -833,7 +847,8 @@ impl Serving {
         let ghost snapped = snapshots@;
         self.contexts.take(CtxInput::Commit { request: slot, snapshots });
         let ghost landed_c = self.contexts;
-        let _ = self.drain_contexts(request, slot, group, rows, &mut none);
+        let drained = self.drain_contexts(request, slot, group, rows, &mut none);
+        *dropped = drained.dropped;
         let ghost com = *self;
         proof {
             if !spec_stutter(fwd.contexts, landed_c) {

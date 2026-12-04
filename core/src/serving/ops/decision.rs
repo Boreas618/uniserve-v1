@@ -239,6 +239,10 @@ impl Serving {
             let r = self.requests.records_spec()[request];
             let c0 = pre.contexts.reqs@[slot as int];
             let c = self.contexts.reqs@[slot as int];
+            // The withdrawn reservation was the request's newest step: the steps before it are
+            // the record's steps in flight, linked as before (`spec_runs`).
+            assert(r == pre.requests.records_spec()[request]);
+            assert(spec_runs(r, c0, pre.entries@[slot as int].unwrap(), pre.spec_scheduled(request), 0));
             assert(c.steps@ == c0.steps@.subrange(0, c0.steps@.len() - 1));
             assert forall|i: int| 0 <= i < r.steps@.len() implies {
                 &&& (#[trigger] r.steps@[i]).bound == c.steps@[i].bound
@@ -253,20 +257,58 @@ impl Serving {
             assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
             lemma_conclude(pre, *self, slot as int, request, Set::empty());
         }
-        if unplaced {
-            // The request is no candidate of a decision until the pool answers: the scheduler
-            // holds no positions for it, and it is asked again with the answer.
-            let ghost before = *self;
-            self.set_unanswered(slot, Some(Unanswered { through, cells: drained.dropped }));
-            proof {
-                lemma_same_marks(before, *self, Set::empty());
-            }
-            self.demand(request, 0);
-        }
+        self.hand_withdrawn(slot, request, group, unplaced, through, drained.dropped);
         let ghost before = *self;
         self.drop_planned(request);
         proof {
             lemma_same_links(before, *self, Set::empty());
+        }
+    }
+
+    /// Hands over what a withdrawal of the newest step of the request in `slot` leaves to the
+    /// pool's answer: the cells only the withdrawn reservation reserved (`dropped`) and those a
+    /// commit left to the same answer ([`Entry::held`]). Withdrawn unplaced (`unplaced`), they
+    /// wait with the request for the answer to its `Grow` through position `through`
+    /// ([`Unanswered`]), and the request is no candidate of a decision until it arrives. Withdrawn
+    /// placed, the pool holds them whatever happens next, and they are released now.
+    #[verifier::spinoff_prover]
+    fn hand_withdrawn(
+        &mut self,
+        slot: usize,
+        request: RequestId,
+        group: GroupId,
+        unplaced: bool,
+        through: usize,
+        dropped: Vec<(usize, usize)>,
+    )
+        requires
+            old(self).spec_inv(),
+            slot < old(self).entries@.len(),
+        ensures
+            final(self).spec_inv(),
+    {
+        let ghost before = *self;
+        let mut held = self.take_held(slot);
+        proof {
+            lemma_same_marks(before, *self, Set::empty());
+        }
+        if unplaced {
+            // The scheduler holds no positions for the request, and it is asked again with the
+            // answer.
+            let mut cells = dropped;
+            cells.append(&mut held);
+            let ghost before = *self;
+            self.set_unanswered(slot, Some(Unanswered { through, cells }));
+            proof {
+                lemma_same_marks(before, *self, Set::empty());
+            }
+            self.demand(request, 0);
+        } else if held.len() > 0 {
+            let ghost before = *self;
+            self.emit(Output::Release(Release { request, slot, group, cells: held }));
+            proof {
+                lemma_same_links(before, *self, Set::empty());
+            }
         }
     }
 }
@@ -696,6 +738,9 @@ impl Serving {
         }
         let mut none: Vec<(usize, usize)> = Vec::new();
         if placed {
+            // Whether the request's newest step is the reservation this answer places.
+            let count = self.contexts.reqs[slot].steps.len();
+            let awaiting = count > 0 && !self.contexts.reqs[slot].steps[count - 1].placed;
             self.contexts.take(CtxInput::Placed { request: slot, through });
             let ghost taken = self.contexts;
             let _ = self.drain_contexts(request, slot, group, rows, &mut none);
@@ -731,6 +776,22 @@ impl Serving {
                 assert(c.steps@.last() == c.steps@[c.steps@.len() - 1]);
                 assert(self.spec_link(slot as int, spec_lag(Set::empty(), slot as int)));
                 lemma_conclude(pre, *self, slot as int, request, Set::empty());
+            }
+            // The pool holds what it placed: the cells a commit left to this answer are released.
+            let count = self.contexts.reqs[slot].steps.len();
+            if awaiting && count > 0 && self.contexts.reqs[slot].steps[count - 1].placed {
+                let ghost before = *self;
+                let held = self.take_held(slot);
+                proof {
+                    lemma_same_marks(before, *self, Set::empty());
+                }
+                if held.len() > 0 {
+                    let ghost before = *self;
+                    self.emit(Output::Release(Release { request, slot, group, cells: held }));
+                    proof {
+                        lemma_same_links(before, *self, Set::empty());
+                    }
+                }
             }
         } else {
             // The reservation's step is dropped and its positions released; the request stays
@@ -789,6 +850,13 @@ impl Serving {
                 lemma_conclude(pre, *self, slot as int, request, Set::empty());
             }
             if shorted {
+                // The pool gave up what only the short reservation made private: the cells a
+                // commit left to this answer are forgotten.
+                let ghost before = *self;
+                let _ = self.take_held(slot);
+                proof {
+                    lemma_same_marks(before, *self, Set::empty());
+                }
                 let ghost before = *self;
                 let stated = self.drop_planned(request);
                 proof {

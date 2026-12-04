@@ -233,6 +233,24 @@ WithdrawReleasesHeld ==
               /\ \A x \in WithdrawReleased(r) : ~UnplacedGrew(r, x[1], x[2])
               /\ \A x \in WithdrawDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
 
+\* C19: a commit that lands before the pool answers a later reservation hands
+\* the pool back at once only blocks the pool holds whatever it answers, and
+\* leaves to the pool's answer only blocks an unplaced reservation made private.
+CommitReleasesHeld ==
+    [][\A r \in Requests :
+          Commit(r) =>
+              /\ \A x \in CommitReleased(r) : ~UnplacedGrew(r, x[1], x[2])
+              /\ \A x \in CommitDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
+
+\* C19: a request that ends while the pool has not answered its newest
+\* reservations releases only blocks the pool holds whatever it answers, and
+\* never releases a block only an unplaced reservation made private.
+DiscardReleasesHeld ==
+    [][\A r \in Requests :
+          Discard(r) =>
+              /\ \A x \in DiscardReleased(r) : ~UnplacedGrew(r, x[1], x[2])
+              /\ \A x \in DiscardDropped(r) : UnplacedGrew(r, x[1], x[2])]_vars
+
 \* C20: a request holds at most one snapshot of each overwritten context: its
 \* admission maps one, and a commit that takes one releases the one it held.
 OneSnapshot ==
