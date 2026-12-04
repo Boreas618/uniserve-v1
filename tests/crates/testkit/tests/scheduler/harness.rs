@@ -90,6 +90,9 @@ pub(crate) struct Deployment {
     drafts: u32,
     /// The KV units of each group's arena.
     kv_units: u32,
+    /// The units each group's KV region may grow to, when more than [`Deployment::kv_units`]: the
+    /// region's limit, which the first session to name it opens it with.
+    kv_limit: u32,
     /// How long a lend's KV is kept for its importer (`kv_cache_config.lease`).
     lease: Duration,
     /// The TCP endpoint the Storage Server of the scheduler's host listens at, which its lends
@@ -157,6 +160,7 @@ impl Deployment {
             cache: vec![(ContextPolicy::append(), BLOCK)],
             drafts: 0,
             kv_units: 256,
+            kv_limit: 0,
             lease: proto::config::DEFAULT_LEASE,
             storage: None,
             pages: 1,
@@ -297,6 +301,13 @@ impl Deployment {
 
     pub(crate) fn kv_units(mut self, units: u32) -> Self {
         self.kv_units = units;
+        self
+    }
+
+    /// KV regions that may grow to `units`, past the arena's own units, as a target of the same
+    /// layout grows the regions it shares into segments its own ranks map.
+    pub(crate) fn kv_limit(mut self, units: u32) -> Self {
+        self.kv_limit = units;
         self
     }
 
@@ -523,14 +534,16 @@ impl Deployment {
         };
         let mut regions = Vec::new();
         for index in 0..self.groups.len() {
-            regions.push(region(
+            let mut kv = region(
                 format!("kv-{index}"),
                 Medium::Device,
                 KV_UNIT,
                 // A page's offset counts from the arena's first byte: an arena reserves no unit.
                 0,
                 self.kv_units,
-            ));
+            );
+            kv.limit = kv.limit.max(self.kv_limit);
+            regions.push(kv);
             regions.push(region(
                 format!("slots-{index}"),
                 Medium::Device,
@@ -1362,6 +1375,24 @@ impl Harness {
     /// `buffers`, `latents`), which `Message::Resize` names.
     pub(crate) fn region(&mut self, name: &str) -> u8 {
         self.pool.region_number(name).unwrap()
+    }
+
+    /// Grants this epoch's segment `ordinal` of `units` units from unit `first` to the session's
+    /// region `name`, as the head does once the epoch's ranks created it for a region that grows
+    /// past the segments it has.
+    ///
+    /// # Panics
+    ///
+    /// When the buffer pool refuses the segment.
+    pub(crate) fn grant(&mut self, name: &str, ordinal: u32, first: u32, units: u32) {
+        let region = self.region(name);
+        let segment = storage::protocol::Segment {
+            epoch: self.epoch,
+            ordinal,
+        };
+        self.pool
+            .grant_segment(region, segment, first, units)
+            .unwrap_or_else(|refusal| panic!("the buffer pool refuses the segment: {refusal}"));
     }
 
     /// Resizes the session's region `name` to `units` as the engine does (`Message::Resize`),
