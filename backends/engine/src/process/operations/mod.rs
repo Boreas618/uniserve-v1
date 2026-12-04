@@ -322,8 +322,10 @@ pub(crate) fn charge_process(binding: &WeightBinding, grown: &[ProcessUse]) -> R
 /// what the process measures with the growth part of its standing update room
 /// ([`ProcessUse::settled`]), on every GPU where that passes what the reservation charges, this
 /// process's and every peer's. The boundary lowered every reservation that falls
-/// (`WeightBinding::settle_process`); a rise is storage the process keeps past the update, which
-/// the GPU's quota holds from the KV cache: its tail segments are given back first, as a
+/// (`WeightBinding::settle_process`) and ended the generation's lend; a rise returns what the
+/// generation's storages were lent of the reservation (`WeightBinding::lend_published`), which
+/// the superseded storages' release gave the quota back, and beyond it is storage the process
+/// keeps past the update, which the GPU's quota holds from the KV cache: its tail segments are given back first, as a
 /// `ResizeCache { MakeRoom }` gives them ([`make_room`], the blocks the yield evicts demoted to
 /// the host tier), until each GPU's quota has room for the rise beside the Transfer Server's
 /// headroom, and only then is the reservation raised. Runs on the operations thread, after the

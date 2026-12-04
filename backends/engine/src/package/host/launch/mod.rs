@@ -41,6 +41,11 @@ const NOISE_THREADS: usize = 16;
 /// another layout from mapping or copying it.
 const OPEN_CONSTANT: &str = "open.const";
 
+/// The producer every constant a package copies from the host while it opens names in its
+/// key's provenance: the storage a generation of another package publishes again, which the
+/// rank's standing update room holds (`WeightStore::package_bytes`).
+pub(crate) const OPEN_PRODUCER: &str = "package::open";
+
 pub(super) fn axis_of(code: u32) -> Result<Axis, String> {
     Axis::of(code).ok_or_else(|| format!("no mesh axis has the code {code}"))
 }
@@ -608,7 +613,7 @@ impl TensorHost {
                             to_dtype,
                             typed.shape(),
                             &bytes,
-                            "package::open",
+                            OPEN_PRODUCER,
                         )
                         .map_err(|error| format!("publish constant: {error}"))?;
                     self.derived.bind_direct(
@@ -721,13 +726,7 @@ impl TensorHost {
                 .map_err(|error| format!("copy to dtype: {error}"))?;
             let bytes = read_bytes_of(&typed)?;
             let published = loader
-                .constant(
-                    OPEN_CONSTANT,
-                    element,
-                    typed.shape(),
-                    &bytes,
-                    "package::open",
-                )
+                .constant(OPEN_CONSTANT, element, typed.shape(), &bytes, OPEN_PRODUCER)
                 .map_err(|error| format!("publish constant: {error}"))?;
             return self.bind(handles, to, published);
         }

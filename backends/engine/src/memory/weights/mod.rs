@@ -1135,6 +1135,32 @@ impl WeightStore {
         own.saturating_add(packs)
     }
 
+    /// The device bytes a generation of another deployment package publishes again of a load's
+    /// `weights` (the order [`Self::finish`] returned): the constants the package copied from
+    /// the host while it opened (`crate::package::OPEN_PRODUCER`), at what their allocations take
+    /// ([`Self::added_bytes`]). A constant's key digests its values, so a package that computes
+    /// other numbers publishes new storage beside the serving one until the update ends. The
+    /// checkpoint's weights and the model's own computed ones are the same in every generation of
+    /// the epoch and mapped again; a weight this rank maps none of counts nothing.
+    pub(crate) fn package_bytes(&self, weights: &[(WeightKey, bool)]) -> u64 {
+        let constants: Vec<(WeightKey, bool, u64)> = {
+            let state = lock(&self.state);
+            weights
+                .iter()
+                .filter(|(key, _)| {
+                    key.provenance.is_some_and(|provenance| {
+                        provenance.producer == crate::package::OPEN_PRODUCER
+                    })
+                })
+                .filter_map(|(key, writable)| {
+                    let mapping = state.mapped.get(&self.key(key))?;
+                    Some((key.clone(), *writable, mapping.length))
+                })
+                .collect()
+        };
+        self.added_bytes(&constants)
+    }
+
     /// Unmaps the weights of `keys` and ends the rank's retention of them: a load that will
     /// not serve leaves no storage behind. The caller holds no tensor over them that a kernel
     /// may still read.

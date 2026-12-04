@@ -33,7 +33,7 @@ use crate::runner::model::Sampling;
 
 pub(crate) use backends::tensor_objects;
 pub(crate) use files::Files;
-pub(crate) use launch::DeferredCompare;
+pub(crate) use launch::{DeferredCompare, OPEN_PRODUCER};
 pub(crate) use shape::ShapeHost;
 
 /// Looks up a [`Slot`] payload stored in `handles` under `"Tensor"`.

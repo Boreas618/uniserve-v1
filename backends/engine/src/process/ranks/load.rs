@@ -444,7 +444,10 @@ impl LoadedRank {
             growth_reserve: crate::process::binding::Growth {
                 modules: self.modules_bytes,
                 storage: 0,
+                published: store.package_bytes(&self.weights),
             },
+            // Nothing is lent before the rank prepares a generation.
+            lent_bytes: 0,
             model: Arc::new(RankModel::new(self.model_runner.clone(), expert_layers)),
             serving: self.weights.clone(),
             encodes: self.encodes(),
