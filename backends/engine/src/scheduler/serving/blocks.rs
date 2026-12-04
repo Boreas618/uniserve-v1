@@ -767,8 +767,13 @@ impl Scheduler {
             // and a pin submitted once the commit lands would map those blocks into the slot
             // again, under the positions its resumption places anew.
             self.pinning.retain(|run| run.request != id);
+            // The checkpoint its admission's map pinned leaves with every other cell, so no row
+            // restores it: a resumption's map that continues a cached prefix names the
+            // checkpoint it pins anew ([`Scheduler::map`]), and one that maps none computes the
+            // state from the record's start.
             if let Some(entry) = self.cache.get_mut(&id) {
                 entry.pins = 0;
+                entry.restore = None;
             }
         }
         let mut strays: Vec<(u8, u32)> = Vec::new();

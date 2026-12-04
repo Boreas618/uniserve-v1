@@ -1006,3 +1006,40 @@ fn a_request_preempted_before_its_live_page_is_placed_releases_only_what_it_hold
     assert_eq!(harness.held(), 0);
     assert!(harness.failure().is_none());
 }
+
+/// A request preempted after its admission mapped a cached prefix, before any batch of it ran,
+/// restores no checkpoint it gave back. Its map pinned the checkpoint of the overwritten context
+/// the prefix ends at, which its first batch would restore; its first `Grow` is answered
+/// `Shortage` and it gives way, releasing that checkpoint with its other cells. When it resumes,
+/// every batch restores only a checkpoint its slot holds (the fake executor checks each), and
+/// every request runs to its end with the pool holding nothing afterwards.
+#[test]
+fn a_request_preempted_before_its_first_batch_restores_no_checkpoint_it_gave_back() {
+    // Ten blocks of four positions per class, shared by an appended and an overwritten context.
+    let cache = [
+        (ContextPolicy::append(), BLOCK),
+        (ContextPolicy::overwrite(), BLOCK),
+    ];
+    let mut harness = Deployment::tokens().cache(&cache).kv_units(10).build();
+    let cached = harness.submit(token(1, 9, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(cached, FinishReason::MaxTokens));
+
+    let hogging = harness.submit(token(2, 9, 12));
+    let mut mapping = token(3, 13, 4);
+    mapping.prompt_token_ids = prompt(1, 9);
+    mapping.prompt_token_ids.extend(prompt(3, 4));
+    let mapping = harness.submit(mapping);
+    harness.settle(600);
+
+    assert!(resumed(&mut harness) > 0, "a request gave way");
+    for (id, tokens) in [(hogging, 12), (mapping, 4)] {
+        assert!(
+            harness.finished_with(id, FinishReason::MaxTokens),
+            "{}",
+            harness.summary()
+        );
+        assert_eq!(harness.tokens(id).len(), tokens);
+    }
+    assert_eq!(harness.held(), 0);
+}
