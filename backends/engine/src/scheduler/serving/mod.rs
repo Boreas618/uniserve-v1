@@ -68,11 +68,11 @@ use crate::package::Waiting;
 pub(super) use blocks::{Moving, Pinning, Publishing};
 pub(super) use bounds::Bound;
 
-use super::Scheduler;
 use super::entry::Launched;
 use super::package::Fault;
 use super::probes::BlockEvent;
 use super::types::{Error, GrowItem};
+use super::{Scheduler, WorkerGroup};
 
 pub(super) use reserve::Reserve;
 
@@ -1025,11 +1025,44 @@ impl Scheduler {
         }
     }
 
-    /// The pool answered the `Detach` of `owner`, or the import of a move that `owner` lent to:
-    /// its slot row is free, and its home group takes another owner.
-    fn detached(&mut self, owner: OwnerId) {
+    /// The pool answered the `Detach` of `owner`, or the import of a move that `owner` lent to.
+    /// `after` are the stamps of the batches the pool frees the owner's slot row behind: the
+    /// stamps the `Detach` it took carries, none for a lend's import (the lend stood only once
+    /// its stamps were reached) or for a `Detach` it refused. The home group takes another owner
+    /// once each of those batches returned ([`Scheduler::retire`]): an `Attach` the pool takes
+    /// before its `completed` word passed them finds the row still taken.
+    fn detached(&mut self, owner: OwnerId, after: &[(GroupId, u64)]) {
         let home = self.detaching.remove(&owner);
-        self.unhold(home);
+        let waits: Vec<(usize, u64)> = after
+            .iter()
+            .filter_map(|&(group, stamp)| {
+                let index = self.group_index(group)?;
+                (self.groups[index].returned() < stamp).then_some((index, stamp))
+            })
+            .collect();
+        match home {
+            Some(home) if !waits.is_empty() => self.retiring.push((home, waits)),
+            _ => self.unhold(home),
+        }
+    }
+
+    /// The batches of group `index` returned up to a later one: each slot row that waited for
+    /// no other batch is free at the pool, and its home group takes another owner.
+    pub(in crate::scheduler::serving) fn retire(&mut self, index: usize) {
+        let Some(returned) = self.groups.get(index).map(WorkerGroup::returned) else {
+            return;
+        };
+        let mut freed = Vec::new();
+        self.retiring.retain_mut(|(home, waits)| {
+            waits.retain(|&(of, stamp)| of != index || stamp > returned);
+            if waits.is_empty() {
+                freed.push(*home);
+            }
+            !waits.is_empty()
+        });
+        for home in freed {
+            self.unhold(Some(home));
+        }
     }
 }
 
@@ -1076,12 +1109,17 @@ impl Scheduler {
             return self.unsolicited(completion);
         };
         match &request {
-            runtime::Request::Detach { owner, .. } => self.detached(*owner),
+            // The `Detach` the pool took frees its row behind the stamps it carries; one it
+            // refused named no owner the pool holds, nor a row.
+            runtime::Request::Detach { owner, after } => {
+                let taken = matches!(completion, Completion::Done);
+                self.detached(*owner, if taken { after } else { &[] });
+            }
             // A move's import, answered, has given the old owner's slot row back. An import of
             // another session's lend (a handoff) names a lender that is none of this scheduler's
             // owners.
             runtime::Request::Import { owner, lender, .. } if self.moving.contains_key(owner) => {
-                self.detached(lender.owner);
+                self.detached(lender.owner, &[]);
             }
             _ => {}
         }
