@@ -116,7 +116,7 @@ fn jobs() -> Option<(Jobs, Arc<Build>)> {
     let cache = Cache::new(Vec::new(), scratch.join("modules")).unwrap();
     let jobs = Jobs::new(
         cache,
-        Some(&tree),
+        compile::Environment::of(Some(&tree)),
         &CompileConfig {
             max_jobs: positive(8),
             ..CompileConfig::default()

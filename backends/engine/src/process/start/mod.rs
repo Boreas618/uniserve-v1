@@ -592,6 +592,19 @@ pub(crate) fn start(
             .context("spawning CUDA primary context preload threads")?
     };
 
+    // The compile environment of the executable's sysroot is brought to its lock while the
+    // packages' modules build: a sysroot the host has not served before (an image's first
+    // epoch) runs `uv sync` and describes its toolchain, seconds the start would otherwise
+    // wait for after the builds.
+    let environment = (!meta)
+        .then(|| {
+            std::thread::Builder::new()
+                .name("compile-environment".to_owned())
+                .spawn(crate::modules::kernels::environment)
+        })
+        .transpose()
+        .context("spawning the compile environment's sync")?;
+
     let schedule = schedule
         .join()
         .map_err(|_| anyhow::anyhow!("loading the schedule module panicked"))??;
@@ -610,7 +623,15 @@ pub(crate) fn start(
 
     // The built-in kernels as the base every generation resolves its calls in, keyed for the
     // start's devices, and the compile jobs of what their profile runs name.
-    let compiler = crate::modules::kernels::start(launch, meta)?;
+    let compiler = crate::modules::kernels::start(launch, meta, || match environment {
+        Some(syncing) => syncing.join().unwrap_or_else(|_| {
+            Err(compile::Error::Toolchain {
+                kind: None,
+                message: "the compile environment's sync panicked".to_owned(),
+            })
+        }),
+        None => crate::modules::kernels::environment(),
+    })?;
 
     // CUPTI accepts one subscriber per process, and what it observes begins at the subscription,
     // so a process that serves on devices subscribes before it loads a module

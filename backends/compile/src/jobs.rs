@@ -386,8 +386,8 @@ pub struct Jobs {
 
 impl Jobs {
     /// The jobs that compile for `target` on a device of model `device`, with the compile
-    /// environment of the sysroot `sysroot` (none without one, [`crate::sysroot`]), publishing
-    /// into `cache`,
+    /// `environment` and its toolchain ([`Environment::of`]; why there is none on a host without
+    /// one), publishing into `cache`,
     /// bounded by `config`'s `max_jobs`, `host_reserve` and `peak_memory` over the host's job
     /// slots in `slots`, and provisioning pinned sources into `pins`, which every job reads.
     ///
@@ -401,25 +401,13 @@ impl Jobs {
     /// records a toolchain: no key could ever be found.
     pub fn new(
         cache: Cache,
-        sysroot: Option<&Path>,
+        environment: Result<(Environment, Toolchain)>,
         config: &CompileConfig,
         slots: PathBuf,
         pins: PathBuf,
         target: Target,
         device: String,
     ) -> Result<Self> {
-        let environment = match sysroot {
-            Some(sysroot) => Environment::sync(sysroot).and_then(|environment| {
-                environment
-                    .describe()
-                    .map(|toolchain| (environment, toolchain))
-            }),
-            None => Err(Error::Toolchain {
-                kind: None,
-                message: "no sysroot holds a compile environment".to_owned(),
-            }),
-        };
-
         let toolchains = match (&environment, cache.toolchain()) {
             (Ok((_, toolchain)), _) => toolchain.identities().clone(),
             (Err(_), Some(recorded)) => recorded,

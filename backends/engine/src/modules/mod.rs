@@ -5,6 +5,7 @@
 //! ([`module`], [`kernels`]).
 
 pub(crate) mod kernels;
+mod place;
 
 pub use kernels::generation;
 
@@ -147,79 +148,120 @@ fn staged_stat(path: &Path) -> Option<(u64, u64, u64, i64, i64)> {
 }
 
 /// Stages the copy of a source, its `tree` (`compile::package::copy::tree`: every file's
-/// absolute path on the leader to its object's digest), into the stable staging root
-/// `stage_root` of its package's builds, and returns the root package's place there (`rel_pkg`
-/// beneath it).
+/// absolute path on the leader to its object's digest), of the root package in `package` (its
+/// directory on the leader), into the stable staging root `stage_root` of its package's builds,
+/// and returns the root package's place there.
 ///
-/// Only the paths whose objects differ from what the root holds ([`Staged`]) are written, each
-/// object read once and checked against its name, so an edit of one file of a package writes one
-/// file; every other file keeps its modification time, which keeps Cargo's incremental build of
-/// every unchanged path dependency (such as `sdk/evoserve` and the schedule crates). A file the
-/// root held that the tree no longer names is removed, across the root package and every path
-/// dependency alike, so the root mirrors the tree (a deleted file of a dependency would skew a
-/// `build.rs`'s hash of its sources): by the record, or, when the root has none, by a walk that
-/// keeps only the root package's `Cargo.lock` Cargo writes when the source pins none.
+/// Each file lies where it is staged by what it is, not by the directory the leader read it
+/// from ([`place::Placement`]): copies of the same crates read from two checkouts stage every
+/// file at one path, so Cargo names every path package as it did before. Only the paths whose
+/// bytes differ from what the root holds ([`Staged`]) are written, each object read once and
+/// checked against its name, so an edit of one file of a package writes one file; every other
+/// file keeps its modification time, which keeps Cargo's incremental build of every unchanged
+/// path dependency (such as `sdk/evoserve` and the schedule crates). A file the root held that
+/// the tree no longer names is removed, across the root package and every path dependency alike,
+/// so the root mirrors the tree (a deleted file of a dependency would skew a `build.rs`'s hash
+/// of its sources): by the record, or, when the root has none, by a walk that keeps only the
+/// root package's `Cargo.lock` Cargo writes when the source pins none.
 fn sync_staging(
     tree: &compile::package::copy::Tree,
     stage_root: &Path,
-    rel_pkg: &Path,
+    package: &Path,
 ) -> io::Result<PathBuf> {
+    use sha2::Digest as _;
+
     let record = stage_root.join(STAGED);
     let held: Option<Staged> = fs::read(&record)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());
-    let files = tree
-        .iter()
-        .map(|(path, digest)| {
-            let relative = compile::package::copy::relative(path).map_err(io::Error::other)?;
-            Ok((relative, *digest))
+
+    // The manifests are read first: they place the files, and a manifest that names a package
+    // by its directory on the leader is staged naming its staged directory.
+    let paths: Vec<PathBuf> = tree.keys().map(PathBuf::from).collect();
+    let mut manifests = std::collections::BTreeMap::new();
+    for (path, digest) in tree {
+        let path = PathBuf::from(path);
+        if path.file_name().is_some_and(|name| name == "Cargo.toml") {
+            let bytes = compile::package::copy::object(digest).map_err(io::Error::other)?;
+            manifests.insert(path, bytes);
+        }
+    }
+    let placement = place::Placement::of(&paths, &manifests);
+    let placed = |path: &Path| {
+        placement.file(path).ok_or_else(|| {
+            io::Error::other(format!("{} lies in no root of the source", path.display()))
         })
-        .collect::<io::Result<Vec<(PathBuf, [u8; 32])>>>()?;
+    };
+
+    // Each file's staged path and the bytes it is staged with: a manifest's as staged, read
+    // above; every other file's its object's, read when it is written.
+    let mut files: Vec<(PathBuf, [u8; 32], Option<Vec<u8>>)> = Vec::with_capacity(tree.len());
+    for (path, digest) in tree {
+        let path = PathBuf::from(path);
+        let relative = placed(&path)?;
+        match manifests.get(&path) {
+            Some(bytes) => {
+                let staged = placement
+                    .manifest(&path, bytes, stage_root)
+                    .unwrap_or_else(|| bytes.clone());
+                let digest: [u8; 32] = sha2::Sha256::digest(&staged).into();
+                files.push((relative, digest, Some(staged)));
+            }
+            None => files.push((relative, *digest, None)),
+        }
+    }
 
     // Each changed file on a thread of its own among a few: on a network file system every read
     // and write is a round trip, which the threads overlap.
-    let staged = service::fork_join(&files, |(relative, digest)| -> io::Result<StagedFile> {
-        let destination = stage_root.join(relative);
-        let recorded = held
-            .as_ref()
-            .and_then(|held| held.files.get(relative))
-            .filter(|file| file.digest == *digest);
-        if let Some(file) = recorded
-            && staged_stat(&destination) == Some(file.stat)
-        {
-            return Ok(file.clone());
-        }
-        let bytes = compile::package::copy::object(digest).map_err(io::Error::other)?;
-        // A file of the same bytes, as the first staging after the record was lost finds it,
-        // keeps its modification time.
-        let unchanged = fs::read(&destination)
-            .ok()
-            .is_some_and(|held| held == bytes);
-        if !unchanged {
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
+    let staged = service::fork_join(
+        &files,
+        |(relative, digest, bytes)| -> io::Result<StagedFile> {
+            let destination = stage_root.join(relative);
+            let recorded = held
+                .as_ref()
+                .and_then(|held| held.files.get(relative))
+                .filter(|file| file.digest == *digest);
+            if let Some(file) = recorded
+                && staged_stat(&destination) == Some(file.stat)
+            {
+                return Ok(file.clone());
             }
-            fs::write(&destination, &bytes)?;
-        }
-        let stat = staged_stat(&destination).ok_or_else(|| {
-            io::Error::other(format!("{} was not written", destination.display()))
-        })?;
-        Ok(StagedFile {
-            digest: *digest,
-            stat,
-        })
-    })
+            let bytes = match bytes {
+                Some(bytes) => bytes.clone(),
+                None => compile::package::copy::object(digest).map_err(io::Error::other)?,
+            };
+            // A file of the same bytes, as the first staging after the record was lost finds it,
+            // keeps its modification time.
+            let unchanged = fs::read(&destination)
+                .ok()
+                .is_some_and(|held| held == bytes);
+            if !unchanged {
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&destination, &bytes)?;
+            }
+            let stat = staged_stat(&destination).ok_or_else(|| {
+                io::Error::other(format!("{} was not written", destination.display()))
+            })?;
+            Ok(StagedFile {
+                digest: *digest,
+                stat,
+            })
+        },
+    )
     .into_iter()
     .collect::<io::Result<Vec<StagedFile>>>()?;
     let staged = Staged {
         files: files
             .into_iter()
-            .map(|(relative, _)| relative)
+            .map(|(relative, ..)| relative)
             .zip(staged)
             .collect(),
     };
 
-    let stage_pkg = stage_root.join(rel_pkg);
+    let stage_pkg = stage_root.join(placed(&package.join("Cargo.toml"))?);
+    let stage_pkg = stage_pkg.parent().unwrap_or(stage_root).to_path_buf();
     match held {
         Some(held) => {
             for relative in held.files.keys() {
@@ -449,17 +491,22 @@ fn held(package: &proto::config::Package) -> nn::Result<bool> {
 /// 32 hexadecimal digits, of where the build reads its source (this node's copy of it or the
 /// package's directory), the root crate's name and the source directories of its dependencies
 /// ([`dependency_roots`]), read from the copy when the node holds one and else from the
-/// directory.
+/// directory. A copy's directories are named as they are staged ([`place::Placement`]): by the
+/// crates they hold, not the checkout the leader read them from, since staging writes every file
+/// whose bytes changed and keeps the modification time of every other, so Cargo judges every
+/// unit of the staged tree by the copy it was staged from. Copies of the same crates from any
+/// checkout then share a key and every unchanged unit; a build from a directory, which is not
+/// staged, keeps the key of its checkout, as below.
 ///
 /// Every package directory whose root crate builds on one checkout of its dependencies (one SDK
 /// tree, say) shares their key, so a live operator's candidates, each a directory of its own,
 /// compile the dependencies once and each candidate after the first compiles its root crate
 /// alone: the build removes the root crate's units before it compiles ([`registry::clean_root`]),
-/// as a unit another directory's root crate left passes for this one's. Two checkouts never
-/// share a key: Cargo names a path package's units by its path relative to its workspace's root
-/// and judges them fresh by the modification times of the files their dep-info lists, so a
-/// target directory two checkouts shared would serve units of one as the other's, a module built
-/// from one checkout's SDK macros and another's types. A copy staged on this node and the
+/// as a unit another directory's root crate left passes for this one's. Two checkouts built
+/// from their directories never share a key: Cargo names a path package's units by its path
+/// relative to its workspace's root and judges them fresh by the modification times of the files
+/// their dep-info lists, so a target directory two checkouts shared would serve units of one as
+/// the other's, a module built from one checkout's SDK macros and another's types. A copy staged on this node and the
 /// directory it was read from are two checkouts too, of one layout. The directories name the
 /// trees the build reads, not their contents: an edit leaves the key as it is, and Cargo
 /// rebuilds what changed. The built-in packages and a deployment's package, on other
@@ -473,33 +520,44 @@ fn package_key(package: &proto::config::Package) -> String {
         .filter(|tree| tree.contains_key(&manifest));
     match copy {
         // The copy holds every manifest the build reads by its path on the host that read the
-        // source, the paths its staging root mirrors ([`resolve_source_dir`]).
-        Some(tree) => build_key(
-            "copy",
-            directory,
-            |path| {
+        // source, which its staging root places by what it holds ([`resolve_source_dir`]).
+        Some(tree) => {
+            let read = |path: &Path| {
                 let digest = tree.get(path.to_str()?)?;
                 compile::package::copy::object(digest).ok()
-            },
-            normalized,
-        ),
+            };
+            let files: Vec<PathBuf> = tree.keys().map(PathBuf::from).collect();
+            let manifests = files
+                .iter()
+                .filter(|path| path.file_name().is_some_and(|name| name == "Cargo.toml"))
+                .filter_map(|path| Some((path.clone(), read(path)?)))
+                .collect();
+            let placement = place::Placement::of(&files, &manifests);
+            build_key("copy", directory, read, normalized, |root| {
+                placement
+                    .directory(root)
+                    .unwrap_or_else(|| root.to_path_buf())
+            })
+        }
         None => build_key(
             "directory",
             directory,
             |path| fs::read(path).ok(),
             |path| path.canonicalize().unwrap_or_else(|_| normalized(path)),
+            Path::to_path_buf,
         ),
     }
 }
 
 /// The key of a build ([`package_key`]) that reads its source from `source` (`copy` or
-/// `directory`), of the root crate in `directory`, its manifests read by `read` and its
-/// directories placed by `place` ([`dependency_roots`]).
+/// `directory`), of the root crate in `directory`, its manifests read by `read`, its
+/// directories placed by `place` ([`dependency_roots`]) and each named in the key by `named`.
 fn build_key(
     source: &str,
     directory: &Path,
     read: impl Fn(&Path) -> Option<Vec<u8>>,
     place: impl Fn(&Path) -> PathBuf,
+    named: impl Fn(&Path) -> PathBuf,
 ) -> String {
     use sha2::Digest as _;
 
@@ -515,7 +573,11 @@ fn build_key(
         hash.update(field);
         hash.update([0]);
     }
-    for root in dependency_roots(directory, read, place) {
+    let roots: BTreeSet<PathBuf> = dependency_roots(directory, read, place)
+        .iter()
+        .map(|root| named(root))
+        .collect();
+    for root in roots {
         hash.update(root.as_os_str().as_encoded_bytes());
         hash.update([0]);
     }
@@ -665,9 +727,8 @@ fn resolve_source_dir(
     let copied = format!("{}/Cargo.toml", package.directory.trim_end_matches('/'));
     match tree {
         Some(tree) if tree.contains_key(&copied) => {
-            let rel_pkg = pkg_dir.strip_prefix("/").unwrap_or(pkg_dir);
             let stage_root = cache.join("staging").join(key);
-            sync_staging(&tree, &stage_root, rel_pkg)
+            sync_staging(&tree, &stage_root, pkg_dir)
                 .map_err(|source| cache_io(&stage_root, source))
         }
         // A host that holds no copy builds from the directory itself, as the leader of a
@@ -1471,48 +1532,125 @@ mod tests {
         assert!(refused.to_string().contains("holds neither"), "{refused}");
     }
 
+    /// A copy of the root package `package` holding `files`, named by their digest: its tree.
+    fn copied(package: &str, files: &[(&str, &str)]) -> compile::package::copy::Tree {
+        let files: std::collections::BTreeMap<String, Vec<u8>> = files
+            .iter()
+            .map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec()))
+            .collect();
+        let directory = Path::new(package);
+        let (digest, _) = compile::package::digest_of(directory, &files).unwrap();
+        compile::package::copy::write(&digest, directory, &files).unwrap();
+        compile::package::copy::tree(&digest).unwrap().unwrap()
+    }
+
+    /// The files of a root package at `package` that depends by absolute path on the package
+    /// `evoserve` of the workspace checked out at `checkout`, with the cargo configuration of
+    /// the package's parent; `main` and `lib` are the two crates' sources.
+    fn checkout_files(
+        package: &str,
+        checkout: &str,
+        main: &str,
+        lib: &str,
+    ) -> Vec<(String, String)> {
+        vec![
+            (
+                format!("{package}/Cargo.toml"),
+                format!(
+                    "[package]\nname = \"p\"\n\n[dependencies]\nevoserve = {{ path = \"{checkout}/sdk/evoserve\" }}\n\n[workspace]\n"
+                ),
+            ),
+            (format!("{package}/src/main.rs"), main.to_owned()),
+            (
+                format!(
+                    "{}/.cargo/config.toml",
+                    Path::new(package).parent().unwrap().display()
+                ),
+                "[build]\n".to_owned(),
+            ),
+            (
+                format!("{checkout}/Cargo.toml"),
+                "[workspace]\nmembers = [\"sdk/evoserve\"]\n".to_owned(),
+            ),
+            (
+                format!("{checkout}/sdk/evoserve/Cargo.toml"),
+                "[package]\nname = \"evoserve\"\n".to_owned(),
+            ),
+            (
+                format!("{checkout}/sdk/evoserve/src/lib.rs"),
+                lib.to_owned(),
+            ),
+        ]
+    }
+
+    /// The package of the root crate at `package`, read as this node's copy of `files`.
+    fn copied_package(package: &str, files: &[(String, String)]) -> proto::config::Package {
+        let files: std::collections::BTreeMap<String, Vec<u8>> = files
+            .iter()
+            .map(|(path, text)| (path.clone(), text.as_bytes().to_vec()))
+            .collect();
+        let directory = Path::new(package);
+        let (digest, _) = compile::package::digest_of(directory, &files).unwrap();
+        compile::package::copy::write(&digest, directory, &files).unwrap();
+        proto::config::Package {
+            directory: package.to_owned(),
+            digest,
+            kernels: proto::config::Kernels::new(),
+        }
+    }
+
+    /// The directory the staged root package at `staged` names its dependency `evoserve` at.
+    fn staged_dependency(staged: &Path) -> PathBuf {
+        let manifest = fs::read_to_string(staged.join("Cargo.toml")).unwrap();
+        let table = manifest.parse::<toml::Table>().unwrap();
+        PathBuf::from(table["dependencies"]["evoserve"]["path"].as_str().unwrap())
+    }
+
     /// Staging a copy writes only the files whose bytes changed: an unchanged dependency keeps
     /// its modification time for Cargo's incremental build, an edited file is rewritten, and a
     /// file the next copy no longer holds is removed from the root package and from a dependency
     /// alike.
     #[test]
     fn sync_staging_preserves_unchanged_dependencies_and_prunes_removed_root_files() {
-        // A copy of the root package `/work/pkg` holding `files`, named by their digest.
-        let copied = |files: &[(&str, &str)]| {
-            let files: std::collections::BTreeMap<String, Vec<u8>> = files
-                .iter()
-                .map(|(path, text)| ((*path).to_owned(), text.as_bytes().to_vec()))
-                .collect();
-            let directory = Path::new("/work/pkg");
-            let (digest, _) = compile::package::digest_of(directory, &files).unwrap();
-            compile::package::copy::write(&digest, directory, &files).unwrap();
-            compile::package::copy::tree(&digest).unwrap().unwrap()
-        };
         let dir = tempfile::tempdir().unwrap();
         let stage = dir.path().join("staging");
-        let rel_pkg = Path::new("work/pkg");
+        let tree = |files: Vec<(String, String)>| {
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            copied("/work/pkg", &files)
+        };
 
-        let first = copied(&[
-            ("/work/pkg/Cargo.toml", "[package]\nname='p'\n"),
-            ("/work/pkg/src/main.rs", "fn main() { a(); }\n"),
-            ("/work/pkg/src/old.rs", "pub fn old() {}\n"),
-            ("/sdk/evoserve/src/lib.rs", "pub fn a() {}\n"),
-            ("/sdk/evoserve/src/removed.rs", "pub fn gone() {}\n"),
-        ]);
-        let pkg_dir = sync_staging(&first, &stage, rel_pkg).unwrap();
-        assert_eq!(pkg_dir, stage.join(rel_pkg));
-        let dep_path = stage.join("sdk/evoserve/src/lib.rs");
+        let mut first = checkout_files(
+            "/work/pkg",
+            "/ckpt",
+            "fn main() { a(); }\n",
+            "pub fn a() {}\n",
+        );
+        first.push(("/work/pkg/src/old.rs".into(), "pub fn old() {}\n".into()));
+        first.push((
+            "/ckpt/sdk/evoserve/src/removed.rs".into(),
+            "pub fn gone() {}\n".into(),
+        ));
+        let pkg_dir = sync_staging(&tree(first), &stage, Path::new("/work/pkg")).unwrap();
+        let dependency = staged_dependency(&pkg_dir);
+        assert!(dependency.starts_with(&stage));
+        let dep_path = dependency.join("src/lib.rs");
+        let removed = dependency.join("src/removed.rs");
+        assert_eq!(fs::read_to_string(&dep_path).unwrap(), "pub fn a() {}\n");
         let mtime_before = fs::metadata(&dep_path).unwrap().modified().unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
 
         // The second copy edits only `src/main.rs`, removes `src/old.rs` and
         // `sdk/evoserve/src/removed.rs`, and keeps `sdk/evoserve/src/lib.rs` identical.
-        let second = copied(&[
-            ("/work/pkg/Cargo.toml", "[package]\nname='p'\n"),
-            ("/work/pkg/src/main.rs", "fn main() { b(); }\n"),
-            ("/sdk/evoserve/src/lib.rs", "pub fn a() {}\n"),
-        ]);
-        sync_staging(&second, &stage, rel_pkg).unwrap();
+        let second = tree(checkout_files(
+            "/work/pkg",
+            "/ckpt",
+            "fn main() { b(); }\n",
+            "pub fn a() {}\n",
+        ));
+        sync_staging(&second, &stage, Path::new("/work/pkg")).unwrap();
         let mtime_after = fs::metadata(&dep_path).unwrap().modified().unwrap();
         assert_eq!(
             mtime_before, mtime_after,
@@ -1527,16 +1665,111 @@ mod tests {
             "removed root package files must be pruned from staging"
         );
         assert!(
-            !stage.join("sdk/evoserve/src/removed.rs").exists(),
+            !removed.exists(),
             "removed dependency files must be pruned from staging"
         );
 
         // A staged file changed behind the record is written again from the copy.
         fs::write(pkg_dir.join("src/main.rs"), "fn main() { planted(); }\n").unwrap();
-        sync_staging(&second, &stage, rel_pkg).unwrap();
+        sync_staging(&second, &stage, Path::new("/work/pkg")).unwrap();
         assert_eq!(
             fs::read_to_string(pkg_dir.join("src/main.rs")).unwrap(),
             "fn main() { b(); }\n"
+        );
+    }
+
+    /// The same crates read from another checkout, with the root package read from another
+    /// directory, stage every file at the path it was staged at before: an unchanged
+    /// dependency keeps its modification time and its staged directory, which the staged root
+    /// package names, so Cargo builds again only what changed.
+    #[test]
+    fn the_same_crates_read_from_another_checkout_stage_at_the_same_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = dir.path().join("staging");
+        let tree = |package: &str, files: Vec<(String, String)>| {
+            let files: Vec<(&str, &str)> = files
+                .iter()
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            copied(package, &files)
+        };
+
+        let first = tree(
+            "/launch/one/pkg",
+            checkout_files(
+                "/launch/one/pkg",
+                "/trees/first",
+                "fn main() { a(); }\n",
+                "pub fn a() {}\n",
+            ),
+        );
+        let pkg_dir = sync_staging(&first, &stage, Path::new("/launch/one/pkg")).unwrap();
+        let dependency = staged_dependency(&pkg_dir);
+        let lib = dependency.join("src/lib.rs");
+        let lib_time = fs::metadata(&lib).unwrap().modified().unwrap();
+        // The parent's configuration is still a parent's of the staged root package, where cargo
+        // reads it.
+        assert!(
+            pkg_dir
+                .ancestors()
+                .any(|parent| parent.join(".cargo/config.toml").is_file())
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+
+        // The same crates from another checkout, the root package from another directory, with
+        // an edit of the root package alone.
+        let second = tree(
+            "/launch/two/pkg",
+            checkout_files(
+                "/launch/two/pkg",
+                "/trees/second",
+                "fn main() { b(); }\n",
+                "pub fn a() {}\n",
+            ),
+        );
+        let moved = sync_staging(&second, &stage, Path::new("/launch/two/pkg")).unwrap();
+        assert_eq!(moved, pkg_dir);
+        assert_eq!(staged_dependency(&moved), dependency);
+        assert_eq!(
+            fs::metadata(&lib).unwrap().modified().unwrap(),
+            lib_time,
+            "a dependency of the same bytes keeps its modification time"
+        );
+        assert_eq!(
+            fs::read_to_string(moved.join("src/main.rs")).unwrap(),
+            "fn main() { b(); }\n"
+        );
+    }
+
+    /// Copies of the same crates read from two checkouts, each root package read from a
+    /// directory of its own and the SDK edited between them, build under one key, so the second
+    /// build reuses every unit the edit leaves; the same package built from its directory, which
+    /// is not staged, builds under another.
+    #[test]
+    fn copies_of_the_same_crates_from_two_checkouts_share_a_key() {
+        let one = copied_package(
+            "/launch/one/pkg",
+            &checkout_files(
+                "/launch/one/pkg",
+                "/trees/first",
+                "fn main() {}\n",
+                "pub fn a() {}\n",
+            ),
+        );
+        let two = copied_package(
+            "/launch/two/pkg",
+            &checkout_files(
+                "/launch/two/pkg",
+                "/trees/second",
+                "fn main() {}\n",
+                "pub fn b() {}\n",
+            ),
+        );
+
+        assert_eq!(package_key(&one), package_key(&two));
+        assert_ne!(
+            package_key(&one),
+            package_key(&package_in(Path::new("/launch/one/pkg")))
         );
     }
 }

@@ -49,7 +49,7 @@ impl Kernels {
         let cache = compile::Cache::new(Vec::new(), scratch.join("modules"))?;
         let jobs = Jobs::new(
             cache,
-            Some(&tree),
+            compile::Environment::of(Some(&tree)),
             &proto::config::CompileConfig {
                 max_jobs: proto::config::positive(8),
                 ..proto::config::CompileConfig::default()
