@@ -132,6 +132,35 @@ pub fn start_router(a: RouterOverlapArgs<'_>) -> Result<Option<Started<'_>>> {
     compute::start(&module, Grid::linear(1), args).map(Some)
 }
 
+/// The most tokens whose route record the router's one-cluster gate_route writes (phase 7): one
+/// CTA per token in a single cluster, and the routed chain's 8-row record.
+pub const ROUTER_RECORD_TOKENS: usize = 8;
+
+/// Whether router phase 7 can write the routed chain's route record for this routing: the shapes
+/// `router_overlap_sm100.cu` instantiates its one-cluster record path for, and the bound its
+/// launch checks (`record_fits`).
+///
+/// The cluster split-K gate is a template over the router's full shape
+/// (`router_mma_cluster_e{128,384}_k5120`: the hidden width sets the cluster's K split and the
+/// expert count each CTA's columns), and the cluster gate_route over the expert count and top-k
+/// (`router_gate_route_cluster_e{128,384}_t{3,6}`, one thread per expert). Every other shape has
+/// no record kernel. The record's layout (routed_route.cuh) takes 32-aligned held experts up to
+/// 384, the routed chain's own bound.
+pub fn router_records(
+    tokens: usize,
+    hidden: usize,
+    experts: usize,
+    top: usize,
+    held: usize,
+) -> bool {
+    (1..=ROUTER_RECORD_TOKENS).contains(&tokens)
+        && hidden == 5120
+        && matches!(experts, 128 | 384)
+        && matches!(top, 3 | 6)
+        && held.is_multiple_of(32)
+        && (32..=384).contains(&held)
+}
+
 /// Whether the non-TMEM SM100 PDL router overlap path serves this physical MoE geometry.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn router_is_overlapped(

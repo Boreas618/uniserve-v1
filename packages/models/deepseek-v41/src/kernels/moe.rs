@@ -5,6 +5,7 @@ use evoserve::kernel::Kernel;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
 
+use super::router::ROUTER_RECORD_TOKENS;
 use super::{Param, device_sms, is_sm100, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
@@ -581,9 +582,6 @@ operator! {
         out: write,
     }
 }
-
-/// The most tokens whose route record the router's one-cluster gate_route writes (phase 7).
-pub const ROUTER_RECORD_TOKENS: usize = 8;
 
 /// The most 8-row tiles any routing of `tokens * top` slots over `held` experts makes
 /// (upstream's `max_ctas`).
