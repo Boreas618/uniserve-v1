@@ -822,59 +822,63 @@ def apply_moves(
 
 def launch_compact(
     compact: Any,
-    cache: torch.Tensor,
+    contexts: list[tuple[torch.Tensor, list[list[int]]]],
     rows: list[list[int]],
-    slots: list[list[int]],
     cache_from: list[int],
     cache_into: list[int],
     words: torch.dtype = torch.int32,
-    block: int = 4,
 ) -> None:
-    """``compact_entries`` over the keys and values of every layer of the
-    arena ``cache``, each a ``[units, page, entry]`` view of ``words`` whose
-    unit stride is a page's: every layer's views are the arena's, and a
-    layer's slots name its own pages.
+    """One ``compact_entries`` launch over the keys and values of every layer
+    of every appended context, each context an arena ``cache`` with its
+    layers' cache slots: each field a ``[units, page, entry]`` view of
+    ``words`` whose unit stride is a page's, with its layer's slots, as the
+    base lends every context's views to one call.
     """  # noqa: D205
-    units, _, page, _ = cache.shape
-    as_words = cache.view(words)
-    layers = len(slots)
-    views = [as_words[:, half] for _ in range(layers) for half in (0, 1)]
-    view_layers = [layer for layer in range(layers) for _ in (0, 1)]
-    entry = views[0].shape[2]
-    bound = views + [views[0]] * (VIEWS - len(views))
-    bound_layers = view_layers + [0] * (VIEWS - len(views))
     from cuda.bindings import driver
 
+    held = []
+    for cache, slots in contexts:
+        as_words = cache.view(words)
+        for layer_slots in slots:
+            slots_t = u32(layer_slots)
+            held.extend((as_words[:, half], slots_t) for half in (0, 1))
+    assert len(held) <= VIEWS
+    widest = max(view.shape[2] for view, _ in held)
+
     rows_t = u32(sum(rows, [])).reshape(len(rows), 6)
-    slots_t = u32(sum(slots, [])).reshape(layers, -1)
     into_t = i32(cache_into)
     from_t = i32(cache_from)
     fn = compact["u32"] if words == torch.int32 else compact["u8"]
 
-    args = (
-        [ctypes.c_void_p(v.data_ptr()) for v in bound]
-        + [ctypes.c_int64(layer) for layer in bound_layers]
-        + [
-            ctypes.c_void_p(rows_t.data_ptr()),
+    args = []
+    for view, slots_t in held:
+        units, page, entry = view.shape
+        args += [
+            ctypes.c_void_p(view.data_ptr()),
             ctypes.c_void_p(slots_t.data_ptr()),
-            ctypes.c_void_p(into_t.data_ptr()),
-            ctypes.c_void_p(from_t.data_ptr()),
-            ctypes.c_int64(views[0].stride(0)),
-            ctypes.c_int64(views[0].stride(1)),
+            ctypes.c_int64(view.stride(0)),
+            ctypes.c_int64(view.stride(1)),
             ctypes.c_int64(units),
-            ctypes.c_int64(len(cache_into)),
             ctypes.c_int64(entry),
             ctypes.c_int64(page),
         ]
-    )
+    for _ in range(VIEWS - len(held)):
+        args += [ctypes.c_void_p(0), ctypes.c_void_p(0)]
+        args += [ctypes.c_int64(0)] * 4 + [ctypes.c_int64(1)]
+    args += [
+        ctypes.c_void_p(rows_t.data_ptr()),
+        ctypes.c_void_p(into_t.data_ptr()),
+        ctypes.c_void_p(from_t.data_ptr()),
+        ctypes.c_int64(len(cache_into)),
+    ]
     ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
     stream = torch.cuda.current_stream().cuda_stream
     _checked(
         driver.cuLaunchKernel(
             fn,
             len(rows),
-            len(views),
-            -(-entry // COMPACT_BLOCK),
+            len(held),
+            -(-widest // COMPACT_BLOCK),
             32,
             1,
             1,
@@ -918,9 +922,8 @@ def test_compacted_entries_land_at_consecutive_positions(
     )
     launch_compact(
         compact,
-        cache,
+        [(cache, slots)],
         step.rows,
-        slots,
         outputs["cache_from"],
         outputs["cache_into"],
     )
@@ -956,13 +959,11 @@ def test_compaction_moves_bytes_of_any_entry_width(
 
     launch_compact(
         compact,
-        cache,
+        [(cache, slots)],
         rows,
-        slots,
         cache_from,
         cache_into,
         words=torch.uint8,
-        block=4,
     )
     assert torch.equal(cache, expected)
 
@@ -980,9 +981,67 @@ def test_compaction_leaves_rows_without_moves_alone(
     original = cache.clone()
 
     launch_compact(
-        compact, cache, rows, [[1, 2, 3, 4]], [1, 0, -1, -1], [0, 1, -1, -1]
+        compact, [(cache, [[1, 2, 3, 4]])], rows, [1, 0, -1, -1], [0, 1, -1, -1]
     )
     assert torch.equal(cache, original)
+
+
+def test_a_step_of_chains_moves_nothing_in_any_context(compact: Any) -> None:
+    # Two rows of chains of four tokens each: every path stands as a prefix,
+    # so the commit names no move (every ``cache_into`` −1), and no context
+    # of either layout changes, whatever its slots.
+    rows = [[0, 0, 4, 4, 0, NONE], [1, 4, 4, 4, 0, NONE]]
+    narrow = entries(units=5, page=4, entry=6)
+    wide = entries(units=9, page=2, entry=300)
+    originals = (narrow.clone(), wide.clone())
+    contexts = [
+        (narrow, [[0, 1, 2, 3, 8, 9, 10, 11], [12, 13, 14, 15, 4, 5, 6, 7]]),
+        (wide, [[1, 2, 3, 4, 9, 10, 11, 12]]),
+    ]
+
+    launch_compact(compact, contexts, rows, [-1] * 8, [-1] * 8)
+    assert torch.equal(narrow, originals[0])
+    assert torch.equal(wide, originals[1])
+
+
+def test_one_launch_moves_each_contexts_entries_as_its_own_moves_would(
+    compact: Any,
+) -> None:
+    # Row 0's tree path 0, 2, 3 of five tokens stands (2 to 1, then 3 to 2);
+    # row 1 is a chain. Three contexts of other page sizes, entry widths
+    # (one wider than a CTA's 256 words) and layer counts, each layer under
+    # its own slots (the pages of no two layers shared), move in one launch
+    # exactly as each context's moves through its own slots alone.
+    rows = [[0, 0, 5, 5, 0, NONE], [1, 5, 3, 3, 0, NONE]]
+    cache_from = [-1, 2, 3, -1, -1, -1, -1, -1]
+    cache_into = [-1, 1, 2, -1, -1, -1, -1, -1]
+    contexts = [
+        (
+            entries(units=7, page=4, entry=6),
+            [[6, 7, 8, 9, 10, 17, 18, 19], [22, 23, 24, 25, 26, 1, 2, 3]],
+        ),
+        (entries(units=6, page=2, entry=300), [[3, 4, 5, 6, 7, 8, 9, 10]]),
+        (
+            entries(units=4, page=8, entry=2),
+            [
+                [0, 1, 2, 3, 4, 16, 17, 18],
+                [5, 6, 7, 8, 9, 19, 20, 21],
+                [24, 25, 26, 27, 28, 29, 30, 31],
+            ],
+        ),
+    ]
+    expected = [
+        apply_moves(cache, rows, slots, cache_from, cache_into)
+        for cache, slots in contexts
+    ]
+    originals = [cache.clone() for cache, _ in contexts]
+
+    launch_compact(compact, contexts, rows, cache_from, cache_into)
+    for (cache, _), moved, original in zip(
+        contexts, expected, originals, strict=True
+    ):
+        assert torch.equal(cache, moved)
+        assert not torch.equal(cache, original)
 
 
 def test_a_row_outside_the_slots_or_the_step_writes_nothing_past_them(

@@ -3,8 +3,8 @@
 //! kernel; and the two the base calls after the step's forward, the commit of the step's commit
 //! flags and proposal into the progress (`Commit`), one warp per row, with the copy of the
 //! proposal's distributions into the slots that keep them (`evoserve_commit_distributions`), and
-//! the moves of the cache entries of a tree path it compacted (`CompactEntries`), one warp per
-//! row, field view and chunk of an entry.
+//! the moves of the cache entries of a tree path it compacted in every appended context
+//! (`CompactEntries`), one warp per row, field view and chunk of an entry.
 
 use std::collections::BTreeMap;
 
@@ -43,7 +43,7 @@ const COMPACT_ENTRIES: Source = Source::Cuda {
 /// The tokens of a distribution one `evoserve_commit_distributions` CTA copies.
 const DISTRIBUTION_BLOCK: usize = 2048;
 
-/// The views one `compact_entries` launch moves the entries of: the kernel's pointer parameters.
+/// The views one `compact_entries` launch moves the entries of: the kernel's view parameters.
 const VIEWS: usize = 32;
 
 /// The words of an entry one `compact_entries` CTA moves (`kBlock = 256`, 32 threads x 8 words).
@@ -646,15 +646,15 @@ fn layout(view: &Tensor) -> Result<Layout> {
     ))
 }
 
-/// `compact_entries` on its native PDL CUDA cubin: the views of one layout move in one launch of
-/// up to [`VIEWS`] views, each warp owning a row's moves over one view and one 256-word chunk.
+/// `compact_entries` on its native PDL CUDA cubin: the views of every appended context move in
+/// one launch of up to [`VIEWS`] views of one word width, each view with its own layout and its
+/// layer's slots, each warp owning a row's moves over one view and one 256-word chunk.
 struct CompactEntriesCuda;
 
 impl Kernel<CompactEntries> for CompactEntriesCuda {
     fn launch(&self, args: CompactEntriesArgs<'_>) -> Result<()> {
         let rows = args.rows.len();
         let tokens = args.into.len();
-        let layers = args.slots.shape().first().copied().unwrap_or(0);
         let name = CompactEntries::NAME;
         operand(
             name,
@@ -663,22 +663,6 @@ impl Kernel<CompactEntries> for CompactEntriesCuda {
             DType::U32,
             &[Some(rows), Some(FIELDS)],
         )?;
-        operand(
-            name,
-            "the cache slots",
-            args.slots,
-            DType::U32,
-            &[Some(layers), Some(tokens)],
-        )?;
-        // The views list each layer's fields in turn, so view `v` lies in layer `v / fields`.
-        let views = args.views.len();
-        if views > 0 && (layers == 0 || !views.is_multiple_of(layers)) {
-            return Err(refused(
-                name,
-                format!("{views} field views do not list the fields of {layers} layers in turn"),
-            ));
-        }
-        let fields = views / layers.max(1);
         operand(
             name,
             "the entry targets",
@@ -693,58 +677,86 @@ impl Kernel<CompactEntries> for CompactEntriesCuda {
             DType::I32,
             &[Some(tokens)],
         )?;
+        if args.slots.len() != args.views.len() {
+            return Err(refused(
+                name,
+                format!(
+                    "{} field views state {} slots columns, one a view",
+                    args.views.len(),
+                    args.slots.len()
+                ),
+            ));
+        }
+        for slots in &args.slots {
+            operand(name, "the cache slots", slots, DType::U32, &[Some(tokens)])?;
+        }
 
-        // The views of one layout move together, each with its layer.
-        let mut layouts: BTreeMap<Layout, Vec<(usize, &mut Tensor)>> = BTreeMap::new();
-        for (index, view) in args.views.into_iter().enumerate() {
-            layouts
-                .entry(layout(view)?)
+        // The views of one word width move together, each bound as the words it moves (the same
+        // bytes of the field's storage, the element type its pointers state: a bf16 field's
+        // entries as `u32`) with its layout and its layer's slots.
+        let mut widths: BTreeMap<bool, Vec<(Layout, Tensor, &Tensor)>> = BTreeMap::new();
+        for (view, slots) in args.views.into_iter().zip(args.slots) {
+            let shape = layout(view)?;
+            let (units, page, entry, _, _, words) = shape;
+            if units == 0 || page == 0 || entry == 0 {
+                continue;
+            }
+            let word = if words { DType::U32 } else { DType::U8 };
+            widths
+                .entry(words)
                 .or_default()
-                .push((index / fields, view));
+                .push((shape, view.view_as(word)?, slots));
         }
         if rows == 0 || tokens == 0 {
             return Ok(());
         }
 
-        for ((units, page, entry, unit_stride, slot_stride, words), views) in layouts {
-            if units == 0 || page == 0 || entry == 0 {
-                continue;
-            }
-            let word = if words { DType::U32 } else { DType::U8 };
+        for (words, mut views) in widths {
             let kernel = if words {
                 "evoserve_compact_entries_u32"
             } else {
                 "evoserve_compact_entries_u8"
             };
-            // The launch binds each view as the words it moves: the same bytes of the field's
-            // storage, the element type its pointers state (a bf16 field's entries as `u32`).
-            let mut views = views
-                .into_iter()
-                .map(|(layer, view)| Ok((layer, view.view_as(word)?)))
-                .collect::<Result<Vec<_>>>()?;
             let module = compute::module(COMPACT_ENTRIES, &[("KERNEL", Value::Text(kernel))])?;
             for chunk in views.chunks_mut(VIEWS) {
                 let held = chunk.len();
-                let layers: Vec<usize> = chunk.iter().map(|(layer, _)| *layer).collect();
-                let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(2 * VIEWS + 10);
-                arguments.extend(chunk.iter_mut().map(|(_, view)| Arg::Write(view)));
-                // A view the launch binds none of is a null pointer, which no CTA selects.
-                arguments.extend((held..VIEWS).map(|_| Arg::from(0_u64)));
-                arguments.extend(layers.iter().map(|layer| Arg::from(*layer)));
-                arguments.extend((held..VIEWS).map(|_| Arg::from(0_u64)));
+                // The chunks of the widest entry: a narrower view's excess CTAs move nothing.
+                let widest = chunk.iter().map(|((.., entry, _, _, _), ..)| *entry).max();
+                let chunks = widest.unwrap_or(0).div_ceil(COMPACT_BLOCK);
+                let mut arguments: Vec<Arg<'_>> = Vec::with_capacity(7 * VIEWS + 4);
+                for ((units, page, entry, unit_stride, slot_stride, _), view, slots) in
+                    chunk.iter_mut()
+                {
+                    arguments.extend([
+                        Arg::Write(view),
+                        Arg::Read(slots),
+                        Arg::from(*unit_stride),
+                        Arg::from(*slot_stride),
+                        Arg::from(*units),
+                        Arg::from(*entry),
+                        Arg::from(*page),
+                    ]);
+                }
+                // A view the launch binds none of is null pointers and zero extents (a page of
+                // one), which no CTA selects.
+                for _ in held..VIEWS {
+                    arguments.extend([
+                        Arg::from(0_u64),
+                        Arg::from(0_u64),
+                        Arg::from(0_u64),
+                        Arg::from(0_u64),
+                        Arg::from(0_u64),
+                        Arg::from(0_u64),
+                        Arg::from(1_u64),
+                    ]);
+                }
                 arguments.extend([
                     Arg::Read(args.rows),
-                    Arg::Read(args.slots),
                     Arg::Read(args.into),
                     Arg::Read(args.from),
-                    Arg::from(unit_stride),
-                    Arg::from(slot_stride),
-                    Arg::from(units),
                     Arg::from(tokens),
-                    Arg::from(entry),
-                    Arg::from(page),
                 ]);
-                let grid = Grid::new([rows, held, entry.div_ceil(COMPACT_BLOCK)]);
+                let grid = Grid::new([rows, held, chunks]);
                 compute::launch(&module, grid, &mut arguments)?;
             }
         }

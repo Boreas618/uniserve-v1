@@ -11,23 +11,22 @@ KERNELS = {
 
 
 def signature_for(ptr_ty: str) -> dict[str, str]:
+    """Each view's words, slots and layout in turn, then the step's."""
     sig: dict[str, str] = {}
     for i in range(VIEWS):
         sig[f"v{i}"] = ptr_ty
-    for i in range(VIEWS):
-        sig[f"l{i}"] = "i64"
+        sig[f"s{i}"] = "*u32"
+        sig[f"unit_stride{i}"] = "i64"
+        sig[f"slot_stride{i}"] = "i64"
+        sig[f"units{i}"] = "i64"
+        sig[f"entry{i}"] = "i64"
+        sig[f"page{i}"] = "i64"
     sig.update(
         {
             "rows": "*u32",
-            "slots": "*u32",
             "cache_into": "*i32",
             "cache_from": "*i32",
-            "unit_stride": "i64",
-            "slot_stride": "i64",
-            "units": "i64",
             "token_count": "i64",
-            "entry": "i64",
-            "page": "i64",
         }
     )
     return sig

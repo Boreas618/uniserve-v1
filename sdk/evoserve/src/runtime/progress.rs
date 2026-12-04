@@ -74,7 +74,7 @@
 //!
 //! Every step ends with [`Commit`], on the step's stream after its forward: it applies what the
 //! function stated to the slots' progress, and the base then moves the entries and states the
-//! commit names ([`CompactEntries`] for each appended context, `copy_pages` for the
+//! commit names ([`CompactEntries`] over every appended context, `copy_pages` for the
 //! overwritten ones), so the next step's [`PrepareInputs`] reads the committed progress without
 //! the host taking part.
 //!
@@ -565,33 +565,35 @@ impl Op for Commit {
     }
 }
 
-/// Moves the entries of one appended context's compacted paths ([`Commit`]): for every step
-/// token `j` whose `into[j]` and `from[j]` are both non-negative, the entry at cache slot
-/// `slots[l, from[j]]` goes to cache slot `slots[l, into[j]]`, in every view of layer `l`. A view
-/// is one field of one layer addressed by cache slot, `[units, page, entry]`, slot `u · page + o`
-/// being `view[u, o]`, `u` a page's index in the device arena at the page's alignment; it is
-/// written in place.
+/// Moves the entries of the compacted paths of every appended context ([`Commit`]): for every
+/// view `v` and every step token `j` whose `into[j]` and `from[j]` are both non-negative, the
+/// entry at cache slot `slots[v][from[j]]` of view `v` goes to cache slot `slots[v][into[j]]`. A
+/// view is one field of one layer of one context addressed by cache slot, `[units, page, entry]`,
+/// slot `u · page + o` being `view[u, o]`, `u` a page's index in the device arena at the page's
+/// alignment; it is written in place.
 ///
 /// Within a row the moves apply in increasing `j`, one after another: a path's `k`-th token
 /// moves from row index `path[k] ≥ k` to `k`, so no move reads a position an earlier move of its
-/// row wrote. Rows move in parallel; an inert row (slot `u32::MAX`) moves nothing.
+/// row wrote. Rows and views move in parallel; an inert row (slot `u32::MAX`) moves nothing.
 ///
-/// The base calls it after [`Commit`] once for each appended context, with the slots that
-/// context's rows write under its own page table, so one commit's moves serve every context.
+/// The base calls it once after [`Commit`], over every field of every layer of every appended
+/// context, each view with the slots its layer's tokens write under its context's own page
+/// table: one call serves the commit's moves in every context, and a step whose paths all
+/// stand as prefixes (every `into[j]` −1, as in a chain) moves nothing.
 pub struct CompactEntries;
 
 /// The arguments of [`CompactEntries`].
 pub struct CompactEntriesArgs<'a> {
-    /// The context's fields of every layer, each a `[units, page, entry]` view addressed by cache
-    /// slot, written in place: layer 0's fields, then layer 1's, the same count each, so view `v`
-    /// lies in layer `v / (views / layers)`.
+    /// The fields of every layer of every appended context, each a `[units, page, entry]` view
+    /// addressed by cache slot, written in place.
     pub views: Vec<&'a mut Tensor>,
+    /// `[tokens]` U32, one for each of `views` in its order: the cache slot each of the step's
+    /// tokens writes in the view's layer of its context (that layer's row of the context's
+    /// [`PrepareArgs::slots`]).
+    pub slots: Vec<&'a Tensor>,
     /// `[rows, 6]` U32: the step's [`PrepareArgs::rows`], read for each row's slot (field 0),
     /// first token (1) and count (2).
     pub rows: &'a Tensor,
-    /// `[layers, tokens]` U32: the cache slot each of the step's tokens writes of this context in
-    /// each layer of the views ([`PrepareArgs::slots`]).
-    pub slots: &'a Tensor,
     /// `[tokens]` I32: the step token whose position takes the entries
     /// ([`CommitArgs::cache_into`]), −1 for none.
     pub into: &'a Tensor,
@@ -604,29 +606,39 @@ impl Op for CompactEntries {
     const NAME: &'static str = crate::abi::OP_COMPACT_ENTRIES;
     type Args<'a> = CompactEntriesArgs<'a>;
 
-    /// The base lists a list of tensors as its length and then each tensor: the views, then the
-    /// rows, the slots and the two token columns.
+    /// The base lists a list of tensors as its length and then each tensor: the views, the
+    /// slots, then the rows and the two token columns.
     fn arguments<'a>(arguments: &'a mut CompactEntriesArgs<'_>) -> Vec<Arg<'a>> {
         let mut listed = vec![Arg::from(arguments.views.len())];
         listed.extend(arguments.views.iter_mut().map(|view| Arg::Write(view)));
+        listed.push(Arg::from(arguments.slots.len()));
+        listed.extend(arguments.slots.iter().map(|slots| Arg::Read(slots)));
         listed.push(Arg::Read(arguments.rows));
-        listed.push(Arg::Read(arguments.slots));
         listed.push(Arg::Read(arguments.into));
         listed.push(Arg::Read(arguments.from));
         listed
     }
 
     fn from_arguments<'a>(arguments: Vec<Arg<'a>>) -> Result<CompactEntriesArgs<'a>> {
-        let malformed =
-            || crate::Error::new("`compact_entries` takes [n, views…, rows, slots, into, from]");
+        let malformed = || {
+            crate::Error::new(
+                "`compact_entries` takes [n, views…, n, slots…, rows, into, from], a slots \
+                 column for each view",
+            )
+        };
 
         let mut listed = arguments.into_iter();
-        let views = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
-        let views = (0..views)
+        let count = listed.next().ok_or_else(malformed)?.integer::<usize>()?;
+        let views = (0..count)
             .map(|_| listed.next().ok_or_else(malformed)?.write())
             .collect::<Result<Vec<_>>>()?;
+        if listed.next().ok_or_else(malformed)?.integer::<usize>()? != count {
+            return Err(malformed());
+        }
+        let slots = (0..count)
+            .map(|_| listed.next().ok_or_else(malformed)?.read())
+            .collect::<Result<Vec<_>>>()?;
         let rows = listed.next().ok_or_else(malformed)?.read()?;
-        let slots = listed.next().ok_or_else(malformed)?.read()?;
         let into = listed.next().ok_or_else(malformed)?.read()?;
         let from = listed.next().ok_or_else(malformed)?.read()?;
         if listed.next().is_some() {
@@ -635,8 +647,8 @@ impl Op for CompactEntries {
 
         Ok(CompactEntriesArgs {
             views,
-            rows,
             slots,
+            rows,
             into,
             from,
         })
@@ -1105,46 +1117,69 @@ mod tests {
     }
 
     #[test]
-    fn compact_entries_lists_its_views_and_reads_each_back_in_order() {
+    fn compact_entries_lists_its_views_and_their_slots_and_reads_each_back_in_order() {
         let mut held = tensors::<7>();
-        let [first, second, third, rows, slots, into, from] = &mut held;
-        let views: Vec<&mut Tensor> = vec![first, second, third];
+        let [first, second, first_slots, second_slots, rows, into, from] = &mut held;
+        let views: Vec<&mut Tensor> = vec![first, second];
         let mut arguments = CompactEntriesArgs {
             views,
+            slots: vec![first_slots, second_slots],
             rows,
-            slots,
             into,
             from,
         };
 
-        // The count of views, the views written, then the rows, slots and two token columns.
+        // The count of views and the views written, the count of slots columns and the columns,
+        // then the rows and two token columns.
         let list = CompactEntries::arguments(&mut arguments);
-        let runs = [Run::Integer(3), Run::Write(3), Run::Read(4)];
+        let runs = [
+            Run::Integer(2),
+            Run::Write(2),
+            Run::Integer(2),
+            Run::Read(5),
+        ];
         assert_eq!(described(&list), expected(&runs));
 
         let read = CompactEntries::from_arguments(list).unwrap();
         let views: Vec<u32> = read.views.iter().map(|view| view.handle()).collect();
-        assert_eq!(views, [1, 2, 3]);
-        let columns = [
-            read.rows.handle(),
-            read.slots.handle(),
-            read.into.handle(),
-            read.from.handle(),
-        ];
-        assert_eq!(columns, [4, 5, 6, 7]);
+        assert_eq!(views, [1, 2]);
+        let slots: Vec<u32> = read.slots.iter().map(|slots| slots.handle()).collect();
+        assert_eq!(slots, [3, 4]);
+        let columns = [read.rows.handle(), read.into.handle(), read.from.handle()];
+        assert_eq!(columns, [5, 6, 7]);
     }
 
     #[test]
     fn compact_entries_refuses_a_list_of_more_views_than_it_holds() {
         let mut held = tensors::<5>();
-        let [view, rows, slots, into, from] = &mut held;
+        let [view, slots, rows, into, from] = &mut held;
 
-        // A count of two views over a list holding one: the rows would be read as a view.
+        // A count of two views over a list holding one: the slots count would be read as a view.
         let list = vec![
             Arg::from(2_usize),
             Arg::Write(view),
-            Arg::Read(rows),
+            Arg::from(1_usize),
             Arg::Read(slots),
+            Arg::Read(rows),
+            Arg::Read(into),
+            Arg::Read(from),
+        ];
+        assert!(CompactEntries::from_arguments(list).is_err());
+    }
+
+    #[test]
+    fn compact_entries_refuses_views_without_a_slots_column_each() {
+        let mut held = tensors::<6>();
+        let [first, second, slots, rows, into, from] = &mut held;
+
+        // Two views and one slots column: the second view would move under no slots.
+        let list = vec![
+            Arg::from(2_usize),
+            Arg::Write(first),
+            Arg::Write(second),
+            Arg::from(1_usize),
+            Arg::Read(slots),
+            Arg::Read(rows),
             Arg::Read(into),
             Arg::Read(from),
         ];

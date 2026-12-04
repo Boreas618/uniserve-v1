@@ -242,23 +242,23 @@ impl Op for Commit {
 #[derive(Clone, ops::Args)]
 #[listed]
 pub struct CompactEntriesArgs {
-    /// One appended context's fields of every layer, layer by layer, each a `[units, page, entry]`
-    /// view whose entry of cache slot `unit · page + offset` is unit-strided: moved in place.
+    /// The fields of every layer of every appended context, each a `[units, page, entry]` view
+    /// whose entry of cache slot `unit · page + offset` is unit-strided: moved in place.
     #[written]
     pub views: Vec<Operand>,
+    /// `[tokens]` u32 for each view, in its order: the cache slot of each token of the step in
+    /// the view's layer, under its context's own table (that layer's row of the context's slots).
+    pub slots: Vec<Operand>,
     /// `[rows, 6]` u32: the step's [`PrepareArgs::rows`] (slot, first token, count).
     pub rows: Operand,
-    /// `[layers, tokens]` u32: the context's cache slot of each token of the step in each layer,
-    /// under the layer's own table.
-    pub slots: Operand,
     /// `[tokens]` i32: the step token index each move writes ([`CommitArgs::cache_into`]).
     pub into: Operand,
     /// `[tokens]` i32: the step token index each move reads ([`CommitArgs::cache_from`]).
     pub from: Operand,
 }
 
-/// Move one appended context's cache entries of the paths `commit` compacted, each row's moves in
-/// order.
+/// Move the cache entries of the paths `commit` compacted in every appended context, each row's
+/// moves in order.
 pub struct CompactEntries;
 
 impl Op for CompactEntries {
