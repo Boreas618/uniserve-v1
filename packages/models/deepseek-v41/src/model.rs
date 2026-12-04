@@ -391,26 +391,14 @@ impl Model for DeepseekV41 {
     fn forward(&self, batch: &mut Batch<DeepseekV41State>) -> Result<Outputs> {
         let (ids, logits_rows, sampling) = (batch.ids, batch.logits, batch.sampling);
         let (positions, offsets) = (batch.positions, batch.offsets);
-        let embedded = self.embed.forward(ids)?;
-        let (tables, slots, planes) = self.place(&embedded, &mut batch.contexts.rows)?;
-        let mut h = Some(self.streams.expand(&embedded)?);
-        drop(embedded);
-
-        let mut step = Step {
-            lent: Lent {
-                positions,
-                offsets,
-                tables,
-                slots,
-                planes: RefCell::new(planes),
-            },
-            rope: &self.rope,
-            selection: None,
-            candidates: None,
-            dedup: None,
-        };
-        let hashes = match &self.hashing {
-            Some(hashing) => Some(hashing.hash(ids, positions, offsets)?),
+        let engram_layers: Vec<(usize, &Engram)> = self
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(id, b)| b.engram.as_ref().map(|e| (id, e)))
+            .collect();
+        let engram_plan = match &self.hashing {
+            Some(hashing) => EngramPlan::try_new(&engram_layers, hashing, ids, positions, offsets)?,
             None => None,
         };
 
@@ -419,27 +407,28 @@ impl Model for DeepseekV41 {
         let mut pre = None;
         let mut pre_input = None;
         let mut final_normalized = None;
+        let mut h;
+        let mut step;
+        let hashes;
 
-        let engram_layers: Vec<(usize, &Engram)> = self
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(id, b)| b.engram.as_ref().map(|e| (id, e)))
-            .collect();
-        let engram_plan = match &hashes {
-            Some(hashes) => EngramPlan::try_new(&engram_layers, hashes, ids.len())?,
-            None => None,
-        };
-
-        if let (Some(mut plan), Some(hashes_ref)) = (engram_plan, hashes.as_ref()) {
+        if let (Some(mut plan), Some(hashing)) = (engram_plan, &self.hashing) {
+            // The step's hashes and every Engram layer's lookup read only the step's inputs, so
+            // they start beside the forward before anything else is issued (`prologue_fork`):
+            // the embedding and layer 0 do not wait behind the hash on the main stream.
             let reduce_at = plan.reduce_at();
             let first_engram_id = engram_layers[0].0;
             let uses_side = plan.uses_side_stream();
 
-            // Phase 0: Start combined multi-layer lookup on a branch stream while layers
-            // `0..reduce_at` and `reduce_at`'s Attention execute on the main stream.
+            let lookup_started =
+                plan.start_hash_lookup(&engram_layers, hashing, ids, positions, offsets)?;
+            let (streams, begun) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+            h = Some(streams);
+            step = begun;
+            hashes = None;
+
+            // Phase 0: the started hash + lookup runs beside layers `0..reduce_at` and
+            // `reduce_at`'s Attention on the main stream.
             let reduce_attn = {
-                let lookup_started = plan.start_lookup(&engram_layers, hashes_ref)?;
                 for layer_id in 0..reduce_at {
                     self.run_block(
                         layer_id,
@@ -571,6 +560,13 @@ impl Model for DeepseekV41 {
                 )?;
             }
         } else {
+            let (streams, begun) = self.begin(ids, positions, offsets, &mut batch.contexts.rows)?;
+            h = Some(streams);
+            step = begun;
+            hashes = match &self.hashing {
+                Some(hashing) => Some(hashing.hash(ids, positions, offsets)?),
+                None => None,
+            };
             for layer_id in 0..self.blocks.len() {
                 let engram_in = hashes
                     .as_ref()
@@ -685,6 +681,37 @@ impl Model for DeepseekV41 {
 }
 
 impl DeepseekV41 {
+    /// The step's first work on the main stream: the embedding of `ids`, its keys placed in the
+    /// target context (`rows`), and the hyper-connection streams expanded from it, with the
+    /// step's lent placement.
+    fn begin<'s>(
+        &'s self,
+        ids: &Tensor,
+        positions: &'s Tensor,
+        offsets: &'s Tensor,
+        rows: &mut Context,
+    ) -> Result<(Tensor, Step<'s>)> {
+        let embedded = self.embed.forward(ids)?;
+        let (tables, slots, planes) = self.place(&embedded, rows)?;
+        let streams = self.streams.expand(&embedded)?;
+        drop(embedded);
+
+        let step = Step {
+            lent: Lent {
+                positions,
+                offsets,
+                tables,
+                slots,
+                planes: RefCell::new(planes),
+            },
+            rope: &self.rope,
+            selection: None,
+            candidates: None,
+            dedup: None,
+        };
+        Ok((streams, step))
+    }
+
     fn block_tail(&self, layer_id: usize) -> BlockTail<'_> {
         let last_layer = self.blocks.len().saturating_sub(1);
         if layer_id == last_layer {

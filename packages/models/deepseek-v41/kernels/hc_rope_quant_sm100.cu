@@ -1905,27 +1905,9 @@ extern "C" __global__ void __launch_bounds__(256) swiglu_quant_sm100(
 #endif
 
 #ifdef EVOSERVE_KERNEL_ENGRAM_HASH
-// PDL CUDA Engram n-gram hashing: 1 warp per token (4 tokens per 128-thread CTA).
-// Computes each token's `NGRAM` normalized IDs once (instead of repeating across `LAYERS`)
-// and evaluates all `LAYERS * (NGRAM - 1) * HEADS` hashes in parallel across warp lanes.
-__device__ __forceinline__ int32_t dsv41_find_request_u32(
-    const uint32_t* __restrict__ offsets,
-    int32_t requests,
-    int32_t token) {
-    if (requests <= 1) return 0;
-    if (static_cast<int32_t>(dsv41_ld_u32(offsets)) > token) return 0;
-    int32_t lo = 0;
-    int32_t hi = requests - 1;
-    while (lo < hi) {
-        const int32_t mid = (lo + hi + 1) >> 1;
-        if (static_cast<int32_t>(dsv41_ld_u32(offsets + mid)) <= token) {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    return lo;
-}
+// PDL CUDA Engram n-gram hashing on the main stream: 1 warp per token (4 tokens per 128-thread
+// CTA), the body shared with the forked hash + lookup launch (`engram_hash.cuh`).
+#include "engram_hash.cuh"
 
 extern "C" __global__ void __launch_bounds__(128) engram_hash_sm100(
     const uint32_t* __restrict__ ids_ptr,
@@ -1940,90 +1922,12 @@ extern "C" __global__ void __launch_bounds__(128) engram_hash_sm100(
     int64_t requests,
     int64_t tokens,
     int64_t vocabulary) {
-    static constexpr int LAYERS = EVOSERVE_LAYERS;
-    static constexpr int NGRAM = EVOSERVE_NGRAM;
-    static constexpr int HEADS = EVOSERVE_HEADS;
-    static constexpr bool PER_TOKEN_HISTORY = (EVOSERVE_PER_TOKEN_HISTORY != 0);
-    static constexpr int COLS = (NGRAM - 1) * HEADS;
-    static constexpr int TOTAL_OUT = LAYERS * COLS;
-
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
-    const int32_t tok = static_cast<int32_t>(blockIdx.x) * 4 + warp;
-
     // Dependency wait: read only weights/constants above; touch step-written buffers only below.
     DSV41_PDL_WAIT();
-
-    if (tok < static_cast<int32_t>(tokens)) {
-        const uint32_t* hist_row;
-        int32_t position = 0;
-        int32_t first = 0;
-        if constexpr (PER_TOKEN_HISTORY) {
-            hist_row = history_ptr + static_cast<int64_t>(tok) * (NGRAM - 1);
-        } else {
-            const int32_t req_i32 = static_cast<int32_t>(requests);
-            const int32_t max_tok = static_cast<int32_t>(tokens - 1);
-            int32_t req;
-            int32_t start;
-            if (req_i32 == static_cast<int32_t>(tokens) &&
-                static_cast<int32_t>(dsv41_ld_u32(offsets_ptr + tok)) == tok) {
-                req = tok;
-                start = tok;
-            } else {
-                req = dsv41_find_request_u32(offsets_ptr, req_i32, tok);
-                int32_t off_r = static_cast<int32_t>(dsv41_ld_u32(offsets_ptr + req));
-                start = min(max(off_r, 0), max_tok);
-            }
-            position = max(dsv41_ld_i32(positions_ptr + tok), 0);
-            first = dsv41_ld_i32(positions_ptr + start);
-            hist_row = history_ptr + static_cast<int64_t>(req) * (NGRAM - 1);
-        }
-
-        // Load each token's `NGRAM` normalized IDs once (warp-uniform L1 broadcast).
-        uint64_t norm_u[NGRAM];
-#pragma unroll
-        for (int shift = 0; shift < NGRAM; ++shift) {
-            int64_t id;
-            if constexpr (PER_TOKEN_HISTORY) {
-                id = (shift == 0)
-                    ? static_cast<int64_t>(dsv41_ld_u32(ids_ptr + tok))
-                    : static_cast<int64_t>(dsv41_ld_u32(hist_row + (NGRAM - 1 - shift)));
-            } else {
-                const int32_t source = position - shift;
-                const bool in_step = (source >= first);
-                const int32_t back = min(max(first - source, 1), NGRAM - 1);
-                const int64_t stepped = static_cast<int64_t>(dsv41_ld_u32(ids_ptr + max(tok - shift, 0)));
-                const int64_t earlier = static_cast<int64_t>(dsv41_ld_u32(hist_row + (NGRAM - 1 - back)));
-                id = in_step ? stepped : earlier;
-            }
-            const int64_t map_idx = (id >= 0 && id < vocabulary) ? id : 0;
-            // Sign-extend I32 normalized ID to I64, then bit-preserve in U64 for wrapping mul/xor.
-            norm_u[shift] = static_cast<uint64_t>(static_cast<int64_t>(__ldg(map_ptr + map_idx)));
-        }
-
-        int32_t* tok_out = out_ptr + static_cast<int64_t>(tok) * TOTAL_OUT;
-        for (int idx = lane; idx < TOTAL_OUT; idx += 32) {
-            const int layer = idx / COLS;
-            const int c = idx - layer * COLS;
-            const int target_shift = (c / HEADS) + 1;
-            const uint32_t* mbase = multipliers_ptr + layer * NGRAM * 2;
-            uint64_t m0 = static_cast<uint64_t>(__ldg(mbase + 0)) |
-                          (static_cast<uint64_t>(__ldg(mbase + 1)) << 32);
-            uint64_t rolling = norm_u[0] * m0;
-#pragma unroll
-            for (int shift = 1; shift < NGRAM; ++shift) {
-                if (shift <= target_shift) {
-                    uint64_t ms = static_cast<uint64_t>(__ldg(mbase + shift * 2 + 0)) |
-                                  (static_cast<uint64_t>(__ldg(mbase + shift * 2 + 1)) << 32);
-                    rolling ^= (norm_u[shift] * ms);
-                }
-            }
-            // Triton `%` on signed int64 lowers to LLVM `srem`, matching C++ `int64_t % int64_t`.
-            const int64_t prime = static_cast<int64_t>(__ldg(primes_ptr + idx));
-            const int64_t start_off = static_cast<int64_t>(__ldg(starts_ptr + idx));
-            tok_out[idx] = static_cast<int32_t>((static_cast<int64_t>(rolling) % prime) + start_off);
-        }
-    }
+    dsv41_engram_hash<EVOSERVE_LAYERS, EVOSERVE_NGRAM, EVOSERVE_HEADS,
+                      EVOSERVE_PER_TOKEN_HISTORY != 0>(
+        ids_ptr, positions_ptr, offsets_ptr, history_ptr, map_ptr, multipliers_ptr, primes_ptr,
+        starts_ptr, out_ptr, requests, tokens, vocabulary);
     DSV41_PDL_RELEASE();
 }
 #endif

@@ -109,6 +109,7 @@ pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("hc_rope_quant_sm100_build.py", "hc_rope_quant_sm100_build.py"),
         evoserve::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
+        evoserve::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
     ],
     module: "hc_rope_quant_sm100_build",
 };
