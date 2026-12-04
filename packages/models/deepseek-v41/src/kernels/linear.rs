@@ -1101,9 +1101,61 @@ impl Kernel<BlockLinearPublish> for BlockLinearPublishKernel {
     }
 }
 
+operator! {
+    /// Low-latency `wq_b` (`rows <= 8`, `depth == 1280`) with bit-exact q-LoRA RMSNorm + per-32
+    /// MXFP8 quantization fused directly into the WarpSplitK kernel (`op=14`).
+    BlockLinearQNorm, BlockLinearQNormArgs = "block_linear_qnorm" {
+        q_kv: read,
+        q_norm: read,
+        weight: read,
+        scale: read,
+        out: write,
+        eps: float,
+    }
+}
+
+struct BlockLinearQNormKernel;
+
+impl Kernel<BlockLinearQNorm> for BlockLinearQNormKernel {
+    fn launch(&self, a: BlockLinearQNormArgs<'_>) -> Result<()> {
+        let rows = a.q_kv.len();
+        if rows == 0 {
+            return Ok(());
+        }
+        let columns = a.out.width();
+        let depth = a.q_norm.len();
+        let a_pitch = a.q_kv.width();
+        let out_pitch = a.out.width();
+        let module = compute::module(BLOCK_LINEAR_SM100, &[])?;
+        let mut args = vec![
+            Arg::Read(a.q_kv),
+            Arg::Read(a.q_norm),
+            Arg::Read(a.weight),
+            Arg::Read(a.scale),
+            Arg::Write(&mut *a.out),
+            Arg::from(0i64),
+            Arg::from(0i64),
+            Arg::from(rows),
+            Arg::from(columns),
+            Arg::from(depth),
+            Arg::from(a_pitch),
+            Arg::from(0i64),
+            Arg::from(out_pitch),
+            Arg::from(1i64),
+            Arg::from(1i64),
+            Arg::from(a.eps.to_bits() as i64),
+            Arg::from(8i64),
+            Arg::from(0i64),
+            Arg::from(14i64),
+        ];
+        compute::launch(&module, Grid::linear(1), &mut args)
+    }
+}
+
 pub(super) fn register() {
     register::kernel::<Quantize>("", QuantizeKernel);
     register::kernel::<BlockLinear>("", BlockLinearKernel);
+    register::kernel::<BlockLinearQNorm>("", BlockLinearQNormKernel);
     register::kernel::<BlockLinearPublish>("", BlockLinearPublishKernel);
     register::kernel::<BlockLinearQuant>("", BlockLinearQuantKernel);
     register::kernel::<Bf16Linear>("", Bf16LinearKernel);
