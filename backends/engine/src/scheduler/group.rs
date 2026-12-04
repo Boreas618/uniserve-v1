@@ -57,6 +57,16 @@ impl WorkerGroup {
         self.layout.id
     }
 
+    /// The sequence of the group's last batch whose output returned. The batches reach the
+    /// executor in the order they leave `queued`, which numbers them `1, 2, ...` in that order,
+    /// and return in it; the group's `completed` word has passed a batch by the time its output
+    /// is read, so a request stamped at or below this sequence names nothing a batch still
+    /// addresses.
+    pub(crate) fn returned(&self) -> u64 {
+        let passed = self.submitted.saturating_sub(self.queued.len() as u64);
+        passed.saturating_sub(u64::from(self.in_flight))
+    }
+
     /// The regions the group's owners take pages of `class` from, by number; empty for a class
     /// the group lacks.
     pub(crate) fn regions(&self, class: u8) -> &[u8] {

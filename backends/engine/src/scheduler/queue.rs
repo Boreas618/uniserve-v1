@@ -24,9 +24,10 @@
 //!   stamps it: without the wait, a release of a block the `Grow` places would reach the pool and
 //!   the device tables before the placement does. A `Detach` waits for no `Grow`, and takes the
 //!   requests waiting before it along: it takes every entry of its owner back, and a completion
-//!   of a detached owner is never mapped (**Forgotten owners**). The slot row it frees is free
-//!   at the pool only once the pool took it, after the stamps it waits for: the scheduler
-//!   attaches no owner to that row until the `Detach` is answered (`Scheduler::detaching`).
+//!   of a detached owner is never mapped (**Forgotten owners**). The pool answers a `Detach` as
+//!   it takes it, and frees the owner's slot row once the group's `completed` word passed the
+//!   stamps it carries: the scheduler attaches no owner to that row until the `Detach` is
+//!   answered and the batches of those stamps returned (`Scheduler::retiring`).
 //! - **A step's growth**: the `Grow`s of one step on one group leave as one request of every
 //!   item whose owner waits for nothing ([`Pair::submit_grows`]): the pool asks its allocator one
 //!   question for the step's pages instead of one per row, and the request stays outstanding
