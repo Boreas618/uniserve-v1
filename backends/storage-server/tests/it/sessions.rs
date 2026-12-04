@@ -30,7 +30,7 @@ use ::storage::{
 use crate::server::PutWhole as _;
 use crate::server::{
     Running, claimed, device, engine_head, epoch_worker, head, host, key, memfd, publish, scope,
-    server_error, tensor, with_stand_in, worker,
+    server_error, stand_in_program, tensor, with_stand_in, worker,
 };
 use crate::transfer::{Gpus, read, serving};
 
@@ -1827,4 +1827,77 @@ fn a_retired_epoch_s_segments_leave_the_table_unless_a_successor_maps_them() {
     let mut next = engine_head(&server.socket, 4, claim);
     let (opened, _) = next.open_pool(shared_layout(4)).unwrap();
     assert_eq!(opened.segments[UNITS], [(segment(3, 0), 0, 4)]);
+}
+
+/// An update abandoned after its grants, as an epoch of a layout whose predecessor serves beside
+/// it goes through one: the predecessor gives back its last segment, the target creates that
+/// segment again under the predecessor's name and grants it, and the target's update is
+/// abandoned before it serves. The claim that returns the deployment to the predecessor retires
+/// the target, which ends the segment's storage: the entry the target granted leaves the table
+/// with it although the predecessor's name is on it, and the predecessor grows into its units
+/// again. With `exec`, the Storage Server passes itself on to its next image between the
+/// abandoned update and the claim, and the next image knows who granted the entry.
+fn an_abandoned_update_s_grants_leave_the_table(exec: bool) {
+    let mut server = with_stand_in();
+    let ranks = vec![scope("text", 0)];
+    let mut daemon = head(&server.socket);
+    let claim = daemon
+        .claim(Claimant::Head, 1, ranks.clone(), Vec::new())
+        .unwrap();
+    daemon.publish(vec![1]).unwrap();
+    let units = arena("prefill", 0);
+
+    // The predecessor, epoch 1, serves two segments.
+    let mut rank = epoch_worker(&server.socket, scope("text", 0), 1, claim);
+    create_segments(&mut rank, &[(segment(1, 0), 10), (segment(1, 1), 11)]);
+    let mut predecessor = engine_head(&server.socket, 1, claim);
+    predecessor.open_pool(shared_layout(1)).unwrap();
+    predecessor
+        .grant(units.clone(), segment(1, 0), 0, 4)
+        .unwrap();
+    predecessor
+        .grant(units.clone(), segment(1, 1), 4, 4)
+        .unwrap();
+
+    // The target, epoch 2, starts beside it: the predecessor gives back its last segment, and
+    // the target creates it again under the predecessor's name and grants it.
+    let target_claim = daemon
+        .claim(Claimant::Head, 2, ranks.clone(), Vec::new())
+        .unwrap();
+    predecessor.withdraw(units.clone(), segment(1, 1)).unwrap();
+    rank.release(vec![key(11)]).unwrap();
+    let mut target_rank = epoch_worker(&server.socket, scope("text", 0), 2, target_claim);
+    create_segments(&mut target_rank, &[(segment(1, 1), 21)]);
+    let mut target = engine_head(&server.socket, 2, target_claim);
+    let (opened, _) = target.open_pool(shared_layout(2)).unwrap();
+    assert_eq!(opened.segments[UNITS], [(segment(1, 0), 0, 4)]);
+    target.grant(units.clone(), segment(1, 1), 4, 4).unwrap();
+
+    // The target's update is abandoned mid-prepare: its session closes with the entry still in
+    // the table, and the deployment returns to the predecessor, which retires the target.
+    target.close_pool().unwrap();
+    target_rank.close().unwrap();
+    if exec {
+        server.exec(Some(stand_in_program()));
+    }
+    daemon
+        .claim(Claimant::Head, 1, ranks.clone(), vec![2])
+        .unwrap();
+
+    // The predecessor grows again: its rank creates the segment it gave back, and its head
+    // grants it at the units it held.
+    create_segments(&mut rank, &[(segment(1, 1), 12)]);
+    predecessor
+        .grant(units.clone(), segment(1, 1), 4, 4)
+        .unwrap();
+}
+
+#[test]
+fn an_abandoned_update_s_grants_leave_the_table_and_the_predecessor_grows_again() {
+    an_abandoned_update_s_grants_leave_the_table(false);
+}
+
+#[test]
+fn an_abandoned_update_s_grants_leave_the_table_across_an_exec() {
+    an_abandoned_update_s_grants_leave_the_table(true);
 }

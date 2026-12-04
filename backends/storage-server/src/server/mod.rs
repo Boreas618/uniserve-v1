@@ -1010,8 +1010,15 @@ impl Server {
                     return Err(invalid("a session's memory is stated on its host"));
                 }
                 self.session_claim(&deployment, epoch, claim)?;
-                self.sessions
-                    .grant(id, (&deployment, epoch), region, *segment, (*first, *units))
+                let holders = self.segment_holders(&deployment);
+                self.sessions.grant(
+                    id,
+                    (&deployment, epoch),
+                    region,
+                    *segment,
+                    (*first, *units),
+                    holders,
+                )
             }
             (
                 Request::Withdraw { region, segment },
@@ -1073,11 +1080,11 @@ impl Server {
             ) => {
                 let (handling, rolled_back) =
                     self.claim(id, &deployment, (*claimant, scopes), *epoch, retire)?;
-                // A claim that waits for fences has retired nothing yet: it is taken again.
+                // A claim that waits for fences has retired nothing yet: it is taken again. One
+                // that was taken may have retired epochs or rolled trials back, ending their
+                // storage: what they left in the pool's tables leaves with it.
                 if !matches!(handling, Handling::Wait) {
-                    let mut retired = retire.clone();
-                    retired.extend(rolled_back.iter().filter(|old| !retire.contains(old)));
-                    self.retire_segments(&deployment, &retired);
+                    self.reclaim_segments(&deployment);
                 }
                 for old in rolled_back {
                     self.sessions.roll_back(&deployment, old);
@@ -1581,23 +1588,21 @@ impl Server {
 
     /// The session of `engine` closes in its buffer pool ([`sessions::Sessions::close_engine`]);
     /// the host regions it alone named become unnamed, and retire if the host tiers outgrow
-    /// their share of the host's memory.
+    /// their share of the host's memory. Its epoch, if a claim retired it meanwhile, is no
+    /// longer live: what it left in the pool's tables leaves them.
     fn close_engine(&mut self, engine: &sessions::Engine) {
         self.sessions.close_engine(engine);
-        if self.sessions.retiring_segments(&engine.0) {
-            self.retire_segments(&engine.0, &[]);
-        }
+        self.reclaim_segments(&engine.0);
         self.fit_host_tiers(0);
     }
 
-    /// The epochs `epochs` of `deployment` were retired: their segments that none of the
-    /// deployment's storages backs any more leave its buffer pool's memory spaces once their
-    /// last session closed ([`sessions::Sessions::retire_segments`]), so a later session of
-    /// their layout finds only the segments an epoch retains in its regions' tables. With no
-    /// `epochs`, those retired earlier whose last session closed since leave theirs.
-    fn retire_segments(&mut self, deployment: &str, epochs: &[u64]) {
-        let retained = self.retained_segments(deployment);
-        self.sessions.retire_segments(deployment, epochs, retained);
+    /// Withdraws from `deployment`'s buffer pool every table entry that nothing live holds, as
+    /// the ledger records who holds what ([`Self::segment_holders`],
+    /// [`sessions::Sessions::reclaim`]), so a later session of the layout finds only the entries
+    /// a live epoch granted or holds storage for.
+    fn reclaim_segments(&mut self, deployment: &str) {
+        let holders = self.segment_holders(deployment);
+        self.sessions.reclaim(deployment, holders);
     }
 
     /// Gives the connector every part of a host region it does not map yet.

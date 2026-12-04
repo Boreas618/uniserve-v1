@@ -137,6 +137,40 @@ pub(super) struct Deployment {
     /// once the pool states it retired, or forgotten once a session names it again
     /// ([`Pools::retire_region`]).
     retiring: BTreeSet<String>,
+    /// The epoch whose head granted each entry of the pool's tables, by the region it was granted
+    /// through and the entry's segment. A segment's name is the epoch that numbered it, which
+    /// need not be the epoch that granted it: an epoch grants again, under its predecessor's
+    /// names, the segments the predecessor gave back. An entry with no granter here was granted
+    /// by no live epoch.
+    granted: BTreeMap<(String, Segment), u64>,
+}
+
+/// The granter of each entry of a pool's tables, by the region it was granted through and the
+/// entry's segment, as an exec hands it over ([`Deployment::granters`]).
+pub(in crate::server) type Granters = Vec<((String, Segment), u64)>;
+
+/// One segment a session's head grants its pool's memory space ([`Deployment::grant`]).
+#[derive(Clone, Copy, Debug)]
+pub(in crate::server) struct Grant {
+    /// The epoch of the granting head.
+    pub(in crate::server) epoch: u64,
+    /// The segment, named by the epoch that numbered it.
+    pub(in crate::server) segment: Segment,
+    /// Its first unit in the region's numbering.
+    pub(in crate::server) first: u32,
+    /// Its units.
+    pub(in crate::server) units: u32,
+}
+
+/// Who holds the memory of a deployment's pool tables, as the server's ledger records it
+/// (`Server::segment_holders`): what decides whether a table entry is held by anything live.
+#[derive(Clone, Debug, Default)]
+pub(in crate::server) struct SegmentHolders {
+    /// The live epochs: those the deployment's claim names, and those with a session of the
+    /// pool open or waiting for its engine's processes.
+    pub(in crate::server) live: BTreeSet<u64>,
+    /// The epochs that hold storage for each KV cache segment the server still holds.
+    pub(in crate::server) holders: BTreeMap<Segment, BTreeSet<u64>>,
 }
 
 /// How often a pool's thread reports what its pool's inputs cost, while it takes any.
@@ -366,6 +400,7 @@ impl Deployment {
             refused: 0,
             ledger: Ledger::new(),
             retiring: BTreeSet::new(),
+            granted: BTreeMap::new(),
         }
     }
 
@@ -987,23 +1022,56 @@ impl Deployment {
         self.pool.next_deadline()
     }
 
-    /// See [`BufferPool::grant_segment`], for the region `region` of this deployment's pool.
+    /// Grants `grant` to the memory space of the region `region` ([`BufferPool::grant_segment`])
+    /// and records its epoch as the entry's granter.
+    ///
+    /// Entries in the way of the grant, of the same segment or over any of its units, that
+    /// nothing live holds leave the space first ([`Self::orphaned`]): an engine that ended without
+    /// withdrawing what it granted leaves such entries, and a grant over them is the first to
+    /// meet them. The granting epoch's own storage does not hold them: its ranks created the
+    /// segment's storage before the grant, under the segment's name. An entry a live epoch
+    /// granted or holds storage for stays, and the pool refuses the grant naming it.
     pub(super) fn grant(
         &mut self,
         deployment: &str,
         region: &str,
-        segment: Segment,
-        first: u32,
-        units: u32,
+        grant: Grant,
+        holders: &SegmentHolders,
     ) -> Result<(), String> {
+        let Grant {
+            epoch,
+            segment,
+            first,
+            units,
+        } = grant;
         let number = self
             .pool
             .region_number(region)
             .ok_or_else(|| format!("no session of {deployment} stated a region {region}"))?;
+
+        let end = first.saturating_add(units);
+        let in_way: Vec<Segment> = self
+            .pool
+            .segments_of(number)
+            .iter()
+            .rev()
+            .filter(|&&(other, from, count)| {
+                other == segment || (from < end && first < from.saturating_add(count))
+            })
+            .map(|&(other, _, _)| other)
+            .filter(|&other| self.orphaned(region, other, holders, Some(epoch)))
+            .collect();
+        for other in in_way {
+            self.reclaim_entry(deployment, region, other);
+        }
+
         let granted = self.pool.grant_segment(number, segment, first, units);
         // The trace states the pool's response, which a replay holds its own to.
         let input = || Input::Grant(region.to_owned(), segment, first, units, granted.clone());
         self.watch.acted(deployment, input);
+        if granted.is_ok() {
+            self.granted.insert((region.to_owned(), segment), epoch);
+        }
         granted
     }
 
@@ -1021,19 +1089,67 @@ impl Deployment {
         let withdrawn = self.pool.withdraw_segment(number, segment);
         let input = || Input::Withdraw(region.to_owned(), segment, withdrawn.clone());
         self.watch.acted(deployment, input);
+        if withdrawn.is_ok() {
+            self.granted.remove(&(region.to_owned(), segment));
+        }
         withdrawn
     }
 
-    /// Withdraws from every memory space of this deployment's pool the segments of the retired
-    /// `epochs` whose storage the server retains no more (`retained` lists the segments of the
-    /// deployment's storages it still holds), each table's last first, as [`Self::withdraw`]
-    /// does.
-    pub(super) fn forget_retired(
-        &mut self,
-        deployment: &str,
-        epochs: &[u64],
-        retained: &BTreeSet<Segment>,
-    ) {
+    /// Whether nothing live holds the entry `segment` of the region `region`'s table: no live
+    /// epoch of `holders` granted it, and no live epoch other than `except` holds storage for its
+    /// segment. Such an entry states memory that nothing backs, or that only an epoch about to
+    /// grant it again backs, and its units must not reach a block.
+    fn orphaned(
+        &self,
+        region: &str,
+        segment: Segment,
+        holders: &SegmentHolders,
+        except: Option<u64>,
+    ) -> bool {
+        let granter = self.granted.get(&(region.to_owned(), segment));
+        let granted_live = granter.is_some_and(|epoch| holders.live.contains(epoch));
+        let held_live = holders.holders.get(&segment).is_some_and(|epochs| {
+            epochs
+                .iter()
+                .any(|epoch| holders.live.contains(epoch) && Some(*epoch) != except)
+        });
+        !granted_live && !held_live
+    }
+
+    /// Withdraws the entry `segment` of the region `region`'s table that nothing live holds
+    /// ([`Self::orphaned`]), and logs the outcome; a withdrawal the pool refuses (a session's
+    /// region still holds a unit of it) leaves the entry.
+    fn reclaim_entry(&mut self, deployment: &str, region: &str, segment: Segment) {
+        let granter = self.granted.get(&(region.to_owned(), segment)).copied();
+        match self.withdraw(deployment, region, segment) {
+            Ok(()) => tracing::info!(
+                deployment,
+                region,
+                epoch = segment.epoch,
+                ordinal = segment.ordinal,
+                ?granter,
+                "a table entry that nothing live holds left its memory space"
+            ),
+            Err(refusal) => tracing::warn!(
+                deployment,
+                region,
+                epoch = segment.epoch,
+                ordinal = segment.ordinal,
+                ?granter,
+                %refusal,
+                "a table entry that nothing live holds stays in its memory space"
+            ),
+        }
+    }
+
+    /// Withdraws from every memory space of this deployment's pool the entries that nothing live
+    /// holds ([`Self::orphaned`]), each table's last first. An engine withdraws its segments
+    /// before its ranks release them; one that ended without withdrawing them (its drain's
+    /// shrink stopped short, its update was abandoned mid-prepare, or it was lost) leaves them
+    /// in the table, where a later session of the layout would map memory nothing backs and be
+    /// refused its own grants over their units. An entry a live epoch granted or holds storage
+    /// for stays: a successor that maps a retired epoch's segment retains it.
+    pub(super) fn reclaim(&mut self, deployment: &str, holders: &SegmentHolders) {
         // The pool numbers its regions from 0 without gaps; a number it gives no region names
         // none. Each region's table is read after the withdrawals of the regions before it, so a
         // space two regions share is withdrawn from once.
@@ -1048,29 +1164,25 @@ impl Deployment {
                 .iter()
                 .rev()
                 .map(|&(segment, _, _)| segment)
-                .filter(|segment| epochs.contains(&segment.epoch) && !retained.contains(segment))
+                .filter(|&segment| self.orphaned(&region, segment, holders, None))
                 .collect();
-
             for segment in stale {
-                match self.withdraw(deployment, &region, segment) {
-                    Ok(()) => tracing::info!(
-                        deployment,
-                        region,
-                        epoch = segment.epoch,
-                        ordinal = segment.ordinal,
-                        "a retired epoch's segment that no storage backs left its memory space"
-                    ),
-                    Err(refusal) => tracing::warn!(
-                        deployment,
-                        region,
-                        epoch = segment.epoch,
-                        ordinal = segment.ordinal,
-                        %refusal,
-                        "a retired epoch's segment that no storage backs stays in its memory space"
-                    ),
-                }
+                self.reclaim_entry(deployment, &region, segment);
             }
         }
+    }
+
+    /// The granter of each entry of the pool's tables, as an exec hands it over.
+    pub(super) fn granters(&self) -> Granters {
+        self.granted
+            .iter()
+            .map(|(entry, epoch)| (entry.clone(), *epoch))
+            .collect()
+    }
+
+    /// Takes the granters a predecessor image handed over ([`Self::granters`]).
+    pub(super) fn resume_granters(&mut self, granters: Granters) {
+        self.granted = granters.into_iter().collect();
     }
 
     /// Opens an engine's session with this deployment's pool ([`BufferPool::admit`]) and creates a
