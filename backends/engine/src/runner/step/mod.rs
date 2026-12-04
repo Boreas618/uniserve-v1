@@ -178,6 +178,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crate::batch::{Batch, BatchOutput, Shape as BatchShape, TimingCounters};
+use hlse::progress::{KeptEntries, KeptEntriesArgs};
 use hlse::sampling::parameters::{PARAMETER_COLUMNS, TEMPERATURE};
 use nn::TokenBatch;
 use platform::Stream;
@@ -738,7 +739,7 @@ impl StepRunner {
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
-        let drafts = Self::keeps_drafts(&model, &graphs, stream.as_ref(), &cache)?;
+        let drafts = Self::keeps_drafts(&model, stream.is_some(), &cache)?;
         let runner = Self {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
@@ -982,7 +983,7 @@ impl StepRunner {
         let state = self.shape_state(&config, device)?;
 
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
-        let drafts = Self::keeps_drafts(model, &self.graphs, stream, &self.cache)?;
+        let drafts = Self::keeps_drafts(model, stream.is_some(), &self.cache)?;
         Ok(Form {
             model: Arc::clone(model),
             config,
@@ -1030,26 +1031,27 @@ impl StepRunner {
     }
 
     /// Whether the writer of each of `cache`'s appended contexts keeps a verification's drafts in
-    /// the step's entries under `model`'s kernels, asked once of the kernels
-    /// ([`ops::progress::KeptEntries`]) with the field's element type, page and extents and the
-    /// model's activation type: the same selection the write makes. A context with no field
-    /// stored in E4M3 keeps none. A writer that keeps none (the unit-scale E4M3 write) writes
-    /// every draft as final, so a strided step over its context allocates no entries and the
-    /// commit moves its fields' standing entries as stored.
+    /// the step's entries under `model`'s kernels, asked once of the package that registers the
+    /// writer ([`hlse::progress::KeptEntries`]) with the field's element type, page and
+    /// extents and the model's activation type: the same selection the write makes. A context
+    /// with no field stored in E4M3 keeps none. A writer that keeps none (the unit-scale E4M3
+    /// write) writes every draft as final, so a strided step over its context allocates no
+    /// entries and the commit moves its fields' standing entries as stored.
     ///
-    /// The question runs eagerly on `stream`, behind the work issued on it, and is read back
-    /// before this returns; graphs that hold no device (a measurement) take every context with
-    /// a field stored in E4M3 as keeping its drafts, whose entries bound the step's memory.
+    /// The package answers on the host with a value, so the question launches nothing on the
+    /// runner's stream. A runner that holds no device (a measurement) states no device properties
+    /// to select a write by, so it takes every context with a field stored in E4M3 as keeping its
+    /// drafts, whose entries bound the step's memory.
     ///
     /// # Errors
     ///
-    /// What the kernels refuse of the question, or the readback.
+    /// What the package refuses of the question.
     fn keeps_drafts(
         model: &crate::package::PackageModel,
-        graphs: &Graphs,
-        stream: Option<&Stream>,
+        device: bool,
         cache: &[Blocks],
     ) -> Result<Vec<bool>> {
+        let rows = crate::package::package_element(model.dtype()).map_err(Error::Unsupported)?;
         cache
             .iter()
             .map(|context| {
@@ -1058,30 +1060,18 @@ impl StepRunner {
                 let Some(part) = context.layout.parts.iter().find(|part| part.scaled()) else {
                     return Ok(false);
                 };
-                let Some(stream) = stream else {
+                if !device {
                     return Ok(true);
+                }
+
+                let arguments = KeptEntriesArgs {
+                    cache: crate::package::package_element(part.dtype)
+                        .map_err(Error::Unsupported)?,
+                    rows,
+                    page: part.entries(context.positions),
+                    extents: part.dims.clone(),
                 };
-
-                // One page of the field and one row of the activations: the kernels select the
-                // write from their element types and extents, not their contents.
-                let pages_shape = [&[1, part.entries(context.positions)][..], &part.dims].concat();
-                let rows_shape = [&[1][..], &part.dims].concat();
-                let kept = graphs.run_eager(0, || {
-                    let _packages = ops::packages::enter(model.packages());
-                    let pages = ops::empty(pages_shape, part.dtype)?;
-                    let rows = ops::empty(rows_shape, model.dtype())?;
-                    let kept = ops::empty(1, DType::U8)?;
-                    ops::call::<ops::progress::KeptEntries>(ops::progress::KeptEntriesArgs {
-                        pages: ops::operand(&pages)?,
-                        rows: ops::operand(&rows)?,
-                        kept: ops::operand(&kept)?,
-                    })?;
-                    Ok(kept)
-                })?;
-
-                let mut answer = [0_u8];
-                platform::copy_to_host(&mut answer, &crate::runner::span(&kept, 1)?, stream)?;
-                Ok(answer[0] != 0)
+                Ok(model.answer::<KeptEntries>(&arguments)?)
             })
             .collect()
     }
@@ -1446,7 +1436,7 @@ impl StepRunner {
             (model.builtins(), model.module().as_ref()),
             self.buckets.iter(),
         )?;
-        let drafts = Self::keeps_drafts(model, &self.graphs, self.stream.as_ref(), &self.cache)?;
+        let drafts = Self::keeps_drafts(model, self.stream.is_some(), &self.cache)?;
         let shape = Form {
             model: Arc::clone(model),
             config: self.config.clone(),

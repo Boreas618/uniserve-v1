@@ -17,7 +17,9 @@
 //! model's calls (a host object copying between tensors while the model computes) runs in this
 //! instance while the model's is busy, so no instance is entered twice. The operands of a call
 //! are lent to the kernel as tensors over the caller's memory for the call alone, and the kernel
-//! writes the tensors it is lent in place: it makes none.
+//! writes the tensors it is lent in place: it makes none. A query the base asks about the kernels
+//! (`hlse::kernel::Query`, [`Kernels::answer`]) is answered in the same instance on the host,
+//! with a value: it lends no tensor and launches nothing.
 //!
 //! A diagnostic forward of the resident shadow sandbox (`process::shadow`) compares a call of a
 //! function the update changed as the model's instance compares its own calls
@@ -28,6 +30,7 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
+use hlse::kernel::Query;
 use registry::{Access, Argument, Budget, Module, Registry};
 use service::lock;
 
@@ -41,6 +44,11 @@ thread_local! {
     /// compared call) computes there.
     static CALLING: RefCell<Vec<*const Loaded>> = const { RefCell::new(Vec::new()) };
 }
+
+/// The interface of a package's answers to the base's queries (`hlse::kernel::Answer`), and
+/// its one method.
+const ANSWER: &str = "Answer";
+const ANSWER_METHOD: u32 = 0;
 
 /// The kernels of a generation's modules, in the instance the base's calls resolve in
 /// ([`ops::Packages`]).
@@ -56,7 +64,7 @@ impl Kernels {
         let (objects, host) = super::host::tensor_objects(TensorHost::new(Files::default()));
         let registry =
             Registry::with_builtins(builtins, module, objects, Budget::MODEL).map_err(refused)?;
-        // The instance opens no model: its one use is the kernels it registers.
+        // The instance opens no model: its one use is the kernels and answers it registers.
         Ok(Self(Arc::new(Loaded::new(registry, host, 0))))
     }
 
@@ -66,6 +74,36 @@ impl Kernels {
         let replaced = Some(Arc::clone(&serving.0) as Arc<dyn Replaced>);
         let loaded = lock(&self.0.0);
         lock(&loaded.host).replace(replaced.as_ref());
+    }
+
+    /// The answer to the query `Q` of the modules' answer registered at the most specific path
+    /// covering `Q::NAME` (`hlse::kernel::Answer`): a value the package decides on the host,
+    /// so asking launches nothing and lends no tensor.
+    ///
+    /// # Errors
+    ///
+    /// No module registers an answer at `Q::NAME` or above it, or the answer's refusal.
+    pub(crate) fn answer<Q: Query>(&self, arguments: &Q::Args) -> Result<Q::Answer, String> {
+        let mut loaded = lock(&self.0.0);
+        if loaded.registry.covering(ANSWER, Q::NAME).is_none() {
+            return Err(format!(
+                "no package registers an answer at `{}` or any path above it",
+                Q::NAME
+            ));
+        }
+        let answered = loaded
+            .registry
+            .call::<_, Q::Answer>(ANSWER, Q::NAME, ANSWER_METHOD, arguments)
+            .map_err(|error| error.to_string());
+
+        // A deployment module that trapped is instantiated again, so the next call finds it whole.
+        if loaded.registry.deployment_ended().is_some() {
+            loaded
+                .registry
+                .reinstantiate_deployment()
+                .map_err(|error| error.to_string())?;
+        }
+        answered
     }
 }
 

@@ -4,6 +4,15 @@
 //! kernel is an implementation of [`Kernel<O>`] registered under `O::NAME[/key]`. Calling
 //! [`call`] resolves the longest matching registration through the base and launches it. Any
 //! crate declares operators (such as `layers`), and any package registers kernels for them.
+//!
+//! A query is what the base asks a package's kernels on the host, before it computes with them:
+//! a type implementing [`Query`] (a name, typed arguments and a typed answer), answered by an
+//! [`Answer<Q>`] registered under `Q::NAME[/path]` beside the kernels it speaks for. An answer
+//! is a value computed from its arguments, the device's properties and what the package
+//! registered, so asking one launches nothing and lends no tensor.
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::abi::Argument;
 use crate::interface::{Access, Interface, output, unknown};
@@ -515,4 +524,51 @@ pub fn call<O: Op>(arguments: O::Args<'_>) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A question the base asks on the host about the kernels a package registered, such as whether
+/// a cache writer keeps a verification's drafts ([`crate::progress::KeptEntries`]). The base
+/// asks it at `Self::NAME`, where the answer registered at the longest covering path
+/// ([`crate::register::answer`]) replies with a value.
+pub trait Query: 'static {
+    /// The query's name, the first segment of its answers' keys.
+    const NAME: &'static str;
+
+    /// What the base asks with: plain values, no tensor.
+    type Args: Serialize + DeserializeOwned;
+
+    /// What an answer replies.
+    type Answer: Serialize + DeserializeOwned;
+}
+
+/// A package's answer to the query `Q`.
+///
+/// The base asks before it computes with the package's kernels (while it builds a runner, before
+/// a generation has loaded any kernel module), so an answer is decided on the host: from its
+/// arguments, the device's properties ([`crate::compute::properties`]) and what the package
+/// registered, launching no kernel and calling no operator.
+pub trait Answer<Q: Query>: 'static {
+    /// The answer to `arguments`.
+    ///
+    /// # Errors
+    ///
+    /// Arguments the package answers nothing for.
+    fn answer(&self, arguments: Q::Args) -> Result<Q::Answer>;
+}
+
+impl<Q: Query> Interface for dyn Answer<Q> {
+    const NAME: &'static str = "Answer";
+    const METHODS: &'static [&'static str] = &["answer"];
+    const ACCESS: &'static [Access] = &[Access::Read];
+
+    fn dispatch(answer: &mut Self, method: u32, input: &[u8]) -> Result<Vec<u8>> {
+        match method {
+            0 => {
+                let arguments: Q::Args = abi::decode(input)?;
+
+                output(&answer.answer(arguments)?)
+            }
+            _ => Err(unknown(Self::NAME, method)),
+        }
+    }
 }

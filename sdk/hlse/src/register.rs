@@ -11,7 +11,7 @@ use crate::context::Context;
 use crate::controller::Controller;
 use crate::handler::Handler;
 use crate::interface::{self, Interface, output, unknown};
-use crate::kernel::{Kernel, Op};
+use crate::kernel::{Answer, Kernel, Op, Query};
 use crate::kv::KvPolicy;
 use crate::mesh::DeviceMesh;
 use crate::model::{Batch, Block, Contexts, Forward, Model, Outputs, Workspace};
@@ -330,6 +330,18 @@ pub fn kernel<O: Op>(path: &str, kernel: impl Kernel<O>) {
     interface::register::<dyn Kernel<O>>(&key, Box::new(kernel));
 }
 
+/// Registers `answer` to the query `Q` at `path` below `Q::NAME`, as [`kernel`] registers a
+/// kernel: the package that registers an operator's kernels answers what the base asks about
+/// them on the host ([`Query`]). A lookup prefers the answer at the longest matching path.
+pub fn answer<Q: Query>(path: &str, answer: impl Answer<Q>) {
+    let key = match path {
+        "" => Q::NAME.to_owned(),
+        path => format!("{}/{path}", Q::NAME),
+    };
+
+    interface::register::<dyn Answer<Q>>(&key, Box::new(answer));
+}
+
 /// Registers the deployment's schedule, at `"schedule"`.
 pub fn schedule(schedule: impl Schedule + 'static) {
     schedule_at("schedule", schedule);
@@ -404,10 +416,10 @@ pub fn allocator(allocator: impl Allocator + 'static) {
 ///
 /// A module's device slice is the module built with `--cfg hlse_slice="device"`: the program
 /// slice of the module whose criterion is its device-side registrations (`Model`, `Kernel`,
-/// `Runner`, `Tier`, and every interface a package declares itself). There the implementation is
-/// constructed as in the module, and so are its effects, but kept without being registered or
-/// dropped, as the module keeps a registration for its instance's lifetime: no code of it is
-/// reachable, and the linker leaves it out. Two modules whose device slices are equal compute
+/// `Answer`, `Runner`, `Tier`, and every interface a package declares itself). There the
+/// implementation is constructed as in the module, and so are its effects, but kept without being
+/// registered or dropped, as the module keeps a registration for its instance's lifetime: no code
+/// of it is reachable, and the linker leaves it out. Two modules whose device slices are equal compute
 /// alike on the devices, which is how the base tells an edit of host code alone
 /// (`proto::reload::Effect::Program`) from one a generation takes.
 #[cfg(hlse_slice = "device")]
