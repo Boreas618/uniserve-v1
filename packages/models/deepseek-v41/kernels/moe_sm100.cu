@@ -3301,18 +3301,21 @@ extern "C" int32_t evoserve_launch(evoserve_expert_up_call* call, void* raw_stre
           128u)) {
     return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for w128");
   }
-  CUtensorMap w64_tmap = w128_tmap;
-  if (((call->inter >> 6) & 1) != 0) {
-    if (!encode_tmap_u4_2d(
-            &w64_tmap,
-            call->w_ptr,
-            static_cast<uint64_t>(call->depth),
-            total_w_rows,
-            w_stride,
-            128u,
-            64u)) {
-      return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for w64");
-    }
+  // The 64-row box map. Every kernel that reads it expects 64 rows (4096 bytes) per load. The
+  // 64-column tail tile (`inter / 64` odd) reads it, and so does every full tile of the packed
+  // gather kernel (`expert_up_kernel` with packed scales), which loads each 128-row operand tile
+  // as two 64-row boxes. So it is encoded for every width. A 128-row box in its place delivers
+  // twice the bytes the stage's `expect_tx` counts, and the full barrier never completes.
+  CUtensorMap w64_tmap{};
+  if (!encode_tmap_u4_2d(
+          &w64_tmap,
+          call->w_ptr,
+          static_cast<uint64_t>(call->depth),
+          total_w_rows,
+          w_stride,
+          128u,
+          64u)) {
+    return fail_up(call, "expert_up_native: cuTensorMapEncodeTiled failed for w64");
   }
 
   // The UE8M0 up/gate scales, in the layout this module is built for
