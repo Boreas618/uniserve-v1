@@ -356,9 +356,9 @@ fn capture(
 
     // A warm-up rehearses every bucket in its turn and captures once every worker rehearsed.
     if let Some(turn) = work.turn.take()
-        && let Err((key, error)) =
-            rehearse_warm_up(device, instances, &work, (used, rehearsed), turn)
+        && let Err(failure) = rehearse_warm_up(device, instances, &work, (used, rehearsed), turn)
     {
+        let RehearsalFailure { key, error } = *failure;
         if let Some(key) = key {
             let _ = queue.submit(Job::Captured {
                 generation,
@@ -642,6 +642,16 @@ fn capture(
     }
 }
 
+/// A warm-up rehearsal's failure: the bucket it is reported for, if the work has one, and its
+/// error.
+///
+/// It is boxed where it is returned: the cold failure path carries it, and the success path
+/// returns no more than a pointer.
+struct RehearsalFailure {
+    key: Option<Key>,
+    error: Error,
+}
+
 /// Rehearses every bucket of the warm-up `work` on this device in `turn`, after every earlier
 /// turn of the process's workers ended, records the kernels and buckets it rehearsed, ends the
 /// turn, and waits until every turn ended, so that the thread captures only once no worker of the
@@ -657,13 +667,13 @@ fn rehearse_warm_up(
     work: &Work,
     (used, rehearsed): (&mut FirstUses, &mut BTreeSet<Key>),
     mut turn: Turn,
-) -> std::result::Result<(), (Option<Key>, Error)> {
+) -> std::result::Result<(), Box<RehearsalFailure>> {
     let first_key = work.buckets.first().map(|(key, _, _)| key.clone());
     if !turn.begin() {
-        return Err((
-            first_key,
-            Error::State("another worker of the process failed its warm-up rehearsals"),
-        ));
+        return Err(Box::new(RehearsalFailure {
+            key: first_key,
+            error: Error::State("another worker of the process failed its warm-up rehearsals"),
+        }));
     }
 
     let began = Instant::now();
@@ -681,7 +691,10 @@ fn rehearse_warm_up(
                 work.kernels.number(),
                 instances.len()
             ));
-            return Err((Some(key), error));
+            return Err(Box::new(RehearsalFailure {
+                key: Some(key),
+                error,
+            }));
         };
         let rehearsed_bucket = capture
             .graphs()
@@ -701,7 +714,10 @@ fn rehearse_warm_up(
             }
             Err(error) => {
                 turn.end(false);
-                return Err((Some(key), error));
+                return Err(Box::new(RehearsalFailure {
+                    key: Some(key),
+                    error,
+                }));
             }
         }
     }
@@ -714,10 +730,10 @@ fn rehearse_warm_up(
     );
 
     if !turn.finished() {
-        return Err((
-            first_key,
-            Error::State("another worker of the process failed its warm-up rehearsals"),
-        ));
+        return Err(Box::new(RehearsalFailure {
+            key: first_key,
+            error: Error::State("another worker of the process failed its warm-up rehearsals"),
+        }));
     }
     Ok(())
 }
