@@ -4,7 +4,7 @@
 
 The crates the packages of the installed sysroot (`<prefix>/share/hlse/packages`) build into a deployment's WebAssembly module. The sysroot holds these packages' sources and the lockfile; a deployment's build fetches the crates.io crates below on the host that builds it.
 
-166 crates for `wasm32-unknown-unknown`: 130 linked, 36 used only by the build.
+167 crates for `wasm32-unknown-unknown`: 131 linked, 36 used only by the build.
 
 | Crate | Version | License | Source | Use | Native library |
 |---|---|---|---|---|---|
@@ -157,6 +157,7 @@ The crates the packages of the installed sysroot (`<prefix>/share/hlse/packages`
 | typenum | 1.20.1 | MIT OR Apache-2.0 | crates.io | linked |  |
 | unicode-general-category | 1.1.0 | Apache-2.0 | crates.io | linked |  |
 | unicode-ident | 1.0.24 | (MIT OR Apache-2.0) AND Unicode-3.0 | crates.io | linked |  |
+| unicode-normalization-alignments | 0.1.12 | MIT/Apache-2.0 | crates.io | linked |  |
 | uuid-simd | 0.8.0 | MIT | crates.io | linked |  |
 | version_check | 0.9.5 | MIT/Apache-2.0 | crates.io | build |  |
 | verus_builtin | 0.0.0-2026-11-22-0344 | MIT | crates.io | linked |  |

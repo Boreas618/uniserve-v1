@@ -21,14 +21,10 @@ use hlse::register;
 /// The architecture the checkpoint's `config.json` names.
 pub const ARCHITECTURE: &str = "DeepseekV41ForCausalLM";
 
-/// Registers the model, its operators' kernels and chat processor.
+/// Registers the model, its operators' kernels and chat processor for checkpoints of
+/// [`ARCHITECTURE`].
 pub fn register() {
-    register_for(ARCHITECTURE);
-}
-
-/// Registers DeepSeek-V4.1 under `architecture`.
-pub fn register_for(architecture: &str) {
     kernels::register();
-    register::model::<DeepseekV41>(architecture);
-    register::processor::<processor::Encoding>(architecture);
+    register::model::<DeepseekV41>(ARCHITECTURE);
+    register::processor::<processor::Encoding>(ARCHITECTURE);
 }

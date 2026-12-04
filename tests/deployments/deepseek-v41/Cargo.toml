@@ -14,10 +14,10 @@ hlse.workspace = true
 workspace = true
 
 # Portable deployment fixture for DeepSeek-V4.1-Flash (four GPUs on one host, tensor-parallel).
-# Callers supply the local checkpoint (`model_dir` or `model`) and any host-local
-# `storage_config.transfer_calibration` for their environment; see
-# `backends/engine/src/package/profile.rs` (`HLSE_DEEPSEEK_V41_CHECKPOINT` /
-# `DSV41_DRAFTER_CHECKPOINT`). The context is the reach of the indexer's first level.
+# Callers supply the local copy of deepseek-ai/DeepSeek-V4.1-Flash-1017 as published
+# (`model_dir` or `model`) and any host-local `storage_config.transfer_calibration` for their
+# environment; see `backends/engine/src/package/profile.rs` (`HLSE_DEEPSEEK_V41_CHECKPOINT`). The
+# context is the reach of the indexer's first level.
 [package.metadata.hlse]
 served_model_name = "DeepSeek-V4.1-Flash"
 tensor_parallel_size = 4

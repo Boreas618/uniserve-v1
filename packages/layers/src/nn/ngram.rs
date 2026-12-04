@@ -1,15 +1,12 @@
-//! Shared n-gram token history, chunked table loading, E4M3 decoding, and PLE n-gram layers.
+//! Shared n-gram token history, E4M3 decoding, and PLE n-gram layers.
 //!
 //! The pieces of hash-based n-gram memories (Engram's, PLE's):
 //! - [`token_history`] reads each row's preceding token ids the base lends the step;
-//! - [`chunked_rows`] loads row slices from huge tables stored across `<name>.<k>` row chunks;
 //! - [`e4m3_to_f32`] / [`e4m3_lut`] decode E4M3 table bytes into exact BF16/FP32 values;
 //! - [`NgramEmbedding`] and [`PleLayer`] implement hash-based E4M3 n-gram lookup, per-stream
 //!   signed-sqrt agreement gating, and dilated causal convolution over `layers` operators.
 
-use std::ops::Range;
-
-use hlse::checkpoint::{Selection, Weights};
+use hlse::checkpoint::Weights;
 use hlse::compute::{self, Arg, Grid, Source, Value};
 use hlse::context::Context;
 use hlse::kernel::call;
@@ -27,9 +24,6 @@ const PLE_CUDA: Source = Source::Cuda {
     ],
     module: "ple_build",
 };
-
-/// One run of rows of a stored tensor, as a [`Selection`] of one axis lists it.
-type RowRun<'a> = [(usize, &'a [Range<usize>]); 1];
 
 /// The step's `[tokens, width]` U32 token ids before each row, the oldest first, positions
 /// before a sequence's start holding `fill`: the history the base keeps for the model's
@@ -71,39 +65,6 @@ pub fn ngram_context(
         )?;
     }
     Ok(out)
-}
-
-/// Loads rows `held` of a `[rows, width]` table stored either whole at `weights` (when
-/// `rows <= chunk_rows`) or as row chunks `<name>.<k>` of `chunk_rows` rows.
-pub fn chunked_rows(
-    weights: &Weights<'_>,
-    rows: usize,
-    width: usize,
-    held: &Range<usize>,
-    chunk_rows: usize,
-) -> Result<Tensor> {
-    if rows <= chunk_rows {
-        return weights.select(&[held.len(), width], &[(0, std::slice::from_ref(held))]);
-    }
-
-    let runs: Vec<(usize, Range<usize>)> = (held.start / chunk_rows..held.end.div_ceil(chunk_rows))
-        .map(|chunk| {
-            let start = chunk * chunk_rows;
-            let run = held.start.max(start) - start..held.end.min(start + chunk_rows) - start;
-            (chunk, run)
-        })
-        .collect();
-    let selections: Vec<RowRun<'_>> = runs
-        .iter()
-        .map(|(_, run)| [(0, std::slice::from_ref(run))])
-        .collect();
-    let parts: Vec<(Weights<'_>, Selection<'_>)> = runs
-        .iter()
-        .zip(&selections)
-        .map(|((chunk, _), selection)| (weights.at(chunk), selection.as_slice()))
-        .collect();
-
-    Weights::concat(&[held.len(), width], &parts)
 }
 
 /// The value of an E4M3 byte (one sign bit, four exponent bits of bias 7, three mantissa bits;

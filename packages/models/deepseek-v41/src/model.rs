@@ -265,7 +265,7 @@ impl Model for DeepseekV41 {
     type Contexts = DeepseekV41State;
 
     fn open(checkpoint: &Checkpoint, mesh: &DeviceMesh) -> Result<Self> {
-        let config: Config = checkpoint.config()?;
+        let config = Config::read(checkpoint)?;
         let weights = checkpoint.weights(DType::Bf16);
         if config.compress_ratios.len() < config.num_hidden_layers {
             return Err(Error::new(format!(
@@ -277,7 +277,7 @@ impl Model for DeepseekV41 {
 
         let hashing = match config.engram_layer_ids.is_empty() {
             true => None,
-            false => Some(Hashing::new(&config, &weights)?),
+            false => Some(Hashing::new(&config, checkpoint)?),
         };
         let layout = Layout::new(&config)?;
         let rope = Rope::new(&config)?;

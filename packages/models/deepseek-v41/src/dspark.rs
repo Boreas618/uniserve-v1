@@ -82,7 +82,7 @@ impl DraftAttention {
         let total_groups = config.o_groups;
         let o_lora_rank = config.o_lora_rank;
         let fp8 = weights.with_dtype(DType::Fp8);
-        let u8_weights = weights.with_dtype(DType::U8);
+        let scales = weights.with_dtype(DType::E8m0);
 
         let whole: Selection<'_> = &[];
         let wq_kv_weight = Weights::concat(
@@ -95,8 +95,8 @@ impl DraftAttention {
         let wq_kv_scale = Weights::concat(
             &[(q_lora_rank + dim) / 32, hidden / 32],
             &[
-                (u8_weights.at("wq_a").at("scale"), whole),
-                (u8_weights.at("wkv").at("scale"), whole),
+                (scales.at("wq_a").at("scale"), whole),
+                (scales.at("wkv").at("scale"), whole),
             ],
         )?;
 
@@ -173,13 +173,13 @@ impl DraftAttention {
         let mut qr_scales = if swizzle_qr_scales {
             Tensor::temporary(
                 &[tokens.next_multiple_of(128) * (self.q_lora_rank / 32).next_multiple_of(4)],
-                DType::U8,
+                DType::E8m0,
             )
         } else {
-            Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8)
+            Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::E8m0)
         };
         let mut block_k_codes = Tensor::temporary(&[tokens, dim], DType::Fp8);
-        let mut block_k_scales = Tensor::temporary(&[tokens, dim / 32], DType::U8);
+        let mut block_k_scales = Tensor::temporary(&[tokens, dim / 32], DType::E8m0);
         call::<SplitQKvNorm>(SplitQKvNormArgs {
             q_kv: &q_kv,
             q_norm: &self.q_norm,
@@ -201,7 +201,7 @@ impl DraftAttention {
         drop((qr_codes, qr_scales));
 
         let mut att_codes = Tensor::temporary(&[tokens, heads * dim], DType::Fp8);
-        let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::U8);
+        let mut att_scales = Tensor::temporary(&[tokens, heads * dim / 32], DType::E8m0);
         if heads.is_multiple_of(16) && dim == 512 && DRAFT_TOKENS <= 64 {
             // `dspark_attend_inv_quant_sm100` fuses forward partial Q-RoPE into its Q load,
             // eliminating standalone `RopeHeads` launches across all 3 DSpark stages.
@@ -686,10 +686,10 @@ impl Dspark {
         let scales = if tokens > 16 {
             Tensor::temporary(
                 &[tokens.next_multiple_of(128) * (3 * hidden / 32).next_multiple_of(4)],
-                DType::U8,
+                DType::E8m0,
             )
         } else {
-            Tensor::temporary(&[tokens, 3 * hidden / 32], DType::U8)
+            Tensor::temporary(&[tokens, 3 * hidden / 32], DType::E8m0)
         };
         // A handle of its own on the same elements for each capture's part: each part writes a
         // disjoint third, and `main_proj` reads `codes` and `scales` after all parts are waited for.

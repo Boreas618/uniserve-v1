@@ -999,23 +999,15 @@ fn the_ergo_package_profiles_one_rank_and_every_rank_of_its_tensor_split() {
 /// the model's own encoding in BF16 containers: a deployment that states an FP8 cache
 /// (`kv_cache_config.dtype`) is refused, naming the option.
 ///
-/// Both epochs open one checkpoint, which must hold the drafter's `mtp.*` tensors for the
-/// three-draft rank to load: the directory `DSV41_DRAFTER_CHECKPOINT` names, or the
-/// deployment's.
+/// Both epochs open the deployment's checkpoint, the published one, whose drafter (`mtp.*`) the
+/// three-draft rank loads.
 #[test]
-#[ignore = "reads a DeepSeek-V4.1 checkpoint that carries its drafter and builds a package for \
-            wasm32"]
+#[ignore = "reads the checkpoint the deployment tests/deployments/deepseek-v41 names and builds a \
+            package for wasm32"]
 fn the_deepseek_v41_package_lays_out_its_draft_cache_whatever_the_drafts() {
     use proto::request::PrefixCacheDtype;
 
-    let checkpoint = || match std::env::var("DSV41_DRAFTER_CHECKPOINT") {
-        Ok(directory) => nn::Checkpoint::shards(
-            &nn::Source::Local(directory.clone().into()),
-            nn::Library::Transformers,
-        )
-        .unwrap_or_else(|error| panic!("{directory}: {error}")),
-        Err(_) => deployment_checkpoint("deepseek-v41"),
-    };
+    let checkpoint = || deployment_checkpoint("deepseek-v41");
     let opened = |drafts: u32| {
         let split = TextSplit {
             drafter: drafts > 0,

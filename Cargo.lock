@@ -1172,6 +1172,7 @@ dependencies = [
  "layers",
  "serde",
  "serde_json",
+ "unicode-normalization-alignments",
 ]
 
 [[package]]
