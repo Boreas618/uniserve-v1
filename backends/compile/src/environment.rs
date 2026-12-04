@@ -160,6 +160,22 @@ impl Environment {
         Ok(environment)
     }
 
+    /// The compile environment of the sysroot `sysroot` brought to its lock ([`Self::sync`])
+    /// with the toolchain it describes ([`Self::describe`]): what [`crate::Jobs`] compiles with.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Toolchain`] for no sysroot, and as [`Self::sync`] and [`Self::describe`].
+    pub fn of(sysroot: Option<&Path>) -> Result<(Self, Toolchain)> {
+        let sysroot = sysroot.ok_or_else(|| Error::Toolchain {
+            kind: None,
+            message: "no sysroot holds a compile environment".to_owned(),
+        })?;
+        let environment = Self::sync(sysroot)?;
+        let toolchain = environment.describe()?;
+        Ok((environment, toolchain))
+    }
+
     /// The environment's own toolchain description, read from its program, which runs as a
     /// toolchain child ([`crate::child`]) like every job of the environment: it imports what the
     /// environment holds, and writes nothing but a scratch directory of its own.

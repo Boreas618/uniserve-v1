@@ -199,9 +199,10 @@ mod tests {
         let device = DeviceId(0);
         let mut launch = testkit::serving::launch();
         launch.engine_config.device.device = proto::config::DeviceKind::Cuda;
-        let compiler = crate::modules::kernels::start(&launch, false)
-            .unwrap()
-            .expect("a start of devices makes a compiler");
+        let compiler =
+            crate::modules::kernels::start(&launch, false, crate::modules::kernels::environment)
+                .unwrap()
+                .expect("a start of devices makes a compiler");
         let sources = crate::modules::sources(&launch.engine_config.builtins, None, None).unwrap();
         let converter = Converter::new(&compiler, &sources, device).unwrap();
         let stream = Stream::new(device).unwrap();
