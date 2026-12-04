@@ -396,6 +396,15 @@ namespace {
   return r * 128 + ((c16 ^ (r & 7)) << 4);
 }
 
+// The converted 16-byte chunk `sub` (a lane-dependent rotation index, 0..3) of `o`, selected
+// without branches: the rotation only spreads a quarter-warp's `STS.128` over distinct banks.
+[[maybe_unused]] __device__ __forceinline__ uint4 pick_sub(const uint4 (&o)[4], int sub) {
+  const bool odd = (sub & 1) != 0;
+  const uint4 lo = odd ? o[1] : o[0];
+  const uint4 hi = odd ? o[3] : o[2];
+  return (sub & 2) ? hi : lo;
+}
+
 // Convert 8 BF16 query values (`uint4`) to 8 FP16 values (`uint4`), optionally applying bit-exact
 // forward partial-RoPE on channels `448..511` (`c8 >= 56`). `s_sin` holds `-sin(theta)`.
 [[maybe_unused]] __device__ __forceinline__ uint4 q_bf16x8_to_fp16x8(
@@ -1430,23 +1439,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
             }
           } else {
             __half2 sh = __half2half2(e8m0_to_h(eb[j]));
+            // Convert the four 16-byte chunks in their own order (static register operands),
+            // then store them in the lane's rotated order.
+            const uint32_t w[8] = {p0[j].x, p0[j].y, p0[j].z, p0[j].w,
+                                   p1[j].x, p1[j].y, p1[j].z, p1[j].w};
+            uint4 o[4];
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+              const uint32_t w0 = w[2 * sub];
+              const uint32_t w1 = w[2 * sub + 1];
+              o[sub] = make_uint4(
+                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 & 0xFFFFu)), sh)),
+                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 >> 16)), sh)),
+                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 & 0xFFFFu)), sh)),
+                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 >> 16)), sh)));
+            }
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
-              int sub = (s + k_rot) & 3;
-              uint32_t w0 = (sub == 0) ? p0[j].x
-                                       : ((sub == 1) ? p0[j].z : ((sub == 2) ? p1[j].x : p1[j].z));
-              uint32_t w1 = (sub == 0) ? p0[j].y
-                                       : ((sub == 1) ? p0[j].w : ((sub == 2) ? p1[j].y : p1[j].w));
-              uint32_t o0 =
-                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 & 0xFFFFu)), sh));
-              uint32_t o1 =
-                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 >> 16)), sh));
-              uint32_t o2 =
-                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 & 0xFFFFu)), sh));
-              uint32_t o3 =
-                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 >> 16)), sh));
+              const int sub = (s + k_rot) & 3;
               *reinterpret_cast<uint4*>(dst_tile + sw128_off(row, k_c16_base + sub)) =
-                  make_uint4(o0, o1, o2, o3);
+                  pick_sub(o, sub);
             }
           }
         }
@@ -1478,24 +1490,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
           __half2 s01 = dequant_e4m3x2_h2(pref_sc[ri]);
           __half2 sh0 = __low2half2(s01);
           __half2 sh1 = __high2half2(s01);
+          // Convert the four chunks in their own order, then store them in the rotated order.
+          const uint32_t w[4] = {pref_pk[ri].x, pref_pk[ri].y, pref_pk[ri].z, pref_pk[ri].w};
+          uint4 o[4];
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const uint32_t ww = w[sub];
+            const __half2 sh = (sub < 2) ? sh0 : sh1;
+            o[sub] = make_uint4(
+                half2_to_u32(__hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>(ww & 255u)), sh)),
+                half2_to_u32(
+                    __hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>((ww >> 8) & 255u)), sh)),
+                half2_to_u32(
+                    __hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>((ww >> 16) & 255u)), sh)),
+                half2_to_u32(__hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>(ww >> 24)), sh)));
+          }
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
-            int sub = (s + k_rot) & 3;
-            uint32_t ww = (sub == 0)
-                              ? pref_pk[ri].x
-                              : ((sub == 1) ? pref_pk[ri].y
-                                            : ((sub == 2) ? pref_pk[ri].z : pref_pk[ri].w));
-            __half2 sh = (sub < 2) ? sh0 : sh1;
-            uint32_t o0 =
-                half2_to_u32(__hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>(ww & 255u)), sh));
-            uint32_t o1 = half2_to_u32(
-                __hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>((ww >> 8) & 255u)), sh));
-            uint32_t o2 = half2_to_u32(
-                __hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>((ww >> 16) & 255u)), sh));
-            uint32_t o3 =
-                half2_to_u32(__hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>(ww >> 24)), sh));
+            const int sub = (s + k_rot) & 3;
             *reinterpret_cast<uint4*>(dst_tile + sw128_off(row, k_c16_base + sub)) =
-                make_uint4(o0, o1, o2, o3);
+                pick_sub(o, sub);
           }
         }
       }
@@ -5885,23 +5899,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) dspark_attend_inv_quant_sm1
           }
         } else {
           __half2 sh = __half2half2(e8m0_to_h(eb[j]));
+          // Convert the four 16-byte chunks in their own order (static register operands), then
+          // store them in the lane's rotated order.
+          const uint32_t w[8] = {p0[j].x, p0[j].y, p0[j].z, p0[j].w,
+                                 p1[j].x, p1[j].y, p1[j].z, p1[j].w};
+          uint4 o[4];
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const uint32_t w0 = w[2 * sub];
+            const uint32_t w1 = w[2 * sub + 1];
+            o[sub] = make_uint4(
+                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 & 0xFFFFu)), sh)),
+                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 >> 16)), sh)),
+                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 & 0xFFFFu)), sh)),
+                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 >> 16)), sh)));
+          }
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
-            int sub = (s + k_rot) & 3;
-            uint32_t w0 = (sub == 0) ? p0[j].x
-                                     : ((sub == 1) ? p0[j].z : ((sub == 2) ? p1[j].x : p1[j].z));
-            uint32_t w1 = (sub == 0) ? p0[j].y
-                                     : ((sub == 1) ? p0[j].w : ((sub == 2) ? p1[j].y : p1[j].w));
-            uint32_t o0 =
-                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 & 0xFFFFu)), sh));
-            uint32_t o1 =
-                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 >> 16)), sh));
-            uint32_t o2 =
-                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 & 0xFFFFu)), sh));
-            uint32_t o3 =
-                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 >> 16)), sh));
+            const int sub = (s + k_rot) & 3;
             *reinterpret_cast<uint4*>(dst_tile + sw128_off(row, k_c16_base + sub)) =
-                make_uint4(o0, o1, o2, o3);
+                pick_sub(o, sub);
           }
         }
       }
