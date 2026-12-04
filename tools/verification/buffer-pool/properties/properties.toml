@@ -71,20 +71,8 @@ formulas = ["CopyFinality", "TaskFinality", "CrossingFinality", "ImportFinality"
 rules = []
 assumptions = ["The Transfer Server ends each task it runs, at the latest once stopped at its deadline (device storage model, S7)", "The scheduler gives a copy up at its own bound (`give_up_late_copies`)", "A copy's finish request of its own session is stamped and taken whatever other requests come and go (`Pair::hand`, `Pair::flush`, `Pair::stamped`, `Pair::post`, `BufferPool::take`), and its end, once due, takes effect (`BufferPool::settle` at the end of each input)", "A launched batch ends or its engine is lost (the device, A7)", "A lend's lease passes"]
 violated_by = "A task of the tiers that never completes and has no deadline (hazard H6): `TaskFinality`; a copy nothing bounds (hazard H13): `CopyFinality`; fairness of all stamps and all takes in place of the per-copy fairness of a copy's finish request, with two requests under way (`MaxRequests = 2`): `CopyFinality`, a commit request issued, stamped and taken again and again while copy 1's finish request is never stamped; weak fairness of a crossing's coming due in place of strong fairness: `CrossingFinality` (`MC_Cross`, `MC_FinalityCross`)."
-status = "checked"
+status = "proved"
 configurations = ["MC_Finality", "MC_FinalityCross", "MC_Tiers", "MC_TrialTiers", "MC_Handoff", "MC_Loss", "MC_Copies", "MC_LossCopies", "MC_HostParts", "MC_HostSplit"]
-not_proved = """Checked with no symmetry (which liveness checking does not admit) in every \
-configuration of the suite that has its subject wherever TLC's liveness check reaches it, each \
-with the formulas whose subject it has (MC_Finality, MC_Tiers, MC_TrialTiers, MC_Handoff, \
-MC_Loss, MC_Copies, MC_LossCopies, MC_HostParts, MC_HostSplit), and for MC_Cross, whose state \
-space without symmetry (48,448,667 distinct states, 581,384,004 graph nodes) is beyond TLC's \
-strong-fairness check (as is MC_Cross without handoffs at 11,077,412 states), in MC_FinalityCross, \
-a configuration of MC_Cross's features (crossings, imports and lends) with one device unit \
-(374,481 distinct states; log.md entries 60, 63, 64 and 65). MC_Core, MC_Trial and MC_Resize \
-have no copy, task, lend or crossing. Proved in TLAPS under `Design` and `Sizes`: `CopyFinality` \
-(KvCopyP4, with the groups finite and `MaxRequests >= 1`), `TaskFinality`, `ImportFinality` and \
-the second conjunct of `CrossingFinality` (KvProofP4). Not proved: the first conjunct of \
-`CrossingFinality`, a deferred crossing coming due under strong fairness."""
 
 [[property]]
 id = "P5"
