@@ -92,7 +92,7 @@ pub use memory::vmm::{
     HandleType, PhysicalAllocation, Protection, SegmentedMapping, ShareableHandle, created_bytes,
 };
 pub use nccl::{Communicator, DataType, SymmetricHeap, SymmetricWindow, UniqueId};
-pub use nvml::{Nvml, NvmlMemory};
+pub use nvml::{Nvml, NvmlMemory, Traffic};
 pub use stream::{
     CaptureStatus, Device, Done, Event, EventFlags, Observed, Pending, Point, Stream, WaitValue,
     Watch,

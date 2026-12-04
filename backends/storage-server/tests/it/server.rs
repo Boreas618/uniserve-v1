@@ -488,10 +488,41 @@ pub(crate) fn stand_in_program() -> Program {
     .unwrap()
 }
 
+/// The calibration of the stand-in Transfer Server ([`stand_in_transfer`]) as a written record,
+/// which a test's server names in its settings (`transfer_calibration`) as a server does: the
+/// next image after an exec reads it instead of recording the host with the stand-in, which
+/// measures nothing. One record for the whole test binary, written once.
+pub(crate) fn stand_in_record() -> PathBuf {
+    static RECORD: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    RECORD
+        .get_or_init(|| {
+            let path =
+                Path::new(env!("CARGO_TARGET_TMPDIR")).join("stand-in-transfer-calibration.json");
+            let record = crate::transfer::calibration(crate::transfer::Paths::HOST);
+
+            // Written beside the record and renamed over it, so that another test binary
+            // reading it meanwhile never reads part of it.
+            let mut partial = path.as_os_str().to_owned();
+            partial.push(format!(".{}", std::process::id()));
+            std::fs::write(&partial, serde_json::to_vec(&record).unwrap()).unwrap();
+            std::fs::rename(&partial, &path).unwrap();
+            path
+        })
+        .clone()
+}
+
 /// A server whose Transfer Server is the stand-in of the tests' helper ([`stand_in_transfer`]),
-/// connected.
+/// its calibration named in the server's settings ([`stand_in_record`]), connected.
 pub(crate) fn with_stand_in() -> Running {
-    let server = Running::with_children(Some(stand_in_transfer()));
+    let settings = ::storage::Settings {
+        server: ::storage::ServerSettings {
+            host_reserve_gib: 0,
+            transfer_calibration: Some(stand_in_record()),
+            ..::storage::ServerSettings::default()
+        },
+        connector: None,
+    };
+    let server = Running::with_settings_and_children(settings, Some(stand_in_transfer()));
     crate::transfer::transfer_pid(&server.socket, None);
     server
 }

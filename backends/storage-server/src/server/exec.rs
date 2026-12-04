@@ -166,10 +166,11 @@ struct State {
     task_totals: Vec<(String, Vec<::storage::protocol::TaskTotal>)>,
     /// The sessions with the buffer pools and the pools' images.
     sessions: SessionsHandoff,
-    /// The calibration the Transfer Server copies by: the next image's Transfer Server copies
-    /// by it rather than measuring the host again while deployments serve on it, unless the
-    /// settings name a record or the deployment copies over a path from another host it does
-    /// not time ([`crate::Children::of`]).
+    /// The calibration the Transfer Server copies by: the next image reads the host's own record
+    /// when one is written, records it when the host's paths are quiet, and otherwise copies by
+    /// this one rather than measuring the host again while deployments serve on it, unless the
+    /// settings name a record or the deployment copies over a path from another host it does not
+    /// time ([`crate::Children::of`]).
     #[serde(default)]
     transfer_calibration: Option<crate::transfer::Calibration>,
 }

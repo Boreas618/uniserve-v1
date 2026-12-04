@@ -378,13 +378,14 @@ impl Children {
     /// The children of a server serving the node `node` with `settings`, run from `program`: the
     /// connector the settings state, and the Transfer Server, the server's allocator of device
     /// storage, which copies by the host's calibration: the record the settings name, measured
-    /// again first when it is stale ([`crate::transfer::Calibration::current`]), else
-    /// `running`, the calibration the previous image's Transfer Server copied by (a server that
-    /// goes on after the daemon's exec), when it times every path from other hosts the settings'
-    /// deployment copies over ([`crate::transfer::Calibration::required`]), else the host's own
-    /// at `host_record`, measured first when absent or stale, with bounded copies while the
-    /// host's GPUs are busy ([`crate::transfer::Calibration::host`]). Every calibration times
-    /// the paths from other hosts the deployment copies over.
+    /// again first when it is stale ([`crate::transfer::Calibration::current`]), else the host's
+    /// own at `host_record`, recorded first when absent or stale while the host's paths are
+    /// quiet; a start that cannot write it copies by `running`, the calibration the previous
+    /// image's Transfer Server copied by (a server that goes on after the daemon's exec), when it
+    /// times every path from other hosts the settings' deployment copies over
+    /// ([`crate::transfer::Calibration::required`]), else by a measurement it is not written
+    /// from ([`crate::transfer::Calibration::host`]). Every calibration times the paths from
+    /// other hosts the deployment copies over.
     ///
     /// # Errors
     ///
@@ -399,14 +400,15 @@ impl Children {
     ) -> Result<Self, crate::Error> {
         let chunk = settings.server.transfer_chunk();
         let required = crate::transfer::Calibration::required(&settings.server);
-        let calibration = match (settings.server.transfer_calibration.as_deref(), running) {
-            (Some(path), _) => {
-                crate::transfer::Calibration::current(path, &program, chunk, &required)?
-            }
-            (None, Some(running)) if running.times(&required) => running,
-            (None, _) => {
-                crate::transfer::Calibration::host(host_record, &program, chunk, &required)?
-            }
+        let calibration = match settings.server.transfer_calibration.as_deref() {
+            Some(path) => crate::transfer::Calibration::current(path, &program, chunk, &required)?,
+            None => crate::transfer::Calibration::host(
+                host_record,
+                &program,
+                chunk,
+                &required,
+                running,
+            )?,
         };
         Ok(Self {
             program,
