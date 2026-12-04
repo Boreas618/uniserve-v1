@@ -22,6 +22,14 @@
 //   * clamp: one SwiGLU limit for every expert (a value, not an [E] table).
 //   * route: a padded row's record word is the slot (token * top_k + k), so
 //     the token loads read row slot / top_k.
+//   * narrow units: with `narrow` set, a unit is 32 output columns instead of
+//     64 (18 units per expert instead of 9), so a few experts' tiles spread
+//     over twice as many SMs. The MMA stays M = 128 (block-scaled tcgen05 has
+//     no M = 64 shape): the A map's box is {128, 8, 2, 2, 2}, which lands the
+//     64 rows of columns [32 m, 32 m + 32) in TMEM lanes 0..63 (w < 2), and
+//     lanes 64..127 compute on stale shared memory that the epilogue never
+//     reads. Each output's K order and scales are those of the 64-column unit,
+//     so the result is bitwise the same.
 //
 // DeepSeek-V4.1 low-batch routed-expert GEMM1: h = MXFP8(clamped SwiGLU(x
 // W13^T)) per routed expert, 128 x 8 tiles, one 8-row token tile per expert.
@@ -482,7 +490,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
     const __grid_constant__ CUtensorMap SFA, uint8_t *__restrict__ X,
     uint8_t *__restrict__ XS, int *route, float clamp_limit,
     uint16_t *__restrict__ H, uint8_t *__restrict__ HS, int cta_words,
-    int top_k) {
+    int top_k, int narrow) {
   // nvcc's sm_100a build also emits compute_100 PTX, which has no tcgen05: the body is the
   // architecture-specific target's alone.
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -1009,9 +1017,12 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
             : "=h"(_e4m3x2_f32_0)
             : "f"(v_hi_29), "f"(v_lo_28));
         uint16_t packed = _e4m3x2_f32_0;
+        // A narrow unit's columns are TMEM lanes 0..63 (warps 0 and 1) only.
+        const bool stores = narrow == 0 || warp_0 < 2;
+        const unsigned int col_base = narrow ? m_tile * 32 : m_tile * 64;
         int row = token0;
-        if (row < valid_rows) {
-          H[((n_tile * 8 + (unsigned int)row) * 640 + m_tile * 64 +
+        if (stores && row < valid_rows) {
+          H[((n_tile * 8 + (unsigned int)row) * 640 + col_base +
              (unsigned int)pair) /
             2] = packed;
         }
@@ -1025,15 +1036,15 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
             : "f"(v_hi_31), "f"(v_lo_30));
         uint16_t packed_32 = _e4m3x2_f32_1;
         int row_33 = token0 + 1;
-        if (row_33 < valid_rows) {
-          H[((n_tile * 8 + (unsigned int)row_33) * 640 + m_tile * 64 +
+        if (stores && row_33 < valid_rows) {
+          H[((n_tile * 8 + (unsigned int)row_33) * 640 + col_base +
              (unsigned int)pair) /
             2] = packed_32;
         }
-        if (warp_0 % 2 == 0) {
+        if (stores && warp_0 % 2 == 0) {
           if (lane_1 < 8) {
             int token = lane_1 % 4 * 2 + lane_1 / 4;
-            int block = m_tile * 2 + (unsigned int)(warp_0 / 2);
+            int block = narrow ? m_tile : m_tile * 2 + (unsigned int)(warp_0 / 2);
             unsigned int code_sel = code;
             if (lane_1 >= 4) {
               code_sel = code_26;
@@ -1045,7 +1056,7 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
             }
           }
         }
-        if (m_tile == 8) {
+        if (m_tile == (narrow ? 17u : 8u)) {
           int thread = warp_0 * 32 + lane_1;
           int pad_row = thread / 16;
           if (pad_row < valid_rows) {
@@ -1508,7 +1519,9 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
           mbarrier_wait(k_done_addr + (stage_3) * 8, _phase_k_done_2);
           if (elect_sync()) {
             // One 128-K chunk per load: box {128, 8, 2, 2, 4} lands the 128 rows
-            // of output columns [64 m, 64 m + 64) in upstream's lane order.
+            // of output columns [64 m, 64 m + 64) in upstream's lane order; a
+            // narrow unit's box {128, 8, 2, 2, 2} lands the 64 rows of columns
+            // [32 m, 32 m + 32) in the first half of the chunk.
             for (int chunk = 0; chunk < 4; chunk++) {
               asm volatile("cp.async.bulk.tensor.5d.shared::cta.global."
                            "mbarrier::complete_tx::bytes.L2::cache_hint"
@@ -1516,12 +1529,15 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
                                smem_a_addr + stage_3 * 65536 +
                                (unsigned int)(chunk * 16384)),
                            "l"((&A)), "r"((iter_k_2 * 4 + chunk) * 128),
-                           "r"(expert_1 * 576 + (int)m_tile_4 * 32), "r"(0),
+                           "r"(expert_1 * 576 +
+                               (int)m_tile_4 * (narrow ? 16 : 32)),
+                           "r"(0),
                            "r"(0), "r"(0), "r"(a_full_addr + (stage_3) * 8),
                            "l"(0x12F0000000000000ULL)
                            : "memory");
             }
-            mbarrier_arrive_expect_tx(a_full_addr + (stage_3) * 8, 32768);
+            mbarrier_arrive_expect_tx(a_full_addr + (stage_3) * 8,
+                                      narrow ? 16384 : 32768);
           }
           stage_3 += 1;
           if (stage_3 == 3) {
@@ -1605,7 +1621,8 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
         if (n_tile_5 >= (unsigned int)route[1]) {
           break;
         }
-        int row_tile = (unsigned int)(route[4 + n_tile_5] * 9) + m_tile_5;
+        int row_tile = (unsigned int)(route[4 + n_tile_5] * 9) +
+                       (narrow ? m_tile_5 / 2 : m_tile_5);
 #pragma unroll 1
         for (int iter_k_3 = 0; iter_k_3 < 10; iter_k_3++) {
           mbarrier_wait(sfa_free_addr + (stage_4) * 8, _phase_sfa_free);
@@ -1710,8 +1727,12 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
           // to the A tile's row 32 w + 16 p + 8 h + j (column 16 w + 2 j + p of
           // w1 at h = 0, w3 at h = 1), in place: a row's 4 scale bytes of one
           // atom are one word, at (row % 32) * 16 + (row / 32) * 4. Lane l
-          // gathers the 4 words of atom line l, then writes the line.
+          // gathers the 4 words of atom line l, then writes the line. A narrow
+          // unit takes the slab's half `m % 2` (columns 32 (m % 2) + 16 w + 2 j +
+          // p for rows of w < 2); its rows of w >= 2 repeat them, so every lane
+          // the MMA computes has finite scales.
           {
+            const int half_cols = narrow ? (int)(m_tile_6 % 2) * 32 : 0;
             const int line_p = lane >> 4;
             const int line_h = (lane >> 3) & 1;
             const int line_j = lane & 7;
@@ -1722,7 +1743,9 @@ __global__ __launch_bounds__(512, 1) void dsv41_routed_expert_gemm1(
               unsigned int line[4];
 #pragma unroll
               for (int w = 0; w < 4; w++) {
-                const int s = line_h * 64 + 16 * w + 2 * line_j + line_p;
+                const int s = narrow ? line_h * 64 + half_cols + 16 * (w & 1) +
+                                           2 * line_j + line_p
+                                     : line_h * 64 + 16 * w + 2 * line_j + line_p;
                 asm volatile("ld.shared.b32 %0, [%1];"
                              : "=r"(line[w])
                              : "r"(atom_addr + (unsigned int)((s % 32) * 16 +
