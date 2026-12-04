@@ -773,3 +773,18 @@ fn a_handoff_this_image_cannot_read_whole_is_one_it_refuses() {
         "{member:#}"
     );
 }
+
+/// An exec names the next image by the executable it runs: the program name it passes is the
+/// path the image's descriptor was opened at, whatever this process was started from.
+#[test]
+fn an_exec_names_the_image_it_runs() {
+    let directory = tempfile::tempdir().expect("a directory");
+    let path = directory.path().join("hlse");
+    std::fs::write(&path, b"image").expect("an image");
+    let image = OwnedFd::from(std::fs::File::open(&path).expect("the image's descriptor"));
+
+    let name = image_name(&image).expect("the image's name");
+
+    assert_eq!(std::path::Path::new(&name), path.as_path());
+    assert_ne!(Some(name), std::env::args_os().next());
+}
