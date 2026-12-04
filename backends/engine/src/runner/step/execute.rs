@@ -415,10 +415,57 @@ impl StepRunner {
     /// shape, whose rings hold other spares. Nothing is copied for a runner of no strided bucket,
     /// whose rings are the live blocks alone.
     ///
+    /// The settle runs eagerly through the runner's graphs ([`Graphs::run_eager`]), as every
+    /// computation of the runner outside a captured step does: the model's packages entered, the
+    /// graphs' staging buffer lent, under the serving generation, whose modules hold its kernels
+    /// because the runner states its two forms as eager buckets ([`StepRunner::settle_buckets`])
+    /// that every profile of the runner computes.
+    ///
     /// # Errors
     ///
     /// A slot outside the runner's; what the operators refuse.
     pub(crate) fn settle(&self, slot: Option<u32>) -> Result<()> {
+        if self.settle_buckets().is_empty() {
+            return Ok(());
+        }
+        let (first, count) = match slot {
+            Some(slot) => (columns::slot_row(slot, self.config.slots)? as usize, 1),
+            None => (0, self.config.slots as usize),
+        };
+
+        // The closure states the settle's own error, which the graphs' eager run passes through.
+        self.graphs.run_eager(self.model.packages(), 0, || {
+            Ok(self.settle_rows(first, count))
+        })?
+    }
+
+    /// The buckets of the settle ([`StepRunner::settle`]) a runner whose slots own state rings
+    /// states among its eager buckets, none for any other runner: the settle of every slot (rows
+    /// the runner's slots) and of one slot (one row), whose launches differ in their operands'
+    /// ranks and so in their kernels. A bucket's forward settles the slots it covers from the
+    /// first ([`StepRunner::forward_step`]); a profile runs it under the meta context, so every
+    /// generation the runner serves resolves the settle's kernels with its steps'.
+    pub(crate) fn settle_buckets(&self) -> Vec<Bucket> {
+        let rings = self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.spares.is_some());
+        if !rings {
+            return Vec::new();
+        }
+
+        let slots = self.config.slots;
+        let settle = |rows| Bucket::step(SETTLE, crate::batch::StepMode::DEFAULT, rows, 0);
+        let mut buckets = vec![settle(slots)];
+        if slots > 1 {
+            buckets.push(settle(1));
+        }
+        buckets
+    }
+
+    /// The settle of `count` request slots' state rings from slot row `first` on
+    /// ([`StepRunner::settle`]), under the context and packages the caller entered.
+    fn settle_rows(&self, first: usize, count: usize) -> Result<()> {
         let Some(state) = self.state.as_ref() else {
             return Ok(());
         };
@@ -426,56 +473,50 @@ impl StepRunner {
             return Ok(());
         };
         let slots = self.config.slots as usize;
-        let (first, count) = match slot {
-            Some(slot) => (columns::slot_row(slot, self.config.slots)? as usize, 1),
-            None => (0, slots),
-        };
         let (fields, ring) = (state.aligns.dim(0)?, state.ring());
         let arena = state.arena.typed(DType::U8)?;
+        let device = state.table.device();
 
-        self.graphs.run_eager(self.model.packages(), 0, || -> nn::Result<()> {
-            let device = state.table.device();
+        // The slots' live blocks, `[count, fields]` page indices at each field's alignment
+        // (`NO_PAGE` for a slot that holds none), as `[fields, count]` byte offsets.
+        let live = state
+            .table
+            .narrow(0, first, count)?
+            .narrow(1, 0, 1)?
+            .reshape((count, fields))?;
+        // Whether each slot holds a live block, `[count]`: a slot's request holds a page of every
+        // field or of none, so its first field's page says (`u32::MAX` names no page).
+        let held = live.narrow(1, 0, 1)?.reshape(count)?.ne(u32::MAX)?;
+        let aligns = state.aligns.to_dtype(DType::I64)?.unsqueeze(0)?;
+        let into = live
+            .to_dtype(DType::I64)?
+            .broadcast_mul(&aligns)?
+            .transpose(0, 1)?
+            .contiguous()?;
 
-            // The slots' live blocks, `[count, fields]` page indices at each field's alignment
-            // (`NO_PAGE` for a slot that holds none), as `[fields, count]` byte offsets.
-            let live = state
-                .table
-                .narrow(0, first, count)?
-                .narrow(1, 0, 1)?
-                .reshape((count, fields))?;
-            // `u32::MAX` names no page.
-            let held = live.ne(u32::MAX)?;
-            let aligns = state.aligns.to_dtype(DType::I64)?.unsqueeze(0)?;
-            let into = live
-                .to_dtype(DType::I64)?
-                .broadcast_mul(&aligns)?
-                .transpose(0, 1)?
-                .contiguous()?;
+        // Slot `s`'s spare `i` is column `s · (ring − 1) + i` of the spares: its ring page
+        // `i + 1`. A slot whose ring stands at its live block, or that holds none, copies
+        // nothing (−1).
+        let rotation = self.slots.rotation().narrow(0, first, count)?;
+        let column = Tensor::arange(first as i64, (first + count) as i64, device)?
+            .affine((ring - 1) as f64, -1.0)?
+            .add(&rotation.to_dtype(DType::I64)?)?;
+        let moved = rotation.gt(0_u32)?.mul(&held)?;
+        let none = Tensor::full(-1_i64, count, device)?;
+        let pick = moved.where_cond(&column, &none)?.to_dtype(DType::I32)?;
 
-            // Slot `s`'s spare `i` is column `s · (ring − 1) + i` of the spares: its ring page
-            // `i + 1`. A slot whose ring stands at its live block, or that holds none, copies
-            // nothing (−1).
-            let rotation = self.slots.rotation().narrow(0, first, count)?;
-            let column = Tensor::arange(first as i64, (first + count) as i64, device)?
-                .affine((ring - 1) as f64, -1.0)?
-                .add(&rotation.to_dtype(DType::I64)?)?;
-            let moved = rotation.gt(0_u32)?.mul(&held)?;
-            let none = Tensor::full(-1_i64, count, device)?;
-            let pick = moved.where_cond(&column, &none)?.to_dtype(DType::I32)?;
+        let from = spares.reshape((fields, slots * (ring - 1)))?;
+        ops::call::<ops::rows::CopyPages>(ops::rows::PagesArgs {
+            arena: ops::operand(&arena)?,
+            into: ops::operand(&into)?,
+            from: ops::operand(&from)?,
+            pick: ops::operand(&pick)?,
+            bytes: ops::operand(&state.bytes)?,
+        })?;
 
-            let from = spares.reshape((fields, slots * (ring - 1)))?;
-            ops::call::<ops::rows::CopyPages>(ops::rows::PagesArgs {
-                arena: ops::operand(&arena)?,
-                into: ops::operand(&into)?,
-                from: ops::operand(&from)?,
-                pick: ops::operand(&pick)?,
-                bytes: ops::operand(&state.bytes)?,
-            })?;
-
-            // Behind the copies on the stream: every settled ring stands at its live block.
-            rotation.zero_set()?;
-            Ok(())
-        })
+        // Behind the copies on the stream: every settled ring stands at its live block.
+        rotation.zero_set()?;
+        Ok(())
     }
 }
 
@@ -486,6 +527,11 @@ impl StepRunner {
     /// a join, which computes no row of its own. It runs through graphs that entered the model's
     /// packages ([`Forward::packages`]), where the base's operators resolve as the model's do.
     pub(super) fn forward_step(&self, bucket: &Bucket) -> Result<(Vec<Tensor>, Option<Tensor>)> {
+        // A settle bucket's forward is the settle of the slots it covers, which outputs nothing.
+        if bucket.function == SETTLE && self.settle_buckets().contains(bucket) {
+            self.settle_rows(0, bucket.rows as usize)?;
+            return Ok((Vec::new(), None));
+        }
         if !self.buckets.contains(bucket) {
             return Err(Error::Invariant(format!(
                 "bucket {bucket} is none the runner states"
@@ -754,6 +800,7 @@ impl Forward for StepRunner {
             .capture_order()
             .filter(|bucket| !policy.captures(bucket))
             .cloned()
+            .chain(self.settle_buckets())
             .collect()
     }
 
