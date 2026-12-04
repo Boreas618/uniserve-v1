@@ -739,7 +739,7 @@ impl StepRunner {
             .as_ref()
             .map(|stream| Arc::new(Mutex::new(Readback::new(stream.device()))));
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
-        let drafts = Self::keeps_drafts(&model, stream.is_some(), &cache)?;
+        let drafts = Self::keeps_drafts(&model, &cache)?;
         let runner = Self {
             buckets,
             policy: Arc::new(Mutex::new(policy)),
@@ -983,7 +983,7 @@ impl StepRunner {
         let state = self.shape_state(&config, device)?;
 
         let policy = Policy::new((model.builtins(), model.module().as_ref()), buckets.iter())?;
-        let drafts = Self::keeps_drafts(model, stream.is_some(), &self.cache)?;
+        let drafts = Self::keeps_drafts(model, &self.cache)?;
         Ok(Form {
             model: Arc::clone(model),
             config,
@@ -1039,18 +1039,18 @@ impl StepRunner {
     /// entries and the commit moves its fields' standing entries as stored.
     ///
     /// The package answers on the host with a value, so the question launches nothing on the
-    /// runner's stream. A runner that holds no device (a measurement) states no device properties
-    /// to select a write by, so it takes every context with a field stored in E4M3 as keeping its
-    /// drafts, whose entries bound the step's memory.
+    /// runner's stream. The write it selects depends on the process's device (its compute
+    /// capability), not on whether this runner holds a stream: a measurement of a serving
+    /// runner's buckets (the warm-up's profile run) asks the same question and gets the same
+    /// answer, so its launches are the capture's. Only a process that serves no GPU, which states
+    /// no device properties to select a write by, takes every context with a field stored in E4M3
+    /// as keeping its drafts, whose entries bound the step's memory.
     ///
     /// # Errors
     ///
     /// What the package refuses of the question.
-    fn keeps_drafts(
-        model: &crate::package::PackageModel,
-        device: bool,
-        cache: &[Blocks],
-    ) -> Result<Vec<bool>> {
+    fn keeps_drafts(model: &crate::package::PackageModel, cache: &[Blocks]) -> Result<Vec<bool>> {
+        let device = crate::modules::kernels::properties().is_ok();
         let rows = crate::package::package_element(model.dtype()).map_err(Error::Unsupported)?;
         cache
             .iter()
@@ -1436,7 +1436,7 @@ impl StepRunner {
             (model.builtins(), model.module().as_ref()),
             self.buckets.iter(),
         )?;
-        let drafts = Self::keeps_drafts(model, self.stream.is_some(), &self.cache)?;
+        let drafts = Self::keeps_drafts(model, &self.cache)?;
         let shape = Form {
             model: Arc::clone(model),
             config: self.config.clone(),
