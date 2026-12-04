@@ -1,6 +1,6 @@
 //! One step of a decoder layer of indexed sparse attention and a sparse MoE over hyper-connected
-//! streams at four tensor-parallel ranks, as one operator, and the open-time packs of its
-//! weights.
+//! streams, split over the ranks of a tensor-parallel axis ([`SparseShape`]), as one operator,
+//! and the open-time packs of its weights.
 //!
 //! ```text
 //! h1, n1   = combine_norm(streams, block_output, logits; attention.norm)
@@ -17,12 +17,13 @@
 //! `2·sigmoid(logit / 4)` and normalizes each stream (centred RMSNorm); `mix` is the low-rank
 //! stream gate: `[d | i] = n · downᵀ` (320 gate and 4 logit rows, padded to 336 with zeros),
 //! `x = mean over streams of sigmoid(bf16(silu(d / 4)) · upᵀ) · n`. The attention is the indexed
-//! sparse attention of `ops::indexed`: six query heads of 256 with their sigmoid gates over the
-//! rank's key/value head, an indexer of four heads of 128 that scores one compressed key per four
-//! positions and attends each token to its 512 best groups and its unfinished group. The routed
-//! experts are 512 NVFP4 experts of which a token takes ten (softmax over the ten chosen logits),
-//! each rank holding 160 of every expert's intermediate columns; the shared expert is a rank's
-//! 160 columns gated by the sigmoid of its own logit.
+//! sparse attention of `ops::indexed`: a rank's query heads of 256 ([`SparseShape::heads`]) with
+//! their sigmoid gates over the rank's key/value head, an indexer of four heads of 128 that
+//! scores one compressed key per four positions and attends each token to its 512 best groups
+//! and its unfinished group. The routed experts are 512 NVFP4 experts of which a token takes ten
+//! (softmax over the ten chosen logits), each rank holding a block of every expert's
+//! intermediate columns ([`SparseShape::columns`]); the shared expert is a rank's block of its
+//! columns gated by the sigmoid of its own logit.
 //!
 //! A step is a decode or a verification: every request's tokens are consecutive, at most four a
 //! request, at most 256 tokens. The operator writes the step's keys and values into the layer's
@@ -41,13 +42,58 @@ pub const SPARSE_GATE_RANK: usize = 320;
 /// logit rows, and 12 zero rows.
 pub const SPARSE_DOWN_ROWS: usize = 336;
 
-/// The rows of the dense projection of the attention block: six heads of `[query | gate]`, the
-/// key, the value, four index query heads and the raw index key.
-pub const SPARSE_PROJECTION_ROWS: usize = 4224;
+/// A rank's share of the layer, the shape its module is compiled for: the ranks of the
+/// tensor-parallel axis its products are split over and its all-reduces and long-context index
+/// selection meet, the query heads of 256 a rank holds, and the intermediate columns of every
+/// routed expert, and of the shared expert, a rank holds. The module is built once a shape
+/// (`kernels/qsa/shape.h`); a rank's expert columns that are no multiple of the NVFP4 products'
+/// 64-value step are padded with zeros there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SparseShape {
+    pub ranks: usize,
+    pub heads: usize,
+    pub columns: usize,
+}
 
-/// The rows of the router's product: 512 router rows, the shared expert's 160 gate and 160 up
-/// rows, its gate's row, and seven zero rows.
-pub const SPARSE_GATE_ROWS: usize = 840;
+impl SparseShape {
+    /// The shapes the module is built for: a layer of 24 query heads and experts of 640
+    /// intermediate columns split over four or eight ranks.
+    pub const SUPPORTED: [Self; 2] = [
+        Self {
+            ranks: 4,
+            heads: 6,
+            columns: 160,
+        },
+        Self {
+            ranks: 8,
+            heads: 3,
+            columns: 80,
+        },
+    ];
+
+    /// The shape of an axis of `ranks` ranks, if the module is built for one.
+    #[must_use]
+    pub fn of_ranks(ranks: usize) -> Option<Self> {
+        Self::SUPPORTED
+            .into_iter()
+            .find(|shape| shape.ranks == ranks)
+    }
+
+    /// The rows of the attention block's dense projection: the rank's heads of `[query | gate]`
+    /// (512 rows each), the key and the value (256 each), four index query heads and the raw
+    /// index key (128 each).
+    #[must_use]
+    pub const fn projection_rows(self) -> usize {
+        self.heads * 512 + 2 * 256 + 5 * 128
+    }
+
+    /// The rows of the router's product: 512 router rows, the rank's gate and up rows of the
+    /// shared expert, its gate's row, and zero rows to a multiple of eight.
+    #[must_use]
+    pub const fn gate_rows(self) -> usize {
+        (512 + 2 * self.columns + 1).next_multiple_of(8)
+    }
+}
 
 operator! {
     /// A step of the layer (module doc). Inputs, outputs and the step's per-token columns:
@@ -66,18 +112,20 @@ operator! {
     /// - `kv_past`/`kv_present`: the layer's appended context (BF16 or E4M3 keys and values of
     ///   one head of 256, BF16 index keys of 128), `ring`: the present half of the layer's
     ///   overwritten context holding the ring of `capacity` rows;
-    /// - `axis`: the tensor-parallel axis of four ranks the two all-reduces run over;
+    /// - `axis`: the tensor-parallel axis the two all-reduces run over, of the ranks of a
+    ///   [`SparseShape`];
     /// - outputs `hidden_out` `[tokens, 4 · 2560]`, `block_out` `[tokens, 2560]`, `logits_out`
     ///   `[tokens, 4]`, BF16.
     ///
     /// The weights are the rank's, packed at the model's open ([`PackDenseTiles`],
     /// [`PackStreamGates`], [`PackExperts`]): each hyper-connection's norm gains `[4 · 2560]`,
     /// down projection `[336, 4 · 2560]`, up projection `[4 · 2560, 320]` and its tiles; the
-    /// attention block's projection `[4224, 2560]` (this rank's six heads' `[query | gate]` rows,
-    /// its key/value head's key and value rows, the replicated index projection) and its tiles,
-    /// the query, key, index query and index key norm gains, the output projection `[2560, 1536]`
-    /// and its tiles; the MoE block's gate matrix `[840, 2560]` and its tiles, the shared
-    /// expert's down projection `[2560, 160]`, and the experts' packed products and scales.
+    /// attention block's projection `[projection_rows, 2560]` (this rank's heads' `[query |
+    /// gate]` rows, its key/value head's key and value rows, the replicated index projection) and
+    /// its tiles, the query, key, index query and index key norm gains, the output projection
+    /// `[2560, heads · 256]` and its tiles; the MoE block's gate matrix `[gate_rows, 2560]` and
+    /// its tiles, the shared expert's down projection `[2560, columns]`, and the experts' packed
+    /// products and scales ([`SparseShape`] of the axis).
     SparseLayer, SparseLayerArgs = "sparse_layer" {
         hidden: read,
         block_output: read,
@@ -181,32 +229,39 @@ operator! {
 operator! {
     /// A dense BF16 weight `[columns, inner]` packed into the tiles of the layer's four-row
     /// products, `out` U8 (its own layout, `ceil(columns / 16) · 8 · ceil(inner / 128) · 512`
-    /// bytes), at the model's open.
+    /// bytes), at the model's open, by the module of the layer's [`SparseShape`] of `ranks`.
     PackDenseTiles, PackDenseTilesArgs = "pack_dense_tiles" {
         weight: read,
+        ranks: integer,
         out: output,
     }
 }
 
 operator! {
     /// A hyper-connection's up projection `[4 · 2560, 320]` BF16 packed into the tiles of the
-    /// four-row stream mixture, `out` of the same bytes, at the model's open.
+    /// four-row stream mixture, `out` of the same bytes, at the model's open, by the module of
+    /// the layer's [`SparseShape`] of `ranks`.
     PackStreamGates, PackStreamGatesArgs = "pack_stream_gates" {
         up: read,
+        ranks: integer,
         out: output,
     }
 }
 
 operator! {
-    /// A rank's NVFP4 routed experts packed at the model's open into the layer's expert tiles.
+    /// A rank's NVFP4 routed experts packed at the model's open into the layer's expert tiles, by
+    /// the module of the layer's [`SparseShape`] of `ranks`, whose `columns` the stacks hold
+    /// (`padded` below is `columns` rounded up to a multiple of 64, as the stacks' layouts pad
+    /// them with zeros).
     ///
-    /// - `first` `[512, 384, 1280]` U8 in [`super::Nvfp4FusedMoe::UP_GATE`] and `first_scales`
-    ///   `[512, 384, 160]` E4M3 in [`super::Nvfp4FusedMoe::UP_GATE_SCALES`], borrowed from the
-    ///   layer's already-loaded routed stacks; `first_global` `[2, 512]` F32 their up then gate
-    ///   weight scales;
-    /// - `second` `[512, 2560, 96]` U8 in [`super::Nvfp4FusedMoe::DOWN`], `second_scales`
-    ///   `[512, 2560, 12]` E4M3 in [`super::Nvfp4FusedMoe::DOWN_SCALES`], `second_global`
-    ///   `[512]` F32: the second product over this rank's 160 columns;
+    /// - `first` `[512, 2 · padded, 1280]` U8 in [`super::Nvfp4FusedMoe::UP_GATE`] and
+    ///   `first_scales` `[512, 2 · padded, 160]` E4M3 in
+    ///   [`super::Nvfp4FusedMoe::UP_GATE_SCALES`], borrowed from the layer's already-loaded
+    ///   routed stacks; `first_global` `[2, 512]` F32 their up then gate weight scales;
+    /// - `second` `[512, 2560, padded / 2]` U8 in [`super::Nvfp4FusedMoe::DOWN`],
+    ///   `second_scales` `[512, 2560, padded / 16]` E4M3 in
+    ///   [`super::Nvfp4FusedMoe::DOWN_SCALES`], `second_global` `[512]` F32: the second product
+    ///   over this rank's columns;
     /// - `input_scale` and `intermediate_scale` `[1]` F32: the global scales of the block's
     ///   input and of the activation between the products (the largest of the experts').
     ///
@@ -223,6 +278,7 @@ operator! {
         second_global: read,
         input_scale: read,
         intermediate_scale: read,
+        ranks: integer,
         first_tiles: output,
         first_stream: output,
         second_tiles: output,

@@ -4,8 +4,12 @@ Three units, the layer's kernels and their C entry (`sparse_layer.cu`) and the
 routed experts' NVFP4 products (`fp4_smalln.cu`, `fp4_fused.cu`), compiled
 against CUTLASS's C++ headers, which the locked `flashinfer-python` distribution
 installs, and linked into one native module with the CUDA driver library (the
-tensor maps of the E4M3 attention). The module takes no constant: one object
-serves every call and every stage.
+tensor maps of the E4M3 attention). The module is compiled once per rank shape
+of the layer's tensor-parallel axis (`layers::ops::SparseShape`): its constants
+`ranks`, `heads` (a rank's query heads) and `columns` (a rank's intermediate
+columns of each expert) become the units' `QSA_RANKS`, `QSA_HEADS` and
+`QSA_EXPERT_COLUMNS` (`shape.h`), and one object of a shape serves every call
+and every stage.
 """
 
 import json
@@ -142,11 +146,19 @@ def compile(request):
     cutlass = fetch.installed(
         "flashinfer-python", "flashinfer/data/cutlass/include"
     )
+    # One rank shape for all three units, which share the layouts of the
+    # experts' packed products (`shape.h`).
+    definitions = {
+        "QSA_RANKS": int(request.field("ranks")),
+        "QSA_HEADS": int(request.field("heads")),
+        "QSA_EXPERT_COLUMNS": int(request.field("columns")),
+    }
     units = [
         cuda.Unit(
             source=request.package / name,
             standard="c++17",
             includes=[request.package, cutlass],
+            definitions=definitions,
             relaxed_constexpr=True,
         )
         for name in UNITS

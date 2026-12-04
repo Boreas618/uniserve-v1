@@ -124,7 +124,7 @@ __global__ __launch_bounds__(256, 2) void dense_four_collective_kernel(const bf1
     // The Lamport state is read after the dependency wait: the previous exchange's last block
     // rewrites it, and a rank that read it before that write would send into the wrong buffer
     // while its peers wait in the right one.
-    dense_four_body<1536, false, true, 4, true>(x, weight, tile, H,
+    dense_four_body<HEADS * HD, false, true, 4, true>(x, weight, tile, H,
         [&] { collective.initialize(multicast, unicast, state, stride, rank); });
     __syncthreads();
     if (threadIdx.x >= 32) return;
@@ -135,10 +135,11 @@ __global__ __launch_bounds__(256, 2) void dense_four_collective_kernel(const bf1
                                lane < 16, out, rows);
 }
 
-// The dense projection of a four-token step by the 4224 attention and indexer rows.
+// The dense projection of a four-token step by the `QKV` attention and indexer rows.
 //
-// One block per 16 weight rows (264 blocks), eight warps splitting K, so the whole 21.6 MB of BF16
-// weights is in flight from the first microsecond: every warp issues its 20 vector loads before
+// One block per 16 weight rows (264 blocks at six heads a rank, 168 at three), eight warps
+// splitting K, so the whole of the BF16 weights (21.6 MB at six heads) is in flight from the
+// first microsecond: every warp issues its 20 vector loads before
 // it waits on the hyper-connection's output, then does its 20 MMAs and the eight K partitions are
 // summed in shared memory. The launch-completion trigger is set first, so the epilogue kernel
 // that follows (`prepare_kernel`, programmatic dependent) starts immediately.
@@ -204,8 +205,9 @@ __global__ __launch_bounds__(256, 2) void projection_four_kernel(const bf16* x, 
 }
 }  // namespace projection
 
-/// Fused Blackwell `tcgen05` 2D-TMA PDL output projection (`[rows, 1536] @ [2560, 1536]^T`) and
-/// 4-rank Lamport all-reduce for all multi-row steps (`4 < rows <= 256`).
+/// Fused Blackwell `tcgen05` 2D-TMA PDL output projection (`[rows, K] @ [2560, K]^T`, `K` the
+/// rank's heads' 256 channels each: 1536 at six heads, 768 at three) and `RANKS`-rank Lamport
+/// all-reduce for all multi-row steps (`4 < rows <= 256`).
 ///
 /// Each 128-thread CTA owns a `BM x BN` output tile (`BM = 64` for `rows <= 128`, `BM = 128` with
 /// `BN = 64` for `129..=256`, keeping `grid <= 80` CTAs so 1 CTA/SM cooperative execution always
@@ -263,8 +265,9 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
     uint64_t stride, int rank, int rows) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
     using namespace cute;
-    constexpr int K_DIM = 1536;
+    constexpr int K_DIM = HEADS * HD;
     constexpr int k_tiles = K_DIM / 64;
+    static_assert(k_tiles >= Stages, "the preloaded stages are whole K tiles");
     constexpr int A_BYTES = BM * 64 * 2;
     constexpr int B_BYTES = BN * 64 * 2;
     constexpr int TMEM_COLS = BN < 32 ? 32 : BN;
@@ -389,9 +392,6 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
     auto* receiving = reinterpret_cast<const uint4*>(collective.receive());
     const unsigned cta_id = blockIdx.y * gridDim.x + blockIdx.x;
     const unsigned total_ctas = gridDim.x * gridDim.y;
-    const int p0 = (rank + 1) & 3;
-    const int p1 = (rank + 2) & 3;
-    const int p2 = (rank + 3) & 3;
 
     if constexpr (BM == 128) {
         // 256 threads x 256-bit (32 B = 16 BF16) Lamport exchange: 8 packs/row -> 32 rows/iter ->
@@ -412,7 +412,7 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
                 b.z = lamport_clean_word(b.z); b.w = lamport_clean_word(b.w);
                 ep4[0] = a; ep4[1] = b;
                 const unsigned off =
-                    unsigned(gr) * (H / 8) * 4 + unsigned(rank) * (H / 8) + unsigned(ch_pack16);
+                    unsigned(gr) * (H / 8) * RANKS + unsigned(rank) * (H / 8) + unsigned(ch_pack16);
                 const uint64_t q0 = (uint64_t(a.y) << 32) | a.x;
                 const uint64_t q1 = (uint64_t(a.w) << 32) | a.z;
                 const uint64_t q2 = (uint64_t(b.y) << 32) | b.x;
@@ -423,7 +423,7 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
         }
         collective.clear_dirty(cta_id * unsigned(THREADS) + unsigned(tid), total_ctas * unsigned(THREADS));
         __syncthreads();
-        if (tid == 0) collective.arrive_and_rotate(total_ctas, unsigned(rows) * (H / 8) * 16u * 4u);
+        if (tid == 0) collective.arrive_and_rotate(total_ctas, unsigned(rows) * (H / 8) * 16u * RANKS);
 
         auto ld256 = [](const uint4* ptr, uint4& a, uint4& b) __attribute__((always_inline)) {
             uint64_t q0, q1, q2, q3;
@@ -443,33 +443,39 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
             if (gr < rows) {
                 const uint4* ep4 = reinterpret_cast<const uint4*>(ep + r * BM + p32 * 16);
                 const uint4 ma = ep4[0], mb = ep4[1];
-                const unsigned row_base = unsigned(gr) * (H / 8) * 4 + unsigned(ch_pack16);
-                const uint4* ptr0 = receiving + row_base + unsigned(p0) * (H / 8);
-                const uint4* ptr1 = receiving + row_base + unsigned(p1) * (H / 8);
-                const uint4* ptr2 = receiving + row_base + unsigned(p2) * (H / 8);
-                uint4 r0a, r0b, r1a, r1b, r2a, r2b;
-                ld256(ptr0, r0a, r0b); ld256(ptr1, r1a, r1b); ld256(ptr2, r2a, r2b);
-                uint32_t pending = (empty2(r0a, r0b) ? 1u : 0u)
-                    | (empty2(r1a, r1b) ? 2u : 0u) | (empty2(r2a, r2b) ? 4u : 0u);
+                const unsigned row_base = unsigned(gr) * (H / 8) * RANKS + unsigned(ch_pack16);
+                const uint4* slots[RANKS - 1];
+                #pragma unroll
+                for (int p = 0; p < RANKS - 1; ++p)
+                    slots[p] = receiving + row_base + unsigned(lamport_peer(rank, p + 1)) * (H / 8);
+                // Each peer's two 16-byte halves of a 256-bit share; a pending peer is re-read
+                // and re-checked at once.
+                uint4 got_a[RANKS - 1], got_b[RANKS - 1];
+                #pragma unroll
+                for (int p = 0; p < RANKS - 1; ++p) ld256(slots[p], got_a[p], got_b[p]);
+                uint32_t pending = 0u;
+                #pragma unroll
+                for (int p = 0; p < RANKS - 1; ++p)
+                    pending |= empty2(got_a[p], got_b[p]) ? (1u << p) : 0u;
                 while (pending != 0u) {
-                    if (pending & 1u) { ld256(ptr0, r0a, r0b); if (!empty2(r0a, r0b)) pending &= ~1u; }
-                    if (pending & 2u) { ld256(ptr1, r1a, r1b); if (!empty2(r1a, r1b)) pending &= ~2u; }
-                    if (pending & 4u) { ld256(ptr2, r2a, r2b); if (!empty2(r2a, r2b)) pending &= ~4u; }
+                    #pragma unroll
+                    for (int p = 0; p < RANKS - 1; ++p) {
+                        if (pending & (1u << p)) {
+                            ld256(slots[p], got_a[p], got_b[p]);
+                            if (!empty2(got_a[p], got_b[p])) pending &= ~(1u << p);
+                        }
+                    }
                 }
-                auto reduce_write = [&](uint4 myv, uint4 x0, uint4 x1, uint4 x2, unsigned dst_off)
+                auto reduce_write = [&](uint4 myv, const uint4 (&got)[RANKS - 1], unsigned dst_off)
                     __attribute__((always_inline)) {
-                    const uint4 v0 = (rank == 0) ? myv : (p0 == 0 ? x0 : (p1 == 0 ? x1 : x2));
-                    const uint4 v1 = (rank == 1) ? myv : (p0 == 1 ? x0 : (p1 == 1 ? x1 : x2));
-                    const uint4 v2 = (rank == 2) ? myv : (p0 == 2 ? x0 : (p1 == 2 ? x1 : x2));
-                    const uint4 v3 = (rank == 3) ? myv : (p0 == 3 ? x0 : (p1 == 3 ? x1 : x2));
-                    const uint4 ordered[4] = {v0, v1, v2, v3};
                     float sum[8] = {};
                     #pragma unroll
-                    for (int peer = 0; peer < 4; ++peer) {
-                        const float2 f0 = unpack_bf16_pair(ordered[peer].x);
-                        const float2 f1 = unpack_bf16_pair(ordered[peer].y);
-                        const float2 f2 = unpack_bf16_pair(ordered[peer].z);
-                        const float2 f3 = unpack_bf16_pair(ordered[peer].w);
+                    for (int peer = 0; peer < RANKS; ++peer) {
+                        const uint4 share = lamport_ordered(myv, got, rank, peer);
+                        const float2 f0 = unpack_bf16_pair(share.x);
+                        const float2 f1 = unpack_bf16_pair(share.y);
+                        const float2 f2 = unpack_bf16_pair(share.z);
+                        const float2 f3 = unpack_bf16_pair(share.w);
                         sum[0] += f0.x; sum[1] += f0.y; sum[2] += f1.x; sum[3] += f1.y;
                         sum[4] += f2.x; sum[5] += f2.y; sum[6] += f3.x; sum[7] += f3.y;
                     }
@@ -478,8 +484,8 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
                         pack_bf16_pair(sum[4], sum[5]), pack_bf16_pair(sum[6], sum[7]));
                 };
                 const unsigned out_base = unsigned(gr) * (H / 8) + unsigned(ch_pack16);
-                reduce_write(ma, r0a, r1a, r2a, out_base);
-                reduce_write(mb, r0b, r1b, r2b, out_base + 1);
+                reduce_write(ma, got_a, out_base);
+                reduce_write(mb, got_b, out_base + 1);
             }
         }
         return;
@@ -504,7 +510,7 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
             v.w = lamport_clean_word(v.w);
             ep_slot[0] = v;
             const unsigned off =
-                unsigned(gr) * (H / 8) * 4 + unsigned(rank) * (H / 8) + unsigned(ch_pack);
+                unsigned(gr) * (H / 8) * RANKS + unsigned(rank) * (H / 8) + unsigned(ch_pack);
             asm volatile("st.relaxed.sys.global.v4.b32 [%0], {%1,%2,%3,%4};"
                 :: "l"(sending + off), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
         }
@@ -513,60 +519,30 @@ __global__ __launch_bounds__(BM == 128 ? 256 : 128, 1) void o_proj_lamport_tcgen
     // Clear previous buffer and rotate Lamport ring state during the NVSwitch flight window.
     collective.clear_dirty(cta_id * 128u + unsigned(tid), total_ctas * 128u);
     __syncthreads();
-    if (tid == 0) collective.arrive_and_rotate(total_ctas, unsigned(rows) * (H / 8) * 16u * 4u);
+    if (tid == 0) collective.arrive_and_rotate(total_ctas, unsigned(rows) * (H / 8) * 16u * RANKS);
 
-    auto empty_u4 = [](uint4 v) __attribute__((always_inline)) -> bool {
-        return v.x == LAMPORT_EMPTY || v.y == LAMPORT_EMPTY ||
-               v.z == LAMPORT_EMPTY || v.w == LAMPORT_EMPTY;
-    };
     #pragma unroll
     for (int it = 0; it < ITERS; ++it) {
         const int r = r_base + it * 16;
         const int gr = n0 + r;
         if (gr < rows) {
             const uint4 my_val = reinterpret_cast<const uint4*>(ep + r * BM + p_local * 8)[0];
-            const unsigned row_base = unsigned(gr) * (H / 8) * 4 + unsigned(ch_pack);
-            const uint4* ptr0 = receiving + row_base + unsigned(p0) * (H / 8);
-            const uint4* ptr1 = receiving + row_base + unsigned(p1) * (H / 8);
-            const uint4* ptr2 = receiving + row_base + unsigned(p2) * (H / 8);
-            uint4 r0, r1, r2;
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r0.x), "=r"(r0.y), "=r"(r0.z), "=r"(r0.w) : "l"(ptr0));
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r1.x), "=r"(r1.y), "=r"(r1.z), "=r"(r1.w) : "l"(ptr1));
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r2.x), "=r"(r2.y), "=r"(r2.z), "=r"(r2.w) : "l"(ptr2));
-            uint32_t pending =
-                (empty_u4(r0) ? 1u : 0u) | (empty_u4(r1) ? 2u : 0u) | (empty_u4(r2) ? 4u : 0u);
-            while (pending != 0u) {
-                if (pending & 1u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r0.x), "=r"(r0.y), "=r"(r0.z), "=r"(r0.w) : "l"(ptr0));
-                }
-                if (pending & 2u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r1.x), "=r"(r1.y), "=r"(r1.z), "=r"(r1.w) : "l"(ptr1));
-                }
-                if (pending & 4u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r2.x), "=r"(r2.y), "=r"(r2.z), "=r"(r2.w) : "l"(ptr2));
-                }
-                if ((pending & 1u) && !empty_u4(r0)) pending &= ~1u;
-                if ((pending & 2u) && !empty_u4(r1)) pending &= ~2u;
-                if ((pending & 4u) && !empty_u4(r2)) pending &= ~4u;
-            }
-            const uint4 v0 = (rank == 0) ? my_val : (p0 == 0 ? r0 : (p1 == 0 ? r1 : r2));
-            const uint4 v1 = (rank == 1) ? my_val : (p0 == 1 ? r0 : (p1 == 1 ? r1 : r2));
-            const uint4 v2 = (rank == 2) ? my_val : (p0 == 2 ? r0 : (p1 == 2 ? r1 : r2));
-            const uint4 v3 = (rank == 3) ? my_val : (p0 == 3 ? r0 : (p1 == 3 ? r1 : r2));
-            const uint4 ordered[4] = {v0, v1, v2, v3};
+            const unsigned row_base = unsigned(gr) * (H / 8) * RANKS + unsigned(ch_pack);
+            const uint4* slots[RANKS - 1];
+            #pragma unroll
+            for (int p = 0; p < RANKS - 1; ++p)
+                slots[p] = receiving + row_base + unsigned(lamport_peer(rank, p + 1)) * (H / 8);
+            uint4 got[RANKS - 1];
+            lamport_poll(got, [&](int p) { return lamport_load(slots[p]); },
+                [](uint4 v) { return lamport_empty(v); });
             float sum[8] = {};
             #pragma unroll
-            for (int peer = 0; peer < 4; ++peer) {
-                const float2 f0 = unpack_bf16_pair(ordered[peer].x);
-                const float2 f1 = unpack_bf16_pair(ordered[peer].y);
-                const float2 f2 = unpack_bf16_pair(ordered[peer].z);
-                const float2 f3 = unpack_bf16_pair(ordered[peer].w);
+            for (int peer = 0; peer < RANKS; ++peer) {
+                const uint4 share = lamport_ordered(my_val, got, rank, peer);
+                const float2 f0 = unpack_bf16_pair(share.x);
+                const float2 f1 = unpack_bf16_pair(share.y);
+                const float2 f2 = unpack_bf16_pair(share.z);
+                const float2 f3 = unpack_bf16_pair(share.w);
                 sum[0] += f0.x; sum[1] += f0.y; sum[2] += f1.x; sum[3] += f1.y;
                 sum[4] += f2.x; sum[5] += f2.y; sum[6] += f3.x; sum[7] += f3.y;
             }

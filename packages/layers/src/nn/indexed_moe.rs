@@ -1,6 +1,7 @@
 //! An indexed sparse attention + routed experts layer over hyper-connected streams as one
 //! operator ([`crate::ops::SparseLayer`]), on one rank of a tensor split whose ranks each hold a
-//! block of every expert's intermediate columns.
+//! block of every expert's intermediate columns, at every rank shape the operator's module is
+//! built for ([`crate::ops::SparseShape`]).
 
 use hlse::checkpoint::Weights;
 use hlse::context::Context;
@@ -12,11 +13,12 @@ use hlse::{Error, Result};
 
 use super::columns::Columns;
 use super::experts::Nvfp4Stacks;
-use super::gated_delta_moe::{ExpertShape, StreamShape, fused_blocks, fused_device};
+use super::fused::serves_placement;
+use super::gated_delta_moe::{ExpertShape, StreamShape};
 use crate::ops::{
     NVFP4_BLOCK, PackDenseTiles, PackDenseTilesArgs, PackExperts, PackExpertsArgs, PackStreamGates,
-    PackStreamGatesArgs, SPARSE_DOWN_ROWS, SPARSE_GATE_ROWS, SparseLayer, SparseLayerArgs,
-    SparseLayerAttention, SparseLayerAttentionArgs,
+    PackStreamGatesArgs, SPARSE_DOWN_ROWS, SparseLayer, SparseLayerArgs, SparseLayerAttention,
+    SparseLayerAttentionArgs, SparseShape,
 };
 
 /// The attention block's shape: its query heads, key/value heads and the width of each, the
@@ -64,10 +66,10 @@ pub struct IndexedAttentionBlock {
 
 impl IndexedAttentionBlock {
     /// Whether the fused attention and hyper-connection kernels serve this block on this device
-    /// and rank: SM 10.0, four tensor-parallel ranks, four streams of 2560 with gate rank 320,
-    /// 24 query heads of 256 over 2 key/value heads, an indexer of 4 heads of 128 keeping one
-    /// key per 4 positions and selecting 2048 positions, a ring of at most 8 rows, norms of
-    /// ε 10⁻⁶.
+    /// and rank: SM 10.0, a tensor axis and query heads of a [`SparseShape`] (each rank the
+    /// shape's heads), four streams of 2560 with gate rank 320, query heads of 256 over 2
+    /// key/value heads, an indexer of 4 heads of 128 keeping one key per 4 positions and
+    /// selecting 2048 positions, a ring of at most 8 rows, norms of ε 10⁻⁶.
     pub fn serves(
         streams: StreamShape,
         attention: IndexedShape,
@@ -76,12 +78,14 @@ impl IndexedAttentionBlock {
     ) -> Result<bool> {
         let sm100 =
             hlse::compute::properties().is_ok_and(|properties| properties.capability == (10, 0));
-        let heads = (attention.heads, attention.kv_heads, attention.head_dim);
+        let ranks = mesh.tensor.parts as usize;
+        let heads = SparseShape::of_ranks(ranks)
+            .is_some_and(|shape| shape.heads * shape.ranks == attention.heads);
         let index = (attention.index_heads, attention.index_dim, attention.ratio);
         Ok(sm100
-            && mesh.tensor.parts == 4
+            && heads
             && (streams.streams, streams.hidden, streams.rank) == (4, 2560, 320)
-            && heads == (24, 2, 256)
+            && (attention.kv_heads, attention.head_dim) == (2, 256)
             && index == (4, 128, 4)
             && attention.budget == 2048
             && (1..=8).contains(&attention.capacity)
@@ -129,6 +133,7 @@ impl IndexedAttentionBlock {
             let mut up_tiles = Tensor::unbound();
             call::<PackStreamGates>(PackStreamGatesArgs {
                 up: &up,
+                ranks: parts,
                 out: &mut up_tiles,
             })?;
             Ok(Hyper {
@@ -174,13 +179,13 @@ impl IndexedAttentionBlock {
 
         Ok(Self {
             attention: hyper(weights.at("attn_hyper_connection"))?,
-            projection_tiles: pack_dense_tiles(&projection)?,
+            projection_tiles: pack_dense_tiles(&projection, parts)?,
             projection,
             q_norm: bf16_gain(attn.at("q_norm"), head_dim)?,
             k_norm: bf16_gain(attn.at("k_norm"), head_dim)?,
             index_q_norm: bf16_gain(index.at("q_layernorm"), attention.index_dim)?,
             index_k_norm: bf16_gain(index.at("k_layernorm"), attention.index_dim)?,
-            o_proj_tiles: pack_dense_tiles(&o_proj)?,
+            o_proj_tiles: pack_dense_tiles(&o_proj, parts)?,
             o_proj,
             moe: hyper(weights.at("mlp_hyper_connection"))?,
             capacity: attention.capacity,
@@ -283,10 +288,11 @@ pub struct IndexedMoeLayer {
 }
 
 impl IndexedMoeLayer {
-    /// Whether the operator's kernels serve this layer on this device and rank
-    /// ([`super::GatedDeltaMoeLayer`]'s device and block shapes): 24 query heads of 256 over 2
-    /// key/value heads, an indexer of 4 heads of 128 keeping one key a 4 positions and selecting
-    /// 2048 positions, a ring of at most 8 rows, norms of ε 10⁻⁶.
+    /// Whether the operator's kernels serve this layer on this device and rank: the device and
+    /// placement of a fused layer (each rank of the tensor axis a block of every expert's
+    /// columns), the attention block [`IndexedAttentionBlock::serves`], 512 experts of which ten
+    /// are routed a token, and the routed and shared experts' intermediate columns of the axis's
+    /// [`SparseShape`] (each rank the shape's columns of each).
     ///
     /// # Errors
     ///
@@ -298,8 +304,13 @@ impl IndexedMoeLayer {
         eps: f32,
         mesh: &DeviceMesh,
     ) -> Result<bool> {
-        Ok(fused_device(mesh)?
-            && fused_blocks(streams, experts)
+        let columns = SparseShape::of_ranks(mesh.tensor.parts as usize).is_some_and(|shape| {
+            let width = shape.columns * shape.ranks;
+            (experts.width, experts.shared) == (width, width)
+        });
+        Ok(serves_placement(mesh)
+            && (experts.experts, experts.top) == (512, 10)
+            && columns
             && IndexedAttentionBlock::serves(streams, attention, eps, mesh)?)
     }
 
@@ -339,6 +350,13 @@ impl IndexedMoeLayer {
                 mesh.experts.parts, expert_tensor.parts
             )));
         }
+        let ranks = tensor.parts as usize;
+        let shape = SparseShape::of_ranks(ranks).ok_or_else(|| {
+            Error::new(format!(
+                "an indexed attention + routed experts layer runs at {:?} ranks, not {ranks}",
+                SparseShape::SUPPORTED.map(|shape| shape.ranks)
+            ))
+        })?;
         let block = IndexedAttentionBlock::new(weights.clone(), streams, attention, mesh)?;
         let hidden = streams.hidden;
 
@@ -357,7 +375,7 @@ impl IndexedMoeLayer {
                 (mlp.at("shared_expert_gate").at("weight"), &[]),
             ],
         )?;
-        let gate = padded(&gate, SPARSE_GATE_ROWS)?;
+        let gate = padded(&gate, shape.gate_rows())?;
         let shared_down = shared.at("down_proj").at("weight").select(
             &[hidden, shared_columns.len()],
             &[(1, std::slice::from_ref(&shared_columns))],
@@ -384,6 +402,7 @@ impl IndexedMoeLayer {
             second_global: &routed.down.scale,
             input_scale: routed.hidden_scale,
             intermediate_scale: routed.gated_scale,
+            ranks,
             first_tiles: &mut first_tiles,
             first_stream: &mut first_stream,
             second_tiles: &mut second_tiles,
@@ -393,7 +412,7 @@ impl IndexedMoeLayer {
 
         Ok(Self {
             block,
-            gate_tiles: pack_dense_tiles(&gate)?,
+            gate_tiles: pack_dense_tiles(&gate, ranks)?,
             gate,
             shared_down,
             first_tiles,
@@ -492,10 +511,12 @@ impl IndexedMoeLayer {
     }
 }
 
-fn pack_dense_tiles(weight: &Tensor) -> Result<Tensor> {
+/// `weight`'s four-row tiles, packed by the module of the layer's shape at `ranks` ranks.
+fn pack_dense_tiles(weight: &Tensor, ranks: usize) -> Result<Tensor> {
     let mut out = Tensor::unbound();
     call::<PackDenseTiles>(PackDenseTilesArgs {
         weight,
+        ranks,
         out: &mut out,
     })?;
     Ok(out)

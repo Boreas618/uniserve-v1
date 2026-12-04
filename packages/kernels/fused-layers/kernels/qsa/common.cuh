@@ -3,11 +3,12 @@
 // What every stage of the sparse layer's module shares: the layer's dimensions, element types and
 // the warp and block reductions its kernels are written with.
 //
-// The dimensions are the layer's at four tensor-parallel ranks: 2560 hidden features carried in
-// four hyper-connected streams, a 320-wide stream gate, six query heads of 256 and one key/value
-// head a rank, four index heads of 128, 512 routed experts of which a token takes ten, each a rank's
-// 160 intermediate columns. A launch's call structure states the token count; everything else is
-// fixed by these constants, and the operator refuses another shape before it launches.
+// The dimensions are the layer's: 2560 hidden features carried in four hyper-connected streams, a
+// 320-wide stream gate, one key/value head a rank, four index heads of 128, 512 routed experts of
+// which a token takes ten; and the rank's shape the module is compiled for (`shape.h`): its query
+// heads of 256 and its intermediate columns of each expert. A launch's call structure states the
+// token count; everything else is fixed by these constants, and the operator refuses another shape
+// before it launches.
 
 #pragma once
 
@@ -19,6 +20,8 @@
 
 #include <cstdint>
 
+#include "shape.h"
+
 namespace qsa {
 
 using bf16 = __nv_bfloat16;
@@ -26,14 +29,17 @@ using fp8 = __nv_fp8_e4m3;
 
 /// Hidden features, hyper-connected streams, the stream gate's rank, head width, index head width.
 constexpr int H = 2560, HC = 4, HR = 320, HD = 256, ID = 128;
-/// Columns of the dense projection a token's row holds: six heads of [query | gate] (3072), the
-/// key (256), the value (256), four index queries (512) and the raw index key (128).
-constexpr int QKV = 4224;
-/// Routed experts, experts a token takes, a rank's intermediate columns of one expert.
-constexpr int EXPERTS = 512, TOP = 10, ED = 160;
-/// Rows of the router's product: 512 router logits, the shared expert's 320 gate/up columns, its
-/// sigmoid gate, seven zero rows padding to a multiple of eight.
-constexpr int GATE_ROWS = 840;
+/// Columns of the dense projection a token's row holds: the rank's heads of [query | gate] (512
+/// each), the key (256), the value (256), four index queries (512) and the raw index key (128):
+/// 4224 at six heads, 2688 at three.
+constexpr int QKV = HEADS * 2 * HD + 2 * HD + 4 * ID + ID;
+/// Routed experts, experts a token takes (a rank's intermediate columns of one expert, `ED`, are
+/// the shape's).
+constexpr int EXPERTS = 512, TOP = 10;
+/// Rows of the router's product: 512 router logits, the shared expert's gate then up columns of
+/// the rank (`ED` each), its sigmoid gate, zero rows padding to a multiple of eight: 840 at 160
+/// columns, 680 at 80.
+constexpr int GATE_ROWS = (EXPERTS + 2 * ED + 1 + 7) / 8 * 8;
 /// Rows of a hyper-connection's down projection: 320 gate rows, 4 injection rows, 12 zero rows.
 constexpr int HC_DOWN_ROWS = 336;
 /// Positions a compressed index key stands for, groups a token selects, the selection's width:

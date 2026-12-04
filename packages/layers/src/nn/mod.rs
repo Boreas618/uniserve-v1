@@ -4,6 +4,7 @@ mod columns;
 mod diffusion;
 pub mod dspark;
 mod experts;
+mod fused;
 mod gated_delta;
 mod gated_delta_moe;
 mod hyper;

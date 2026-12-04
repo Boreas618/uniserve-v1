@@ -149,7 +149,10 @@ def _recorded_build() -> tuple[list, list, dict]:
         Path(os.environ.get("TMPDIR", "/tmp")) / f"qsa-metadata-{os.getpid()}"
     )
     output.mkdir(parents=True, exist_ok=True)
-    request = types.SimpleNamespace(package=KERNELS, output=output)
+    shape = {"ranks": WORLD, "heads": HEADS, "columns": EXPERT_COLUMNS}
+    request = types.SimpleNamespace(
+        package=KERNELS, output=output, field=shape.__getitem__
+    )
     saved = sys.modules.get("hlse_compile")
     sys.modules["hlse_compile"] = package
     try:
@@ -198,6 +201,10 @@ class Module:
                     "-fPIC,-fno-gnu-unique",
                     f"-I{ABI}",
                     *[f"-I{include}" for include in unit.includes],
+                    *[
+                        f"-D{name}={value}"
+                        for name, value in (unit.definitions or {}).items()
+                    ],
                     "-o",
                     str(obj),
                     str(unit.source),

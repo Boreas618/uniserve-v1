@@ -1,4 +1,14 @@
 // One block streams both expert projections through one tensor-memory allocation.
+//
+// An expert's first product runs in `qsa::EXPERT_SEGMENTS` 128-row segments of ten 256-value K
+// tiles each. A segment's rows are 64 gate rows then the matching 64 up rows, the last segment's
+// `qsa::EXPERT_LAST` gate then `qsa::EXPERT_LAST` up rows; within a segment the packed tiles
+// interleave gate and up in groups of 16 (`m -> (m / 32) * 16 + m % 16 + (m & 16 ? split : 0)`), so
+// each accumulator lane pair holds a gate value and its up value. Segment `s` produces the
+// activation's columns `64 s .. 64 s + 63`, of which `split` are the expert's; the epilogue writes
+// the others as zero FP4 codes with zero scales. The second product's K is the activation's
+// `qsa::DOWN_K` columns, padded past the expert's `qsa::ED`: the packed down weights hold zero codes
+// and zero scales there (`pack.cuh`), so a padded column adds `0 · 0 = 0` to every output.
 #include "fp4.h"
 #include <cutlass/cutlass.h>
 #include <cutlass/arch/barrier.h>
@@ -32,9 +42,10 @@ constexpr int WeightBytes = 16384 + 2048;
 static_assert(offsetof(Stage,b) == WeightBytes);
 
 using DownMma = Mma;
-using DownTile = Shape<_128,_16,_192>;
-using DownShapeA = decltype(partition_shape_A(DownMma{},Shape<_128,_192>{}));
-using DownShapeB = decltype(partition_shape_B(DownMma{},Shape<_16,_192>{}));
+using DownK = Int<qsa::DOWN_K>;
+using DownTile = Shape<_128,_16,DownK>;
+using DownShapeA = decltype(partition_shape_A(DownMma{},Shape<_128,DownK>{}));
+using DownShapeB = decltype(partition_shape_B(DownMma{},Shape<_16,DownK>{}));
 using DownLA = decltype(UMMA::tile_to_mma_shape(UMMA::Layout_K_SW32_Atom<E>{},DownShapeA{}));
 using DownLB = decltype(UMMA::tile_to_mma_shape(UMMA::Layout_K_SW32_Atom<E>{},DownShapeB{}));
 using DownLSA = decltype(SC::deduce_smem_layoutSFA(DownMma{},DownTile{}));
@@ -43,8 +54,19 @@ struct alignas(256) DownWeight {
     alignas(128) ArrayEngine<E,cosize_v<DownLA>> a;
     alignas(128) ArrayEngine<SF,cosize_v<DownLSA>> sfa;
 };
-static_assert(offsetof(DownWeight,sfa) == 12288);
-static_assert(sizeof(DownWeight) == 13824);
+static_assert(offsetof(DownWeight,sfa) == qsa::DOWN_VALUE_BYTES);
+static_assert(sizeof(DownWeight) == qsa::DOWN_TILE_BYTES);
+
+/// Whether segment 0 primes segment 1's first tiles across its epilogue: only when segment 1 is a
+/// whole segment, because the last segment's stages are zero-filled before its loads are issued.
+constexpr bool PRIME = qsa::EXPERT_SEGMENTS > 2
+    || (qsa::EXPERT_SEGMENTS == 2 && qsa::EXPERT_LAST == 64);
+
+/// The bytes of a K tile of the last segment: each of its four 64-value slabs (`128 rows · 32 B`)
+/// holds its `2 · EXPERT_LAST` rows first, then the tile's 2048 scale bytes whole (the scales of
+/// the padding rows are zero from the repack).
+constexpr int LAST_SLAB_BYTES = 2 * qsa::EXPERT_LAST * 32;
+constexpr int LAST_TILE_BYTES = 4 * LAST_SLAB_BYTES + 2048;
 
 constexpr int FirstStages = 3;
 constexpr int DownStages = 3;
@@ -66,7 +88,9 @@ struct Storage {
     alignas(16) uint64_t w_empty[DownStages];
     alignas(16) uint64_t m_done[2];
     alignas(16) uint32_t tmem;
-    alignas(16) uint8_t activation[3 * 16 * 36];
+    // A segment's activation for the second product: 16 tokens' 64 FP4 values (32 bytes each),
+    // then their four E4M3 scales.
+    alignas(16) uint8_t activation[qsa::EXPERT_SEGMENTS * 16 * 36];
 };
 constexpr int SharedBytes = int(sizeof(Storage));
 
@@ -87,21 +111,22 @@ __global__ void pack_first_tiles_kernel(const uint8_t* w, const uint8_t* ws, uin
     auto sa16 = recast<uint128_t>(sa);
     for (int i = threadIdx.x; i < 128 * 8; i += 128) {
         int r = i / 8, k = i % 8 * 32;
-        bool valid = m0 + r < 320;
-        int split = m0 < 256 ? 64 : 32;
+        bool valid = m0 + r < 2 * qsa::ED;
+        int split = qsa::expert_split(m0);
         int source_row = valid ? (r / 32) * 16 + r % 16 + ((r & 16) ? split : 0) : r;
         copy16(&sa16(make_coord(r,(k % 64) / 32),0,k / 64),
-            w + (int64_t(e) * 320 + (valid ? m0 + source_row : 0)) * 1280 + (k0 + k) / 2,valid);
+            w + (int64_t(e) * (2 * qsa::ED) + (valid ? m0 + source_row : 0)) * 1280 + (k0 + k) / 2,
+            valid);
     }
     #pragma unroll
     for (int kb = 0; kb < 4; ++kb) {
         int r = threadIdx.x;
-        bool valid = m0 + r < 320;
-        int split = m0 < 256 ? 64 : 32;
+        bool valid = m0 + r < 2 * qsa::ED;
+        int split = qsa::expert_split(m0);
         int source_row = valid ? (r / 32) * 16 + r % 16 + ((r & 16) ? split : 0) : r;
         uint32_t destination = uint32_t(__cvta_generic_to_shared(
             reinterpret_cast<uint8_t*>(stage.sfa.begin()) + sf_offset(r,kb * 64,256)));
-        const uint8_t* source = ws + int64_t(e) * 384 * 160
+        const uint8_t* source = ws + int64_t(e) * qsa::EXPERT_ROWS * 160
             + sf_offset(m0 + source_row,k0 + kb * 64,2560);
         int bytes = valid ? 4 : 0;
         asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
@@ -110,7 +135,8 @@ __global__ void pack_first_tiles_kernel(const uint8_t* w, const uint8_t* ws, uin
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     auto* source = reinterpret_cast<const uint4*>(&stage);
-    auto* destination = reinterpret_cast<uint4*>(packed + (int64_t(e) * 30 + tile) * WeightBytes);
+    auto* destination = reinterpret_cast<uint4*>(
+        packed + (int64_t(e) * (qsa::EXPERT_SEGMENTS * 10) + tile) * WeightBytes);
     for (int i = threadIdx.x; i < WeightBytes / 16; i += 128) destination[i] = source[i];
 }
 __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
@@ -120,14 +146,17 @@ __device__ __forceinline__ void prefetch(Stage& stage, uint64_t& full,
     auto sb = make_tensor(make_smem_ptr(stage.b.begin()), LB{});
     auto sb16 = recast<uint128_t>(sb);
     if (producer == 0) {
-        const uint8_t* source = tiled + (int64_t(e) * 30 + (m0 / 128) * 10 + k0 / 256) * WeightBytes;
-        if (m0 == 256) {
-            set_barrier_transaction_bytes(full,10240);
+        const uint8_t* source = tiled
+            + (int64_t(e) * (qsa::EXPERT_SEGMENTS * 10) + (m0 / 128) * 10 + k0 / 256) * WeightBytes;
+        if (qsa::EXPERT_LAST < 64 && m0 == qsa::EXPERT_LAST_ROW) {
+            set_barrier_transaction_bytes(full,LAST_TILE_BYTES);
             auto* destination = reinterpret_cast<uint8_t*>(&stage);
-            // Each K=64 slab stores 64 valid rows followed by 64 zero rows.
+            // Each K=64 slab stores `2 · EXPERT_LAST` valid rows followed by zero rows, which the
+            // stage holds from the segment's zero fill.
             #pragma unroll
             for (int slab = 0; slab < 4; ++slab)
-                SM90_BULK_COPY_G2S::copy(source + slab * 4096,&full,destination + slab * 4096,2048);
+                SM90_BULK_COPY_G2S::copy(source + slab * 4096,&full,destination + slab * 4096,
+                    LAST_SLAB_BYTES);
             SM90_BULK_COPY_G2S::copy(source + 16384,&full,destination + 16384,2048);
         } else {
             set_barrier_transaction_bytes(full,WeightBytes);
@@ -168,7 +197,7 @@ __device__ __forceinline__ void load_down_weight(DownWeight& stage, uint64_t& re
     const uint8_t* tiled, int e, int tile) {
     if (threadIdx.x == 0) {
         set_barrier_transaction_bytes(ready, sizeof(DownWeight));
-        SM90_BULK_COPY_G2S::copy(tiled + (int64_t(e) * 20 + tile) * 13824,
+        SM90_BULK_COPY_G2S::copy(tiled + (int64_t(e) * 20 + tile) * qsa::DOWN_TILE_BYTES,
             &ready, &stage, sizeof(DownWeight));
     }
 }
@@ -265,7 +294,7 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
     for (int s = 0; s < FirstStages; ++s) {
         reinterpret_cast<uint4*>(st.f.stages[s].sfb.begin())[tid] = make_uint4(0, 0, 0, 0);
     }
-    if (tid < 108) {
+    if (tid < qsa::EXPERT_SEGMENTS * 36) {
         reinterpret_cast<uint4*>(st.activation)[tid] = make_uint4(0, 0, 0, 0);
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -273,7 +302,8 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
 
     // First projection: 3-stage ring with per-stage TMEM scale factors (`16 + 3 * 32 = 112 <= 128`
     // cols, 3 CTAs/SM) so consecutive K-tiles pipeline continuously without waiting for the prior
-    // tile's UMMA to finish, and segment 0 primes segment 1's first 3 tiles across its epilogue.
+    // tile's UMMA to finish, and segment 0 primes segment 1's first 3 tiles across its epilogue
+    // (`PRIME`).
     Mma mma;
     auto cta = mma.get_slice(0);
     auto identity = make_identity_tensor(Shape<_128,_16>{});
@@ -297,28 +327,35 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
     const float inv_6g = __frcp_rn(6.f * global);
 
     #pragma unroll 1
-    for (int segment = 0; segment < 3; ++segment) {
+    for (int segment = 0; segment < qsa::EXPERT_SEGMENTS; ++segment) {
         const int m0 = segment * 128;
         const int gbase = segment * 10;
         uint8_t* activation = st.activation + segment * 16 * 36;
         uint8_t* activation_sf = activation + 16 * 32;
-        if (m0 == 256) {
+        if (qsa::EXPERT_LAST < 64 && m0 == qsa::EXPERT_LAST_ROW) {
+            // The last segment's loads fill only the first `LAST_SLAB_BYTES` of each slab: zero
+            // the rest (16-byte words `LAST_SLAB_BYTES / 16 .. 255` of a slab's 256) once.
             #pragma unroll
             for (int s = 0; s < FirstStages; ++s) {
                 auto* words = reinterpret_cast<uint4*>(&st.f.stages[s]);
                 #pragma unroll
-                for (int slab = 0; slab < 4; ++slab)
-                    words[slab * 256 + 128 + tid] = make_uint4(0, 0, 0, 0);
+                for (int slab = 0; slab < 4; ++slab) {
+                    #pragma unroll
+                    for (int w = LAST_SLAB_BYTES / 16; w < 256; w += 128)
+                        if (w + 128 <= 256 || w + tid < 256)
+                            words[slab * 256 + w + tid] = make_uint4(0, 0, 0, 0);
+                }
             }
             asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
             __syncthreads();
         }
 
         if (tid >= 64) {
-            // Segment 0 issues tiles 0..12 (all 10 of seg 0 + primes seg 1 tiles 0..2);
-            // segment 1 issues remaining tiles 13..19; segment 2 issues tiles 20..29 (half-slab).
-            const int g_start = (segment == 1) ? 13 : gbase;
-            const int g_end = (segment == 0) ? 13 : (gbase + 10);
+            // With `PRIME`, segment 0 issues tiles 0..12 (all 10 of seg 0 + primes seg 1 tiles
+            // 0..2) and segment 1 the remaining tiles 13..19; every other segment issues its own ten
+            // (the last one partial slabs).
+            const int g_start = (segment == 1 && PRIME) ? 13 : gbase;
+            const int g_end = (segment == 0 && PRIME) ? 13 : (gbase + 10);
             #pragma unroll 1
             for (int g = g_start; g < g_end; ++g) {
                 const int slot = g % FirstStages;
@@ -383,7 +420,9 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
         __syncthreads();
         copy(t2r, source, values);
         cutlass::arch::fence_view_async_tmem_load();
-        int split = m0 < 256 ? 64 : 32;
+        // Columns `d >= split` of the segment are padding: `value` stays 0, so they are written as
+        // zero codes under a zero scale.
+        int split = qsa::expert_split(m0);
         #pragma unroll
         for (int i = 0; i < size(values); i += 2) {
             int m = get<0>(coordinates(i)), first_n = get<1>(coordinates(i));
@@ -447,19 +486,20 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
     }
     for (int i = tid; i < sizeof(st.d.sfb) / sizeof(uint4); i += 128)
         reinterpret_cast<uint4*>(st.d.sfb.begin())[i] = make_uint4(0, 0, 0, 0);
-    if (tid < 96) {
-        int n = tid / 6, k = tid % 6 * 32;
+    // 16 tokens' `DOWN_K` FP4 values, 32 a thread, and their scales, one 64-value step a thread.
+    if (tid < 16 * (qsa::DOWN_K / 32)) {
+        int n = tid / (qsa::DOWN_K / 32), k = tid % (qsa::DOWN_K / 32) * 32;
         auto* segment = st.activation + (k / 64) * 16 * 36;
         uint4 packed = *reinterpret_cast<const uint4*>(segment + n * 32 + (k % 64) / 2);
         *reinterpret_cast<uint4*>(&sb16(make_coord(n, (k % 64) / 32), 0, k / 64)) = packed;
     }
     __syncthreads();
-    if (tid < 48) {
-        int n = tid / 3, kb = tid % 3;
+    if (tid < 16 * qsa::EXPERT_SEGMENTS) {
+        int n = tid / qsa::EXPERT_SEGMENTS, kb = tid % qsa::EXPERT_SEGMENTS;
         auto* segment = st.activation + 16 * 32 + kb * 16 * 36;
         uint32_t scale = *reinterpret_cast<const uint32_t*>(segment + n * 4);
         *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(st.d.sfb.begin())
-            + sf_offset(n, kb * 64, 192)) = scale;
+            + sf_offset(n, kb * 64, qsa::DOWN_K)) = scale;
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncthreads();
@@ -485,7 +525,7 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
         auto& dacc = (buf == 0) ? acc0 : acc1;
         mma.accumulate_ = UMMA::ScaleOut::Zero;
         #pragma unroll
-        for (int kb = 0; kb < 3; ++kb) {
+        for (int kb = 0; kb < qsa::DOWN_K / 64; ++kb) {
             gemm(mma.with(mma.accumulate_, dtsa(_,_,kb), dtsb(_,_,kb)),
                 ra(_,_,kb), rb(_,_,kb), dacc);
             mma.accumulate_ = UMMA::ScaleOut::One;
@@ -555,7 +595,8 @@ __global__ void expert_fused_kernel(const uint8_t* x, const uint8_t* xs,
 
 cudaError_t qsa_pack_first_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* packed,
     cudaStream_t stream) {
-    fused_fp4::pack_first_tiles_kernel<<<dim3(512, 30), 128, 0, stream>>>(w, ws, packed);
+    fused_fp4::pack_first_tiles_kernel<<<dim3(512, qsa::EXPERT_SEGMENTS * 10), 128, 0, stream>>>(
+        w, ws, packed);
     return cudaGetLastError();
 }
 

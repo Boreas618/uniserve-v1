@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The layer's two all-reduces: a four-rank BF16 sum through the operator's own symmetric buffer,
-// FlashInfer's one-shot Lamport protocol over three rotating buffers.
+// The layer's two all-reduces: a BF16 sum over the axis's `RANKS` ranks through the operator's own
+// symmetric buffer, FlashInfer's one-shot Lamport protocol over three rotating buffers.
 //
 // Every rank stores its share of a row through the multicast address, so it lands in the same
 // buffer slot of every rank, then spins on its own memory until every peer's share has arrived:
@@ -11,6 +11,13 @@
 // back to the sentinel (its dirty extent), so the buffer a call uses was cleared two calls before
 // it, after every rank had read it: three buffers keep a slow rank's reads apart from a fast
 // rank's next stores.
+//
+// A row's slots hold every rank's share, `[row][rank][H]`. Each rank polls its peers in the order
+// `rank + 1, rank + 2, ...` (mod `RANKS`) and sums the shares in the canonical rank order `0, 1,
+// ..., RANKS - 1` on every rank, so every rank computes the same bits. The sum over eight ranks
+// adds eight shares of three heads (or 80 expert columns) each where four ranks add four shares
+// of six (or 160): the partition, and with it the rounding of each share and the order of the
+// shares' sum, is the shape's.
 //
 // The protocol's state is this rank's own: 16 32-bit words of the buffer's `local` memory, zeroed
 // when the buffer was reserved (`collective::symmetric`).
@@ -36,6 +43,67 @@ constexpr int LAMPORT_INDEX = 0, LAMPORT_DIRTY = 1, LAMPORT_STAGES = 3, LAMPORT_
 
 /// The sentinel of an empty 32-bit slot.
 constexpr uint32_t LAMPORT_EMPTY = 0x80000000u;
+
+/// The peer a rank polls at `offset` (1 .. RANKS - 1) of its polling order.
+__device__ __forceinline__ int lamport_peer(int rank, int offset) {
+    return (rank + offset) & (RANKS - 1);
+}
+
+/// The share of rank `i` in the canonical sum order: this rank's own share `own` at `i == rank`,
+/// else the polled share of the peer that is rank `i` (`got[p]` is peer `lamport_peer(rank, p +
+/// 1)`'s). A chain of selects over the peers, so the shares stay in registers.
+template<typename T>
+__device__ __forceinline__ T lamport_ordered(const T& own, const T (&got)[RANKS - 1], int rank,
+    int i) {
+    T value = got[RANKS - 2];
+    #pragma unroll
+    for (int p = RANKS - 3; p >= 0; --p) value = lamport_peer(rank, p + 1) == i ? got[p] : value;
+    return rank == i ? own : value;
+}
+
+/// Polls every peer's share into `got` until none holds the sentinel: `load(p)` reads peer
+/// `lamport_peer(rank, p + 1)`'s slot, `empty(v)` whether a share has not arrived. Every peer's
+/// load is issued back to back, then only the pending peers' again.
+template<typename T, typename Load, typename Empty>
+__device__ __forceinline__ void lamport_poll(T (&got)[RANKS - 1], Load load, Empty empty) {
+    #pragma unroll
+    for (int p = 0; p < RANKS - 1; ++p) got[p] = load(p);
+    uint32_t pending = 0u;
+    #pragma unroll
+    for (int p = 0; p < RANKS - 1; ++p) pending |= empty(got[p]) ? (1u << p) : 0u;
+    while (pending != 0u) {
+        #pragma unroll
+        for (int p = 0; p < RANKS - 1; ++p)
+            if (pending & (1u << p)) got[p] = load(p);
+        #pragma unroll
+        for (int p = 0; p < RANKS - 1; ++p)
+            if ((pending & (1u << p)) && !empty(got[p])) pending &= ~(1u << p);
+    }
+}
+
+/// A relaxed system-scope load of a peer's 8-byte or 16-byte share.
+__device__ __forceinline__ uint2 lamport_load(const uint2* pointer) {
+    uint2 v;
+    asm volatile("ld.relaxed.sys.global.v2.b32 {%0,%1}, [%2];"
+        : "=r"(v.x), "=r"(v.y) : "l"(pointer));
+    return v;
+}
+
+__device__ __forceinline__ uint4 lamport_load(const uint4* pointer) {
+    uint4 v;
+    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(pointer));
+    return v;
+}
+
+__device__ __forceinline__ bool lamport_empty(uint2 v) {
+    return v.x == LAMPORT_EMPTY || v.y == LAMPORT_EMPTY;
+}
+
+__device__ __forceinline__ bool lamport_empty(uint4 v) {
+    return v.x == LAMPORT_EMPTY || v.y == LAMPORT_EMPTY ||
+           v.z == LAMPORT_EMPTY || v.w == LAMPORT_EMPTY;
+}
 
 /// A Lamport exchange's view of the symmetric buffer and its state.
 struct Lamport {
@@ -112,8 +180,8 @@ __device__ __forceinline__ uint32_t lamport_clean_word(uint32_t word) {
 }
 
 /// The exchange of four-row steps: each warp holds four BF16 values of one row (`payload`), the
-/// buffer's slots are `[row][rank][H]`. A leader lane stores, every lane of the warp then waits
-/// with its leader; the result is `rows` rows of the sum.
+/// buffer's slots are `[row][rank][H]` over `RANKS` ranks. A leader lane stores, every lane of the
+/// warp then waits with its leader; the result is `rows` rows of the sum.
 struct LamportFour : Lamport {
     /// A warp's exchange of the single values `value` (lane `4 r + c` holds row `r`, channel
     /// `blockIdx.x * 4 + c`), written to `output`'s first `rows` rows.
@@ -137,60 +205,31 @@ struct LamportFour : Lamport {
         auto* receiving = reinterpret_cast<const bf16*>(receive());
         // Broadcast first so NVSwitch transit overlaps the previous buffer's local clear.
         if (leader) {
-            auto* dst = reinterpret_cast<uint2*>(sending + row * H * 4 + rank * H + channel);
+            auto* dst = reinterpret_cast<uint2*>(sending + row * H * RANKS + rank * H + channel);
             asm volatile("st.relaxed.sys.global.v2.b32 [%0], {%1,%2};"
                 :: "l"(dst), "r"(payload.x), "r"(payload.y) : "memory");
         }
         clear_dirty(blockIdx.x * 32 + threadIdx.x, gridDim.x * 32);
         __syncwarp();
-        if (lane == 0) arrive_and_rotate(gridDim.x, 4 * H * 4 * sizeof(bf16));
+        if (lane == 0) arrive_and_rotate(gridDim.x, 4 * H * RANKS * sizeof(bf16));
         if (leader) {
-            const int p0 = (rank + 1) & 3;
-            const int p1 = (rank + 2) & 3;
-            const int p2 = (rank + 3) & 3;
-            const bf16* ptr0 = receiving + row * H * 4 + p0 * H + channel;
-            const bf16* ptr1 = receiving + row * H * 4 + p1 * H + channel;
-            const bf16* ptr2 = receiving + row * H * 4 + p2 * H + channel;
-            uint2 r0, r1, r2;
-            // Issue all 3 remote peer loads back-to-back in flight, then retry only pending peers.
-            asm volatile("ld.relaxed.sys.global.v2.b32 {%0,%1}, [%2];"
-                : "=r"(r0.x), "=r"(r0.y) : "l"(ptr0));
-            asm volatile("ld.relaxed.sys.global.v2.b32 {%0,%1}, [%2];"
-                : "=r"(r1.x), "=r"(r1.y) : "l"(ptr1));
-            asm volatile("ld.relaxed.sys.global.v2.b32 {%0,%1}, [%2];"
-                : "=r"(r2.x), "=r"(r2.y) : "l"(ptr2));
-            uint32_t pending =
-                ((r0.x == LAMPORT_EMPTY || r0.y == LAMPORT_EMPTY) ? 1u : 0u) |
-                ((r1.x == LAMPORT_EMPTY || r1.y == LAMPORT_EMPTY) ? 2u : 0u) |
-                ((r2.x == LAMPORT_EMPTY || r2.y == LAMPORT_EMPTY) ? 4u : 0u);
-            while (pending != 0u) {
-                if (pending & 1u) {
-                    asm volatile("ld.relaxed.sys.global.v2.b32 {%0,%1}, [%2];"
-                        : "=r"(r0.x), "=r"(r0.y) : "l"(ptr0));
-                }
-                if (pending & 2u) {
-                    asm volatile("ld.relaxed.sys.global.v2.b32 {%0,%1}, [%2];"
-                        : "=r"(r1.x), "=r"(r1.y) : "l"(ptr1));
-                }
-                if (pending & 4u) {
-                    asm volatile("ld.relaxed.sys.global.v2.b32 {%0,%1}, [%2];"
-                        : "=r"(r2.x), "=r"(r2.y) : "l"(ptr2));
-                }
-                if ((pending & 1u) && r0.x != LAMPORT_EMPTY && r0.y != LAMPORT_EMPTY) pending &= ~1u;
-                if ((pending & 2u) && r1.x != LAMPORT_EMPTY && r1.y != LAMPORT_EMPTY) pending &= ~2u;
-                if ((pending & 4u) && r2.x != LAMPORT_EMPTY && r2.y != LAMPORT_EMPTY) pending &= ~4u;
-            }
-            // Place ranks in canonical (0, 1, 2, 3) order purely in registers for 0-ULP sum order.
-            const uint2 v0 = (rank == 0) ? payload : (p0 == 0 ? r0 : (p1 == 0 ? r1 : r2));
-            const uint2 v1 = (rank == 1) ? payload : (p0 == 1 ? r0 : (p1 == 1 ? r1 : r2));
-            const uint2 v2 = (rank == 2) ? payload : (p0 == 2 ? r0 : (p1 == 2 ? r1 : r2));
-            const uint2 v3 = (rank == 3) ? payload : (p0 == 3 ? r0 : (p1 == 3 ? r1 : r2));
-            const uint2 ordered[4] = {v0, v1, v2, v3};
+            const uint2* slots[RANKS - 1];
+            #pragma unroll
+            for (int p = 0; p < RANKS - 1; ++p)
+                slots[p] = reinterpret_cast<const uint2*>(
+                    receiving + row * H * RANKS + lamport_peer(rank, p + 1) * H + channel);
+            // Issue every peer's load back to back in flight, then retry only pending peers.
+            uint2 got[RANKS - 1];
+            lamport_poll(got, [&](int p) { return lamport_load(slots[p]); },
+                [](uint2 v) { return lamport_empty(v); });
+            // Sum the ranks in canonical (0, 1, ..., RANKS - 1) order, in registers, for 0-ULP
+            // agreement across ranks.
             float sum[4] = {};
             #pragma unroll
-            for (int peer = 0; peer < 4; ++peer) {
-                const float2 lo = unpack_bf16_pair(ordered[peer].x);
-                const float2 hi = unpack_bf16_pair(ordered[peer].y);
+            for (int peer = 0; peer < RANKS; ++peer) {
+                const uint2 share = lamport_ordered(payload, got, rank, peer);
+                const float2 lo = unpack_bf16_pair(share.x);
+                const float2 hi = unpack_bf16_pair(share.y);
                 sum[0] += lo.x;
                 sum[1] += lo.y;
                 sum[2] += hi.x;
@@ -210,7 +249,7 @@ struct LamportPacked : Lamport {
         const unsigned index = blockIdx.x * blockDim.x + threadIdx.x;
         const unsigned row = index / (H / 8);
         const unsigned channel = index % (H / 8);
-        const unsigned offset = row * (H / 8) * 4 + rank * (H / 8) + channel;
+        const unsigned offset = row * (H / 8) * RANKS + rank * (H / 8) + channel;
         auto* sending = reinterpret_cast<uint4*>(send());
         auto* receiving = reinterpret_cast<const uint4*>(receive());
         // Broadcast first so NVSwitch transit overlaps the previous buffer's local clear.
@@ -226,63 +265,35 @@ struct LamportPacked : Lamport {
         clear_dirty(index, gridDim.x * blockDim.x);
         // Every thread has consumed `state[0..7]` and finished clearing before rotating state.
         __syncthreads();
-        if (threadIdx.x == 0) arrive_and_rotate(gridDim.x, unsigned(packs) * 16u * 4u);
+        if (threadIdx.x == 0) arrive_and_rotate(gridDim.x, unsigned(packs) * 16u * RANKS);
         if (index < unsigned(packs)) {
-            const int p0 = (rank + 1) & 3;
-            const int p1 = (rank + 2) & 3;
-            const int p2 = (rank + 3) & 3;
-            const uint4* ptr0 = receiving + row * (H / 8) * 4 + p0 * (H / 8) + channel;
-            const uint4* ptr1 = receiving + row * (H / 8) * 4 + p1 * (H / 8) + channel;
-            const uint4* ptr2 = receiving + row * (H / 8) * 4 + p2 * (H / 8) + channel;
-            uint4 r0, r1, r2;
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r0.x), "=r"(r0.y), "=r"(r0.z), "=r"(r0.w) : "l"(ptr0));
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r1.x), "=r"(r1.y), "=r"(r1.z), "=r"(r1.w) : "l"(ptr1));
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r2.x), "=r"(r2.y), "=r"(r2.z), "=r"(r2.w) : "l"(ptr2));
-            auto empty_u4 = [](uint4 v) __attribute__((always_inline)) -> bool {
-                return v.x == LAMPORT_EMPTY || v.y == LAMPORT_EMPTY ||
-                       v.z == LAMPORT_EMPTY || v.w == LAMPORT_EMPTY;
-            };
-            uint32_t pending =
-                (empty_u4(r0) ? 1u : 0u) | (empty_u4(r1) ? 2u : 0u) | (empty_u4(r2) ? 4u : 0u);
-            while (pending != 0u) {
-                if (pending & 1u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r0.x), "=r"(r0.y), "=r"(r0.z), "=r"(r0.w) : "l"(ptr0));
+            const uint4* slots[RANKS - 1];
+            #pragma unroll
+            for (int p = 0; p < RANKS - 1; ++p)
+                slots[p] = receiving + row * (H / 8) * RANKS + lamport_peer(rank, p + 1) * (H / 8)
+                    + channel;
+            uint4 got[RANKS - 1];
+            lamport_poll(got, [&](int p) { return lamport_load(slots[p]); },
+                [](uint4 v) { return lamport_empty(v); });
+            // Each BF16 pair summed in canonical rank order: ((s0 + s1) + s2) + ...
+            auto sum_word = [&](int word) __attribute__((always_inline)) -> uint32_t {
+                float lo = 0.f, hi = 0.f;
+                #pragma unroll
+                for (int peer = 0; peer < RANKS; ++peer) {
+                    const uint4 share = lamport_ordered(payload, got, rank, peer);
+                    const uint32_t bits = word == 0 ? share.x : word == 1 ? share.y
+                        : word == 2 ? share.z : share.w;
+                    const float2 f = unpack_bf16_pair(bits);
+                    lo = peer == 0 ? f.x : lo + f.x;
+                    hi = peer == 0 ? f.y : hi + f.y;
                 }
-                if (pending & 2u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r1.x), "=r"(r1.y), "=r"(r1.z), "=r"(r1.w) : "l"(ptr1));
-                }
-                if (pending & 4u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r2.x), "=r"(r2.y), "=r"(r2.z), "=r"(r2.w) : "l"(ptr2));
-                }
-                if ((pending & 1u) && !empty_u4(r0)) pending &= ~1u;
-                if ((pending & 2u) && !empty_u4(r1)) pending &= ~2u;
-                if ((pending & 4u) && !empty_u4(r2)) pending &= ~4u;
-            }
-            const uint4 v0 = (rank == 0) ? payload : (p0 == 0 ? r0 : (p1 == 0 ? r1 : r2));
-            const uint4 v1 = (rank == 1) ? payload : (p0 == 1 ? r0 : (p1 == 1 ? r1 : r2));
-            const uint4 v2 = (rank == 2) ? payload : (p0 == 2 ? r0 : (p1 == 2 ? r1 : r2));
-            const uint4 v3 = (rank == 3) ? payload : (p0 == 3 ? r0 : (p1 == 3 ? r1 : r2));
-            auto sum_word = [](uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3)
-                __attribute__((always_inline)) -> uint32_t {
-                const float2 f0 = unpack_bf16_pair(w0);
-                const float2 f1 = unpack_bf16_pair(w1);
-                const float2 f2 = unpack_bf16_pair(w2);
-                const float2 f3 = unpack_bf16_pair(w3);
-                const float lo = ((f0.x + f1.x) + f2.x) + f3.x;
-                const float hi = ((f0.y + f1.y) + f2.y) + f3.y;
                 return pack_bf16_pair(lo, hi);
             };
             uint4 result;
-            result.x = sum_word(v0.x, v1.x, v2.x, v3.x);
-            result.y = sum_word(v0.y, v1.y, v2.y, v3.y);
-            result.z = sum_word(v0.z, v1.z, v2.z, v3.z);
-            result.w = sum_word(v0.w, v1.w, v2.w, v3.w);
+            result.x = sum_word(0);
+            result.y = sum_word(1);
+            result.z = sum_word(2);
+            result.w = sum_word(3);
             output[index] = result;
         }
     }

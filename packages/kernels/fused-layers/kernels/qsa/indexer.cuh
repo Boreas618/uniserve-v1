@@ -2,10 +2,10 @@
 //
 // The attention block's epilogue of the dense projection and the indexer's scores.
 //
-// `prepare_kernel` turns a token's projected row (`[q | gate] × 6, k, v, index q × 4, raw index
-// key`, 4224 columns) into what the attention and the indexer read:
+// `prepare_kernel` turns a token's projected row (`[q | gate] × HEADS, k, v, index q × 4, raw
+// index key`, `QKV` columns) into what the attention and the indexer read:
 //
-//   query[h]       = bf16(rope(gemma(q_h; q_norm)))                     six heads of 256
+//   query[h]       = bf16(rope(gemma(q_h; q_norm)))                     the rank's heads of 256
 //   key            = bf16(rope(gemma(k; k_norm))),  value = v           into a BF16 cache, or staged
 //                                                                         for the runtime's write
 //   index_query[h] = bf16(rope(gemma(iq_h; index_q_norm)))              four heads of 128
@@ -97,8 +97,16 @@ struct Prepare {
 
 /// The largest ring a request keeps.
 constexpr int RING_ROWS = 8;
-/// Columns of the projected row: the key, the value, the index queries, the raw index key.
-constexpr int KEY_COLUMN = 3072, VALUE_COLUMN = 3328, INDEX_COLUMN = 3584, RAW_COLUMN = 4096;
+/// Columns of the projected row: the key after the rank's heads' `[q | gate]` pairs, the value,
+/// the index queries, the raw index key.
+constexpr int KEY_COLUMN = HEADS * 2 * HD, VALUE_COLUMN = KEY_COLUMN + HD,
+              INDEX_COLUMN = VALUE_COLUMN + HD, RAW_COLUMN = INDEX_COLUMN + 4 * ID;
+static_assert(RAW_COLUMN + ID == QKV, "the projected row's columns");
+
+/// The warps of a token row's block of `prepare_kernel`: a query head's each, the key's with the
+/// value's, then an index head's each (eleven at six heads, eight at three).
+constexpr int KEY_WARP = HEADS, INDEX_WARP = HEADS + 1, PREPARE_WARPS = HEADS + 5;
+constexpr int PREPARE_THREADS = 32 * PREPARE_WARPS;
 
 /// cos and sin of `position` for channel `lane` (and `lane + 32`), rounded to BF16.
 __device__ __forceinline__ void rotation(int64_t position, float frequency, float& co, float& si) {
@@ -235,14 +243,14 @@ __device__ __forceinline__ void prepare_request(const Prepare& p, int t, int lan
     }
 }
 
-/// Blocks `[0, rows)`: a token row each, eleven warps (six query heads, the key with the value,
-/// four index heads). Blocks `[rows, 2 · rows)`: the request whose first token is the block's row
+/// Blocks `[0, rows)`: a token row each, `PREPARE_WARPS` warps (the rank's query heads, the key
+/// with the value, four index heads). Blocks `[rows, 2 · rows)`: the request whose first token is the block's row
 /// minus `rows`, one warp. Launched as a programmatic dependent of the projection: before the grid
 /// dependency it reads only parameters (the norms' gains, the rotary frequencies) and writes
 /// nothing; the step's columns (`live`, `leading`, `position`, ...), which an earlier kernel of the
 /// step may still be writing when this one starts, and every output follow it.
 template<bool Dependency>
-__global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows) {
+__global__ __launch_bounds__(PREPARE_THREADS) void prepare_kernel(const Prepare p, int rows) {
     cudaTriggerProgrammaticLaunchCompletion();
     int lane = threadIdx.x & 31, warp = threadIdx.x / 32;
     if (blockIdx.x >= rows) {
@@ -253,37 +261,39 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
         prepare_request(p, t, lane);
         return;
     }
-    // The warp's gains: a query head's eight (warps 0-5), the key's eight (warp 6), an index head's
-    // four (warps 7-10).
-    const bf16* weight = warp < 6 ? p.q_norm : warp == 6 ? p.k_norm : p.index_q_norm;
+    // The warp's gains: a query head's eight (warps below `KEY_WARP`), the key's eight
+    // (`KEY_WARP`), an index head's four (the four from `INDEX_WARP`).
+    const bf16* weight = warp < KEY_WARP ? p.q_norm : warp == KEY_WARP ? p.k_norm : p.index_q_norm;
     float gain[8];
     #pragma unroll
-    for (int j = 0; j < 8; ++j) gain[j] = j < 4 || warp < 7 ? float(weight[lane + 32 * j]) : 0.f;
+    for (int j = 0; j < 8; ++j)
+        gain[j] = j < 4 || warp < INDEX_WARP ? float(weight[lane + 32 * j]) : 0.f;
     float frequency = p.inv_freq[lane];
     if constexpr (Dependency) cudaGridDependencySynchronize();
     int64_t row = blockIdx.x;
     bool live = row < p.tokens && p.live[row];
     if (!live) {
         // A row of no request: zeros, so nothing downstream reads unwritten memory.
-        if (warp < 6)
+        if (warp < KEY_WARP)
             for (int d = lane; d < HD; d += 32) {
-                if (p.query_fp8) reinterpret_cast<fp8*>(p.query)[(row * 6 + warp) * HD + d] = fp8(0.f);
-                else reinterpret_cast<bf16*>(p.query)[(row * 6 + warp) * HD + d] = __float2bfloat16_rn(0.f);
+                if (p.query_fp8) reinterpret_cast<fp8*>(p.query)[(row * HEADS + warp) * HD + d] = fp8(0.f);
+                else reinterpret_cast<bf16*>(p.query)[(row * HEADS + warp) * HD + d] = __float2bfloat16_rn(0.f);
             }
-        else if (warp == 6 && !p.cache_keys)
+        else if (warp == KEY_WARP && !p.cache_keys)
             for (int d = lane; d < HD; d += 32) {
                 p.key[row * HD + d] = __float2bfloat16_rn(0.f);
                 p.value[row * HD + d] = __float2bfloat16_rn(0.f);
             }
-        else if (warp >= 7)
-            for (int d = lane; d < ID; d += 32) p.index_query[(row * 4 + warp - 7) * ID + d] = __float2bfloat16_rn(0.f);
+        else if (warp >= INDEX_WARP)
+            for (int d = lane; d < ID; d += 32)
+                p.index_query[(row * 4 + warp - INDEX_WARP) * ID + d] = __float2bfloat16_rn(0.f);
         return;
     }
     int64_t position = p.position[row];
     float co, si;
     rotation(position, frequency, co, si);
-    if (warp >= 7) {
-        int head = warp - 7;
+    if (warp >= INDEX_WARP) {
+        int head = warp - INDEX_WARP;
         const bf16* raw = p.projected + row * QKV + INDEX_COLUMN + head * ID;
         float v[4];
         #pragma unroll
@@ -295,18 +305,18 @@ __global__ __launch_bounds__(352) void prepare_kernel(const Prepare p, int rows)
         return;
     }
     // A query head, or the key with the value: RMSNorm, rotation.
-    const bf16* raw = p.projected + row * QKV + (warp < 6 ? warp * 512 : KEY_COLUMN);
+    const bf16* raw = p.projected + row * QKV + (warp < KEY_WARP ? warp * 512 : KEY_COLUMN);
     float v[8];
     #pragma unroll
     for (int j = 0; j < 8; ++j) v[j] = float(raw[lane + 32 * j]);
     norm_rotate<8>(v, gain, co, si);
-    if (warp < 6) {
+    if (warp < KEY_WARP) {
         if (p.query_fp8) {
-            fp8* destination = reinterpret_cast<fp8*>(p.query) + (row * 6 + warp) * HD;
+            fp8* destination = reinterpret_cast<fp8*>(p.query) + (row * HEADS + warp) * HD;
             #pragma unroll
             for (int j = 0; j < 8; ++j) destination[lane + 32 * j] = fp8(float(__float2bfloat16_rn(v[j])));
         } else {
-            bf16* destination = reinterpret_cast<bf16*>(p.query) + (row * 6 + warp) * HD;
+            bf16* destination = reinterpret_cast<bf16*>(p.query) + (row * HEADS + warp) * HD;
             #pragma unroll
             for (int j = 0; j < 8; ++j) destination[lane + 32 * j] = __float2bfloat16_rn(v[j]);
         }

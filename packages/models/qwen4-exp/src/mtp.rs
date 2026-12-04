@@ -296,11 +296,12 @@ pub struct Drafting<'a> {
     pub head: &'a Head,
     pub rope: &'a Rope,
     /// Whether the target's entry step meets the fused operators' bounds (at most four tokens per
-    /// request and at most [`FUSED_STEP_TOKENS`] tokens on a four-rank symmetric tensor axis).
+    /// request and at most [`FUSED_STEP_TOKENS`] tokens on a tensor axis with symmetric buffers).
     pub entry_fused: bool,
-    /// Whether the tensor axis has four symmetric ranks (so chained passes, which always carry
-    /// one token per row, may use the fused attention block whenever `tokens <= FUSED_STEP_TOKENS`).
-    pub symmetric_four: bool,
+    /// Whether the tensor axis has symmetric buffers over its ranks (so chained passes, which
+    /// always carry one token per row, may use the fused attention block whenever `tokens <=
+    /// FUSED_STEP_TOKENS`).
+    pub symmetric: bool,
 }
 
 impl<'c> MtpStep<DraftContexts<'c>> for Drafting<'_> {
@@ -316,11 +317,11 @@ impl<'c> MtpStep<DraftContexts<'c>> for Drafting<'_> {
         contexts: &mut DraftContexts<'c>,
     ) -> Result<Tensor> {
         // The entry pass computes with the fused attention block where the target's entry step
-        // met its bounds; a chained pass, one token a row, where the tensor axis has four
-        // symmetric ranks and the pass is at most [`FUSED_STEP_TOKENS`] tokens.
+        // met its bounds; a chained pass, one token a row, where the tensor axis has symmetric
+        // buffers and the pass is at most [`FUSED_STEP_TOKENS`] tokens.
         let fused = match pass.is_entry() {
             true => self.entry_fused,
-            false => self.symmetric_four && ids.len() <= FUSED_STEP_TOKENS,
+            false => self.symmetric && ids.len() <= FUSED_STEP_TOKENS,
         };
 
         self.mtp.step_layer(
@@ -344,6 +345,6 @@ impl<'c> MtpStep<DraftContexts<'c>> for Drafting<'_> {
     }
 
     fn needs_chained_rope(&self, rows: usize) -> bool {
-        !(self.symmetric_four && rows <= FUSED_STEP_TOKENS && self.mtp.has_fused_attention())
+        !(self.symmetric && rows <= FUSED_STEP_TOKENS && self.mtp.has_fused_attention())
     }
 }

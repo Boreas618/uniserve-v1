@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The MoE block's routing and its combine: the router's logits and the shared expert's gate/up
-// products (one product by the `[840, 2560]` gate matrix), the exact top ten experts a token
+// products (one product by the `[GATE_ROWS, 2560]` gate matrix), the exact top ten experts a token
 // takes with the softmax over their logits, the NVFP4 quantization of the block's input, and the
 // sum of the ten routed products, the shared expert's product gated by its sigmoid, and the
 // all-reduce over the ranks.
 //
-//   logits = x · gateᵀ                    [512 router | 160 gate | 160 up | 1 shared gate | pad]
+//   logits = x · gateᵀ                    [512 router | ED gate | ED up | 1 shared gate | pad]
 //   routes = top 10 of logits[:512],  weights = softmax over those ten
-//   shared = (silu(g) · u) · shared_downᵀ · sigmoid(logits[832])
+//   shared = (silu(g) · u) · shared_downᵀ · sigmoid(logits[512 + 2 ED])
 //   out    = all_reduce(Σ_k weight_k · second_scale_e · routed_k + shared)
 //
 // The quantization of `x` uses the experts' input global scale (`first_scales[513]`): a block of
@@ -174,10 +174,12 @@ __device__ __forceinline__ void route_cutoff(const float* logits, int* counts,
             if (route_scales) route_scales[slot] = second_scales[expert];
         }
     }
-    if (threadIdx.x < 160) {
-        float a = logits[row * stride + 512 + threadIdx.x];
-        float b = logits[row * stride + 672 + threadIdx.x];
-        shared_mid[row * 160 + threadIdx.x] = __float2bfloat16_rn(
+    // The shared expert's activation: its gate logits follow the router's, its up logits the gate's.
+    static_assert(qsa::ED <= 256, "a thread a shared column");
+    if (threadIdx.x < qsa::ED) {
+        float a = logits[row * stride + qsa::EXPERTS + threadIdx.x];
+        float b = logits[row * stride + qsa::EXPERTS + qsa::ED + threadIdx.x];
+        shared_mid[row * qsa::ED + threadIdx.x] = __float2bfloat16_rn(
             (a * (1.f / (1.f + __expf(-a)))) * b);
     }
 }
@@ -195,9 +197,16 @@ __global__ void route_cutoff_kernel(const float* logits, int* counts,
 
 namespace qsa {
 
+/// The 16-column tiles of the router's product, and the blocks of the four-token step's launch:
+/// every tile's block (53 at 840 rows, 43 at 680), and at least the four routing blocks and the
+/// 40 quantization blocks after them.
+constexpr int GATE_TILES = (GATE_ROWS + 15) / 16;
+constexpr int GATE_FOUR_QUANTIZED = 4 + 4 * (H / 256);
+constexpr int GATE_FOUR_BLOCKS = GATE_TILES > GATE_FOUR_QUANTIZED ? GATE_TILES : GATE_FOUR_QUANTIZED;
+
 /// The router's product, the routes and the quantized input of a four-token step, one
-/// cooperative launch: 53 blocks of the dense product, a grid barrier, then four blocks of
-/// routing beside 40 blocks of quantization.
+/// cooperative launch: `GATE_TILES` blocks of the dense product, a grid barrier, then four blocks
+/// of routing beside 40 blocks of quantization.
 __global__ __launch_bounds__(256, 2) void gate_route_quantize_four_kernel(
     const bf16* x, const uint4* weight, float* logits, int* counts,
     int* route_rows, int* route_slots, float* route_weights, int* active,
@@ -207,7 +216,16 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_four_kernel(
     HLSE_PDL_CONSTANT(weight);
     auto grid = cooperative_groups::this_grid();
     int index = blockIdx.x * 256 + threadIdx.x;
-    dense_four_body<2560, true, true>(x, weight, logits, GATE_ROWS);
+    if constexpr (GATE_TILES >= GATE_FOUR_BLOCKS) {
+        dense_four_body<2560, true, true>(x, weight, logits, GATE_ROWS);
+    } else if (blockIdx.x < GATE_TILES) {
+        dense_four_body<2560, true, true>(x, weight, logits, GATE_ROWS);
+    } else {
+        // A quantization block past the product's tiles: the same trigger and dependency wait,
+        // before it reads the step's input.
+        cudaTriggerProgrammaticLaunchCompletion();
+        cudaGridDependencySynchronize();
+    }
     // The step's earlier kernels may still read this storage until the programmatic dependency
     // completes; the counts are zeroed after it.
     if (index <= EXPERTS) counts[index] = 0;
@@ -215,14 +233,14 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_four_kernel(
     if (blockIdx.x < 4)
         qsa_routing::route_cutoff(logits, counts, route_rows, route_slots, route_weights,
             active, slot_experts, slot_indices, shared_mid, 4, GATE_ROWS);
-    if (blockIdx.x >= 4 && blockIdx.x < 44) {
+    if (blockIdx.x >= 4 && blockIdx.x < GATE_FOUR_QUANTIZED) {
         int tile = blockIdx.x - 4;
         route_quantize(x, first_scales, packed, sf, tile / 10, tile % 10);
     }
 }
 
-/// The same for a step of 32 tokens: four row groups of eight tokens, then the 32 tokens' routes
-/// and each route's down scale.
+/// The same for a step of 32 tokens: four row groups of eight tokens (`GATE_TILES` blocks each),
+/// then the 32 tokens' routes and each route's down scale.
 __global__ __launch_bounds__(256, 2) void gate_route_quantize_thirtytwo_kernel(
     const bf16* x, const uint4* weight, float* logits, int* counts,
     int* route_rows, int* route_slots, float* route_weights, int* active,
@@ -239,6 +257,7 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_thirtytwo_kernel(
     // Zero counts only after the programmatic dependency wait inside `dense_four_body`.
     if (index <= EXPERTS) counts[index] = 0;
     grid.sync();
+    static_assert(GATE_TILES >= 32, "a routing block a token");
     if (blockIdx.y == 0 && blockIdx.x < 32)
         qsa_routing::route_cutoff(logits, counts, route_rows, route_slots, route_weights,
             active, slot_experts, slot_indices, shared_mid, 32, GATE_ROWS, second_scales,
@@ -250,11 +269,11 @@ __global__ __launch_bounds__(256, 2) void gate_route_quantize_thirtytwo_kernel(
 }
 
 /// The combine of a step of any token count (`rows > 4`) with fused shared-expert down projection
-/// and Lamport all-reduce: preloads immutable `shared_weight[c0..c0+15, 0..159]` before PDL wait,
+/// and Lamport all-reduce: preloads immutable `shared_weight[c0..c0+15, 0..ED-1]` before PDL wait,
 /// computes `shared_mid @ shared_weight^T` via `m16n8k16` MMAs, combines with the 10 routed
 /// experts across all 32 warp lanes, immediately broadcasts each row-group over NVSwitch so
-/// transit overlaps subsequent row-groups and previous-buffer clearing, then sums all four ranks
-/// in canonical `(0, 1, 2, 3)` order.
+/// transit overlaps subsequent row-groups and previous-buffer clearing, then sums all `RANKS`
+/// ranks in canonical `(0, 1, ..., RANKS - 1)` order.
 __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective_kernel(
     const bf16* shared_mid, const bf16* shared_weight,
     const float* routed, const float* weights, const float* gate,
@@ -262,7 +281,11 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective
     uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride, int rank) {
     // Model parameters read before the dependency wait.
     HLSE_PDL_CONSTANT(shared_weight);
-    constexpr int W_STRIDE_U32 = 84;
+    // A weight row's `ED / 2` words and four of padding, so the rows of a fragment fall in
+    // distinct banks.
+    constexpr int W_STRIDE_U32 = ED / 2 + 4;
+    constexpr int W_ROW_PACKS = ED / 8;
+    static_assert(ED % 16 == 0, "whole 16-deep MMA steps");
     __shared__ __align__(128) uint32_t w_smem[16][W_STRIDE_U32];
     __shared__ __align__(128) float sh_tile[4][8][17];
 
@@ -271,10 +294,11 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective
     const int lane = tid & 31;
     const int c0 = int(blockIdx.x) * 16;
 
-    // Preload 5 KB of immutable `shared_weight` while routed experts finish.
-    for (int idx = tid; idx < 16 * 20; idx += 128) {
-        const int c = idx / 20;
-        const int u = idx % 20;
+    // Preload the block's 16 rows of immutable `shared_weight` (5 KB at 160 columns) while the
+    // routed experts finish.
+    for (int idx = tid; idx < 16 * W_ROW_PACKS; idx += 128) {
+        const int c = idx / W_ROW_PACKS;
+        const int u = idx % W_ROW_PACKS;
         uint4 v = reinterpret_cast<const uint4*>(shared_weight + int64_t(c0 + c) * ED)[u];
         reinterpret_cast<uint4*>(&w_smem[c][u * 4])[0] = v;
     }
@@ -297,7 +321,9 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective
     const int stride_rg = int(gridDim.y) * 4;
     const uint32_t* sm_u32 = reinterpret_cast<const uint32_t*>(shared_mid);
 
-    uint4 saved[2];
+    // The lane's own shares of its first two row groups, kept for the sum: two named registers,
+    // since an array indexed by the loop's count would live in local memory.
+    uint4 saved0{}, saved1{};
     int iter = 0;
     for (int rg = int(blockIdx.y) * 4 + warp; rg < total_rg; rg += stride_rg, ++iter) {
         const int row_base = rg * 8;
@@ -357,11 +383,12 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective
                 lamport_clean_word(p2), lamport_clean_word(p3),
             };
             const unsigned ch_pack = unsigned(blockIdx.x) * 2u + unsigned(q >> 1);
-            const unsigned offset = unsigned(row) * (H / 8) * 4u + unsigned(rank) * (H / 8) + ch_pack;
+            const unsigned offset = unsigned(row) * (H / 8) * RANKS + unsigned(rank) * (H / 8) + ch_pack;
             asm volatile("st.relaxed.sys.global.v4.b32 [%0], {%1,%2,%3,%4};"
                 :: "l"(sending + offset), "r"(payload.x), "r"(payload.y),
                    "r"(payload.z), "r"(payload.w) : "memory");
-            if (iter < 2) saved[iter] = payload;
+            if (iter == 0) saved0 = payload;
+            else if (iter == 1) saved1 = payload;
         }
         __syncwarp();
     }
@@ -371,72 +398,36 @@ __global__ __launch_bounds__(128, 6) void expert_reduce_shared_packed_collective
     collective.clear_dirty(linear_block * 128u + unsigned(tid), total_blocks * 128u);
     __syncthreads();
     if (tid == 0) {
-        collective.arrive_and_rotate(total_blocks, unsigned(rows * (H / 8)) * 16u * 4u);
+        collective.arrive_and_rotate(total_blocks, unsigned(rows * (H / 8)) * 16u * RANKS);
     }
-
-    const int peer0 = (rank + 1) & 3;
-    const int peer1 = (rank + 2) & 3;
-    const int peer2 = (rank + 3) & 3;
-    auto empty_u4 = [](uint4 v) __attribute__((always_inline)) -> bool {
-        return v.x == LAMPORT_EMPTY || v.y == LAMPORT_EMPTY ||
-               v.z == LAMPORT_EMPTY || v.w == LAMPORT_EMPTY;
-    };
 
     iter = 0;
     for (int rg = int(blockIdx.y) * 4 + warp; rg < total_rg; rg += stride_rg, ++iter) {
         const int row = rg * 8 + rl;
         if ((q & 1) == 0 && row < rows) {
             const unsigned ch_pack = unsigned(blockIdx.x) * 2u + unsigned(q >> 1);
-            const unsigned row_off = unsigned(row) * (H / 8) * 4u + ch_pack;
-            const uint4* ptr0 = receiving + row_off + unsigned(peer0) * (H / 8);
-            const uint4* ptr1 = receiving + row_off + unsigned(peer1) * (H / 8);
-            const uint4* ptr2 = receiving + row_off + unsigned(peer2) * (H / 8);
-            uint4 r0, r1, r2;
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r0.x), "=r"(r0.y), "=r"(r0.z), "=r"(r0.w) : "l"(ptr0));
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r1.x), "=r"(r1.y), "=r"(r1.z), "=r"(r1.w) : "l"(ptr1));
-            asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(r2.x), "=r"(r2.y), "=r"(r2.z), "=r"(r2.w) : "l"(ptr2));
-            uint32_t pending =
-                (empty_u4(r0) ? 1u : 0u) | (empty_u4(r1) ? 2u : 0u) | (empty_u4(r2) ? 4u : 0u);
-            while (pending != 0u) {
-                if (pending & 1u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r0.x), "=r"(r0.y), "=r"(r0.z), "=r"(r0.w) : "l"(ptr0));
-                }
-                if (pending & 2u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r1.x), "=r"(r1.y), "=r"(r1.z), "=r"(r1.w) : "l"(ptr1));
-                }
-                if (pending & 4u) {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(r2.x), "=r"(r2.y), "=r"(r2.z), "=r"(r2.w) : "l"(ptr2));
-                }
-                if ((pending & 1u) && !empty_u4(r0)) pending &= ~1u;
-                if ((pending & 2u) && !empty_u4(r1)) pending &= ~2u;
-                if ((pending & 4u) && !empty_u4(r2)) pending &= ~4u;
-            }
+            const unsigned row_off = unsigned(row) * (H / 8) * RANKS + ch_pack;
+            const uint4* slots[RANKS - 1];
+            #pragma unroll
+            for (int p = 0; p < RANKS - 1; ++p)
+                slots[p] = receiving + row_off + unsigned(lamport_peer(rank, p + 1)) * (H / 8);
+            uint4 got[RANKS - 1];
+            lamport_poll(got, [&](int p) { return lamport_load(slots[p]); },
+                [](uint4 v) { return lamport_empty(v); });
             uint4 self;
             if (iter < 2) {
-                self = saved[iter];
+                self = iter == 0 ? saved0 : saved1;
             } else {
                 const uint4* ptr_self = receiving + row_off + unsigned(rank) * (H / 8);
                 do {
-                    asm volatile("ld.relaxed.sys.global.v4.b32 {%0,%1,%2,%3}, [%4];"
-                        : "=r"(self.x), "=r"(self.y), "=r"(self.z), "=r"(self.w) : "l"(ptr_self));
-                } while (empty_u4(self));
+                    self = lamport_load(ptr_self);
+                } while (lamport_empty(self));
             }
-            const uint4 v0 = (rank == 0) ? self : (peer0 == 0 ? r0 : (peer1 == 0 ? r1 : r2));
-            const uint4 v1 = (rank == 1) ? self : (peer0 == 1 ? r0 : (peer1 == 1 ? r1 : r2));
-            const uint4 v2 = (rank == 2) ? self : (peer0 == 2 ? r0 : (peer1 == 2 ? r1 : r2));
-            const uint4 v3 = (rank == 3) ? self : (peer0 == 3 ? r0 : (peer1 == 3 ? r1 : r2));
-            const uint4 ordered[4] = {v0, v1, v2, v3};
             float sum[8] = {};
             #pragma unroll
-            for (int peer = 0; peer < 4; ++peer) {
-                const uint32_t words[4] = {
-                    ordered[peer].x, ordered[peer].y, ordered[peer].z, ordered[peer].w};
+            for (int peer = 0; peer < RANKS; ++peer) {
+                const uint4 share = lamport_ordered(self, got, rank, peer);
+                const uint32_t words[4] = {share.x, share.y, share.z, share.w};
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
                     const float2 pair = unpack_bf16_pair(words[j]);
@@ -465,10 +456,12 @@ __global__ __launch_bounds__(32, 8) void expert_reduce_shared_four_kernel(const 
     // Model parameters read before the dependency wait.
     HLSE_PDL_CONSTANT(shared_weight);
     int lane = threadIdx.x, channel = blockIdx.x * 4 + lane / 8;
-    // Preload immutable `shared_weight` while routed experts finish.
-    uint4 w_loaded[3];
+    // Preload immutable `shared_weight` while routed experts finish: a lane's eight columns of
+    // each 64-column tile, zero past the rank's `ED`.
+    constexpr int TILES = (ED + 63) / 64;
+    uint4 w_loaded[TILES];
     #pragma unroll
-    for (int tile = 0; tile < 3; ++tile) {
+    for (int tile = 0; tile < TILES; ++tile) {
         int k = tile * 64 + (lane % 8) * 8;
         w_loaded[tile] = {0, 0, 0, 0};
         if (k < ED) w_loaded[tile] = *reinterpret_cast<const uint4*>(shared_weight + channel * ED + k);
@@ -479,7 +472,7 @@ __global__ __launch_bounds__(32, 8) void expert_reduce_shared_four_kernel(const 
     collective.initialize(multicast, unicast, state, stride, rank);
     float even[4] = {}, odd[4] = {};
     #pragma unroll
-    for (int tile = 0; tile < 3; ++tile) {
+    for (int tile = 0; tile < TILES; ++tile) {
         int k = tile * 64 + (lane % 8) * 8;
         unsigned words[4] = {w_loaded[tile].x, w_loaded[tile].y, w_loaded[tile].z, w_loaded[tile].w};
         float2 w[4];
