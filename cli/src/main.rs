@@ -71,6 +71,11 @@ pub(crate) fn shutdown_signal() -> CancellationToken {
 
 /// Starts the HLSE command-line process.
 fn main() -> Result<std::process::ExitCode> {
+    // A daemon's exec runs its next image from a copy in memory, which the kernel names the
+    // process by; the process takes its installed file's name back before any thread starts, so
+    // it is found by the same name across every exec.
+    service::image::name_running().context("naming this process by its installed image")?;
+
     let cli = <Cli as clap::Parser>::parse();
     match cli.command {
         Command::Serve(args) => serve::run(*args, &cli.log),
