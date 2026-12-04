@@ -12,7 +12,7 @@ Covers all 17 hazards (18 rows) listed in `tools/verification/convergence/script
     - `MC_Recovery   ServeUnstarted`  -> `RoutedStarted`
 
   Revisions hazards (real filesystem revision state directory + verbatim shipped
-  guard verification in `backends/daemon/src/package/revision.rs` & `node/serve.rs`):
+  guard verification in `backends/daemon/src/package/revision.rs` & `node/serve/`):
     - `MC_Revisions  EarlyCurrent`      -> `CurrentConverged`
     - `MC_Revisions  PruneCurrent`      -> `CurrentConverged`
     - `MC_Revisions  UncheckedConverge` -> `CurrentCommitted`
@@ -453,8 +453,8 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
             VerbatimGuard(
                 rel_path="backends/daemon/src/package/revision.rs",
                 snippet="""        let path = self.path(number);
-        std::fs::rename(&temporary, &path)
-            .with_context(|| format!("renaming {} into place", temporary.display()))?;
+        std::fs::rename(&staged, &path)
+            .with_context(|| format!("renaming {} into place", staged.display()))?;
         sync_directory(&self.root.join(REVISIONS))?;
         self.traced(serde_json::json!({"k": "begin", "rev": number}));
         Ok(number)""",
@@ -492,15 +492,27 @@ HAZARDS: tuple[ConvergenceHazard, ...] = (
         config="MC_Revisions",
         name="UncheckedConverge",
         expected_prop="CurrentCommitted",
+        # Following an update succeeds only once it settled committed; every
+        # other end is an error. The node marks the revision converged only on
+        # success, and rolled back otherwise.
         shipped_guards=(
             VerbatimGuard(
                 rel_path="backends/daemon/src/node/serve/converge.rs",
-                snippet="""                Some(Phase::Committed) => {
-                    return Ok(leader.update_status().is_some_and(|update| {
-                        update.update == id && update.change == proto::admin::ChangeForm::Program
-                    }));
+                snippet="""                    return match leader.updater().settled(id).await {
+                        Some(Phase::Committed) => Ok(followed),
+                        _ => Err(ChangeError::new("the updater ended before the update did")),
+                    };
                 }
                 Some(Phase::RolledBack | Phase::Abandoned) | None => {""",
+            ),
+            VerbatimGuard(
+                rel_path="backends/daemon/src/node/serve/mod.rs",
+                snippet="""        revised(move || match refused {
+            None => service::logging::timed("converged", || {
+                revisions.converged(number, seconds, program)
+            }),
+            Some(reason) => revisions.ended(number, Status::RolledBack, reason, seconds),
+        })""",
             ),
         ),
         mutations=(
