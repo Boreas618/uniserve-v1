@@ -83,8 +83,10 @@ pub struct Quota {
     /// takes its bytes over this time.
     pub host_link_bytes_per_second: Option<u64>,
     /// The device storage the Transfer Server's CUDA context takes on the
-    /// GPU while it holds one, as it measured it when it started; 0 when no
-    /// Transfer Server measured the GPU. The quota reserves it as an entry
+    /// GPU while it holds one, as the host's transfer calibration states it,
+    /// whether or not a Transfer Server is connected now (one restarting, or
+    /// the next of an exec); 0 for a GPU the host's calibration does not
+    /// measure. The quota reserves it as an entry
     /// ([`Item::TransferContext`]) only while the Transfer Server holds the
     /// context, from its first work on the GPU to its last, so a division of the GPU that
     /// leaves room for transfers counts it whether or not it is reserved.
