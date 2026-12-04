@@ -106,20 +106,78 @@ cudaError_t launch(void (*kernel)(Params...), dim3 grid, dim3 block, size_t shar
             return refuse(call, "%s: %s", #expression, cudaGetErrorString(status_));           \
     } while (0)
 
-template<typename Kernel>
-cudaError_t ensure_smem(Kernel kernel, int bytes) {
-    cudaFuncAttributes attr{};
-    cudaError_t status = cudaFuncGetAttributes(&attr, kernel);
-    if (status != cudaSuccess) return status;
-    if (attr.maxDynamicSharedSizeBytes < bytes) {
-        status = cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-        if (status != cudaSuccess) return status;
+/// A kernel's function attributes that its launches rely on: the dynamic shared memory it is
+/// launched with (`shared` bytes; past 48 KiB it also prefers the whole carveout as shared
+/// memory), and whether its clusters exceed the portable size.
+struct Attributes {
+    const void* kernel;
+    int shared;
+    bool cluster;
+};
+
+/// Sets every attribute this unit's kernels launch with, where the device's function does not
+/// already hold it, and has the NVFP4 units set theirs. Setting an attribute waits for the
+/// device to drain, and the first set of a kernel's attribute takes a lock of the whole process
+/// (`ops::collective::wait_unless_captured`), so it must never run behind a kernel this module
+/// already launched: a forward stage calls this before launching anything, the first stage a
+/// device runs sets them all (in the warm-up's rehearsal, whose native launches find their stream
+/// idle), and every later call only reads them (`chain.cu`'s `set_attributes` holds the same
+/// rule).
+cudaError_t set_attributes() {
+    constexpr int HC_DOWN_32 = int(sizeof(o_proj_fused::Shared<64, 32, 3>));
+    constexpr int HC_DOWN_64 = int(sizeof(o_proj_fused::Shared<64, 64, 3>));
+    const Attributes kernels[] = {
+        // The hyper-connection's split-K down products and its up mix (`hyper`).
+        {(const void*)hc_down_tcgen05_splitk_kernel<32, 3, 16>, HC_DOWN_32, false},
+        {(const void*)hc_down_tcgen05_splitk_kernel<64, 3, 20>, HC_DOWN_64, false},
+        {(const void*)hc_down_tcgen05_splitk_kernel<64, 3, 16>, HC_DOWN_64, false},
+        {(const void*)hc_up_mix_wsmem_kernel, HC_UP_WSMEM_BYTES, false},
+        // The index scores and the attention (`attend`).
+        {(const void*)index_scores_gpb16_kernel, INDEX_GPB16_SMEM, false},
+        {(const void*)sparse_attention_tcgen05_kernel<3>, int(sizeof(tcgen05::Shared<3>)), false},
+        {(const void*)sparse_attention_tcgen05_kernel<5>, int(sizeof(tcgen05::Shared<5>)), false},
+        {(const void*)sparse_attention_kernel, int(sizeof(AttentionShared)), false},
+        // The radix selector's cluster launches, up to 16 blocks a cluster
+        // (`radix::launch_select_range`, sharded and unsharded).
+        {(const void*)radix::select_kernel<1, true, false, false>, 0, true},
+        {(const void*)radix::select_kernel<2, true, false, false>, 0, true},
+        {(const void*)radix::select_kernel<4, true, false, false>, 0, true},
+        {(const void*)radix::select_kernel<4, true, true, false>, 0, true},
+        {(const void*)radix::select_kernel<1, true, false, true>, 0, true},
+        {(const void*)radix::select_kernel<2, true, false, true>, 0, true},
+        {(const void*)radix::select_kernel<4, true, false, true>, 0, true},
+        // The output projection's all-reduced products (`collective`).
+        {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<128, 64, 3>,
+            int(sizeof(o_proj_fused::Shared<128, 64, 3>)), false},
+        {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 16, 3>,
+            int(sizeof(o_proj_fused::Shared<64, 16, 3>)), false},
+        {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 32, 3>,
+            int(sizeof(o_proj_fused::Shared<64, 32, 3>)), false},
+        {(const void*)o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 64, 3>,
+            int(sizeof(o_proj_fused::Shared<64, 64, 3>)), false},
+    };
+    for (const Attributes& attributes : kernels) {
+        cudaFuncAttributes now{};
+        if (cudaError_t status = cudaFuncGetAttributes(&now, attributes.kernel)) return status;
+        if (now.maxDynamicSharedSizeBytes < attributes.shared) {
+            if (cudaError_t status = cudaFuncSetAttribute(attributes.kernel,
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, attributes.shared))
+                return status;
+        }
+        if (attributes.shared > 48 * 1024
+            && now.preferredShmemCarveout != cudaSharedmemCarveoutMaxShared) {
+            if (cudaError_t status = cudaFuncSetAttribute(attributes.kernel,
+                    cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared))
+                return status;
+        }
+        if (attributes.cluster && now.nonPortableClusterSizeAllowed == 0) {
+            if (cudaError_t status = cudaFuncSetAttribute(attributes.kernel,
+                    cudaFuncAttributeNonPortableClusterSizeAllowed, 1))
+                return status;
+        }
     }
-    if (bytes > 48 * 1024) {
-        return cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
-            cudaSharedmemCarveoutMaxShared);
-    }
-    return cudaSuccess;
+    if (cudaError_t status = qsa_first_split_attributes()) return status;
+    return qsa_expert_fused_attributes();
 }
 
 template<typename T> T* as(void* pointer) { return static_cast<T*>(pointer); }
@@ -252,7 +310,6 @@ int hyper(Call* call, cudaStream_t stream) {
             if (bn == 32) {
                 auto k = hc_down_tcgen05_splitk_kernel<32, 3, 16>;
                 constexpr int smem = sizeof(o_proj_fused::Shared<64, 32, 3>);
-                CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
                     as<float>(call->hc_product), rows));
                 CHECKED(launch(hc_low_reduce_kernel<16>, dim3(rows), dim3(160), 0, stream, false,
@@ -261,7 +318,6 @@ int hyper(Call* call, cudaStream_t stream) {
             } else if (k_splits == 20) {
                 auto k = hc_down_tcgen05_splitk_kernel<64, 3, 20>;
                 constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
-                CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
                     as<float>(call->hc_product), rows));
                 CHECKED(launch(hc_low_reduce_kernel<20>, dim3(rows), dim3(160), 0, stream, false,
@@ -270,7 +326,6 @@ int hyper(Call* call, cudaStream_t stream) {
             } else {
                 auto k = hc_down_tcgen05_splitk_kernel<64, 3, 16>;
                 constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
-                CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, false, true, w_map, x_map,
                     as<float>(call->hc_product), rows));
                 CHECKED(launch(hc_low_reduce_kernel<16>, dim3(rows), dim3(160), 0, stream, false,
@@ -284,7 +339,6 @@ int hyper(Call* call, cudaStream_t stream) {
     case HLSE_SPARSE_HYPER_MIX: {
         int chunks = (rows + 31) / 32;
         int y_splits = chunks < 8 ? chunks : 8;
-        CHECKED(ensure_smem(hc_up_mix_wsmem_kernel, HC_UP_WSMEM_BYTES));
         CHECKED(launch(hc_up_mix_wsmem_kernel, dim3(H / 16, y_splits), dim3(128),
             HC_UP_WSMEM_BYTES, stream, false, true, as<bf16>(call->hc_low),
             as<uint4>(call->hc_up_tiles), as<bf16>(call->hc_normed), as<bf16>(call->hc_mixed),
@@ -398,7 +452,6 @@ int attend(Call* call, cudaStream_t stream) {
     if (spread < 4) spread = 4;
     int across = int(tiles < spread ? tiles : spread);
     if (s.groups_per_block == 16) {
-        CHECKED(ensure_smem(index_scores_gpb16_kernel, INDEX_GPB16_SMEM));
         CHECKED(launch(index_scores_gpb16_kernel, dim3(grid_rows, across > 0 ? across : 1),
             dim3(128), INDEX_GPB16_SMEM, stream, false, true, s));
     } else {
@@ -496,13 +549,11 @@ int attend(Call* call, cudaStream_t stream) {
         if (a.splits == 8) {
             auto kernel = sparse_attention_tcgen05_kernel<3>;
             constexpr int shared = sizeof(tcgen05::Shared<3>);
-            CHECKED(ensure_smem(kernel, shared));
             CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a,
                 key_map, value_map));
         } else {
             auto kernel = sparse_attention_tcgen05_kernel<5>;
             constexpr int shared = sizeof(tcgen05::Shared<5>);
-            CHECKED(ensure_smem(kernel, shared));
             CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a,
                 key_map, value_map));
         }
@@ -512,7 +563,6 @@ int attend(Call* call, cudaStream_t stream) {
     } else {
         auto kernel = sparse_attention_kernel;
         constexpr int shared = sizeof(AttentionShared);
-        CHECKED(ensure_smem(kernel, shared));
         CHECKED(launch(kernel, dim3(rows, a.splits), dim3(128), shared, stream, false, true, a));
     }
     const bf16* projected = as<bf16>(call->projected);
@@ -620,25 +670,21 @@ int collective(Call* call, cudaStream_t stream) {
             if (bm == 128) {
                 auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<128, 64, 3>;
                 constexpr int smem = sizeof(o_proj_fused::Shared<128, 64, 3>);
-                CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(256), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             } else if (bn == 16) {
                 auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 16, 3>;
                 constexpr int smem = sizeof(o_proj_fused::Shared<64, 16, 3>);
-                CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             } else if (bn == 32) {
                 auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 32, 3>;
                 constexpr int smem = sizeof(o_proj_fused::Shared<64, 32, 3>);
-                CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             } else {
                 auto k = o_proj_fused::o_proj_lamport_tcgen05_kernel<64, 64, 3>;
                 constexpr int smem = sizeof(o_proj_fused::Shared<64, 64, 3>);
-                CHECKED(ensure_smem(k, smem));
                 CHECKED(launch(k, grid, dim3(128), smem, stream, true, true, w_map, x_map,
                     as<uint4>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
             }
@@ -681,6 +727,10 @@ int run(Call* call, cudaStream_t stream) {
     if (rows < 4 || rows > 256 || call->tokens < 1 || call->tokens > rows || (rows > 4 && call->tokens != rows))
         return refuse(call, "a step of %lld tokens in %d rows: 1 to 256 tokens, padded to four rows",
             static_cast<long long>(call->tokens), rows);
+
+    // Before this call launches anything, so no attribute is set behind a kernel of its own.
+    CHECKED(set_attributes());
+
     switch (call->stage) {
     case HLSE_SPARSE_HYPER_NORM:
     case HLSE_SPARSE_HYPER_LOW:
