@@ -16,46 +16,143 @@ use super::super::Scheduler;
 const RELIEF_WINDOW: usize = 64;
 
 impl Scheduler {
-    /// The positions group `index`'s device memory still holds for a request's first context:
-    /// the bytes its arena does not hold, in blocks of the class, at the class's positions.
-    fn free_positions(&self, index: usize) -> u32 {
+    /// The positions a request can take on group `index`: the longest context whose pages, as
+    /// [`Scheduler::needs`] counts them for a request that writes the cache, fit in every arena of
+    /// the group within that arena's room: the bytes no allocation holds there, and those of the
+    /// published blocks of the group no running request holds, which a shortage reclaims before
+    /// any request gives way ([`Scheduler::relieve`]). Every context of the request takes its
+    /// pages, so the arena that fills first bounds the positions, whichever context's pages lie
+    /// there. What `pick` is lent as each group's free positions on every step, and what the
+    /// scheduler's report states the leader can route there.
+    ///
+    /// In closed form, with no allocation: in an arena, a request of `n` blocks needs the fixed
+    /// pages of its overwritten contexts plus, per appended context, its block's bytes times
+    /// `n`, or times its window's blocks once `n` passes them. That is a nondecreasing
+    /// piecewise-linear function of `n`, inverted segment by segment between the windows' ends;
+    /// the positions are the fewest blocks over the arenas times the block's positions.
+    pub(in crate::scheduler) fn room_positions(&self, index: usize) -> u32 {
         let Some(group) = self.groups.get(index) else {
             return 0;
         };
-        let Some((class, positions, bytes)) = self.first_class() else {
-            return u32::MAX;
-        };
-        let Some(&arena) = group.regions(class).first() else {
-            return u32::MAX;
-        };
-        let (held, size) = self.allocator.usage(self.arena(arena));
-        let blocks = size.saturating_sub(held) / bytes.max(1);
-        u32::try_from(blocks.saturating_mul(u64::from(positions))).unwrap_or(u32::MAX)
-    }
+        let block = self.block_size.max(1);
 
-    /// The positions a request can take on group `index`: those its device memory still holds
-    /// ([`Scheduler::free_positions`]) and those of the published blocks no running request of
-    /// the group holds ([`Scheduler::unheld_positions`]). A shortage gives such a block up before
-    /// any request gives way ([`Scheduler::relieve`]), so a cache full of blocks no request reads
-    /// still has room for the next request. What `pick` is lent as each group's free positions.
-    pub(super) fn room_positions(&self, index: usize) -> u32 {
-        let unheld = u32::try_from(self.unheld_positions(index)).unwrap_or(u32::MAX);
-        self.free_positions(index).saturating_add(unheld)
-    }
+        // Blocks fewer than this many fit in every arena visited so far; `u64::MAX` for no bound.
+        let mut blocks = u64::MAX;
+        for (first, &class) in self.contexts.iter().enumerate() {
+            let Some((arena, ..)) = self.context_pages(group, first, class) else {
+                continue;
+            };
 
-    /// The first appended context class: its number, its positions per block and its bytes per
-    /// block.
-    fn first_class(&self) -> Option<(u8, u32, u64)> {
-        self.contexts.iter().find_map(|&class| {
-            let shape = self.layout_classes.get(usize::from(class))?;
-            match shape.context? {
-                runtime::Context::Appended { positions } => {
-                    let bytes = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
-                    Some((class, positions, bytes))
-                }
-                runtime::Context::Overwritten => None,
+            // Visit each arena once, at the first context whose pages lie in it.
+            let seen = self.contexts[..first]
+                .iter()
+                .enumerate()
+                .any(|(context, &class)| {
+                    self.context_pages(group, context, class)
+                        .is_some_and(|(earlier, ..)| earlier == arena)
+                });
+            if seen {
+                continue;
             }
-        })
+
+            blocks = blocks.min(self.arena_blocks(index, group, arena));
+            if blocks == 0 {
+                return 0;
+            }
+        }
+
+        if blocks == u64::MAX {
+            return u32::MAX;
+        }
+        u32::try_from(blocks.saturating_mul(block as u64)).unwrap_or(u32::MAX)
+    }
+
+    /// The most blocks of every context a request writing the cache can take in `arena` of
+    /// `group` (index `index`) within the arena's room; `u64::MAX` when its needs stop growing
+    /// within the room (every appended context there is windowed, or none is), and 0 when the
+    /// fixed pages alone do not fit. See [`Scheduler::room_positions`].
+    fn arena_blocks(&self, index: usize, group: &super::super::WorkerGroup, arena: u32) -> u64 {
+        let contexts = self.serving.contexts();
+
+        // The arena's room and the pages its overwritten contexts take whatever the length.
+        let (held, size) = self.allocator.usage(arena);
+        let mut room = size.saturating_sub(held);
+        let mut fixed: u64 = 0;
+        for (context, &class) in self.contexts.iter().enumerate() {
+            let Some((at, bytes, pages, _)) = self.context_pages(group, context, class) else {
+                continue;
+            };
+            if at != arena {
+                continue;
+            }
+            let unheld = contexts.unheld_named_count(index, context) as u64;
+            room = room.saturating_add(unheld.saturating_mul(bytes));
+            fixed = fixed.saturating_add(pages.saturating_mul(bytes));
+        }
+        if fixed > room {
+            return 0;
+        }
+
+        // Walk the segments between the appended contexts' window ends: on each, the need grows
+        // by the bytes of every appended context still growing per block.
+        let (mut reached, mut need) = (0u64, fixed);
+        loop {
+            let (mut slope, mut next) = (0u64, u64::MAX);
+            for (context, &class) in self.contexts.iter().enumerate() {
+                let Some((at, bytes, _, most)) = self.context_pages(group, context, class) else {
+                    continue;
+                };
+                if at != arena || most <= reached {
+                    continue;
+                }
+                slope = slope.saturating_add(bytes);
+                next = next.min(most);
+            }
+            if slope == 0 {
+                return u64::MAX;
+            }
+
+            let left = room - need;
+            let span = next - reached;
+            if next != u64::MAX && slope.checked_mul(span).is_some_and(|grow| grow <= left) {
+                need += slope * span;
+                reached = next;
+                continue;
+            }
+            return reached.saturating_add(left / slope);
+        }
+    }
+
+    /// Where context `context` (of class `class`) of a request on `group` keeps its pages and how
+    /// many it takes, as [`Scheduler::needs`] counts them for a request that writes the cache:
+    /// `(arena, bytes of one block, blocks taken whatever the length, most blocks it grows to)`.
+    /// An appended context takes no fixed block and grows with the request, to its window's blocks
+    /// and one more when it has a window (`u64::MAX` when it has none); an overwritten context
+    /// takes its live page, its checkpoint and one per step in flight, and does not grow. `None`
+    /// for a context the group keeps no pages of.
+    fn context_pages(
+        &self,
+        group: &super::super::WorkerGroup,
+        context: usize,
+        class: u8,
+    ) -> Option<(u32, u64, u64, u64)> {
+        let shape = self.layout_classes.get(usize::from(class))?;
+        let &region = group.regions(class).first()?;
+        let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
+        let block = self.block_size.max(1);
+        let (fixed, most) = match shape.context {
+            Some(runtime::Context::Appended { .. }) => {
+                let window = self.windows.get(context).copied().unwrap_or(0);
+                if window == 0 {
+                    (0, u64::MAX)
+                } else {
+                    (0, (window.div_ceil(block) + 1) as u64)
+                }
+            }
+            Some(runtime::Context::Overwritten) => (2 + group.capacity.call_window as u64, 0),
+            None => (0, 0),
+        };
+        Some((self.arena(region), bytes, fixed, most))
     }
 
     /// The loads under way into requests of group `index`.
@@ -1022,25 +1119,6 @@ impl Scheduler {
             self.take(Input::Resume { request: id.0 });
             self.perform();
         }
-    }
-
-    /// The positions of the published blocks no running request of group `index` holds: room
-    /// a shortage there reclaims ([`Scheduler::relieve`]). Counted in the blocks of the first
-    /// appended context, as [`Scheduler::free_positions`] counts the free room, of the blocks the
-    /// group knows and the pool has named (one it has not is still being published).
-    fn unheld_positions(&self, index: usize) -> usize {
-        let Some((class, positions, _)) = self.first_class() else {
-            return 0;
-        };
-        let contexts = self.serving.contexts();
-        let unheld: usize = self
-            .contexts
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| **c == class)
-            .map(|(ctx, _)| contexts.unheld_named_count(index, ctx))
-            .fold(0usize, usize::saturating_add);
-        unheld.saturating_mul(positions as usize)
     }
 
     /// The positions of request `request`'s record: its prompt and the tokens it generated.

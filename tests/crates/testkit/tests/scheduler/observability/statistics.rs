@@ -9,6 +9,7 @@
 //! other request, and its events are dropped.
 
 use engine::batch::Batch;
+use engine::batch::cache::ContextPolicy;
 use engine::scheduler::Message;
 use proto::report::SchedulerStats;
 use proto::request::{
@@ -17,7 +18,7 @@ use proto::request::{
 };
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, Deployment, KV_UNIT, row_positions, sharing, token};
+use crate::harness::{A, BLOCK, Deployment, KV_UNIT, row_positions, sharing, token};
 
 /// The calls a report counts in `domain` as launched and as completed.
 fn domain(report: &SchedulerStats, domain: &str) -> (u64, u64) {
@@ -241,6 +242,68 @@ fn the_reclaimable_pages_of_blocks_sharing_a_part_are_at_most_the_used_pages() {
     let read = harness.next_report().device_pages;
     assert!(read.reclaimable <= read.used, "{read:?}");
     assert!(read.available() < read.capacity, "{read:?}");
+}
+
+/// An idle scheduler reports as free positions every position its arenas hold, counted in
+/// blocks of its class and their positions: an arena of 256 units whose unit holds the pages of 8
+/// blocks of BLOCK tokens holds 256 * 8 * BLOCK positions. Its pages are parts of the arena, so
+/// pages times a block's tokens would state an eighth of them, and the leader, which routes by
+/// these positions, would hold back requests the scheduler has room for.
+#[test]
+fn an_idle_scheduler_reports_every_position_its_arena_holds_as_free() {
+    let harness = &mut Deployment::tokens().page_bytes(KV_UNIT / 8).build();
+    let idle = harness.next_report().device_pages;
+    assert_eq!(idle.used, 0, "{idle:?}");
+    assert_eq!(
+        idle.positions,
+        idle.capacity * 8 * u64::from(BLOCK),
+        "{idle:?}"
+    );
+}
+
+/// The free positions a scheduler reports are bounded by every context a request takes, not by
+/// the first alone: with two appended contexts whose blocks share one arena of 256 units, a
+/// position block takes a unit in each, so the idle arena holds 128 blocks of each context and
+/// 128 * BLOCK positions. Counting the first context alone would state twice that, and the leader
+/// and the schedule's `pick` would send a request to a group whose arena cannot place it.
+#[test]
+fn the_free_positions_are_those_every_context_of_a_request_fits() {
+    let harness = &mut Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::append(), BLOCK),
+        ])
+        .build();
+    let idle = harness.next_report().device_pages;
+    assert_eq!(idle.used, 0, "{idle:?}");
+    assert_eq!(
+        idle.positions,
+        idle.capacity / 2 * u64::from(BLOCK),
+        "{idle:?}"
+    );
+}
+
+/// A windowed context stops taking blocks at its window's blocks and one more, so beside an
+/// appended context in one arena of 256 units it bounds the free positions only by those blocks:
+/// a window of 8 positions in blocks of BLOCK (4) positions takes at most 3 units, which leaves
+/// 253 blocks of the appended context and 253 * BLOCK positions. Counting the windowed context as
+/// growing with the request would state half of that.
+#[test]
+fn a_windowed_context_bounds_the_free_positions_by_its_window_alone() {
+    let harness = &mut Deployment::tokens()
+        .cache(&[
+            (ContextPolicy::append(), BLOCK),
+            (ContextPolicy::windowed(8), BLOCK),
+        ])
+        .build();
+    let idle = harness.next_report().device_pages;
+    assert_eq!(idle.used, 0, "{idle:?}");
+    let window_blocks = 8u64.div_ceil(u64::from(BLOCK)) + 1;
+    assert_eq!(
+        idle.positions,
+        (idle.capacity - window_blocks) * u64::from(BLOCK),
+        "{idle:?}"
+    );
 }
 
 /// The warm-up request the engine hands a scheduler: the prompt `[bos]`, greedy, ignoring the end

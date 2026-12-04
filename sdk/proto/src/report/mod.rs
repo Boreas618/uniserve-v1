@@ -226,6 +226,12 @@ pub struct Pages {
     /// Of `used`, the pages of cached blocks no running request holds: a shortage gives them
     /// up before any request gives way, so they are room for a request the scheduler admits.
     pub reclaimable: u64,
+    /// The positions (tokens) a request the scheduler admits now can take on the tier: on its
+    /// group with the most, those its free memory holds and those of the cached blocks no
+    /// running request holds, counted where the scheduler knows how many positions a block of
+    /// its classes takes. A page is a part of its region and holds as many blocks as fit, so
+    /// pages are no measure of positions; the leader routes by this count.
+    pub positions: u64,
 }
 
 impl Pages {

@@ -60,9 +60,9 @@ pub(crate) struct Observer {
     /// How long a sample is kept after it arrived, in nanoseconds; it only grows
     /// ([`Self::retain`]).
     retention_ns: AtomicU64,
-    /// Each scheduler's device pages available in its latest report, of whichever epoch: free
-    /// or held by cached blocks no request holds (`Pages::available`), what the leader's
-    /// schedule reads as a group's free positions.
+    /// Each scheduler's free positions (tokens) in its latest report, of whichever epoch: those
+    /// a request it admits now can take, free or held by cached blocks no request holds
+    /// (`Pages::positions`), what the leader's schedule reads as a group's free positions.
     free: std::sync::Mutex<BTreeMap<u32, u64>>,
     /// Counts the records, which every reader waits on to decide as each one arrives.
     records: watch::Sender<u64>,
@@ -93,9 +93,9 @@ impl Observer {
 
     /// Records the report of scheduler `scheduler` of `epoch`, and notifies the readers.
     pub(crate) fn record(&self, epoch: u64, scheduler: u32, stats: &SchedulerStats) {
-        // What a request routed to the scheduler can take: its cached blocks no request holds
-        // count, as its shortages give them up once the request is admitted.
-        let free = stats.device_pages.available();
+        // What a request routed to the scheduler can take, in positions: its cached blocks no
+        // request holds count, as its shortages give them up once the request is admitted.
+        let free = stats.device_pages.positions;
         service::lock(&self.free).insert(scheduler, free);
         {
             // The sample is stamped under the lock, so the samples stand in the order of their
@@ -131,9 +131,9 @@ impl Observer {
         self.records.send_modify(|records| *records += 1);
     }
 
-    /// The device pages available on `scheduler` in its latest report (`Pages::available`), or
-    /// `None` before its first.
-    pub(crate) fn free_pages(&self, scheduler: u32) -> Option<u64> {
+    /// The positions a request routed to `scheduler` can take in its latest report
+    /// (`Pages::positions`), or `None` before its first.
+    pub(crate) fn free_positions(&self, scheduler: u32) -> Option<u64> {
         service::lock(&self.free).get(&scheduler).copied()
     }
 
@@ -609,27 +609,28 @@ mod tests {
         assert!(observer.rates_between(3, since, Instant::now()).is_none());
     }
 
-    /// A scheduler whose device cache is full of blocks no request holds offers the leader's
-    /// schedule those pages as free: its shortages give them up once a request routed there
-    /// runs, and a request held at the leader for free pages would wait for ever, as no
-    /// shortage comes while no request is admitted. Pages a request holds are not offered.
+    /// A scheduler offers the leader's schedule the positions its report states a request can
+    /// take, as the scheduler counts them where it knows how many positions its blocks take:
+    /// its pages are parts of its arenas, each holding many blocks, so they are no count of
+    /// positions. A report of a full cache offers none.
     #[test]
-    fn the_pages_of_cached_blocks_no_request_holds_are_offered_to_the_route() {
+    fn the_route_is_offered_the_positions_a_scheduler_reports() {
         let observer = Observer::new(Duration::from_secs(60));
-        assert_eq!(observer.free_pages(0), None);
-        let pages = |used: u64, reclaimable: u64| SchedulerStats {
+        assert_eq!(observer.free_positions(0), None);
+        let report = |used: u64, positions: u64| SchedulerStats {
             device_pages: proto::report::Pages {
                 used,
                 capacity: 256,
-                reclaimable,
+                reclaimable: 0,
+                positions,
             },
             ..Default::default()
         };
 
-        observer.record(1, 0, &pages(256, 240));
-        assert_eq!(observer.free_pages(0), Some(240));
-        observer.record(1, 0, &pages(200, 0));
-        assert_eq!(observer.free_pages(0), Some(56));
+        observer.record(1, 0, &report(16, 400_000));
+        assert_eq!(observer.free_positions(0), Some(400_000));
+        observer.record(1, 0, &report(256, 0));
+        assert_eq!(observer.free_positions(0), Some(0));
     }
 
     /// Every record changes what a reader waits on, whichever observer of several it reads.

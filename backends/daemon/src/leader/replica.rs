@@ -38,8 +38,9 @@ pub(super) struct Slot {
     pub(super) replica: u32,
     pub(super) scheduler: u32,
     pub(super) running: usize,
-    /// The positions a request routed here can take: its device pages free or held by cached
-    /// blocks no request holds, in tokens; `None` before the scheduler's first report.
+    /// The positions (tokens) a request routed here can take, free or held by cached blocks no
+    /// request holds, as the scheduler's report states them (`Pages::positions`); `None` before
+    /// the scheduler's first report.
     pub(super) free: Option<u64>,
 }
 
@@ -558,16 +559,12 @@ impl Replica {
         let Some(client) = self.hold.client() else {
             return Vec::new();
         };
-        let page = u64::from(service::lock(&self.config).kv_cache_config.block_tokens());
         let replica = u32::try_from(self.ordinal).unwrap_or(u32::MAX);
         let running = client.in_flight_by_scheduler();
         let mut out = Vec::with_capacity(running.len());
         for (scheduler, running) in running.into_iter().enumerate() {
             let scheduler = u32::try_from(scheduler).unwrap_or(u32::MAX);
-            let free = self
-                .observer
-                .free_pages(scheduler)
-                .map(|pages| pages.saturating_mul(page));
+            let free = self.observer.free_positions(scheduler);
             out.push((
                 scheduler,
                 Slot {

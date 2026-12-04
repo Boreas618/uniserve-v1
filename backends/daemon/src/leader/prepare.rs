@@ -693,6 +693,7 @@ mod tests {
                     used: kv_pages,
                     capacity: 100,
                     reclaimable: 0,
+                    positions: 0,
                 },
                 ..proto::report::SchedulerStats::default()
             }),
