@@ -7,7 +7,8 @@
 //! start once the process's ranks serve ([`Counters::start`]) and stay on. Their record of each graph launch as a whole is
 //! held from before the warm-up's captures ([`record_whole_graphs`]), so that the executables are
 //! instantiated in the mode they serve in. A profiler that holds CUPTI's one subscription
-//! (Nsight Systems) leaves the process without them.
+//! (Nsight Systems) leaves the process without them, and a deployment that switches them off
+//! (`profiling_config.counters`) keeps CUPTI unloaded ([`disable`]).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -28,6 +29,18 @@ pub(crate) fn subscribe() {
         Err(error) => {
             tracing::warn!("CUPTI is not subscribed, and no CUPTI counter is available: {error}")
         }
+    }
+}
+
+/// Keeps the process from loading CUPTI, for its counters and for NVTX's injection alike, as
+/// `profiling_config.counters = false` states: the process serves without the counters and
+/// records no kernel. Called as the process starts, before anything could load CUPTI; a CUPTI
+/// already loaded cannot be unloaded, which is logged.
+pub(crate) fn disable() {
+    if platform::cupti::disable() {
+        tracing::info!("CUPTI is not loaded: the counters are switched off");
+    } else {
+        tracing::warn!("the counters are switched off, but CUPTI was loaded before the start");
     }
 }
 

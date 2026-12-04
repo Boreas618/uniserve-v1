@@ -584,6 +584,11 @@ pub(crate) fn start(
     crate::modules::kernels::serve(launch)?;
 
     let meta = launch.engine_config.device.device == DeviceKind::Meta;
+    // A process whose counters are switched off never opens CUPTI: kept unloaded before any
+    // driver call, module or NVTX range of the start could load it.
+    if !launch.engine_config.profiling.counters {
+        crate::profiling::counters::disable();
+    }
     // Pre-retain each GPU's CUDA primary context in parallel with Wasm module loading so the ~4s
     // driver context initialization overlaps with `engine-schedule-load` instead of running
     // serially after bucket planning.
@@ -637,8 +642,9 @@ pub(crate) fn start(
     })?;
 
     // CUPTI accepts one subscriber per process, and what it observes begins at the subscription,
-    // so a process that serves on devices subscribes before it loads a module.
-    if !meta {
+    // so a process that serves on devices subscribes before it loads a module; one whose counters
+    // are switched off kept CUPTI unloaded as it started.
+    if !meta && launch.engine_config.profiling.counters {
         crate::profiling::counters::subscribe();
     }
 

@@ -43,6 +43,11 @@ pub enum Error {
         package: &'static str,
     },
 
+    /// A library the process's configuration keeps unloaded ([`crate::cupti::disable`]): every
+    /// use of it fails as a missing library does, without the library being opened.
+    #[error("{library} is not loaded: the process's configuration switched its use off")]
+    Disabled { library: &'static str },
+
     /// A loaded library does not export a required entry point.
     #[error("{library} does not export {symbol}: {source}")]
     Symbol {

@@ -700,6 +700,14 @@ pub struct ProfilingConfig {
     #[serde(with = "values::duration")]
     #[reload(step)]
     pub span_window: Duration,
+    /// Whether each main process that serves on devices subscribes to CUPTI at its start for the
+    /// counters it reports beside its batches: the driver calls that made its threads wait for
+    /// the device and its streams' device time (`engine::profiling::counters`). Off, the process
+    /// never loads CUPTI, for neither the counters nor NVTX's injection, and serves without
+    /// them; `kernel_records` then has nothing to record with and is refused. A process
+    /// subscribes only as it starts, so a change starts a new epoch.
+    #[reload(epoch)]
+    pub counters: bool,
 }
 
 /// How far back a read of the `span` events reaches by default: five minutes.
@@ -711,6 +719,7 @@ impl Default for ProfilingConfig {
             nvtx_ranges: false,
             kernel_records: None,
             span_window: DEFAULT_SPAN_WINDOW,
+            counters: true,
         }
     }
 }

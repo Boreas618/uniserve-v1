@@ -231,6 +231,37 @@ mod tests {
         );
     }
 
+    /// The CUPTI counters are on unless the package switches them off; the switch reaches every
+    /// engine, a change of it starts the engines again, and kernel records, which only CUPTI
+    /// writes, are refused while the counters are off.
+    #[test]
+    fn profiling_counters_reach_the_engines_and_take_an_epoch() {
+        let (on, engine) = lowered(&package("")).unwrap();
+        assert!(on.profiling_config.counters);
+        assert!(engine.profiling.counters);
+
+        let (off, engine) = lowered(&package("[profiling_config]\ncounters = false\n")).unwrap();
+        assert!(!off.profiling_config.counters);
+        assert!(!engine.profiling.counters);
+        let changes = proto::reload::changes(Some(&on), &off);
+        assert_eq!(
+            changes,
+            [proto::reload::Change::new(
+                "profiling_config.counters".to_owned(),
+                proto::reload::Effect::Epoch
+            )]
+        );
+
+        let error = lowered(&package(
+            "[profiling_config]\ncounters = false\nkernel_records = \"/var/tmp/records\"\n",
+        ))
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("profiling_config.kernel_records"),
+            "{error:#}"
+        );
+    }
+
     /// An unknown option and a value its option does not take are refused, naming the path.
     #[test]
     fn malformed_options_are_refused_by_path() {

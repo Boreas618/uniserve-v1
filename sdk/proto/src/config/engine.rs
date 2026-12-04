@@ -656,6 +656,7 @@ impl EngineConfig {
             nvtx_ranges: _,
             kernel_records: _,
             span_window: _,
+            counters,
         } = profiling;
         BuildPart {
             executable,
@@ -689,6 +690,7 @@ impl EngineConfig {
             video,
             processor_options,
             chat,
+            counters: *counters,
         }
     }
 
@@ -781,6 +783,17 @@ pub struct BuildPart<'a> {
     pub video: &'a VideoConfig,
     pub processor_options: &'a serde_json::Map<String, serde_json::Value>,
     pub chat: &'a hlse::processor::ChatOptions,
+    /// Whether the engine processes subscribe to CUPTI for their counters
+    /// (`profiling_config.counters`), which a process does only at its start. Serialized only
+    /// when off, so a deployment that keeps the default keeps the identity it had before the
+    /// option existed.
+    #[serde(skip_serializing_if = "is_on")]
+    pub counters: bool,
+}
+
+/// Whether a switch is on: the default of [`BuildPart::counters`], which its identity omits.
+fn is_on(switch: &bool) -> bool {
+    *switch
 }
 
 /// Encodes `value` as compact canonical JSON with every object's keys sorted lexicographically,

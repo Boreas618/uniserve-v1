@@ -514,13 +514,22 @@ compile_config = { read_only_roots = ["/opt/hlse/modules"] }
 
 ### `profiling_config`
 
-Effect: `step`. What a deployment measures of its own calls and kernels is its probes' (`hlse::probe::Probe`), which its package registers.
+Effect: `step`, but `counters` is `epoch`. What a deployment measures of its own calls and kernels is its probes' (`hlse::probe::Probe`), which its package registers.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `nvtx_ranges` | `false` | Whether every main process emits its host NVTX ranges (the `hlse.worker` domain) for a profiler such as Nsight Systems |
 | `kernel_records` | Unset | A directory each main process writes CUPTI's record of every kernel its ranks run to, as `kernel-records-<pid>.jsonl`; while set, graph launches are recorded kernel by kernel |
 | `span_window` | `"5m"` | How far back a read of the request timeline spans reaches |
+| `counters` | `true` | Whether each main process subscribes to CUPTI as it starts, for the counters it reports beside its batches: the driver calls that made its threads wait for the device and its streams' device time. `false` keeps CUPTI unloaded in every process (neither the counters nor NVTX's injection open `libcupti`), and the processes serve without these counters; `kernel_records` is then refused. A change starts a new epoch |
+
+A deployment that is measured against another system without in-process instrumentation switches the counters off:
+
+```toml
+[package.metadata.hlse]
+model = "Qwen/Qwen3-8B"
+profiling_config = { counters = false }
+```
 
 ### `kv_events_config`
 

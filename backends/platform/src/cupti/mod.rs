@@ -24,6 +24,9 @@
 //! NVTX's injection: this crate registers [`initialize_nvtx_injection`] with
 //! NVTX in every executable that links it, so the ranges reach this CUPTI
 //! without the process naming a library in its environment.
+//!
+//! A process configured without CUPTI calls [`disable`] before any use:
+//! CUPTI is then never opened, and every collector is unavailable.
 
 pub mod activity;
 pub mod blocking;
@@ -156,6 +159,19 @@ pub(crate) fn cupti() -> Result<&'static Cupti> {
         })
         .as_ref()
         .map_err(Clone::clone)
+}
+
+/// Keeps the process from loading CUPTI: every later use, the subscription ([`subscriber::subscribe`])
+/// and NVTX's injection ([`initialize_nvtx_injection`]) alike, fails with
+/// [`Error::Disabled`] and `libcupti` is never opened. Call it before anything in the process
+/// could use CUPTI.
+///
+/// Returns whether CUPTI is now kept unloaded; `false` when an earlier use already loaded it
+/// (or failed to), which a process cannot undo.
+pub fn disable() -> bool {
+    CUPTI
+        .set(Err(Error::Disabled { library: LIBCUPTI }))
+        .is_ok()
 }
 
 /// Refuses a CUPTI whose `CUPTI_API_VERSION` lies outside the supported CUDA 13
