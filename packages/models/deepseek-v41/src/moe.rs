@@ -482,6 +482,21 @@ impl Experts {
             }
         };
 
+        // Up to 48 tokens with the shared expert started beside the forward, the routed experts
+        // run upstream's 8-row chain ([`RoutedExperts`]), which groups the rows by expert itself
+        // from `routes`: the router then builds no `Grouping` tile layout (`phase = 6`, or no
+        // `Align` after the fallback route).
+        let routed_chain = overlap_shared
+            && x.dtype() == DType::Bf16
+            && supports_routed_experts(
+                tokens,
+                top,
+                held,
+                hidden,
+                intermediate,
+                self.up_gate.1.shape().len() == 4,
+            );
+
         if let (true, Some((su_w, su_s, sd_w, sd_s))) = (overlap_shared, shared_fused) {
             // Start the full non-TMEM MXFP8 shared expert (`SharedUpSwigluQuant + SharedDown ->
             // FP32 shared_out`) beside the forward; the launch holds `sh_codes`, `sh_scales` and
@@ -518,7 +533,7 @@ impl Experts {
                             first: self.held.start,
                             held,
                             scale: self.scale,
-                            phase: 2,
+                            phase: if routed_chain { 6 } else { 2 },
                         })?;
                         drop(logits);
                         Ok(Some(counters))
@@ -532,12 +547,14 @@ impl Experts {
                             out: routes,
                         })?;
                         drop(logits);
-                        call::<Align>(AlignArgs {
-                            routes,
-                            first: self.held.start,
-                            held,
-                            out: aligned,
-                        })?;
+                        if !routed_chain {
+                            call::<Align>(AlignArgs {
+                                routes,
+                                first: self.held.start,
+                                held,
+                                out: aligned,
+                            })?;
+                        }
                         Ok(None)
                     }
                 };
@@ -710,22 +727,11 @@ impl Experts {
             })?);
         }
 
-        // Up to 48 tokens with the shared expert started beside the forward: the routed experts
-        // in 8-row tiles ([`RoutedExperts`]: route kernel, GEMM1, GEMM2 back to back under PDL),
-        // their FP32 route rows summed onto the shared expert's output in route order. The
-        // started shared expert (and `ffn_spread`) is waited for after the chain, so nothing
-        // stands between its three launches.
-        if overlap_shared
-            && x.dtype() == DType::Bf16
-            && supports_routed_experts(
-                tokens,
-                top,
-                held,
-                hidden,
-                intermediate,
-                self.up_gate.1.shape().len() == 4,
-            )
-        {
+        // The routed chain ([`RoutedExperts`]: route kernel, GEMM1, GEMM2 back to back under PDL
+        // in 8-row tiles), its FP32 route rows summed onto the shared expert's output in route
+        // order. The started shared expert (and `ffn_spread`) is waited for after the chain, so
+        // nothing stands between its three launches.
+        if routed_chain {
             drop((aligned, up_work_ctr));
             let mut routed = Tensor::temporary(&[tokens * top, hidden], DType::F32);
             call::<RoutedExperts>(RoutedExpertsArgs {

@@ -44,7 +44,9 @@ operator! {
     ///
     /// `phase` selects the native entry action on the forward's stream:
     /// - `2`: `gate + route + align` (using 2D-TMA `tcgen05` `W128xX32` split-K `gate` when
-    ///   `tokens > 64`);
+    ///   `tokens > 32`);
+    /// - `6`: phase `2` writing `routes` alone, for a consumer that groups the rows itself (the
+    ///   kernels that cannot skip the tile layout still write it into `aligned`);
     /// - `4`: the 2D-TMA `tcgen05` (`W128xX32`) split-K BF16->FP32 `gate` alone, whose partials
     ///   the reduce [`start_router`] starts with `phase = 5` reads.
     ///
