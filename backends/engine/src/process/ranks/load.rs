@@ -103,13 +103,31 @@ impl ModelRunner {
             devices.push(DeviceId(ordinal));
         }
         let opts = build.graph_options();
+        // The runner modules plan both bucket sets: loaded once here when the caller holds none.
+        let owned;
+        let modules = match modules {
+            Some(modules) => modules,
+            None => {
+                owned = super::model::runner_modules(&opts.builtins, opts.package.as_ref())?;
+                (&owned.0, owned.1.as_ref())
+            }
+        };
+        let drafts = build.speculative.num_draft_tokens;
         let buckets = graph_buckets_with_modules(
             build,
             &build.cuda_graph,
-            build.speculative.num_draft_tokens,
+            drafts,
             &opts.builtins,
             opts.package.as_ref(),
-            modules,
+            Some(modules),
+        )?;
+        let widest = super::model::widest_buckets(
+            build,
+            &buckets,
+            drafts,
+            &opts.builtins,
+            opts.package.as_ref(),
+            Some(modules),
         )?;
         let rows_bound = u32::try_from(build.max_running_requests.get())
             .context("more request slots than the protocol addresses")?;
@@ -119,6 +137,7 @@ impl ModelRunner {
             slots: rows_bound,
             request_buffers: 0,
             buckets,
+            widest,
             rank: launch.rank,
             group: launch.group.clone(),
             world_size: launch.world_size as usize,
@@ -735,7 +754,7 @@ pub(crate) enum ProfileRole<T: Clone> {
 }
 
 /// Coalesces per-rank division room requests across all local ranks into one batched
-/// `RoomAsk::ask` RPC so the serving epoch executes one shrink instead of `N` serial shrinks.
+/// `RoomAsk::ask`, so the leader decides one ask for the process instead of `N`.
 struct RoomBatcher {
     expected: usize,
     room: Arc<dyn RoomAsk>,
@@ -1288,13 +1307,55 @@ fn load_rank(
         let mut keys = keys(&profiled)?;
         keys.extend(meta.open_keys().iter().cloned());
         let graphs = crate::runner::Forward::graphs(&profiled);
-        let peaks = Peaks {
+        let serving = Peaks {
             graph: graphs.peak(),
             inputs: graphs.input_peak(),
             buffers: 0,
             state: 0,
         };
         drop(profiled);
+
+        // The region is sized for the widest shape the deployment's options allow, so that a
+        // generation of other buckets computes in it rather than in a region of its own beside
+        // serving. A shadow rank computes its own probe steps alone.
+        let widest = match backing {
+            Backing::Shadow { .. } => None,
+            Backing::Serving { .. } | Backing::Meta { .. } => {
+                let member = match &union {
+                    Some((group, targets, place, multiprocessors)) => model_runner.union_member(
+                        (device, *multiprocessors),
+                        meta.as_ref(),
+                        Arc::clone(group),
+                        join_hook(Arc::clone(targets), *place),
+                    )?,
+                    None => None,
+                };
+                widest_peaks(
+                    &model_runner,
+                    (&meta, &layout),
+                    &unserved,
+                    (group.as_ref(), member),
+                    has_content,
+                )
+                .context("profiling the widest buckets the deployment's options allow")?
+            }
+        };
+        let peaks = match widest {
+            Some(widest) => {
+                tracing::info!(
+                    rank = model_runner.rank(),
+                    serving = serving.graph,
+                    widest = widest.graph,
+                    "the rank's region holds the widest buckets the deployment's options allow"
+                );
+                Peaks {
+                    graph: serving.graph.max(widest.graph),
+                    inputs: serving.inputs.max(widest.inputs),
+                    ..serving
+                }
+            }
+            None => serving,
+        };
 
         if has_content {
             let (encode_keys, _) = ContentState::profile_encode(meta.as_ref(), &unserved)?;
@@ -1733,6 +1794,65 @@ fn profile_media(
 /// The most meta instances of the model one rank's media profile runs on at once: each holds a
 /// model instance and the calls' meta tensors.
 const MEDIA_PROFILERS: usize = 8;
+
+/// The region and input bytes of a runner of the widest buckets the deployment's options allow
+/// (`ModelRunner::widest`): one instance of the rank's runner over those buckets, over `meta`,
+/// owners of its own over `layout` and graphs that hold no device, profiles every bucket it
+/// states once, as the rank's profile pass does ([`profile`]). `member` is the instance's place in
+/// the rank's expert union, `None` outside one. `None` when the serving buckets hold every widest
+/// one: their profile states the region then.
+///
+/// # Errors
+///
+/// What the runner or a forward refuses.
+fn widest_peaks(
+    model_runner: &ModelRunner,
+    (meta, layout): (&Arc<crate::package::PackageModel>, &Arc<CacheLayout>),
+    unserved: &Arc<Generation>,
+    (group, member): (
+        Option<&Arc<ops::Group>>,
+        Option<crate::runner::step::experts::Member>,
+    ),
+    content: bool,
+) -> Result<Option<Peaks>> {
+    if model_runner
+        .widest
+        .iter()
+        .all(|bucket| model_runner.buckets.contains(bucket))
+    {
+        return Ok(None);
+    }
+
+    let widest = model_runner.with_buckets(model_runner.widest.clone());
+    let (config, cache) = meta_owners(&widest, meta.as_ref(), layout)?;
+    let inputs = StepRunner::input_bytes(&config, meta.as_ref())?;
+    let mut runner = widest.runner(
+        Arc::clone(meta),
+        config,
+        Graphs::meta(Arc::clone(unserved), inputs),
+        None,
+        &cache,
+        group.cloned(),
+        member,
+        unserved,
+    )?;
+    if content {
+        runner.set_content()?;
+    }
+
+    let graphs = crate::runner::Forward::graphs(&runner);
+    let buckets: Vec<crate::runner::buckets::Bucket> = crate::runner::Forward::buckets(&runner)
+        .into_iter()
+        .chain(crate::runner::Forward::eager_buckets(&runner))
+        .collect();
+    graphs.profile_buckets(&runner, &buckets)?;
+    Ok(Some(Peaks {
+        graph: graphs.peak(),
+        inputs: graphs.input_peak(),
+        buffers: 0,
+        state: 0,
+    }))
+}
 
 fn profile_instances(
     model_runner: &ModelRunner,

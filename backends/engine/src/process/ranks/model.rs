@@ -2,7 +2,7 @@
 //! resolution.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -41,6 +41,10 @@ pub(crate) struct ModelRunner {
     /// policy's limits are stated against those buckets, and a batch holds at most the group's
     /// slots whatever its buckets hold (`Capacity::holds`).
     pub(super) buckets: Buckets,
+    /// The widest buckets the deployment's options allow ([`widest_buckets`]): what the runner's
+    /// region and its standing rehearsal region are sized for at the start, so that a generation
+    /// of other buckets within those options computes in the region it serves in.
+    pub(super) widest: Buckets,
     /// This rank's ordinal among the deployment's ranks (every worker group's, in the order the
     /// deployment states them), which the storage claims are keyed by.
     pub(super) rank: u32,
@@ -61,7 +65,7 @@ pub(crate) struct ModelRunner {
 }
 
 /// Loads the built-in and optional deployment Wasm modules for runner bucket planning.
-fn runner_modules(
+pub(super) fn runner_modules(
     builtins: &proto::config::Package,
     package: Option<&proto::config::Package>,
 ) -> Result<(registry::Module, Option<registry::Module>)> {
@@ -172,6 +176,56 @@ pub(crate) fn graph_buckets_with_modules(
         bail!("the deployment's runner plans no graph bucket");
     }
     Ok(buckets)
+}
+
+/// The widest buckets a runner of a deployment of `config` may capture in any kernel generation
+/// of the epoch, whose serving buckets are `serving`: the buckets the deployment's runner plans
+/// (`graph_buckets`) for one decode size, the deployment's running requests
+/// (`max_running_requests`), and one prefill size, the step's token budget
+/// (`max_num_batched_tokens`) where the deployment states one and the widest prefill tier of
+/// `serving` where it does not (the scheduler then takes that tier as its budget), each
+/// verification at the stride of `drafts`, the speculative width the epoch starts with.
+///
+/// A generation's graph options change the buckets within these bounds: the planner keeps no
+/// decode size above the running requests and no prefill size above the token budget, and a
+/// wider budget or more running requests take a new epoch. A generation that drafts more tokens
+/// per step than `drafts` reaches past them.
+///
+/// # Errors
+///
+/// As [`graph_buckets`].
+pub(crate) fn widest_buckets(
+    config: &proto::config::EngineConfig,
+    serving: &Buckets,
+    drafts: u32,
+    builtins: &proto::config::Package,
+    package: Option<&proto::config::Package>,
+    loaded: Option<(&registry::Module, Option<&registry::Module>)>,
+) -> Result<Buckets> {
+    let rows = u32::try_from(config.max_running_requests.get())
+        .context("more request slots than the protocol addresses")?;
+    // Unstated, the budget is the widest prefill tier the serving buckets capture, and the
+    // default budget when they capture none (`proto::config::SchedulerConfig::of`).
+    let tokens = match config.max_num_batched_tokens {
+        Some(budget) => u32::try_from(budget.get())
+            .unwrap_or(u32::MAX)
+            .min(config.model.max_model_len),
+        None => serving
+            .iter()
+            .filter(|bucket| bucket.is_prefill())
+            .map(|bucket| bucket.tokens)
+            .max()
+            .unwrap_or_else(|| {
+                u32::try_from(proto::config::DEFAULT_MAX_NUM_BATCHED_TOKENS).unwrap_or(u32::MAX)
+            }),
+    };
+    let size = |value: u32| NonZeroU32::new(value).map(|size| vec![size]);
+    let widest = proto::config::CudaGraphConfig {
+        decode_batch_sizes: size(rows),
+        prefill_token_sizes: size(tokens),
+    };
+
+    graph_buckets_with_modules(config, &widest, drafts, builtins, package, loaded)
 }
 
 pub(crate) use super::blocks::Collective;
