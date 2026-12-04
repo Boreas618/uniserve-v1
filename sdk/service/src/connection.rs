@@ -374,6 +374,66 @@ impl Connection {
         self.failed().map(|()| None)
     }
 
+    /// Takes every whole frame that arrived and that `pick` selects, decoded as `M`, in arrival
+    /// order, and leaves every frame it does not select received in its place, for
+    /// [`Connection::try_recv`] or for the connection's handoff ([`Connection::hand_over`]).
+    /// Reads what the socket holds and writes what is queued first. The scan stops at the first
+    /// frame that carries descriptors, which stays unread with every frame after it: received
+    /// descriptors belong to frames in arrival order.
+    ///
+    /// This is how a thread answers one kind of message while the connection's usual reader is
+    /// busy elsewhere, without reordering or consuming what that reader takes later.
+    ///
+    /// # Errors
+    ///
+    /// A frame that does not decode or exceeds the message's bound, and the terminal failure when
+    /// no frame was taken.
+    pub fn try_take<M: Message>(&mut self, mut pick: impl FnMut(&M) -> bool) -> io::Result<Vec<M>> {
+        self.pump();
+
+        // Walk the whole frames at the head of the inbox: a selected one is decoded and dropped
+        // from the bytes, every other one is copied to `kept` unchanged.
+        let mut taken = Vec::new();
+        let mut kept = Vec::new();
+        let mut at = 0;
+        while let Some(rest) = self.inbox.get(at..) {
+            let (Some(length), Some(total), Some(0)) = (
+                frame::payload_bytes(rest),
+                frame::frame_bytes(rest),
+                frame::descriptor_count(rest),
+            ) else {
+                break;
+            };
+            if rest.len() < total {
+                break;
+            }
+            if length > M::MAX_BYTES {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    format!(
+                        "a frame of {length} bytes exceeds the {} bytes a message takes",
+                        M::MAX_BYTES
+                    ),
+                ));
+            }
+            let message = M::decode(&rest[frame::HEADER_BYTES..frame::HEADER_BYTES + length])?;
+            if pick(&message) {
+                taken.push(message);
+            } else {
+                kept.extend_from_slice(&rest[..total]);
+            }
+            at += total;
+        }
+
+        if taken.is_empty() {
+            self.failed()?;
+        } else {
+            kept.extend_from_slice(&self.inbox[at..]);
+            self.inbox = kept;
+        }
+        Ok(taken)
+    }
+
     /// Waits up to `timeout` for the next message; `None` when none arrived in time.
     ///
     /// # Errors

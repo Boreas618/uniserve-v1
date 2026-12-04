@@ -118,6 +118,11 @@ pub fn frame_bytes(inbox: &[u8]) -> Option<usize> {
     Some(HEADER_BYTES + length + carriers)
 }
 
+/// The number of descriptors the frame `inbox` starts with carries, once its header arrived.
+pub fn descriptor_count(inbox: &[u8]) -> Option<usize> {
+    header(inbox).map(|(_, count)| count)
+}
+
 /// Takes the payload and the descriptors of the frame `inbox` starts with, once all of its bytes
 /// and descriptors arrived.
 pub fn take(
