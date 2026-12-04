@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The sparse layer module: one step of a decoder layer of indexed sparse attention and a sparse
-// MoE over four hyper-connected streams at four tensor-parallel ranks, and the open-time repacks
-// of its weights. The entry (`hlse_launch`) runs one stage a call (`sparse_layer.h`); the
+// MoE over four hyper-connected streams at `RANKS` tensor-parallel ranks, and the open-time
+// repacks of its weights. The module is compiled once per rank shape (`shape.h`): the ranks, a
+// rank's query heads and its expert columns are the build's constants. The entry (`hlse_launch`) runs one stage a call (`sparse_layer.h`); the
 // package sequences the stages of a step with the runtime's GEMM and cache write between them
 // (`src/qsa.rs`):
 //
@@ -58,7 +59,7 @@ using Call = hlse_sparse_layer_call;
 
 /// Selection widths the histogram and radix selectors serve: `HISTOGRAM_COLUMNS` for short
 /// contexts (<= 82K tokens), `RADIX_WIDE_COLUMNS` for long contexts up to 262K tokens (sharded
-/// across TP4 ranks for `rows >= 32`, unsharded cluster radix for `rows <= 64`), and
+/// across the `RANKS` ranks for `rows >= 8 · RANKS`, unsharded cluster radix for `rows <= 64`), and
 /// `RADIX_COLUMNS` for four-token steps up to 1M tokens.
 constexpr int64_t HISTOGRAM_COLUMNS = 20480, RADIX_WIDE_COLUMNS = 65536, RADIX_COLUMNS = 262144;
 
@@ -150,9 +151,12 @@ CUresult encode_rows(CUtensorMap* map, const void* field, int64_t rows) {
 int pack(Call* call, cudaStream_t stream) {
     switch (call->stage) {
     case HLSE_SPARSE_PACK_FIRST: {
-        // [512, 320, 1280] FP4 pairs and their linear scales repacked into the start of the
-        // stream layout's storage (241 of its 283 MB), tiled from there, then streamed.
-        int n = 320, k = 2560, kp = 2560, np = 384;
+        // [512, 2 · ED, 1280] FP4 pairs and their linear scales (`EXPERT_ROWS` rows) repacked
+        // into the start of the stream layout's storage, tiled from there, then streamed.
+        int n = 2 * ED, k = 2560, kp = 2560, np = EXPERT_ROWS;
+        static_assert(int64_t(EXPERTS) * (2 * ED * 2560 / 2 + EXPERT_ROWS * 2560 / 16)
+                <= int64_t(EXPERTS) * EXPERT_SEGMENTS * 10 * 18432,
+            "the repacked weights fit in the stream layout's storage");
         auto* scratch = as<uint8_t>(call->pack_stream);
         uint8_t* values = scratch;
         uint8_t* scales = scratch + int64_t(EXPERTS) * n * kp / 2;
@@ -161,15 +165,16 @@ int pack(Call* call, cudaStream_t stream) {
             as<uint8_t>(call->pack_source), as<uint8_t>(call->pack_scales), values, scales, n, k, kp);
         CHECKED(cudaGetLastError());
         CHECKED(qsa_pack_first_tiles(values, scales, as<uint8_t>(call->pack_tiles), stream));
-        stream_first_tiles_kernel<<<dim3(EXPERTS, 3), 256, 0, stream>>>(
+        stream_first_tiles_kernel<<<dim3(EXPERTS, EXPERT_SEGMENTS), 256, 0, stream>>>(
             as<uint4>(call->pack_tiles), as<uint4>(call->pack_stream));
         CHECKED(cudaGetLastError());
         return 0;
     }
     case HLSE_SPARSE_PACK_SECOND: {
-        // [512, 2560, 80] FP4 pairs, contraction 160 padded to 192, repacked into the start of
-        // `pack_stream` (scratch of at least 142 MB the package lends), then tiled.
-        int n = 2560, k = 160, kp = 192, np = 2560;
+        // [512, 2560, ED / 2] FP4 pairs, contraction `ED` padded to `DOWN_K` with zero codes and
+        // zero scales, repacked into the start of `pack_stream` (scratch the package lends, the
+        // first product's stream layout), then tiled.
+        int n = 2560, k = ED, kp = DOWN_K, np = 2560;
         auto* scratch = as<uint8_t>(call->pack_stream);
         uint8_t* values = scratch;
         uint8_t* scales = scratch + int64_t(EXPERTS) * n * kp / 2;
@@ -345,19 +350,20 @@ int attend(Call* call, cudaStream_t stream) {
     const int* position = as<int>(call->position);
     const uint8_t* live = as<uint8_t>(call->live);
 
-    // TP4 row-sharded 128K indexing + selection for `rows >= 32` (`rows % 16 == 0`): each rank
-    // scores and selects its own `rows / 4` rows, then multicasts the 512 int32 group indices per
-    // row through the layer's symmetric Lamport buffer to reconstruct bit-identical `chosen`.
+    // Row-sharded 128K indexing + selection over the `RANKS` ranks for `rows >= 8 · RANKS`
+    // (`rows % (4 · RANKS) == 0`; from `2 · RANKS` rows past the histogram's width): each rank
+    // scores and selects its own `rows / RANKS` rows, then multicasts the 512 int32 group indices
+    // per row through the layer's symmetric Lamport buffer to reconstruct bit-identical `chosen`.
     const uint64_t l_stride = lamport_stride(call);
-    const bool sharded = (((rows >= 32 && (rows % 16) == 0)
-        || (rows >= 8 && (rows % 4) == 0 && columns > HISTOGRAM_COLUMNS))
+    const bool sharded = (((rows >= 8 * RANKS && (rows % (4 * RANKS)) == 0)
+        || (rows >= 2 * RANKS && (rows % RANKS) == 0 && columns > HISTOGRAM_COLUMNS))
         && columns <= RADIX_WIDE_COLUMNS
         && (columns <= HISTOGRAM_COLUMNS || call->select_scratch != nullptr)
-        && call->ranks == 4 && call->rank >= 0 && call->rank < 4
+        && call->ranks == RANKS && call->rank >= 0 && call->rank < RANKS
         && call->multicast != nullptr && call->unicast != nullptr && call->local != nullptr
         && l_stride >= uint64_t(rows) * BLOCK_TOPK * sizeof(int)
-        && call->multiprocessors >= (rows / 4));
-    const int chunk = sharded ? (rows / 4) : rows;
+        && call->multiprocessors >= (rows / RANKS));
+    const int chunk = sharded ? (rows / RANKS) : rows;
     const int row_start = sharded ? (int(call->rank) * chunk) : 0;
     const int row_end = sharded ? (row_start + chunk) : rows;
     const int base_t = row_start > 3 ? row_start - 3 : 0;
@@ -512,13 +518,13 @@ int attend(Call* call, cudaStream_t stream) {
     const bf16* projected = as<bf16>(call->projected);
     bf16* attended = as<bf16>(call->attended);
     if (a.splits == 33) {
-        CHECKED(launch(attention_merge_tiled_kernel, dim3(rows * 6, 8), dim3(128), 0, stream,
+        CHECKED(launch(attention_merge_tiled_kernel, dim3(rows * HEADS, 8), dim3(128), 0, stream,
             false, true, a.partial, a.lse, projected, attended));
     } else if (a.splits == 8) {
-        CHECKED(launch(attention_merge_pairs_kernel<8>, dim3(rows * 6), dim3(128), 0, stream,
+        CHECKED(launch(attention_merge_pairs_kernel<8>, dim3(rows * HEADS), dim3(128), 0, stream,
             false, true, a.partial, a.lse, projected, attended));
     } else {
-        CHECKED(launch(attention_merge_pairs_kernel<4>, dim3(rows * 6), dim3(128), 0, stream,
+        CHECKED(launch(attention_merge_pairs_kernel<4>, dim3(rows * HEADS), dim3(128), 0, stream,
             false, true, a.partial, a.lse, projected, attended));
     }
     return 0;
@@ -544,11 +550,12 @@ int experts(Call* call, cudaStream_t stream) {
     const float* first_scales = as<float>(call->first_scales);
     const float* second_scales = as<float>(call->second_scales);
     if (rows == 4) {
-        CHECKED(launch(gate_route_quantize_four_kernel, dim3(53), dim3(256), 0, stream, true, true,
+        CHECKED(launch(gate_route_quantize_four_kernel, dim3(GATE_FOUR_BLOCKS), dim3(256), 0, stream,
+            true, true,
             x, gate_tiles, logits, counts, route_rows, route_slots, route_weights, active,
             slot_experts, slot_indices, shared_mid, quantized, quantized_scales, first_scales));
     } else if (rows == 32) {
-        CHECKED(launch(gate_route_quantize_thirtytwo_kernel, dim3(53, 4), dim3(256), 0, stream,
+        CHECKED(launch(gate_route_quantize_thirtytwo_kernel, dim3(GATE_TILES, 4), dim3(256), 0, stream,
             true, true, x, gate_tiles, logits, counts, route_rows, route_slots, route_weights,
             active, slot_experts, slot_indices, shared_mid, quantized, quantized_scales,
             first_scales, second_scales, route_scales));
@@ -582,11 +589,11 @@ int experts(Call* call, cudaStream_t stream) {
 
 int collective(Call* call, cudaStream_t stream) {
     int rows = int(call->rows);
-    if (call->ranks != 4 || call->rank < 0 || call->rank >= 4)
-        return refuse(call, "the sparse layer's all-reduce meets four ranks, not %lld",
+    if (call->ranks != RANKS || call->rank < 0 || call->rank >= RANKS)
+        return refuse(call, "the sparse layer's module meets %d ranks, not %lld", RANKS,
             static_cast<long long>(call->ranks));
     uint64_t stride = lamport_stride(call);
-    if (stride < uint64_t(rows) * H * 4 * sizeof(bf16))
+    if (stride < uint64_t(rows) * H * RANKS * sizeof(bf16))
         return refuse(call, "a symmetric buffer of %lld bytes holds no three Lamport buffers of %d rows",
             static_cast<long long>(call->region_bytes), rows);
     auto* multicast = as<uint8_t>(call->multicast);
@@ -601,7 +608,7 @@ int collective(Call* call, cudaStream_t stream) {
                 true, as<bf16>(call->attended), as<uint4>(call->o_tiles),
                 as<bf16>(call->reduce_output), multicast, unicast, state, stride, rank, rows));
         } else if (rows <= 256 && call->reduce_input != nullptr) {
-            constexpr int K_DIM = 6 * HD;  // 1536
+            constexpr int K_DIM = HEADS * HD;  // the rank's attended heads
             const int bm = rows <= 128 ? 64 : 128;
             const int bn = rows <= 32 ? 16 : (rows <= 64 ? 32 : 64);
             CUtensorMap w_map{}, x_map{};
@@ -689,7 +696,7 @@ int run(Call* call, cudaStream_t stream) {
             call->capacity * call->lanes > 32)
             return refuse(call, "a ring of %lld rows of %lld lanes", static_cast<long long>(call->capacity),
                 static_cast<long long>(call->lanes));
-        CHECKED(launch(prepare_kernel<true>, dim3(2 * rows), dim3(352), 0, stream, false, true,
+        CHECKED(launch(prepare_kernel<true>, dim3(2 * rows), dim3(PREPARE_THREADS), 0, stream, false, true,
             prepare_of(call), rows));
         return 0;
     }

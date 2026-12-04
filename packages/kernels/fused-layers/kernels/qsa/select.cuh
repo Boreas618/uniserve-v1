@@ -76,11 +76,12 @@ __global__ __launch_bounds__(1024, 1) void histogram_select_kernel(const float* 
     finish_selection(out, s, threadIdx.x, blockDim.x);
 }
 
-/// TP4 row-sharded exact top-512 histogram selection fused with 4-rank Lamport multicast gather:
-/// each rank selects its `chunk = rows / 4` rows (`grid = dim3(chunk), block = dim3(1024)`),
-/// multicasts the 512 int32 group indices (`2 KiB/row`, never equal to `LAMPORT_EMPTY = INT_MIN`)
-/// over NVSwitch while expanding its own `chosen` rows and clearing the prior Lamport ring slot,
-/// then receives all 3 peers' rows in parallel and expands them bit-identically into `chosen`.
+/// Row-sharded exact top-512 histogram selection fused with a `RANKS`-rank Lamport multicast
+/// gather: each rank selects its `chunk = rows / RANKS` rows (`grid = dim3(chunk), block =
+/// dim3(1024)`), multicasts the 512 int32 group indices (`2 KiB/row`, never equal to
+/// `LAMPORT_EMPTY = INT_MIN`) over NVSwitch while expanding its own `chosen` rows and clearing the
+/// prior Lamport ring slot, then receives all `RANKS - 1` peers' rows in parallel and expands them
+/// bit-identically into `chosen`. Every row's selection is the unsharded one's.
 template<int Vectors>
 __global__ __launch_bounds__(1024, 1) void histogram_select_sharded_kernel(const float* scores,
     const int* position, const uint8_t* live, int tokens, int* chosen, int64_t width,
@@ -88,8 +89,9 @@ __global__ __launch_bounds__(1024, 1) void histogram_select_sharded_kernel(const
     int rank, int rows, int chunk) {
     namespace hist = vllm::topk_histogram_4096;
     __shared__ __align__(128) unsigned char scratch[sizeof(hist::Histogram4096Smem<512, 12>)];
-    static_assert(sizeof(scratch) >= 3 * BLOCK_TOPK * sizeof(int),
+    static_assert(sizeof(scratch) >= (RANKS - 1) * BLOCK_TOPK * sizeof(int),
         "peer group-index staging fits inside spent histogram scratch");
+    static_assert((RANKS - 1) * 128 <= 1024, "a thread a peer's 16-byte pack");
     __shared__ __align__(16) int selected[BLOCK_TOPK];
 
     const int tid = int(threadIdx.x);
@@ -137,14 +139,13 @@ __global__ __launch_bounds__(1024, 1) void histogram_select_sharded_kernel(const
     __syncthreads();
     if (tid == 0) col.arrive_and_rotate(unsigned(chunk), uint32_t(rows) * BLOCK_TOPK * sizeof(int));
 
-    // Receive all 3 peer ranks' group-index rows concurrently (384 threads = 3 x 128 uint4s)
-    // directly into the spent histogram scratch buffer.
-    const int peers[3] = {(rank + 1) & 3, (rank + 2) & 3, (rank + 3) & 3};
+    // Receive all `RANKS - 1` peer ranks' group-index rows concurrently (128 threads a peer, a
+    // 16-byte pack each) directly into the spent histogram scratch buffer.
     int* peer_sel = reinterpret_cast<int*>(scratch);
-    if (tid < 384) {
+    if (tid < (RANKS - 1) * 128) {
         const int pi = tid >> 7;
         const int u = tid & 127;
-        const int p_row = peers[pi] * chunk + b;
+        const int p_row = lamport_peer(rank, pi + 1) * chunk + b;
         const uint4* ptr = receiving + int64_t(p_row) * 128 + u;
         uint4 rv;
         do {
@@ -157,8 +158,8 @@ __global__ __launch_bounds__(1024, 1) void histogram_select_sharded_kernel(const
     __syncthreads();
 
     #pragma unroll
-    for (int pi = 0; pi < 3; ++pi) {
-        const int p_row = peers[pi] * chunk + b;
+    for (int pi = 0; pi < RANKS - 1; ++pi) {
+        const int p_row = lamport_peer(rank, pi + 1) * chunk + b;
         Selected ps = selected_of(position, live, tokens, p_row);
         int* pout = chosen + int64_t(p_row) * SELECTION;
         if (!ps.live) {
@@ -171,16 +172,17 @@ __global__ __launch_bounds__(1024, 1) void histogram_select_sharded_kernel(const
     }
 }
 
-/// Cooperative 4-rank Lamport all-gather + expansion for row-sharded radix selection: each rank
-/// holds its `chunk = rows / 4` rows' 512 group indices at the start of `chosen[my_row * SELECTION]`,
-/// multicasts them (`2 KiB/row`, never `LAMPORT_EMPTY`), expands its own rows while clearing the
-/// prior Lamport slot, receives the 3 peers' rows, and expands them bit-identically into `chosen`.
+/// Cooperative `RANKS`-rank Lamport all-gather + expansion for row-sharded radix selection: each
+/// rank holds its `chunk = rows / RANKS` rows' 512 group indices at the start of `chosen[my_row *
+/// SELECTION]`, multicasts them (`2 KiB/row`, never `LAMPORT_EMPTY`), expands its own rows while
+/// clearing the prior Lamport slot, receives the `RANKS - 1` peers' rows, and expands them
+/// bit-identically into `chosen`.
 __global__ __launch_bounds__(256, 2) void allgather_chosen_lamport_kernel(
     const int* position, const uint8_t* live, int tokens, int* chosen,
     uint8_t* multicast, uint8_t* unicast, uint32_t* state, uint64_t stride,
     int rank, int rows, int chunk) {
     __shared__ __align__(16) int my_sel[BLOCK_TOPK];
-    __shared__ __align__(16) int peer_sel[3][BLOCK_TOPK];
+    __shared__ __align__(16) int peer_sel[RANKS - 1][BLOCK_TOPK];
 
     const int tid = int(threadIdx.x);
     const int b = int(blockIdx.x);
@@ -219,11 +221,10 @@ __global__ __launch_bounds__(256, 2) void allgather_chosen_lamport_kernel(
     __syncthreads();
     if (tid == 0) col.arrive_and_rotate(unsigned(chunk), uint32_t(rows) * BLOCK_TOPK * sizeof(int));
 
-    const int peers[3] = {(rank + 1) & 3, (rank + 2) & 3, (rank + 3) & 3};
-    for (int idx = tid; idx < 384; idx += 256) {
+    for (int idx = tid; idx < (RANKS - 1) * 128; idx += 256) {
         const int pi = idx >> 7;
         const int u = idx & 127;
-        const int p_row = peers[pi] * chunk + b;
+        const int p_row = lamport_peer(rank, pi + 1) * chunk + b;
         const uint4* ptr = receiving + int64_t(p_row) * 128 + u;
         uint4 rv;
         do {
@@ -236,8 +237,8 @@ __global__ __launch_bounds__(256, 2) void allgather_chosen_lamport_kernel(
     __syncthreads();
 
     #pragma unroll
-    for (int pi = 0; pi < 3; ++pi) {
-        const int p_row = peers[pi] * chunk + b;
+    for (int pi = 0; pi < RANKS - 1; ++pi) {
+        const int p_row = lamport_peer(rank, pi + 1) * chunk + b;
         Selected ps = selected_of(position, live, tokens, p_row);
         int* pout = chosen + int64_t(p_row) * SELECTION;
         if (!ps.live) {
@@ -449,7 +450,7 @@ __device__ __forceinline__ void write_group(int* out, uint32_t slot, int g) {
 // NV vectors of four scores per thread; MULTI: P blocks per row in one cluster exchanging through
 // `scratch` (chunk · P · kBins histogram words, then chunk · 2 counters). When `GROUP_ONLY` is
 // true, writes only the 512 raw group indices at the head of `chosen[row * SELECTION]` for the
-// subsequent TP4 Lamport gather/expand kernel.
+// subsequent row-sharded Lamport gather/expand kernel.
 template<int NV, bool MULTI, bool TIE, bool GROUP_ONLY = false>
 __global__ void __launch_bounds__(kBlock) select_kernel(const float* scores,
     const int* position, const uint8_t* live, int tokens,

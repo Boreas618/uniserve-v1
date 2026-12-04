@@ -1,5 +1,12 @@
 // Small-token expert down projection using native SM100 NVFP4 instructions.
 // The CuTe fragment/allocator sequence follows NVIDIA's Blackwell C++ tutorial.
+//
+// The first product's partial sums hold an expert's rows per segment gate first, then up
+// (`[.., EXPERT_ROWS]`, the last segment's `EXPERT_LAST` gate and `EXPERT_LAST` up rows, then
+// rows no kernel reads). The second product's K is `qsa::DOWN_K`, the expert's `qsa::ED` columns
+// padded to whole 64-value steps: the activation's padded columns are quantized from 0 (zero codes
+// under a zero scale) and the packed weights hold zero codes and zero scales there (`pack.cuh`), so
+// a padded column adds exactly zero.
 #include "fp4.h"
 #include <cutlass/cutlass.h>
 #include <cutlass/arch/barrier.h>
@@ -38,7 +45,7 @@ struct Shared {
 
 // Raw bulk tiles use a fixed SW32 phase. Both the packing buffer and every
 // destination tile start on a 256-byte boundary.
-struct alignas(256) DownShared : Configuration<192>::Shared {};
+struct alignas(256) DownShared : Configuration<qsa::DOWN_K>::Shared {};
 static_assert(sizeof(DownShared) % 256 == 0);
 
 template<int K>
@@ -89,7 +96,7 @@ __device__ __forceinline__ void projection_body(const uint8_t* x, const uint8_t*
     auto acc = cta.make_fragment_C(partition);
     auto tsa = make_tensor<typename Mma::FrgTypeSFA>(shape(LSA{}));
     auto tsb = make_tensor<typename Mma::FrgTypeSFB>(shape(LSB{}));
-    constexpr int columns = K == 192 ? 64 : (SplitK ? 256 : 512);
+    constexpr int columns = K == qsa::DOWN_K ? 64 : (SplitK ? 256 : 512);
     TMEM::Allocator1Sm allocator;
     if (threadIdx.x < 32) allocator.allocate(columns, &sm.tmem);
     if (threadIdx.x == 0) initialize_barrier(sm.barrier, 1);
@@ -119,7 +126,7 @@ __device__ __forceinline__ void projection_body(const uint8_t* x, const uint8_t*
     if constexpr (BulkFull) {
         static_assert(K == 2560 || (SplitK && K == 1280));
         if (threadIdx.x == 0) {
-            const uint8_t* source = tiled + (int64_t(e) * 3 + m0 / 128) * 184320;
+            const uint8_t* source = tiled + (int64_t(e) * qsa::EXPERT_SEGMENTS + m0 / 128) * 184320;
             constexpr int ABytes = 128 * K / 2, SFBytes = 128 * K / 16;
             set_barrier_transaction_bytes(sm.barrier,ABytes + SFBytes);
             SM90_BULK_COPY_G2S::copy(source + split_k * ABytes,&sm.barrier,&sm,ABytes);
@@ -207,13 +214,14 @@ __device__ __forceinline__ void projection_body(const uint8_t* x, const uint8_t*
         for (int i = 0; i < size(values); ++i) {
             int m = get<0>(coordinates(i)), n = get<1>(coordinates(i));
             if constexpr (BulkFull) {
-                int split = m0 < 256 ? 64 : 32;
+                int split = qsa::expert_split(m0);
                 if (m < 2 * split) m = (m / 32) * 16 + m % 16 + ((m & 16) ? split : 0);
             }
             if constexpr (Activate) tile_output[n * 128 + m] = values(i);
             else if constexpr (SplitK) {
                 if (n0 + n < count && m0 + m < width)
-                    out[((int64_t(group) * 2 + split_k) * rows + n0 + n) * 384 + m0 + m] = values(i);
+                    out[((int64_t(group) * 2 + split_k) * rows + n0 + n) * qsa::EXPERT_ROWS + m0 + m]
+                        = values(i);
             } else if (n0 + n < count && m0 + m < width)
                     out[(int64_t(e) * rp + n0 + n) * width + m0 + m] = values(i);
         }
@@ -222,7 +230,7 @@ __device__ __forceinline__ void projection_body(const uint8_t* x, const uint8_t*
             float input_scale = gs[e];
             const float global = gs[EXPERT_COUNT];
             int d = threadIdx.x % 64, d0 = (m0 / 128) * 64;
-            int split = m0 < 256 ? 64 : 32;
+            int split = qsa::expert_split(m0);
             #pragma unroll 1
             for (int n = threadIdx.x / 64; n < 8 && n0 + n < count; n += 2) {
                 float value = 0.f;
@@ -245,9 +253,9 @@ __device__ __forceinline__ void projection_body(const uint8_t* x, const uint8_t*
                     int64_t output_row = int64_t(e) * rp + n0 + n;
                     if constexpr (BulkFull) output_row = route_slots[e * rows + n0 + n];
                     if ((d & 1) == 0)
-                        activation[output_row * 96 + (d0 + d) / 2] = code | (next << 4);
+                        activation[output_row * (qsa::DOWN_K / 2) + (d0 + d) / 2] = code | (next << 4);
                     if ((d & 15) == 0)
-                        reinterpret_cast<__nv_fp8_e4m3*>(activation_sf)[output_row * 12
+                        reinterpret_cast<__nv_fp8_e4m3*>(activation_sf)[output_row * (qsa::DOWN_K / 16)
                             + (d0 + d) / 16] = scale;
                 }
             }
@@ -274,48 +282,7 @@ __global__ __launch_bounds__(128,2) void first_split_kernel(
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
     projection_body<1280,false,true,true>(x,xs,nullptr,nullptr,counts,active,partial,
-        128,320,gs,nullptr,nullptr,tiled,route_rows,rows,route_slots);
-}
-
-__global__ void first_split_reduce_kernel(const int* counts, const int* active,
-    const float* gs, const int* route_slots, int rows, const float* partial,
-    uint8_t* activation, uint8_t* activation_sf) {
-    cudaTriggerProgrammaticLaunchCompletion();
-    // The routing metadata is the step's: read after the dependency wait, like the partials.
-    cudaGridDependencySynchronize();
-    int group = blockIdx.y;
-    if (group >= counts[512]) return;
-    int e = active[group], count = counts[e];
-    int m0 = blockIdx.x * 128;
-    int d = threadIdx.x % 64, d0 = (m0 / 128) * 64;
-    int split = m0 < 256 ? 64 : 32;
-    float input_scale = gs[e];
-    const float global = gs[EXPERT_COUNT];
-    for (int n = threadIdx.x / 64; n < count; n += 2) {
-        float value = 0.f;
-        if (d < split) {
-            const float* p0 = partial + (int64_t(group) * 2 * rows + n) * 384 + m0;
-            const float* p1 = p0 + rows * 384;
-            float a = (p0[d] + p1[d]) * input_scale;
-            float b = p0[d + split] + p1[d + split];
-            value = (a * __fdividef(1.f,1.f + __expf(-a))) * b * input_scale;
-        }
-        float maximum = fabsf(value);
-        #pragma unroll
-        for (int delta = 8; delta; delta >>= 1)
-            maximum = fmaxf(maximum,__shfl_xor_sync(0xffffffff,maximum,delta,16));
-        __nv_fp8_e4m3 scale(fminf(maximum / 6.f / global,448.f));
-        float magnitude = fminf(fabsf(value) / fmaxf(float(scale) * global,1.e-20f),6.f);
-        unsigned code = (magnitude > .25f) + (magnitude > .75f) + (magnitude > 1.25f)
-            + (magnitude > 1.75f) + (magnitude > 2.5f) + (magnitude > 3.5f) + (magnitude > 5.f);
-        code |= value < 0.f ? 8 : 0;
-        unsigned next = __shfl_down_sync(0xffffffff,code,1);
-        int output_row = route_slots[e * rows + n];
-        if ((d & 1) == 0)
-            activation[output_row * 96 + (d0 + d) / 2] = code | (next << 4);
-        if ((d & 15) == 0)
-            reinterpret_cast<__nv_fp8_e4m3*>(activation_sf)[output_row * 12 + (d0 + d) / 16] = scale;
-    }
+        128,2 * qsa::ED,gs,nullptr,nullptr,tiled,route_rows,rows,route_slots);
 }
 
 // Adjacent output tiles share routing metadata and the packed activation tile.
@@ -334,7 +301,7 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
     int group = blockIdx.y;
     if (group >= counts[512]) return;
     int e = active[group], count = counts[e], m0 = blockIdx.x * (128 * Parts);
-    using C = Configuration<192>;
+    using C = Configuration<qsa::DOWN_K>;
     using LA = C::LA; using LB = C::LB; using LSA = C::LSA; using LSB = C::LSB;
     __shared__ std::conditional_t<Bulk,DownShared,typename C::Shared> sm[Parts];
     __shared__ uint64_t weights_ready;
@@ -356,7 +323,8 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
         if constexpr (Bulk) initialize_barrier(weights_ready,1);
     }
     if constexpr (PrefetchScales) {
-        if (threadIdx.x < 96)
+        // The B scales' 128 atom rows of `DOWN_K / 16` bytes, `DOWN_K / 2` 16-byte words.
+        if (threadIdx.x < qsa::DOWN_K / 2)
             reinterpret_cast<uint4*>(sm[0].sfb.begin())[threadIdx.x] = make_uint4(0,0,0,0);
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     }
@@ -379,12 +347,14 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
     auto cbd = cb.get_slice(0).partition_D(tcb);
     if constexpr (Bulk) {
         if (threadIdx.x == 0) {
-            set_barrier_transaction_bytes(weights_ready,Parts * 13824);
+            set_barrier_transaction_bytes(weights_ready,Parts * qsa::DOWN_TILE_BYTES);
             #pragma unroll
             for (int part = 0; part < Parts; ++part) {
-                const uint8_t* source = tiled + (int64_t(e) * 20 + m0 / 128 + part) * 13824;
-                SM90_BULK_COPY_G2S::copy(source,&weights_ready,&sm[part],12288);
-                SM90_BULK_COPY_G2S::copy(source + 12288,&weights_ready,sm[part].sfa.begin(),1536);
+                const uint8_t* source = tiled
+                    + (int64_t(e) * 20 + m0 / 128 + part) * qsa::DOWN_TILE_BYTES;
+                SM90_BULK_COPY_G2S::copy(source,&weights_ready,&sm[part],qsa::DOWN_VALUE_BYTES);
+                SM90_BULK_COPY_G2S::copy(source + qsa::DOWN_VALUE_BYTES,&weights_ready,
+                    sm[part].sfa.begin(),qsa::DOWN_SCALE_BYTES);
             }
         }
     } else {
@@ -393,14 +363,15 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
             auto sa = make_tensor(make_smem_ptr(sm[part].a.begin()),LA{});
             auto sa16 = recast<uint128_t>(sa);
             #pragma unroll
-            for (int i = threadIdx.x; i < 128 * 6; i += 128) {
-                int r = i / 6, k = i % 6 * 32;
+            for (int i = threadIdx.x; i < 128 * (qsa::DOWN_K / 32); i += 128) {
+                int r = i / (qsa::DOWN_K / 32), k = i % (qsa::DOWN_K / 32) * 32;
                 copy16(&sa16(make_coord(r,(k % 64) / 32),0,k / 64),
-                    w + (int64_t(e) * width + m0 + part * 128 + r) * 96 + k / 2);
+                    w + (int64_t(e) * width + m0 + part * 128 + r) * (qsa::DOWN_K / 2) + k / 2);
             }
-            if (threadIdx.x < 96)
+            if (threadIdx.x < qsa::DOWN_K / 2)
                 copy16(reinterpret_cast<uint8_t*>(sm[part].sfa.begin()) + threadIdx.x * 16,
-                    ws + int64_t(e) * width * 12 + (m0 / 128 + part) * 1536 + threadIdx.x * 16);
+                    ws + int64_t(e) * width * (qsa::DOWN_K / 16)
+                        + (m0 / 128 + part) * qsa::DOWN_SCALE_BYTES + threadIdx.x * 16);
         }
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
@@ -423,14 +394,17 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
             auto sb8 = recast<uint8_t>(sb);
             const float global = first_scales[EXPERT_COUNT];
             for (int n = n0; n < count && n < n0 + 8; ++n) {
+                // Columns `ED .. DOWN_K - 1` are padding: quantized from 0, each 16-column group
+                // of them a zero scale over zero codes (`ED` is a multiple of 16).
                 int d = threadIdx.x * 2;
-                if (d < 192) {
+                if (d < qsa::DOWN_K) {
                     float value[2] = {};
-                    if (d < 160) {
+                    if (d < qsa::ED) {
                         int tile = d / 64, within = d % 64;
-                        int split = tile < 2 ? 64 : 32;
-                        const float* p0 = first_partials + (int64_t(group) * 2 * rows + n) * 384 + tile * 128;
-                        const float* p1 = p0 + rows * 384;
+                        int split = tile < qsa::EXPERT_SEGMENTS - 1 ? 64 : qsa::EXPERT_LAST;
+                        const float* p0 = first_partials
+                            + (int64_t(group) * 2 * rows + n) * qsa::EXPERT_ROWS + tile * 128;
+                        const float* p1 = p0 + rows * qsa::EXPERT_ROWS;
                         float2 a0 = *reinterpret_cast<const float2*>(p0 + within);
                         float2 a1 = *reinterpret_cast<const float2*>(p1 + within);
                         float2 b0 = *reinterpret_cast<const float2*>(p0 + within + split);
@@ -455,15 +429,16 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
                     }
                     sb8(make_coord(n - n0,(d % 64) / 2),0,d / 64) = code[0] | (code[1] << 4);
                     if ((d & 15) == 0)
-                        reinterpret_cast<__nv_fp8_e4m3*>(sm[0].sfb.begin())[sf_offset<192>(n - n0,d)] = scale;
+                        reinterpret_cast<__nv_fp8_e4m3*>(sm[0].sfb.begin())[sf_offset<qsa::DOWN_K>(n - n0,d)]
+                            = scale;
                 }
             }
         } else {
         int activation_slot = 0;
         if constexpr (PrefetchScales)
-            activation_slot = __shfl_sync(0xffffffff,route_slot,(threadIdx.x / 6) % 8);
-        if (threadIdx.x < 48) {
-            int r = threadIdx.x / 6, k = threadIdx.x % 6 * 32;
+            activation_slot = __shfl_sync(0xffffffff,route_slot,(threadIdx.x / (qsa::DOWN_K / 32)) % 8);
+        if (threadIdx.x < 8 * (qsa::DOWN_K / 32)) {
+            int r = threadIdx.x / (qsa::DOWN_K / 32), k = threadIdx.x % (qsa::DOWN_K / 32) * 32;
             bool valid = n0 + r < count;
             int64_t source_row = int64_t(e) * rp + (valid ? n0 + r : 0);
             if constexpr (Bulk) {
@@ -471,34 +446,35 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
                 else source_row = valid ? route_slots[e * rows + n0 + r] : 0;
             }
             copy16(&sb16(make_coord(r,(k % 64) / 32),0,k / 64),
-                x + source_row * 96 + k / 2,valid);
+                x + source_row * (qsa::DOWN_K / 2) + k / 2,valid);
         }
         if constexpr (PrefetchScales) {
-            int scale_slot = __shfl_sync(0xffffffff,route_slot,(threadIdx.x / 3) % 8);
-            if (threadIdx.x < 24) {
-                int r = threadIdx.x / 3, kb = threadIdx.x % 3;
+            int scale_slot = __shfl_sync(0xffffffff,route_slot,(threadIdx.x / qsa::EXPERT_SEGMENTS) % 8);
+            if (threadIdx.x < 8 * qsa::EXPERT_SEGMENTS) {
+                int r = threadIdx.x / qsa::EXPERT_SEGMENTS, kb = threadIdx.x % qsa::EXPERT_SEGMENTS;
                 bool valid = n0 + r < count;
                 int64_t source_row = int64_t(e) * rp + (valid ? n0 + r : 0);
                 if constexpr (Bulk) source_row = valid ? scale_slot : 0;
                 uint32_t destination = uint32_t(__cvta_generic_to_shared(
-                    reinterpret_cast<uint8_t*>(sm[0].sfb.begin()) + sf_offset<192>(r,kb * 64)));
-                const uint8_t* source = xs + source_row * 12 + kb * 4;
+                    reinterpret_cast<uint8_t*>(sm[0].sfb.begin()) + sf_offset<qsa::DOWN_K>(r,kb * 64)));
+                const uint8_t* source = xs + source_row * (qsa::DOWN_K / 16) + kb * 4;
                 int bytes = valid ? 4 : 0;
                 asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;"
                     :: "r"(destination),"l"(source),"r"(bytes) : "memory");
             }
         } else {
             #pragma unroll
-            for (int kb = 0; kb < 3; ++kb) {
+            for (int kb = 0; kb < qsa::DOWN_K / 64; ++kb) {
                 int r = threadIdx.x;
                 uint32_t scales = 0;
                 if (r < 8 && n0 + r < count) {
                     int64_t source_row = int64_t(e) * rp + n0 + r;
                     if constexpr (Bulk) source_row = route_slots[e * rows + n0 + r];
-                    scales = *reinterpret_cast<const uint32_t*>(xs + source_row * 12 + kb * 4);
+                    scales = *reinterpret_cast<const uint32_t*>(
+                        xs + source_row * (qsa::DOWN_K / 16) + kb * 4);
                 }
                 *reinterpret_cast<uint32_t*>(reinterpret_cast<uint8_t*>(sm[0].sfb.begin())
-                    + sf_offset<192>(r,kb * 64)) = scales;
+                    + sf_offset<qsa::DOWN_K>(r,kb * 64)) = scales;
             }
         }
         }
@@ -525,7 +501,7 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
                 if (elect_one_sync()) copy(ca,cas,cad);
                 mma.accumulate_ = UMMA::ScaleOut::Zero;
                 #pragma unroll
-                for (int kb = 0; kb < 3; ++kb) {
+                for (int kb = 0; kb < qsa::DOWN_K / 64; ++kb) {
                     gemm(mma.with(mma.accumulate_,tsa(_,_,kb),tsb(_,_,kb)),ra(_,_,kb),rb(_,_,kb),acc);
                     mma.accumulate_ = UMMA::ScaleOut::One;
                 }
@@ -563,28 +539,34 @@ __global__ void down_wide_kernel(const uint8_t* x, const uint8_t* xs, const uint
 }
 
 __global__ void pack_down_tiles_kernel(const uint8_t* w, const uint8_t* ws, uint8_t* tiled) {
-    using C = Configuration<192>;
+    // A tile: 128 rows of `DOWN_K` FP4 values in the SW32 K-major layout (`DOWN_VALUE_BYTES`), then
+    // their swizzled scales (`DOWN_SCALE_BYTES`, `DOWN_K / 2` 16-byte words). The repacked rows
+    // already carry the zero codes and zero scales of the padded K columns.
+    constexpr int Values = qsa::DOWN_VALUE_BYTES / 16, Scales = qsa::DOWN_K / 2;
+    using C = Configuration<qsa::DOWN_K>;
     int e = blockIdx.x, m0 = blockIdx.y * 128;
     __shared__ DownShared sm;
     auto sa = make_tensor(make_smem_ptr(sm.a.begin()),C::LA{});
     auto sa16 = recast<uint128_t>(sa);
     #pragma unroll
-    for (int i = threadIdx.x; i < 128 * 6; i += 128) {
-        int r = i / 6, k = i % 6 * 32;
+    for (int i = threadIdx.x; i < 128 * (qsa::DOWN_K / 32); i += 128) {
+        int r = i / (qsa::DOWN_K / 32), k = i % (qsa::DOWN_K / 32) * 32;
         copy16(&sa16(make_coord(r,(k % 64) / 32),0,k / 64),
-            w + (int64_t(e) * 2560 + m0 + r) * 96 + k / 2);
+            w + (int64_t(e) * 2560 + m0 + r) * (qsa::DOWN_K / 2) + k / 2);
     }
-    if (threadIdx.x < 96)
+    if (threadIdx.x < Scales)
         copy16(reinterpret_cast<uint8_t*>(sm.sfa.begin()) + threadIdx.x * 16,
-            ws + int64_t(e) * 2560 * 12 + (m0 / 128) * 1536 + threadIdx.x * 16);
+            ws + int64_t(e) * 2560 * (qsa::DOWN_K / 16) + (m0 / 128) * qsa::DOWN_SCALE_BYTES
+                + threadIdx.x * 16);
     asm volatile("cp.async.commit_group; cp.async.wait_group 0;" ::: "memory");
     __syncthreads();
     auto* source = reinterpret_cast<const uint4*>(&sm);
-    auto* destination = reinterpret_cast<uint4*>(tiled + (int64_t(e) * 20 + blockIdx.y) * 13824);
+    auto* destination = reinterpret_cast<uint4*>(
+        tiled + (int64_t(e) * 20 + blockIdx.y) * qsa::DOWN_TILE_BYTES);
     #pragma unroll
-    for (int i = threadIdx.x; i < 768; i += 128) destination[i] = source[i];
-    if (threadIdx.x < 96)
-        destination[768 + threadIdx.x] = reinterpret_cast<const uint4*>(sm.sfa.begin())[threadIdx.x];
+    for (int i = threadIdx.x; i < Values; i += 128) destination[i] = source[i];
+    if (threadIdx.x < Scales)
+        destination[Values + threadIdx.x] = reinterpret_cast<const uint4*>(sm.sfa.begin())[threadIdx.x];
 }
 } // namespace smalln
 
@@ -636,7 +618,9 @@ cudaError_t qsa_first_split_partials(const uint8_t* a, const uint8_t* sfa, const
     status = cudaFuncSetAttribute(smalln::first_split_kernel,
         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
     if (status != cudaSuccess) return status;
-    return launch_dependent(smalln::first_split_kernel, dim3(6, groups), dim3(128), shared, stream,
+    // Two K halves of each of the expert's 128-row segments.
+    return launch_dependent(smalln::first_split_kernel, dim3(2 * qsa::EXPERT_SEGMENTS, groups),
+        dim3(128), shared, stream,
         a, sfa, full13, counts, active, first_scales, route_rows, route_slots, rows, partial,
         nullptr, nullptr);
 }

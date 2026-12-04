@@ -79,7 +79,8 @@ struct hlse_sparse_layer_call {
     void *hc_mixed;
 
     /// PROJECT, EXPERTS: the block's input `[rows, 2560]`. PROJECT, PREPARE, ATTEND: the
-    /// projected rows `[rows, 4224]`; PROJECT: the projection's four-row tiles.
+    /// projected rows `[rows, QKV]` (`HEADS · 512 + 1152`, `common.cuh`); PROJECT: the
+    /// projection's four-row tiles.
     void *block_input;
     void *projected;
     void *qkv_tiles;
@@ -97,7 +98,7 @@ struct hlse_sparse_layer_call {
     void *live;
     void *leading;
     void *trailing;
-    /// PREPARE writes, ATTEND reads: queries `[rows, 6, 256]`, index queries `[rows, 4, 128]`;
+    /// PREPARE writes, ATTEND reads: queries `[rows, HEADS, 256]`, index queries `[rows, 4, 128]`;
     /// the keys and values `[rows, 256]` staged for the runtime's cache write (an E4M3 cache).
     /// PREPARE writes the rows of a BF16 cache itself: the cache's key and value fields
     /// (`kv_keys`, `kv_values`, `kv_stride`, `page`) and their written flags.
@@ -153,7 +154,7 @@ struct hlse_sparse_layer_call {
     int64_t kv_width;
     int64_t kv_dtype;
     int64_t kv_blocks;
-    /// ATTEND: the splits' partial outputs and log-sum-exps, the gated attention `[rows, 1536]`.
+    /// ATTEND: the splits' partial outputs and log-sum-exps, the gated attention `[rows, HEADS · 256]`.
     void *partial;
     void *lse;
     void *attended;
@@ -164,7 +165,8 @@ struct hlse_sparse_layer_call {
     void *reduce_input;
     void *reduce_output;
     /// OUTPUT, REDUCE, COMBINE: the operator's symmetric buffer (its unicast and multicast
-    /// ranges of `region_bytes`, its local state words), this rank.
+    /// ranges of `region_bytes`, its local state words), this rank, and the ranks of the axis (the
+    /// module's `RANKS`, `shape.h`).
     void *unicast;
     void *multicast;
     void *local;
@@ -172,8 +174,9 @@ struct hlse_sparse_layer_call {
     int64_t rank;
     int64_t ranks;
 
-    /// EXPERTS: the gate matrix's four-row tiles, the router's product `[rows, 840]` F32, the
-    /// routing tables, the shared expert's activation `[rows, 160]`, the quantized input
+    /// EXPERTS: the gate matrix's four-row tiles, the router's product `[rows, GATE_ROWS]` F32
+    /// (`512 + 2 · ED + 1` rounded up to 8), the routing tables, the shared expert's activation
+    /// `[rows, ED]`, the quantized input
     /// `[rows, 1280]` and its scales `[rows, 160]`.
     void *gate_tiles;
     void *logits;

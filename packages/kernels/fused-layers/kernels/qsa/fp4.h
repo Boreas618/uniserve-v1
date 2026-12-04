@@ -4,8 +4,9 @@
 // block-scaled MMA kernels over weights packed at the model's open, launched on the stream of the
 // call that runs them. Each returns the launch's error, `cudaSuccess` when it was enqueued.
 //
-// An expert's first product is `[2 · 160, 2560]` (its 160 gate rows, then its 160 up rows), its
-// second `[2560, 160]` padded to 192 columns; activations are NVFP4 with one E4M3 scale a 16
+// An expert's first product is `[2 · ED, 2560]` (its `ED` gate rows, then its `ED` up rows; `ED`
+// is the rank's expert columns, `shape.h`), its rows padded to `EXPERT_ROWS`, its second `[2560,
+// ED]` padded to `DOWN_K` columns; activations are NVFP4 with one E4M3 scale a 16
 // elements and a global scale. `first_scales` is the experts' dequantization of the first
 // product, `[513]` F32: entry `e < 512` is expert `e`'s weight scale times the input's global
 // scale, entry 512 the global scale of the activation between the two products. A route's rows
@@ -19,22 +20,27 @@
 
 #include <cstdint>
 
+#include "shape.h"
+
 /// Experts of the layer, and the entry of `first_scales` that holds the intermediate's global
 /// scale.
 constexpr int EXPERT_COUNT = 512;
 
-/// Packs every expert's second product (`w` `[512, 2560, 96]` FP4 pairs, `ws` its swizzled
-/// scales `[512, 2560, 12]`) into the down kernels' tiles, `[512, 20, 13824]` bytes.
+/// Packs every expert's second product (`w` `[512, 2560, DOWN_K / 2]` FP4 pairs, `ws` its swizzled
+/// scales `[512, 2560, DOWN_K / 16]`) into the down kernels' tiles, `[512, 20, DOWN_TILE_BYTES]`
+/// bytes.
 cudaError_t qsa_pack_down_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* tiled,
     cudaStream_t stream);
 
-/// Packs every expert's first product (`w` `[512, 320, 1280]`, `ws` its swizzled scales
-/// `[512, 384, 160]`) into the first kernels' tiles, `[512, 3, 10, 18432]` bytes.
+/// Packs every expert's first product (`w` `[512, 2 · ED, 1280]`, `ws` its swizzled scales
+/// `[512, EXPERT_ROWS, 160]`) into the first kernels' tiles, `[512, EXPERT_SEGMENTS, 10, 18432]`
+/// bytes.
 cudaError_t qsa_pack_first_tiles(const uint8_t* w, const uint8_t* ws, uint8_t* packed,
     cudaStream_t stream);
 
 /// The first product of a step of four tokens, split over K into two FP32 partial sums,
-/// `partial` `[groups, 2, rows, 384]`, from the streaming tiles `full13` `[512, 3, 184320]`.
+/// `partial` `[groups, 2, rows, EXPERT_ROWS]`, from the streaming tiles `full13` `[512,
+/// EXPERT_SEGMENTS, 184320]`.
 cudaError_t qsa_first_split_partials(const uint8_t* a, const uint8_t* sfa, const uint8_t* full13,
     const int* counts, const int* active, const float* first_scales, int groups,
     const int* route_rows, const int* route_slots, int rows, float* partial, cudaStream_t stream);

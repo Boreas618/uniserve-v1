@@ -79,8 +79,8 @@ pub struct Qwen4Exp {
 
 impl Qwen4Exp {
     /// Whether the step of `tokens` tokens is one the layers' fused operators serve: a forward
-    /// whose tensor axis has symmetric buffers over its four ranks, which the operators reduce
-    /// through, and a stride of at most [`FUSED_SPAN`] tokens a request (a decode, a
+    /// whose tensor axis has symmetric buffers over its ranks, which the operators reduce
+    /// through (each fused layer was built for the axis's rank shape), and a stride of at most [`FUSED_SPAN`] tokens a request (a decode, a
     /// verification) of at most [`FUSED_STEP_TOKENS`] tokens, read from the span the base lends
     /// the gated delta state's field. A packed step (a prompt, chunked or not), and a forward
     /// that meets no other rank, take the modules.
@@ -88,7 +88,7 @@ impl Qwen4Exp {
         if !self.layers.iter().any(DecoderLayer::is_fused)
             || self.config.layers_of(LayerType::LinearAttention) == 0
             || tokens > FUSED_STEP_TOKENS
-            || collective::symmetric_ranks(Axis::Tensor)? != Some(4)
+            || collective::symmetric_ranks(Axis::Tensor)?.is_none()
         {
             return Ok(false);
         }
@@ -361,7 +361,7 @@ impl Model for Qwen4Exp {
 
         // The drafter reads the streams the stack leaves, at the step's own rotation.
         let verify = batch.function() == VERIFY;
-        let symmetric_four = entry_fused || collective::symmetric_ranks(Axis::Tensor)? == Some(4);
+        let symmetric = entry_fused || collective::symmetric_ranks(Axis::Tensor)?.is_some();
         let (cache, ring) = batch
             .contexts
             .mtp
@@ -374,7 +374,7 @@ impl Model for Qwen4Exp {
             head: &self.lm_head,
             rope: &self.rope,
             entry_fused,
-            symmetric_four,
+            symmetric,
         };
         let (tokens, commit) = match verify {
             true => {

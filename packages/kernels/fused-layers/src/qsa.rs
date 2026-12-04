@@ -1,9 +1,11 @@
 //! The sparse layer ([`SparseLayer`]): one step of a decoder layer of indexed sparse attention and
-//! a sparse MoE over four hyper-connected streams at four tensor-parallel ranks, and the open-time
-//! packs of its weights ([`PackDenseTiles`], [`PackStreamGates`], [`PackExperts`]).
+//! a sparse MoE over four hyper-connected streams, split over the ranks of a tensor-parallel axis,
+//! and the open-time packs of its weights ([`PackDenseTiles`], [`PackStreamGates`],
+//! [`PackExperts`]).
 //!
 //! The kernels are one native module (`kernels/qsa/sparse_layer.cu`) whose entry runs one stage
-//! of a step a launch. A step of four rows (four tokens, or fewer padded to four) runs every
+//! of a step a launch, built once for each rank shape the layer runs at ([`SparseShape`]: the
+//! axis's ranks, a rank's query heads and its intermediate columns of each expert). A step of four rows (four tokens, or fewer padded to four) runs every
 //! product in the module's four-row kernels; any other step runs its dense products through the
 //! runtime's [`Gemm`] between the stages, and the cache write through the runtime's [`KvWrite`]:
 //!
@@ -20,7 +22,7 @@
 //! largest exchange filled with the sentinel `0x8000_0000`, and the protocol's state words in the
 //! buffer's local memory, whose zeros are the protocol's initial state.
 
-use hlse::compute::{self, Arg, Grid, Module, Source, collective};
+use hlse::compute::{self, Arg, Grid, Module, Source, Value, collective};
 use hlse::context;
 use hlse::kernel::{Kernel, call};
 use hlse::mesh::Axis;
@@ -30,8 +32,8 @@ use hlse::{Error, Result, kernel_file, register};
 use layers::ops::{
     INDEX_KEYS, KEYS, KvWrite, KvWriteArgs, PackDenseTiles, PackDenseTilesArgs, PackExperts,
     PackExpertsArgs, PackStreamGates, PackStreamGatesArgs, RING_KEYS, RING_POSITIONS,
-    SPARSE_GATE_RANK, SPARSE_GATE_ROWS, SPARSE_HIDDEN, SPARSE_PROJECTION_ROWS, SPARSE_STREAMS,
-    SparseLayer, SparseLayerArgs, SparseLayerAttention, SparseLayerAttentionArgs, VALUES,
+    SPARSE_GATE_RANK, SPARSE_HIDDEN, SPARSE_STREAMS, SparseLayer, SparseLayerArgs,
+    SparseLayerAttention, SparseLayerAttentionArgs, SparseShape, VALUES,
 };
 
 /// The module: its build module, its translation units and every file they include.
@@ -41,6 +43,7 @@ const SOURCE: Source = Source::Cuda {
         kernel_file!("sparse_layer.cu", "qsa/sparse_layer.cu"),
         kernel_file!("sparse_layer.h", "qsa/sparse_layer.h"),
         kernel_file!("fp4.h", "qsa/fp4.h"),
+        kernel_file!("shape.h", "qsa/shape.h"),
         kernel_file!("fp4_smalln.cu", "qsa/fp4_smalln.cu"),
         kernel_file!("fp4_fused.cu", "qsa/fp4_fused.cu"),
         kernel_file!("common.cuh", "qsa/common.cuh"),
@@ -65,24 +68,54 @@ const SOURCE: Source = Source::Cuda {
 };
 
 /// The operator's symmetric buffer: its name, three Lamport buffers of the largest exchange (256
-/// rows of four ranks' 2560 BF16 features, 5 MiB each), and the 16 state words of the protocol.
+/// rows of every rank's 2560 BF16 features: 5 MiB each at four ranks, 10 MiB at eight), and the
+/// 16 state words of the protocol.
 pub const BUFFER: &str = "fused-layers/qsa";
-const LAMPORT_BYTES: usize = 3 * MAX_ROWS * 4 * SPARSE_HIDDEN * 2;
 const STATE_BYTES: usize = 64;
 
-/// The most tokens a step holds, the fewest rows a step runs (fewer tokens are padded), the
-/// ranks of the tensor-parallel axis.
+/// The bytes of the three Lamport buffers of an axis of `ranks` ranks.
+const fn lamport_bytes(ranks: usize) -> usize {
+    3 * MAX_ROWS * ranks * SPARSE_HIDDEN * 2
+}
+
+/// The most tokens a step holds, the fewest rows a step runs (fewer tokens are padded).
 const MAX_ROWS: usize = 256;
 const FOUR: usize = 4;
-const RANKS: u64 = 4;
 
-/// Widths of the layer: a head, an index head, the query heads, the experts and a route's.
+/// Widths of the layer: a head, an index head, the experts and a route's.
 const HEAD: usize = 256;
 const INDEX_HEAD: usize = 128;
-const HEADS: usize = 6;
 const EXPERTS: usize = 512;
 const TOP: usize = 10;
-const EXPERT_COLUMNS: usize = 160;
+
+/// The layer's shape at an axis of `ranks` ranks, or the refusal of `operator` naming the shapes
+/// the module is built for.
+fn shape_of(operator: &str, ranks: usize) -> Result<SparseShape> {
+    SparseShape::of_ranks(ranks).ok_or_else(|| {
+        Error::new(format!(
+            "{operator}: the layer's module is built for {:?} ranks, and the axis has {ranks}",
+            SparseShape::SUPPORTED.map(|shape| shape.ranks)
+        ))
+    })
+}
+
+/// The module of `shape` (its constants, `sparse_layer_build.py`).
+fn module_of(shape: SparseShape) -> Result<Module> {
+    compute::module(
+        SOURCE,
+        &[
+            ("ranks", Value::from(shape.ranks)),
+            ("heads", Value::from(shape.heads)),
+            ("columns", Value::from(shape.columns)),
+        ],
+    )
+}
+
+/// The 128-row segments of an expert's first product at `shape`: its gate and up rows, 64 of each
+/// a segment, its columns padded with zeros to a multiple of 64 (`kernels/qsa/shape.h`).
+const fn expert_segments(shape: SparseShape) -> usize {
+    shape.columns.div_ceil(64)
+}
 
 /// The positions a compressed index key stands for, and the width of a token's selection.
 const COMPRESS: usize = 4;
@@ -532,6 +565,7 @@ struct AttentionDone {
     moe: Hyper,
     at: Extents,
     axis: Axis,
+    shape: SparseShape,
     module: Module,
     buffer: collective::Symmetric,
 }
@@ -554,24 +588,39 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     }
     let axis = Axis::of(a.axis as u32)
         .ok_or_else(|| Error::new(format!("{name}: unknown axis {}", a.axis)))?;
+    let no_buffers = || {
+        Error::new(format!(
+            "{name}: the axis has no symmetric buffers (multicast memory of one host's ranks)"
+        ))
+    };
+    // The axis's ranks name the layer's shape, and with it the buffer's size and the module.
+    let ranks = collective::symmetric_ranks(axis)?.ok_or_else(no_buffers)?;
+    let shape = shape_of(name, ranks as usize)?;
     // Reserved on every call, whatever the step's shape, so the profile run makes it before any
     // capture.
     let mut buffer = collective::symmetric(
         axis,
         BUFFER,
-        LAMPORT_BYTES,
+        lamport_bytes(shape.ranks),
         STATE_BYTES,
         collective::Fill::Bits32(0x8000_0000),
     )?
-    .ok_or_else(|| {
-        Error::new(format!(
-            "{name}: the axis has no symmetric buffers (multicast memory of one host's ranks)"
-        ))
-    })?;
-    if buffer.ranks != RANKS {
+    .ok_or_else(no_buffers)?;
+    if buffer.ranks != ranks {
         return Err(Error::new(format!(
-            "{name}: the layer's products are split over four ranks, and the axis has {}",
+            "{name}: the axis's symmetric buffers span {} ranks, not the {ranks} it states",
             buffer.ranks
+        )));
+    }
+    if a.projection.len() != shape.projection_rows() || a.o_proj.width() != shape.heads * HEAD {
+        return Err(Error::new(format!(
+            "{name}: a projection of {} rows and an output projection of {} columns, {} and {} \
+             expected at {} ranks",
+            a.projection.len(),
+            a.o_proj.width(),
+            shape.projection_rows(),
+            shape.heads * HEAD,
+            shape.ranks
         )));
     }
 
@@ -649,7 +698,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         tokens,
         multiprocessors: properties.multiprocessors as usize,
     };
-    let module = compute::module(SOURCE, &[])?;
+    let module = module_of(shape)?;
 
     // The contexts: the cache's keys, values and index keys, and the ring's two fields.
     let mut keys = context::pages(a.kv_present, a.layer, KEYS)?;
@@ -750,7 +799,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     // the ring.
     let projected = match rows {
         FOUR => {
-            let mut projected = Tensor::temporary(&[rows, SPARSE_PROJECTION_ROWS], DType::Bf16);
+            let mut projected = Tensor::temporary(&[rows, shape.projection_rows()], DType::Bf16);
             Launch::new(Stage::Project)
                 .step(rows, tokens, at.multiprocessors)
                 .read(Field::BlockInput, &attention.mixed)
@@ -761,7 +810,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         }
         _ => product(&attention.mixed, a.projection, DType::Bf16)?,
     };
-    let mut query = Tensor::temporary(&[rows, HEADS, HEAD], DType::Bf16);
+    let mut query = Tensor::temporary(&[rows, shape.heads, HEAD], DType::Bf16);
     let mut index_query = Tensor::temporary(&[rows, 4, INDEX_HEAD], DType::Bf16);
     let mut key = Tensor::temporary(&[rows, 1, HEAD], DType::Bf16);
     let mut value = Tensor::temporary(&[rows, 1, HEAD], DType::Bf16);
@@ -841,10 +890,13 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     let keys = context::pages(a.kv_present, a.layer, KEYS)?;
     let values = context::pages(a.kv_present, a.layer, VALUES)?;
     let mut scores = Tensor::temporary(&[rows, columns], DType::F32);
-    let shard_attend = ((rows >= 32 && rows.is_multiple_of(16))
-        || (rows >= 8 && rows.is_multiple_of(4) && columns > HISTOGRAM_COLUMNS))
+    // The module's rule for sharding the selection's rows over the axis's ranks (`attend` in
+    // `sparse_layer.cu`).
+    let ranks = shape.ranks;
+    let shard_attend = ((rows >= 8 * ranks && rows.is_multiple_of(4 * ranks))
+        || (rows >= 2 * ranks && rows.is_multiple_of(ranks) && columns > HISTOGRAM_COLUMNS))
         && columns <= RADIX_WIDE_COLUMNS;
-    let select_chunk = if shard_attend { rows / 4 } else { rows };
+    let select_chunk = if shard_attend { rows / ranks } else { rows };
     let radix = (columns > HISTOGRAM_COLUMNS
         && columns <= RADIX_WIDE_COLUMNS
         && (shard_attend || rows <= 64))
@@ -874,9 +926,9 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
     };
     let mut chosen = Tensor::temporary(&[rows, SELECTION], DType::I32);
     let splits = splits_of(rows);
-    let mut partial = Tensor::temporary(&[rows, HEADS, splits, HEAD], DType::F32);
-    let mut lse = Tensor::temporary(&[rows, HEADS, splits], DType::F32);
-    let mut attended = Tensor::temporary(&[rows, HEADS * HEAD], DType::Bf16);
+    let mut partial = Tensor::temporary(&[rows, shape.heads, splits, HEAD], DType::F32);
+    let mut lse = Tensor::temporary(&[rows, shape.heads, splits], DType::F32);
+    let mut attended = Tensor::temporary(&[rows, shape.heads * HEAD], DType::Bf16);
     let region = buffer.unicast.len();
     let attend_launch = Launch::new(Stage::Attend)
         .step(rows, tokens, at.multiprocessors)
@@ -1004,6 +1056,7 @@ fn run_attention(a: AttentionInputs<'_>) -> Result<AttentionDone> {
         moe,
         at,
         axis,
+        shape,
         module,
         buffer,
     })
@@ -1023,6 +1076,7 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
             moe,
             at,
             axis,
+            shape,
             module,
             mut buffer,
         } = run_attention(AttentionInputs {
@@ -1066,12 +1120,21 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         })?;
         let (rows, tokens) = (at.rows, at.tokens);
         let region = buffer.unicast.len();
+        if a.shared_down.shape() != [SPARSE_HIDDEN, shape.columns] {
+            return Err(Error::new(format!(
+                "sparse_layer: the shared expert's down projection is {:?}, [{SPARSE_HIDDEN}, {}] \
+                 expected at {} ranks",
+                a.shared_down.shape(),
+                shape.columns,
+                shape.ranks
+            )));
+        }
 
         // Routing, the routed experts and the combine with the shared expert, all-reduced.
         let routes = rows * TOP;
         let groups = routes.min(EXPERTS);
         let mut router = match rows {
-            FOUR | 32 => Tensor::temporary(&[rows, SPARSE_GATE_ROWS], DType::F32),
+            FOUR | 32 => Tensor::temporary(&[rows, shape.gate_rows()], DType::F32),
             _ => product(&moe.mixed, a.gate, DType::F32)?,
         };
         let mut counts = Tensor::temporary(&[EXPERTS + 1], DType::I32);
@@ -1082,11 +1145,13 @@ impl Kernel<SparseLayer> for NativeSparseLayer {
         let mut slot_indices = Tensor::temporary(&[routes], DType::I32);
         let mut route_weights = Tensor::temporary(&[routes], DType::F32);
         let mut route_scales = Tensor::temporary(&[routes], DType::F32);
-        let mut shared_mid = Tensor::temporary(&[rows, EXPERT_COLUMNS], DType::Bf16);
+        let mut shared_mid = Tensor::temporary(&[rows, shape.columns], DType::Bf16);
         let mut quantized = Tensor::temporary(&[rows, SPARSE_HIDDEN / 2], DType::U8);
         let mut quantized_scales = Tensor::temporary(&[rows, SPARSE_HIDDEN / 16], DType::U8);
+        // The four-row first product's two K halves of an expert's segment rows (`fp4.h`).
+        let expert_rows = 128 * expert_segments(shape);
         let mut expert_partials = match rows {
-            FOUR => Tensor::temporary(&[groups * 2 * rows * 384], DType::F32),
+            FOUR => Tensor::temporary(&[groups * 2 * rows * expert_rows], DType::F32),
             _ => Tensor::unbound(),
         };
         let mut routed = Tensor::temporary(&[routes, SPARSE_HIDDEN], DType::F32);
@@ -1222,6 +1287,7 @@ impl Kernel<PackDenseTiles> for NativePackDenseTiles {
                 "pack_dense_tiles: an inner dimension of {inner}, a multiple of 8 expected"
             )));
         }
+        let module = module_of(shape_of("pack_dense_tiles", a.ranks)?)?;
         let bytes = columns.div_ceil(16) * 8 * inner.div_ceil(128) * 512;
         let mut out = Tensor::new(&[bytes], DType::U8);
         Launch::new(Stage::PackDense)
@@ -1229,7 +1295,7 @@ impl Kernel<PackDenseTiles> for NativePackDenseTiles {
             .write(Field::PackTiles, &mut out)
             .integer(Field::PackRows, columns)
             .integer(Field::PackColumns, inner)
-            .run(&compute::module(SOURCE, &[])?)?;
+            .run(&module)?;
         *a.out = out;
         Ok(())
     }
@@ -1248,11 +1314,12 @@ impl Kernel<PackStreamGates> for NativePackStreamGates {
             &shape,
             DType::Bf16,
         )?;
+        let module = module_of(shape_of("pack_stream_gates", a.ranks)?)?;
         let mut out = Tensor::new(&[shape[0] * shape[1] * 2], DType::U8);
         Launch::new(Stage::PackStreamGates)
             .read(Field::PackSource, a.up)
             .write(Field::PackTiles, &mut out)
-            .run(&compute::module(SOURCE, &[])?)?;
+            .run(&module)?;
         *a.out = out;
         Ok(())
     }
@@ -1264,7 +1331,13 @@ pub struct NativePackExperts;
 impl Kernel<PackExperts> for NativePackExperts {
     fn launch(&self, a: PackExpertsArgs<'_>) -> Result<()> {
         const NAME: &str = "pack_experts";
-        let first_rows = (2 * EXPERT_COLUMNS).next_multiple_of(128);
+        let shape = shape_of(NAME, a.ranks)?;
+        let segments = expert_segments(shape);
+        // The stacks pad the rank's columns to a multiple of 64 (`Nvfp4FusedMoe`'s layouts): an
+        // expert's gate and up rows to whole 128-row segments, its down rows to whole 64-value
+        // steps. The repacks keep that padding zero.
+        let padded = 64 * segments;
+        let first_rows = 2 * padded;
         expect(
             NAME,
             "first products",
@@ -1283,14 +1356,14 @@ impl Kernel<PackExperts> for NativePackExperts {
             NAME,
             "second products",
             a.second,
-            &[EXPERTS, SPARSE_HIDDEN, (EXPERT_COLUMNS / 2).next_multiple_of(32)],
+            &[EXPERTS, SPARSE_HIDDEN, padded / 2],
             DType::U8,
         )?;
         expect(
             NAME,
             "second scales",
             a.second_scales,
-            &[EXPERTS, SPARSE_HIDDEN, (EXPERT_COLUMNS / 16).next_multiple_of(4)],
+            &[EXPERTS, SPARSE_HIDDEN, padded / 16],
             DType::Fp8,
         )?;
         expect(
@@ -1315,13 +1388,15 @@ impl Kernel<PackExperts> for NativePackExperts {
             &[1],
             DType::F32,
         )?;
-        let module = compute::module(SOURCE, &[])?;
+        let module = module_of(shape)?;
 
-        // The first products' tiles (`[512, 3, 10, 18432]`) and their streaming layout
-        // (`[512, 3, 184320]`), whose storage also holds both repacks before it is written.
-        let mut first_tiles = Tensor::new(&[EXPERTS * 3 * 10 * 18432], DType::U8);
-        let mut first_stream = Tensor::new(&[EXPERTS * 3 * 184_320], DType::U8);
-        let mut second_tiles = Tensor::new(&[EXPERTS * 20 * 13_824], DType::U8);
+        // The first products' tiles (`[512, segments, 10, 18432]`) and their streaming layout
+        // (`[512, segments, 184320]`), whose storage also holds both repacks before it is
+        // written; the second products' tiles, `[512, 20, 128 · padded · 9 / 16]` (128 rows of
+        // `padded` FP4 values and their E4M3 scales).
+        let mut first_tiles = Tensor::new(&[EXPERTS * segments * 10 * 18432], DType::U8);
+        let mut first_stream = Tensor::new(&[EXPERTS * segments * 184_320], DType::U8);
+        let mut second_tiles = Tensor::new(&[EXPERTS * 20 * (128 * padded * 9 / 16)], DType::U8);
         Launch::new(Stage::PackSecond)
             .read(Field::PackSource, a.second)
             .read(Field::PackScales, a.second_scales)

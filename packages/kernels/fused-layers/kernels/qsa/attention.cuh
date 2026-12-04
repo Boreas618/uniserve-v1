@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Attention of each token's six query heads over the positions it selects, read from the layer's
-// keys and values, then the merge of the splits and the gate:
+// Attention of each token's query heads (the rank's `HEADS`) over the positions it selects, read
+// from the layer's keys and values, then the merge of the splits and the gate:
 //
 //   s[h, n]  = q[h] · k[n] / 16                         over the token's selected positions n
 //   o[h]     = Σ_n softmax_n(s[h, n]) · v[n]
@@ -30,7 +30,7 @@ namespace qsa {
 
 /// What the attention reads.
 struct Attend {
-    const bf16* query;            // [rows, 6, 256], E4M3 bytes for an E4M3 cache
+    const bf16* query;            // [rows, HEADS, 256], E4M3 bytes for an E4M3 cache
     const void* keys;             // the cache's key field, BF16 or E4M3
     const void* values;           // the cache's value field
     const float* key_scales;      // [blocks] for an E4M3 cache, else null
@@ -42,8 +42,8 @@ struct Attend {
     const uint32_t* entry;        // [tokens] each token's table row
     int tokens;
     const int* chosen;            // [rows, SELECTION]
-    float* partial;               // [rows, 6, splits, 256]
-    float* lse;                   // [rows, 6, splits]
+    float* partial;               // [rows, HEADS, splits, 256]
+    float* lse;                   // [rows, HEADS, splits]
     int splits;
     int cache_rows;               // E4M3 at 256 rows: the 256-byte rows the tensor maps span
 };
@@ -106,15 +106,16 @@ __global__ __launch_bounds__(128) void sparse_attention_kernel(const Attend a) {
     int count = row < a.tokens ? a.chosen[int64_t(row) * SELECTION + SELECTION - 1] : 0;
     int begin = split * 64, end = count, step = a.splits * 64;
 
-    // The six heads' queries as the B operand of the score products (eight columns, two zero).
+    // The rank's heads' queries as the B operand of the score products (eight columns, the
+    // columns past `HEADS` zero).
     uint32_t query_fragment[16][2];
     #pragma unroll
     for (int k = 0; k < 16; ++k) {
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             int head = lane / 4, d = k * 16 + (lane % 4) * 2 + j * 8;
-            query_fragment[k][j] = head < 6
-                ? *reinterpret_cast<const uint32_t*>(a.query + (int64_t(row) * 6 + head) * HD + d) : 0;
+            query_fragment[k][j] = head < HEADS
+                ? *reinterpret_cast<const uint32_t*>(a.query + (int64_t(row) * HEADS + head) * HD + d) : 0;
         }
     }
     for (int i = threadIdx.x; i < 8 * 72; i += 128) sm.probabilities[i] = __float2bfloat16_rn(0.f);
@@ -150,7 +151,7 @@ __global__ __launch_bounds__(128) void sparse_attention_kernel(const Attend a) {
             sm.scores[head * 64 + token] = score[j];
         }
         __syncthreads();
-        for (int head = warp; head < 6; head += 4) {
+        for (int head = warp; head < HEADS; head += 4) {
             float x = first + lane < end ? sm.scores[head * 64 + lane] * .0625f : -CUDART_INF_F;
             float y = first + lane + 32 < end ? sm.scores[head * 64 + lane + 32] * .0625f : -CUDART_INF_F;
             float current = fmaxf(sm.maximum[head], warp_max(fmaxf(x, y)));
@@ -204,14 +205,14 @@ __global__ __launch_bounds__(128) void sparse_attention_kernel(const Attend a) {
         for (int j = 0; j < 4; ++j) {
             int head = (lane % 4) * 2 + j % 2;
             int d = warp * 64 + m * 16 + lane / 4 + (j / 2) * 8;
-            if (head < 6)
-                a.partial[((int64_t(row) * 6 + head) * a.splits + split) * HD + d] =
+            if (head < HEADS)
+                a.partial[((int64_t(row) * HEADS + head) * a.splits + split) * HD + d] =
                     sm.denominator[head] > 0.f ? running[m][j] / sm.denominator[head] : 0.f;
         }
     }
-    if (threadIdx.x < 6) {
+    if (threadIdx.x < HEADS) {
         int head = threadIdx.x;
-        a.lse[(int64_t(row) * 6 + head) * a.splits + split] = sm.denominator[head] > 0.f
+        a.lse[(int64_t(row) * HEADS + head) * a.splits + split] = sm.denominator[head] > 0.f
             ? sm.maximum[head] + __logf(sm.denominator[head]) : -CUDART_INF_F;
     }
 }
@@ -327,8 +328,8 @@ __global__ __launch_bounds__(128, MinCTAs) void sparse_attention_fp8_kernel(cons
         #pragma unroll
         for (int j = 0; j < 2; ++j) {
             int head = lane / 4, d = k * 32 + (lane % 4) * 4 + j * 16;
-            query_fragment[k][j] = head < 6
-                ? *reinterpret_cast<const uint32_t*>(query + (int64_t(row) * 6 + head) * HD + d) : 0;
+            query_fragment[k][j] = head < HEADS
+                ? *reinterpret_cast<const uint32_t*>(query + (int64_t(row) * HEADS + head) * HD + d) : 0;
         }
     }
     float running[4][4] = {};
@@ -363,7 +364,7 @@ __global__ __launch_bounds__(128, MinCTAs) void sparse_attention_fp8_kernel(cons
         if (next_tile) prefetch_fp8_tile(keys, sm.addresses + (tile + 1) * 16, sm.packed_k, end - first - step);
         int softmax_head = threadIdx.x / 16, softmax_lane = threadIdx.x % 16;
         float tile_scale = sm.value_scale_max;
-        if (softmax_head < 6) {
+        if (softmax_head < HEADS) {
             int head = softmax_head, token = softmax_lane * 4;
             float key_scale = sm.key_scale[tile * 16 + softmax_lane];
             float value_scale = sm.value_scale[tile * 16 + softmax_lane] / tile_scale;
@@ -437,14 +438,14 @@ __global__ __launch_bounds__(128, MinCTAs) void sparse_attention_fp8_kernel(cons
         for (int j = 0; j < 4; ++j) {
             int head = (lane % 4) * 2 + j % 2;
             int d = warp * 64 + m * 16 + lane / 4 + (j / 2) * 8;
-            if (head < 6)
-                a.partial[((int64_t(row) * 6 + head) * a.splits + split) * HD + d] =
+            if (head < HEADS)
+                a.partial[((int64_t(row) * HEADS + head) * a.splits + split) * HD + d] =
                     running[m][j] * inverse[j % 2];
         }
     }
-    if (threadIdx.x < 6) {
+    if (threadIdx.x < HEADS) {
         int head = threadIdx.x;
-        a.lse[(int64_t(row) * 6 + head) * a.splits + split] = sm.denominator[head] > 0.f
+        a.lse[(int64_t(row) * HEADS + head) * a.splits + split] = sm.denominator[head] > 0.f
             ? sm.maximum[head] + __logf(sm.denominator[head]) : -CUDART_INF_F;
     }
 #endif  // __CUDA_ARCH_FEAT_SM100_ALL
@@ -454,7 +455,7 @@ __global__ __launch_bounds__(128, MinCTAs) void sparse_attention_fp8_kernel(cons
 // splits of tiles of 128 selected positions. Each tile's rows arrive by the tensor memory
 // accelerator's four-row gathers from one 2D map a field (rows of 256 bytes, two 128-byte halves,
 // 128-byte swizzle), keys and then values through one shared operand buffer. The score product
-// (128 positions by eight head columns, six live) and the value product (256 channels by eight)
+// (128 positions by eight head columns, `HEADS` live) and the value product (256 channels by eight)
 // are single-thread-issued `tcgen05.mma` E4M3 products into tensor memory; the softmax and the
 // running sums are FP32 in registers and shared memory. The block scales enter as in
 // `sparse_attention_fp8_kernel`: a group's key scale multiplies its scores as they leave tensor
@@ -625,7 +626,7 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
     int qhead = threadIdx.x / 16, qfeature = threadIdx.x % 16 * 16;
     const uint8_t* query = reinterpret_cast<const uint8_t*>(a.query);
     copy16(&query16(make_coord(qhead, (qfeature % 32) / 16), 0, qfeature / 32),
-        query + (qhead < 6 ? (int64_t(row) * 6 + qhead) * HD + qfeature : 0), qhead < 6);
+        query + (qhead < HEADS ? (int64_t(row) * HEADS + qhead) * HD + qfeature : 0), qhead < HEADS);
     auto probabilities = make_tensor(make_smem_ptr(sm.probabilities.begin()), LP{});
     auto probability32 = recast<uint32_t>(probabilities);
     #pragma unroll
@@ -698,7 +699,7 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
         bool next_tile = first + step < end;
         float tile_scale = sm.tile_scale[tile];
         int head = threadIdx.x / 16, softmax_lane = threadIdx.x % 16;
-        if (head < 6) {
+        if (head < HEADS) {
             // Eight positions a thread (two groups), a head's 128 over 16 lanes.
             int token = softmax_lane * 8;
             float values[8], current = -CUDART_INF_F;
@@ -752,8 +753,8 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
             }
             cutlass::arch::umma_arrive(&sm.done);
             wait_barrier(sm.done, 1);
-        } else if (!next_tile && threadIdx.x < 38) {
-            // The last softmax has consumed the scores: six of their words take the heads'
+        } else if (!next_tile && threadIdx.x < 32 + HEADS) {
+            // The last softmax has consumed the scores: `HEADS` of their words take the heads'
             // inverses while warp zero completes the value product.
             int h = threadIdx.x - 32;
             float total = sm.denominator[h];
@@ -780,15 +781,15 @@ __global__ __launch_bounds__(128, 4) void sparse_attention_tcgen05_kernel(const 
     #pragma unroll
     for (int i = 0; i < 16; ++i) {
         int head = i % 8, feature = threadIdx.x + i / 8 * 128;
-        if (head < 6) {
+        if (head < HEADS) {
             float inverse = begin < end ? sm.scores[head] : 0.f;
-            a.partial[((int64_t(row) * 6 + head) * a.splits + split) * HD + feature] =
+            a.partial[((int64_t(row) * HEADS + head) * a.splits + split) * HD + feature] =
                 running[i] * inverse;
         }
     }
-    if (threadIdx.x < 6) {
+    if (threadIdx.x < HEADS) {
         int head = threadIdx.x;
-        a.lse[(int64_t(row) * 6 + head) * a.splits + split] = sm.denominator[head] > 0.f
+        a.lse[(int64_t(row) * HEADS + head) * a.splits + split] = sm.denominator[head] > 0.f
             ? sm.maximum[head] + __logf(sm.denominator[head]) : -CUDART_INF_F;
     }
     asm volatile("tcgen05.fence::before_thread_sync;" ::: "memory");
@@ -803,9 +804,9 @@ __global__ void attention_merge_tiled_kernel(const float* partial, const float* 
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
     constexpr int Splits = 33;
-    int row = blockIdx.x / 6, head = blockIdx.x % 6;
+    int row = blockIdx.x / HEADS, head = blockIdx.x % HEADS;
     int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    int d = blockIdx.y * 32 + lane, base = (row * 6 + head) * Splits;
+    int d = blockIdx.y * 32 + lane, base = (row * HEADS + head) * Splits;
     __shared__ float weights[Splits], denominator, sums[128];
     __shared__ bool empty;
     if (warp == 0) {
@@ -839,7 +840,7 @@ __global__ void attention_merge_tiled_kernel(const float* partial, const float* 
             : ((sums[lane] + sums[32 + lane]) + (sums[64 + lane] + sums[96 + lane])) / denominator;
         value = float(__float2bfloat16_rn(value));
         float gate = float(projected[row * QKV + head * 512 + 256 + d]);
-        out[(row * 6 + head) * 256 + d] = __float2bfloat16_rn(value * sigmoid(gate));
+        out[(row * HEADS + head) * 256 + d] = __float2bfloat16_rn(value * sigmoid(gate));
     }
 }
 
@@ -849,8 +850,8 @@ __global__ void attention_merge_pairs_kernel(const float* partial, const float* 
     const bf16* projected, bf16* out) {
     cudaGridDependencySynchronize();
     cudaTriggerProgrammaticLaunchCompletion();
-    int row = blockIdx.x / 6, head = blockIdx.x % 6, pair = threadIdx.x;
-    int base = (row * 6 + head) * Splits;
+    int row = blockIdx.x / HEADS, head = blockIdx.x % HEADS, pair = threadIdx.x;
+    int base = (row * HEADS + head) * Splits;
     unsigned int gate_bits;
     asm volatile("ld.global.b32 %0, [%1];" : "=r"(gate_bits)
         : "l"(projected + row * QKV + head * 512 + 256 + pair * 2) : "memory");
@@ -880,7 +881,7 @@ __global__ void attention_merge_pairs_kernel(const float* partial, const float* 
     vy = none ? 0.f : float(__float2bfloat16_rn(vy / denominator));
     float gx = __bfloat162float(__ushort_as_bfloat16(gate_bits & 0xffff));
     float gy = __bfloat162float(__ushort_as_bfloat16(gate_bits >> 16));
-    reinterpret_cast<__nv_bfloat162*>(out + (row * 6 + head) * 256)[pair] =
+    reinterpret_cast<__nv_bfloat162*>(out + (row * HEADS + head) * 256)[pair] =
         __floats2bfloat162_rn(vx * sigmoid(gx), vy * sigmoid(gy));
 }
 
