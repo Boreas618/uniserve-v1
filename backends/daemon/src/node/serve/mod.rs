@@ -220,6 +220,10 @@ pub async fn serve(
     ready: Option<service::ReadyFd>,
     shutdown: CancellationToken,
 ) -> Result<()> {
+    // The image an exec runs again is copied into memory now, while its pages are cached from
+    // this start, and on a thread of its own: no exec, rollback or lease waits on reading it from
+    // the file system later ([`service::image::resident_running`]).
+    service::image::prepare_running();
     let deployment = package.name.clone();
     crate::config::validate(&package.config, &package.stated)
         .context("invalid serving configuration")?;

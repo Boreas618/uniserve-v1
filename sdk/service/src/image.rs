@@ -8,7 +8,9 @@
 //! at a time, for as long as those servers take. A daemon's exec starts the next image with the
 //! deployment stopped at a boundary and its members' leases running, so the next image is
 //! executed from a [`resident`] copy instead: a sealed memory file holding the image's bytes,
-//! named by the path the image was installed at.
+//! named by the path the image was installed at. A process copies its own image once, as it
+//! starts and on a thread of its own ([`prepare_running`]), while the image's pages are still
+//! cached from its start.
 //!
 //! A process running from a resident copy names itself by that installed path
 //! ([`installed_path`]): the programs installed beside it, its sysroot's prefix and the image the
@@ -23,6 +25,7 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use rustix::fs::{MemfdFlags, SealFlags};
 
@@ -83,10 +86,44 @@ pub fn resident(path: &Path) -> io::Result<OwnedFd> {
 /// from such a copy already. Its bytes are the running executable's, also when the file at the
 /// installed path was replaced since.
 ///
+/// The copy is made once per process, by [`prepare_running`] at its start or else by the first
+/// call, and each call returns a descriptor of it: the copy is sealed, so every descriptor runs
+/// and reads the same bytes. A call made before the copy is complete waits for it.
+///
 /// # Errors
 ///
 /// As [`resident`], and when the running executable cannot be opened.
 pub fn resident_running() -> io::Result<OwnedFd> {
+    match RUNNING.get_or_init(|| copy_running().map_err(|error| (error.kind(), error.to_string())))
+    {
+        Ok(copy) => copy.try_clone(),
+        Err((kind, message)) => Err(io::Error::new(*kind, message.clone())),
+    }
+}
+
+/// Makes the running executable's resident copy ([`resident_running`]) on a thread of its own,
+/// so that no later step waits on reading the image: a process calls this as it starts, while
+/// the pages of its image are still cached from its own start, rather than at an exec that may
+/// come after the file system dropped them.
+pub fn prepare_running() {
+    let prepared = std::thread::Builder::new()
+        .name("image".to_owned())
+        .spawn(|| {
+            if let Err(error) = resident_running() {
+                tracing::warn!(%error, "the running image could not be copied into memory");
+            }
+        });
+    if let Err(error) = prepared {
+        tracing::warn!(%error, "no thread copies the running image into memory ahead of time");
+    }
+}
+
+/// The running executable's resident copy, once made, or why it could not be: the error's kind
+/// and message, which every later call reports again.
+static RUNNING: OnceLock<Result<OwnedFd, (io::ErrorKind, String)>> = OnceLock::new();
+
+/// Copies the running executable into memory, or opens it when it runs from a copy already.
+fn copy_running() -> io::Result<OwnedFd> {
     let running = std::env::current_exe()?;
     let installed = installed_path_of(&running);
     let mut own = File::open("/proc/self/exe")?;

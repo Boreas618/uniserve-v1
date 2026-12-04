@@ -965,6 +965,15 @@ impl MemberState {
         self.local.claims.version()
     }
 
+    /// Runs `work`, such as reading the image an exec runs next, on a thread of its own while
+    /// this member's lease goes on as its service loop holds it (heartbeats sent, the leader's
+    /// renewals and exec statements taken), and returns what `work` returned. The service loop
+    /// has ended while the member prepares its exec, so nothing else beats the lease meanwhile;
+    /// a lease that ran out during `work` ends the node's processes once the service resumes.
+    pub(crate) fn beating<T: Send>(&mut self, work: impl FnOnce() -> T + Send) -> T {
+        renewal::beating(&mut self.leader, &mut self.lease, work)
+    }
+
     /// Delivers a `MemberExecReply` back to the leader over the live connection.
     pub(crate) fn reply_member_exec(
         &mut self,
@@ -1300,8 +1309,13 @@ pub(crate) fn serve_member(
                 })) => {
                     let asker = Asker::of_wire(connection);
                     let reply = match Owner::try_from(owner) {
-                        // A preparation is responded to once it ends, below.
-                        Ok(owner) => local.reply(owner, asker, &request),
+                        // A preparation is responded to once it ends, below. This node's own
+                        // work may take longer than its lease lasts unrenewed (starting the
+                        // storage server measures the host's transfer paths first): the lease's
+                        // heartbeats go on while it runs.
+                        Ok(owner) => renewal::beating(&mut leader, &mut lease, || {
+                            local.reply(owner, asker, &request)
+                        }),
                         Err(error) => Some(failed(&request, error)),
                     };
                     if let Some(reply) = reply {

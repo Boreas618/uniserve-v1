@@ -1,16 +1,19 @@
-//! The node's leases while the service thread passes its local part across an exec.
+//! The node's leases while the service thread waits for work of its own.
 //!
-//! A daemon's exec hands its node's storage server over: the image that executes waits until
-//! the server has nothing in flight and writes its state ([`Local::hand_over`]), and the next
-//! image restores that state before its service goes on ([`Local::adopt`]). Either step takes
-//! as long as the server's state and load make it, which no lease term bounds. The leases of the
-//! deployment's members ([`crate::supervision::lease`]) run on meanwhile: a member whose
-//! heartbeats go unrenewed for a third of the term ends every process it runs. So while the
-//! service thread waits for that work, it runs the work on a thread of its own and goes on with
-//! the leases alone: the leader renews every heartbeat its members send ([`renewing`]), and a
-//! member sends the heartbeats its lease asks for and takes the leader's renewals and its
-//! statement of an exec ([`beating`]). The exec itself, from the leader's statement to its next
-//! image's service, renews nothing: the members hold their leases through it instead
+//! The service thread serves the node's part of the deployment ([`super::Local`]) itself, and
+//! some of that work takes as long as the node's state and load make it, which no lease term
+//! bounds: starting the deployment's storage server (its transfer calibration measures the
+//! host's paths first), a claim that starts it, and an exec's handoff of the storage server,
+//! where the image that executes waits until the server has nothing in flight and writes its
+//! state ([`Local::hand_over`]) and the next image restores that state before its service goes
+//! on ([`Local::adopt`]). The leases of the deployment's members ([`crate::supervision::lease`])
+//! run on meanwhile: a member whose heartbeats go unrenewed for a third of the term ends every
+//! process it runs. So while the service thread waits for such work on a node that holds or
+//! grants leases, it runs the work on a thread of its own and goes on with the leases alone: the
+//! leader renews every heartbeat its members send ([`renewing`]), and a member sends the
+//! heartbeats its lease asks for and takes the leader's renewals and its statement of an exec
+//! ([`beating`]). The exec itself, from the leader's statement to its next image's service,
+//! renews nothing: the members hold their leases through it instead
 //! ([`crate::supervision::lease`]). Every other frame stays received on its connection, in
 //! order, for the service loop of this image or the next ([`service::Connection::try_take`]);
 //! nothing else is served until the work ends.
@@ -28,11 +31,15 @@ use super::Membership;
 use crate::supervision::lease::{Lease, monotonic_ns};
 
 /// Runs `work` on a thread of its own while this thread renews the heartbeat of every member in
-/// `members`, as the leader's service loop does, and returns what `work` returned.
+/// `members`, as the leader's service loop does, and returns what `work` returned. With no
+/// member, no lease waits on this node, and `work` runs on this thread.
 ///
 /// A member whose connection fails is left alone: the service loop that follows finds the
 /// failure and loses the member.
 pub(super) fn renewing<T: Send>(members: &mut [Membership], work: impl FnOnce() -> T + Send) -> T {
+    if members.is_empty() {
+        return work();
+    }
     let mut failed = vec![false; members.len()];
     alongside(work, || {
         let now = monotonic_ns();
@@ -65,8 +72,8 @@ pub(super) fn renewing<T: Send>(members: &mut [Membership], work: impl FnOnce() 
                         node_rank = member.node_rank,
                         host = %member.host,
                         %error,
-                        "a member's connection failed while the leader passes its storage server \
-                         across an exec"
+                        "a member's connection failed while the leader's service waited for \
+                         work of its own"
                     );
                     *failed = true;
                 }
@@ -120,8 +127,8 @@ pub(super) fn beating<T: Send>(
             Err(error) => {
                 tracing::warn!(
                     %error,
-                    "the leader's connection failed while this member passes its storage server \
-                     across an exec"
+                    "the leader's connection failed while this member's service waited for \
+                     work of its own"
                 );
                 failed = true;
                 return (Vec::new(), None);
@@ -152,7 +159,7 @@ fn alongside<T: Send>(
     let mut finished_wake = match Waker::new() {
         Ok(waker) => waker,
         Err(error) => {
-            tracing::warn!(%error, "no wake for the end of an exec's handoff work; it runs alone");
+            tracing::warn!(%error, "no wake for the end of the service's own work; it runs alone");
             return work();
         }
     };
@@ -174,7 +181,7 @@ fn alongside<T: Send>(
             }
             descriptors.push(finished_wake.poll_fd());
             if let Err(error) = ::service::wait_ready(&mut descriptors, timeout) {
-                tracing::warn!(%error, "waiting beside an exec's handoff work failed");
+                tracing::warn!(%error, "waiting beside the service's own work failed");
             }
             finished_wake.drain();
         }
@@ -205,6 +212,27 @@ mod tests {
         )
     }
 
+    /// The bytes of an executable streamed through a pipe whose writer stalls until `stall`
+    /// returns, as a file system whose servers stall serves an image's pages: the read end to
+    /// read the image from, and the image's bytes.
+    fn stalled_image(stall: impl FnOnce() + Send + 'static) -> (std::io::PipeReader, Vec<u8>) {
+        let image = std::fs::read("/bin/true").unwrap();
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let written = image.clone();
+        std::thread::spawn(move || {
+            stall();
+            std::io::Write::write_all(&mut writer, &written).unwrap();
+        });
+        (reader, image)
+    }
+
+    /// Reads the image `source` streams to its end, as a copy of it into memory does.
+    fn read_image(mut source: std::io::PipeReader) -> Vec<u8> {
+        let mut copied = Vec::new();
+        std::io::Read::read_to_end(&mut source, &mut copied).unwrap();
+        copied
+    }
+
     /// A member as the leader holds it, on `connection`, heard last at `heard`.
     fn membership(connection: Connection, heard: u64) -> Membership {
         Membership {
@@ -223,13 +251,17 @@ mod tests {
         }
     }
 
-    /// While the leader's handoff work runs, a member's heartbeat is renewed and heard, and the
-    /// frame the member sent before it stays received, first, for the service loop.
+    /// While the leader's own work reads an image from a source that stalls, a member's
+    /// heartbeat is renewed and heard, and the frame the member sent before it stays received,
+    /// first, for the service loop.
     #[test]
-    fn a_leader_renews_heartbeats_while_its_handoff_work_runs() {
+    fn a_leader_renews_heartbeats_while_its_own_work_reads_a_stalled_image() {
         let (leader_end, mut member_end) = linked();
         let mut members = [membership(leader_end, 0)];
         let (release, released) = mpsc::channel::<()>();
+        // The image arrives only once the member's heartbeat was renewed: the renewal came while
+        // the read stalled.
+        let (source, image) = stalled_image(move || released.recv_timeout(WAIT).unwrap());
 
         let member = std::thread::spawn(move || {
             member_end
@@ -246,15 +278,12 @@ mod tests {
                 })
                 .unwrap();
             let renewal: ToMember = member_end.recv(WAIT).unwrap().expect("a renewal");
-            // The work ends only once the renewal arrived: it came while the work ran.
             release.send(()).unwrap();
             renewal
         });
 
-        let returned = renewing(&mut members, move || {
-            released.recv_timeout(WAIT).map(|()| 42)
-        });
-        assert_eq!(returned, Ok(42));
+        let copied = renewing(&mut members, move || read_image(source));
+        assert!(copied == image, "the image was read whole");
         assert_eq!(
             member.join().unwrap().kind,
             Some(to_member::Kind::Renewal(Renewal { sequence: 4 }))
@@ -274,11 +303,12 @@ mod tests {
         );
     }
 
-    /// While a member's handoff work runs longer than its lease would last unrenewed, the member
-    /// sends the heartbeats its lease asks for and takes their renewals, so the lease holds when
-    /// the work ends; a frame the leader sent stays received for the service loop.
+    /// While a member's own work reads an image from a source that stalls longer than its lease
+    /// would last unrenewed, the member sends the heartbeats its lease asks for and takes their
+    /// renewals, so the lease holds when the read ends; a frame the leader sent stays received
+    /// for the service loop.
     #[test]
-    fn a_member_holds_its_lease_while_its_handoff_work_runs() {
+    fn a_member_holds_its_lease_while_its_own_work_reads_a_stalled_image() {
         let (mut leader_end, member_end) = linked();
         let mut member_end = member_end;
         let term = Duration::from_millis(600);
@@ -315,8 +345,11 @@ mod tests {
             renewed
         });
 
-        // Three times the third of the term a lease lasts past its last renewed heartbeat.
-        beating(&mut member_end, &mut lease, || std::thread::sleep(term));
+        // The source stalls three times the third of the term a lease lasts past its last
+        // renewed heartbeat.
+        let (source, image) = stalled_image(move || std::thread::sleep(term));
+        let copied = beating(&mut member_end, &mut lease, move || read_image(source));
+        assert!(copied == image, "the image was read whole");
         stop.send(()).unwrap();
         let renewed = leader.join().unwrap();
 
