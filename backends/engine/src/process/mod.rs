@@ -1065,6 +1065,10 @@ pub(crate) struct MainProcess {
     numbered: u64,
     kept: Option<u64>,
     prepared: Option<Prepared>,
+    /// The next update's `Prepare`, which arrived while the commit in flight still released the
+    /// generation its trial kept (`Update::Committing`): taken once that commit ended
+    /// ([`MainProcess::end_commit`]).
+    waiting_prepare: Option<proto::process::Prepare>,
     /// The graph options the executing generation's graphs are captured for, and those a trial
     /// of a generation of other options keeps, with the bounds they held the engine to.
     options: proto::config::GraphOptions,
@@ -1287,6 +1291,7 @@ impl MainProcess {
             numbered: ranks::FIRST_GENERATION,
             kept: None,
             prepared: None,
+            waiting_prepare: None,
             options,
             kept_options: None,
             kept_numerics: None,
@@ -3096,6 +3101,17 @@ impl MainProcess {
                 } else {
                     rollback.reason
                 };
+                // A prepare waiting for the commit in flight began nothing: the rollback of its
+                // update drops it.
+                if self
+                    .waiting_prepare
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.update == rollback.update)
+                {
+                    self.waiting_prepare = None;
+                    let report = lifecycle::tagged(lifecycle::rolled_back(reason), rollback.update);
+                    return self.report(report);
+                }
                 match lifecycle::rollback(self.lifecycle, &mut self.update, &reason) {
                     Ok((generation, executed)) => self.roll_back(generation, executed, reason),
                     // A refusal answers the command's own update.
@@ -3146,10 +3162,6 @@ impl MainProcess {
     /// schedulers serve built and registered once. A generation of other graph options prepares every runner's shape
     /// under them, and the bounds they hold the engine to.
     fn prepare(&mut self, prepare: proto::process::Prepare) {
-        // A generation changes what the devices compute: a program kept for a swap back may no
-        // longer compute alike with what serves.
-        self.changes += 1;
-        self.kept_program = None;
         // What an earlier update left on this engine, its last command never having reached it,
         // gives way to the newer update: a stale preparation is discarded as a rollback discards
         // it, a trial is committed as a commit commits it (`lifecycle::superseded`).
@@ -3174,6 +3186,29 @@ impl MainProcess {
             }
             None => {}
         }
+        // The commit in flight still releases the generation its trial kept on every worker: a
+        // preparation now would find that generation's model held, and the committed one not yet
+        // the sandbox's baseline nor its kernels' source. The prepare is taken once the commit
+        // ended ([`Self::end_commit`]); a newer update's prepare takes the place of an older
+        // one's, whose update ended without it.
+        if let Some(committing) = lifecycle::waits_for_commit(self.update) {
+            tracing::info!(
+                committing,
+                update = prepare.update,
+                "a prepare waits for the commit in flight"
+            );
+            if let Some(older) = self.waiting_prepare.replace(prepare) {
+                tracing::warn!(
+                    update = older.update,
+                    "a newer update's prepare replaces the one that waited for the commit"
+                );
+            }
+            return;
+        }
+        // A generation changes what the devices compute: a program kept for a swap back may no
+        // longer compute alike with what serves.
+        self.changes += 1;
+        self.kept_program = None;
         let generation = match lifecycle::prepare(
             self.lifecycle,
             &mut self.update,
@@ -3934,14 +3969,17 @@ impl MainProcess {
     }
 
     /// `Commit`: the generation on trial stays, and the kept one is released after its last
-    /// batch.
+    /// batch; the engine is committing until that job ended ([`Self::committed`]).
     fn commit(&mut self, update: u64) {
         let generation = match lifecycle::commit(&mut self.update, self.generation) {
-            Ok(generation) => generation,
+            Ok(Some(generation)) => generation,
+            // The commit of this trial is in flight already, and its end responds.
+            Ok(None) => return,
             Err(report) => return self.report(lifecycle::tagged(report, update)),
         };
         let Some(engine) = self.engine.as_ref() else {
-            return;
+            // An engine that has not started keeps no generation to release.
+            return self.end_commit();
         };
         // The engine serves the generation from here on; the sandbox learns it when the job
         // below ends (`committed`, `rolled_back`), and verifies nothing before.
@@ -4032,17 +4070,29 @@ impl MainProcess {
         }
     }
 
+    /// The commit's job ended: the generation the trial kept is released, the committed one is
+    /// the sandbox's baseline and the source of the next generation's kernels, and `Committed`
+    /// tells the daemon so; a failed commit fails the process. Either way the commit ended, and a
+    /// prepare that waited for it is taken.
     fn committed(&mut self, generation: u64, committed: Result<()>) {
-        if let Err(error) = committed {
-            if let Some(sandbox) = &self.shadow {
-                sandbox.settled(generation);
+        match committed {
+            Ok(()) => self.commit_released(generation),
+            Err(error) => {
+                if let Some(sandbox) = &self.shadow {
+                    sandbox.settled(generation);
+                }
+                let reason = format!("the commit of generation {generation} failed: {error:#}");
+                self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Commit, reason, None),
+                );
             }
-            let reason = format!("the commit of generation {generation} failed: {error:#}");
-            return self.fail(
-                reason.clone(),
-                lifecycle::fault(proto::process::FaultKind::Commit, reason, None),
-            );
         }
+        self.end_commit();
+    }
+
+    /// What a commit whose job released the kept generation leaves ([`Self::committed`]).
+    fn commit_released(&mut self, generation: u64) {
         self.kept = None;
         self.kept_options = None;
         self.kept_numerics = None;
@@ -4056,7 +4106,20 @@ impl MainProcess {
         }
         self.grow_after_update();
         self.state_ledger(format!("the commit of generation {generation}"));
-        self.report(lifecycle::committed());
+        // No prepare began since the commit: the update in flight is still the commit's.
+        self.report(lifecycle::tagged(lifecycle::committed(), self.updating));
+    }
+
+    /// The commit in flight ended, however it ended: the engine is steady again, and the
+    /// prepare that waited for it is taken now, under the engine's state from here on (a failed
+    /// commit refuses it).
+    fn end_commit(&mut self) {
+        if lifecycle::commit_ended(&mut self.update).is_none() {
+            return;
+        }
+        if let Some(prepare) = self.waiting_prepare.take() {
+            self.prepare(prepare);
+        }
     }
 
     /// Leaves `generation` for `reason`: switched back at a batch boundary when it `executed`,
@@ -4142,10 +4205,11 @@ impl MainProcess {
                 sandbox.settled(self.generation);
             }
             let reason = format!("the rollback to generation {kept} failed: {error:#}");
-            return self.fail(
+            self.fail(
                 reason.clone(),
                 lifecycle::fault(proto::process::FaultKind::Rollback, reason, None),
             );
+            return self.end_commit();
         }
         // A switch that never took effect kept nothing, and nothing returns.
         let left = self.generation;
@@ -4173,6 +4237,8 @@ impl MainProcess {
         self.grow_after_update();
         self.state_ledger(format!("the rollback of generation {left} to {kept}"));
         self.report(lifecycle::tagged(lifecycle::rolled_back(reason), update));
+        // A commit whose trial's last buckets did not switch ended in this rollback.
+        self.end_commit();
     }
 
     /// `Drain`: every scheduler admits nothing more and steps its requests in flight until each

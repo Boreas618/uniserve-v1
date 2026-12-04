@@ -521,7 +521,9 @@ impl Node {
                         opens: status.map_or(0, |update| update.opens),
                     };
                     // The change converges only once the update ended: its committed phase
-                    // still runs the cleanup that retires what it replaced, and the daemon
+                    // still runs the cleanup that retires what it replaced (a generation
+                    // update's engines release the generation their trial kept until each
+                    // reported `Committed`), and the daemon
                     // refuses an exec until it ended, so the change's reply and the daemon's
                     // next change agree on its end. A committed update is not rolled back, so
                     // the command's end no longer interrupts the wait.

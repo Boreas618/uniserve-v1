@@ -214,6 +214,71 @@ struct State {
     /// opened a model to prepare it, summed over their `Prepared` reports
     /// ([`UpdateReport::opens`]).
     opens: (u64, u64),
+    /// The engines a committed generation update's `Commit` reached and that have not reported
+    /// `Committed` yet ([`Commits`]).
+    commits: Commits,
+}
+
+/// The engines still releasing what a committed generation update kept.
+///
+/// A generation update ends in the machine once it sent its `Commit`, but each engine releases
+/// the generation its trial kept (its model, graphs and regions on every worker) on a job of its
+/// own, behind the trial's last bucket switches, and reports `Committed` once that ended. Until
+/// then the update stays in flight in its committed phase ([`Updater::in_flight`]): a change
+/// converges, and a change that follows begins, once every engine its commit reached reported
+/// `Committed` or exited.
+#[derive(Default)]
+struct Commits {
+    /// The update whose commit the engines release.
+    update: u64,
+    /// Each engine by node and launch generation.
+    engines: std::collections::BTreeSet<(String, u64)>,
+}
+
+impl Commits {
+    /// The `Commit` of update `update` reached the engine of launch `launch` on `host`.
+    fn sent(&mut self, update: u64, host: &str, launch: u64) {
+        if self.update != update {
+            *self = Self {
+                update,
+                engines: std::collections::BTreeSet::new(),
+            };
+        }
+        self.engines.insert((host.to_owned(), launch));
+    }
+
+    /// Takes the engines' `Committed` reports and exits among `events`: an engine that ended its
+    /// commit, or that exited (it releases nothing more), is awaited no more. A report naming no
+    /// update (an engine of an earlier interface, `proto::UPDATE_TAGS`) ends the commit in
+    /// flight.
+    fn take(&mut self, events: &[Event]) {
+        for event in events {
+            match event {
+                Event::Report {
+                    host,
+                    generation,
+                    report,
+                } => {
+                    let Some(report::Kind::Committed(committed)) = &report.kind else {
+                        continue;
+                    };
+                    if committed.update == self.update || committed.update == 0 {
+                        self.engines.remove(&(host.clone(), *generation));
+                    }
+                }
+                Event::Exit(reaped) => {
+                    let exit = reaped.exit();
+                    self.engines.remove(&(exit.host.clone(), exit.generation));
+                }
+                Event::Hello { .. } => {}
+            }
+        }
+    }
+
+    /// The update whose commit an engine still releases.
+    fn releasing(&self) -> Option<u64> {
+        (!self.engines.is_empty()).then_some(self.update)
+    }
 }
 
 /// Notifications accumulated while the machine takes inputs.
@@ -260,6 +325,14 @@ impl State {
         }
     }
 
+    /// The update in flight while no update is active in the machine: a committed generation
+    /// update whose engines still release what it kept ([`Commits`]).
+    fn releasing(&self) -> Option<(u64, Phase)> {
+        self.commits
+            .releasing()
+            .map(|update| (update, Phase::Committed))
+    }
+
     fn build_fallback(&self) -> Option<String> {
         self.payload
             .as_ref()
@@ -302,6 +375,7 @@ impl Updater {
                 interfaces: BTreeMap::new(),
                 retained: None,
                 opens: (0, 0),
+                commits: Commits::default(),
             }),
             phase: tokio::sync::watch::Sender::new(None),
             transitions,
@@ -450,7 +524,16 @@ impl Updater {
                 let target = state.payload.as_ref().map(|p| &p.target);
                 let kind = command_from_core(command.command().clone(), target);
                 return match state.processes.command(&command, kind) {
-                    Ok(()) => None,
+                    Ok(()) => {
+                        // An engine a generation update's commit reached releases what the update
+                        // kept until it reports `Committed`.
+                        if let core::EngineCommand::Commit { update } = command.command() {
+                            state
+                                .commits
+                                .sent(*update, command.host(), command.launch());
+                        }
+                        None
+                    }
                     Err(reason) => Some(command.undelivered(reason, now_ns)),
                 };
             }
@@ -742,10 +825,18 @@ impl Updater {
                     lost: None,
                 });
             }
-            self.phase.send_replace(None);
+            self.phase.send_replace(state.releasing());
             return;
         }
         let Some(snap) = state.core.snapshot() else {
+            // An update that ended stays in flight while its engines release what it kept, and
+            // leaves the flight once the last one did.
+            let releasing = state.releasing();
+            self.phase.send_if_modified(|phase| {
+                let changed = *phase != releasing;
+                *phase = releasing;
+                changed
+            });
             return;
         };
         let report = state.completed(snapshot_to_report(&snap, now_ns, state.build_fallback()));
@@ -1229,6 +1320,7 @@ impl Updater {
         self.settle(&mut state, &mut driven);
         let events = state.processes.events();
         state.count_opens(&events);
+        state.commits.take(&events);
         let input_json = (!events.is_empty()).then(|| {
             json!({
                 "k": "advance",
