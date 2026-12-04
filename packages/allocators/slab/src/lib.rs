@@ -94,6 +94,10 @@ pub const SLAB: u64 = allocator::GRANULARITY;
 /// the room one step's admissions take of a size.
 pub const COMPACTION_CELLS: usize = 2;
 
+/// The most page sizes a window holds that [`Mirror::fits`] judges from its contents; a window
+/// of more is judged by a trial.
+const FITS_SIZES: usize = 8;
+
 /// The units of `unit` bytes of the run of `size`-byte slots: the fewest, from those `size`
 /// needs, whose bytes it divides to within 1/64.
 fn span_of(size: u64, unit: u64) -> usize {
@@ -307,9 +311,9 @@ enum Change {
 /// fewest live bytes among those not yet judged.
 ///
 /// A migration frees nothing, so a window it judged unable to be emptied without a trial
-/// (a run crosses its edge, a held page keeps a cell, or its pages cannot all find a slot of a
-/// one-cell size) stays so until the migration ends, and leaves the ranking for good; a window
-/// whose trial failed is filed again for the next window the migration empties.
+/// (a run crosses its edge, a held page keeps a cell, or its pages cannot all find a slot
+/// outside it, [`Mirror::fits`]) stays so until the migration ends, and leaves the ranking for
+/// good; a window whose trial failed is filed again for the next window the migration empties.
 #[derive(Debug)]
 struct Windows {
     span: usize,
@@ -1089,22 +1093,28 @@ impl Mirror {
     /// Whether the pages of `window` all find a slot of their size outside it, when that can be
     /// told without a trial: `None` when a run crosses the window's edge, a held page keeps a
     /// cell of it or a run of it is closed (the window cannot be emptied, as [`Self::pages_in`]
-    /// states); `Some(None)` when
-    /// a run inside it spans more than one cell, which only a trial tells.
+    /// states); `Some(None)` when only a trial tells (pages of more than [`FITS_SIZES`] sizes, or
+    /// new runs of more than one span that the free cells outside could each hold apart but not
+    /// together).
     ///
-    /// A page of a one-cell size takes a vacant slot of an open run of its size outside the
-    /// window, else makes a run of its size in any free cell outside it, which then serves the
-    /// pages of its size after it. So the pages of each size beyond its vacant slots outside the
-    /// window need one free cell per run's slots, whatever their order, and the trial fails
-    /// exactly when those exceed the free cells outside the window.
+    /// A page takes a vacant slot of an open run of its size outside the window, else makes a
+    /// run of its size in the lowest free cells outside it, which then serves the pages of its
+    /// size after it. So each size needs one new run for every run's slots of its pages beyond
+    /// its vacant slots outside the window, whatever their order. New runs of one span take the
+    /// free windows of that span outside the window lowest first, `gap / span` of each gap of free
+    /// cells side by side, so the trial fails exactly when they exceed those windows. New runs of
+    /// several spans fail whenever their cells exceed the free cells outside, or one span's runs
+    /// exceed its windows; otherwise their order decides, and the trial judges them.
+    ///
+    /// The judgement walks the window's cells and, for runs wider than a cell, the free bitset
+    /// once per span: a migration judges its windows within its items' fuel, where a trial would
+    /// search the bitset once per page.
     fn fits(&self, window: &Range<usize>) -> Option<Option<bool>> {
-        // Each class inside the window, up to `SIZES` of them: its pages, its vacant slots there
-        // and a run's slots. A window of more classes is left to its trial.
-        const SIZES: usize = 8;
-        let mut inside = [(0usize, 0u64, 0u64, 0u32); SIZES];
+        // Each class inside the window: its pages, its vacant slots there, a run's slots and its
+        // span. A window of more classes is left to its trial.
+        let mut inside = [(0usize, 0u64, 0u64, 0u32, 0usize); FITS_SIZES];
         let mut sizes = 0;
         let mut unused = 0;
-        let mut single = true;
         for index in window.clone() {
             match &self.cells[index] {
                 Cell::Free => unused += 1,
@@ -1118,37 +1128,94 @@ impl Mirror {
                     if index + run.span > window.end || run.closing > 0 || run.arriving > 0 {
                         return None;
                     }
-                    single &= run.span == 1;
                     let vacant = u64::from(run.slots - run.live);
                     match inside[..sizes]
                         .iter_mut()
                         .find(|(class, ..)| *class == run.class)
                     {
-                        Some((_, pages, slots, _)) => {
+                        Some((_, pages, slots, ..)) => {
                             *pages += u64::from(run.live);
                             *slots += vacant;
                         }
-                        None if sizes < SIZES => {
-                            inside[sizes] = (run.class, u64::from(run.live), vacant, run.slots);
+                        None if sizes < FITS_SIZES => {
+                            inside[sizes] =
+                                (run.class, u64::from(run.live), vacant, run.slots, run.span);
                             sizes += 1;
                         }
-                        None => single = false,
+                        None => return Some(None),
                     }
                 }
             }
         }
-        if !single {
-            return Some(None);
+
+        // The new runs each span needs, by span, and the cells they take.
+        let mut needed: [(usize, u64); FITS_SIZES] = [(0, 0); FITS_SIZES];
+        let mut spans = 0;
+        let mut cells: u64 = 0;
+        for &(class, pages, vacant, slots, span) in &inside[..sizes] {
+            let outside = self.classes[class].vacant - vacant;
+            let runs = pages.saturating_sub(outside).div_ceil(u64::from(slots));
+            if runs == 0 {
+                continue;
+            }
+            cells = cells.saturating_add(runs.saturating_mul(span as u64));
+            match needed[..spans].iter_mut().find(|(known, _)| *known == span) {
+                Some((_, count)) => *count += runs,
+                None => {
+                    needed[spans] = (span, runs);
+                    spans += 1;
+                }
+            }
+        }
+        if cells > (self.unused - unused) as u64 {
+            return Some(Some(false));
+        }
+        for &(span, runs) in &needed[..spans] {
+            if span > 1 && self.free_windows(span, window, runs) < runs {
+                return Some(Some(false));
+            }
         }
 
-        let runs: u64 = inside[..sizes]
-            .iter()
-            .map(|&(class, pages, vacant, slots)| {
-                let outside = self.classes[class].vacant - vacant;
-                pages.saturating_sub(outside).div_ceil(u64::from(slots))
-            })
-            .sum();
-        Some(Some(runs <= (self.unused - unused) as u64))
+        Some((spans <= 1).then_some(true))
+    }
+
+    /// The windows of `span` free cells side by side outside `skip` that do not overlap, `gap /
+    /// span` of each run of free cells, counted up to `enough`: the new runs of `span` cells that
+    /// [`Self::first_free`] makes there one after another. One walk of the free bitset, a word at
+    /// a time where a word is all free or all taken.
+    fn free_windows(&self, span: usize, skip: &Range<usize>, enough: u64) -> u64 {
+        if span == 0 || span >= self.short {
+            return 0;
+        }
+
+        // `carried`: the free cells side by side that end where the walk is.
+        let mut windows: u64 = 0;
+        let mut carried = 0usize;
+        for (index, &word) in self.free.iter().enumerate() {
+            let word = word & !bits_in(index, skip);
+            match word {
+                u64::MAX => carried += 64,
+                0 => {
+                    windows += (carried / span) as u64;
+                    carried = 0;
+                }
+                _ => {
+                    for bit in 0..64 {
+                        if word >> bit & 1 == 1 {
+                            carried += 1;
+                        } else {
+                            windows += (carried / span) as u64;
+                            carried = 0;
+                        }
+                    }
+                }
+            }
+            if windows >= enough {
+                return windows;
+            }
+        }
+
+        windows + (carried / span) as u64
     }
 
     /// Whether no window of one cell can be emptied, which a walk of the windows would judge
