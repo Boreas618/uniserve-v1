@@ -1357,7 +1357,8 @@ impl MainProcess {
 
     /// The start's asks for room in its GPUs' quotas, relayed through this control thread to the
     /// daemon ([`Self::want_room`]) and responded to by its `Room`: made for a recovery's start
-    /// from the closed epochs it retained, refused for every other (`crate::memory::room`).
+    /// from the closed epochs it retained, refused for every other (`crate::memory::room`). A
+    /// generation's load is answered here, out of the processes' reservations.
     fn room(&self) -> Arc<dyn crate::memory::room::RoomAsk> {
         Arc::new(room::Relay::new(self.inbox.0.clone()))
     }
@@ -1365,33 +1366,48 @@ impl MainProcess {
     /// Relays the start's ask for `devices`'s room to the daemon as `RoomWanted`, its response to
     /// go to `response` once the daemon's `Room` names it.
     ///
-    /// A serving engine that prepares a generation refuses the room the generation's load asks for
-    /// (a retained weight of a new layout, say): the KV cache gives a generation no room, so no
-    /// graph is instantiated while any of its tail segments is given back. The load fails with
-    /// the refusal, and its generation with it.
+    /// A serving engine that prepares a generation answers the room the generation's load asks
+    /// for (a pack of its package's constants, say) itself: the KV cache gives a generation no
+    /// room, so no graph is instantiated while any of its tail segments is given back, and the
+    /// room is lent out of the processes' reservations, within the published part of the ranks'
+    /// standing update rooms ([`binding::WeightBinding::lend_published`]). The lend runs on the
+    /// admin pool, since it reads the quotas and reserves at the Storage Server; an ask past that
+    /// part is refused with what the quota lacks, and the load fails with the refusal, and its
+    /// generation with it.
     fn want_room(
         &mut self,
         devices: Vec<crate::memory::room::DeviceRoom>,
         response: Sender<std::result::Result<(), String>>,
     ) {
         if let Update::Preparing(generation) = self.update {
-            let lacking: Vec<String> = devices
-                .iter()
-                .map(|(gpu, bytes)| {
-                    let gpu: String = gpu.iter().map(|byte| format!("{byte:02x}")).collect();
-                    format!("{bytes} bytes of GPU {gpu}'s quota")
-                })
-                .collect();
-            tracing::warn!(
-                generation,
-                ?devices,
-                "a generation's load lacks room in its quotas"
-            );
-            let _ = response.send(Err(format!(
-                "generation {generation}'s load needs {}, which the quota does not hold beside \
-                 the serving epoch, and the KV cache gives a generation no room",
-                lacking.join(" and ")
-            )));
+            let Some(binding) = self
+                .engine
+                .as_ref()
+                .map(|engine| Arc::clone(&engine.binding))
+            else {
+                let _ = response.send(Err("the engine has not started".to_owned()));
+                return;
+            };
+            let job: Job = Box::new(move || {
+                let lent = binding.lend_published(&devices).map_err(|error| {
+                    tracing::warn!(
+                        generation,
+                        ?devices,
+                        %error,
+                        "a generation's load lacks room in its quotas"
+                    );
+                    format!("generation {generation}'s load: {error}")
+                });
+                let _ = response.send(lent);
+                Completed::Noop
+            });
+            if self.admin_pool.send(job).is_err() {
+                let reason = "the engine admin pool ended".to_owned();
+                self.fail(
+                    reason.clone(),
+                    lifecycle::fault(proto::process::FaultKind::Work, reason, None),
+                );
+            }
             return;
         }
         let id = self.next_room;

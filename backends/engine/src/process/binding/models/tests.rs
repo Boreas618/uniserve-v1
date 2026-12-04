@@ -224,6 +224,7 @@ impl Bench {
             unattributed: 0,
             update_reserve: 0,
             growth_reserve: Default::default(),
+            lent_bytes: 0,
             model: Arc::new(Unloaded),
             serving,
             encodes: false,

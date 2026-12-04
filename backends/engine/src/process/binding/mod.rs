@@ -272,12 +272,21 @@ pub(crate) struct Rank {
     /// The growth part of the rank's standing update room: the device bytes a generation
     /// allocates beside serving outside its graphs, reserved in the GPU's quota as part of the
     /// process's `Item::Process` and left free on the device, so the KV cache never grows into
-    /// it ([`WeightBinding::reserve_serving`]). It is the sum of two measured figures: the bytes
-    /// the rank's kernel modules took when its start loaded them (`modules`), which a generation
-    /// of other kernel sources loads again beside the serving ones, and the storage of its
-    /// runners' serving shapes (`storage`, `Runner::shape_storage`), which a generation of other
-    /// graph options of the same extents allocates again beside serving.
+    /// it ([`WeightBinding::reserve_serving`]). It is the sum of three measured figures: the
+    /// bytes the rank's kernel modules took when its start loaded them (`modules`), which a
+    /// generation of other kernel sources loads again beside the serving ones, the storage of
+    /// its runners' serving shapes (`storage`, `Runner::shape_storage`), which a generation of
+    /// other graph options of the same extents allocates again beside serving, and the storage
+    /// its package's constants took (`published`), which a generation of another package
+    /// publishes again beside the serving ones and is lent out of the reservation for
+    /// ([`WeightBinding::lend_published`]).
     pub growth_reserve: Growth,
+    /// The bytes of the device's `Item::Process` lent to the storages of the generation this
+    /// engine prepares ([`WeightBinding::lend_published`]): out of its quota's reservations
+    /// under an unchanged limit, and not the KV cache's room ([`cache_room`]). Every rank of the
+    /// device states the device's figure; zero once the update ended
+    /// ([`WeightBinding::settle_process`]).
+    pub lent_bytes: u64,
     /// How the rank loads its model.
     pub model: Arc<dyn ModelLoad>,
     /// The weights the rank serves, in its load's order, each with whether the model writes it
@@ -344,12 +353,18 @@ pub(crate) struct Growth {
     /// The device bytes its runners' serving shapes allocate beside their regions, measured once
     /// the start instantiated their graphs ([`WeightBinding::instantiate_graphs`]).
     pub storage: u64,
+    /// The device bytes its start's load published for the constants its deployment package
+    /// copied from the host while it opened, at what their allocations take
+    /// (`WeightStore::package_bytes`).
+    pub published: u64,
 }
 
 impl Growth {
     /// The bytes the growth part holds.
     pub(crate) fn bytes(self) -> u64 {
-        self.modules.saturating_add(self.storage)
+        self.modules
+            .saturating_add(self.storage)
+            .saturating_add(self.published)
     }
 }
 
@@ -606,20 +621,26 @@ fn room_of(rank: &Rank) -> Result<Room> {
 }
 
 /// The room `rank`'s KV cache may take on its device: the quota's room ([`room_of`]) without the
-/// bytes of the limit an epoch update lends (`Rank::lent`), which the cache never grows into.
-/// A cache that holds more than the share leaves shows the excess as `Room::quota_deficit`:
-/// what it gives back before the lend can be returned.
+/// bytes of the limit an epoch update lends (`Rank::lent`) and the bytes of the device's
+/// `Item::Process` lent to the storages of the generation the engine prepares
+/// (`Rank::lent_bytes`), which the cache never grows into. A cache that holds more than the
+/// share leaves shows the excess as `Room::quota_deficit`: what it gives back before the lend
+/// can be returned.
 ///
 /// # Errors
 ///
 /// When the rank's quota or device cannot be read.
 fn cache_room(rank: &Rank) -> Result<Room> {
     let room = room_of(rank)?;
-    if rank.lent <= 0.0 {
+    if rank.lent <= 0.0 && rank.lent_bytes == 0 {
         return Ok(room);
     }
-    let total = rank.device.memory_info()?.total;
-    Ok(room.lending(lent_bytes(total, rank.fraction, rank.lent)))
+    let epoch = if rank.lent > 0.0 {
+        lent_bytes(rank.device.memory_info()?.total, rank.fraction, rank.lent)
+    } else {
+        0
+    };
+    Ok(room.lending(epoch.saturating_add(rank.lent_bytes)))
 }
 
 /// The bytes of a quota limit of `fraction` of a device of `total` bytes that the `lent` part of
@@ -1146,6 +1167,7 @@ impl WeightBinding {
                 update_reserve = rank.update_reserve,
                 growth_modules = rank.growth_reserve.modules,
                 growth_storage = rank.growth_reserve.storage,
+                growth_published = rank.growth_reserve.published,
                 "the serving rank reserves its process's device storage"
             );
             self.reserve(&rank, reservation.process)?;
@@ -1335,6 +1357,13 @@ impl WeightBinding {
     ///
     /// When NVML cannot state the process's storage, or the quota refuses the figure.
     pub(crate) fn settle_process(&self) -> Result<()> {
+        // The update ended: what the generation's storages were lent of the reservations is
+        // returned by the rise that follows (`ProcessUse::settle_raise` counts it), and the
+        // cache's room no longer holds it apart.
+        for rank in &self.ranks {
+            lock(rank).lent_bytes = 0;
+        }
+
         let processes: BTreeMap<[u8; 16], u64> = self
             .measure_reserved()?
             .into_iter()
@@ -1349,6 +1378,91 @@ impl WeightBinding {
             })
             .collect::<Result<_>>()?;
         self.charge_here(&processes)
+    }
+
+    /// Lends the storages of the generation this engine prepares the room its load asks for on
+    /// each GPU of this process's ranks that `devices` names (the bytes absolute, as a
+    /// [`room::RoomAsk`] states them): what the GPU's quota lacks for the ask is taken out of the
+    /// process's `Item::Process` there, within the published part of its ranks' standing update
+    /// rooms not lent yet ([`Growth::published`]), under an unchanged limit. The device's
+    /// `Rank::lent_bytes` rises first, so the KV cache never grows into the room between the
+    /// lower and the allocation it serves ([`cache_room`]); a lower is always within the quota.
+    /// The lend lasts until the update ends: the boundary that settles the reservations clears
+    /// it ([`Self::settle_process`]), and the rise after it restores the reservation
+    /// (`crate::process::operations::settle_raises`).
+    ///
+    /// # Errors
+    ///
+    /// A GPU whose quota lacks more than the published part not lent yet, naming the GPU, the
+    /// bytes the load asked, what the quota lacks and what the part still holds; nothing is lent
+    /// on that GPU. A quota or device that cannot be read, or the Storage Server's refusal.
+    pub(crate) fn lend_published(&self, devices: &[DeviceRoom]) -> Result<()> {
+        let mut reserved = lock(&self.reserved);
+        for (device, first) in self.first_ranks() {
+            let gpu = device.uuid()?.0;
+            let Some(&(_, asked)) = devices.iter().find(|(named, _)| *named == gpu) else {
+                continue;
+            };
+            // A process that has not reserved holds nothing to lend.
+            let Some(reservation) = reserved.get_mut(first) else {
+                continue;
+            };
+
+            // The device's ranks: their published parts sum to what the device's reservation
+            // holds for a generation's storages, and each states the device's lend.
+            let on_device: Vec<&Mutex<Rank>> = self
+                .ranks
+                .iter()
+                .filter(|rank| lock(rank).device == device)
+                .collect();
+            let published: u64 = on_device
+                .iter()
+                .map(|rank| lock(rank).growth_reserve.published)
+                .sum();
+            let (lent, room) = {
+                let rank = lock(&self.ranks[first]);
+                (rank.lent_bytes, room_of(&rank)?)
+            };
+
+            let unspent = published.saturating_sub(lent);
+            let lend = room.lend(asked, unspent).map_err(|lacking| {
+                Error::Unsupported(format!(
+                    "the load needs {asked} bytes of GPU {}'s quota, which lacks {lacking} of \
+                     them beside the serving generation, past the {unspent} bytes the standing \
+                     update room's published part still holds ({published} bytes, {lent} lent): \
+                     the generation publishes more than its rank's start did, and the KV cache \
+                     gives a generation no room",
+                    gpu.iter()
+                        .map(|byte| format!("{byte:02x}"))
+                        .collect::<String>()
+                ))
+            })?;
+            if lend == 0 {
+                continue;
+            }
+
+            for rank in &on_device {
+                lock(rank).lent_bytes = lent.saturating_add(lend);
+            }
+            let process = reservation.process.saturating_sub(lend);
+            if let Err(error) = self.reserve(&lock(&self.ranks[first]), process) {
+                for rank in &on_device {
+                    lock(rank).lent_bytes = lent;
+                }
+                return Err(error);
+            }
+            tracing::info!(
+                device = device.0,
+                asked,
+                lend,
+                lent = lent.saturating_add(lend),
+                published,
+                process,
+                "a generation's storages are lent room out of the process's reservation"
+            );
+            reservation.process = process;
+        }
+        Ok(())
     }
 
     /// States, at the end of an update (`ended`, which names it), the GPU's ledger beside the

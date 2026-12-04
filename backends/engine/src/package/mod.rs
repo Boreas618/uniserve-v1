@@ -54,7 +54,7 @@ use crate::memory::pool::View;
 use crate::modules::kernels::StageCache;
 use crate::runner::model::Sampling;
 use host::{Files, Overwritten, Replaced, ShapeHost, TensorHost};
-pub(crate) use host::{element, package_element};
+pub(crate) use host::{OPEN_PRODUCER, element, package_element};
 use shapes::{
     COMPUTE_LOGITS, FORWARD, MODEL, NO_REQUESTS, NO_WORKSPACE, OPEN, ProbedShapes, lend_checkpoint,
     refused,

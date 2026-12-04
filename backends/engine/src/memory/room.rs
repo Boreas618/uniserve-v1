@@ -11,7 +11,9 @@
 //! ([`fewest`]), and the warm process its segments do not cover. There it asks through
 //! [`RoomAsk`], which the leader decides: a recovery's start is given the room from the closed
 //! epochs it retained, and every other ask is refused, since no serving epoch gives back its KV
-//! cache for an update.
+//! cache for an update. A generation's load asks the same way, and its engine answers it: what
+//! the quota lacks is lent out of the process's reservation, within the standing update room's
+//! published part ([`Room::lend`]).
 //!
 //! The bytes of an ask are absolute, as `ResizeCache { MakeRoom }` states them: what the quota
 //! must have room for, not what it lacks. A rank turns what it lacks into that figure with
@@ -181,6 +183,25 @@ impl Room {
             ..self
         }
     }
+
+    /// The bytes a generation's load is lent out of its process's reservation for an ask of
+    /// `asked` bytes, absolute as a [`RoomAsk`] states them, where this is the quota's room and
+    /// `unspent` the part of the standing update room's published part not lent yet: what the
+    /// quota lacks for the ask, zero when it holds it.
+    ///
+    /// # Errors
+    ///
+    /// The bytes the quota lacks, when they pass `unspent`: the generation publishes more than
+    /// the standing update room holds, and no room is lent.
+    pub(crate) fn lend(self, asked: u64, unspent: u64) -> Result<u64, u64> {
+        let lacking = asked
+            .saturating_add(self.quota_deficit)
+            .saturating_sub(self.quota);
+        if lacking > unspent {
+            return Err(lacking);
+        }
+        Ok(lacking)
+    }
 }
 
 /// What a rank responds of an expert commit.
@@ -199,12 +220,14 @@ pub(crate) struct WeightsUpdated {
 
 /// The asks of a start for room in its GPUs' quotas.
 ///
-/// The leader decides each ask (`crate::process::room::Relay`): a recovery's start is given the
-/// room from the storage of the closed epochs the recovery retained, and every other ask is
-/// refused. No serving epoch gives back any of its KV cache for a start or a generation: an
-/// update's target loads beside the serving epoch in the device memory the leader lends the
+/// The leader decides each ask of a start (`crate::process::room::Relay`): a recovery's start is
+/// given the room from the storage of the closed epochs the recovery retained, and every other
+/// ask is refused. No serving epoch gives back any of its KV cache for a start or a generation:
+/// an update's target loads beside the serving epoch in the device memory the leader lends the
 /// deployment's quota for the update, so a target that lacks room fails with the refusal, naming
 /// the GPUs and bytes it lacked, and the update is abandoned while the serving epoch serves on.
+/// The ask of a generation's load is answered by its own engine, out of the processes'
+/// reservations (`WeightBinding::lend_published`), and refused past what they hold for it.
 pub(crate) trait RoomAsk: Send + Sync {
     /// Asks for `devices`'s room and waits until it is made.
     ///
@@ -300,6 +323,39 @@ mod tests {
             ..grown
         };
         assert_eq!(released.settle_raise(), 0);
+    }
+
+    /// A generation's load is lent what the quota lacks for its ask, out of the standing update
+    /// room's published part, whatever the quota leaves beside the KV cache: the figures of a
+    /// 2 MiB pack of a package's constants where the cache's whole segments left the quota
+    /// 339,488 bytes beside the Transfer Server's headroom.
+    #[test]
+    fn a_generation_s_load_is_lent_what_the_quota_lacks_within_the_published_part() {
+        const PACK: u64 = 2 << 20;
+        let room = Room {
+            quota: 339_488,
+            quota_deficit: 0,
+            free: 26_042_236_928,
+            elsewhere: 0,
+        };
+
+        // The quota lacks 1,757,664 bytes of the pack; a published part of one pack lends them.
+        assert_eq!(room.lend(PACK, PACK), Ok(PACK - 339_488));
+        // A quota that holds the pack is lent nothing.
+        let ample = Room {
+            quota: PACK,
+            ..room
+        };
+        assert_eq!(ample.lend(PACK, PACK), Ok(0));
+        // What the quota already owes counts with the ask.
+        let owing = Room {
+            quota: 0,
+            quota_deficit: 1_000,
+            ..room
+        };
+        assert_eq!(owing.lend(PACK, 2 * PACK), Ok(PACK + 1_000));
+        // A load past the published part not lent yet is refused with what the quota lacks.
+        assert_eq!(room.lend(PACK, PACK - 339_488 - 1), Err(PACK - 339_488));
     }
 
     /// The KV cache never takes what an epoch update lends the quota: a quota whose room is
