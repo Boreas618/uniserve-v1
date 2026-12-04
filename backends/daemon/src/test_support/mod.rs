@@ -33,6 +33,12 @@ pub(crate) struct ScriptedEngine {
     pub(crate) commands: Receiver<wire::Command>,
     /// Each call of the deployment's controllers, as the engine received it.
     pub(crate) tuned: Receiver<wire::TuneControllers>,
+    /// Each program the engine was asked to take, as it received it. The engine answers it only
+    /// once the test sends whether it took it to [`Self::answers`]; it answers none once that
+    /// sender is dropped.
+    pub(crate) programs: Receiver<wire::ApplyProgram>,
+    /// Whether the engine took the program it was asked last (`ProgramApplied::swapped`).
+    pub(crate) answers: std::sync::mpsc::Sender<bool>,
 }
 
 /// The line a scripted engine's handler takes for a compute request whose response it delivers
@@ -240,6 +246,8 @@ pub(crate) fn scripted_client_with(
     let (carried, media) = std::sync::mpsc::channel();
     let (commanded, commands) = std::sync::mpsc::channel();
     let (tunes, tuned) = std::sync::mpsc::channel();
+    let (asked_programs, programs) = std::sync::mpsc::channel();
+    let (answers, answered_programs) = std::sync::mpsc::channel::<bool>();
     std::thread::Builder::new()
         .name("scripted-engine".into())
         .spawn(move || {
@@ -686,6 +694,30 @@ pub(crate) fn scripted_client_with(
                         let _ = tunes.send(tune);
                         write(&mut engine, wire::from_engine::Kind::Operated(operated))
                     }
+                    // A program the updater asks of the engine, answered as the test directs: the
+                    // engine's thread waits for the answer, as an engine replies only once its
+                    // next step boundary took the program or its build failed.
+                    Some(wire::to_engine::Kind::Engine(wire::EngineCommand {
+                        kind: Some(wire::engine_command::Kind::ApplyProgram(apply)),
+                    })) => {
+                        let id = apply.id;
+                        let _ = asked_programs.send(apply);
+                        match answered_programs.recv() {
+                            Ok(swapped) => {
+                                let applied = wire::ProgramApplied {
+                                    swapped,
+                                    ..Default::default()
+                                };
+                                let operated = wire::Operated {
+                                    id,
+                                    reports: Some(wire::operated::Reports::ProgramApplied(applied)),
+                                    ..Default::default()
+                                };
+                                write(&mut engine, wire::from_engine::Kind::Operated(operated))
+                            }
+                            Err(_) => Ok(()),
+                        }
+                    }
                     // The controllers this engine stands for state nothing of a lost target, so
                     // the built-in rule holds: a target lost once an epoch update's switch began
                     // rolls the update back.
@@ -731,6 +763,8 @@ pub(crate) fn scripted_client_with(
             media,
             commands,
             tuned,
+            programs,
+            answers,
         },
     )
 }
