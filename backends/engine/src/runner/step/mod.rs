@@ -207,6 +207,10 @@ use service::lock;
 /// the next chunk takes the memory the one before it returned.
 const SCORE_ROWS: usize = 64;
 
+/// The function of a step runner's settle buckets ([`StepRunner::settle_buckets`]): the settle
+/// of its slots' state rings, which it runs eagerly and states for its profiles alone.
+pub(crate) const SETTLE: &str = "settle";
+
 /// What a deployment fixes of a causal runner. Immutable once the runner is built.
 #[derive(Clone, Debug)]
 pub struct StepConfig {
