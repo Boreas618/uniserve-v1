@@ -36,6 +36,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <mutex>
+#include "evoserve_pdl.h"
 
 typedef struct evoserve_expert_dn_accum_call {
   const void* h_codes_ptr;
@@ -641,6 +642,9 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_kernel(
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(w_ptr);
+  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
   static constexpr int BLOCK_M = 16;
   static constexpr int K_SLABS = 5;
   static constexpr uint32_t TMEM_COLS = 128u;
@@ -1243,6 +1247,9 @@ __global__ void __launch_bounds__(224, MIN_CTAS) expert_dn_accum_s3c3_nb2_kernel
     int64_t capacity,
     int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(w_ptr);
+  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
   static constexpr int BLOCK_M = 16;
   static constexpr int K_SLABS = 5;
   static constexpr int MAX_SUPER_BLOCKS = 1024;
@@ -1919,6 +1926,9 @@ __global__ void __launch_bounds__(224, 1) __cluster_dims__(2, 1, 1)
         int64_t capacity,
         int64_t num_tiles) {
 #if defined(__CUDA_ARCH_FEAT_SM100_ALL)
+  EVOSERVE_PDL_CONSTANT(w_ptr);
+  EVOSERVE_PDL_CONSTANT(ws_raw_ptr);
+  EVOSERVE_PDL_CONSTANT(width);
   static constexpr int BLOCK_M = 16;
   static constexpr int K_SLABS = 5;
   static constexpr int SFA_SLOTS = 4;

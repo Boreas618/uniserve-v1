@@ -51,6 +51,5 @@ def compile(request):
             signature=signature_for(ptr_ty),
             shared=0,
             pdl=True,
-            constant=(),
         ),
     )

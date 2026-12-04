@@ -28,15 +28,10 @@ def compile(request):
             "chunk": "i64",
         }
         shared = 2 * 2 * (64 * 128 + 64 * 128) + 64
-        # The model parameters it reads, which no kernel of a step writes: the
-        # hyper-connection mixing weights.
-        constant = ("fn_ptr",)
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 8, signature, shared=shared, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 8, signature, shared=shared, pdl=True),
         )
         return
 
@@ -64,15 +59,10 @@ def compile(request):
             "first": "i64",
             "eps": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # RMSNorm gain.
-        constant = ("gamma_ptr",)
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 10, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 10, signature, shared=0, pdl=True),
         )
         return
 
@@ -137,15 +127,10 @@ def compile(request):
             "scales_ptr": "*u8",
             "eps": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # RMSNorm gain.
-        constant = ("gamma_ptr",)
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 10, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 10, signature, shared=0, pdl=True),
         )
         return
 
@@ -174,15 +159,10 @@ def compile(request):
             "scales_ptr": "*u8",
             "eps": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # RMSNorm gain.
-        constant = ("gamma_ptr",)
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 5, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 5, signature, shared=0, pdl=True),
         )
         return
 
@@ -211,15 +191,10 @@ def compile(request):
             "low": "fp32",
             "high": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # RoPE inverse frequencies.
-        constant = ("freq_ptr",)
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 8, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 8, signature, shared=0, pdl=True),
         )
         return
 
@@ -244,15 +219,10 @@ def compile(request):
             "low": "fp32",
             "high": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # RoPE inverse frequencies.
-        constant = ("freq_ptr",)
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 2, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 2, signature, shared=0, pdl=True),
         )
         return
 
@@ -318,15 +288,10 @@ def compile(request):
             "low": "fp32",
             "high": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # query and KV RMSNorm gains and the RoPE inverse frequencies.
-        constant = ("q_norm_ptr", "kv_norm_ptr", "freq_ptr")
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 7, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 7, signature, shared=0, pdl=True),
         )
         return
 
@@ -351,15 +316,10 @@ def compile(request):
             "low": "fp32",
             "high": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # RoPE inverse frequencies.
-        constant = ("freq_ptr",)
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 8, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 8, signature, shared=0, pdl=True),
         )
         return
 
@@ -418,20 +378,10 @@ def compile(request):
             "tokens": "i64",
             "vocabulary": "i64",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # engram's vocabulary map and hash tables.
-        constant = (
-            "map_ptr",
-            "multipliers_ptr",
-            "primes_ptr",
-            "starts_ptr",
-        )
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 4, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 4, signature, shared=0, pdl=True),
         )
         return
 
@@ -458,15 +408,10 @@ def compile(request):
             "first": "i64",
             "rows": "i64",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # engram's embedding table and its scales.
-        constant = ("table_ptr", "scale_ptr")
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 1, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 1, signature, shared=0, pdl=True),
         )
         return
 
@@ -488,15 +433,10 @@ def compile(request):
             "out_ptr": "*bf16",
             "eps": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # gate's query and key RMSNorm gains.
-        constant = ("q_weight_ptr", "k_weight_ptr")
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 10, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 10, signature, shared=0, pdl=True),
         )
         return
 
@@ -529,15 +469,10 @@ def compile(request):
             "low": "fp32",
             "high": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # query and KV RMSNorm gains and the RoPE inverse frequencies.
-        constant = ("q_norm_ptr", "kv_norm_ptr", "freq_ptr")
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 7, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 7, signature, shared=0, pdl=True),
         )
         return
 
@@ -581,16 +516,10 @@ def compile(request):
             "low": "fp32",
             "high": "fp32",
         }
-        # The model parameters it reads, which no kernel of a step writes: the
-        # compressor's RMSNorm gains and key projection and the RoPE inverse
-        # frequencies.
-        constant = ("norm_ptr", "wk_ptr", "k_norm_ptr", "freq_ptr")
         cuda.cubin(
             request,
             unit,
-            cuda.Kernel(
-                kernel, 8, signature, shared=0, pdl=True, constant=constant
-            ),
+            cuda.Kernel(kernel, 8, signature, shared=0, pdl=True),
         )
         return
 
