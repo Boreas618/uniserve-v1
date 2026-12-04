@@ -115,7 +115,8 @@ impl Backend {
     /// - `NET_DEVICES` names the usable ports alone, since UCX fails to start when it cannot open
     ///   a device it found.
     /// - `TLS=rc,cuda_copy` for [`Transports::Rdma`]: RDMA between processes and CUDA copies
-    ///   within one.
+    ///   within one; `TLS=rc` in a process shown no GPU, which holds no device storage and loads
+    ///   no CUDA module of UCX ([`super::NO_GPU_ENVIRONMENT`]).
     /// - `REG_NONBLOCK_MEM_TYPES=` pins host storage when it is registered. By default UCX
     ///   registers it for on-demand paging, whose page faults on the first READs hold a link
     ///   between hosts to a fraction of its rate, and which defers the refusal of a registration
@@ -133,7 +134,12 @@ impl Backend {
             format!("NET_DEVICES={}", self.ports.join(",")),
         ];
         if self.transports == Transports::Rdma {
-            settings.push("TLS=rc,cuda_copy".to_owned());
+            let tls = if platform::DeviceId::none_visible() {
+                "TLS=rc"
+            } else {
+                "TLS=rc,cuda_copy"
+            };
+            settings.push(tls.to_owned());
         }
         CString::new(settings.join(","))
             .map_err(|_| Error::NixlArgument("a port's name holds no NUL byte".to_owned()))

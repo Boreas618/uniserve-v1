@@ -226,14 +226,21 @@ pub(crate) fn reexec() -> io::Error {
 }
 
 /// The environment a process of this image is executed with: this process's own, with
-/// [`crate::transfer::mooncake::ENVIRONMENT`] stated over it. The Transfer Engine reads its
-/// settings from the environment of its process once, when its first engine starts; a process
-/// of this image never changes its own environment (another thread may read it), so the settings
-/// are stated to each process at its exec.
+/// [`crate::transfer::mooncake::ENVIRONMENT`] stated over it, and, when this process is shown no
+/// GPU, [`crate::transfer::nixl::NO_GPU_ENVIRONMENT`], so that no child loads UCX's CUDA
+/// modules. The Transfer Engine and UCX read their settings from the environment of their process
+/// once, when their library loads or their first engine starts; a process of this image never
+/// changes its own environment (another thread may read it), so the settings are stated to each
+/// process at its exec.
 fn environment() -> io::Result<Vec<CString>> {
     let mut pairs: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
     for (name, value) in crate::transfer::mooncake::ENVIRONMENT {
         pairs.insert(OsString::from(name), OsString::from(value));
+    }
+    if platform::DeviceId::none_visible() {
+        for (name, value) in crate::transfer::nixl::NO_GPU_ENVIRONMENT {
+            pairs.insert(OsString::from(name), OsString::from(value));
+        }
     }
 
     pairs
@@ -384,8 +391,9 @@ impl Children {
     /// image's Transfer Server copied by (a server that goes on after the daemon's exec), when it
     /// times every path from other hosts the settings' deployment copies over
     /// ([`crate::transfer::Calibration::required`]), else by a measurement it is not written
-    /// from ([`crate::transfer::Calibration::host`]). Every calibration times the paths from
-    /// other hosts the deployment copies over.
+    /// from ([`crate::transfer::Calibration::host`]). A server whose `CUDA_VISIBLE_DEVICES`
+    /// names no GPU records nothing and measures host storage alone. Every calibration times the
+    /// paths from other hosts the deployment copies over.
     ///
     /// # Errors
     ///
@@ -408,6 +416,8 @@ impl Children {
                 chunk,
                 &required,
                 running,
+                // A server given no GPU starts no step that loads the driver or NVML.
+                !platform::DeviceId::none_visible(),
             )?,
         };
         Ok(Self {

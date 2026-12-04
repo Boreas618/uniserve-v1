@@ -6,7 +6,7 @@ pub const NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_TX: u32 = 138;
 pub const NVML_FI_DEV_NVLINK_THROUGHPUT_DATA_RX: u32 = 139;
 pub const NVML_FI_DEV_PCIE_COUNT_TX_BYTES: u32 = 197;
 pub const NVML_FI_DEV_PCIE_COUNT_RX_BYTES: u32 = 198;
-pub const NVML_DEVICE_UUID_V2_BUFFER_SIZE: u32 = 96;
+pub const NVML_INIT_FLAG_NO_ATTACH: u32 = 2;
 #[repr(C)]
 #[derive(Debug, Default, Copy, Clone)]
 pub struct nvmlMemory_v2_st {

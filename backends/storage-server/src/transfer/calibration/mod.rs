@@ -223,7 +223,11 @@ impl Calibration {
     /// [`BOUNDED_SAMPLES`]), which needs no quiet GPU, only a small buffer beside the deployments'
     /// storage. None of these is written, and the next start records the host again. Without
     /// `path` (no state directory) the server keeps no record and copies by `running`, or
-    /// measures the host with bounded copies at every start.
+    /// measures the host with bounded copies at every start. A server given no GPU (`gpus`
+    /// false: its `CUDA_VISIBLE_DEVICES` names none) has nothing to judge its paths quiet by and
+    /// neither reads nor writes the record: it copies by `running`, or measures host storage
+    /// alone with bounded copies, so that no step it starts loads the driver or NVML, which
+    /// would open the host's device files.
     ///
     /// # Errors
     ///
@@ -235,9 +239,16 @@ impl Calibration {
         chunk: Duration,
         required: &[RemotePath],
         running: Option<Self>,
+        gpus: bool,
     ) -> Result<Self, crate::Error> {
         let running = running.filter(|running| running.times(required));
-        let Some(path) = path else {
+        if !gpus {
+            tracing::info!(
+                "the server is given no GPU: the host's own record is not recorded, and the \
+                 Transfer Server copies host storage alone"
+            );
+        }
+        let Some(path) = path.filter(|_| gpus) else {
             if let Some(running) = running {
                 return Ok(running);
             }
@@ -245,7 +256,10 @@ impl Calibration {
                 "hlse-transfer-calibration-{}.json",
                 std::process::id()
             ));
-            let flags = Self::flags(None, required);
+            let mut flags = Self::flags(None, required);
+            if !gpus {
+                flags.push("--host-only");
+            }
             return Self::bounded(&output, program, chunk, &flags);
         };
         if let Record::Current = Self::state(path, required)? {
@@ -271,7 +285,7 @@ impl Calibration {
             "the transfer calibration is absent, of another format or lacks a path from \
              another host: recording the host while its paths are quiet"
         );
-        let flags = Self::flags(stale.as_ref(), required);
+        let mut flags = Self::flags(stale.as_ref(), required);
         let reason = match Self::record(path, program, chunk, stale.as_ref(), &flags)? {
             quiet::Verdict::Recorded { copy_ms } => {
                 tracing::info!(
@@ -319,6 +333,14 @@ impl Calibration {
             quiet::Verdict::Overran { copy_ms, bound_ms } => format!(
                 "the measurement's copies took {copy_ms} ms, past their bound of {bound_ms} ms"
             ),
+            // The driver shows the step no GPU although the server's devices name some: the host's
+            // paths are host storage's alone.
+            quiet::Verdict::NoGpu => {
+                if !flags.contains(&"--host-only") {
+                    flags.push("--host-only");
+                }
+                "the calibration step is shown no GPU".to_owned()
+            }
         };
         if let Some(running) = running {
             tracing::warn!(
@@ -1284,15 +1306,26 @@ mod tests {
                 .unwrap_or_default()
         }
 
-        /// The host's own calibration as a server starting with `running` finds it, its record
-        /// at `record`.
+        /// The host's own calibration as a server given GPUs and starting with `running` finds
+        /// it, its record at `record`.
         fn host(&self, record: &Path, running: Option<Calibration>) -> Calibration {
+            self.host_given(record, running, true)
+        }
+
+        /// [`Step::host`] of a server given GPUs when `gpus`, else none.
+        fn host_given(
+            &self,
+            record: &Path,
+            running: Option<Calibration>,
+            gpus: bool,
+        ) -> Calibration {
             Calibration::host(
                 Some(record),
                 &self.program,
                 Duration::from_millis(1),
                 &[],
                 running,
+                gpus,
             )
             .unwrap()
         }
@@ -1372,6 +1405,42 @@ mod tests {
                 "{runs:?}"
             );
         }
+    }
+
+    /// A server given no GPU has nothing to judge its paths quiet by: it neither reads nor writes
+    /// the record, runs no recording, and copies by a bounded measurement of host storage alone,
+    /// or by the previous image's calibration after an exec.
+    #[test]
+    fn a_server_given_no_gpu_records_nothing_and_measures_host_storage_alone() {
+        let step = Step::new(&quiet::Verdict::Recorded { copy_ms: 1 });
+        let record = step.directory.path().join("hlse/transfer-calibration.json");
+        assert_eq!(step.host_given(&record, None, false), bounded());
+        assert!(!record.exists(), "a server given no GPU wrote the record");
+        let runs = step.runs();
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(
+            runs[0].contains("--host-only") && !runs[0].contains("--when-quiet"),
+            "{runs:?}"
+        );
+
+        assert_eq!(
+            step.host_given(&record, Some(previous()), false),
+            previous()
+        );
+        assert_eq!(step.runs().len(), 1, "an exec given no GPU measured again");
+    }
+
+    /// A recording whose step the driver shows no GPU records nothing, and the server measures
+    /// host storage alone with bounded copies.
+    #[test]
+    fn a_recording_shown_no_gpu_measures_host_storage_alone() {
+        let step = Step::new(&quiet::Verdict::NoGpu);
+        let record = step.directory.path().join("hlse/transfer-calibration.json");
+        assert_eq!(step.host(&record, None), bounded());
+        assert!(!record.exists(), "a step shown no GPU wrote the record");
+        let runs = step.runs();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert!(runs[1].contains("--host-only"), "{runs:?}");
     }
 
     /// A first start whose paths turned busy during the measurement copies by that measurement,

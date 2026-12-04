@@ -36,6 +36,16 @@ pub(crate) use crate::Error;
 /// The NIXL release whose C API these bindings bind.
 pub(crate) const RELEASE: &str = "1.5.1";
 
+/// The UCX settings a process shown no GPU holds from its exec, which UCX reads from the
+/// environment once, when its library loads.
+///
+/// At its first context UCX loads every module of its module directory. Its CUDA modules
+/// (`cuda`, `cuda_gdrcopy`, and the `ib_mlx5_gda` module that links them) link libcuda and
+/// libnvidia-ml, and initializing them opens every GPU's device file of the host, whatever
+/// `CUDA_VISIBLE_DEVICES` shows. `MODULES` is UCX's list of the module names it loads, here every
+/// one but those; the network and shared-memory transports a host's storage is read over stay.
+pub(crate) const NO_GPU_ENVIRONMENT: [(&str, &str); 1] = [("UCX_MODULES", "^*cuda*,*gda*")];
+
 pub(crate) type Result<T, E = Error> = std::result::Result<T, E>;
 
 /// `Ok` for a call that returned `SUCCESS`, the failure of `call` otherwise.
