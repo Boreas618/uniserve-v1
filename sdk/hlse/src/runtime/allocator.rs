@@ -48,8 +48,8 @@
 
 use serde::{Deserialize, Serialize};
 
-pub use crate::boundary::{Arena, Medium, Page};
 use crate::base;
+pub use crate::boundary::{Arena, Medium, Page};
 use crate::interface;
 use crate::request::Request;
 
@@ -175,14 +175,16 @@ pub trait Allocator {
 
     /// After every step, once the cache runs near full: for each size of `sizes`, how many more
     /// pages of it `allocate` would place now without a move, and once the allocator's own moves
-    /// complete ([`Fit`]), each at most its `enough`. The base keeps that many free ahead of the
-    /// steps in flight by evicting cached blocks no request holds, so that a step's pages find
-    /// room on their first `allocate`: it evicts only what `after_moves` lacks, and asks the
-    /// allocator's moves at the next `migrate` with nothing unplaced whenever `now` falls short
-    /// of `after_moves`. Neither count may include a place `allocate` would refuse, and the
-    /// moves the next `migrate` chooses must make `after_moves` true once they complete. An
-    /// allocator that does not answer (the default, a reply of another length) leaves the base
-    /// to count the arena's free bytes instead.
+    /// complete ([`Fit`]), each at most its `enough`. The answers hold together: a place counted
+    /// for one size of the call is not counted for another, so the base may take every size's
+    /// room at once. The base keeps that many free ahead of the steps in flight by evicting cached
+    /// blocks no request holds, so that a step's pages find room on their first `allocate`: it
+    /// evicts only what `after_moves` lacks, and asks the allocator's moves at the next `migrate`
+    /// with nothing unplaced whenever `now` falls short of `after_moves`. Neither count may
+    /// include a place `allocate` would refuse, and the moves the next `migrate` chooses must
+    /// make `after_moves` true once they complete. An allocator that does not answer (the
+    /// default, a reply of another length) leaves the base to count the arena's free bytes
+    /// instead.
     fn room(&mut self, sizes: &[Room]) -> Vec<Fit> {
         let _ = sizes;
         Vec::new()

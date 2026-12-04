@@ -621,6 +621,46 @@ fn a_size_short_of_room_is_given_the_cells_a_compaction_empties() {
     assert_eq!(base.run(|| slabs.allocate(&state)), [Some(CELL)]);
 }
 
+/// The sizes of one `room` call share the arena's cells: a free cell counted as a run of one
+/// size is no run of another, and a run's worth of vacant slots a compaction fills with moved
+/// pages is not also room for new pages of their size. Asked together, the KV and checkpoint
+/// pages of an arena with one free cell and one cell's worth of vacant KV slots are given each
+/// place once, so placing every size's stated room at once finds every page a place.
+#[test]
+fn the_sizes_of_one_room_call_share_the_cells() {
+    let mut base = celled(4);
+    let mut slabs = Slabs::new(64);
+    let pages = place(&mut slabs, &mut base, KV, 3 * 99);
+
+    // Cells 0 and 1 keep 50 and 49 of their 99 KV pages: 49 + 50 vacant slots, a run's worth;
+    // cell 2 is full and cell 3 free.
+    let leaving: Vec<Page> = pages
+        .chunks(99)
+        .zip([50, 49, 99])
+        .flat_map(|(cell, kept)| cell[kept..].to_vec())
+        .collect();
+    base.run(|| slabs.deallocate(&leaving));
+
+    let asked = |bytes, enough| Room {
+        arena: 0,
+        bytes,
+        align: 256,
+        enough,
+    };
+    let fits = base.run(|| slabs.room(&[asked(KV, 99 + 99), asked(CHECKPOINT, 8)]));
+    // The KV pages take their 99 vacant slots and the free cell; the checkpoints are left the
+    // cells of a compaction, which the vacant slots the KV pages took no longer hold.
+    assert_eq!((fits[0].now, fits[0].after_moves), (198, 198));
+    assert_eq!((fits[1].now, fits[1].after_moves), (0, 0));
+
+    // Asked alone, each size counts the free cell and the vacant slots for itself.
+    assert_eq!(fit(&mut slabs, &mut base, CHECKPOINT), (4, 8));
+
+    // Placing every size's room of the joint answer at once finds every page a place.
+    let kv: Vec<Demand> = (0..198).map(|_| demand(2, 0, KV, 64)).collect();
+    assert!(base.run(|| slabs.allocate(&kv)).iter().all(Option::is_some));
+}
+
 /// A move the base did not carry out gives its destination back while its source stays: the run
 /// it was emptying opens again, and its vacant slots take pages of its size.
 #[test]
