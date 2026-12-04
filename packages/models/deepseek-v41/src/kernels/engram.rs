@@ -15,6 +15,7 @@ const ENGRAM_OVERLAP_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("engram_overlap_build.py", "engram_overlap_build.py"),
         evoserve::kernel_file!("engram_overlap_sm100.cu", "engram_overlap_sm100.cu"),
+        evoserve::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
     ],
     module: "engram_overlap_build",
 };
@@ -66,33 +67,53 @@ pub(crate) fn engram_mailbox(
     Ok(mailbox.filter(|m| matches!(m.ranks, 2 | 4 | 8)))
 }
 
-/// One Engram layer's table shard for [`start_engram_lookup_all`].
+/// One Engram layer's table shard for [`start_engram_hash_lookup`].
 pub struct EngramLookupSource<'a> {
     pub table: &'a Tensor,
     pub scale: &'a Tensor,
     pub first: usize,
 }
 
-/// Starts a single-launch multi-layer MXFP8 Engram lookup (`op = 0`) on a branch stream, writing
-/// `[num_layers * tokens, cols * dim]` BF16 while Layer 0 Attention runs on the main stream.
-pub fn start_engram_lookup_all<'a>(
-    hashes: &'a Tensor,
+/// Starts the step's Engram n-gram hashes (`hash`, written to `hash.out`: the same body as
+/// [`EngramHash`]'s kernel, so the same bits) and then the multi-layer MXFP8 lookup of every
+/// layer's rows (`out`, `[layers * tokens, cols * dim]` BF16) as one launch beside the forward
+/// (`op = 0`). Both read only the step's inputs, so they start with the step and neither sits on
+/// the main stream (sgl-nvidia-mega's `prologue_fork`). Blackwell `sm_100` only, with the operand
+/// types [`EngramHash`]'s CUDA kernel takes and `2..=8`-grams.
+pub fn start_engram_hash_lookup<'a>(
+    hash: EngramHashArgs<'a>,
     layers: &[EngramLookupSource<'a>],
     out: &'a mut Tensor,
 ) -> Result<Started<'a>> {
-    let tokens = hashes.len();
+    let tokens = hash.ids.len();
     let num_layers = layers.len();
-    if num_layers == 0 || num_layers > ENGRAM_MAX_LAYERS {
+    let (hash_layers, ngram) = (hash.multipliers.shape()[0], hash.multipliers.shape()[1]);
+    let heads = hash.primes.shape()[2];
+    if num_layers == 0 || num_layers > ENGRAM_MAX_LAYERS || num_layers != hash_layers {
         return Err(Error::new(format!(
-            "engram_lookup_all supports 1..={ENGRAM_MAX_LAYERS} layers, got {num_layers}"
+            "the Engram hash + lookup serves 1..={ENGRAM_MAX_LAYERS} layers hashed together, got \
+             {num_layers} of {hash_layers}"
         )));
     }
-    let cols = hashes.shape()[2];
+    let cols = (ngram - 1) * heads;
     let dim = layers[0].table.width();
-    let module = compute::module(ENGRAM_OVERLAP_SM100, &[])?;
+    let requests = hash.offsets.len() - 1;
+    let vocabulary = hash.map.len();
+    let module = compute::module(
+        ENGRAM_OVERLAP_SM100,
+        &[
+            ("layers", Value::from(hash_layers)),
+            ("ngram", Value::from(ngram)),
+            ("heads", Value::from(heads)),
+            (
+                "per_token_history",
+                Value::Bool(hash.history.len() == tokens),
+            ),
+        ],
+    )?;
 
-    let mut args = Vec::with_capacity(33);
-    args.push(Arg::Read(hashes));
+    let mut args = Vec::with_capacity(43);
+    args.push(Arg::Write(hash.out));
     for slot in 0..ENGRAM_MAX_LAYERS {
         if let Some(src) = layers.get(slot) {
             args.push(Arg::Read(src.table));
@@ -126,9 +147,27 @@ pub fn start_engram_lookup_all<'a>(
     args.push(Arg::from(0usize)); // rank
     args.push(Arg::from(1usize)); // ranks
     args.push(Arg::from(0.0f32)); // eps
-    args.push(Arg::from(0usize)); // op = 0 (lookup_all)
+    args.push(Arg::from(0usize)); // op = 0 (hash + lookup_all)
+    args.extend([
+        Arg::Read(hash.ids),
+        Arg::Read(hash.positions),
+        Arg::Read(hash.offsets),
+        Arg::Read(hash.history),
+        Arg::Read(hash.map),
+        Arg::Read(hash.multipliers),
+        Arg::Read(hash.primes),
+        Arg::Read(hash.starts),
+        Arg::from(requests),
+        Arg::from(vocabulary),
+    ]);
 
     compute::start(&module, Grid::linear(1), args)
+}
+
+/// The hash operands of the call (`ids_ptr` .. `starts_ptr`, `requests`, `vocabulary`), which
+/// only `op = 0` reads: zero for the other ops.
+fn no_hash_operands<'a>() -> impl Iterator<Item = Arg<'a>> {
+    std::iter::repeat_with(|| Arg::from(0usize)).take(10)
 }
 
 /// Arguments for [`start_engram_wkv_publish`] and [`launch_engram_wkv_publish`] (`op = 1`).
@@ -153,7 +192,7 @@ fn pack_wkv_publish_args<'a>(a: EngramWkvPublishArgs<'a>) -> Vec<Arg<'a>> {
     let local_bytes = a.mailbox.local.len();
     let rank = a.mailbox.rank as usize;
     let ranks = a.mailbox.ranks as usize;
-    vec![
+    let mut args = vec![
         Arg::from(0usize),            // hashes_ptr
         Arg::Read(a.w_quarter),       // table0_ptr = w_ptr
         Arg::Read(a.w_scale_quarter), // scale0_ptr = w_sc_ptr
@@ -187,7 +226,9 @@ fn pack_wkv_publish_args<'a>(a: EngramWkvPublishArgs<'a>) -> Vec<Arg<'a>> {
         Arg::from(ranks),
         Arg::from(0.0f32), // eps
         Arg::from(1usize), // op = 1 (quant_wkv_publish)
-    ]
+    ];
+    args.extend(no_hash_operands());
+    args
 }
 
 /// Starts `quant + zero-TMEM wkv_quarter + NVSwitch tagged mailbox publish` (`op = 1`) on a branch
@@ -265,6 +306,7 @@ pub fn launch_engram_publish_bf16(
         Arg::from(0.0f32), // eps
         Arg::from(3usize), // op = 3 (publish_bf16)
     ];
+    args.extend(no_hash_operands());
     collective::launch(Axis::Tensor, &module, Grid::linear(1), &mut args)
 }
 
@@ -327,6 +369,7 @@ pub fn launch_engram_collect_gate(
         Arg::from(eps),
         Arg::from(2usize), // op = 2 (collect_gate)
     ];
+    args.extend(no_hash_operands());
     collective::launch(Axis::Tensor, &module, Grid::linear(1), &mut args)
 }
 

@@ -22,10 +22,11 @@ use layers::prelude::*;
 use crate::config::Config;
 use crate::kernels::indexer::{
     IndexScoreCandidatesSharded, IndexScoreCandidatesShardedArgs, IndexScoreFullBlkmaxSharded,
-    IndexScoreFullBlkmaxShardedArgs, SelectCandidateBlocksBlkmaxSharded,
-    SelectCandidateBlocksBlkmaxShardedArgs, SelectTopkCandidatesSharded,
-    SelectTopkCandidatesShardedArgs, SelectTopkFullBlkmaxSharded, SelectTopkFullBlkmaxShardedArgs,
-    SliceSwizzledScales, SliceSwizzledScalesArgs,
+    IndexScoreFullBlkmaxShardedArgs, REINDEX_MAX_ROWS, ReindexSelectArgs,
+    SelectCandidateBlocksBlkmaxSharded, SelectCandidateBlocksBlkmaxShardedArgs,
+    SelectTopkCandidatesSharded, SelectTopkCandidatesShardedArgs, SelectTopkFullBlkmaxSharded,
+    SelectTopkFullBlkmaxShardedArgs, SliceSwizzledScales, SliceSwizzledScalesArgs,
+    start_reindex_select,
 };
 use crate::kernels::{
     AttendInvQuant, AttendInvQuantArgs, AttendRopeInvQuant, AttendRopeInvQuantDedup,
@@ -40,7 +41,8 @@ use crate::kernels::{
     SelectTopkCandidates, SelectTopkCandidatesArgs, SelectTopkFull, SelectTopkFullArgs,
     SelectTopkFullBlkmax, SelectTopkFullBlkmaxArgs, SourceRows, SplitQKvNormCommit,
     SplitQKvNormCommitArgs, start_compress, start_select_candidate_blocks_blkmax,
-    start_select_topk_candidates, start_select_topk_full_blkmax, start_weights_proj,
+    start_select_topk_candidates, start_select_topk_full_blkmax, start_split_q_kv_norm_commit,
+    start_weights_proj,
 };
 use crate::linear::BlockScaled;
 
@@ -508,7 +510,23 @@ impl Attention {
         } else {
             Tensor::temporary(&[tokens, self.q_lora_rank / 32], DType::U8)
         };
-        {
+        // At 1-8 tokens on the layers without an indexer, nothing reads `qr` but `wq_b`, so `wq_b`
+        // normalizes and quantizes the q-LoRA rows of `q_kv` itself (BlockLinear op 14, the split's
+        // reduction tree and MXFP8 rounding, so `query` is the same bits) and follows `wq_kv`
+        // directly, while the split, started beside it, writes the window (and pool) KV rows; the
+        // attention that reads them follows the wait.
+        let q_norm_in_wq_b = sm100
+            && self.indexer.is_none()
+            && !swizzle_qr_scales
+            && tokens <= 8
+            && self.q_lora_rank == 1280
+            && q_kv.width() == self.q_lora_rank + 512
+            && rotation.freq.len() == 32
+            && self.wq_b.is_fp8()
+            && q_kv.dtype() == DType::Bf16
+            && self.q_norm.dtype() == DType::Bf16
+            && projections.as_ref().unwrap_or(&self.sink).dtype() == DType::F32;
+        let fused_query = {
             let mut planes = batch.planes.borrow_mut();
             let win_idx = self.rows.win_plane;
             // Disjoint plane borrows: win_plane is always in 0..10, while pool planes are in 10..16.
@@ -526,7 +544,7 @@ impl Attention {
                     (&mut lo[0], &mut hi[0])
                 }
             };
-            call::<SplitQKvNormCommit>(SplitQKvNormCommitArgs {
+            let split = SplitQKvNormCommitArgs {
                 q_kv: &q_kv,
                 q_norm: &self.q_norm,
                 kv_norm: &self.kv_norm,
@@ -541,11 +559,26 @@ impl Attention {
                 win_plane,
                 pool_kv_plane,
                 pool_sc_plane,
-            })?;
-        }
+            };
+            if q_norm_in_wq_b {
+                let started = start_split_q_kv_norm_commit(split)?;
+                let query = self.wq_b.forward_qnorm(&q_kv, &self.q_norm, self.eps)?;
+                started.wait()?;
+                Some(query)
+            } else {
+                call::<SplitQKvNormCommit>(split)?;
+                None
+            }
+        };
         drop(q_kv);
 
-        let mut query = if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
+        let mut query = if let Some(query) = fused_query {
+            if let (Some(compressor), Some(projections)) = (compressor, &projections) {
+                launch_serial_compress(compressor, projections, batch, rotation, place)?;
+            }
+            drop(projections);
+            query.reshape(&[tokens, heads, dim])?
+        } else if let (Some(indexer), Some(source)) = (&self.indexer, self.source) {
             // On indexer layers, hand `compressor` + `projections` and the `Attention::wq_b`
             // closure into `Indexer::select` so non-TMEM `Compress` + `weights_proj` overlap
             // `SliceSwizzledScales + indexer.wq_b + RopeHeadsIndex`, started beside the forward,
@@ -971,6 +1004,50 @@ impl Indexer {
         if self.uses_candidates
             && let Some(cand) = candidates.as_ref()
         {
+            // Up to 8 rows (concurrency 1 and 2 unsharded, concurrency 8 sharded over 4 ranks):
+            // the fused consumer scores and selects each row in one 16-CTA cluster, started
+            // beside `make_query`, with the same selection as the two-launch path below. The key
+            // rows and pages must be 32-byte aligned for its 3D tensor map.
+            let planes = batch.planes.borrow();
+            let src_plane = &planes[source.src_plane];
+            let can_fuse = sm100
+                && (1..=REINDEX_MAX_ROWS).contains(&shard_len)
+                && self.heads == 32
+                && self.dim == 128
+                && source.ratio == 1
+                && src_plane.shape()[1] == 64
+                && self.topk == 512
+                && self.candidate_block_size == 8
+                && self.candidate_topk_blocks == 2048
+                && (source.key_off * 2).is_multiple_of(32)
+                && (src_plane.width() * 2).is_multiple_of(32);
+            if can_fuse {
+                let started = start_reindex_select(ReindexSelectArgs {
+                    q_codes: &q_codes,
+                    q_scales: &q_scales,
+                    weights: &weights,
+                    candidates: cand,
+                    src_plane,
+                    place,
+                    key_off: source.key_off,
+                    capacity: source.capacity,
+                    q_offset: shard_off,
+                    topk: self.topk,
+                    scale,
+                    out: &mut list_local,
+                })?;
+                let query = make_query()?;
+                started.map(Started::wait).transpose()?;
+                drop((q_codes, q_scales, weights, planes));
+                if sharded {
+                    let mut list = Tensor::temporary(&[tokens, self.topk], DType::I32);
+                    crate::hyper::lamport_all_gather_i32(&list_local, &mut list)?;
+                    return Ok((list, query));
+                }
+                return Ok((list_local, query));
+            }
+            drop(planes);
+
             let cand_cap = self.candidate_topk_blocks * self.candidate_block_size;
             let mut scores = Tensor::temporary(&[shard_len, cand_cap], DType::U32);
             {

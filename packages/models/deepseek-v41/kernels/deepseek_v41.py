@@ -1030,19 +1030,28 @@ def hc_post(
 
 
 @triton.jit
-def hc_expand(
-    x_ptr,
+def hc_embed(
+    ids_ptr,
+    table_ptr,
     out_ptr,
     dim,
+    rows,
     HC: tl.constexpr,  # noqa: N803
     BLOCK: tl.constexpr,  # noqa: N803
 ):
-    """``out[t, i] = x[t]`` for each of the ``HC`` streams."""
+    """``out[t, i] = table[ids[t]]`` for each of the ``HC`` streams.
+
+    An id outside ``[0, rows)`` writes a zero row, as the shared embedding
+    gather does.
+    """
     token = tl.program_id(0).to(tl.int64)
     at = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
-    x = tl.load(x_ptr + token * dim + at)
+    inside = at < dim
+    row = tl.load(ids_ptr + token).to(tl.int64)
+    found = (row >= 0) & (row < rows)
+    x = tl.load(table_ptr + row * dim + at, mask=inside & found, other=0.0)
     for i in tl.static_range(HC):
-        tl.store(out_ptr + token * HC * dim + i * dim + at, x)
+        tl.store(out_ptr + token * HC * dim + i * dim + at, x, mask=inside)
 
 
 @triton.jit

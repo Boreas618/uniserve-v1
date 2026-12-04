@@ -5,6 +5,7 @@ use evoserve::kernel::Kernel;
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
 
+use super::router::ROUTER_RECORD_TOKENS;
 use super::{Param, device_sms, is_sm100, launch, warps};
 
 /// Self-authored Blackwell `sm_100a` CUDA C++ / `tcgen05` MXFP4 MoE cubins.
@@ -563,11 +564,15 @@ operator! {
     /// MXFP8; GEMM2 computes `h · downᵀ` (`down_scale` in the checkpoint's row order) and stores
     /// each route's `w · bf16(row)` (its weight from `routes`) as FP32 into `out` `[tokens · top,
     /// width]` (route `token · top + k`), which [`RoutedSum`](crate::hyper::RoutedSum) adds onto
-    /// the shared expert's output in route order.
+    /// the shared expert's output in route order. A bound `record` is the route record the
+    /// router already wrote ([`RouterOverlap`](super::RouterOverlap) phase 7, at most
+    /// [`ROUTER_RECORD_TOKENS`] tokens, [`routed_record_len`] words): the chain then launches
+    /// no route kernel of its own.
     RoutedExperts, RoutedExpertsArgs = "routed_experts" {
         codes: read,
         scales: read,
         routes: read,
+        record: bound,
         up_gate: read,
         up_scale: read,
         down: read,
@@ -576,6 +581,22 @@ operator! {
         limit: float,
         out: write,
     }
+}
+
+/// The most 8-row tiles any routing of `tokens * top` slots over `held` experts makes
+/// (upstream's `max_ctas`).
+fn routed_ctas(tokens: usize, top: usize, held: usize) -> usize {
+    let slots = tokens * top;
+    let filled = slots.min(held);
+    filled + (slots - filled) / 8
+}
+
+/// The I32 words of a router-built route record for [`RoutedExperts`]: the record (counts,
+/// tile -> expert, tile -> row limit, padded row -> slot) followed by one slot -> row word per
+/// slot (routed_route.cuh's layout).
+pub fn routed_record_len(tokens: usize, top: usize, held: usize) -> usize {
+    let ctas = routed_ctas(tokens, top, held);
+    4 + 2 * ctas.next_multiple_of(4) + 8 * ctas + tokens * top
 }
 
 /// Whether [`RoutedExperts`] serves `tokens` tokens of this expert layout: `sm_100a`, hidden
@@ -619,10 +640,22 @@ impl Kernel<RoutedExperts> for RoutedExpertsKernel {
 
         // The chain's scratch, sized by the most 8-row tiles any routing of the slots makes.
         let slots = tokens * top;
-        let filled = slots.min(held);
-        let ctas = filled + (slots - filled) / 8;
-        let words = ctas.next_multiple_of(4);
-        let mut record = Tensor::temporary(&[4 + 2 * words + 8 * ctas], DType::I32);
+        let ctas = routed_ctas(tokens, top, held);
+        let prebuilt = a.record.is_bound();
+        if prebuilt
+            && (tokens > ROUTER_RECORD_TOKENS
+                || a.record.dtype() != DType::I32
+                || a.record.len() != routed_record_len(tokens, top, held))
+        {
+            return Err(Error::new(format!(
+                "routed_experts: a router-built record {:?} {} for {tokens} tokens of top {top} \
+                 over {held} experts",
+                a.record.shape(),
+                a.record.dtype().name()
+            )));
+        }
+        let mut record =
+            Tensor::temporary(&[routed_record_len(tokens, top, held) - slots], DType::I32);
         let mut permuted = Tensor::temporary(&[slots], DType::I32);
         let mut h = Tensor::temporary(&[8 * ctas, 640], DType::Fp8);
         let mut h_scales = Tensor::temporary(&[(8 * ctas).next_multiple_of(128) * 20], DType::U8);
@@ -636,8 +669,17 @@ impl Kernel<RoutedExperts> for RoutedExpertsKernel {
             Arg::Read(a.up_scale),
             Arg::Read(a.down),
             Arg::Read(a.down_scale),
-            Arg::Write(&mut record),
-            Arg::Write(&mut permuted),
+            // A null `permuted` tells the module the record is prebuilt.
+            if prebuilt {
+                Arg::Read(a.record)
+            } else {
+                Arg::Write(&mut record)
+            },
+            if prebuilt {
+                Arg::from(0usize)
+            } else {
+                Arg::Write(&mut permuted)
+            },
             Arg::Write(&mut h),
             Arg::Write(&mut h_scales),
             Arg::Write(a.out),

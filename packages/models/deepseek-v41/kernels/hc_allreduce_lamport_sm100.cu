@@ -2337,6 +2337,15 @@ dsv41_lamport_mhc_consumer(
   const bool f_is_f32 = (flags & static_cast<int32_t>(kFlagInputF32)) != 0;
   const bool swizzle_scales = (flags & static_cast<int32_t>(kFlagSwizzleScales)) != 0;
 
+  // The MoE post (`HasRoutes`) releases its dependents as soon as it starts (sgl-nvidia-mega's
+  // `hop_b_start_trigger`, `all_reduce_mhc.py` `trigger_at == "start"`), so the next layer's first
+  // GEMM issues its weight loads while this grid still waits for the expert kernels and polls the
+  // peers. A dependent may launch only once every CTA of this grid has executed the trigger, so the
+  // cluster is already resident; its own `griddepcontrol.wait` still waits for this whole grid.
+  if constexpr (DoQuant && HasRoutes) {
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+  }
+
   // Pre-PDL prologue: set up `hop_mbar` cluster mbarrier (hidden behind upstream kernel + NVSwitch
   // RTT), pin static `gamma_ptr` load above `ACQBULK` (`LDG_pre = 1`), and issue address-only L2
   // prefetches (zero dynamic `LDG`s before `ACQBULK`).
@@ -2382,7 +2391,8 @@ dsv41_lamport_mhc_consumer(
   asm volatile("griddepcontrol.wait;" ::: "memory");
   // Emit early `launch_dependents` on `op=0` (`DoQuant`) so downstream `tcgen05` kernels co-launch
   // pre-`ACQBULK` weight loads onto idle SMs; omit on `op=3` (`!DoQuant`, before non-PDL `lm_head`).
-  if constexpr (DoQuant) {
+  // The MoE post released them at its start (above).
+  if constexpr (DoQuant && !HasRoutes) {
     asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
   }
 

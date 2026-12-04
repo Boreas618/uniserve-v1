@@ -1,7 +1,7 @@
 //! DSpark 3-layer speculative drafter and distributed local-top-1 argmax kernels; the drafter's
 //! Markov chain is the shared `layers::nn::dspark::Markov`'s.
 
-use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Value};
+use evoserve::compute::{self, Arg, Constant, File, Grid, Source, Started, Value};
 use evoserve::kernel::{Kernel, call};
 use evoserve::tensor::{DType, Tensor};
 use evoserve::{Error, Result, register};
@@ -632,87 +632,97 @@ impl Kernel<LocalArgmax> for LocalArgmaxKernel {
     }
 }
 
-operator! {
-    /// Fused HC-4 stream mean across 3 target layers + direct per-32 MXFP8 quantization into
-    /// `(codes [tokens, 3 * dim], scales [tokens, 3 * dim / 32])` for `main_proj`.
-    StreamMeanCatQuant, StreamMeanCatQuantArgs = "stream_mean_cat_quant" {
-        h0: read,
-        h1: read,
-        h2: read,
-        codes: write,
-        scales: write,
-    }
+/// One DSpark capture's part of `main_proj`'s MXFP8 input: the HC-4 stream mean of `h`
+/// `[tokens, 4, dim]` BF16, quantized per 32 columns into columns `part * dim ..` of `codes`
+/// `[tokens, 3 * dim]` E4M3 and its scales: `[tokens, 3 * dim / 32]` E8M0, or, 1-D, the
+/// 128x4-swizzled layout of `[tokens.next_multiple_of(128), (3 * dim / 32).next_multiple_of(4)]`.
+///
+/// Each 32-column scale group lies inside one capture's third, so the three parts together write
+/// the bytes one quantization of the concatenated means would. `codes` and `scales` are whole
+/// `main_proj` input buffers (each part a handle of its own on the same elements); a part writes
+/// only its third.
+pub struct StreamMeanQuantArgs<'a> {
+    pub h: &'a Tensor,
+    pub part: usize,
+    pub codes: &'a mut Tensor,
+    pub scales: &'a mut Tensor,
 }
 
-struct StreamMeanCatQuantKernel;
+/// Whether [`start_stream_mean_quant`] / [`launch_stream_mean_quant`] serve the captures `h`
+/// `[tokens, hc, dim]` on this device: `sm_100+`, BF16 HC-4 streams, `dim` a multiple of 1024.
+pub fn stream_mean_quant_serves(h: &Tensor) -> Result<bool> {
+    let shape = h.shape();
+    Ok(is_sm100()?
+        && shape.len() == 3
+        && shape[1] == 4
+        && shape[2].is_multiple_of(1024)
+        && h.dtype() == DType::Bf16)
+}
 
-impl Kernel<StreamMeanCatQuant> for StreamMeanCatQuantKernel {
-    fn launch(&self, a: StreamMeanCatQuantArgs<'_>) -> Result<()> {
-        let shape = a.h0.shape();
-        let (tokens, hc, dim) = (shape[0], shape[1], shape[2]);
-        if tokens == 0 {
-            return Ok(());
-        }
-        let swizzle_scales = a.scales.shape().len() == 1;
-        if swizzle_scales {
-            let expected = tokens.next_multiple_of(128) * (3 * dim / 32).next_multiple_of(4);
-            if a.scales.len() != expected {
-                return Err(Error::new(format!(
-                    "stream_mean_cat_quant 1D scales len {} != expected {expected}",
-                    a.scales.len()
-                )));
-            }
-        }
-        if is_sm100()?
-            && hc == 4
-            && dim.is_multiple_of(32)
-            && a.h0.dtype() == DType::Bf16
-            && a.h1.dtype() == DType::Bf16
-            && a.h2.dtype() == DType::Bf16
-            && a.codes.dtype() == DType::Fp8
-            && a.scales.dtype() == DType::U8
-        {
-            let module = compute::module(
-                DSPARK_CUDA,
-                &[
-                    ("KERNEL", Value::Text("dsv41_stream_mean_cat_quant_sm100")),
-                    ("SWIZZLE_SCALES", Value::Bool(swizzle_scales)),
-                ],
-            )?;
-            let mut args = vec![
-                Arg::Read(a.h0),
-                Arg::Read(a.h1),
-                Arg::Read(a.h2),
-                Arg::Write(a.codes),
-                Arg::Write(a.scales),
-                Arg::from(dim),
-            ];
-            return compute::launch(
-                &module,
-                Grid {
-                    blocks: [tokens, 3 * dim.div_ceil(1024), 1],
-                },
-                &mut args,
-            );
-        }
-        if swizzle_scales {
-            return Err(Error::new(
-                "stream_mean_cat_quant 1D pre-swizzled scales requires sm_100a (hc=4, dim%32==0)",
-            ));
-        }
-        let mut joined = Tensor::temporary(&[tokens, 3 * dim], DType::Bf16);
-        call::<StreamMeanCat>(StreamMeanCatArgs {
-            h0: a.h0,
-            h1: a.h1,
-            h2: a.h2,
-            out: &mut joined,
-        })?;
-        call::<super::Quantize>(super::QuantizeArgs {
-            x: &joined,
-            codes: a.codes,
-            scales: a.scales,
-        })
+fn stream_mean_quant_launch<'a>(
+    a: StreamMeanQuantArgs<'a>,
+) -> Result<(compute::Module, Grid, Vec<Arg<'a>>)> {
+    let shape = a.h.shape();
+    let (tokens, dim) = (shape[0], shape[2]);
+    if !stream_mean_quant_serves(a.h)? || a.part >= 3 || a.codes.dtype() != DType::Fp8 {
+        return Err(Error::new(format!(
+            "stream_mean_quant serves sm_100 BF16 HC-4 captures of a multiple of 1024 columns \
+             into E4M3 codes, parts 0..3; got {shape:?} {:?} part {}",
+            a.h.dtype(),
+            a.part
+        )));
     }
+    // `codes` `[tokens, 3 * dim]`; `scales` 2-D `[tokens, 3 * dim / 32]`, or 1-D in the 128x4
+    // swizzled layout of the padded rows and scale columns.
+    let swizzle_scales = a.scales.shape().len() == 1;
+    let scale_shape = if swizzle_scales {
+        vec![tokens.next_multiple_of(128) * (3 * dim / 32).next_multiple_of(4)]
+    } else {
+        vec![tokens, 3 * dim / 32]
+    };
+    if a.scales.shape() != scale_shape || a.codes.shape() != [tokens, 3 * dim] {
+        return Err(Error::new(format!(
+            "stream_mean_quant: codes {:?} (expected {:?}), scales {:?} (expected {scale_shape:?})",
+            a.codes.shape(),
+            [tokens, 3 * dim],
+            a.scales.shape()
+        )));
+    }
+    let module = compute::module(
+        DSPARK_CUDA,
+        &[
+            ("KERNEL", Value::Text("dsv41_stream_mean_quant_sm100")),
+            ("SWIZZLE_SCALES", Value::Bool(swizzle_scales)),
+        ],
+    )?;
+    let args = vec![
+        Arg::Read(a.h),
+        Arg::Write(a.codes),
+        Arg::Write(a.scales),
+        Arg::from(dim),
+        Arg::from(a.part),
+    ];
+    Ok((
+        module,
+        Grid {
+            blocks: [tokens, dim / 1024, 1],
+        },
+        args,
+    ))
+}
+
+/// Starts one capture's part ([`StreamMeanQuantArgs`]) beside the forward: it runs once the
+/// capture exists while the forward goes on with the following layers, and is waited for before
+/// `main_proj` reads the codes.
+pub fn start_stream_mean_quant(a: StreamMeanQuantArgs<'_>) -> Result<Started<'_>> {
+    let (module, grid, args) = stream_mean_quant_launch(a)?;
+    compute::start(&module, grid, args)
+}
+
+/// Launches one capture's part ([`StreamMeanQuantArgs`]) in the forward's order.
+pub fn launch_stream_mean_quant(a: StreamMeanQuantArgs<'_>) -> Result<()> {
+    let (module, grid, mut args) = stream_mean_quant_launch(a)?;
+    compute::launch(&module, grid, &mut args)
 }
 
 operator! {
@@ -1009,7 +1019,6 @@ impl Kernel<DsparkPackProposal3> for DsparkPackProposal3Kernel {
 
 pub(super) fn register() {
     register::kernel::<StreamMeanCat>("", StreamMeanCatKernel);
-    register::kernel::<StreamMeanCatQuant>("", StreamMeanCatQuantKernel);
     register::kernel::<DsparkWriteContext>("", DsparkWriteContextKernel);
     register::kernel::<DsparkWriteContextAll>("", DsparkWriteContextAllKernel);
     register::kernel::<DsparkBuildBlock>("", DsparkBuildBlockKernel);

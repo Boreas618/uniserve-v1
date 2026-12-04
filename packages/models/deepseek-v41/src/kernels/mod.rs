@@ -109,6 +109,7 @@ pub(super) const HC_ROPE_QUANT_SM100: Source = Source::Cuda {
     files: &[
         evoserve::kernel_file!("hc_rope_quant_sm100_build.py", "hc_rope_quant_sm100_build.py"),
         evoserve::kernel_file!("hc_rope_quant_sm100.cu", "hc_rope_quant_sm100.cu"),
+        evoserve::kernel_file!("engram_hash.cuh", "engram_hash.cuh"),
     ],
     module: "hc_rope_quant_sm100_build",
 };
@@ -175,7 +176,7 @@ const PROGRAMS: [&str; 36] = [
     "hc_mix_weights",
     "hc_reduce",
     "hc_post",
-    "hc_expand",
+    "hc_embed",
     "rope_heads",
     "rope_heads_index",
     "split_q_kv_norm",
@@ -216,7 +217,7 @@ const FILES: [File; 36] = [
     evoserve::kernel_file!("hc_mix_weights.py", "deepseek_v41.py"),
     evoserve::kernel_file!("hc_reduce.py", "deepseek_v41.py"),
     evoserve::kernel_file!("hc_post.py", "deepseek_v41.py"),
-    evoserve::kernel_file!("hc_expand.py", "deepseek_v41.py"),
+    evoserve::kernel_file!("hc_embed.py", "deepseek_v41.py"),
     evoserve::kernel_file!("rope_heads.py", "deepseek_v41.py"),
     evoserve::kernel_file!("rope_heads_index.py", "deepseek_v41.py"),
     evoserve::kernel_file!("split_q_kv_norm.py", "deepseek_v41.py"),

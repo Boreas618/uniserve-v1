@@ -696,15 +696,16 @@ impl Kernel<HcPostReduceNormQuant> for HcPostReduceNormQuantKernel {
 }
 
 operator! {
-    /// `out[t, i] = x[t]` for each of `out`'s streams.
-    HcExpand, HcExpandArgs = "hc_expand" { x: read, out: write }
+    /// `out[t, i] = table[ids[t]]` for each of `out`'s streams: the embedding rows written
+    /// straight into the hyper-connection streams, a zero row for an id outside the table.
+    HcEmbed, HcEmbedArgs = "hc_embed" { ids: read, table: read, out: write }
 }
 
-struct HcExpandKernel;
+struct HcEmbedKernel;
 
-impl Kernel<HcExpand> for HcExpandKernel {
-    fn launch(&self, a: HcExpandArgs<'_>) -> Result<()> {
-        let (tokens, dim) = (a.x.len(), a.x.width());
+impl Kernel<HcEmbed> for HcEmbedKernel {
+    fn launch(&self, a: HcEmbedArgs<'_>) -> Result<()> {
+        let (tokens, rows, dim) = (a.ids.len(), a.table.len(), a.table.width());
         let hc = a.out.shape().get(1).copied().unwrap_or(1);
         if tokens == 0 {
             return Ok(());
@@ -713,14 +714,21 @@ impl Kernel<HcExpand> for HcExpandKernel {
         if is_sm100()?
             && hc == 4
             && dim.is_multiple_of(8)
-            && a.x.dtype() == DType::Bf16
+            && a.ids.dtype() == DType::U32
+            && a.table.dtype() == DType::Bf16
             && a.out.dtype() == DType::Bf16
         {
             let module = compute::module(
                 HC_ROPE_QUANT_SM100,
-                &[("kernel", Value::Text("hc_expand_sm100"))],
+                &[("kernel", Value::Text("hc_embed_sm100"))],
             )?;
-            let mut args = vec![Arg::Read(a.x), Arg::Write(a.out), Arg::from(dim)];
+            let mut args = vec![
+                Arg::Read(a.ids),
+                Arg::Read(a.table),
+                Arg::Write(a.out),
+                Arg::from(dim),
+                Arg::from(rows),
+            ];
             return compute::launch(
                 &module,
                 Grid {
@@ -731,11 +739,13 @@ impl Kernel<HcExpand> for HcExpandKernel {
         }
 
         launch(
-            "hc_expand",
+            "hc_embed",
             vec![
-                Param::Read("x_ptr", a.x),
+                Param::Read("ids_ptr", a.ids),
+                Param::Read("table_ptr", a.table),
                 Param::Write("out_ptr", a.out),
                 Param::Int("dim", dim),
+                Param::Int("rows", rows),
             ],
             &[
                 ("HC", Value::from(hc)),
@@ -1320,7 +1330,7 @@ pub(super) fn register() {
     register::kernel::<LamportReduceArgmax>("", LamportReduceArgmaxKernel);
     register::kernel::<LamportAllGatherI32>("", LamportAllGatherI32Kernel);
     register::kernel::<HcPost>("", HcPostKernel);
-    register::kernel::<HcExpand>("", HcExpandKernel);
+    register::kernel::<HcEmbed>("", HcEmbedKernel);
 }
 
 /// The width split of the overlapped spread: the runs its mix splits the width into, and the

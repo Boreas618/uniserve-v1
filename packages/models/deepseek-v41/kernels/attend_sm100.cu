@@ -142,6 +142,13 @@ namespace {
   return v;
 }
 
+// L2 prefetch of a step-written KV row's line (issued only after `griddepcontrol.wait`). It moves no
+// data into registers and changes no value: a later coherent load of the line hits L2 instead of
+// waiting on HBM.
+[[maybe_unused]] __device__ __forceinline__ void prefetch_kv_l2(const void* p) {
+  asm volatile("prefetch.global.L2 [%0];" : : "l"(p));
+}
+
 [[maybe_unused]] __device__ __forceinline__ uint8_t dsv41_e8m0_pow2_ceil(float x) {
   uint32_t bits = __float_as_uint(x);
   uint32_t exp = (bits >> 23) & 0xFFu;
@@ -388,6 +395,15 @@ namespace {
 
 [[maybe_unused]] __device__ __forceinline__ int sw128_off(int r, int c16) {
   return r * 128 + ((c16 ^ (r & 7)) << 4);
+}
+
+// The converted 16-byte chunk `sub` (a lane-dependent rotation index, 0..3) of `o`, selected
+// without branches: the rotation only spreads a quarter-warp's `STS.128` over distinct banks.
+[[maybe_unused]] __device__ __forceinline__ uint4 pick_sub(const uint4 (&o)[4], int sub) {
+  const bool odd = (sub & 1) != 0;
+  const uint4 lo = odd ? o[1] : o[0];
+  const uint4 hi = odd ? o[3] : o[2];
+  return (sub & 2) ? hi : lo;
 }
 
 // Convert 8 BF16 query values (`uint4`) to 8 FP16 values (`uint4`), optionally applying bit-exact
@@ -1250,6 +1266,19 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
 
   // Dependency wait: read only weights/constants above; touch step-written buffers only below.
   asm volatile("griddepcontrol.wait;" : : : "memory");
+
+  // Issue this CTA's Q loads (16 heads x 512 BF16, 4 x 16 B per thread) right after the wait,
+  // so their latency overlaps the placement lookup and key resolution below; they depend only on
+  // the token and head group. They are converted (and RoPE'd) once the part is known to have work.
+  const __nv_bfloat16* q_base = q_ptr + (token * DSV41_HEADS + head_grp * 16) * DSV41_DIM;
+  const int q_c8 = tid & 63;
+  uint4 q_raw[4];
+#pragma unroll
+  for (int it = 0; it < 4; ++it) {
+    const int r = (it << 2) + (tid >> 6);
+    q_raw[it] = ld_g_u4(reinterpret_cast<const uint4*>(q_base + r * 512 + q_c8 * 8));
+  }
+
   if (warp == 0) {
     uint32_t a = smem_u32(s_tmem);
     asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0], 128;" : : "r"(a));
@@ -1323,23 +1352,30 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
   const int32_t* __restrict__ listed = list_ptr + token * DSV41_TOPK;
   const int32_t* __restrict__ req_table = tables_ptr + static_cast<int64_t>(req) * pitch;
 
-  // Overlap Block 0 key resolution (warps 0..1) with 256-thread Q load (+ optional forward Q-RoPE).
+  // Overlap Block 0 key resolution (warps 0..1) and, when the part has a second block, its key
+  // resolution (warps 2..3, into the next buffer) with the 256-thread Q load (+ optional forward
+  // Q-RoPE). Block 1's rows are then known before block 0's KV loads are issued, so phase 1 can
+  // start their L2 prefetch and block 1's own loads no longer wait on two dependent table reads
+  // plus HBM behind block 0's compute.
+  const bool early_next = has_work && (b_start + 1 < b_end);
   if (has_work) {
     resolve_block_keys(
         b_start, win_blocks, win_len, win_start, n_entries, writes, listed, req_table, s_valid[0],
         s_held[0], tid);
-    const __nv_bfloat16* q_base = q_ptr + (token * DSV41_HEADS + head_grp * 16) * DSV41_DIM;
-    const int c8 = tid & 63;
-    const int tile = c8 >> 3;
-    const int c16 = c8 & 7;
+    if (early_next && (warp == 2 || warp == 3)) {
+      resolve_block_keys(
+          b_start + 1, win_blocks, win_len, win_start, n_entries, writes, listed, req_table,
+          s_valid[1], s_held[1], tid - 64);
+    }
+    const int tile = q_c8 >> 3;
+    const int c16 = q_c8 & 7;
 #pragma unroll
     for (int it = 0; it < 4; ++it) {
       int r = (it << 2) + (tid >> 6);
-      uint4 b8 = ld_g_u4(reinterpret_cast<const uint4*>(q_base + r * 512 + c8 * 8));
 #if DSV41_ROPE_Q
-      uint4 h4 = q_bf16x8_to_fp16x8(b8, c8, s_cos, s_sin);
+      uint4 h4 = q_bf16x8_to_fp16x8(q_raw[it], q_c8, s_cos, s_sin);
 #else
-      uint4 h4 = q_bf16x8_to_fp16x8(b8, c8, nullptr, nullptr);
+      uint4 h4 = q_bf16x8_to_fp16x8(q_raw[it], q_c8, nullptr, nullptr);
 #endif
       *reinterpret_cast<uint4*>(s_q + tile * 2048 + sw128_off(r, c16)) = h4;
     }
@@ -1373,6 +1409,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
     const bool has_pref_next = has_next && (block + 1 >= win_blocks);
 
     // Phase 1: All 8 warps load/dequant KV into `s_k` with zero-bank-conflict rotated `STS.128`.
+    // On the part's first block, first start the L2 prefetch of the second block's rows (keys
+    // resolved in the prologue), so their HBM latency overlaps this block's loads and compute.
+    if (block == b_start && early_next) {
+      const bool next_win = (block + 1 < win_blocks);
+#pragma unroll
+      for (int ri = 0; ri < 4; ++ri) {
+        int row = ri * 16 + hw;
+        if (s_valid[1][row]) {
+          if (next_win) {
+            const uint8_t* nbase = reinterpret_cast<const uint8_t*>(
+                win_plane_ptr + plane_row(s_held[1][row], DSV41_PAGE, page_stride, width) + window_off);
+            prefetch_kv_l2(nbase + hl * 32);
+            if (hl == 0) prefetch_kv_l2(nbase + 512);
+          } else if constexpr (DSV41_TOPK > 0) {
+            const uint8_t* nbase = reinterpret_cast<const uint8_t*>(
+                src_plane_ptr + plane_row(s_held[1][row], DSV41_PAGE, page_stride, width) + entry_off);
+            prefetch_kv_l2(nbase + hl * 16);
+            if (hl == 0) prefetch_kv_l2(nbase + 256);
+          }
+        }
+      }
+    }
     if (is_win) {
 #pragma unroll 1
       for (int grp = 0; grp < 2; ++grp) {
@@ -1404,23 +1462,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
             }
           } else {
             __half2 sh = __half2half2(e8m0_to_h(eb[j]));
+            // Convert the four 16-byte chunks in their own order (static register operands),
+            // then store them in the lane's rotated order.
+            const uint32_t w[8] = {p0[j].x, p0[j].y, p0[j].z, p0[j].w,
+                                   p1[j].x, p1[j].y, p1[j].z, p1[j].w};
+            uint4 o[4];
+#pragma unroll
+            for (int sub = 0; sub < 4; ++sub) {
+              const uint32_t w0 = w[2 * sub];
+              const uint32_t w1 = w[2 * sub + 1];
+              o[sub] = make_uint4(
+                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 & 0xFFFFu)), sh)),
+                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 >> 16)), sh)),
+                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 & 0xFFFFu)), sh)),
+                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 >> 16)), sh)));
+            }
 #pragma unroll
             for (int s = 0; s < 4; ++s) {
-              int sub = (s + k_rot) & 3;
-              uint32_t w0 = (sub == 0) ? p0[j].x
-                                       : ((sub == 1) ? p0[j].z : ((sub == 2) ? p1[j].x : p1[j].z));
-              uint32_t w1 = (sub == 0) ? p0[j].y
-                                       : ((sub == 1) ? p0[j].w : ((sub == 2) ? p1[j].y : p1[j].w));
-              uint32_t o0 =
-                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 & 0xFFFFu)), sh));
-              uint32_t o1 =
-                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 >> 16)), sh));
-              uint32_t o2 =
-                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 & 0xFFFFu)), sh));
-              uint32_t o3 =
-                  half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 >> 16)), sh));
+              const int sub = (s + k_rot) & 3;
               *reinterpret_cast<uint4*>(dst_tile + sw128_off(row, k_c16_base + sub)) =
-                  make_uint4(o0, o1, o2, o3);
+                  pick_sub(o, sub);
             }
           }
         }
@@ -1452,24 +1513,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
           __half2 s01 = dequant_e4m3x2_h2(pref_sc[ri]);
           __half2 sh0 = __low2half2(s01);
           __half2 sh1 = __high2half2(s01);
+          // Convert the four chunks in their own order, then store them in the rotated order.
+          const uint32_t w[4] = {pref_pk[ri].x, pref_pk[ri].y, pref_pk[ri].z, pref_pk[ri].w};
+          uint4 o[4];
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const uint32_t ww = w[sub];
+            const __half2 sh = (sub < 2) ? sh0 : sh1;
+            o[sub] = make_uint4(
+                half2_to_u32(__hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>(ww & 255u)), sh)),
+                half2_to_u32(
+                    __hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>((ww >> 8) & 255u)), sh)),
+                half2_to_u32(
+                    __hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>((ww >> 16) & 255u)), sh)),
+                half2_to_u32(__hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>(ww >> 24)), sh)));
+          }
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
-            int sub = (s + k_rot) & 3;
-            uint32_t ww = (sub == 0)
-                              ? pref_pk[ri].x
-                              : ((sub == 1) ? pref_pk[ri].y
-                                            : ((sub == 2) ? pref_pk[ri].z : pref_pk[ri].w));
-            __half2 sh = (sub < 2) ? sh0 : sh1;
-            uint32_t o0 =
-                half2_to_u32(__hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>(ww & 255u)), sh));
-            uint32_t o1 = half2_to_u32(
-                __hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>((ww >> 8) & 255u)), sh));
-            uint32_t o2 = half2_to_u32(
-                __hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>((ww >> 16) & 255u)), sh));
-            uint32_t o3 =
-                half2_to_u32(__hmul2(dequant_e2m1x2_h2(static_cast<uint8_t>(ww >> 24)), sh));
+            const int sub = (s + k_rot) & 3;
             *reinterpret_cast<uint4*>(dst_tile + sw128_off(row, k_c16_base + sub)) =
-                make_uint4(o0, o1, o2, o3);
+                pick_sub(o, sub);
           }
         }
       }
@@ -1646,9 +1709,12 @@ extern "C" __global__ void __launch_bounds__(256, 2) dsv41_attend_h16_8w_cuda(
       // Warps 5..7: resolve next block keys (warps 5..6) then immediately prefetch next NVFP4
       // rows while warps 0..3 execute QK drain + softmax + conditional O_acc rescale!
       if (has_next && (warp == 5 || warp == 6)) {
-        resolve_block_keys(
-            block + 1, win_blocks, win_len, win_start, n_entries, writes, listed, req_table,
-            s_valid[next_buf], s_held[next_buf], tid - 160);
+        // The part's second block was resolved in the prologue.
+        if (block != b_start) {
+          resolve_block_keys(
+              block + 1, win_blocks, win_len, win_start, n_entries, writes, listed, req_table,
+              s_valid[next_buf], s_held[next_buf], tid - 160);
+        }
         __syncwarp();
         if (lane == 0) mbar_arrive(keys_ready);
       }
@@ -5882,23 +5948,26 @@ extern "C" __global__ void __launch_bounds__(256, 2) dspark_attend_inv_quant_sm1
           }
         } else {
           __half2 sh = __half2half2(e8m0_to_h(eb[j]));
+          // Convert the four 16-byte chunks in their own order (static register operands), then
+          // store them in the lane's rotated order.
+          const uint32_t w[8] = {p0[j].x, p0[j].y, p0[j].z, p0[j].w,
+                                 p1[j].x, p1[j].y, p1[j].z, p1[j].w};
+          uint4 o[4];
+#pragma unroll
+          for (int sub = 0; sub < 4; ++sub) {
+            const uint32_t w0 = w[2 * sub];
+            const uint32_t w1 = w[2 * sub + 1];
+            o[sub] = make_uint4(
+                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 & 0xFFFFu)), sh)),
+                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 >> 16)), sh)),
+                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 & 0xFFFFu)), sh)),
+                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 >> 16)), sh)));
+          }
 #pragma unroll
           for (int s = 0; s < 4; ++s) {
-            int sub = (s + k_rot) & 3;
-            uint32_t w0 = (sub == 0) ? p0[j].x
-                                     : ((sub == 1) ? p0[j].z : ((sub == 2) ? p1[j].x : p1[j].z));
-            uint32_t w1 = (sub == 0) ? p0[j].y
-                                     : ((sub == 1) ? p0[j].w : ((sub == 2) ? p1[j].y : p1[j].w));
-            uint32_t o0 =
-                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 & 0xFFFFu)), sh));
-            uint32_t o1 =
-                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w0 >> 16)), sh));
-            uint32_t o2 =
-                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 & 0xFFFFu)), sh));
-            uint32_t o3 =
-                half2_to_u32(__hmul2(dequant_e4m3x2_h2(static_cast<uint16_t>(w1 >> 16)), sh));
+            const int sub = (s + k_rot) & 3;
             *reinterpret_cast<uint4*>(dst_tile + sw128_off(row, k_c16_base + sub)) =
-                make_uint4(o0, o1, o2, o3);
+                pick_sub(o, sub);
           }
         }
       }

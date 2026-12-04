@@ -2,6 +2,7 @@
 
 mod blkmax;
 mod candidates;
+mod reindex;
 mod sources;
 
 use evoserve::compute::{self, Arg, Grid, Value};
@@ -11,6 +12,7 @@ use evoserve::{Result, register};
 
 pub use blkmax::*;
 pub use candidates::*;
+pub use reindex::*;
 use sources::{INDEX_SCORE_SM100, RADIX_TOPK_CUDA};
 
 use super::kv::{Place, SourceRows, page_stride};
