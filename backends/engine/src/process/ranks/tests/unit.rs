@@ -132,3 +132,105 @@ mod selection_roots_unit {
         }
     }
 }
+
+mod widest_unit {
+    use std::num::{NonZeroU32, NonZeroUsize};
+
+    use proto::config::{CudaGraphConfig, EngineConfig};
+
+    use crate::process::ranks::model::{graph_buckets, widest_buckets};
+    use crate::runner::buckets::Buckets;
+
+    /// The deployment of `testkit::serving::launch` (four request slots, a longest sequence of
+    /// 64, decodes of one and two rows, prefills of 16 and 32 tokens) with a step budget of
+    /// `budget` tokens.
+    fn config(budget: Option<usize>) -> EngineConfig {
+        let mut config = testkit::serving::launch().engine_config;
+        config.max_num_batched_tokens = budget.and_then(NonZeroUsize::new);
+        config
+    }
+
+    fn ladder(sizes: &[u32]) -> Option<Vec<NonZeroU32>> {
+        Some(
+            sizes
+                .iter()
+                .filter_map(|size| NonZeroU32::new(*size))
+                .collect(),
+        )
+    }
+
+    /// The buckets `config`'s runner plans under decodes of `decode` rows and prefills of
+    /// `prefill` tokens, each verification carrying `drafts` drafts.
+    fn planned(config: &EngineConfig, decode: &[u32], prefill: &[u32], drafts: u32) -> Buckets {
+        let options = config.graph_options();
+        let cuda_graph = CudaGraphConfig {
+            decode_batch_sizes: ladder(decode),
+            prefill_token_sizes: ladder(prefill),
+        };
+        graph_buckets(
+            config,
+            &cuda_graph,
+            drafts,
+            &options.builtins,
+            options.package.as_ref(),
+        )
+        .unwrap()
+    }
+
+    /// The runner's region is sized at the start for the widest step the deployment's options
+    /// allow, so every bucket a kernel generation within those options captures (other decode
+    /// and prefill ladders, at the epoch's speculative width) is no wider, in rows or tokens,
+    /// than a widest bucket of its function: its forward's peak fits the region the start
+    /// profiled, and the generation rehearses and captures in it rather than asking for room.
+    #[test]
+    fn every_bucket_a_generation_within_the_options_captures_fits_the_widest() {
+        let drafts = 2;
+        for budget in [None, Some(48)] {
+            let config = config(budget);
+            let serving = planned(&config, &[1, 2], &[16, 32], drafts);
+            let options = config.graph_options();
+            let widest = widest_buckets(
+                &config,
+                &serving,
+                drafts,
+                &options.builtins,
+                options.package.as_ref(),
+                None,
+            )
+            .unwrap();
+
+            // An unstated budget is the widest prefill tier the serving buckets capture.
+            let tokens = budget.map_or(32, |budget| u32::try_from(budget).unwrap());
+            let rows = u32::try_from(config.max_running_requests.get()).unwrap();
+            assert!(
+                widest
+                    .iter()
+                    .any(|bucket| bucket.is_prefill() && bucket.tokens == tokens),
+                "no widest prefill of the {tokens}-token budget: {widest:?}"
+            );
+            assert!(
+                widest
+                    .iter()
+                    .any(|bucket| !bucket.is_prefill() && bucket.rows == rows),
+                "no widest step of the {rows} running requests: {widest:?}"
+            );
+
+            let generations: [(&[u32], &[u32]); 3] = [
+                (&[1, 2, 3, 4], &[8, 16, 32]),
+                (&[4], &[tokens]),
+                (&[1], &[16]),
+            ];
+            for (decode, prefill) in generations {
+                for bucket in planned(&config, decode, prefill, drafts).iter() {
+                    assert!(
+                        widest.iter().any(|wide| wide.function == bucket.function
+                            && wide.rows >= bucket.rows
+                            && wide.tokens >= bucket.tokens),
+                        "under budget {budget:?}, the bucket {bucket:?} of decodes {decode:?} \
+                         and prefills {prefill:?} is wider than every widest bucket {widest:?}"
+                    );
+                }
+            }
+        }
+    }
+}
