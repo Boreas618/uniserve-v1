@@ -30,7 +30,7 @@
 //!
 //! The knobs: completions delayed by a number of turns, reordered, withheld until released; the
 //! pool stopped, so that it takes nothing, writes nothing and a submission queue fills; tasks
-//! that fail; requests refused for a cause the case names. The
+//! that fail; requests refused for a cause the case names; clones answered short of room. The
 //! records: every request taken and every completion written, in order.
 
 use std::collections::{HashMap, VecDeque};
@@ -49,6 +49,9 @@ type Withhold = Box<dyn Fn(&Request, &Completion) -> bool>;
 
 /// Which requests to refuse, and the cause each is refused for.
 type Refuse = Box<dyn Fn(&Request) -> Option<Cause>>;
+
+/// Which clones to answer `Shortage`.
+type Short = Box<dyn Fn(&Request) -> bool>;
 
 /// A question the pool asked a queue pair's allocator, held until its answer.
 enum Question {
@@ -89,6 +92,7 @@ pub struct InProcessPool {
     reorder: bool,
     withhold: Option<Withhold>,
     refuse: Option<Refuse>,
+    short: Option<Short>,
     stopped: bool,
     fail_tasks: bool,
     /// The keys the remote store holds, with the tokens of each.
@@ -121,6 +125,7 @@ impl InProcessPool {
             reorder: false,
             withhold: None,
             refuse: None,
+            short: None,
             stopped: false,
             fail_tasks: false,
             remote: HashMap::new(),
@@ -317,6 +322,13 @@ impl InProcessPool {
         if let Some(cause) = self.refuse.as_ref().and_then(|refuse| refuse(&request)) {
             return self.produced(queue, id, Completion::Refused { cause });
         }
+        // A clone short of room changes nothing either: the pool gives its page set up.
+        if let Request::Clone { owner, .. } = &request
+            && self.short.as_ref().is_some_and(|short| short(&request))
+        {
+            let owner = Some(*owner);
+            return self.produced(queue, id, Completion::Shortage { owner });
+        }
         self.pool.take(queue, id, request);
     }
 
@@ -498,6 +510,13 @@ impl InProcessPool {
     /// A `cause` that names none refuses nothing more.
     pub fn refuse(&mut self, cause: impl Fn(&Request) -> Option<Cause> + 'static) {
         self.refuse = Some(Box::new(cause));
+    }
+
+    /// Answers, from now on, every `Clone` that `short` names `Shortage` of its owner and changes
+    /// nothing, as the pool does a clone whose page finds no room in its arena even after its
+    /// allocator migrated (another session sharing the arena holds it).
+    pub fn short(&mut self, short: impl Fn(&Request) -> bool + 'static) {
+        self.short = Some(Box::new(short));
     }
 
     /// Stops the pool: a turn takes no request, reads no `completed` word and writes nothing, so

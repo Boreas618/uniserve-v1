@@ -353,8 +353,16 @@ impl Scheduler {
     /// the machine forgets the tail (keeping its host copy when the tier holds one), and the
     /// request is resumed from the blocks its group still caches, computing the tail's positions
     /// again on this engine. A refused tail took no page of the owner's, so its positions are
-    /// not released. Only a request the machine cannot preempt, or a tail it does not know,
-    /// ends as migratable, to compute its prefix where the daemon submits it again.
+    /// not released. A clone the pool answers `Shortage` (no room for the copy's page) took no
+    /// page either, and the tail stays cached: the request is preempted the same way and its
+    /// resumption, once its group has room for its record, maps and clones the tail again. Only
+    /// a request the machine cannot preempt, or a tail it does not know, ends as migratable, to
+    /// compute its prefix where the daemon submits it again.
+    ///
+    /// The clone is a run of the request's admission map until it is answered whole: a miss of
+    /// another run of the map gives back what the request holds only once the copy ended
+    /// ([`Scheduler::map_settled`]), so no release of the tail's position overtakes the copy
+    /// that fills it.
     pub(in crate::scheduler) fn copied(
         &mut self,
         number: runtime::RequestId,
@@ -362,7 +370,7 @@ impl Scheduler {
         completion: &Completion,
     ) {
         self.store_copied(number, request, completion);
-        let (tail, refused, failed) = match (request, completion) {
+        let (tail, refused, short, failed) = match (request, completion) {
             (
                 Some(runtime::Request::Clone {
                     owner,
@@ -387,9 +395,26 @@ impl Scheduler {
             ) => (
                 (*owner, *class, *at, *key),
                 true,
+                false,
                 Some(format!(
                     "the buffer pool refused the request's tail: {cause:?}"
                 )),
+            ),
+            // The pool found no room for the copy's page and gave its page set up: like a
+            // refusal, it took no page at the tail's position.
+            (
+                Some(runtime::Request::Clone {
+                    owner,
+                    class,
+                    at,
+                    key,
+                }),
+                Completion::Shortage { .. },
+            ) => (
+                (*owner, *class, *at, *key),
+                true,
+                true,
+                Some("the buffer pool had no room for the copy of the request's tail".to_owned()),
             ),
             (Some(runtime::Request::Finish { copy, .. }), completion) => {
                 let Some(tail) = self.cloning.remove(&copy.0) else {
@@ -397,23 +422,23 @@ impl Scheduler {
                 };
                 let failed = (*completion != Completion::Cloned)
                     .then(|| format!("the copy of the request's tail ended {completion:?}"));
-                (tail, false, failed)
+                (tail, false, false, failed)
             }
             _ => return,
         };
         let (owner, class, at, key) = tail;
+        self.mapping_pins.remove(&(owner, class, at));
         let Some(id) = self.request_of(owner) else {
             return;
         };
-        let held = self.cache.get_mut(&id).is_some_and(|entry| {
+        if let Some(entry) = self.cache.get_mut(&id) {
             entry.pins = entry.pins.saturating_sub(1);
             entry.unanswered = entry.unanswered.saturating_sub(1);
-            entry.pins > 0
-        });
+        }
         let Some(message) = failed else {
-            if !held {
-                self.release_held(id);
-            }
+            // The owner's pages hold the tail: the map settles with its other runs, a miss
+            // among them giving back what it holds, the tail's page with it.
+            self.map_settled(owner);
             return;
         };
 
@@ -428,10 +453,13 @@ impl Scheduler {
                     "a request's tail is a miss: it computes the tail again"
                 );
                 // A refused clone took no page at the tail's position; a copy given up holds
-                // the page it was filling, which the preemption releases.
+                // the page it was filling, which the preemption releases. A clone short of room
+                // leaves the tail cached, so the machine keeps it and the resumption maps it
+                // again; any other failure forgets it.
                 let unpinned = if refused { at.saturating_add(1) } else { at };
+                let vanished = if short { Vec::new() } else { vec![block] };
                 if let Some(entry) = self.cache.get_mut(&id) {
-                    entry.missing.push((class, at, unpinned, vec![block]));
+                    entry.missing.push((class, at, unpinned, vanished));
                 }
                 self.map_settled(owner);
             }

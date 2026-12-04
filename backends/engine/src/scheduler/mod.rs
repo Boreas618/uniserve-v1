@@ -419,9 +419,11 @@ pub struct Scheduler {
     /// The keys of granted reclaims whose block a host-tier store still copies: the pool keeps
     /// a block a copy reads, so each is evicted once its store ended ([`Scheduler::stored`]).
     behind_stores: Vec<storage::Key>,
-    /// The admission maps' pins the pool has not answered, by owner, class and first
-    /// position: the request forms no step until they are answered, so that a pin the pool
-    /// answers short finds it idle ([`Scheduler::map_settled`]).
+    /// The admission maps' pins and clones the pool has not answered whole, by owner, class and
+    /// first position: a pin until its answer, a clone until its copy's `Finish` is answered or
+    /// the clone fails. The request forms no step until they are answered, and a map that is a
+    /// miss gives back what it holds only then, so that a pin the pool answers short finds it
+    /// idle and no release overtakes a clone's copy ([`Scheduler::map_settled`]).
     mapping_pins: HashSet<(OwnerId, u8, u32)>,
     /// The positions, by owner, of `(class, first, end)` that an admission map's pin named and
     /// the pool did not pin: a release of the owner leaves them out.

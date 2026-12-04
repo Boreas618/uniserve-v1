@@ -426,6 +426,8 @@ impl Scheduler {
                     entry.pins += 1;
                     entry.unanswered += 1;
                 }
+                // The map settles once the clone is answered whole ([`Scheduler::copied`]).
+                self.mapping_pins.insert((owner, class, at));
             }
             return;
         }
@@ -501,9 +503,10 @@ impl Scheduler {
         true
     }
 
-    /// Every run of `owner`'s admission map answered, the request goes on. With every block
-    /// mapped, it forms its steps once nothing else holds it. With runs short of blocks another
-    /// session evicted ([`Scheduler::map_short`]), the map is a miss: the request, which formed
+    /// Every run of `owner`'s admission map answered (its pins, and its clones' copies), the
+    /// request goes on. With every block mapped, it forms its steps once nothing else holds it.
+    /// With runs short of blocks another session evicted ([`Scheduler::map_short`]), or a tail
+    /// whose clone failed ([`Scheduler::copied`]), the map is a miss: the request, which formed
     /// no step meanwhile, is preempted, giving back what it holds (the pinned blocks, not the
     /// positions the pool never pinned); the machine forgets each vanished block, keeping its
     /// host copy when the tier holds one (`Demote`; `Reclaim` otherwise), without an eviction;
