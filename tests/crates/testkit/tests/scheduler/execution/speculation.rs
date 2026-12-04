@@ -16,6 +16,7 @@ use engine::batch::{Batch, Numerics};
 use engine::scheduler::Message;
 use proto::request::{Event, RequestId};
 use storage::key::Digest;
+use storage::runtime::{Completion, Request};
 use testkit::executor::output_of;
 use testkit::text::scored;
 
@@ -361,6 +362,67 @@ fn a_release_behind_an_unanswered_growth_reaches_the_pool_after_it() {
             assert_eq!(harness.tokens(id), model(key, 12, 48), "right {right}");
         }
     }
+}
+
+/// Verifications picked while the ones before them are on the device, on a cache too small for
+/// every request at once, whose drafts the model rejects: a landing takes the verification behind
+/// it back to the committed positions and gives up the blocks past what it then reserves, among
+/// them blocks only that verification's `Grow` places, while the `Grow` waits for the pool's
+/// answer. The pool answers some of those `Grow`s `Shortage`, giving up every block they placed:
+/// a `Release` names such a block only once the answer states it placed, so the pool refuses no
+/// `Release`, every request reaches its length with the model's tokens, and the pool holds
+/// nothing once they ended.
+#[test]
+fn a_landing_gives_up_the_blocks_of_an_unanswered_growth_only_once_they_are_placed() {
+    let mut harness = Deployment::tokens()
+        .speculative(3)
+        .verifying()
+        .kv_units(24)
+        .build();
+    drafter(&harness, 0);
+    harness.fake.hold();
+    let ids: Vec<RequestId> = (1..=4)
+        .map(|id| harness.submit(token(id, 12, 24)))
+        .collect();
+    for _ in 0..1200 {
+        harness.step_slow();
+        if ids.iter().all(|id| harness.terminal(*id).is_some()) && harness.held() == 0 {
+            break;
+        }
+    }
+
+    let shortages = harness
+        .responses()
+        .into_iter()
+        .filter(|response| {
+            matches!(
+                response,
+                (Request::Grow { .. }, Completion::Shortage { .. })
+            )
+        })
+        .count();
+    assert!(shortages > 0, "{}", harness.summary());
+    let refused: Vec<_> = harness
+        .responses()
+        .into_iter()
+        .filter(|(request, completion)| {
+            matches!(request, Request::Release { .. })
+                && matches!(completion, Completion::Refused { .. })
+        })
+        .collect();
+    assert!(refused.is_empty(), "{refused:#?}");
+    for id in ids {
+        assert!(
+            matches!(harness.terminal(id), Some(Event::Finished { .. })),
+            "request {}: {}",
+            id.0,
+            harness.summary()
+        );
+        let key = stream(&harness, id);
+        assert_eq!(harness.tokens(id), model(key, 12, 24), "request {}", id.0);
+    }
+    assert_eq!(harness.held(), 0);
+    assert!(harness.failure().is_none());
 }
 
 /// Serves token requests `1..=count`, request `id` of `5 + id` prompt tokens and 30 generated
