@@ -100,7 +100,6 @@ def compile(request):
             "scale": "fp32",
             "per_token": "i32",
             "conv_per_token": "i32",
-            "recurrent_tokens": "i32",
             "tokens": "i32",
             "z_ptr": ptr_ty,
             "norm_weight_ptr": ptr_ty,
@@ -130,7 +129,6 @@ def compile(request):
             "gate_stride": "i32",
             "scale": "fp32",
             "per_token": "i32",
-            "recurrent_tokens": "i32",
             "tokens": "i32",
         }
         if fused_norm:

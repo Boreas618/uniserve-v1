@@ -7,9 +7,9 @@
 // - `causal_conv1d_short`: 1 thread per channel, register ring buffer of `H = (WIDTH - 1) * DILATION`
 //   history elements, zero shared memory, zero barriers, coalesced loads/stores across channels.
 //   Supports arbitrary WIDTH, DILATION, ACTIVATION (SiLU), checkpoints, and per-token states.
-// - `causal_conv1d_prefill_out` + `causal_conv1d_prefill_state`: token-tiled parallel prefill for
-//   long sequences (`per_token == 0 && tokens > rows * 64`), saturating all SMs across both channels
-//   and token tiles.
+// - `causal_conv1d_prefill`: token-tiled parallel prefill for long sequences
+//   (`per_token == 0 && tokens > rows * 64`), saturating all SMs across both channels and token
+//   tiles; the tile holding a request's first token also writes its window and checkpoint.
 //
 // `state_ptr` is the field's view of the whole device arena; a request's window is the page at
 // byte offset `pages_ptr[row]` (`checkpoint_pages_ptr[row]` for its checkpoint, and
@@ -348,9 +348,15 @@ extern "C" __global__ void __launch_bounds__(128) causal_conv1d_short(
   }
 }
 
-// Long-prefill token-parallel output pass (read-only on `state_ptr`).
-// Grid: (ceil(channels / 128), ceil(tokens / 64), 1), Block: (128, 1, 1).
-extern "C" __global__ void causal_conv1d_prefill_out(
+// Long-prefill token-parallel pass. Grid: (ceil(channels / 128), ceil(tokens / 64), 1),
+// Block: (128, 1, 1).
+//
+// A request's old window is read only by the CTA whose tile holds the request's first token, its
+// owner: the owner computes the request's first `kHistory` outputs even past its own tile, and
+// every later tile starts at or after them, so its history comes from `x` alone. The owner
+// thread of a channel then writes the request's final window and checkpoint window, having read
+// every old entry it needs before the first write.
+extern "C" __global__ void causal_conv1d_prefill(
     const elem_t* __restrict__ x_ptr,
     const elem_t* __restrict__ weight_ptr,
     elem_t* __restrict__ out_ptr,
@@ -358,7 +364,9 @@ extern "C" __global__ void causal_conv1d_prefill_out(
     const int32_t* __restrict__ queries_ptr,
     const int32_t* __restrict__ seq_lens_ptr,
     const int64_t* __restrict__ pages_ptr,
-    const elem_t* __restrict__ state_ptr,
+    const int32_t* __restrict__ checkpoints_ptr,
+    const int64_t* __restrict__ checkpoint_pages_ptr,
+    elem_t* __restrict__ state_ptr,
     int32_t channels_i32,
     int32_t x_row_stride_i32,
     int32_t rows_i32,
@@ -409,6 +417,13 @@ extern "C" __global__ void causal_conv1d_prefill_out(
   }
 #endif
 
+  // The input of a row's token `first + rel`, or its old window's entry for `rel < 0`.
+  const auto input = [&](int32_t first, int32_t start, int64_t held_at, int32_t rel) -> elem_t {
+    if (rel >= 0) return x_ptr[static_cast<int64_t>(first + rel) * x_row_stride + ch];
+    if (start > 0) return state_ptr[held_at + static_cast<int64_t>(rel + kHistory) * channels + ch];
+    return from_f32(0.0f);
+  };
+
   int32_t t = t_start;
   while (t < t_end && row < rows_i32) {
     const int32_t first = offsets_ptr[row];
@@ -418,12 +433,13 @@ extern "C" __global__ void causal_conv1d_prefill_out(
       continue;
     }
     const int32_t count = queries_ptr[row];
-    const int32_t seg_end = (next_first < t_end) ? next_first : t_end;
+    const int32_t span_end = (next_first < t_end) ? next_first : t_end;
     const int64_t page = pages_ptr[row];
-    if (page < 0 || t >= first + count) {
+    const int32_t active_end = first + count;
+    if (page < 0 || t >= active_end) {
       // A padding request, or tokens of a span past its request's queries: finite zeros.
       const elem_t zero = from_f32(0.0f);
-      for (; t < seg_end; ++t) {
+      for (; t < span_end; ++t) {
         out_ptr[static_cast<int64_t>(t) * channels + ch] = zero;
       }
       continue;
@@ -432,25 +448,25 @@ extern "C" __global__ void causal_conv1d_prefill_out(
     const int32_t end = seq_lens_ptr[row];
     const int32_t start = end - count;
     const int64_t held_at = page_elements(page);
+    const bool owner = t == first;
+    // The owner computes the first `kHistory` outputs wherever they fall; a later tile skips them.
+    const int32_t lead_end = (first + kHistory < active_end) ? first + kHistory : active_end;
+    int32_t stop = (span_end < active_end) ? span_end : active_end;
+    if (owner) {
+      stop = (stop > lead_end) ? stop : lead_end;
+    } else if (t < lead_end) {
+      t = lead_end;
+    }
 
     // Seed rolling history ending right before token `t`.
     float hist[kHistory];
-    const int32_t rel0 = t - first;
 #pragma unroll
     for (int j = 0; j < kHistory; ++j) {
-      const int32_t src_rel = rel0 - kHistory + j;
-      if (src_rel >= 0) {
-        hist[j] = to_f32(x_ptr[static_cast<int64_t>(first + src_rel) * x_row_stride + ch]);
-      } else if (start > 0) {
-        const int32_t entry = src_rel + kHistory;
-        hist[j] = to_f32(state_ptr[held_at + static_cast<int64_t>(entry) * channels + ch]);
-      } else {
-        hist[j] = 0.0f;
-      }
+      hist[j] = to_f32(input(first, start, held_at, t - first - kHistory + j));
     }
     int head = 0;
 
-    for (; t < seg_end; ++t) {
+    for (; t < stop; ++t) {
       const float x_cur = to_f32(x_ptr[static_cast<int64_t>(t) * x_row_stride + ch]);
       // Taps sum from the oldest input to the current one, as every program of this operator
       // does.
@@ -467,79 +483,35 @@ extern "C" __global__ void causal_conv1d_prefill_out(
       head += 1;
       if (head == kHistory) head = 0;
     }
-  }
-}
+    // The owner may have run past its tile; the next row starts no earlier than its own span.
+    if (t > span_end) t = span_end;
 
-// Long-prefill state + checkpoint update pass (runs after `causal_conv1d_prefill_out`).
-// Grid: (ceil(channels / 256), rows, 1), Block: (256, 1, 1).
-extern "C" __global__ void causal_conv1d_prefill_state(
-    const elem_t* __restrict__ x_ptr,
-    const int32_t* __restrict__ offsets_ptr,
-    const int32_t* __restrict__ queries_ptr,
-    const int32_t* __restrict__ seq_lens_ptr,
-    const int64_t* __restrict__ pages_ptr,
-    const int32_t* __restrict__ checkpoints_ptr,
-    const int64_t* __restrict__ checkpoint_pages_ptr,
-    elem_t* __restrict__ state_ptr,
-    int32_t channels_i32,
-    int32_t x_row_stride_i32) {
-  const int64_t ch = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
-  const int64_t channels = static_cast<int64_t>(channels_i32);
-  if (ch >= channels) return;
-
-  const int row = static_cast<int>(blockIdx.y);
-  const int64_t page = pages_ptr[row];
-  if (page < 0) return;
-
-  const int32_t first = offsets_ptr[row];
-  const int32_t count = queries_ptr[row];
-  const int32_t end = seq_lens_ptr[row];
-  const int32_t start = end - count;
-  const int32_t checkpoint = checkpoints_ptr[row];
-  const int64_t x_row_stride = static_cast<int64_t>(x_row_stride_i32);
-  const int64_t held_at = page_elements(page);
-
-  // Read both final and checkpoint histories BEFORE writing to `state_ptr + held_at`.
-  elem_t final_hist[kHistory];
+    if (owner) {
+      // The windows after the last token and after the checkpoint, both read before either
+      // write overwrites the old window they may draw on.
+      elem_t final_hist[kHistory];
 #pragma unroll
-  for (int j = 0; j < kHistory; ++j) {
-    const int32_t pos = end - kHistory + j;
-    if (pos >= start) {
-      final_hist[j] = x_ptr[static_cast<int64_t>(first + pos - start) * x_row_stride + ch];
-    } else if (start > 0) {
-      const int32_t entry = pos - start + kHistory;
-      final_hist[j] = state_ptr[held_at + static_cast<int64_t>(entry) * channels + ch];
-    } else {
-      final_hist[j] = from_f32(0.0f);
-    }
-  }
-
-  const bool keeps = (checkpoint > start) && (checkpoint <= end);
-  elem_t kept_hist[kHistory];
-  if (keeps) {
+      for (int j = 0; j < kHistory; ++j) {
+        final_hist[j] = input(first, start, held_at, count - kHistory + j);
+      }
+      const int32_t checkpoint = checkpoints_ptr[row];
+      const bool keeps = (checkpoint > start) && (checkpoint <= end);
+      if (keeps) {
+        elem_t kept_hist[kHistory];
 #pragma unroll
-    for (int j = 0; j < kHistory; ++j) {
-      const int32_t pos = checkpoint - kHistory + j;
-      if (pos >= start) {
-        kept_hist[j] = x_ptr[static_cast<int64_t>(first + pos - start) * x_row_stride + ch];
-      } else if (start > 0) {
-        const int32_t entry = pos - start + kHistory;
-        kept_hist[j] = state_ptr[held_at + static_cast<int64_t>(entry) * channels + ch];
-      } else {
-        kept_hist[j] = from_f32(0.0f);
+        for (int j = 0; j < kHistory; ++j) {
+          kept_hist[j] = input(first, start, held_at, checkpoint - start - kHistory + j);
+        }
+        const int64_t kept_at = page_elements(checkpoint_pages_ptr[row]);
+#pragma unroll
+        for (int j = 0; j < kHistory; ++j) {
+          state_ptr[kept_at + static_cast<int64_t>(j) * channels + ch] = kept_hist[j];
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < kHistory; ++j) {
+        state_ptr[held_at + static_cast<int64_t>(j) * channels + ch] = final_hist[j];
       }
     }
-  }
-
-  if (keeps) {
-    const int64_t kb = page_elements(checkpoint_pages_ptr[row]);
-#pragma unroll
-    for (int j = 0; j < kHistory; ++j) {
-      state_ptr[kb + static_cast<int64_t>(j) * channels + ch] = kept_hist[j];
-    }
-  }
-#pragma unroll
-  for (int j = 0; j < kHistory; ++j) {
-    state_ptr[held_at + static_cast<int64_t>(j) * channels + ch] = final_hist[j];
   }
 }

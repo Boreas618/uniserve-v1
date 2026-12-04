@@ -249,7 +249,6 @@ extern "C" __global__ void gdn_recurrent_kernel(
     int32_t gate_stride_i32,
     float scale,
     int32_t per_token,
-    int32_t recurrent_tokens,
     int32_t tokens) {
   // The model parameters, which no kernel of a step writes: read before the wait.
   HLSE_PDL_CONSTANT(a_log_ptr);
@@ -292,8 +291,6 @@ extern "C" __global__ void gdn_recurrent_kernel(
 
   const int32_t first = offsets_ptr[row];
   const int32_t count = queries_ptr[row];
-  // A row of more new tokens than the recurrence takes is the chunked rule's.
-  if (count > recurrent_tokens) return;
 
   // A step of one stride lays each row's span out whole; the span's tokens past the row's
   // queries are no row's, and their outputs are finite zeros.
@@ -753,7 +750,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
     int32_t gate_stride_i32,
     float scale,
     int32_t per_token,
-    int32_t recurrent_tokens,
     int32_t tokens,
     const elem_t* z_ptr,
     const elem_t* __restrict__ norm_weight_ptr,
@@ -814,7 +810,6 @@ extern "C" __global__ void __launch_bounds__(256, 2) gdn_recurrent_norm_kernel(
 
     const int32_t first = offsets_ptr[row];
     const int32_t count = queries_ptr[row];
-    if (count > recurrent_tokens) return;
 
     {
       const elem_t zero = from_f32(0.0f);
@@ -1165,7 +1160,6 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
     float scale,
     int32_t per_token,
     int32_t conv_per_token,
-    int32_t recurrent_tokens,
     int32_t tokens,
     const elem_t* z_ptr,
     const elem_t* __restrict__ norm_weight_ptr,
@@ -1291,7 +1285,6 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_impl(
 
     const int32_t first = offsets_ptr[row];
     const int32_t count = queries_ptr[row];
-    if (count > recurrent_tokens) return;
 
     {
       const elem_t zero = from_f32(0.0f);
@@ -2298,7 +2291,6 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
     float scale,
     int32_t per_token,
     int32_t conv_per_token,
-    int32_t recurrent_tokens,
     int32_t tokens,
     const elem_t* z_ptr,
     const elem_t* __restrict__ norm_weight_ptr,
@@ -2413,7 +2405,6 @@ __device__ __forceinline__ void gdn_conv_recurrent_norm_reg_impl(
 
     const int32_t first = offsets_ptr[row];
     const int32_t count = queries_ptr[row];
-    if (count > recurrent_tokens) return;
 
     {
       const elem_t zero = from_f32(0.0f);
@@ -3374,7 +3365,6 @@ gdn_conv_recurrent_norm_kernel(
     float scale,
     int32_t per_token,
     int32_t conv_per_token,
-    int32_t recurrent_tokens,
     int32_t tokens,
     const elem_t* z_ptr,
     const elem_t* __restrict__ norm_weight_ptr,
@@ -3385,7 +3375,7 @@ gdn_conv_recurrent_norm_kernel(
       qkv_ptr, conv_weight_ptr, a_ptr, b_ptr, a_log_ptr, dt_bias_ptr, offsets_ptr, queries_ptr,
       seq_lens_ptr, pages_ptr, checkpoints_ptr, checkpoint_pages_ptr, token_pages_ptr, state_ptr,
       conv_pages_ptr, conv_checkpoint_pages_ptr, conv_token_pages_ptr, conv_state_ptr, out_ptr,
-      qkv_stride_i32, gate_stride_i32, scale, per_token, conv_per_token, recurrent_tokens, tokens,
+      qkv_stride_i32, gate_stride_i32, scale, per_token, conv_per_token, tokens,
       z_ptr, norm_weight_ptr, z_stride_i32, norm_eps, sigmoid_gate);
 }
 
@@ -3420,7 +3410,6 @@ gdn_conv_recurrent_norm_khead_kernel(
     float scale,
     int32_t per_token,
     int32_t conv_per_token,
-    int32_t recurrent_tokens,
     int32_t tokens,
     const elem_t* z_ptr,
     const elem_t* __restrict__ norm_weight_ptr,
@@ -3503,7 +3492,6 @@ gdn_conv_recurrent_norm_khead_kernel(
 
     const int32_t first = offsets_ptr[row];
     const int32_t count = queries_ptr[row];
-    if (count > recurrent_tokens) return;
 
     {
       const elem_t zero = from_f32(0.0f);
@@ -4067,7 +4055,6 @@ gdn_conv_recurrent_norm_smem_kernel(
     float scale,
     int32_t per_token,
     int32_t conv_per_token,
-    int32_t recurrent_tokens,
     int32_t tokens,
     const elem_t* z_ptr,
     const elem_t* __restrict__ norm_weight_ptr,
@@ -4078,6 +4065,6 @@ gdn_conv_recurrent_norm_smem_kernel(
       qkv_ptr, conv_weight_ptr, a_ptr, b_ptr, a_log_ptr, dt_bias_ptr, offsets_ptr, queries_ptr,
       seq_lens_ptr, pages_ptr, checkpoints_ptr, checkpoint_pages_ptr, token_pages_ptr, state_ptr,
       conv_pages_ptr, conv_checkpoint_pages_ptr, conv_token_pages_ptr, conv_state_ptr, out_ptr,
-      qkv_stride_i32, gate_stride_i32, scale, per_token, conv_per_token, recurrent_tokens, tokens,
+      qkv_stride_i32, gate_stride_i32, scale, per_token, conv_per_token, tokens,
       z_ptr, norm_weight_ptr, z_stride_i32, norm_eps, sigmoid_gate);
 }
