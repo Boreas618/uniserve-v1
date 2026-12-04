@@ -11,9 +11,13 @@
 //!
 //! A page takes a slot of a run that holds pages of its size, the fullest open run first, so
 //! partly used runs fill before free cells are taken. A slot is the page's bytes rounded up to its
-//! alignment, and a run's pages all have the same bytes, so a page the allocator moves is named by
-//! the bytes the base holds it with, which the base requires of a move; a run whose last page
-//! leaves is free again for pages of any size.
+//! alignment and a run starts at a cell, so every slot starts at a multiple of an alignment that
+//! divides the arena's cell bytes: every power of two up to a slab, as the engine states its
+//! pages' alignments. A page whose alignment does not divide the cell takes no slot (`allocate`
+//! leaves it unplaced, `room` counts none for it and `migrate` empties no cell for it), so no
+//! offset the allocator answers misses its page's alignment. A run's pages all have the same
+//! bytes, so a page the allocator moves is named by the bytes the base holds it with, which the
+//! base requires of a move; a run whose last page leaves is free again for pages of any size.
 //!
 //! When pages find no room, the windows of cells side by side that hold the fewest live bytes
 //! give their pages to free slots of their sizes elsewhere, which leaves a free window. Ahead of
@@ -133,7 +137,8 @@ fn cell_of(pages: &[u64]) -> u64 {
     span as u64 * SLAB
 }
 
-/// The bytes a page of `bytes` takes at alignment `align`, so every slot starts aligned.
+/// The bytes a page of `bytes` takes at alignment `align`: whole multiples of it, so the slots of
+/// a run that starts at a multiple of the alignment all start at one ([`Slabs::aligned`]).
 fn size_of(bytes: u64, align: u64) -> u64 {
     let align = align.max(1);
 
@@ -1641,6 +1646,13 @@ impl Slabs {
         }
     }
 
+    /// Whether every slot of a page at alignment `align` in `arena` starts at a multiple of it:
+    /// a run starts at a cell, so the alignment must divide the cell's bytes. A page of any other
+    /// alignment takes no slot.
+    fn aligned(&mut self, arena: u32, align: u64) -> bool {
+        self.mirror(arena).unit.is_multiple_of(align.max(1))
+    }
+
     /// Starts a call that names the arenas `named` (by its demands or pages): reads the arenas'
     /// bytes now, and brings the mirror of each arena named up to them. The base gives the call
     /// that first names an arena at its bytes fuel for that arena's index, and no later call, so
@@ -1707,9 +1719,10 @@ impl Allocator for Slabs {
                     return None;
                 }
 
-                // A page of no bytes is no page: it has no slot of any run.
+                // A page of no bytes is no page, and a page whose alignment does not divide the
+                // arena's cells has no slot that starts aligned: neither takes a slot of any run.
                 let size = size_of(demand.bytes, demand.align);
-                if size == 0 {
+                if size == 0 || !self.aligned(demand.arena, demand.align) {
                     return None;
                 }
                 self.mirror(demand.arena)
@@ -1731,11 +1744,12 @@ impl Allocator for Slabs {
             return self.compact();
         }
 
-        // One new run for every `slots` pages of a size that found none, in each arena.
+        // One new run for every `slots` pages of a size that found none, in each arena; a page
+        // that takes no slot at its alignment is given no cells.
         let mut sizes: BTreeMap<(u32, u64), u64> = BTreeMap::new();
         for demand in unplaced.iter().filter(|demand| !demand.optional) {
             let size = size_of(demand.bytes, demand.align);
-            if size > 0 {
+            if size > 0 && self.aligned(demand.arena, demand.align) {
                 *sizes.entry((demand.arena, size)).or_default() += 1;
             }
         }
@@ -1789,6 +1803,14 @@ impl Allocator for Slabs {
                 fits.push(Fit {
                     now: asked.enough,
                     after_moves: asked.enough,
+                });
+                continue;
+            }
+            // A size whose alignment does not divide the arena's cells takes no slot.
+            if !self.aligned(asked.arena, asked.align) {
+                fits.push(Fit {
+                    now: 0,
+                    after_moves: 0,
                 });
                 continue;
             }
