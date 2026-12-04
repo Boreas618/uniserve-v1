@@ -787,4 +787,11 @@ fn an_exec_names_the_image_it_runs() {
 
     assert_eq!(std::path::Path::new(&name), path.as_path());
     assert_ne!(Some(name), std::env::args_os().next());
+
+    // A copy of an image resident in memory, which an exec runs, is named by the path the image
+    // was installed at.
+    let installed = std::path::Path::new("/bin/true");
+    let resident = service::image::resident(installed).expect("a resident copy");
+    let name = image_name(&resident).expect("the resident copy's name");
+    assert_eq!(std::path::Path::new(&name), installed);
 }

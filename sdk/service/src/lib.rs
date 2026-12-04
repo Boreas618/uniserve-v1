@@ -50,6 +50,7 @@ mod endpoint;
 pub mod exit_reason;
 pub mod frame;
 pub mod host;
+pub mod image;
 pub mod lenient;
 pub mod logging;
 mod mapping;

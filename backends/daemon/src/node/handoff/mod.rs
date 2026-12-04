@@ -941,8 +941,9 @@ fn execute(
     };
     warn!("executing the next image failed: {error:#}");
     handoff.refused = Some(format!("{error:#}"));
-    let own = match std::fs::File::open("/proc/self/exe") {
-        Ok(own) => OwnedFd::from(own),
+    // This image again, from a resident copy as every exec runs ([`service::image::resident`]).
+    let own = match service::image::resident_running() {
+        Ok(own) => own,
         Err(own) => return anyhow::Error::new(own).context(error),
     };
     match exec_with(handoff, descriptors, &own, None) {
@@ -1107,8 +1108,9 @@ fn execute_member(
     };
     warn!("executing the member's next image failed: {error:#}");
     handoff.refused = Some(format!("{error:#}"));
-    let own = match std::fs::File::open("/proc/self/exe") {
-        Ok(own) => OwnedFd::from(own),
+    // This image again, from a resident copy as every exec runs ([`service::image::resident`]).
+    let own = match service::image::resident_running() {
+        Ok(own) => own,
         Err(own) => return anyhow::Error::new(own).context(error),
     };
     match exec_member_with(handoff, descriptors, &own, None) {
@@ -1146,7 +1148,8 @@ fn exec_with(
 }
 
 /// The program name an exec of `image` gives the next image (its `argv[0]`): the path `image`
-/// was opened at, as the kernel states it for the descriptor. A process listing then names the
+/// was installed at, as the kernel states it for the descriptor, also for a copy of the image
+/// resident in memory ([`service::image::installed_path_of`]). A process listing then names the
 /// executable that runs, not the one the process was first started from.
 ///
 /// # Errors
@@ -1155,7 +1158,7 @@ fn exec_with(
 fn image_name(image: &OwnedFd) -> anyhow::Result<std::ffi::OsString> {
     let link = format!("/proc/self/fd/{}", image.as_raw_fd());
     let path = std::fs::read_link(&link).with_context(|| format!("reading {link}"))?;
-    Ok(path.into_os_string())
+    Ok(service::image::installed_path_of(&path).into_os_string())
 }
 
 fn exec_bytes(

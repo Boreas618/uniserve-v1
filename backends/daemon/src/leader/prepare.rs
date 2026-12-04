@@ -90,7 +90,7 @@ fn resolve_through_helper(
 }
 
 fn download_executable() -> PathBuf {
-    std::env::current_exe()
+    service::image::installed_path()
         .ok()
         .and_then(|exe| exe.parent().map(|dir| dir.join("hlse-download")))
         .filter(|path| path.is_file())

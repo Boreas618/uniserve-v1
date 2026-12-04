@@ -19,7 +19,9 @@ impl Node {
     /// executable and sysroot. If any member fails or refuses, rolls back every member that
     /// already upgraded before returning the refusal so leader rollback restores a uniform cluster.
     pub(super) async fn upgrade_members(&self, live: &LiveDeployment) -> Result<(), String> {
-        let image = std::env::current_exe()
+        // The members execute the file this leader's image was installed at, which their hosts
+        // reach at the same path; this leader runs from a resident copy of it.
+        let image = service::image::installed_path()
             .map_err(|error| format!("locating this leader's executable: {error:#}"))?
             .to_string_lossy()
             .into_owned();
@@ -108,13 +110,15 @@ impl Node {
         let Some(live) = self.live() else {
             return "the deployment does not serve: no change applies until it does".to_owned();
         };
-        let prepared = std::fs::File::open(&image)
-            .with_context(|| format!("opening the image {}", image.display()))
+        // Both images an exec may run, the submitted one and this one again, are made resident
+        // before the deployment stops for the exec ([`service::image::resident`]).
+        let prepared = service::image::resident(&image)
+            .with_context(|| format!("copying the image {} into memory", image.display()))
             .and_then(|image| {
-                let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-                    .context("opening this daemon's own image")?;
+                let own = service::image::resident_running()
+                    .context("copying this daemon's own image into memory")?;
                 let ctx = self.exec_context(&live)?;
-                Ok((ctx, OwnedFd::from(image), OwnedFd::from(own)))
+                Ok((ctx, image, own))
             });
         let executed = match prepared {
             Ok((ctx, image, own)) => {
@@ -579,7 +583,6 @@ impl Node {
         change: Change,
         submission: Option<&Submission>,
     ) -> ChangeError {
-        let image = PathBuf::from(crate::supervision::RUNNING_IMAGE);
         let connection = submission
             .and_then(|submission| submission.connection.as_ref())
             .map(OwnedFd::try_clone)
@@ -590,17 +593,19 @@ impl Node {
                 .map(|fd| (fd, prev_sysroot.clone()))
                 .map_err(anyhow::Error::from)
                 .context("duplicating the previous image descriptor"),
-            None => std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-                .context("opening this daemon's own image")
-                .map(|own| (OwnedFd::from(own), None)),
+            None => service::image::resident_running()
+                .context("copying this daemon's own image into memory")
+                .map(|own| (own, None)),
         };
         let executed = match (connection, prepared_previous) {
             (Ok(connection), Ok((prev_fd, prev_sysroot))) => {
-                let prepared = std::fs::File::open(&image)
-                    .with_context(|| format!("opening the image {}", image.display()))
+                // This daemon's own image, resident before the deployment stops for the exec
+                // ([`service::image::resident`]).
+                let prepared = service::image::resident_running()
+                    .context("copying this daemon's own image into memory")
                     .and_then(|image| {
                         let ctx = self.exec_context(live)?;
-                        Ok((ctx, OwnedFd::from(image)))
+                        Ok((ctx, image))
                     });
                 match prepared {
                     Ok((ctx, image)) => {
@@ -681,7 +686,7 @@ impl Node {
                         None => None,
                     };
                 match sysroot_redirect {
-                    Some(Ok(sysroot)) => match std::env::current_exe() {
+                    Some(Ok(sysroot)) => match service::image::installed_path() {
                         Ok(image) => Err(self
                             .hand_submission(submitted.address, image, sysroot, chained_connection)
                             .await),
@@ -816,9 +821,9 @@ impl Node {
             revision = record.revision,
             "the change rolled back: the daemon executes its previous image again"
         );
-        let prepared = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-            .context("opening this daemon's own image")
-            .and_then(|own| Ok((self.exec_context(&live)?, OwnedFd::from(own))));
+        let prepared = service::image::resident_running()
+            .context("copying this daemon's own image into memory")
+            .and_then(|own| Ok((self.exec_context(&live)?, own)));
         let executed = match prepared {
             Ok((ctx, own)) => {
                 // The previous image may be older than the fields this image writes and than

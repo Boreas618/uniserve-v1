@@ -223,17 +223,25 @@ async fn member_loop(
                 }
                 let prepared =
                     (|| -> Result<(OwnedFd, (OwnedFd, Option<compile::sysroot::Named>))> {
+                        // The image is made resident before this member stops for the exec
+                        // ([`service::image::resident`]), and the bytes checked are the copy's,
+                        // which are the ones executed.
                         let image_path = PathBuf::from(&req.image);
-                        let new_image = std::fs::File::open(&image_path).with_context(|| {
-                            format!(
-                                "opening the image {} on host {}",
-                                image_path.display(),
-                                identity.host
-                            )
-                        })?;
+                        let new_image =
+                            service::image::resident(&image_path).with_context(|| {
+                                format!(
+                                    "copying the image {} on host {} into memory",
+                                    image_path.display(),
+                                    identity.host
+                                )
+                            })?;
                         if !req.digest.is_empty() {
+                            let copied = PathBuf::from(format!(
+                                "/proc/self/fd/{}",
+                                std::os::fd::AsRawFd::as_raw_fd(&new_image)
+                            ));
                             let actual =
-                                crate::package::image_digest(&image_path).with_context(|| {
+                                crate::package::image_digest(&copied).with_context(|| {
                                     format!(
                                         "hashing the image {} on host {}",
                                         image_path.display(),
@@ -260,12 +268,13 @@ async fn member_loop(
                                 .clone_backup()
                                 .context("cloning held member rollback image")?,
                             None => {
-                                let own = std::fs::File::open(crate::supervision::RUNNING_IMAGE)
-                                    .context("opening this member daemon's own image")?;
-                                (OwnedFd::from(own), None)
+                                let own = service::image::resident_running().context(
+                                    "copying this member daemon's own image into memory",
+                                )?;
+                                (own, None)
                             }
                         };
-                        Ok((OwnedFd::from(new_image), backup))
+                        Ok((new_image, backup))
                     })();
                 let (new_image, backup) = match prepared {
                     Ok(pair) => pair,
