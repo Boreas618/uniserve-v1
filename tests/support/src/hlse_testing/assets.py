@@ -143,15 +143,15 @@ CHECKPOINTS: dict[str, Checkpoint] = {
         "FastVideo/FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree",
         "5ea076f35b84da4c3c82217112fa733d8eea2ae1",
     ),
-    # The reference media of the MiniMax-H3 protocol's referenced workloads
-    # (`docs/minimax_h3/evaluation/workloads`).
+    # The reference media of the MiniMax-H3 referenced workloads
+    # (`tests/python/e2e/data/minimax_h3`).
     "minimax-h3-inputs": Checkpoint(
         None,
         kind="dataset",
         directory="MINIMAX_H3_INPUTS",
         unpublished="the MiniMax-H3 protocol's reference media are "
         "published under no dataset repository: provision them with "
-        "tools/minimax_h3/inputs.py and name the directory in "
+        "tests/python/e2e/data/minimax_h3/inputs.py and name the directory in "
         "MINIMAX_H3_INPUTS",
     ),
 }

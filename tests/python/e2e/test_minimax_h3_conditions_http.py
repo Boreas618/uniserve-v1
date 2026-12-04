@@ -1,8 +1,8 @@
 """MiniMax-H3 checkpoints serve keyframe and reference requests.
 
 Serves the published Ulysses-4 deployments and sends the seed-42 requests
-of the conditioned workloads of the evaluation guide
-(``docs/minimax_h3/evaluation/workloads``):
+of the conditioned MiniMax-H3 workloads
+(``tests/python/e2e/data/minimax_h3``):
 the official first-frame request (``fl2va-8s``) on the base release's
 ``transformer`` deployment and on a FastH3 DMD student of it, and the
 image-plus-audio (``ref2va-image-voice-5s``) and official video-plus-audio
@@ -40,9 +40,8 @@ pytestmark = [
     pytest.mark.model("minimax_h3"),
 ]
 
-#: The MiniMax-H3 workloads of the evaluation guide, by their path in the
-#: repository.
-WORKLOADS = Path("docs", "minimax_h3", "evaluation", "workloads")
+#: The MiniMax-H3 workload manifests, by their path in the repository.
+WORKLOADS = Path("tests", "python", "e2e", "data", "minimax_h3")
 
 #: The reference media the workloads name, by their paths in it.
 INPUTS = assets.CHECKPOINTS["minimax-h3-inputs"]
@@ -65,7 +64,7 @@ def inputs(tmp_path: Path) -> Path:
 
 def _request(repository: Path, workload: str, inputs: Path) -> dict[str, Any]:
     """The seed-42 request of the referenced workload `workload` of
-    `repository`'s evaluation guide (:data:`WORKLOADS`), its reference media
+    `repository`'s manifests (:data:`WORKLOADS`), its reference media
     copied into the media directory `inputs`.
 
     A workload's warmup manifest holds its seed-42 request: the prompt, the

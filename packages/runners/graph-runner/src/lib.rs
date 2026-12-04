@@ -28,8 +28,8 @@ use hlse::schedule::{Bucket, Budget};
 
 /// The fewest rows of an expert-union decode or verification shape the built-in runner cuts into
 /// two microbatches when the deployment registers it without a parameter ([`register`]): none
-/// (`u32::MAX`), until an end-to-end measurement of the cut (`tools/cases/microbatches`) shows it
-/// gains; a deployment states its own threshold with [`register_split`].
+/// (`u32::MAX`), until an end-to-end measurement of the cut shows it gains; a deployment states
+/// its own threshold with [`register_split`].
 pub const SPLIT_ROWS: u32 = u32::MAX;
 
 /// The built-in CUDA graph runner: plans shapes using the built-in ladder and expert capacity

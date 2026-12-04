@@ -215,10 +215,9 @@ tools/
   verification/         TLA+ models, TLAPS proofs, bidirectional TLC↔Rust checkers, Verus verification script
   eval/                 `hlse-eval` benchmark and timeline-change evaluator
   profile/              Profiling session reader (`hlse-profile`)
-  cases/                Case studies and measured experiments: launchers, generators, protocols, reports
-  ownership/            Layer rules (`just rules`), crate layering (`just verify-arch`), and the defect experiment
-  naming/               The identifier rename tool and its naming decisions
-  release/              Source-release, installation and media-component checks (CI)
+  bench/                128K decode Pareto benchmark (`pareto_bench_128k.py`)
+  ownership/            Layer rules (`just rules`) and crate layering (`just verify-arch`)
+  release/              License inventory, installation and media-component source-release checks (CI)
 docs/                   User and architecture documentation
 ```
 

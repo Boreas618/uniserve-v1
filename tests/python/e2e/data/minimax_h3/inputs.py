@@ -1,8 +1,8 @@
 """Provision the MiniMax-H3 protocol's reference media into an inputs directory.
 
-usage: python tools/minimax_h3/inputs.py INPUTS
+usage: python tests/python/e2e/data/minimax_h3/inputs.py INPUTS
 
-Every referenced workload row of ``docs/minimax_h3/evaluation/workloads``
+Every row of the workload manifests beside this script that references media
 names its media in ``metadata.condition_media``: each file's path under the
 inputs directory, its source URL, its SHA-256 and, for a file cut from its
 source, the derivation. This fetches each source and writes each file whose
@@ -28,13 +28,8 @@ from pathlib import Path
 
 from PIL import Image
 
-WORKLOADS = (
-    Path(__file__).resolve().parents[2]
-    / "docs"
-    / "minimax_h3"
-    / "evaluation"
-    / "workloads"
-)
+#: The workload manifests the end-to-end suites send, beside this script.
+WORKLOADS = Path(__file__).resolve().parent
 
 
 def sha256(path: Path) -> str:
