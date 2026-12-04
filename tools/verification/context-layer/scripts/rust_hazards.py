@@ -64,11 +64,11 @@ CONTEXTS = "core/src/contexts"
 # The machine the hazards change (`shared_hazards.copy_core_subset`).
 CORE_ROOTS = ("contexts",)
 
-# The device-side sibling of `KeepLive`: the fused commit operator names, for
-# a row of a step of a stride above one, the step token after the row's last
-# standing token (`at = first + last`) as the one whose state pages its live
-# state is copied from, and the runner copies the recurrent states' pages by
-# those indices into the rows' live pages.
+# The device-side sibling of `KeepLive`: the fused commit operator turns, for
+# a row of a step of a stride above one, its slot's state ring to the ring
+# page that keeps the state after the row's last standing token
+# (`at = first + last`), and the runner binds the ring's rotation to the
+# commit, so the slot continues from that page.
 ENGINE_SIBLING = (
     "KeepLive",
     (
@@ -79,14 +79,12 @@ ENGINE_SIBLING = (
         ),
         (
             "packages/kernels/builtin-kernels/kernels/sequence/commit/commit.cu",
-            """        if (count > 1) {
-          // The state after the last standing token is the live state the slot continues from.
-          state_from[row] = static_cast<int32_t>(at);
-        }""",
+            """          const uint32_t turned = rotation[slot] + 1u + static_cast<uint32_t>(last);
+          rotation[slot] = turned % static_cast<uint32_t>(ring);""",
         ),
         (
             "backends/engine/src/runner/step/execute.rs",
-            """                copy_pages(state, (live, token_pages), &state_from)?;""",
+            """            rotation: ops::operand(self.slots.rotation())?,""",
         ),
     ),
 )

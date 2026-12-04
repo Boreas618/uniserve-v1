@@ -4,13 +4,13 @@ The arena is one reservation of device addresses, as the base lays it out
 (``backends/engine/src/memory/pool/arena.rs``): the region's units, then the
 step pages, then a spare segment that is reserved and never mapped. A give-back
 unmaps the region's last unit. A step then runs the kernels that turn a table
-entry or a token page into an address: ``prepare_inputs`` states each token's
-cache slot and step page, ``kv_write`` writes the token's keys and values at
-its slot, and ``copy_pages`` copies the state after the row's standing token
-from its step page into the row's live page.
+entry or a ring page into an address: ``prepare_inputs`` states each token's
+cache slot and the ring page that keeps its recurrent state, the live block or
+a spare among the step pages, and ``kv_write`` writes the token's keys and
+values at its slot.
 
-An entry that still names a page of the given-back unit, or a token page that
-lies past the mapped step pages in the spare segment, is refused by
+An entry that still names a page of the given-back unit, or a spare ring page
+that lies past the mapped step pages in the spare segment, is refused by
 ``prepare_inputs`` against the bounds the step is staged with: it takes no slot
 and no page, so the writers skip it, the row is refused by name, and the device
 never touches an address the arena does not map.
@@ -108,20 +108,13 @@ def kernels(
         KERNELS / "sequence" / "progress" / "prepare_inputs.cu",
         "prepare_inputs",
     )
-    copy_mod, copy_fn = _compile_cubin(
-        work,
-        KERNELS / "sequence" / "rows" / "copy_pages.cu",
-        "copy_pages",
-    )
     try:
         yield {
             "prepare": prep_fn,
             "write": _load("kv_write", KERNELS / "attention" / "kv_write.py"),
-            "copy": copy_fn,
         }
     finally:
         _checked(driver.cuModuleUnload(prep_mod))
-        _checked(driver.cuModuleUnload(copy_mod))
 
 
 class Pointer:
@@ -229,10 +222,12 @@ def prepare(
     table: list[int],
     live: int,
     bound: list[int],
-    token_pages: list[int],
+    spare: int,
 ) -> dict[str, torch.Tensor]:
     """One verification row of two tokens on slot 0 at length 5, its
-    positions in its table's page 1, its live state page ``live``.
+    positions in its table's page 1, its live state page ``live`` and its
+    ring's one spare page at byte ``spare``, the ring standing at the live
+    page: token 0 keeps its state in the spare, token 1 in the live page.
     """  # noqa: D205
     from cuda.bindings import driver
 
@@ -252,8 +247,7 @@ def prepare(
         "drawn": torch.zeros(tokens, dtype=torch.int32).cuda(),
         "draft_rows": torch.zeros(tokens, dtype=torch.int32).cuda(),
     }
-    pages = i64(token_pages).reshape(1, tokens)
-    step_pages = torch.zeros_like(pages)
+    step_pages = torch.zeros((1, tokens), dtype=torch.int64).cuda()
     lengths = torch.tensor([5, 0], dtype=torch.int32).cuda()
     keep = [
         lengths,
@@ -273,12 +267,14 @@ def prepare(
         *out.values(),
         i64(bound),
         i64([STATE_PAGE]),
-        pages,
+        i64([spare]).reshape(1, 1, 1),
+        u32([0]),
         step_pages,
     ]
     scalars = [
         tokens,
-        pages.stride(0),
+        1,
+        2,
         KV_PAGE,
         KV_PAGE,
         tokens,
@@ -346,34 +342,6 @@ def write_keys(write: ModuleType, arena: Arena, slots: torch.Tensor) -> None:
     )
 
 
-def copy_state(
-    copy: Any, arena: Arena, live: torch.Tensor, steps: torch.Tensor
-) -> None:
-    """``copy_pages`` of the state after the row's token 1 from its step page
-    into its live page, as the commit of a verification copies it.
-    """  # noqa: D205
-    from cuda.bindings import driver
-
-    pick = torch.tensor([1], dtype=torch.int32).cuda()
-    sizes = i64([STATE_PAGE])
-    arguments = [
-        (arena.base, ctypes.c_void_p),
-        (live.data_ptr(), ctypes.c_void_p),
-        (steps.data_ptr(), ctypes.c_void_p),
-        (pick.data_ptr(), ctypes.c_void_p),
-        (sizes.data_ptr(), ctypes.c_void_p),
-        (1, ctypes.c_int64),
-        (steps.shape[1], ctypes.c_int64),
-    ]
-    values, types = zip(*arguments, strict=True)
-    config = driver.CUlaunchConfig()
-    config.gridDimX, config.gridDimY, config.gridDimZ = 1, 1, 1
-    config.blockDimX, config.blockDimY, config.blockDimZ = 256, 1, 1
-    config.sharedMemBytes = 0
-    config.hStream = torch.cuda.current_stream().cuda_stream
-    _checked(driver.cuLaunchKernelEx(config, copy, (values, types), 0))
-
-
 def test_a_kv_entry_of_a_given_back_unit_writes_nothing_and_refuses_its_row(
     kernels: dict[str, ModuleType], arena: Arena
 ) -> None:
@@ -388,7 +356,7 @@ def test_a_kv_entry_of_a_given_back_unit_writes_nothing_and_refuses_its_row(
         table=[0, released],
         live=2,
         bound=[held, first, end],
-        token_pages=[first, first + STATE_PAGE],
+        spare=first,
     )
     write_keys(kernels["write"], arena, out["slots"][0])
     torch.cuda.synchronize()
@@ -399,11 +367,11 @@ def test_a_kv_entry_of_a_given_back_unit_writes_nothing_and_refuses_its_row(
     assert as_int(out["refused"]) == [DENIED | BEYOND]
 
 
-def test_a_token_page_in_the_spare_segment_copies_nothing_and_refuses_its_row(
+def test_a_ring_page_in_the_spare_segment_is_no_page_and_refuses_its_row(
     kernels: dict[str, ModuleType], arena: Arena
 ) -> None:
-    # Token 1 keeps its state in a page past the mapped step pages, inside
-    # the spare segment the arena reserves and never mapped.
+    # The row's spare ring page lies past the mapped step pages, inside the
+    # spare segment the arena reserves and never mapped.
     first, end = arena.steps
     wild = end + arena.unit // 2
 
@@ -412,11 +380,10 @@ def test_a_token_page_in_the_spare_segment_copies_nothing_and_refuses_its_row(
         table=[0, 1],
         live=2,
         bound=[arena.region, first, end],
-        token_pages=[first, wild],
+        spare=wild,
     )
-    copy_state(kernels["copy"], arena, out["state_pages"], out["step_pages"])
     torch.cuda.synchronize()
 
     assert as_int(out["state_pages"]) == [2 * STATE_PAGE]
-    assert as_int(out["step_pages"]) == [first, NO_PAGE]
+    assert as_int(out["step_pages"]) == [NO_PAGE, 2 * STATE_PAGE]
     assert as_int(out["refused"]) == [BEYOND]

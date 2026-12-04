@@ -19,7 +19,7 @@ use platform::Stream;
 use storage::runtime::Page;
 use tensor::{DType, Tensor};
 
-use super::{ALIAS_LAST_TOKEN_PAGES_PTX, PageWork, PageWorkHook, State, StepConfig, StepRunner};
+use super::{PageWork, PageWorkHook, State, StepConfig, StepRunner};
 use crate::batch::Batch;
 use crate::error::{Error, Result};
 use crate::memory::allocation::Storage;
@@ -74,7 +74,8 @@ impl StepRunner {
     ///
     /// The runner is lent every appended context of the arena in class order, with its page
     /// tables, and for a model that keeps a recurrent state the arena's view, the state table and
-    /// its token pages; `graphs` and `stream` are as [`StepRunner::new`] takes them.
+    /// the spare pages of the request slots' state rings; `graphs` and `stream` are as
+    /// [`StepRunner::new`] takes them.
     ///
     /// The owners outlive the runner, and their memory is written only on `stream`.
     ///
@@ -152,9 +153,9 @@ impl StepRunner {
             let needed = Self::step_counts(config, true);
             return match &self.state {
                 Some(state) if !state.holds(needed) => Err(Error::Unsupported(format!(
-                    "a shape whose steps keep the recurrent state after {} tokens, over a runner \
-                     lent fewer step pages and no arena to take more from",
-                    needed.tokens
+                    "a shape whose state rings take {} spare pages of a field, over a runner lent \
+                     fewer step pages and no arena to take more from",
+                    needed.pages
                 ))),
                 state => Ok(state.clone()),
             };
@@ -163,7 +164,7 @@ impl StepRunner {
         let cache = lock(arena);
         let needed = Self::step_counts(config, true);
         let laid = cache.step_counts();
-        let pages = match cache.state_table()?.is_some() && needed.tokens > laid.tokens {
+        let pages = match cache.state_table()?.is_some() && needed.pages > laid.pages {
             true => Some(cache.shape_pages(needed, device)?),
             false => None,
         };
@@ -173,12 +174,12 @@ impl StepRunner {
 
 /// What `cache` lends a runner of `config` of a model that keeps a recurrent state ([`State`]),
 /// its constants written on `stream` ([`constants`]); `None` for a model of no overwritten
-/// context. The token pages are `pages`, step pages a shape holds of its own past the arena's,
+/// context. The spare pages are `pages`, step pages a shape holds of its own past the arena's,
 /// which the state then holds and addresses through their view, or the arena's for `None`.
 ///
 /// # Errors
 ///
-/// Step pages of fewer token pages than the config's buckets need.
+/// Step pages of fewer spare pages than the request slots' state rings take.
 fn state(
     cache: &KvCacheMemory,
     config: &StepConfig,
@@ -193,35 +194,38 @@ fn state(
     let counts = StepRunner::step_counts(config, true);
 
     let bytes: Vec<i64> = layout.fields.iter().map(|page| page.bytes as i64).collect();
-    // The mapped step pages the token pages lie in: the shape's spare segment's, or the arena's.
+    // The mapped step pages the spare pages lie in: the shape's spare segment's, or the arena's.
     let steps = match &pages {
         Some(pages) => pages.steps(),
         None => cache.steps(),
     };
-    let tokens = match counts.tokens {
+    // Each request slot's spare pages, `[fields, slots, ring − 1]`: slot `s`'s spare `i` of field
+    // `f` the field's page `s · (ring − 1) + i` of the step pages.
+    let ring = StepRunner::ring(config);
+    let spares = match counts.pages {
         0 => None,
         count => {
             let held = match &pages {
-                Some(pages) => pages.token_pages(count),
-                None => cache.token_pages(count),
+                Some(pages) => pages.spares(count),
+                None => cache.spares(count),
             };
             let held = held.ok_or_else(|| {
                 Error::Invalid(format!(
-                    "the step pages keep fewer token pages than a strided step of {count} \
-                     tokens takes"
+                    "the step pages keep fewer than the {count} spare pages of a field the \
+                     request slots' state rings take"
                 ))
             })?;
-            check_token_pages(&held, &bytes, steps)?;
+            check_spares(&held, &bytes, steps)?;
             Some(held)
         }
     };
 
-    // The constants in one storage: the page bytes, then the token pages.
+    // The constants in one storage: the page bytes, then the spare pages.
     let field_shape = [fields];
-    let token_shape = [fields, counts.tokens as usize];
+    let spare_shape = [fields, config.slots as usize, ring as usize - 1];
     let mut stated: Vec<(&[i64], &[usize])> = vec![(&bytes, &field_shape)];
-    if let Some(tokens) = &tokens {
-        stated.push((tokens, &token_shape));
+    if let Some(spares) = &spares {
+        stated.push((spares, &spare_shape));
     }
     let (mut tensors, storage) = constants(&stated, stream)?;
     let mut tensors = tensors.drain(..);
@@ -232,15 +236,7 @@ fn state(
     };
 
     let bytes = next()?;
-    let tokens = tokens.map(|_| next()).transpose()?;
-    let alias_last = match (stream, tokens.as_ref()) {
-        (Some(stream), Some(_)) => {
-            let device = platform::Device::new(stream.device())?;
-            let library = platform::Library::load(&device, ALIAS_LAST_TOKEN_PAGES_PTX)?;
-            Some(library.kernel("alias_last_token_pages")?)
-        }
-        _ => None,
-    };
+    let spares = spares.map(|_| next()).transpose()?;
     Ok(Some(State {
         arena: pages
             .as_ref()
@@ -248,26 +244,25 @@ fn state(
         table,
         aligns,
         bytes,
-        tokens,
+        spares,
         steps,
         constants: storage,
         pages,
-        alias_last,
     }))
 }
 
-/// Checks that every token page of `pages`, `[fields, tokens]` byte offsets, lies whole inside
+/// Checks that every spare page of `pages`, `[fields, spares]` byte offsets, lies whole inside
 /// the mapped step pages `steps` (first byte, end), each field's page of `bytes[f]` bytes: the
-/// host never lends a token page the device would refuse (`hlse::progress::PrepareArgs::
-/// step_pages`).
+/// host never lends a spare page the device would refuse (`hlse::progress::PrepareArgs::
+/// spares`).
 ///
 /// # Errors
 ///
 /// [`Error::Invariant`] naming the first page outside them.
-fn check_token_pages(pages: &[i64], bytes: &[i64], (first, end): (u64, u64)) -> Result<()> {
-    let tokens = pages.len().checked_div(bytes.len()).unwrap_or(0);
+fn check_spares(pages: &[i64], bytes: &[i64], (first, end): (u64, u64)) -> Result<()> {
+    let spares = pages.len().checked_div(bytes.len()).unwrap_or(0);
     for (index, page) in pages.iter().enumerate() {
-        let span = bytes[index / tokens.max(1)];
+        let span = bytes[index / spares.max(1)];
         let inside = u64::try_from(*page).is_ok_and(|page| {
             page >= first
                 && page
@@ -276,7 +271,7 @@ fn check_token_pages(pages: &[i64], bytes: &[i64], (first, end): (u64, u64)) -> 
         });
         if !inside {
             return Err(Error::Invariant(format!(
-                "token page {index} at byte {page} of {span} bytes lies outside the mapped step \
+                "spare page {index} at byte {page} of {span} bytes lies outside the mapped step \
                  pages [{first}, {end})"
             )));
         }
@@ -285,18 +280,21 @@ fn check_token_pages(pages: &[i64], bytes: &[i64], (first, end): (u64, u64)) -> 
 }
 
 impl State {
-    /// Whether the state's step pages hold what steps of `counts` step through: the token pages
-    /// of its largest strided step.
+    /// Whether the state's spare pages hold what steps of `counts` step through: the spares of
+    /// every request slot's state ring.
     fn holds(&self, counts: crate::memory::pool::StepCounts) -> bool {
-        // `[fields, tokens]`: the count is the second extent.
-        let tokens = self.tokens.as_ref().map_or(0, |tokens| tokens.dims()[1]);
-        counts.tokens as usize <= tokens
+        // `[fields, slots, ring − 1]`: the pages of a field are the last two extents.
+        let pages = self
+            .spares
+            .as_ref()
+            .map_or(0, |spares| spares.dims()[1..].iter().product::<usize>());
+        counts.pages as usize <= pages
     }
 
     /// The device bytes the state holds beside the arena's: its constants, and the step pages it
     /// holds of its own.
     pub(super) fn bytes(&self) -> u64 {
-        let constants: usize = [Some(&self.bytes), self.tokens.as_ref()]
+        let constants: usize = [Some(&self.bytes), self.spares.as_ref()]
             .into_iter()
             .flatten()
             .map(|tensor| tensor.dims().iter().product::<usize>() * 8)
@@ -432,16 +430,16 @@ pub(crate) fn state_copies(
 
 #[cfg(test)]
 mod tests {
-    use super::check_token_pages;
+    use super::check_spares;
 
-    /// A token page is lent only whole inside the mapped step pages: one that starts before
+    /// A spare page is lent only whole inside the mapped step pages: one that starts before
     /// them, ends past them, or lies in a spare segment past them is refused.
     #[test]
-    fn a_token_page_outside_the_mapped_step_pages_is_refused() {
-        // Two fields of 512 and 1024 bytes, two tokens each, step pages at [8192, 12288).
+    fn a_spare_page_outside_the_mapped_step_pages_is_refused() {
+        // Two fields of 512 and 1024 bytes, two spares each, step pages at [8192, 12288).
         let bytes = [512, 1024];
         let steps = (8192, 12288);
-        assert!(check_token_pages(&[8192, 8704, 10240, 11264], &bytes, steps).is_ok());
+        assert!(check_spares(&[8192, 8704, 10240, 11264], &bytes, steps).is_ok());
 
         for pages in [
             [8192, 8704, 10240, 11265],
@@ -449,10 +447,7 @@ mod tests {
             [8192, 8704, 10240, 12288 + (150 << 30)],
             [8192, -1, 10240, 11264],
         ] {
-            assert!(
-                check_token_pages(&pages, &bytes, steps).is_err(),
-                "{pages:?}"
-            );
+            assert!(check_spares(&pages, &bytes, steps).is_err(), "{pages:?}");
         }
     }
 }

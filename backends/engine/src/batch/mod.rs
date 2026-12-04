@@ -476,7 +476,7 @@ pub struct Columns {
     pub max_kv_len: u32,
     /// The restores of recurrent state this batch needs before its forward: each copies the
     /// checkpoint of a request's overwritten contexts at a block boundary into the request's live
-    /// page, from which its row continues (`copy_pages`, picked by the state column of the
+    /// page, from which its row continues (`CopyPages`, picked by the state column of the
     /// position). Where a step checkpoints its state is the device's (`prepare_inputs` writes
     /// each row's `checkpoints`), and which checkpoints the cache keeps is the core's
     /// (`Contexts`' snapshots).

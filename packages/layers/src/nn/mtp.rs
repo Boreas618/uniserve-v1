@@ -55,8 +55,8 @@ pub struct Pass<'a> {
     pub slots: &'a Tensor,
     /// `[rows]` U32 in a chained pass, unbound in the entry pass: the step's token each row's
     /// draft follows (its last standing one), whose state a drafter that keeps an overwritten
-    /// context reads and advances: in a verification the page after that token
-    /// (`hlse::context::Field::token_pages`), which the commit makes the row's live page.
+    /// context reads and advances: in a verification the ring page after that token
+    /// (`hlse::context::Field::token_pages`), which the commit makes the row's current one.
     pub last: &'a Tensor,
     /// The tokens of a row's span: one in a chained pass, [`DEFAULT_SPAN`] (the step's own) in
     /// the entry pass.

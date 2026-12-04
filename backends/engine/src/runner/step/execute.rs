@@ -236,13 +236,6 @@ struct Stated<'a> {
     /// `[tokens]` U32: each token's id, as `prepare_inputs` computed it: what a slot's token
     /// history takes of the positions its row commits.
     ids: &'a Tensor,
-    /// `[fields, rows]` I64: each row's live page of each layer field, for a model that keeps a
-    /// recurrent state: what the state after each row's last standing token is copied into.
-    state_pages: Option<&'a Tensor>,
-    /// `[fields, tokens]` I64: at a stride above one, the step page each token kept each layer
-    /// field's state in, as `prepare_inputs` checked it, with each live row's last token aliased
-    /// to its live page so `copy_pages` skips rows whose drafts all stand.
-    step_pages: Option<&'a Tensor>,
 }
 
 /// `tensor`, lent to an operator that takes it when it is bound, or as no tensor.
@@ -280,12 +273,12 @@ impl StepRunner {
     /// `commit` operator (`hlse::progress::Commit`) over the step's rows, which also advances
     /// each slot's token history by the ids its row commits for a model whose layers read them
     /// (`slots`, the context table) and, where the slots keep draft distributions, installs the
-    /// distributions each row's proposal was drawn from with it, then, for a step of
+    /// distributions each row's proposal was drawn from with it and advances each slot's
+    /// recurrent-state ring to the page after its row's last standing token, then, for a step of
     /// a stride above one, the moves it states: the standing tokens' entries of every appended
     /// context (one `compact_entries` over every context's views, each with the cache slots
-    /// `prepare_inputs` stated of its layer) and the state after each row's last standing token into its live
-    /// pages (`copy_pages`, from the step's token pages). Returns `[rows]` U32, the positions each
-    /// row committed (`u32::MAX` for a row error), which the step reads back.
+    /// `prepare_inputs` stated of its layer). Returns `[rows]` U32, the positions each row
+    /// committed (`u32::MAX` for a row error), which the step reads back.
     ///
     /// # Errors
     ///
@@ -333,7 +326,6 @@ impl StepRunner {
         let (positions, drawn, parents) = step.prepared;
 
         let committed = ops::empty(rows, DType::U32)?;
-        let state_from = ops::empty(rows, DType::I32)?;
         let cache_from = ops::empty(tokens, DType::I32)?;
         let cache_into = ops::empty(tokens, DType::I32)?;
         let progress = self.column(Column::Progress, (rows, columns::PROGRESS_FIELDS))?;
@@ -359,10 +351,11 @@ impl StepRunner {
             penalties: ops::operand(self.slots.counts())?,
             history: lent(self.slots.context())?,
             committed: ops::operand(&committed)?,
-            state_from: ops::operand(&state_from)?,
+            rotation: ops::operand(self.slots.rotation())?,
             cache_from: ops::operand(&cache_from)?,
             cache_into: ops::operand(&cache_into)?,
             vocabulary: u64::from(self.model.vocabulary()),
+            ring: self.state.as_ref().map_or(1, State::ring) as u64,
         })?;
 
         // A row of one token stands as its prefix or not at all, and a staged row stands whole:
@@ -403,35 +396,87 @@ impl StepRunner {
                     from: ops::operand(&cache_from)?,
                 })?;
             }
-            if let (Some(state), Some(live)) = (self.state.as_ref(), step.state_pages) {
-                let token_pages = step.step_pages.ok_or_else(|| {
-                    Error::Invariant("a strided step whose token pages were not checked".into())
-                })?;
-                copy_pages(state, (live, token_pages), &state_from)?;
-            }
         }
         Ok(committed)
     }
 }
 
-/// Copies, for each row `r` whose `pick[r]` is non-negative, the page of every layer field that
-/// column `pick[r]` of `from` names into the page `into[f, r]` names, inside the arena `state`
-/// lends (`copy_pages`): `into` `[fields, rows]` and `from` `[fields, sources]` I64 byte offsets,
-/// `pick` `[rows]` I32.
-pub(super) fn copy_pages(
-    state: &State,
-    (into, from): (&Tensor, &Tensor),
-    pick: &Tensor,
-) -> Result<()> {
-    let arena = state.arena.typed(DType::U8)?;
-    ops::call::<ops::rows::CopyPages>(ops::rows::PagesArgs {
-        arena: ops::operand(&arena)?,
-        into: ops::operand(&into.contiguous()?)?,
-        from: ops::operand(&from.contiguous()?)?,
-        pick: ops::operand(pick)?,
-        bytes: ops::operand(&state.bytes)?,
-    })?;
-    Ok(())
+impl StepRunner {
+    /// Settles the state rings of the request slots `slot` names, every one for `None`, into
+    /// their live blocks (`hlse::progress`, the slots' rings): a slot whose rotation names a
+    /// spare page has that page of every layer field copied into its live block
+    /// (`hlse::context::CopyPages`), and every settled slot's rotation returns to its live
+    /// block. The copies and the reset are issued on the runner's stream behind every step
+    /// launched before, and the rotation is read on the device, so they settle whatever those
+    /// steps commit.
+    ///
+    /// The base settles a ring before the slot's live block leaves the runner's rings: before a
+    /// lend copies the request's live block to another engine, and before a switch to another
+    /// shape, whose rings hold other spares. Nothing is copied for a runner of no strided bucket,
+    /// whose rings are the live blocks alone.
+    ///
+    /// # Errors
+    ///
+    /// A slot outside the runner's; what the operators refuse.
+    pub(crate) fn settle(&self, slot: Option<u32>) -> Result<()> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(());
+        };
+        let Some(spares) = state.spares.as_ref() else {
+            return Ok(());
+        };
+        let slots = self.config.slots as usize;
+        let (first, count) = match slot {
+            Some(slot) => (columns::slot_row(slot, self.config.slots)? as usize, 1),
+            None => (0, slots),
+        };
+        let (fields, ring) = (state.aligns.dim(0)?, state.ring());
+        let arena = state.arena.typed(DType::U8)?;
+
+        self.graphs.run_eager(0, || -> nn::Result<()> {
+            let device = state.table.device();
+
+            // The slots' live blocks, `[count, fields]` page indices at each field's alignment
+            // (`NO_PAGE` for a slot that holds none), as `[fields, count]` byte offsets.
+            let live = state
+                .table
+                .narrow(0, first, count)?
+                .narrow(1, 0, 1)?
+                .reshape((count, fields))?;
+            // `u32::MAX` names no page.
+            let held = live.ne(u32::MAX)?;
+            let aligns = state.aligns.to_dtype(DType::I64)?.unsqueeze(0)?;
+            let into = live
+                .to_dtype(DType::I64)?
+                .broadcast_mul(&aligns)?
+                .transpose(0, 1)?
+                .contiguous()?;
+
+            // Slot `s`'s spare `i` is column `s · (ring − 1) + i` of the spares: its ring page
+            // `i + 1`. A slot whose ring stands at its live block, or that holds none, copies
+            // nothing (−1).
+            let rotation = self.slots.rotation().narrow(0, first, count)?;
+            let column = Tensor::arange(first as i64, (first + count) as i64, device)?
+                .affine((ring - 1) as f64, -1.0)?
+                .add(&rotation.to_dtype(DType::I64)?)?;
+            let moved = rotation.gt(0_u32)?.mul(&held)?;
+            let none = Tensor::full(-1_i64, count, device)?;
+            let pick = moved.where_cond(&column, &none)?.to_dtype(DType::I32)?;
+
+            let from = spares.reshape((fields, slots * (ring - 1)))?;
+            ops::call::<ops::rows::CopyPages>(ops::rows::PagesArgs {
+                arena: ops::operand(&arena)?,
+                into: ops::operand(&into)?,
+                from: ops::operand(&from)?,
+                pick: ops::operand(&pick)?,
+                bytes: ops::operand(&state.bytes)?,
+            })?;
+
+            // Behind the copies on the stream: every settled ring stands at its live block.
+            rotation.zero_set()?;
+            Ok(())
+        })
+    }
 }
 
 impl StepRunner {
@@ -496,14 +541,14 @@ impl StepRunner {
         } = prepared;
 
         let queries = self.column(Column::Queries, rows)?;
-        // The state the step's overwritten contexts read and write: the rows' live pages, with
-        // their checkpoints and, at a stride above one, the step's token pages with each live
-        // row's final token aliased to its live page.
+        // The state the step's overwritten contexts read and write: the ring page that holds
+        // each row's state, with their checkpoints and, at a stride above one, the ring page
+        // each token keeps its state after in.
         let lent_state = match (self.state.as_ref(), state_pages.as_ref()) {
             (Some(state), Some(live)) => Some(self.state_columns(
                 state,
-                (live, &checkpoints, &checkpoint_pages, &queries),
-                (step_pages.as_ref(), rows, tokens, stride),
+                (live, &checkpoints, &checkpoint_pages),
+                (step_pages.as_ref(), stride),
             )?),
             _ => None,
         };
@@ -680,8 +725,6 @@ impl StepRunner {
             proposal: step_out.propose.as_ref(),
             prepared: (&positions, &drawn, &parents),
             ids: &ids,
-            state_pages: state_pages.as_ref(),
-            step_pages: lent_state.as_ref().and_then(|lent| lent.tokens.as_ref()),
         };
         let committed = self.commit(&step, (rows, tokens), &pages)?;
 
@@ -1010,6 +1053,9 @@ impl Runner for StepRunner {
             )));
         }
 
+        // The slots' state rings return to their live blocks behind the steps the serving
+        // shape launched: the shape that serves next keeps the spares of its own rings.
+        self.settle(None)?;
         shape.graphs.take_over(&self.graphs)?;
         self.exchange(&mut shape);
         // The shape that serves now reads the slots' next tokens from its own future when the
@@ -1050,6 +1096,7 @@ impl Runner for StepRunner {
 
         match self.kept.take() {
             Some((kept, mut shape)) if kept == number => {
+                self.settle(None)?;
                 shape.graphs.take_over(&self.graphs)?;
                 self.exchange(&mut shape);
                 shape.slots.carry(&self.slots)?;
@@ -1255,6 +1302,18 @@ impl Runner for StepRunner {
             Some(hook) => hook(PageWork::Ended),
             None => Ok(()),
         }
+    }
+
+    fn settle_slot(&mut self, slot: u32) -> Result<()> {
+        if self
+            .state
+            .as_ref()
+            .is_none_or(|state| state.spares.is_none())
+        {
+            return Ok(());
+        }
+        self.settle(Some(slot))?;
+        self.graphs.wait()
     }
 }
 

@@ -8,6 +8,12 @@
 //   across all `fields` simultaneously (`fields <= 128` finishes in a single pass with hardware
 //   `__syncthreads_and` reduction, scanning checkpoint columns top-down to stop at the highest
 //   complete boundary).
+// - Resolves each row's recurrent-state pages through its slot's ring: page 0 the live block the
+//   state table names, pages `1 .. ring` the slot's spare pages, and `rotation[slot]` the ring
+//   page that holds the state now. The state is read from that page; at a stride above one each
+//   token but the last keeps the state after it in the ring page `(rotation + 1 + t) % ring`,
+//   and the last token in the page it was read from, so the commit makes the accepted token's
+//   page the live one by advancing the rotation, with no copy.
 // - On decode/verification steps (`extent <= 16`), parallelizes KV `slots` across all
 //   `layers * extent` pairs and recurrent `step_pages` across all `fields * extent` pairs
 //   instead of iterating serially over layers and fields.
@@ -172,6 +178,79 @@ __device__ __forceinline__ bool compute_token_outputs(
   return is_staged;
 }
 
+// The byte offset of ring page `index` of layer field `f` of the row on slot `slot`: page 0 the
+// live block (`live`, a page index at the field's alignment, checked against the arena's held
+// bytes), page `i >= 1` the slot's spare `i - 1` (`spares[f, slot, i - 1]`, checked against the
+// mapped step pages). `kNoPage` for a row of no live block, a slot of no spares or a page outside
+// its bound, the last two also setting `kBeyond` in `refusal`.
+__device__ __forceinline__ int64_t ring_page(
+    int64_t f,
+    int64_t index,
+    uint32_t live,
+    int64_t align_f,
+    int64_t span_f,
+    const int64_t* spares,
+    int64_t slot,
+    int64_t spare_slots,
+    int64_t ring,
+    int64_t held_bytes,
+    int64_t step_first,
+    int64_t step_end,
+    uint32_t& refusal) {
+  if (live == kNone) {
+    return kNoPage;
+  }
+  if (index == 0) {
+    const int64_t at = static_cast<int64_t>(live) * align_f;
+    if (at + span_f > held_bytes) {
+      refusal |= kBeyond;
+      return kNoPage;
+    }
+    return at;
+  }
+  if (slot >= spare_slots || index >= ring) {
+    refusal |= kBeyond;
+    return kNoPage;
+  }
+  const int64_t at = spares[(f * spare_slots + slot) * (ring - 1) + index - 1];
+  if (at < step_first || at + span_f > step_end) {
+    refusal |= kBeyond;
+    return kNoPage;
+  }
+  return at;
+}
+
+// The page that keeps layer field `f`'s state after token `t` of a row of `count` tokens whose
+// state is in ring page `current`: the last token's in `current` itself (read and written in
+// place, as a step of one token keeps its state), every earlier token's in the ring page
+// `(current + 1 + t) % ring`, none of which is the one read. `kNoPage` for a token past the
+// row's count and for a row of no live block.
+__device__ __forceinline__ int64_t token_page(
+    int64_t f,
+    int64_t t,
+    int32_t count,
+    int64_t current,
+    uint32_t live,
+    int64_t align_f,
+    int64_t span_f,
+    const int64_t* spares,
+    int64_t slot,
+    int64_t spare_slots,
+    int64_t ring,
+    int64_t held_bytes,
+    int64_t step_first,
+    int64_t step_end,
+    uint32_t& refusal) {
+  if (t >= static_cast<int64_t>(count) || static_cast<int64_t>(count) > ring) {
+    return kNoPage;
+  }
+  const int64_t index =
+      (t + 1 == static_cast<int64_t>(count)) ? current : (current + 1 + t) % ring;
+  return ring_page(
+      f, index, live, align_f, span_f, spares, slot, spare_slots, ring, held_bytes, step_first,
+      step_end, refusal);
+}
+
 }  // namespace
 
 extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
@@ -204,10 +283,12 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
     int32_t* draft_rows,
     const int64_t* bound,
     const int64_t* state_bytes,
-    const int64_t* token_pages,
+    const int64_t* spares,
+    const uint32_t* rotation,
     int64_t* step_pages,
     int64_t token_columns,
-    int64_t token_stride,
+    int64_t spare_slots,
+    int64_t ring,
     int64_t align,
     int64_t page_bytes,
     int64_t tokens,
@@ -262,9 +343,20 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
 
   uint32_t local_refused = 0u;
 
+  // The ring page that holds the slot's state now (0 the live block): read only for a row on a
+  // request slot of a model that keeps a recurrent state. A row of more tokens than its ring
+  // holds pages for keeps no state after its tokens and is refused.
+  const int64_t current =
+      (fields > 0 && slot < spare_slots) ? static_cast<int64_t>(rotation[slot]) : 0;
+  const bool ring_short = (token_columns > 0) && (fields > 0) &&
+                          (static_cast<int64_t>(count) > ring) && (slot < spare_slots);
+  if (ring_short) {
+    local_refused |= kBeyond;
+  }
+
   // Stage 1: recurrent state live pages and highest complete checkpoint column across `fields`.
+  const uint32_t* st_row = state_tables + row * fields * columns;
   {
-    const uint32_t* st_row = state_tables + row * fields * columns;
     const int64_t first_col = static_cast<int64_t>(length) / page_tokens + 1;
     const int64_t end_col = end_pos / page_tokens;
     const int64_t last_col = (end_col < columns - 1) ? end_col : (columns - 1);
@@ -296,17 +388,18 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
       const uint32_t live = st_row[f];
       const uint32_t held = (kept > 0) ? st_row[kept * fields + f] : kNone;
 
-      const bool live_beyond =
-          (live != kNone) && (static_cast<int64_t>(live) * align_f + span_f > held_bytes);
       const bool held_beyond =
           (held != kNone) && (static_cast<int64_t>(held) * align_f + span_f > held_bytes);
 
+      // The state is read from (and its last token's written into) the ring page the slot's
+      // rotation names: the live block, or a spare a verification's commit made current.
       const int64_t out_at = f * rows_count + row;
-      state_pages[out_at] =
-          (live == kNone || live_beyond) ? kNoPage : (static_cast<int64_t>(live) * align_f);
+      state_pages[out_at] = ring_page(
+          f, current, live, align_f, span_f, spares, slot, spare_slots, ring, held_bytes,
+          step_first, step_end, local_refused);
       checkpoint_pages[out_at] =
           (held == kNone || held_beyond) ? kNoPage : (static_cast<int64_t>(held) * align_f);
-      if (live_beyond || held_beyond) {
+      if (held_beyond) {
         local_refused |= kBeyond;
       }
     }
@@ -357,13 +450,10 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
         const int64_t t = idx - f * ext;
         const int64_t at = first + t;
         if (at < token_columns) {
-          const int64_t span = state_bytes[f];
-          const int64_t sp = token_pages[f * token_stride + at];
-          const bool outside = (sp < step_first) || (sp + span > step_end);
-          step_pages[f * token_columns + at] = outside ? kNoPage : sp;
-          if (outside) {
-            local_refused |= kBeyond;
-          }
+          step_pages[f * token_columns + at] = token_page(
+              f, t, count, current, st_row[f], static_cast<int64_t>(state_aligns[f]),
+              state_bytes[f], spares, slot, spare_slots, ring, held_bytes, step_first, step_end,
+              local_refused);
         }
       }
     }
@@ -455,13 +545,10 @@ extern "C" __global__ void __launch_bounds__(kThreads) prepare_inputs(
 
       if (at < token_columns) {
         for (int64_t f = 0; f < fields; ++f) {
-          const int64_t span = state_bytes[f];
-          const int64_t sp = token_pages[f * token_stride + at];
-          const bool outside = (sp < step_first) || (sp + span > step_end);
-          step_pages[f * token_columns + at] = outside ? kNoPage : sp;
-          if (outside) {
-            local_refused |= kBeyond;
-          }
+          step_pages[f * token_columns + at] = token_page(
+              f, t, count, current, st_row[f], static_cast<int64_t>(state_aligns[f]),
+              state_bytes[f], spares, slot, spare_slots, ring, held_bytes, step_first, step_end,
+              local_refused);
         }
       }
     }

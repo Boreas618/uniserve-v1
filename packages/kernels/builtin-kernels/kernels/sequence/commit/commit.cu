@@ -5,7 +5,8 @@
 // - `hlse_commit`: one warp (32 threads) per request row, committing either a staged prompt
 //   chunk or a device verification row's standing root-to-node path (compacting tree branches into
 //   `cache_from`/`cache_into`, updating slot length/future/positions/history/penalties, and
-//   setting `state_from` for multi-token recurrent state copy).
+//   advancing the slot's recurrent-state ring `rotation` to the page that keeps the state after
+//   the last standing token, which makes it the live one without moving a byte).
 // - `hlse_commit_distributions`: eight warps (256 threads) per `(row, column, vocab_tile)`
 //   launched behind `hlse_commit` on the same stream to copy each installed proposal's draft
 //   distributions into its request slot.
@@ -131,7 +132,7 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
     int32_t* penalties,
     uint32_t* history,
     uint32_t* committed,
-    int32_t* state_from,
+    uint32_t* rotation,
     int32_t* cache_from,
     int32_t* cache_into,
     int64_t slots,
@@ -141,7 +142,8 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
     int32_t width,
     int32_t stands_all,
     int32_t proposes,
-    int32_t history_len) {
+    int32_t history_len,
+    int32_t ring) {
   const int64_t row = static_cast<int64_t>(blockIdx.x);
   const int32_t lane = static_cast<int32_t>(threadIdx.x);
 
@@ -159,10 +161,6 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
   const int64_t logits = static_cast<int64_t>(samp[0]);
   const int32_t logits_rows = static_cast<int32_t>(samp[1]);
   const bool counts_penalties = (samp[2] & 1u) != 0u;
-
-  if (lane == 0) {
-    state_from[row] = -1;
-  }
 
   if (slot >= slots) {
     if (lane == 0) {
@@ -273,9 +271,13 @@ extern "C" __global__ void __launch_bounds__(32) hlse_commit(
         future_parents[slot * width] = -1;
         logical[slot] = positions[at] + 1;
         sampling[slot] = drawn[at] + 1;
-        if (count > 1) {
-          // The state after the last standing token is the live state the slot continues from.
-          state_from[row] = static_cast<int32_t>(at);
+        if (count > 1 && ring > 1 && last + 1 < count) {
+          // `prepare_inputs` kept the state after token `t < count - 1` in ring page
+          // `(rotation + 1 + t) % ring` and after the last token in the page it read: the
+          // state after the last standing token is the slot's live state from now on. A row
+          // all of whose tokens stand keeps its rotation.
+          const uint32_t turned = rotation[slot] + 1u + static_cast<uint32_t>(last);
+          rotation[slot] = turned % static_cast<uint32_t>(ring);
         }
       }
       propose_row(

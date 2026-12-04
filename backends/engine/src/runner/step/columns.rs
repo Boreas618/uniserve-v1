@@ -49,7 +49,7 @@
 //! | [`Column::Seeds`] | U32 `[R, 2]` | each row's random stream, its key's low and high words | `0` |
 //! | [`Column::StagedIds`] | U32 `[T]` | the ids the host stages, a prompt's; [`NOT_STAGED`] for a token its slot's progress supplies | [`NOT_STAGED`] |
 //! | [`Column::StagedFollowing`] | U32 `[R]` | the prompt token after each staged row's last token (`hlse::progress::PrepareArgs::staged_following`); [`NO_SLOT`] where the row's own choice comes next | [`NO_SLOT`] |
-//! | [`Column::Bound`] | I64 `[3]` | the bytes of the arena's region it held when the step was staged, which a table entry may name, then the first byte and the end of the mapped step pages the runner's token pages lie in (`hlse::progress::PrepareArgs::bound`) | |
+//! | [`Column::Bound`] | I64 `[3]` | the bytes of the arena's region it held when the step was staged, which a table entry may name, then the first byte and the end of the mapped step pages the runner's spare ring pages lie in (`hlse::progress::PrepareArgs::bound`) | |
 //!
 //! ## Token ids
 //!
@@ -65,9 +65,10 @@
 //! A model that keeps a recurrent state keeps each request's state in pages of the arena, which
 //! its row of the state table names (`crate::memory::pool`): `prepare_inputs` reads the row's
 //! live pages and the pages of the checkpoint it keeps from the table of the row's slot, so no
-//! column states them. A row of a stride above one keeps the state after each token in the
-//! rank's token pages, and the commit copies the state after the last token that stands into
-//! the row's live pages (`copy_pages`).
+//! column states them. Each request slot's state ring is its live pages and the runner's spares
+//! for the slot, with the ring page that holds the state now in the slots' rotation table: a row
+//! of a stride above one keeps the state after each token in a page of its ring, and the commit
+//! turns the rotation to the page after the last token that stands, copying nothing.
 //!
 //! The scheduler states indices as `i32` with `-1` for "none". On the device an index column
 //! is U32, and what `-1` becomes follows from the kernel that reads the entry:
@@ -93,8 +94,8 @@
 //!
 //! Every page `prepare_inputs` turns into an address is checked on the device against
 //! [`Column::Bound`]: a KV page or a state page against the extent of the arena's region it held
-//! when the step was staged (`crate::memory::pool::Extent`), a strided step's token page against
-//! the mapped step pages the runner's state lies in, the arena's own or a spare segment's. A
+//! when the step was staged (`crate::memory::pool::Extent`), a spare ring page against the
+//! mapped step pages the runner's state lies in, the arena's own or a spare segment's. A
 //! column, not a word the arena writes, so every replay reads the bounds of its own step, in the
 //! order the worker issued the steps and the arena's changes of segments: a give-back shrinks the
 //! extent before it unmaps a segment, and a restore grows it only once the segment is mapped

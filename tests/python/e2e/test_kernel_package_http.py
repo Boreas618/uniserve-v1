@@ -1048,24 +1048,25 @@ def test_speculation_turns_on_and_off_in_place_under_requests(
     """A deployment turns speculation on and off in place, and every request
     is served.
 
-    Qwen3.6 serves as its model package without drafts: its request slots
-    hold one next token a row, and its arena lays out no token pages, the
-    pages a strided step keeps the recurrent state after each of its tokens
-    in. While a closed loop of greedy requests runs, the package states
-    ``speculative_config.num_draft_tokens`` 3: a generation inside the
-    serving engine, whose verifications continue from four tokens a row. Its
-    shape holds a slot future of its own and token pages of its own, made
-    beside the serving shape and handed each slot's next token at the switch.
-    It commits, and the package then states no drafts again, a generation
-    that commits as well and releases those pages. No request fails,
-    requests keep completing after each commit, and a switch changes no
-    response beyond the serving's own batch variance: every response kept
-    after the first update began holds, by vLLM's near-tie rule with its top
-    5 tokens, to some response of its prompt served before the update
-    (:data:`REFERENCE_RESPONSES` of each, :func:`chat.assert_close_to_any`).
-    Where it first differs from all of them, some such response with the
-    same prefix ranks its token among its 5, and it ranks that response's
-    token among its own.
+    Qwen3.6 serves as its model package without drafts: its request slots hold
+    one next token a row, and its arena lays out no spare pages, the pages of
+    each request slot's state ring a strided step keeps the recurrent state
+    after each of its tokens in. While a closed loop of greedy requests runs,
+    the package states ``speculative_config.num_draft_tokens`` 3: a generation
+    inside the serving engine, whose verifications continue from four tokens a
+    row. Its shape holds a slot future of its own and spare pages of its own,
+    made beside the serving shape and handed each slot's next token at the
+    switch. It commits, and the package then states no drafts again, a
+    generation that commits as well, copying each slot's state from the ring
+    page that holds it into its live block at the switch, and releases those
+    pages. No request fails, requests keep completing after each commit, and a
+    switch changes no response beyond the serving's own batch variance: every
+    response kept after the first update began holds, by vLLM's near-tie rule
+    with its top 5 tokens, to some response of its prompt served before the
+    update (:data:`REFERENCE_RESPONSES` of each,
+    :func:`chat.assert_close_to_any`). Where it first differs from all of them,
+    some such response with the same prefix ranks its token among its 5, and it
+    ranks that response's token among its own.
 
     The reference is that set rather than the prompt's first response because
     greedy responses of one prompt differ with the batch they are served in,

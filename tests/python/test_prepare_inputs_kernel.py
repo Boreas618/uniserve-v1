@@ -160,7 +160,9 @@ def launch(
     staged_following: torch.Tensor | None = None,
     bound: int = UNBOUNDED,
     steps: tuple[int, int] = (0, UNBOUNDED),
-    token_pages: torch.Tensor | None = None,
+    spares: torch.Tensor | None = None,
+    rotation: torch.Tensor | None = None,
+    step_tokens: int = 0,
     align: int = 256,
     page_bytes: int = 256,
     block: int = 4,
@@ -173,8 +175,11 @@ def launch(
     with a sentinel first. ``bound`` is the bytes of the arena a table entry
     may name, ``align`` and ``page_bytes`` a KV page's alignment and bytes;
     a state page's bytes default to its field's alignment. ``steps`` is the
-    first byte and the end of the mapped step pages, and ``token_pages``
-    ``[fields, tokens]`` each token's step page, none by default.
+    first byte and the end of the mapped step pages. ``spares`` is
+    ``[fields, slots, ring - 1]`` the byte offsets of each slot's spare ring
+    pages and ``rotation`` ``[slots]`` the ring page each slot's state stands
+    at, a ring of the live block alone at page 0 by default; ``step_tokens``
+    is the step's token columns, none by default.
     ``draft_draws`` is the draws a drafter that draws its drafts takes after
     each token beside the token's own two.
     """
@@ -210,9 +215,13 @@ def launch(
         state_bytes = state_aligns.to(torch.int64)
     if staged_following is None:
         staged_following = u32([NONE] * count)
-    if token_pages is None:
-        token_pages = torch.empty((max(fields, 1), 0), dtype=torch.int64).cuda()
-    token_columns = token_pages.shape[1]
+    if spares is None:
+        spares = torch.empty(
+            (max(fields, 1), slots_count - 1, 0), dtype=torch.int64
+        ).cuda()
+    _, spare_slots, spared = spares.shape
+    if rotation is None:
+        rotation = u32([0] * spare_slots)
 
     outputs = {
         "ids": u32([9] * tokens),
@@ -235,7 +244,9 @@ def launch(
         "drawn": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
         "draft_rows": torch.full((tokens,), 9, dtype=torch.int32).cuda(),
     }
-    step_pages = torch.full(token_pages.shape, 9, dtype=torch.int64).cuda()
+    step_pages = torch.full(
+        (max(fields, 1), step_tokens), 9, dtype=torch.int64
+    ).cuda()
     from cuda.bindings import driver
 
     bound_tensor = i64([bound, *steps])
@@ -257,12 +268,14 @@ def launch(
         *outputs.values(),
         bound_tensor,
         state_bytes,
-        token_pages,
+        spares,
+        rotation,
         step_pages,
     ]
     scalar_args = [
-        token_columns,
-        token_pages.stride(0),
+        step_tokens,
+        spare_slots,
+        spared + 1,
         align,
         page_bytes,
         tokens,
@@ -749,21 +762,90 @@ def test_a_state_page_past_the_arenas_bound_is_no_page_and_refuses_its_row(
     assert as_int(out["refused"]) == [DENIED, DENIED | BEYOND, DENIED | BEYOND]
 
 
-def test_a_token_page_outside_the_mapped_step_pages_is_no_page_and_refuses(
+def ring_pages(
+    rows: list[list[int]],
+    live: list[list[int]],
+    aligns: list[int],
+    spares: list[list[list[int]]],
+    rotation: list[int],
+    tokens: int,
+) -> list[list[int]]:
+    """The step page of each layer field and token the operator's contract
+    states for ``rows`` (``[slot, first, count, extent, ...]``), each with
+    its live block ``live[row][field]``: token ``t`` of a row of ``count``
+    keeps its state in its slot's ring page ``(rotation + 1 + t) % ring``,
+    the last in page ``rotation`` it reads, where page 0 is the live block
+    and page ``i`` the spare ``spares[field][slot][i - 1]``; a padding token
+    and every token of a row of more tokens than its ring keep none.
+    """  # noqa: D205
+    ring = len(spares[0][0]) + 1
+    pages = [[NO_PAGE] * tokens for _ in aligns]
+    for row, (slot, first, count, extent, *_) in enumerate(rows):
+        if count > ring:
+            continue
+        current = rotation[slot]
+        for t in range(min(count, extent)):
+            index = current if t + 1 == count else (current + 1 + t) % ring
+            for f, align in enumerate(aligns):
+                pages[f][first + t] = (
+                    live[row][f] * align
+                    if index == 0
+                    else spares[f][slot][index - 1]
+                )
+    return pages
+
+
+def test_each_token_keeps_its_state_in_its_slots_ring(kernel: Any) -> None:
+    # One layer field of pages of 512 bytes; rings of four pages: the live
+    # block and three spares a slot, mapped at [8192, 12800). Slot 0 stands
+    # at ring page 2 and verifies four tokens; slot 1 at its live block
+    # three, the fourth column padding; slot 2 at page 1 five, more than its
+    # ring holds.
+    spares = [[[8192 + (s * 3 + i) * 512 for i in range(3)] for s in range(3)]]
+    rotation = [2, 0, 1]
+    live = [[3], [4], [5]]
+    rows = [
+        [0, 0, 4, 4, 0, NONE],
+        [1, 4, 3, 4, 0, NONE],
+        [2, 8, 5, 5, 0, NONE],
+    ]
+    out = launch(
+        kernel,
+        rows=u32(sum(rows, [])).reshape(3, 6),
+        tables=u32([5, 6, 7, 8, 9, 10]).reshape(1, 3, 2),
+        tokens=13,
+        width=5,
+        page=4,
+        state_tables=u32(sum(live, [])).reshape(3, 1, 1),
+        state_aligns=u32([512]),
+        steps=(8192, 12800),
+        spares=i64(sum(sum(spares, []), [])).reshape(1, 3, 3),
+        rotation=u32(rotation),
+        step_tokens=13,
+    )
+
+    assert as_int(out["step_pages"].flatten()) == sum(
+        ring_pages(rows, live, [512], spares, rotation, 13), []
+    )
+    # Slot 0's tokens: its spare 2, its live block, its spares 0 and 1, the
+    # last the page it reads.
+    assert as_int(out["step_pages"][0, :4]) == [9216, 1536, 8192, 8704]
+    # Every row reads the ring page its rotation names.
+    assert as_int(out["state_pages"].flatten()) == [8704, 2048, 11264]
+    assert as_int(out["refused"]) == [0, 0, BEYOND]
+
+
+def test_a_spare_page_outside_the_mapped_step_pages_is_no_page_and_refuses(
     kernel: Any,
 ) -> None:
-    # Two verification rows of two tokens each over two layer fields of pages
-    # of 512 bytes, whose step pages are mapped at [8192, 10240). Field 0:
-    # row 0's tokens keep their state in pages 8192 and 8704; row 1's token 1
-    # names 9728, whose page ends at the mapped end, and its token 0 a page
-    # 150 GiB past it, as a wild offset into a reserved spare segment would.
-    # Field 1's pages all lie inside. The token pages are the head of pages
-    # laid out for six tokens, as a runner lends a narrower step's.
+    # Two verification rows of two tokens over two layer fields of pages of
+    # 512 bytes, in rings of two pages whose spares are mapped at
+    # [8192, 10240). Slot 0 stands at its live block: its token 0 keeps its
+    # state in its spare. Slot 1 stands at its spare, which for field 0 is a
+    # page 150 GiB past the mapping, as a wild offset into a reserved spare
+    # segment would be: its token 0 keeps its state in the live block, and
+    # its token 1 and the state it reads name no page of field 0.
     wild = 8192 + 150 * (1 << 30)
-    laid = i64(
-        [8192, 8704, wild, 9728, 0, 0]
-        + [9216, 9728, 9216, 8704, 0, 0]
-    ).reshape(2, 6)  # fmt: skip
     rows = u32(
         [
             0, 0, 2, 2, 0, NONE,
@@ -780,13 +862,16 @@ def test_a_token_page_outside_the_mapped_step_pages_is_no_page_and_refuses(
         state_tables=u32([3, 3, NONE, NONE, 4, 4, NONE, NONE]).reshape(2, 2, 2),
         state_aligns=u32([512, 512]),
         steps=(8192, 10240),
-        token_pages=laid[:, :4],
+        spares=i64([8192, wild, 9216, 9728]).reshape(2, 2, 1),
+        rotation=u32([0, 1]),
+        step_tokens=4,
     )
 
     assert as_int(out["step_pages"].flatten()) == [
-        8192, 8704, NO_PAGE, 9728,
-        9216, 9728, 9216, 8704,
+        8192, 1536, 2048, NO_PAGE,
+        9216, 1536, 2048, 9728,
     ]  # fmt: skip
+    assert as_int(out["state_pages"].flatten()) == [1536, NO_PAGE, 1536, 9728]
     assert as_int(out["refused"]) == [0, BEYOND]
 
 
@@ -834,13 +919,17 @@ def test_wide_prefill_and_many_field_decode_match_contract(
         ]
     ).reshape(2, columns, fields)
     state_aligns = u32([512] * fields)
-    token_pages = i64(
+    # Rings of 48 pages, the live block and 47 spares a slot; slot 2 stands
+    # at ring page 5, slot 1 at its live block.
+    ring = 48
+    spares = [
         [
-            4096 + (f * tokens + t) * 512
-            for f in range(fields)
-            for t in range(tokens)
+            [4096 + ((f * 3 + s) * (ring - 1) + i) * 512 for i in range(47)]
+            for s in range(3)
         ]
-    ).reshape(fields, tokens)
+        for f in range(fields)
+    ]
+    rotation = [0, 0, 5]
     out = launch(
         kernel,
         rows=rows,
@@ -859,8 +948,10 @@ def test_wide_prefill_and_many_field_decode_match_contract(
         state_tables=state_tables,
         state_aligns=state_aligns,
         staged_following=u32([NONE, 999]),
-        steps=(4096, 4096 + fields * tokens * 512),
-        token_pages=token_pages,
+        steps=(4096, 4096 + fields * 3 * (ring - 1) * 512),
+        spares=i64(sum(sum(spares, []), [])).reshape(fields, 3, ring - 1),
+        rotation=u32(rotation),
+        step_tokens=tokens,
         draft_draws=3,
     )
     # Row 0 (slot 2) advances 31 -> 35, crossing page boundary 32 (column 2);
@@ -882,4 +973,7 @@ def test_wide_prefill_and_many_field_decode_match_contract(
         tables[9, 0, 2].item() * page + 2,
     ]
     assert as_int(out["slots"][9, 48:]) == [NONE] * 4
-    assert torch.equal(out["step_pages"], token_pages)
+    live = [[10 + r * 1000 + f for f in range(fields)] for r in range(2)]
+    assert out["step_pages"].cpu().tolist() == ring_pages(
+        rows.cpu().tolist(), live, [512] * fields, spares, rotation, tokens
+    )

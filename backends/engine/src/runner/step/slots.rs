@@ -14,6 +14,7 @@
 //! | `logical`, `sampling`, `lengths` | I32 `[slots + 1]` | the rotary and draw positions of the slot's first future token, and the slot's length: the cache positions it committed |
 //! | `bans` | U32 `[rows, ceil(vocabulary / 32)]` | the ban masks of the step being issued |
 //! | `context` | U32 `[slots + 1, width]` | the `width` token ids before the slot's next row, the oldest first (`hlse::base::token_history`) |
+//! | `rotation` | U32 `[slots + 1]` | the page of the slot's recurrent-state ring that holds its state, 0 its live block (`hlse::progress`) |
 //!
 //! The context table is held only where a forward reads it: for a model whose layers read token
 //! ids (`crate::runner::model::TextModel::token_history`). The distributions table is held only
@@ -41,8 +42,10 @@
 //! - a batch that starts a request on a slot ([`Slots::start`]) sets the slot's counts to the
 //!   request's own history, its future row to no proposal and its parents to a chain, its bias row when the request states a bias or an allowed set,
 //!   its context to the ids before the request's first token of the batch, the model's fill
-//!   id standing for those before the request's first token, and, when the request's first step
-//!   here is a decode, the state the engine that sampled its last token committed;
+//!   id standing for those before the request's first token, its state ring's rotation to its
+//!   live block, where a restored checkpoint or an imported state is written, and, when the
+//!   request's first step here is a decode, the state the engine that sampled its last token
+//!   committed;
 //! - a batch whose rows ban tokens copies its masks to the head of `bans`
 //!   ([`Slots::ban`]);
 //! - a shape of the runner whose rows continue from more next input tokens than `future`
@@ -104,6 +107,7 @@ enum Table {
     Lengths,
     Bans,
     Context,
+    Rotation,
 }
 
 impl Table {
@@ -137,6 +141,7 @@ impl Table {
                 let history = context.map_or(0, |history| history.width as usize);
                 ((held(context.is_some()), history).into(), DType::U32)
             }
+            Self::Rotation => ((slots + 1).into(), DType::U32),
         }
     }
 }
@@ -154,6 +159,7 @@ struct Held {
     sampling: Tensor,
     lengths: Tensor,
     bans: Tensor,
+    rotation: Tensor,
 }
 
 /// The request slots' device state (module documentation).
@@ -736,6 +742,7 @@ impl Slots {
             sampling: table(Table::Sampling)?,
             lengths: table(Table::Lengths)?,
             bans: table(Table::Bans)?,
+            rotation: table(Table::Rotation)?,
         };
         let context = context
             .map(|history| Ok::<_, Error>((table(Table::Context)?, history)))
@@ -827,6 +834,13 @@ impl Slots {
     /// each slot's first future token takes.
     pub(crate) const fn lengths(&self) -> &Tensor {
         &self.tables.lengths
+    }
+
+    /// The rotations of the slots' recurrent-state rings, `[slots + 1]` U32, the padding row
+    /// included: the ring page that holds each slot's state, 0 its live block. Every shape of the
+    /// runner shares it.
+    pub(crate) const fn rotation(&self) -> &Tensor {
+        &self.tables.rotation
     }
 
     /// The ban masks, `[rows, ceil(vocabulary / 32)]` U32.
@@ -1001,6 +1015,11 @@ impl Slots {
 
             let chain: Vec<i32> = (-1..self.width as i32 - 1).collect();
             self.write(Table::Parents, row, &chain)?;
+
+            // The request's state starts in its live block, where a restored checkpoint or an
+            // imported state is written before its first row: the ring the slot's previous
+            // request left rotated names a spare page that is not the request's.
+            self.zero(Table::Rotation, u64::from(own) * 4, 1)?;
 
             if decode {
                 self.start_decode(new.slot, columns)?;

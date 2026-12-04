@@ -126,6 +126,9 @@ class Progress:
     #: The ids before each slot's next token, the oldest first, for a model
     #: whose layers read them; ``None`` for one that reads none.
     history: list[list[int]] | None = None
+    #: The ring page each slot's recurrent state stands at, for a model that
+    #: keeps one, and the padding row's.
+    rotation: list[int] = field(default_factory=list)
 
     @classmethod
     def blank(
@@ -148,6 +151,7 @@ class Progress:
             ]
             if history
             else None,
+            rotation=[s % 3 for s in range(slots + 1)],
         )
 
 
@@ -168,6 +172,8 @@ class Step:
     ids: list[int] | None = None
     vocabulary: int = 64
     width: int = 4
+    #: The pages of each slot's recurrent-state ring.
+    ring: int = 4
     outputs: dict = field(default_factory=dict)
 
     def id_column(self) -> list[int]:
@@ -181,7 +187,6 @@ def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
     rows = len(step.rows)
     tokens = len(step.positions)
     committed = [0] * rows
-    state = [-1] * rows
     # A token of no row keeps what it held (`run` starts it at 9); every
     # token of a row moves nothing unless its row compacts a path.
     moves = [[9] * tokens, [9] * tokens]
@@ -276,8 +281,11 @@ def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
         after.future_parents[slot][0] = -1
         after.logical[slot] = step.positions[first + last] + 1
         after.sampling[slot] = step.drawn[first + last] + 1
-        if count > 1:
-            state[row] = first + last
+        # The ring turns to the page that keeps the state after the last
+        # standing token, which is the page the step read when every token
+        # stands.
+        if count > 1 and step.ring > 1 and last + 1 < count:
+            after.rotation[slot] = (after.rotation[slot] + 1 + last) % step.ring
         propose(row, slot)
         for t in standing:
             if counts:
@@ -289,7 +297,6 @@ def reference(step: Step, progress: Progress) -> tuple[Progress, dict]:
 
     return after, {
         "committed": committed,
-        "state_from": state,
         "cache_from": moves[0],
         "cache_into": moves[1],
     }
@@ -308,9 +315,9 @@ def run(
     logical = i32(progress.logical)
     sampling = i32(progress.sampling)
     penalties = i32(sum(progress.penalties, [])).reshape(-1, step.vocabulary)
+    rotation = u32(progress.rotation)
     # The outputs start at values no rule writes.
     committed = u32([9] * rows)
-    state_from = i32([9] * rows)
     cache_from = i32([9] * tokens)
     cache_into = i32([9] * tokens)
 
@@ -361,7 +368,7 @@ def run(
         ctypes.c_void_p(penalties.data_ptr()),
         ctypes.c_void_p(history_t.data_ptr()),
         ctypes.c_void_p(committed.data_ptr()),
-        ctypes.c_void_p(state_from.data_ptr()),
+        ctypes.c_void_p(rotation.data_ptr()),
         ctypes.c_void_p(cache_from.data_ptr()),
         ctypes.c_void_p(cache_into.data_ptr()),
         ctypes.c_int64(len(progress.penalties)),
@@ -372,6 +379,7 @@ def run(
         ctypes.c_int32(int(step.commit is None)),
         ctypes.c_int32(int(step.proposal is not None)),
         ctypes.c_int32(held),
+        ctypes.c_int32(step.ring),
     ]
     ptrs = (ctypes.c_void_p * len(args))(*[ctypes.addressof(a) for a in args])
     stream = torch.cuda.current_stream().cuda_stream
@@ -387,10 +395,10 @@ def run(
         sampling=ints(sampling),
         penalties=ints(penalties),
         history=ints(history) if history is not None else None,
+        rotation=ints(rotation),
     )
     outputs = {
         "committed": ints(committed),
-        "state_from": ints(state_from),
         "cache_from": ints(cache_from),
         "cache_into": ints(cache_into),
     }
@@ -440,6 +448,7 @@ def tree_step(
         proposal_parents=[list(range(-1, count - 2))],
         vocabulary=vocabulary,
         width=count,
+        ring=count,
     )
 
 
@@ -448,14 +457,15 @@ def check(
 ) -> dict:
     """Runs ``step`` on fresh progress of ``slots`` slots, with a history of
     ``history`` ids a slot when it is not 0, and holds the kernel's progress
-    and outputs to the reference's; returns the outputs.
+    and outputs to the reference's; returns the outputs, with the slots'
+    rotations after the step.
     """  # noqa: D205
     progress = Progress.blank(slots, step.width, step.vocabulary, history)
     expected, outputs = reference(step, progress)
     after, computed = run(kernel, step, progress, block)
     assert computed == outputs
     assert after == expected
-    return computed
+    return {**computed, "rotation": after.rotation}
 
 
 def test_a_chain_commits_its_standing_prefix(kernel: Any) -> None:
@@ -477,11 +487,42 @@ def test_a_chain_commits_its_standing_prefix(kernel: Any) -> None:
     outputs = check(kernel, step, slots=3)
 
     assert outputs["committed"] == [3, 1]
-    # The state after each row's last standing token becomes its live state.
-    assert outputs["state_from"] == [2, 4]
+    # Each ring turns to the page that keeps the state after its row's last
+    # standing token: slot 0 from page 0 by three, slot 2 from page 2 by one.
+    assert outputs["rotation"] == [3, 1, 3, 0]
     # A prefix moves no entry.
     assert outputs["cache_from"] == [-1] * 8
     assert outputs["cache_into"] == [-1] * 8
+
+
+@pytest.mark.parametrize("standing", [1, 2, 3, 4])
+@pytest.mark.parametrize("ring", [1, 4])
+def test_the_ring_turns_to_the_state_after_the_last_standing_token(
+    kernel: Any, standing: int, ring: int
+) -> None:
+    # Slot 1, at ring page 1, verifies a chain of three drafts of which the
+    # first `standing - 1` stand. Token `t < 3` kept its state in ring page
+    # `(1 + 1 + t) % ring` and token 3 in the page the step read, so the ring
+    # turns past the last standing token unless every draft stands. A ring of
+    # one page (no spares) never turns.
+    fields, sampled = device_row(1, 0, 4, 0)
+    step = Step(
+        rows=[fields],
+        sampled=[sampled],
+        tokens=[11, 12, 13, 14],
+        positions=[40, 41, 42, 43],
+        drawn=[41, 42, 43, 44],
+        parents=[-1, 0, 1, 2],
+        commit=[1] * standing + [0] * (4 - standing),
+        proposal=[[61, 62, 63]],
+        proposal_parents=[[-1, 0, 1]],
+        ring=ring,
+    )
+    outputs = check(kernel, step, slots=2)
+
+    expected = (1 + standing) % 4 if ring == 4 and standing < 4 else 1
+    assert outputs["committed"] == [standing]
+    assert outputs["rotation"] == [0, expected, 2]
 
 
 def test_a_tree_branch_is_compacted_to_a_prefix(kernel: Any) -> None:
@@ -494,7 +535,8 @@ def test_a_tree_branch_is_compacted_to_a_prefix(kernel: Any) -> None:
     assert outputs["committed"] == [3]
     assert outputs["cache_from"] == [-1, 2, 3, -1, -1]
     assert outputs["cache_into"] == [-1, 1, 2, -1, -1]
-    assert outputs["state_from"] == [3]
+    # Slot 1's ring of five turns from page 1 by four, past token 3.
+    assert outputs["rotation"] == [0, 0, 2]
 
 
 def test_a_branch_compacts_across_the_blocks_of_a_row(
@@ -531,7 +573,8 @@ def test_a_standing_set_that_is_no_path_is_a_row_error(
     outputs = check(kernel, tree_step(parents, commit), slots=2)
 
     assert outputs["committed"] == [NONE]
-    assert outputs["state_from"] == [-1]
+    # A row error keeps the ring where the step read it.
+    assert outputs["rotation"] == [0, 1, 2]
     assert outputs["cache_from"] == [-1] * 4
 
 
@@ -607,7 +650,8 @@ def test_every_logits_row_stands_without_commit_flags(
     outputs = check(kernel, step, slots=2)
 
     assert outputs["committed"] == [1, 1]
-    assert outputs["state_from"] == [-1, -1]
+    # A step of one token a row writes its state in its live page.
+    assert outputs["rotation"] == [0, 1, 0]
 
 
 def test_a_token_past_the_vocabulary_is_a_row_error(

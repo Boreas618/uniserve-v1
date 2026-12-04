@@ -408,16 +408,16 @@ fn layout_digest(cache: &std::sync::Mutex<KvCacheMemory>) -> [u8; 32] {
 }
 
 /// A rank's arena lays out the draft cache of the drafter its checkpoint carries whether or not
-/// its epoch speculates, in the same layout, and the token pages of the strided steps of the
-/// drafts its epoch starts with, none without. A kernel generation that starts speculating on a
+/// its epoch speculates, in the same layout, and the spare pages of the request slots' state
+/// rings for the strided steps of the drafts its epoch starts with, none without. A kernel generation that starts speculating on a
 /// rank of no drafts makes the shape of its drafts, computing with the model of its drafts,
-/// beside the serving one over the rank's own arena: the shape takes token pages of its own, its
+/// beside the serving one over the rank's own arena: the shape takes spare pages of its own, its
 /// profile run steps through every verification bucket over them and the draft cache, and it
 /// counts at least the bytes an arena of its drafts lays out in the storage its room is made
 /// for. The serving arena is left as it was laid out.
 #[test]
 #[ignore = "reads the headers of a released Qwen3.6 checkpoint, which the repository does not hold"]
-fn a_shape_that_starts_speculating_steps_through_token_pages_of_its_own() {
+fn a_shape_that_starts_speculating_steps_through_spare_pages_of_its_own() {
     use crate::runner::Runner as _;
 
     let speculating = loaded(&drafting(3));
@@ -430,17 +430,18 @@ fn a_shape_that_starts_speculating_steps_through_token_pages_of_its_own() {
     let appended = service::lock(&text.cache).layout().appended().count();
     assert_eq!(appended, 2, "keys and values, and the draft cache");
 
-    // The token pages each arena laid out at its open, and the bytes one token takes of every
+    // The spare pages each arena laid out at its open, and the bytes one page takes of every
     // layer field.
     let laid = |cache: &std::sync::Mutex<KvCacheMemory>| {
         let cache = service::lock(cache);
         let per_token: u64 = cache.layout().fields.iter().map(|page| page.bytes).sum();
-        (cache.step_counts().tokens, per_token)
+        (cache.step_counts().pages, per_token)
     };
     let (tokens, per_token) = laid(&drafted.cache);
     assert!(tokens > 0 && per_token > 0);
-    // A verification step of three drafts continues each row from four tokens.
-    assert_eq!(tokens % 4, 0, "{tokens}");
+    // A verification step of three drafts continues each row from four tokens: each request
+    // slot's ring is its live block and three spares.
+    assert_eq!(tokens % 3, 0, "{tokens}");
     assert_eq!(laid(&text.cache).0, 0);
 
     // The serving rank's runner over its own arena, and the shape of three drafts measured
@@ -468,8 +469,7 @@ fn a_shape_that_starts_speculating_steps_through_token_pages_of_its_own() {
 
     assert!(
         measure.storage >= u64::from(tokens) * per_token,
-        "the shape's storage of {} bytes holds no token pages of {tokens} tokens of {per_token} \
-         bytes",
+        "the shape's storage of {} bytes holds no {tokens} spare pages of {per_token} bytes",
         measure.storage
     );
     assert_eq!(laid(&text.cache).0, 0);

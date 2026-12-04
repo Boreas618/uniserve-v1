@@ -21,7 +21,7 @@ COMMIT_SIGNATURE = {
     "penalties": "*i32",
     "history": "*u32",
     "committed": "*u32",
-    "state_from": "*i32",
+    "rotation": "*u32",
     "cache_from": "*i32",
     "cache_into": "*i32",
     "slots": "i64",
@@ -32,6 +32,7 @@ COMMIT_SIGNATURE = {
     "stands_all": "i32",
     "proposes": "i32",
     "history_len": "i32",
+    "ring": "i32",
 }
 
 DISTRIBUTIONS_SIGNATURE = {

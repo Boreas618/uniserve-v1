@@ -21,7 +21,7 @@
 //! hidden, targets (a scoring bucket)    → compute_logits, logprobs, in chunks
 //! tokens, flags, proposal, ids          → commit          → the slots' progress and contexts,
 //!                                                            committed [rows]
-//! a stride above one: the commit's moves → compact_entries, copy_pages → cache, states
+//! a stride above one: the commit's moves → compact_entries → cache
 //! ```
 //!
 //! A bucket's rows are packed (a prompt's chunks, staged by the host) or strided (each row
@@ -42,11 +42,15 @@
 //! (`columns`, token ids).
 //!
 //! A model that declares an overwritten context is lent the arena's view, which its kernels
-//! address by the page columns `prepare_inputs` states from the state table: each row's live
-//! pages, read and written in place, the pages of the checkpoint the row keeps, and in a bucket
-//! of a stride above one the rank's token pages, which keep the state after each token; the
-//! commit copies the state after the last token that stands into the row's live pages
-//! (`copy_pages`).
+//! address by the page columns `prepare_inputs` states from the state table and the request
+//! slots' state rings (`hlse::progress`): the ring page that holds each row's state, read and
+//! written in place, the pages of the checkpoint the row keeps, and in a bucket of a stride above
+//! one the ring pages that keep the state after each earlier token. The commit advances each
+//! slot's rotation to the page after its last standing token, so no state is copied. A slot's
+//! ring is its live block, which the buffer pool places, and its spare pages, which the runner's
+//! step pages hold: before the live block leaves the runner, a lend of the request to another
+//! engine or a switch to a shape of other rings, the runner settles the ring, copying the state
+//! of a slot whose rotation names a spare into its live block ([`StepRunner::settle`]).
 //!
 //! A runner given a content staging ([`StepRunner::set_content`]) serves prefills with image
 //! rows: before the replay each image block the batch carries is encoded into the staging at the
@@ -133,9 +137,10 @@
 //! expert union are the runner's whatever shape serves; a step lands with the candidates of the
 //! shape that launched it.
 //!
-//! A model that keeps a recurrent state also steps through the arena's step pages: the token
-//! pages a strided step keeps the state after each of its tokens in, which the arena lays out at
-//! its open for the shape the epoch starts with.
+//! A model that keeps a recurrent state also steps through the arena's step pages: the spare
+//! pages of the request slots' state rings, which the arena lays out at its open for the shape
+//! the epoch starts with. A switch between shapes, and a rollback, settles the rings of the
+//! shape that served first, so the next one starts every slot's ring at its live block.
 //! Each shape holds what its forwards address them through ([`State`]). A shape that steps
 //! through more of them (a generation that starts speculating, or speculates over more drafts)
 //! holds step pages of its own past the arena's (`KvCacheMemory::shape_pages`): mapped when the
@@ -274,7 +279,8 @@ pub(crate) type PageWorkHook = Box<dyn FnMut(PageWork<'_>) -> Result<()> + Send>
 
 /// What the arena lends a runner of a model that keeps a recurrent state
 /// (`crate::memory::pool::KvCacheMemory`): the view its overwritten contexts' kernels address
-/// pages in, the table `prepare_inputs` states each row's pages from, and the step's own pages.
+/// pages in, the table `prepare_inputs` states each row's pages from, and the spare pages of the
+/// request slots' state rings.
 #[derive(Clone)]
 pub(crate) struct State {
     /// The arena's view.
@@ -286,30 +292,30 @@ pub(crate) struct State {
     pub(crate) aligns: Tensor,
     /// `[fields]` I64: the bytes of one page of each layer field.
     pub(crate) bytes: Tensor,
-    /// `[fields, tokens]` I64: the token pages of the largest strided step, the state after token
-    /// `t` of field `f` at `[f, t]`; `None` for a runner of no strided bucket.
-    pub(crate) tokens: Option<Tensor>,
-    /// The first byte and the end of the mapped step pages `tokens` lie in, bytes of the arena:
-    /// every token page lies whole inside them, which each step checks on the device
+    /// `[fields, slots, ring − 1]` I64: each request slot's spare pages of each layer field, the
+    /// pages of its state ring past its live block (`hlse::progress::PrepareArgs::spares`);
+    /// `None` for a runner of no strided bucket, whose rings are the live blocks alone.
+    pub(crate) spares: Option<Tensor>,
+    /// The first byte and the end of the mapped step pages `spares` lie in, bytes of the arena:
+    /// every spare page lies whole inside them, which each step checks on the device
     /// ([`Column::Bound`]).
     pub(crate) steps: (u64, u64),
-    /// The device storage `bytes` and `tokens` lie in; `None` for a
-    /// runner that holds no device.
+    /// The device storage `bytes` and `spares` lie in; `None` for a runner that holds no device.
     pub(crate) constants: Option<Arc<crate::memory::allocation::Storage>>,
-    /// The step pages `tokens` lie in when the shape holds its own, past the
-    /// arena's (`KvCacheMemory::shape_pages`); `None` for the arena's. Every clone holds them,
-    /// so they are freed once no forward of the shape is left.
+    /// The step pages `spares` lie in when the shape holds its own, past the arena's
+    /// (`KvCacheMemory::shape_pages`); `None` for the arena's. Every clone holds them, so they
+    /// are freed once no forward of the shape is left.
     pub(crate) pages: Option<crate::memory::pool::ShapePages>,
-    /// Loaded device kernel aliasing each strided verify row's final token page to its live state
-    /// page so recurrent kernels skip the duplicate final-token write and `copy_pages` skips
-    /// rows whose draft tokens are all accepted; `None` when no device or no strided bucket exists.
-    pub(crate) alias_last: Option<platform::Function>,
 }
 
-/// PTX kernel producing `[fields, rows * stride]` I64 step token pages from the static scratch
-/// `base_tokens` (`[fields, base_cols]`) while replacing each row's last live token (`s + 1 ==
-/// queries[r]`, when `live[f, r] >= 0`) with its live state page `live[f, r]`.
-pub(super) const ALIAS_LAST_TOKEN_PAGES_PTX: &[u8] = include_bytes!("alias_last_token_pages.ptx");
+impl State {
+    /// The pages of a request slot's state ring: its live block and its spares.
+    pub(crate) fn ring(&self) -> usize {
+        self.spares
+            .as_ref()
+            .map_or(1, |spares| spares.dims().get(2).copied().unwrap_or(0) + 1)
+    }
+}
 
 /// The runner of a causal language model (module documentation).
 pub struct StepRunner {
@@ -549,8 +555,8 @@ impl StepRunner {
 
 impl StepRunner {
     /// The bounds every step of the runner is staged with ([`Column::Bound`]): the arena's held
-    /// extent now, then the first byte and the end of the mapped step pages its state's token
-    /// pages lie in (none for a runner of no recurrent state, whose steps keep no token page).
+    /// extent now, then the first byte and the end of the mapped step pages its state's spare
+    /// pages lie in (none for a runner of no recurrent state, which keeps no spare page).
     fn bounds(&self) -> [u64; columns::BOUNDS] {
         let (first, end) = self.state.as_ref().map_or((0, 0), |state| state.steps);
         [self.extent.bytes(), first, end]
@@ -585,23 +591,30 @@ impl StepRunner {
         Ok(stated(config)?.1.bytes())
     }
 
+    /// The pages of a request slot's state ring under `config` (`hlse::progress`): the
+    /// tokens of a row of its widest strided bucket, one for a runner of no strided bucket,
+    /// whose rows each keep their state in their live block alone.
+    pub(crate) fn ring(config: &StepConfig) -> u32 {
+        config
+            .buckets
+            .iter()
+            .filter(|bucket| bucket.stride() > 1)
+            .map(|bucket| bucket.stride())
+            .max()
+            .unwrap_or(1)
+    }
+
     /// The step pages a runner of `config` needs of the arena (`crate::memory::pool::step`): the
-    /// token pages of its largest strided bucket, for a model that keeps a recurrent state
-    /// (`stateful`).
+    /// spare pages of every request slot's state ring ([`Self::ring`]), for a model that keeps a
+    /// recurrent state (`stateful`).
     pub(crate) fn step_counts(
         config: &StepConfig,
         stateful: bool,
     ) -> crate::memory::pool::StepCounts {
-        let strided = config
-            .buckets
-            .iter()
-            .filter(|bucket| bucket.stride() > 1)
-            .map(|bucket| bucket.tokens)
-            .max()
-            .unwrap_or(0);
+        let spares = Self::ring(config) - 1;
 
         crate::memory::pool::StepCounts {
-            tokens: if stateful { strided } else { 0 },
+            pages: if stateful { config.slots * spares } else { 0 },
         }
     }
     /// The function names a runner of `model` over `buckets` serves (`Buckets::functions`).
@@ -1457,8 +1470,8 @@ pub(super) struct LentState {
     pub(super) checkpoints: Tensor,
     /// `[fields, rows]` I64: the page each row's checkpoint of each layer field goes into.
     pub(super) checkpoint_pages: Tensor,
-    /// `[fields, tokens]` I64: at a stride above one, the page that keeps the state after each
-    /// token.
+    /// `[fields, tokens]` I64: at a stride above one, the ring page that keeps the state after
+    /// each token, the last token's the row's own page.
     pub(super) tokens: Option<Tensor>,
 }
 
@@ -1469,9 +1482,11 @@ pub(super) struct StateTables {
     /// `[fields]` U32 and I64: each layer field's alignment and page bytes.
     aligns: Tensor,
     bytes: Tensor,
-    /// `[fields, tokens]` I64: the token pages of a step of a stride above one, which the call
-    /// checks into the step's; `None` for a step that keeps none.
-    token_pages: Option<Tensor>,
+    /// `[fields, slots, ring − 1]` I64: the request slots' spare pages (`State::spares`), of no
+    /// spare for a runner of rings of one page.
+    spares: Tensor,
+    /// Whether the step keeps the state after each of its tokens: a stride above one.
+    strided: bool,
 }
 
 /// The inputs of a step's rows, computed on the device from their progress
@@ -1479,9 +1494,9 @@ pub(super) struct StateTables {
 pub(super) struct Prepared {
     /// `[tokens]` U32: each token's id, a staged one or its slot's future token.
     pub(super) ids: Tensor,
-    /// `[fields, tokens]` I64: at a stride above one, the step page that keeps each layer
-    /// field's state after each token, as `prepare_inputs` checked it inside the mapped step
-    /// pages (`u64::MAX` for one outside them); `None` for a step that keeps none.
+    /// `[fields, tokens]` I64: at a stride above one, the ring page that keeps each layer
+    /// field's state after each token, as `prepare_inputs` resolved it through each slot's
+    /// rotation (`u64::MAX` for none); `None` for a step that keeps none.
     pub(super) step_pages: Option<Tensor>,
     /// `[tokens]` I32: each token's parent among its row's tokens, −1 for the first.
     pub(super) parents: Tensor,
@@ -1492,8 +1507,8 @@ pub(super) struct Prepared {
     pub(super) draws: Tensor,
     /// `[rows]` U32: the keys each row's last token sees.
     pub(super) seq_lens: Tensor,
-    /// `[fields, rows]` I64: each row's live page of each layer field of the overwritten
-    /// contexts; `None` for a model that keeps no recurrent state.
+    /// `[fields, rows]` I64: the ring page that holds each row's state of each layer field of
+    /// the overwritten contexts; `None` for a model that keeps no recurrent state.
     pub(super) state_pages: Option<Tensor>,
     /// `[rows]` U32: the token position each row checkpoints its recurrent state at (`0` for none).
     pub(super) checkpoints: Tensor,
@@ -1538,27 +1553,27 @@ impl StepRunner {
         let state = match &self.state {
             Some(state) => {
                 let slot_rows = self.column(Column::SlotRows, rows)?;
-                // A step of a stride above one keeps the state after each of its tokens in the
-                // head of the token pages of the largest strided step.
-                let token_pages = match stride > 1 {
-                    true => Some(
-                        state
-                            .tokens
-                            .as_ref()
-                            .ok_or_else(|| {
-                                Error::Invariant(format!(
-                                    "a step of stride {stride} over a runner of no token pages"
-                                ))
-                            })?
-                            .narrow(1, 0, tokens)?,
-                    ),
-                    false => None,
+                // A step of a stride above one keeps the state after each of its tokens in its
+                // rows' state rings, whose spares a runner of a strided bucket holds.
+                if stride > 1 && state.ring() < stride {
+                    return Err(Error::Invariant(format!(
+                        "a step of stride {stride} over state rings of {} pages",
+                        state.ring()
+                    )));
+                }
+                let spares = match &state.spares {
+                    Some(spares) => spares.clone(),
+                    None => ops::empty(
+                        (state.aligns.dim(0)?, self.config.slots as usize, 0),
+                        DType::I64,
+                    )?,
                 };
                 Some(StateTables {
                     tables: state.table.index_select(&slot_rows, 0)?,
                     aligns: state.aligns.clone(),
                     bytes: state.bytes.clone(),
-                    token_pages,
+                    spares,
+                    strided: stride > 1,
                 })
             }
             None => None,
@@ -1575,80 +1590,30 @@ impl StepRunner {
         first.ok_or_else(|| Error::Invariant("a causal forward over no appended context".into()))
     }
 
-    /// The state a step's overwritten contexts read and write (module documentation): the rows'
-    /// live pages `live` and the checkpoints `prepare_inputs` stated, and at a stride above one
-    /// the checked token pages (`step_pages`) with each live row's final token (`queries[r] - 1`)
-    /// aliased to its live page so recurrent kernels write the final state once and `copy_pages`
-    /// skips rows whose drafts all stand.
+    /// The state a step's overwritten contexts read and write (module documentation): the ring
+    /// page that holds each row's state `live`, the checkpoints `prepare_inputs` stated, and at
+    /// a stride above one the ring page that keeps the state after each token (`step_pages`),
+    /// each row's last token's its own `live` page.
     ///
     /// # Errors
     ///
-    /// A strided step whose token pages `prepare_inputs` did not check.
+    /// A strided step whose ring pages `prepare_inputs` did not state.
     pub(super) fn state_columns(
         &self,
         state: &State,
-        (live, checkpoints, checkpoint_pages, queries): (&Tensor, &Tensor, &Tensor, &Tensor),
-        (step_pages, rows, tokens, stride): (Option<&Tensor>, usize, usize, usize),
+        (live, checkpoints, checkpoint_pages): (&Tensor, &Tensor, &Tensor),
+        (step_pages, stride): (Option<&Tensor>, usize),
     ) -> Result<LentState> {
         let tokens = match stride > 1 {
-            true => {
-                let base = step_pages.ok_or_else(|| {
-                    Error::Invariant(format!(
-                        "a step of stride {stride} whose token pages were not checked"
-                    ))
-                })?;
-                let fields = base.dim(0)?;
-                let base_cols = base.dim(1)?;
-                if (state.alias_last.is_some() || ops::context::current_stream().is_none())
-                    && fields > 0
-                    && rows > 0
-                    && tokens == rows * stride
-                {
-                    let out = ops::empty((fields, tokens), DType::I64)?;
-                    if let (Some(alias_last), Some(stream)) =
-                        (state.alias_last.as_ref(), ops::context::current_stream())
-                    {
-                        let mut out_ptr = ops::operand(&out)?.ptr().address();
-                        let mut base_ptr = ops::operand(base)?.ptr().address();
-                        let mut live_ptr = ops::operand(live)?.ptr().address();
-                        let mut queries_ptr = ops::operand(queries)?.ptr().address();
-                        let mut rows_u32 = u32::try_from(rows)
-                            .map_err(|_| Error::Invalid("strided row count exceeds u32".into()))?;
-                        let mut stride_u32 = u32::try_from(stride)
-                            .map_err(|_| Error::Invalid("stride exceeds u32".into()))?;
-                        let mut base_cols_u32 = u32::try_from(base_cols)
-                            .map_err(|_| Error::Invalid("token-page columns exceed u32".into()))?;
-                        let fields_u32 = u32::try_from(fields)
-                            .map_err(|_| Error::Invalid("state field count exceeds u32".into()))?;
-                        let tokens_u32 = u32::try_from(tokens).map_err(|_| {
-                            Error::Invalid("strided token count exceeds u32".into())
-                        })?;
-                        let threads = 256_u32;
-                        let config = platform::LaunchConfig::new(
-                            [tokens_u32.div_ceil(threads), fields_u32, 1],
-                            [threads, 1, 1],
-                        );
-                        let mut params: [*mut std::ffi::c_void; 7] = [
-                            std::ptr::from_mut(&mut out_ptr).cast(),
-                            std::ptr::from_mut(&mut base_ptr).cast(),
-                            std::ptr::from_mut(&mut live_ptr).cast(),
-                            std::ptr::from_mut(&mut queries_ptr).cast(),
-                            std::ptr::from_mut(&mut rows_u32).cast(),
-                            std::ptr::from_mut(&mut stride_u32).cast(),
-                            std::ptr::from_mut(&mut base_cols_u32).cast(),
-                        ];
-                        // SAFETY: `params` matches `alias_last_token_pages`; every operand is a
-                        // live contiguous device tensor of the declared shape (`out` `[fields,
-                        // tokens]` I64, `base` `[fields, base_cols]` I64, `live` `[fields, rows]`
-                        // I64, `queries` `[rows]` U32), and `stream` orders the launch behind
-                        // `prepare_inputs` and ahead of the forward and `copy_pages`.
-                        unsafe { alias_last.launch_ex(&stream, &config, &mut params) }?;
-                    }
-                    Some(out)
-                } else {
-                    Some(base.clone())
-                }
-            }
+            true => Some(
+                step_pages
+                    .ok_or_else(|| {
+                        Error::Invariant(format!(
+                            "a step of stride {stride} whose ring pages were not stated"
+                        ))
+                    })?
+                    .clone(),
+            ),
             false => None,
         };
         Ok(LentState {
@@ -1663,8 +1628,9 @@ impl StepRunner {
     /// [`StepRunner::prepare`] over one appended context `context` of the rows, its tables
     /// gathered: `lengths` states the position each slot's first future token takes in it,
     /// `[slots + 1]` I32, and `page` the positions of one of its blocks. When `state` is `Some`,
-    /// the rows' state pages and checkpoints are computed from its tables, and its token pages
-    /// checked into the step's; when `None`, the call states no field. Every page the call
+    /// the rows' state pages and checkpoints are computed from its tables and the slots' rings,
+    /// and at a stride above one the ring page each token keeps its state after; when `None`,
+    /// the call states no field. Every page the call
     /// turns into an address is checked against the bounds the step was staged with
     /// ([`Column::Bound`]). Returns the inputs and the context's `[layers, tokens]` cache slots.
     pub(super) fn prepare_over(
@@ -1705,13 +1671,16 @@ impl StepRunner {
             ),
         };
         let fields = state_aligns.dim(0)?;
-        // The token pages the call checks, of no column for a step that keeps none, and the
-        // step's checked pages.
-        let token_pages = match state.and_then(|state| state.token_pages.as_ref()) {
-            Some(pages) => pages.clone(),
-            None => ops::empty((fields, 0), DType::I64)?,
+        // The slots' spare pages, and the ring page each token keeps its state after in, of no
+        // column for a step that keeps none.
+        let (spares, stepped) = match state {
+            Some(state) => (state.spares.clone(), state.strided),
+            None => (
+                ops::empty((0, self.config.slots as usize, 0), DType::I64)?,
+                false,
+            ),
         };
-        let step_pages = ops::empty(token_pages.dims(), DType::I64)?;
+        let step_pages = ops::empty((fields, if stepped { tokens } else { 0 }), DType::I64)?;
         let state_pages = ops::empty((fields, rows), DType::I64)?;
         let checkpoint_pages = ops::empty((fields, rows), DType::I64)?;
 
@@ -1746,13 +1715,13 @@ impl StepRunner {
             draft_rows: ops::operand(&draft_rows)?,
             bound: ops::operand(&self.column(Column::Bound, columns::BOUNDS)?)?,
             state_bytes: ops::operand(&state_bytes)?,
-            token_pages: ops::operand(&token_pages)?,
+            spares: ops::operand(&spares)?,
+            rotation: ops::operand(self.slots.rotation())?,
             step_pages: ops::operand(&step_pages)?,
             align: context.layout.align,
             page_bytes: context.layout.bytes,
         })?;
 
-        let stepped = state.is_some_and(|state| state.token_pages.is_some());
         let prepared = Prepared {
             step_pages: stepped.then_some(step_pages),
             ids,
@@ -1769,114 +1738,5 @@ impl StepRunner {
             draft_rows,
         };
         Ok((prepared, slots))
-    }
-}
-
-#[cfg(test)]
-mod alias_tests {
-    use std::sync::Arc;
-
-    use super::ALIAS_LAST_TOKEN_PAGES_PTX;
-    use platform::{Device, DeviceAllocation, DeviceId, LaunchConfig, Library, Stream};
-
-    /// Verifies that `alias_last_token_pages` replaces only the final live token (`s + 1 ==
-    /// queries[r]`, when `live >= 0`) of each row across every field while leaving earlier
-    /// scratch tokens, padding rows (`queries == 0`), and missing live pages (`live < 0`) equal
-    /// to `base_tokens` (including when `base_cols > tokens`).
-    #[test]
-    #[ignore = "requires a CUDA device"]
-    fn alias_last_token_pages_replaces_only_each_live_rows_final_token() {
-        let device = DeviceId(0);
-        let stream = Stream::new(device).unwrap();
-        let handle = Device::new(device).unwrap();
-        let func = Library::load(&handle, ALIAS_LAST_TOKEN_PAGES_PTX)
-            .unwrap()
-            .kernel("alias_last_token_pages")
-            .unwrap();
-
-        let (fields, rows, stride, base_cols) = (2_usize, 4_usize, 4_usize, 24_usize);
-        let tokens = rows * stride;
-        let base: Vec<i64> = (0..fields)
-            .flat_map(|f| (0..base_cols).map(move |c| (f as i64) * 1000 + c as i64))
-            .collect();
-        // Row 0: 4 queries (normal verify), live >= 0
-        // Row 1: 1 query (post-prefill no drafts), live >= 0
-        // Row 2: 0 queries (padding), live = -1
-        // Row 3: 4 queries, live = -1 (no live page -> keep base)
-        let live: Vec<i64> = vec![
-            10_000, 10_100, -1, -1, // field 0
-            20_000, 20_100, -1, -1, // field 1
-        ];
-        let queries: Vec<u32> = vec![4, 1, 0, 4];
-
-        let d_out = Arc::new(DeviceAllocation::linear(device, fields * tokens * 8).unwrap());
-        let d_base = Arc::new(DeviceAllocation::linear(device, base.len() * 8).unwrap());
-        let d_live = Arc::new(DeviceAllocation::linear(device, live.len() * 8).unwrap());
-        let d_queries = Arc::new(DeviceAllocation::linear(device, queries.len() * 4).unwrap());
-
-        platform::copy_from_host(&d_base.lease(), bytemuck::cast_slice(&base), &stream)
-            .unwrap()
-            .wait()
-            .unwrap();
-        platform::copy_from_host(&d_live.lease(), bytemuck::cast_slice(&live), &stream)
-            .unwrap()
-            .wait()
-            .unwrap();
-        platform::copy_from_host(&d_queries.lease(), bytemuck::cast_slice(&queries), &stream)
-            .unwrap()
-            .wait()
-            .unwrap();
-
-        let mut out_ptr = d_out.address();
-        let mut base_ptr = d_base.address();
-        let mut live_ptr = d_live.address();
-        let mut queries_ptr = d_queries.address();
-        let mut rows_u32 = rows as u32;
-        let mut stride_u32 = stride as u32;
-        let mut base_cols_u32 = base_cols as u32;
-        let mut params: [*mut std::ffi::c_void; 7] = [
-            std::ptr::from_mut(&mut out_ptr).cast(),
-            std::ptr::from_mut(&mut base_ptr).cast(),
-            std::ptr::from_mut(&mut live_ptr).cast(),
-            std::ptr::from_mut(&mut queries_ptr).cast(),
-            std::ptr::from_mut(&mut rows_u32).cast(),
-            std::ptr::from_mut(&mut stride_u32).cast(),
-            std::ptr::from_mut(&mut base_cols_u32).cast(),
-        ];
-        let config = LaunchConfig::new(
-            [(tokens as u32).div_ceil(256), fields as u32, 1],
-            [256, 1, 1],
-        );
-        // SAFETY: parameters match `alias_last_token_pages` and all buffers stay live through sync.
-        unsafe { func.launch_ex(&stream, &config, &mut params) }.unwrap();
-
-        let mut host_out = vec![0_i64; fields * tokens];
-        platform::copy_to_host(
-            bytemuck::cast_slice_mut(&mut host_out),
-            &d_out.lease(),
-            &stream,
-        )
-        .unwrap();
-
-        for f in 0..fields {
-            for r in 0..rows {
-                for s in 0..stride {
-                    let t = r * stride + s;
-                    let expected = if (s + 1) as u32 == queries[r] && live[f * rows + r] >= 0 {
-                        live[f * rows + r]
-                    } else {
-                        base[f * base_cols + t]
-                    };
-                    assert_eq!(host_out[f * tokens + t], expected, "f={f} r={r} s={s}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn alias_last_token_pages_ptx_declares_expected_entry() {
-        let ptx = std::str::from_utf8(ALIAS_LAST_TOKEN_PAGES_PTX).expect("valid UTF-8 PTX");
-        assert!(ptx.contains(".version 7.0"));
-        assert!(ptx.contains(".visible .entry alias_last_token_pages("));
     }
 }

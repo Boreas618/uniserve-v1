@@ -91,8 +91,8 @@ pub struct PrepareArgs {
     /// `[rows]` u32: receives the token position each row checkpoints its recurrent state at.
     #[written]
     pub checkpoints: Operand,
-    /// `[fields, rows]` i64: receives the byte offset of each row's live page of each layer field,
-    /// `u64::MAX` for none.
+    /// `[fields, rows]` i64: receives the byte offset of the ring page that holds each row's state
+    /// of each layer field, `u64::MAX` for none.
     #[written]
     pub state_pages: Operand,
     /// `[fields, rows]` i64: receives the byte offset of each row's checkpoint page of each layer
@@ -101,7 +101,8 @@ pub struct PrepareArgs {
     pub checkpoint_pages: Operand,
     /// `[rows]` u32: receives each row's refusals: bit 0 for a row whose device-placed tokens
     /// name an entry it may not write, bit 1 for a row an entry of which names a page past
-    /// `bound` or whose token page lies outside the step pages; 0 for none.
+    /// `bound` or whose spare ring page lies outside the step pages, or of more tokens than its
+    /// ring holds pages for; 0 for none.
     #[written]
     pub refused: Operand,
     /// The positions of a page of `tables`, and between two columns of `state_tables`.
@@ -126,11 +127,14 @@ pub struct PrepareArgs {
     pub bound: Operand,
     /// `[fields]` i64: the bytes of a page of each layer field.
     pub state_bytes: Operand,
-    /// `[fields, tokens]` i64: each token's step page of each layer field, of no column for a
-    /// step that keeps none.
-    pub token_pages: Operand,
-    /// `[fields, tokens]` i64: receives each token page inside the step pages, `u64::MAX` for
-    /// one outside them.
+    /// `[fields, slots − 1, ring − 1]` i64: each request slot's spare pages of each layer field,
+    /// ring pages `1 .. ring` of the slot's state ring, inside the mapped step pages.
+    pub spares: Operand,
+    /// `[slots]` u32: the ring page that holds each slot's state, 0 its live block.
+    pub rotation: Operand,
+    /// `[fields, tokens]` i64 for a step that keeps the state after each token, `[fields, 0]`
+    /// otherwise: receives the ring page that keeps each token's state after it, `u64::MAX` for
+    /// none.
     #[written]
     pub step_pages: Operand,
     /// The byte alignment of a page of `tables`.
@@ -215,10 +219,10 @@ pub struct CommitArgs {
     /// `[rows]` u32: receives the positions each row committed, `u32::MAX` for a row error.
     #[written]
     pub committed: Operand,
-    /// `[rows]` i32: receives the step token after which each row's state stands, whose pages go
-    /// into the row's live pages, −1 for none.
+    /// `[slots + 1]` u32: the ring page that holds each slot's recurrent state, advanced to the
+    /// page after each row's last standing token.
     #[written]
-    pub state_from: Operand,
+    pub rotation: Operand,
     /// `[tokens]` i32: receives the step token index each compacted entry moves from, −1 for none.
     #[written]
     pub cache_from: Operand,
@@ -227,6 +231,9 @@ pub struct CommitArgs {
     pub cache_into: Operand,
     /// The tokens of a row of `penalties`.
     pub vocabulary: u64,
+    /// The pages of a slot's state ring, 1 for a runner that keeps no recurrent state or takes
+    /// no strided step.
+    pub ring: u64,
 }
 
 /// Apply a step's commit flags and proposal to the requests' progress.

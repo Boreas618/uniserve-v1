@@ -8,7 +8,8 @@
 //! the device tables. [`KvCacheMemory`] owns:
 //!
 //! - the **arena** ([`arena`]): the region's memory at the host's Storage Server, and the rank's
-//!   step pages after it ([`step`]): the token pages of a strided step, which no request holds;
+//!   step pages after it ([`step`]): the spare pages of the request slots' state rings, which no
+//!   request holds;
 //! - the **page tables** ([`tables`]): per appended context `[layers, slots + 1, width]` of page
 //!   indices with the blocks' writable bits, and the state table `[slots + 1, columns, fields]`
 //!   of the overwritten contexts' pages;
@@ -208,14 +209,14 @@ impl ShapePages {
         self.spare.bytes()
     }
 
-    /// The token pages of a strided step of `tokens` tokens, `[fields, tokens]` byte offsets of
-    /// the arena (`StepPages::token_pages`); `None` when the shape holds fewer.
-    pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {
-        self.pages.token_pages(&self.layout, tokens)
+    /// The first `pages` spare pages of each layer field, `[fields, pages]` byte offsets of the
+    /// arena (`StepPages::spares`); `None` when the shape holds fewer.
+    pub(crate) fn spares(&self, pages: u32) -> Option<Vec<i64>> {
+        self.pages.spares(&self.layout, pages)
     }
 
     /// The first byte and the end of the storage mapped for the pages in their spare segment,
-    /// bytes of the arena: every token page lies whole inside.
+    /// bytes of the arena: every spare page lies whole inside.
     pub(crate) fn steps(&self) -> (u64, u64) {
         let first = self.spare.offset();
         (first, first + self.spare.bytes())
@@ -334,7 +335,7 @@ impl KvCacheMemory {
         config.check()?;
         let step = config.step_pages();
 
-        // Only a model that keeps a recurrent state steps through token pages, which a
+        // Only a model that keeps a recurrent state steps through spare pages, which a
         // generation's shape may need more of than the arena lays out (`Arena::spare`).
         let spares = !config.layout.fields.is_empty();
         let arena = Arena::open(
@@ -482,7 +483,7 @@ impl KvCacheMemory {
 
     /// Step pages of `counts` for a shape of a runner that steps through more of them than the
     /// arena laid out at its open (a generation that starts speculating, or speculates over more
-    /// drafts, of a model that keeps a recurrent state): the token pages in a spare segment of
+    /// drafts, of a model that keeps a recurrent state): the spare pages in a spare segment of
     /// the arena's addresses (`Arena::spare`), past every page the arena holds and in the same
     /// range, which a shape's forwards address through [`ShapePages::view`]. The pages are freed
     /// when the value drops. Unless `map`, nothing is mapped: the pages of a shape measured over
@@ -494,7 +495,7 @@ impl KvCacheMemory {
     /// device does not hold.
     pub(crate) fn shape_pages(&self, counts: StepCounts, map: bool) -> Result<ShapePages> {
         let bytes = StepPages::new(&self.config.layout, counts, 0).bytes();
-        let spare = self.arena.spare(bytes, map, counts.tokens)?;
+        let spare = self.arena.spare(bytes, map, counts.pages)?;
         let pages = StepPages::new(&self.config.layout, counts, spare.offset());
         let view = self.arena.view_through(spare.offset() + spare.bytes());
         let spare = Arc::new(spare);
@@ -590,10 +591,10 @@ impl KvCacheMemory {
             .strided(0, dims, &strides, page.field.dtype)
     }
 
-    /// The token pages of a strided step of `tokens` tokens, `[fields, tokens]` byte offsets;
-    /// `None` when the rank keeps fewer.
-    pub(crate) fn token_pages(&self, tokens: u32) -> Option<Vec<i64>> {
-        self.step.token_pages(&self.config.layout, tokens)
+    /// The first `pages` spare pages of each layer field, `[fields, pages]` byte offsets; `None`
+    /// when the rank keeps fewer.
+    pub(crate) fn spares(&self, pages: u32) -> Option<Vec<i64>> {
+        self.step.spares(&self.config.layout, pages)
     }
 
     /// The first byte and the end of the arena's own step pages, after the region's memory: the
@@ -1600,7 +1601,13 @@ mod tests {
             dims: vec![2, 128],
         };
         let state = ContextLayout::overwritten("state", 0, vec![vec![field]; 2]);
-        meta_arena(&[state], (64, DType::BF16), (4, 2), StepCounts { tokens }).unwrap()
+        meta_arena(
+            &[state],
+            (64, DType::BF16),
+            (4, 2),
+            StepCounts { pages: tokens },
+        )
+        .unwrap()
     }
 
     /// Step pages a shape holds of its own lie past every byte of the arena, inside the view its
@@ -1610,7 +1617,9 @@ mod tests {
     fn a_shape_s_own_step_pages_lie_past_the_arena_in_the_view_it_addresses() {
         let cache = arena(4);
         let tokens = 16;
-        let pages = cache.shape_pages(StepCounts { tokens }, false).unwrap();
+        let pages = cache
+            .shape_pages(StepCounts { pages: tokens }, false)
+            .unwrap();
 
         let fields: Vec<u64> = cache
             .layout()
@@ -1624,13 +1633,13 @@ mod tests {
         assert!(view.bytes() > arena_end);
         assert!(pages.bytes() > 0);
 
-        // Every token page as `(first byte, bytes)` of the arena, field by field.
-        let token_pages = pages.token_pages(tokens).unwrap();
-        assert_eq!(token_pages.len(), fields.len() * tokens as usize);
+        // Every spare page as `(first byte, bytes)` of the arena, field by field.
+        let spares = pages.spares(tokens).unwrap();
+        assert_eq!(spares.len(), fields.len() * tokens as usize);
         let mut held: Vec<(u64, u64)> = Vec::new();
         for (field, bytes) in fields.iter().enumerate() {
             let at = field * tokens as usize;
-            for offset in &token_pages[at..at + tokens as usize] {
+            for offset in &spares[at..at + tokens as usize] {
                 held.push((*offset as u64, *bytes));
             }
         }
@@ -1650,10 +1659,10 @@ mod tests {
         }
 
         // The shape's pages hold its counts and no more; the arena's hold what it laid out.
-        assert!(pages.token_pages(tokens + 1).is_none());
-        assert!(cache.token_pages(4).is_some());
-        assert!(cache.token_pages(tokens).is_none());
-        assert_eq!(cache.step_counts().tokens, 4);
+        assert!(pages.spares(tokens + 1).is_none());
+        assert!(cache.spares(4).is_some());
+        assert!(cache.spares(tokens).is_none());
+        assert_eq!(cache.step_counts().pages, 4);
     }
 
     /// The tables never name a page past the arena's held extent: a change whose block reaches
