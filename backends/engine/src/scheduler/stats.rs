@@ -19,6 +19,7 @@
 //! once per batch in its one domain: the wait in the worker's queue, the device time, and the
 //! copy and host time.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::batch::{Batch, BatchOutput, CallOutput, CallStatus, ErrorCode};
@@ -274,10 +275,15 @@ impl Scheduler {
     /// The pages held by published blocks in `arenas` that no running request holds, summed over
     /// the groups: what a shortage gives up before any request gives way, and so room for a
     /// request admitted now (`proto::report::Pages::reclaimable`). A page is a part of its arena,
-    /// as the report's used pages count it; a block takes the parts its class's page shapes fill.
+    /// as the report's used pages count it (`pages`). Many blocks share one part, so
+    /// the unheld blocks' bytes are summed per arena and stated in parts once, as the arena's held
+    /// bytes are: never more than the arena's used pages, and all of them when no running request
+    /// holds any of its blocks.
     fn reclaimable_pages(&self, arenas: &[u32]) -> u64 {
         let contexts = self.serving.contexts();
-        let mut pages: u64 = 0;
+
+        // Bytes of the unheld blocks, per arena.
+        let mut unheld_bytes: HashMap<u32, u64> = HashMap::new();
         for (index, group) in self.groups.iter().enumerate() {
             for (ctx, &class) in self.contexts.iter().enumerate() {
                 let unheld = contexts.unheld_named_count(index, ctx) as u64;
@@ -295,11 +301,18 @@ impl Scheduler {
                     continue;
                 };
                 let bytes: u64 = shape.pages.iter().map(|(bytes, _)| *bytes).sum();
-                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
-                pages = pages.saturating_add(unheld.saturating_mul(bytes.div_ceil(part)));
+                let sum = unheld_bytes.entry(arena).or_insert(0);
+                *sum = sum.saturating_add(unheld.saturating_mul(bytes));
             }
         }
-        pages
+
+        unheld_bytes
+            .into_iter()
+            .map(|(arena, bytes)| {
+                let part = self.part_bytes.get(&arena).copied().unwrap_or(0).max(1);
+                bytes.div_ceil(part)
+            })
+            .fold(0, u64::saturating_add)
     }
 
     /// When the next report is due: the loop need not wake for statistics before it.

@@ -17,7 +17,7 @@ use proto::request::{
 };
 use storage::runtime::{Completion, Request};
 
-use crate::harness::{A, Deployment, row_positions, sharing, token};
+use crate::harness::{A, Deployment, KV_UNIT, row_positions, sharing, token};
 
 /// The calls a report counts in `domain` as launched and as completed.
 fn domain(report: &SchedulerStats, domain: &str) -> (u64, u64) {
@@ -213,6 +213,33 @@ fn the_pages_of_cached_blocks_no_request_holds_are_available_to_the_next_request
     harness.run_until(30, |harness| !harness.tokens(reader).is_empty());
     let read = harness.next_report().device_pages;
     assert_eq!(read.reclaimable, 0, "{read:?}");
+    assert!(read.available() < read.capacity, "{read:?}");
+}
+
+/// The reclaimable pages of an arena whose parts each hold the pages of several blocks are the
+/// parts the unheld blocks' bytes fill, as its used pages are the parts its held bytes fill: never
+/// more than the used pages, and all of them once no request holds a block. Counting each block as
+/// a whole part would state more reclaimable pages than the arena uses, and the leader, which
+/// routes by `Pages::available`, would read a replica whose running requests hold its pages as one
+/// with all of its capacity free.
+#[test]
+fn the_reclaimable_pages_of_blocks_sharing_a_part_are_at_most_the_used_pages() {
+    // A part (one KV unit) holds the pages of 8 one-page blocks of BLOCK tokens.
+    let mut harness = Deployment::tokens().page_bytes(KV_UNIT / 8).build();
+    let computed = harness.submit(token(1, 13, 1));
+    harness.settle(100);
+    assert!(harness.finished_with(computed, FinishReason::MaxTokens));
+
+    let cached = harness.next_report().device_pages;
+    assert!(cached.used > 0, "{cached:?}");
+    assert_eq!(cached.reclaimable, cached.used, "{cached:?}");
+    assert_eq!(cached.available(), cached.capacity);
+
+    // A request that maps the cached blocks holds them: none of them is room any more.
+    let reader = harness.submit(sharing(2, 1, 13, 400));
+    harness.run_until(30, |harness| !harness.tokens(reader).is_empty());
+    let read = harness.next_report().device_pages;
+    assert!(read.reclaimable <= read.used, "{read:?}");
     assert!(read.available() < read.capacity, "{read:?}");
 }
 

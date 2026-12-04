@@ -98,6 +98,10 @@ pub(crate) struct Deployment {
     /// The pages of one block of each appended cache group, a KV unit each (a model lays out a
     /// page per layer).
     pages: usize,
+    /// The bytes of each page of a block: a KV unit, or a fraction of one, so that one unit (one
+    /// part of the arena, the size its used pages are stated in) holds the pages of several
+    /// blocks, as a model's large arena parts do.
+    page_bytes: u64,
     /// The units of the host latent pool.
     latent_units: u32,
     /// The units of the host KV tier, a block a unit; 0 for a deployment without one.
@@ -156,6 +160,7 @@ impl Deployment {
             lease: proto::config::DEFAULT_LEASE,
             storage: None,
             pages: 1,
+            page_bytes: KV_UNIT,
             latent_units: 1 << 12,
             host_units: 0,
             slots: 8,
@@ -298,6 +303,13 @@ impl Deployment {
     /// Blocks of `pages` pages, a KV unit each, as a model of that many layers lays them out.
     pub(crate) fn pages(mut self, pages: usize) -> Self {
         self.pages = pages;
+        self
+    }
+
+    /// Block pages of `bytes` each, a fraction of a KV unit, so that one part of an arena holds
+    /// the pages of several blocks.
+    pub(crate) fn page_bytes(mut self, bytes: u64) -> Self {
+        self.page_bytes = bytes;
         self
     }
 
@@ -568,7 +580,7 @@ impl Deployment {
                         positions: *positions,
                     }
                 }),
-                pages: vec![(KV_UNIT, KV_UNIT); self.pages],
+                pages: vec![(self.page_bytes, self.page_bytes); self.pages],
             })
             .collect();
         let sized = |host| Class {
