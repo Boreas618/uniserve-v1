@@ -35,9 +35,9 @@ use proto::process::{self, downstream, event, reply, request, upstream};
 use proto::request::wire;
 use service::{Cancel, Cancellation, Connection, Listener, Wake, Waker};
 
-use super::await_reply;
 pub(crate) use super::ENGINE_GROUP;
 pub use super::ProcessSocket;
+use super::await_reply;
 use crate::engine::client::{EngineClient, EngineInfo, EngineProcess, EngineState, StatsSink};
 
 /// How [`EngineControl::start`] numbers the engine processes of a world.
@@ -86,6 +86,17 @@ pub enum NodeReply {
     StorageReports(Vec<NodeUsage>),
     ThrottledHosts(Vec<String>),
     NodeSpans(Vec<(String, Vec<service::span::Span>)>),
+}
+
+/// The control connections an exec hands over with an engine world: the scheduler engine's
+/// (`head`) and each peer engine's (`peers`, in the order of the world's processes after the
+/// scheduler's). Each engine process lives under the connection that asked for its launch, and the
+/// node that runs it ends it when that connection closes, so the image that adopts the world keeps
+/// every one of them; an engine with none is adopted as a borrowed front.
+#[derive(Default)]
+pub struct WorldControls {
+    pub head: Option<Connection>,
+    pub peers: Vec<Option<Connection>>,
 }
 
 pub struct EngineControl {
@@ -631,35 +642,42 @@ impl EngineControl {
     }
 
     /// Adopts an already-running engine world across a daemon exec or planned leader handover:
-    /// accepts the scheduler engine (`processes[0]`, optionally passing its handed-over `control`
-    /// connection) and every peer engine (`processes[1..]`), tagging each with its recorded host
-    /// identity.
+    /// accepts the scheduler engine (`processes[0]`) and every peer engine (`processes[1..]`),
+    /// each under the control connection `controls` hands over for it, tagging each with its
+    /// recorded host identity.
     pub fn adopt_world(
         &self,
         processes: &[(String, u64)],
         next_engine: u64,
         epoch: u64,
-        control: Option<Connection>,
+        controls: WorldControls,
         stats: StatsSink,
         abandoned: Option<&Cancellation>,
     ) -> anyhow::Result<EngineClient> {
         let ((head_host, head_engine), rest) = processes
             .split_first()
             .context("an adopted engine world names no process")?;
+        let WorldControls {
+            head,
+            peers: peer_controls,
+        } = controls;
         let scheduler = self
-            .adopt(*head_engine, next_engine, epoch, control, stats, abandoned)?
+            .adopt(*head_engine, next_engine, epoch, head, stats, abandoned)?
             .on_host(head_host);
         if rest.is_empty() {
             return Ok(scheduler);
         }
+        // A peer the handoff names no connection for is adopted as a borrowed front.
+        let mut peer_controls = peer_controls.into_iter();
         let mut peers = Vec::with_capacity(rest.len());
         for (peer_host, peer_engine) in rest {
+            let control = peer_controls.next().flatten();
             let peer = self
                 .adopt(
                     *peer_engine,
                     next_engine,
                     epoch,
-                    None,
+                    control,
                     Box::new(|_| {}),
                     abandoned,
                 )?
@@ -1247,19 +1265,19 @@ pub(crate) fn welcome(
     engine: u64,
 ) -> anyhow::Result<u32> {
     let agreed = proto::agree(hello.oldest, hello.newest, super::engine_window())
-    .map_err(wire::Refusal::of_versions)
-    .and_then(|version| {
-        if hello.engine == engine {
-            Ok(version)
-        } else {
-            Err(wire::Refusal {
-                reason: Some(wire::refusal::Reason::Engine(wire::EngineMismatch {
-                    stated: hello.engine,
-                    expected: engine,
-                })),
-            })
-        }
-    });
+        .map_err(wire::Refusal::of_versions)
+        .and_then(|version| {
+            if hello.engine == engine {
+                Ok(version)
+            } else {
+                Err(wire::Refusal {
+                    reason: Some(wire::refusal::Reason::Engine(wire::EngineMismatch {
+                        stated: hello.engine,
+                        expected: engine,
+                    })),
+                })
+            }
+        });
     writer.deliver(&wire::Welcome {
         build: proto::BUILD.to_owned(),
         refusal: agreed.as_ref().err().cloned(),

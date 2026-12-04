@@ -45,6 +45,7 @@ use crate::updates::{Updater, spawn_advancer};
 
 /// The submitter a revision records for the package a node started with.
 mod converge;
+pub(crate) use converge::roll_back_members;
 mod member;
 pub(crate) use member::run_resumed_member;
 use member::{HandingRecovery, member, recover_handing};
@@ -1788,9 +1789,6 @@ impl Node {
                 .await;
         }
         if let (true, Some(previous)) = (rolled_back, previous) {
-            if let Some(live) = self.live() {
-                self.rollback_member_hosts(&live, None).await;
-            }
             self.execute_previous(previous).await;
         }
     }
