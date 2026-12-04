@@ -21,12 +21,21 @@
 //! four rank lanes, each lane holding [`MAX_TOKENS`] tokens ([`SYMMETRIC_NAME`],
 //! [`SYMMETRIC_BYTES`]). A single-phase 12-warp Lamport consumer then polls all 4 ranks
 //! concurrently, updates `residual`, and emits both `out_norm [T, 2048]` and `combined [T, 520]`.
+//!
+//! The consumer also chooses the step's routes when the MoE block takes routes chosen outside it
+//! ([`layers::nn::ChosenRoutes`]): each token's CTA holds the token's 256 router logits exactly
+//! as `combined` stores them and chooses its 8 routes with the routers' shared selection
+//! (`route_select.cuh` of the built-in kernels, the code `topk_sort` and `topk_softmax` choose
+//! with), writing them as `topk_softmax` does, so the block's products follow the consumer with
+//! no router launch between them. The block sorts them on the rank
+//! ([`layers::ops::RoutedExperts`]): the consumer is a collective, which a rehearsal skips, so
+//! what it writes is data the rank's products bound, never an index they trust.
 
 use std::ops::Range;
 
 use hlse::checkpoint::Selection;
-use hlse::compute::{self, Arg, Grid, Source, Value, collective};
-use layers::nn::RmsNorm;
+use hlse::compute::{self, Arg, File, Grid, Source, Value, collective};
+use layers::nn::{ChosenRoutes, RmsNorm};
 use layers::prelude::*;
 use layers::quantization::{Quantization, Scheme};
 
@@ -40,6 +49,8 @@ const RLIN_K: usize = CORE_K + SLICE_K;
 const RLIN_ROWS: usize = 1288;
 const COMBINED_COLS: usize = 520;
 const EXPERTS: usize = 256;
+/// The routes of a token the consumer chooses (`route_select.cuh`).
+const TOP: usize = 8;
 const GATE_STRIDE: usize = 8;
 const SHARED_INTERMEDIATE: usize = 512;
 const LOCAL_SHARED: usize = 128;
@@ -61,6 +72,12 @@ const ROUTE_LIN_SOURCE: Source = Source::Cuda {
     files: &[
         hlse::kernel_file!("build.py", "route_lin_build.py"),
         hlse::kernel_file!("route_lin.cu", "route_lin.cu"),
+        // The MoE routers' shared selection and sort, owned by the built-in kernels.
+        File {
+            path: "route_select.cuh",
+            package: "builtin-kernels",
+            file: "moe/route_select.cuh",
+        },
     ],
     module: "build",
 };
@@ -175,11 +192,19 @@ impl RouteLin {
         )
     }
 
+    /// Whether the consumer chooses and writes `routes`: a softmax over the 256 experts it
+    /// holds the logits of, 8 renormalized routes a token.
+    pub(crate) fn chooses(routes: &ChosenRoutes<'_>) -> bool {
+        routes.experts == EXPERTS && routes.top == TOP && routes.renormalize
+    }
+
     /// Executes the fused 2-kernel path (`out_proj + route_lin + shared_gu` direct Lamport publish
     /// followed by single-phase 12-warp Lamport AllReduce + AddRmsNorm + `combined` scaling).
     ///
     /// Updates `residual` in place (`h1 = sum_r(z_r @ W_out_r^T) + h0`) and returns
-    /// `(out_norm [T, 2048], combined [T, 520])` in BF16.
+    /// `(out_norm [T, 2048], combined [T, 520])` in BF16. With `routes` ([`Self::chooses`]), the
+    /// consumer also writes the step's routes into them.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn forward(
         &self,
         z_r: &Tensor,
@@ -188,6 +213,7 @@ impl RouteLin {
         w_norm: &Tensor,
         eps: f32,
         mut sym: collective::Symmetric,
+        routes: Option<&mut ChosenRoutes<'_>>,
     ) -> Result<(Tensor, Tensor)> {
         let tokens = z_r.len();
         let region_bytes = sym.unicast.len() as i64;
@@ -268,21 +294,32 @@ impl RouteLin {
             ROUTE_LIN_SOURCE,
             &[("KERNEL", Value::Text("hlse_lamport_ar_norm_rlin_bf16"))],
         )?;
-        collective::launch(
-            Axis::Tensor,
-            &ar_norm,
-            Grid::linear(tokens),
-            &mut [
-                Arg::Write(residual),
-                Arg::Read(w_norm),
-                Arg::Write(&mut out_norm),
-                Arg::Write(&mut combined),
-                Arg::Write(&mut sym.unicast),
-                Arg::Write(&mut sym.local),
-                Arg::from(tokens as i32),
-                Arg::from(eps),
-            ],
-        )?;
+        let mut arguments = vec![
+            Arg::Write(residual),
+            Arg::Read(w_norm),
+            Arg::Write(&mut out_norm),
+            Arg::Write(&mut combined),
+            Arg::Write(&mut sym.unicast),
+            Arg::Write(&mut sym.local),
+            Arg::from(tokens as i32),
+            Arg::from(eps),
+        ];
+        match routes {
+            // An expert load the step does not count is unbound: a null pointer.
+            Some(routes) => arguments.extend([
+                Arg::read_bound(routes.slots),
+                Arg::read_bound(&routes.live),
+                match routes.load.is_bound() {
+                    true => Arg::Write(&mut routes.load),
+                    false => Arg::from(0),
+                },
+                Arg::Write(&mut routes.weights),
+                Arg::Write(&mut routes.ids),
+            ]),
+            // No routes: five null route pointers.
+            None => arguments.extend((0..5).map(|_| Arg::from(0))),
+        }
+        collective::launch(Axis::Tensor, &ar_norm, Grid::linear(tokens), &mut arguments)?;
 
         Ok((out_norm, combined))
     }

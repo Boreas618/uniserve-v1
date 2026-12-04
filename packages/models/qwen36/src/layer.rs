@@ -163,6 +163,12 @@ impl DecoderLayer {
             };
             drop(normalized);
 
+            // The consumer chooses the block's routes from the router logits it holds, so the
+            // block's products follow it with no router launch.
+            let mut routes = self
+                .mlp
+                .routes(tokens)?
+                .filter(|routes| RouteLin::chooses(routes));
             let (normalized, combined) = rl.forward(
                 &z_r,
                 stream,
@@ -170,9 +176,13 @@ impl DecoderLayer {
                 self.post_attention_layernorm.weight(),
                 self.post_attention_layernorm.eps(),
                 sym,
+                routes.as_mut(),
             )?;
             drop(z_r);
-            return self.mlp.forward_projected(&normalized, &combined);
+            return match routes {
+                Some(routes) => self.mlp.forward_routed(&normalized, &combined, routes),
+                None => self.mlp.forward_projected(&normalized, &combined),
+            };
         }
 
         let mixed = match &self.mixer {

@@ -15,10 +15,10 @@ use hlse::tensor::{DType, Tensor};
 use super::experts::{Held, Nvfp4Stacks, Routes, Stacks};
 use super::layers::{Linear, Mlp, Partial, RowLinear};
 use crate::ops::{
-    ActLinear, ActLinearArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, SharedExpertAdd,
-    SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs, SiluAndMul, SiluAndMulArgs,
-    SparseExperts, SparseExpertsArgs, TensorExt, TopkSigmoid, TopkSigmoidArgs, TopkSoftmax,
-    TopkSoftmaxArgs, activation,
+    ActLinear, ActLinearArgs, Mxfp4SparseExperts, Mxfp4SparseExpertsArgs, RoutedExperts,
+    RoutedExpertsArgs, SharedExpertAdd, SharedExpertAddArgs, SigmoidGatedAdd, SigmoidGatedAddArgs,
+    SiluAndMul, SiluAndMulArgs, SparseExperts, SparseExpertsArgs, TensorExt, TopkSigmoid,
+    TopkSigmoidArgs, TopkSoftmax, TopkSoftmaxArgs, activation,
 };
 
 /// How a routed block selects experts.
@@ -425,6 +425,36 @@ impl Moe {
     }
 }
 
+/// One step's routes of a [`SparseMoe`] block for a router outside the block to choose
+/// ([`SparseMoe::routes`]), such as a model's normalization kernel that holds each token's router
+/// scores, and what that router reads to choose them.
+///
+/// The router writes `ids` and `weights` as [`TopkSoftmax`] writes them: [`TopkSoftmax`]'s
+/// choice over the block's `experts` scores, `top` routes a token, renormalized when
+/// `renormalize`, each expert named by its slot (`slots`), with the live rows' routes added into
+/// the expert `load`. [`SparseMoe::forward_routed`] sorts and computes them on the rank, so the
+/// router writes data only: no index the products address memory by without bounding it.
+pub struct ChosenRoutes<'a> {
+    /// The experts the router scores.
+    pub experts: usize,
+    /// The routes of a token.
+    pub top: usize,
+    /// Whether a token's weights renormalize over its chosen experts.
+    pub renormalize: bool,
+    /// `[experts]` U32 on the device: each expert's slot.
+    pub slots: &'a Tensor,
+    /// `[1]` U32: the step's leading rows that hold a token, unbound where every row does
+    /// (`compute::live_rows`).
+    pub live: Tensor,
+    /// The block's expert load the live rows' routes add into, by expert, unbound where the step
+    /// counts none (`compute::expert_load`).
+    pub load: Tensor,
+    /// `[tokens, top]` U32: each route's slot.
+    pub ids: Tensor,
+    /// `[tokens, top]` F32: each route's weight.
+    pub weights: Tensor,
+}
+
 /// Routed experts with a sigmoid-gated shared expert beside them:
 /// `out = routed(x) + sigmoid(shared_gate(x)) · shared(x)`.
 pub struct SparseMoe {
@@ -625,6 +655,133 @@ impl SparseMoe {
         }
     }
 
+    /// The routes of a step of `tokens` rows for a router outside the block to choose
+    /// ([`ChosenRoutes`]), which [`Self::forward_routed`] then computes. `None` for a block
+    /// whose products do not run fused with its shared expert ([`RoutedExperts`]): a gate other
+    /// than the projection fused with the shared expert's, a router other than a softmax, an
+    /// expert exchange, normalized routes, or stacks other than dense BF16.
+    ///
+    /// # Errors
+    ///
+    /// The base's refusal of the step's live rows or expert load.
+    pub fn routes(&self, tokens: usize) -> Result<Option<ChosenRoutes<'_>>> {
+        let SparseGate::FusedWithShared {
+            local_intermediate,
+            down,
+            ..
+        } = &self.gate
+        else {
+            return Ok(None);
+        };
+        if self.fused_products(down, *local_intermediate).is_none() {
+            return Ok(None);
+        }
+
+        let routing = &self.experts.routing;
+        let top = routing.top;
+        Ok(Some(ChosenRoutes {
+            experts: routing.experts,
+            top,
+            renormalize: routing.renormalize,
+            slots: &self.experts.slots,
+            live: compute::live_rows()?,
+            load: compute::expert_load(&routing.block)?,
+            ids: Tensor::temporary(&[tokens, top], DType::U32),
+            weights: Tensor::temporary(&[tokens, top], DType::F32),
+        }))
+    }
+
+    /// The block's output over `x` from `combined`, the fused router and shared-expert input
+    /// projection (as [`Self::forward_projected`]), whose routes a router outside the block
+    /// already chose into `routes` ([`Self::routes`]): the routed and the shared experts in one
+    /// [`RoutedExperts`] call, without a router launch of the block's own.
+    ///
+    /// # Errors
+    ///
+    /// A block [`Self::routes`] gives no routes for, or the operator's refusal.
+    pub fn forward_routed(
+        &self,
+        x: &Tensor,
+        combined: &Tensor,
+        routes: ChosenRoutes<'_>,
+    ) -> Result<Partial> {
+        let SparseGate::FusedWithShared {
+            gate_stride,
+            local_intermediate,
+            down,
+            ..
+        } = &self.gate
+        else {
+            return Err(hlse::Error::new(
+                "a block takes routes chosen outside it with its shared expert's projection fused",
+            ));
+        };
+        let Some((up_gate, routed_down, shared_down)) =
+            self.fused_products(down, *local_intermediate)
+        else {
+            return Err(hlse::Error::new(
+                "a block takes routes chosen outside it with dense BF16 products alone",
+            ));
+        };
+
+        let experts = self.experts.experts();
+        let gate = combined.narrow(1, experts, 1)?;
+        let shared = experts + gate_stride;
+        let shared_gate = combined.narrow(1, shared, *local_intermediate)?;
+        let shared_up = combined.narrow(1, shared + local_intermediate, *local_intermediate)?;
+
+        let mut out = x.like();
+        call::<RoutedExperts>(RoutedExpertsArgs {
+            hidden: x,
+            ids: &routes.ids,
+            weights: &routes.weights,
+            up_gate,
+            down: routed_down,
+            shared_gate: &shared_gate,
+            shared_up: &shared_up,
+            router_gate: &gate,
+            shared_down,
+            live: &routes.live,
+            experts: self.experts.routing.experts,
+            first: self.experts.first,
+            activation: activation::SILU,
+            out: &mut out,
+        })?;
+        Ok(Partial::new(out, self.experts.over))
+    }
+
+    /// The routed stacks (`up_gate`, `down`) and the shared expert's down weight when the
+    /// routed experts and the shared expert's down projection run fused in one operator
+    /// ([`SparseExperts`], [`RoutedExperts`]): a softmax router without an expert exchange,
+    /// SwiGLU experts whose routes sum unnormalized, dense BF16 stacks and a dense BF16 shared
+    /// down projection over the routed sum's reduction axis, of whole 16-column blocks of
+    /// `local_intermediate` and whole 8-row blocks of output features.
+    fn fused_products<'s>(
+        &'s self,
+        down: &'s RowLinear,
+        local_intermediate: usize,
+    ) -> Option<(&'s Tensor, &'s Tensor, &'s Tensor)> {
+        let experts = &self.experts;
+        let Stacks::Dense {
+            up_gate,
+            down: routed_down,
+        } = &experts.stacks
+        else {
+            return None;
+        };
+        let shared_down = down.dense_weight()?;
+        let fused = !experts.exchanges
+            && matches!(experts.scoring, Scoring::Softmax)
+            && experts.activation == activation::SILU
+            && !experts.norm.0.is_bound()
+            && experts.over == down.over()
+            && up_gate.dtype() == DType::Bf16
+            && shared_down.dtype() == DType::Bf16
+            && local_intermediate.is_multiple_of(16)
+            && shared_down.len().is_multiple_of(8);
+        fused.then_some((up_gate, routed_down, shared_down))
+    }
+
     fn forward_fused_with_shared(
         &self,
         x: &Tensor,
@@ -643,22 +800,10 @@ impl SparseMoe {
         // When both the routed experts and the shared expert's down projection are dense
         // BF16 on the same reduction axis without expert-parallel exchange, fuse routing,
         // routed products, combine, and shared-expert down projection into `SparseExperts`.
-        if !self.experts.exchanges
-            && matches!(self.experts.scoring, Scoring::Softmax)
-            && self.experts.activation == activation::SILU
-            && !self.experts.norm.0.is_bound()
-            && let Stacks::Dense {
-                up_gate,
-                down: routed_down,
-            } = &self.experts.stacks
-            && let Some(shared_down) = down.dense_weight()
-            && self.experts.over == down.over()
+        if let Some((up_gate, routed_down, shared_down)) =
+            self.fused_products(down, local_intermediate)
             && x.dtype() == DType::Bf16
             && combined.dtype() == DType::Bf16
-            && up_gate.dtype() == DType::Bf16
-            && shared_down.dtype() == DType::Bf16
-            && local_intermediate.is_multiple_of(16)
-            && shared_down.len().is_multiple_of(8)
         {
             let mut out = x.like();
             call::<SparseExperts>(SparseExpertsArgs {

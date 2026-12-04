@@ -10,8 +10,9 @@
 //   with 1 token per warp (1 pass across `8/8/16/32` warps/CTA), so every expert's presence in a
 //   CTA fits in a single `uint32_t` bitmask (`1 KiB` smem).
 // - Phase 1 runs warp-parallel `redux.sync.max.u32` top-8 selection + exact IEEE FP32 `expf`
-//   renormalization (bit-identical to `topk_softmax.cu`), writing `weights` and updating local
-//   `expert_mask` bitmasks without materializing an intermediate `ids` tensor in HBM.
+//   renormalization (`route_select.cuh`'s `select_top8_bf16`, bit-identical to
+//   `topk_softmax.cu`), writing `weights` and updating local `expert_mask` bitmasks without
+//   materializing an intermediate `ids` tensor in HBM.
 // - After one hardware `barrier.cluster`, Phase 2 reads peer CTAs' `expert_mask` directly via
 //   DSMEM (`mapa.shared::cluster` + `ld.shared::cluster`), computing each expert's global count,
 //   each CTA's exclusive route prefix `cta_base`, and the 256-expert tile prefix scan in 8 warps.
@@ -21,28 +22,16 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <cfloat>
-#include <climits>
 #include <cstdint>
+
+#include "route_select.cuh"
 
 namespace {
 
 constexpr int kCluster = 8;
-constexpr int kExperts = 256;
-constexpr int kTop = 8;
-constexpr unsigned kAll = 0xffffffffu;
-
-__device__ __forceinline__ uint16_t bf16_to_ordered_u16(uint16_t raw) {
-  if ((raw & 0x7fffu) > 0x7f80u) return 0u;
-  if (raw == 0x8000u) raw = 0x0000u;
-  return (raw & 0x8000u) ? static_cast<uint16_t>(~raw) : static_cast<uint16_t>(raw ^ 0x8000u);
-}
-
-__device__ __forceinline__ float ordered_u16_to_f32(uint16_t ord) {
-  const uint16_t raw =
-      (ord & 0x8000u) ? static_cast<uint16_t>(ord ^ 0x8000u) : static_cast<uint16_t>(~ord);
-  return __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&raw));
-}
+using hlse_route::kAll;
+using hlse_route::kExperts;
+using hlse_route::kTop;
 
 __device__ __forceinline__ int32_t tiles_of(int32_t count, int32_t tile_tokens) {
   return (count + tile_tokens - 1) / tile_tokens;
@@ -141,9 +130,7 @@ __device__ __forceinline__ void topk_sort_cluster_bf16_impl(
   asm volatile("griddepcontrol.wait;\n" ::: "memory");
 #endif
 
-  int32_t live_tok = (live != nullptr) ? live[0] : tokens;
-  if (live_tok < 0) live_tok = 0;
-  if (live_tok > tokens) live_tok = tokens;
+  const int32_t live_tok = hlse_route::live_rows(live, tokens);
 
   const bool vec_aligned =
       ((row_stride & 7) == 0) && ((reinterpret_cast<uintptr_t>(scores) & 15u) == 0u);
@@ -156,105 +143,35 @@ __device__ __forceinline__ void topk_sort_cluster_bf16_impl(
   // Phase 1: single-pass warp-per-token top-8 selection + exact FP32 softmax renormalization.
   if (local_tok < kCtaTok && row < tokens) {
     const int64_t row_off = static_cast<int64_t>(row) * row_stride;
-    uint32_t packed[8];
-    const int32_t base = lane * 8;
+    uint4 raw;
     if (vec_aligned) {
-      const uint4 raw = reinterpret_cast<const uint4*>(scores + row_off)[lane];
-      const uint16_t* raw16 = reinterpret_cast<const uint16_t*>(&raw);
-#pragma unroll
-      for (int it = 0; it < 8; ++it) {
-        const uint16_t ord = bf16_to_ordered_u16(raw16[it]);
-        packed[it] = (ord == 0u)
-                         ? 0u
-                         : ((static_cast<uint32_t>(ord) << 16) |
-                            static_cast<uint32_t>(0xffffu - static_cast<uint32_t>(base + it)));
-      }
+      raw = reinterpret_cast<const uint4*>(scores + row_off)[lane];
     } else {
-#pragma unroll
-      for (int it = 0; it < 8; ++it) {
-        const uint16_t r16 = *reinterpret_cast<const uint16_t*>(scores + row_off + base + it);
-        const uint16_t ord = bf16_to_ordered_u16(r16);
-        packed[it] = (ord == 0u)
-                         ? 0u
-                         : ((static_cast<uint32_t>(ord) << 16) |
-                            static_cast<uint32_t>(0xffffu - static_cast<uint32_t>(base + it)));
-      }
+      // Score `8 · lane + it` is halfword `it % 2` (low first) of word `it / 2`, as the vector
+      // load lays it.
+      const uint16_t* row16 = reinterpret_cast<const uint16_t*>(scores + row_off) + lane * 8;
+      raw = make_uint4(
+          static_cast<uint32_t>(row16[0]) | (static_cast<uint32_t>(row16[1]) << 16),
+          static_cast<uint32_t>(row16[2]) | (static_cast<uint32_t>(row16[3]) << 16),
+          static_cast<uint32_t>(row16[4]) | (static_cast<uint32_t>(row16[5]) << 16),
+          static_cast<uint32_t>(row16[6]) | (static_cast<uint32_t>(row16[7]) << 16));
     }
 
-    float top_max = -INFINITY;
-    float my_raw = 0.0f;
-    int32_t my_expert = INT_MAX;
-
-#pragma unroll
-    for (int j = 0; j < kTop; ++j) {
-      const uint32_t b0 = packed[0] > packed[1] ? packed[0] : packed[1];
-      const uint32_t b1 = packed[2] > packed[3] ? packed[2] : packed[3];
-      const uint32_t b2 = packed[4] > packed[5] ? packed[4] : packed[5];
-      const uint32_t b3 = packed[6] > packed[7] ? packed[6] : packed[7];
-      const uint32_t b01 = b0 > b1 ? b0 : b1;
-      const uint32_t b23 = b2 > b3 ? b2 : b3;
-      const uint32_t local_best = b01 > b23 ? b01 : b23;
-
-      uint32_t winner = local_best;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-      asm volatile("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(winner) : "r"(local_best));
-#else
-#pragma unroll
-      for (int offset = 16; offset > 0; offset >>= 1) {
-        const uint32_t other = __shfl_xor_sync(kAll, winner, offset);
-        winner = other > winner ? other : winner;
-      }
-#endif
-      float pick_val = -INFINITY;
-      int32_t pick_expert = INT_MAX;
-      if (winner != 0u) {
-        pick_val = ordered_u16_to_f32(static_cast<uint16_t>(winner >> 16));
-        pick_expert = static_cast<int32_t>(0xffffu - (winner & 0xffffu));
-        if (local_best == winner) {
-#pragma unroll
-          for (int it = 0; it < 8; ++it) {
-            if (packed[it] == winner) {
-              packed[it] = 0u;
-              break;
-            }
-          }
-        }
-      }
-      if (j == 0) {
-        top_max = pick_val;
-      }
-      if (lane == j) {
-        my_raw = pick_val;
-        my_expert = pick_expert;
-      }
-    }
-
-    const bool max_finite = isfinite(top_max);
-    float my_val = 0.0f;
-    if (lane < kTop) {
-      const bool pick_valid = max_finite && (my_expert < kExperts) && isfinite(my_raw);
-      my_val = pick_valid ? expf(my_raw - top_max) : -1.0f;
-    }
-    float sum = (lane < kTop) ? my_val : 0.0f;
-#pragma unroll
-    for (int offset = kTop / 2; offset > 0; offset >>= 1) {
-      sum += __shfl_xor_sync(kAll, sum, offset);
-    }
+    int32_t my_expert;
+    float weight;
+    hlse_route::select_top8_bf16(raw, lane, my_expert, weight);
 
     if (lane < kTop) {
-      const float total = sum < FLT_EPSILON ? FLT_EPSILON : sum;
-      weights[static_cast<int64_t>(row) * kTop + lane] = my_val / total;
+      weights[static_cast<int64_t>(row) * kTop + lane] = weight;
 
       if (row < live_tok) {
-        const bool named = (my_expert >= 0 && my_expert < kExperts);
-        const int32_t slot = (map != nullptr && named) ? map[my_expert] : my_expert;
-        const int32_t loc = slot - local_offset;
-        const int32_t local_ex = (loc >= 0 && loc < local_experts) ? loc : -1;
+        const int32_t local_ex = hlse_route::held_of(
+            hlse_route::slot_of(my_expert, map), local_experts, local_offset);
         cached_local = local_ex;
         if (local_ex >= 0) {
           atomicOr(&expert_mask[local_ex], 1u << local_tok);
         }
-        if (load != nullptr && named) {
+        if (load != nullptr && hlse_route::named(my_expert)) {
           atomicAdd(load + my_expert, 1ull);
         }
       }
