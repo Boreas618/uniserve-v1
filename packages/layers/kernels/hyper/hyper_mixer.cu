@@ -439,6 +439,9 @@ __global__ void __launch_bounds__(256, 2) hlse_hyper_mixer_large_kernel(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
   asm volatile("griddepcontrol.wait;" ::: "memory");
+  // Release the dependents as soon as this grid's own wait returns: they become resident and
+  // load their weights while it runs; their wait still orders every read of what it writes.
+  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 #endif
   __syncthreads();
 
@@ -675,10 +678,6 @@ __global__ void __launch_bounds__(256, 2) hlse_hyper_mixer_large_kernel(
     }
     __syncthreads();
   }
-
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-  asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
-#endif
 }
 
 int refuse(hlse_hyper_mixer_call* call, const char* message) {
