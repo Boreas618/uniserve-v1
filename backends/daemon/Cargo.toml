@@ -13,6 +13,9 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
+# The `daemon-host` test binary serves the `storage-server` command its node's Storage Server runs
+# its children from, as the `hlse` executable does.
+clap.workspace = true
 # The source a deployment's module is built from, its digest and this host's copy of it
 # (`compile::package`), and the seals of revisions (`compile::seal`).
 compile.workspace = true
